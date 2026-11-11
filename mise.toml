@@ -22,7 +22,7 @@ fnox exec --if-missing error -- sh -c 'host="${FORGEJO_E2E_URL#*://}"; host="${h
 [tasks."fleet:agent:claude-subscription"]
 description = "Store CLAUDE_SUBSCRIPTION_TOKEN as the claude service user's claude_subscription_token"
 run = """
-fnox exec --only CLAUDE_SUBSCRIPTION_TOKEN --only FLEET_AGENT_TOKEN --if-missing error -- sh -c 'printf %s "$CLAUDE_SUBSCRIPTION_TOKEN" | FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" target/debug/fleet credential put claude_subscription_token'
+fnox exec --if-missing error -- sh -c 'printf %s "$CLAUDE_SUBSCRIPTION_TOKEN" | FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" target/debug/fleet credential put claude_subscription_token'
 """
 
 [tasks."live:forgejo"]
