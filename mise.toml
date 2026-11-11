@@ -1,4 +1,5 @@
 [tools]
+opentofu = "1.13.1"
 "github:nextest-rs/nextest" = { version = "0.9.150", version_prefix = "cargo-nextest-" }
 "github:tailwindlabs/tailwindcss" = "4.3.3"
 
@@ -44,3 +45,37 @@ if ! cmp -s "$tmp" crates/fleet-server/assets/ui.css; then
 fi
 rm -f "$tmp"
 """
+
+[tasks."tofu:init"]
+description = "Init the Boxes root; state lives outside the repo at ~/.local/state/fleet/tofu/boxes.tfstate"
+run = """
+fnox exec --if-missing error -- sh -c 'tofu -chdir=tofu/boxes init -backend-config="path=$HOME/.local/state/fleet/tofu/boxes.tfstate"'
+"""
+
+[tasks."tofu:plan"]
+description = "Plan the Boxes root; args pass through"
+run = """
+fnox exec --if-missing error -- tofu -chdir=tofu/boxes plan
+"""
+
+[tasks."tofu:apply"]
+description = "Apply the Boxes root; asks for confirmation, never auto-approves"
+run = """
+fnox exec --if-missing error -- tofu -chdir=tofu/boxes apply
+"""
+
+[tasks."tofu:validate"]
+description = "Validate the Boxes root without a backend"
+run = """
+tofu -chdir=tofu/boxes init -backend=false -input=false && tofu -chdir=tofu/boxes validate
+"""
+
+[tasks."tofu:enroll"]
+description = "Push the Box token to each Box over ssh and restart fleetd when it changed"
+run = """
+fnox exec --if-missing error -- nu tofu/enroll/enroll.nu
+"""
+
+[tasks."tofu:fmt"]
+description = "Check OpenTofu formatting"
+run = "tofu -chdir=tofu fmt -check -recursive"
