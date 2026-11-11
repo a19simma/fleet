@@ -13,6 +13,12 @@ components = "rustfmt,clippy"
 description = "Run the built fleet CLI with FLEET_SERVER_URL and FLEET_CLIENT_TOKEN from fnox"
 run = "fnox exec -- target/debug/fleet"
 
+[tasks."fleet:agent:forgejo-credential"]
+description = "Store FORGEJO_TOKEN as the claude service user's forgejo_pat for the host of FORGEJO_E2E_URL"
+run = """
+fnox exec --if-missing error -- sh -c 'host="${FORGEJO_E2E_URL#*://}"; host="${host%%/*}"; printf %s "$FORGEJO_TOKEN" | FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" target/debug/fleet credential put forgejo_pat --host "$host"'
+"""
+
 [tasks."live:forgejo"]
 description = "Run the live fleet-forge contract suite against the dev Forgejo with FORGEJO_TOKEN and FORGEJO_E2E_URL from fnox"
 run = "fnox exec --if-missing error -- cargo nextest run -p fleet-forge --test live --run-ignored only --success-output immediate -E 'not test(cleanup_leaked_throwaway_repositories)'"
