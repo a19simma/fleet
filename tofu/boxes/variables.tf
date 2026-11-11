@@ -17,7 +17,7 @@ variable "proxmox_insecure" {
 
 variable "box_count" {
   type        = number
-  default     = 2
+  default     = 6
   description = "Number of Boxes, 0 to 10. Lowering it removes the highest-numbered Boxes first; drain them before applying."
 
   validation {

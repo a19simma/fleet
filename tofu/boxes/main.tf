@@ -20,6 +20,8 @@ locals {
   template_id  = 199
   pool_id      = "agent-boxes"
   datastore_id = "fast"
+  thin_store   = "ssd-thin"
+  thin_from    = 3
   vm_id_base   = 200
   cores        = 2
   memory_mib   = 4096
@@ -48,8 +50,8 @@ resource "proxmox_virtual_environment_vm" "box" {
   clone {
     vm_id        = local.template_id
     node_name    = local.node_name
-    datastore_id = local.datastore_id
-    full         = true
+    datastore_id = tonumber(each.key) >= local.thin_from ? null : local.datastore_id
+    full         = tonumber(each.key) < local.thin_from
     retries      = 2
   }
 
@@ -73,7 +75,7 @@ resource "proxmox_virtual_environment_vm" "box" {
 
   disk {
     interface    = "scsi0"
-    datastore_id = local.datastore_id
+    datastore_id = tonumber(each.key) >= local.thin_from ? local.thin_store : local.datastore_id
     size         = local.disk_gib
     discard      = "on"
     ssd          = true
@@ -86,7 +88,7 @@ resource "proxmox_virtual_environment_vm" "box" {
   }
 
   initialization {
-    datastore_id = local.datastore_id
+    datastore_id = tonumber(each.key) >= local.thin_from ? local.thin_store : local.datastore_id
     interface    = "ide2"
     dns {
       servers = [local.gateway]
