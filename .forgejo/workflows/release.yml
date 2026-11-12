@@ -14,7 +14,8 @@ jobs:
     runs-on: docker
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
-      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      RELEASES_REPO: ${{ vars.RELEASES_REPO || format('{0}-releases', github.repository) }}
       DOCKER_BUILDKIT: '1'
     steps:
       - name: checkout
@@ -48,7 +49,8 @@ jobs:
           sha256sum * > SHA256SUMS
       - name: publish
         run: |
-          api="${{ github.server_url }}/api/v1/repos/${{ github.repository }}"
+          [ -n "$RELEASE_TOKEN" ] || { echo "RELEASE_TOKEN secret is not set" >&2; exit 1; }
+          api="${{ github.server_url }}/api/v1/repos/$RELEASES_REPO"
           tag="$TAG"
           auth="Authorization: token $RELEASE_TOKEN"
           id=$(curl -sf -H "$auth" "$api/releases/tags/$tag" | jq -r .id || true)

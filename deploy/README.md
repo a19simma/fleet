@@ -23,13 +23,13 @@ Two files configure a box: a systemd unit for the daemon and a Claude Code manag
 
 ## Install from a release
 
-`deploy/box/install.sh` installs `fleetd` and the systemd-launcher files from the assets of a Forgejo release. The `release` workflow in `.forgejo/workflows/release.yml` builds them on every `vX.Y.Z` tag: `fleetd-<target>.tar.gz`, `fleet-cli-<target>.tar.gz` (musl, `x86_64` and `aarch64`), `fleet-deploy.tar.gz` (this directory), `install.sh` and `SHA256SUMS`. The script checks the sums, writes the units, sysusers and tmpfiles files, the polkit rule, the managed settings and `/etc/fleetd/config.toml` (`agent_launcher = "systemd"`), and enables `fleetd` without starting it. Enrolling the box writes its token and starts it.
+`deploy/box/install.sh` installs `fleetd` and the systemd-launcher files from the assets of a release in a public Forgejo repo, so a box downloads with no credentials. The source repo stays private. The `release` workflow in `.forgejo/workflows/release.yml` builds on every `vX.Y.Z` tag and uploads to `<source repo>-releases` (or the `RELEASES_REPO` variable): `fleetd-<target>.tar.gz`, `fleet-cli-<target>.tar.gz` (musl, `x86_64` and `aarch64`), `fleet-deploy.tar.gz` (this directory), `install.sh` and `SHA256SUMS`. The script checks the sums, writes the units, sysusers and tmpfiles files, the polkit rule, the managed settings and `/etc/fleetd/config.toml` (`agent_launcher = "systemd"`), and enables `fleetd` without starting it. Enrolling the box writes its token and starts it.
 
 ```sh
 curl -fsSL "$FORGEJO/$REPO/releases/download/$TAG/install.sh" | sudo sh -s -- --base-url "$FORGEJO" --repo "$REPO" --tag "$TAG"
 ```
 
-The workflow tries the `RELEASE_TOKEN` secret and falls back to the job token. Whether the job token may create releases is unverified on this instance: set `RELEASE_TOKEN` (an application token with `write:repository`) when the publish step fails. A failed publish reruns with the `tag` input of a manual dispatch.
+The releases repo must exist, be public, and hold one commit, because Forgejo creates the release tag on its default branch. The job token is scoped to the source repo, so the `RELEASE_TOKEN` secret (an application token with `write:repository` on the releases repo) is required. Pass the releases repo as `--repo` to `install.sh`. A failed publish reruns with the `tag` input of a manual dispatch, which builds the named tag and takes the workflow from the branch.
 
 ## Settings
 
