@@ -1,0 +1,12 @@
+[Unit]
+Description=Join the tailnet and refresh dotfiles on first boot of a swarm box
+After=network-online.target cloud-init.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/swarm-firstboot
+
+[Install]
+WantedBy=multi-user.target

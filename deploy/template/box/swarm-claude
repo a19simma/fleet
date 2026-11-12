@@ -1,0 +1,6 @@
+#!/bin/sh
+set -a
+. /etc/swarm/box.env
+. /etc/swarm/secrets.env
+set +a
+exec claude --dangerously-skip-permissions "$@"
