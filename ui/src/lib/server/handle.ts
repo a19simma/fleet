@@ -1,5 +1,6 @@
 import type { Handle } from '@sveltejs/kit/hooks';
 import { isProxied, proxyRequest } from './proxy.js';
+import type { Rpc } from './rpc.js';
 import { SESSION_COOKIE, type SessionClient } from './session.js';
 
 /** Header a client-side mutating fetch must carry. */
@@ -18,6 +19,7 @@ function isFormRequest(request: Request): boolean {
 export interface HandleDeps {
 	readonly sessions: SessionClient;
 	readonly webUpstream: URL;
+	readonly rpcFor: (sessionId: string) => Rpc;
 }
 
 /**
@@ -47,7 +49,13 @@ export function createHandle(deps: HandleDeps): Handle {
 			const lookup = await deps.sessions.getSession(sessionId);
 			event.locals.session =
 				lookup.kind === 'signed-in'
-					? { kind: 'signed-in', id: sessionId, user: lookup.user, csrfToken: lookup.csrfToken }
+					? {
+							kind: 'signed-in',
+							id: sessionId,
+							user: lookup.user,
+							csrfToken: lookup.csrfToken,
+							rpc: deps.rpcFor(sessionId)
+						}
 					: lookup;
 		}
 		const response = await resolve(event);

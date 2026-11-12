@@ -15,7 +15,8 @@ export default ts.config(
 			'@typescript-eslint/no-explicit-any': 'error',
 			'@typescript-eslint/no-non-null-assertion': 'error',
 			'@typescript-eslint/ban-ts-comment': ['error', { 'ts-expect-error': true, 'ts-ignore': true }],
-			'svelte/no-inline-styles': ['error', { allowTransitions: true }]
+			'svelte/no-inline-styles': ['error', { allowTransitions: false }],
+			'svelte/no-navigation-without-resolve': 'off'
 		},
 		linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'error' }
 	},
@@ -29,8 +30,4 @@ export default ts.config(
 			}
 		}
 	},
-	{
-		files: ['src/routes/spike/csp-style/+page.svelte'],
-		rules: { 'svelte/no-inline-styles': 'off' }
-	}
 );

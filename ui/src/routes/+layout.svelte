@@ -9,6 +9,4 @@
 	let { children }: Props = $props();
 </script>
 
-<main class="mx-auto max-w-3xl p-4">
-	{@render children()}
-</main>
+{@render children()}

@@ -2,6 +2,10 @@ import type { RequestEvent } from '@sveltejs/kit';
 import { describe, expect, it } from 'vitest';
 import { createHandle } from './handle.js';
 import type { SessionClient, SessionLookup } from './session.js';
+import { fakeRpc } from './testing.js';
+
+const rpc = fakeRpc({});
+const rpcFor = (): typeof rpc => rpc;
 
 function fakeSessions(result: SessionLookup, calls: string[]): SessionClient {
 	return {
@@ -29,7 +33,7 @@ const webUpstream = new URL('http://127.0.0.1:1');
 
 describe('createHandle', () => {
 	it('rejects a JSON POST without x-csrf-token', async () => {
-		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream });
+		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream, rpcFor });
 		let resolved = false;
 		const res = await handle({
 			event: event('/', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
@@ -43,7 +47,7 @@ describe('createHandle', () => {
 	});
 
 	it('lets a JSON POST with x-csrf-token through', async () => {
-		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream });
+		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream, rpcFor });
 		const res = await handle({
 			event: event('/', {
 				method: 'POST',
@@ -56,7 +60,7 @@ describe('createHandle', () => {
 	});
 
 	it('lets a form POST through without the header', async () => {
-		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream });
+		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, []), webUpstream, rpcFor });
 		const res = await handle({
 			event: event('/', {
 				method: 'POST',
@@ -73,19 +77,20 @@ describe('createHandle', () => {
 		const user = { userId: 1n, username: 'ada', isAdmin: false };
 		const handle = createHandle({
 			sessions: fakeSessions({ kind: 'signed-in', user, csrfToken: 'c' }, calls),
-			webUpstream
+			webUpstream,
+			rpcFor
 		});
 		const ev = event('/', {}, 'sid');
 		const res = await handle({ event: ev, resolve: html });
 		expect(calls).toEqual(['sid']);
-		expect(ev.locals.session).toEqual({ kind: 'signed-in', id: 'sid', user, csrfToken: 'c' });
+		expect(ev.locals.session).toEqual({ kind: 'signed-in', id: 'sid', user, csrfToken: 'c', rpc });
 		expect(res.headers.get('cache-control')).toBe('no-store');
 		expect(res.headers.has('set-cookie')).toBe(false);
 	});
 
 	it('skips the lookup without a cookie and leaves non-HTML cache headers alone', async () => {
 		const calls: string[] = [];
-		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, calls), webUpstream });
+		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }, calls), webUpstream, rpcFor });
 		const ev = event('/healthz');
 		const res = await handle({ event: ev, resolve: () => Promise.resolve(new Response('ok')) });
 		expect(calls).toEqual([]);

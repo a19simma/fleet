@@ -1,0 +1,10 @@
+<script lang="ts">
+	import { page } from '$app/state';
+	import ErrorState from '#lib/components/ErrorState.svelte';
+</script>
+
+<svelte:head><title>Error · fleet</title></svelte:head>
+
+<main id="app" tabindex="-1" class="p-4 lg:p-6">
+	<ErrorState status={page.status} retryHref={page.url.pathname} />
+</main>

@@ -10,25 +10,45 @@ const HOP_BY_HOP = new Set([
 	'host'
 ]);
 
-const PORTED_EXACT: ReadonlySet<string> = new Set(['/', '/healthz', '/readyz', '/spike/csp', '/spike/csp-style']);
+const PORTED_EXACT: ReadonlySet<string> = new Set([
+	'/',
+	'/healthz',
+	'/readyz',
+	'/login',
+	'/boxes',
+	'/jobs',
+	'/account',
+	'/tokens'
+]);
 
-const PORTED_PREFIXES: readonly string[] = ['/_app/', '/@', '/node_modules/', '/src/'];
+const PORTED_PREFIXES: readonly string[] = ['/_app/', '/jobs/', '/@', '/node_modules/', '/src/'];
 
-const ALWAYS_PROXIED_PREFIXES: readonly string[] = ['/passkey/'];
+const ALWAYS_PROXIED_PREFIXES: readonly string[] = ['/passkey/', '/jobs/new/'];
 
-const ALWAYS_PROXIED_EXACT: ReadonlySet<string> = new Set(['/static/passkey.js']);
+const ALWAYS_PROXIED_EXACT: ReadonlySet<string> = new Set(['/static/passkey.js', '/jobs/new']);
+
+const DATA_SUFFIXES: readonly string[] = ['/__data.json', '/__route.js'];
+
+function routePath(pathname: string): string {
+	for (const suffix of DATA_SUFFIXES) {
+		if (pathname.endsWith(suffix)) return pathname.slice(0, -suffix.length) || '/';
+	}
+	return pathname;
+}
 
 /**
  * True when `pathname` belongs to fleet-server's web router.
  *
- * Passkey ceremonies always go to Rust. Every path SvelteKit has not ported
- * yet goes there too, so the two apps share one origin during migration.
+ * Passkey ceremonies and job submission always go to Rust. Every path
+ * SvelteKit has not ported yet goes there too, so the two apps share one
+ * origin during migration. A SvelteKit data request counts as its page.
  */
 export function isProxied(pathname: string): boolean {
-	if (ALWAYS_PROXIED_EXACT.has(pathname)) return true;
-	if (ALWAYS_PROXIED_PREFIXES.some((p) => pathname.startsWith(p))) return true;
-	if (PORTED_EXACT.has(pathname)) return false;
-	return !PORTED_PREFIXES.some((p) => pathname.startsWith(p));
+	const path = routePath(pathname);
+	if (ALWAYS_PROXIED_EXACT.has(path)) return true;
+	if (ALWAYS_PROXIED_PREFIXES.some((p) => path.startsWith(p))) return true;
+	if (PORTED_EXACT.has(path)) return false;
+	return !PORTED_PREFIXES.some((p) => path.startsWith(p));
 }
 
 function copyHeaders(source: Headers): Headers {
