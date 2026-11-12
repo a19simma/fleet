@@ -1,8 +1,10 @@
 # Web UI rewrite: stack options
 
-Status: design for decision. Draft ADR: `docs/adr/0072-web-ui-stack.md`. No code is written.
+Status: design for decision, revised after the user answered decision 1. Draft ADR: `docs/adr/0072-web-ui-stack.md`. No code is written.
 
-The user wants the Topcoat UI replaced by a SvelteKit frontend or by a BFF with a Rust backend. This document compares four options, lists what the codebase forces on each, and recommends one.
+The user wants the Topcoat UI replaced by a SvelteKit frontend or by a BFF with a Rust backend. This document compares five options, lists what the codebase forces on each, and recommends one.
+
+**Answered by the user:** the driver is the JavaScript ecosystem, the Node runtime cost is accepted, and server rendering is required. D is the baseline only. E leads unless a hard blocker appears. E is defined below as the reading of the user's label. The message that named it arrived cut off, so confirm the definition.
 
 ## Facts that constrain every option
 
@@ -48,15 +50,29 @@ Unverified: whether Svelte transitions under `style-src 'self'` need a hash (the
 
 Unverified: ETag and Last-Modified behaviour of `ServeDir`; `include_dir`; `ts-proto`; `openapi-typescript`; any maintainer statement on hand-rolled sessions. The `connectrpc`, `tonic-rest` and `rest_over_grpc` lines come from search snippets.
 
-## What the research changes
+## Further research (SvelteKit SSR on Node)
 
-1. **Session and CSRF stay in Rust under every SvelteKit option that is not B.** Fleet's session table, cookie and CSRF token already exist. Option B would split them across a Node process.
-2. **The CSP rule needs a decision.** A SvelteKit static build emits an inline bootstrap script. Three ways out: relax `script-src` with the build's hash (the Rust server reads the hash from the build output and writes it into the header), post-process `index.html` to move the bootstrap into a file, or accept a meta-tag CSP. The first keeps the header single and strict. Inference, not part of the design: the Rust server can compute the sha256 of each inline script at startup from the embedded `index.html`, so the header never goes stale.
-3. **gRPC-web does not remove the API work.** Pages need page-shaped reads (boxes, jobs filters, tokens, work graph) that no RPC offers. A gRPC-web layer would also let a cookie session reach all 113 RPCs and force a classification of each under cookie auth.
+Source labels: source code, official docs, maintainer, blog. Items marked unverified were not run.
 
-## Options
+- **Nonce.** One 16-byte random value per request. Quote: `const array = new Uint8Array(16); function generate_nonce() { crypto.getRandomValues(array); return base64_encode(array); }` [source code](https://raw.githubusercontent.com/sveltejs/kit/main/packages/kit/src/runtime/server/page/csp.js). It lands on the bootstrap script and on inline `<style>` elements: `csp.script_needs_nonce ? ` nonce="${csp.nonce}"` : ''` [source code](https://raw.githubusercontent.com/sveltejs/kit/main/packages/kit/src/runtime/server/page/render.js). SvelteKit appends the nonce source to the `script-src` you configure, so `script-src 'self'` plus a nonce works for scripts. Not run end to end, unverified.
+- **Prerender.** Quote: "Using nonces with prerendered pages is insecure and therefore forbidden." [official docs](https://svelte.dev/docs/kit/configuration). Under SSR nothing is prerendered, so nonce mode applies.
+- **`style=` attributes.** Nonces apply to elements only. An open issue says SvelteKit wrongly adds nonces to `style-src-attr`. [maintainer repo issue #15220](https://github.com/sveltejs/kit/issues/15220). Markup must carry no `style=` attribute under `style-src 'self'`.
+- **Transitions.** Whether Svelte 5 transitions inject a `<style>` element or use the Web Animations API is unverified. `style:` directives write through the CSSOM, which CSP does not block (reasoning only, unverified). Gate: a Chromium and Firefox test with violation reporting.
+- **Dev mode.** SvelteKit strips nonces and hashes and adds `unsafe-inline` in dev, so CSP behaviour must be judged on a production build. [source code, search result](https://github.com/sveltejs/kit/issues/9368)
+- **Caching.** No SvelteKit rule found. A cached HTML response replays an old nonce, so Node must send `Cache-Control: no-store` on HTML. Inference, not part of the design.
+- **Cookie defaults.** `httpOnly: true, path: '/', sameSite: 'lax', secure: !__SVELTEKIT_DEV__ && !(url.hostname === 'localhost' && url.protocol === 'http:')` [source code](https://raw.githubusercontent.com/sveltejs/kit/main/packages/kit/src/runtime/server/cookie.js). `__Host-` handling is left to the browser. No SvelteKit confirmation found, unverified: test it in a real browser.
+- **`event.fetch`.** Cookies forward to same-origin and subdomain URLs only. For anything else set the header in `handleFetch`. [official docs](https://svelte.dev/docs/kit/hooks)
+- **Built-in CSRF.** `csrf.js` checks POST, PUT, PATCH and DELETE with a form content type or no content type, when the request origin differs from the app origin. `application/json` is outside the check. [source code](https://raw.githubusercontent.com/sveltejs/kit/main/packages/kit/src/runtime/server/csrf.js) Form actions are covered. JSON `fetch` calls are not. `checkOrigin` is removed in SvelteKit 3 in favour of `csrf.trustedOrigins`. [official docs](https://svelte.dev/docs/kit/migrating-to-sveltekit-3)
+- **Behind a proxy.** Set `ORIGIN`, or `PROTOCOL_HEADER` and `HOST_HEADER`, only when a proxy you control sets them. [official docs](https://svelte.dev/docs/kit/adapter-node)
+- **Docker.** adapter-node needs the build output, `package.json` and production `node_modules`. SvelteKit 3 needs Node 22.17 or newer. The distroless project's own example builds on `node:22` and runs on `gcr.io/distroless/nodejs22-debian13`. [source code](https://github.com/GoogleContainerTools/distroless/blob/main/examples/nodejs/Dockerfile) Distroless has no shell, so it cannot host a supervisor. Docker recommends one service per container. [official docs](https://docs.docker.com/engine/containers/multi-service_container/) Unverified: that the distroless tag ships Node 22.17 or newer, and the runtime image size.
+- **Forgejo release.** `actions/forgejo-release` uploads every file in `release-dir`. [official docs, search summary](https://code.forgejo.org/actions/forgejo-release) No source found for a Node plus Rust release convention.
+- **Reaching tonic from Node.** `connectrpc` 0.9.1 is a replacement server and no part of option E. A Node client for the existing tonic server (grpc-js, or a Connect-ES gRPC transport over HTTP/2) was not researched. Unverified, and the first spike under E.
 
-### A: SvelteKit SPA served by the Rust server, JSON API from Rust
+Earlier findings on `tonic-web`, `connectrpc`, `rust-embed`, OWASP CSRF and `ts-rs` stand as written in the previous revision (`git show 65fc006:docs/design/ui-rewrite.md`).
+
+## Options A to D (earlier revision, kept for the record)
+
+#### A: SvelteKit SPA served by the Rust server, JSON API from Rust
 
 - **Auth and session.** The SPA calls `GET /api/session`, which returns the user and the CSRF token. It sends `x-csrf-token` on every non-GET. A 401 sends the browser to the login page. The passkey JSON routes stay.
 - **CSP.** Header carries the bootstrap hash. Hashes come from the embedded `index.html`. `style-src 'self'` stays if the style checks pass in a browser test.
@@ -68,7 +84,7 @@ Unverified: ETag and Last-Modified behaviour of `ServeDir`; `include_dir`; `ts-p
 - **Effort.** High. The API surface is the larger half.
 - **Wave C.** Store queries, `Status`, ADR 0070 and 0071 and the `DESIGN.md` tokens survive. Topcoat render code dies.
 
-### B: SvelteKit with a Node server as BFF in front of the Rust API
+#### B: SvelteKit with a Node server as BFF in front of the Rust API
 
 - **Auth and session.** Node would own the cookie. It then needs a credential for the Rust API: a service token that acts for a user, or a forwarded cookie. The first is a new impersonation path that the own-only rules must not allow. The second splits the session across two processes.
 - **CSP.** SSR can use nonces, but two servers now emit security headers.
@@ -78,15 +94,15 @@ Unverified: ETag and Last-Modified behaviour of `ServeDir`; `include_dir`; `ts-p
 - **Own-only rules.** Enforcement stays in Rust only if Node forwards the user identity unchanged. Any Node-side shortcut weakens it.
 - **Effort.** Highest.
 - **Wave C.** As A.
-- **Recommendation.** Reject. SSR buys nothing for a login-gated operator console, and it doubles the trusted surface.
+- **Recommendation.** Superseded: the user requires SSR. Option E keeps B's SSR and removes its session split.
 
-### C: Rust BFF (axum) owning session and CSRF, serving a SvelteKit static build
+#### C: Rust BFF (axum) owning session and CSRF, serving a SvelteKit static build
 
 - In this repo the Rust server already is the session owner and the process that serves static assets. C then equals A. C differs only if the BFF is a separate Rust process in front of the server. That adds a hop, a second deploy and a second origin policy, and gains nothing, since the Store is in process today.
 - **Variant C2: Connect RPC for the API.** Replace tonic with `connectrpc` and get JSON over the existing proto. This is pre-1.0, replaces the transport under all 113 RPCs and every box and CLI client, and still lacks the page-shaped reads. Reject for now.
 - **Recommendation.** Fold C into A. Record the Connect variant as considered and rejected.
 
-### D: Keep Topcoat and finish the redesign (baseline)
+#### D: Keep Topcoat and finish the redesign (baseline)
 
 - **Auth, CSP, build, tests.** Unchanged. Everything in ADR 0041, 0042, 0051, 0062 and 0070 holds.
 - **Accessibility.** Server HTML, works without JS.
@@ -95,40 +111,142 @@ Unverified: ETag and Last-Modified behaviour of `ServeDir`; `include_dir`; `ts-p
 - **Cost.** Topcoat is pre-1.0 and pinned at `=0.11.0`. Class names must be literal strings. The assets pipeline is `include_str!`. ADR 0041 already names axum with maud as the fallback if Topcoat fails.
 - **Wave C.** Merge.
 
-### Comparison
 
-| | A (with C) | B | D |
+## Option E (lead): SvelteKit SSR on Node, Rust owns identity and data
+
+E is B with the session kept in Rust. Node renders pages and calls the Rust server over gRPC. Rust keeps passkeys, sessions, CSRF tokens and every own-only check.
+
+### Topology
+
+- Node (adapter-node) is the public origin. It forwards `/passkey/*` and the device and setup routes to the Rust web port unchanged, including `Set-Cookie`, so the cookie is still created by Rust. The WebAuthn origin and `rp_id` are the Node-facing public origin.
+- During migration, Node also proxies any path it has not yet implemented to the Rust Topcoat router. That gives a strangler with one origin. Unverified: streaming and `Set-Cookie` pass-through of a proxy written in `hooks.server`.
+- Node calls the Rust gRPC port over the internal network. gRPC and the Topcoat pages stay on their current port.
+
+### Identity bridge
+
+Today `BearerAuth` resolves `authorization: Bearer` to `Caller { user_id, is_admin }` per request with no cache. It never reads the cookie. E adds one arm.
+
+1. The browser sends `__Host-fleet_session` to Node.
+2. In `handle`, Node calls the new `FleetSession.GetSession` with the cookie value in gRPC metadata `x-fleet-session`. Rust joins `web_sessions` and `users`, checks idle and absolute expiry, and returns the user, `is_admin` and the CSRF token. Node keeps that in `event.locals` for the request only and stores nothing.
+3. For each later RPC, Node forwards `x-fleet-session`. For every non-read RPC it also forwards `x-fleet-csrf`, taken from the form or the `x-csrf-token` header the browser sent. `BearerAuth` gains a session arm that resolves the same `Caller` and compares the CSRF token with `constant_time_eq`. It reads `is_admin` per request, as the token path does.
+4. The session arm reaches only the client-scope services. It never reaches `FleetIngest` or `FleetWorker`, and it is never a `BoxCaller`.
+5. Every handler stays unchanged. Own-only scoping lives where it lives today (ADR 0071, 0015, 0052).
+
+Why this shape: Node holds no credential that can act as an arbitrary user, so a Node compromise yields only sessions it can already see in requests. The rejected alternative is a service credential plus a trusted `x-user` header, which makes Node an impersonation oracle and puts every own-only rule behind Node's honesty.
+
+Consequences and risks:
+- The session id becomes a bearer secret on the gRPC path. It must never be logged by Node or by `fleet-server` (extend the redactor) and must travel only on the internal network.
+- `FleetEdit.DecideEdit`, `FleetEnvironments` and `FleetBoxTokens` demand a user caller today. A session names a person, so inference, not part of the design: they accept the session arm. This changes ADR-0066, ADR-0067 and ADR-0069 wording, so it is decision 8.
+- The admin services accept only an API token whose user is admin. Whether a session arm may reach them is decision 8.
+- A security review of the new arm is required before merge.
+
+### Cookie and CSRF
+
+- Rust creates and clears the cookie, so the existing `__Host-` attributes (`Secure; HttpOnly; SameSite=Strict`) stay. Node never sets it with `cookies.set` and does not need the SvelteKit default `lax`.
+- All mutations go through SvelteKit form actions. SvelteKit's origin check covers them. Any client-side `fetch` that mutates sends `x-csrf-token`, and Node's `handle` hook rejects a mutating request without it, because the built-in check skips `application/json`.
+- Rust remains the authority. It verifies the CSRF token in the session arm on every non-read RPC, so a bug in Node's checks cannot open a hole.
+- `ORIGIN` is set explicitly. Forwarded headers are trusted only from the front proxy.
+
+### CSP with SSR nonces
+
+- The header is built in `hooks.server` with `kit.csp.mode: 'nonce'`. Target: `default-src 'self'; script-src 'self' 'nonce-…'; style-src 'self' 'nonce-…'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. Header delivery keeps `frame-ancestors`, which a `<meta>` tag would drop.
+- Every HTML response is `no-store`.
+- No inline `style=` attributes in markup, including from daisyUI components and Svelte `style:` string attributes. A browser test with violation reporting fails the build on any CSP violation.
+- The unit test that forbids `'unsafe-inline'` and `'unsafe-eval'` moves to the Node codebase.
+- `'unsafe-inline'` cannot be added as a fallback. Browsers ignore it once a nonce is present, and SvelteKit adds it in dev only.
+- Hard-blocker check: none found. The open risk is Svelte transitions. If a transition injects an unnonced `<style>`, drop transitions or accept `style-src-elem` hashes for them. That is decision 4.
+
+### Build and release
+
+- New `Dockerfile.fleet-ui`: `node:22` build stage, a `prod-deps` stage with `npm ci --omit=dev --ignore-scripts`, runtime `gcr.io/distroless/nodejs22-debian13:nonroot`, `CMD ["build/index.js"]`. Unbuilt sketch from the researcher, unverified.
+- `image.yml` gains a second image job family for `fleet-ui` with the same tag scheme as `fleet-server`. Two images, two containers, one front. Rejected: Node and the Rust binary in one image, because distroless has no shell for a supervisor and Docker recommends one service per container.
+- `Dockerfile.fleet-server` is unchanged. No Node enters the Rust build, and `cargo build` needs no Node.
+- `release.yml` is unchanged. It ships box tarballs and `install.sh`, and the server already ships as an image only.
+- `mise run css:check` and the committed `ui.css` stay while Topcoat pages exist, and go when the last one does. The Svelte build owns its own CSS.
+- CI gains a Node job: lint, `svelte-check`, Vitest, build, Playwright against a real server and database.
+
+### Tests
+
+- Rust: each new RPC gets handler tests with `#[sqlx::test]` and an entry in `CLASSIFIED` in `tests/owner_reads.rs`. The session arm gets tests for expiry, idle timeout, revoked session, wrong CSRF, missing CSRF on a write, an absent CSRF on a read, the box scope refusal and the hostile-input table for the two metadata headers.
+- Node: Vitest for load functions and actions against a fake gRPC client. Playwright with a CDP virtual authenticator for passkey login, with an axe check and a CSP-violation listener.
+- The 308 page tests keep running against the Topcoat pages until each page migrates. A page's tests then become RPC tests (same owner scenarios, JSON-free) plus one Playwright smoke test. HTML assertions are deleted with the page.
+
+### Accessibility
+
+SSR returns real HTML, so reads and forms work with scripts disabled. `use:enhance` adds JS enhancement. This is the property that A lost.
+
+### Own-only rules
+
+Unchanged in Rust. Node never filters rows. A Svelte page that shows more than the RPC returned is impossible by construction. Svelte never uses `{@html}`, and the server keeps sanitising text (ADR 0063).
+
+### Effort
+
+Highest of the five by line count, but the largest cost is the new RPCs and the auth arm, which are Rust work the other options also need in some form.
+
+### Wave C
+
+Store read models, `Status`, `DESIGN.md` tokens and ADRs 0070 and 0071 stay. Topcoat render code and `ui-c1` to `ui-c4` and `ui-d1` render edits are dropped.
+
+## New RPC list
+
+Existing coverage is from `fleet.proto` at this commit. "Verify" means the researcher's page map and the proto disagree or I did not read the handler.
+
+| Need | RPC | Status | Class |
 |---|---|---|---|
-| Session owner | Rust, unchanged | Node plus Rust | Rust, unchanged |
-| CSP | Hash in header, needs a build-output reader | Nonces plus a second header source | Unchanged, strict |
-| Artifacts | One binary, one image | Two artifacts, Node runtime | Unchanged |
-| New API surface | Yes, large | Yes, large | None |
-| No-JS | Lost | Kept for reads and forms | Kept |
-| Page tests | Rework, count grows | Rework plus contract tests | Keep |
-| Own-only risk | New classification table | Identity forwarding | None |
-| Effort | High | Highest | Lowest |
-| Wave C | Store and tokens kept, render dropped | Same | Merged |
+| Resolve cookie to user, admin flag, CSRF | `FleetSession.GetSession` | new | session |
+| Sign out (revoke this session) | `FleetSession.EndSession` | new | session |
+| Boxes page (own Boxes plus own token-only names, ADR 0071) | `FleetBoxes.ListBoxesPage` over `list_boxes_page` | new, read model exists | scoped |
+| Jobs page with filters, archive tab | `FleetJobs.ListJobsPage` over `list_jobs_page` | new, read model exists | scoped |
+| Job detail with summary | `FleetJobs.GetJob` | verify whether it returns the summary of `get_job_with_summary_for` | scoped |
+| Transcript, timing, shell log | `ReadTranscript`, `GetJobTiming`, `StreamShellLog` | exist | scoped |
+| API tokens: list, create, revoke | `FleetAccount.ListApiTokens`, `CreateApiToken`, `RevokeApiToken` | new | scoped to caller |
+| Passkeys: list, delete | `FleetAccount.ListPasskeys`, `DeletePasskey` | new | scoped to caller |
+| Device code | `FleetAccount.CreateDeviceCode` | new | scoped to caller |
+| Passkey ceremonies (login, setup, enroll, add) | none, stay HTTP routes proxied through Node | stay | public or session |
+| Box tokens | `IssueBoxToken`, `ListBoxTokens`, `RevokeBoxToken` | exist (the earlier page map listed no list RPC; the proto has `ListBoxTokens`) | scoped |
+| Profile detail and selection | `FleetProfiles.GetProfile`, `ListProfiles`; selection | verify whether a selection RPC is needed | global |
+| Catalog detail | `FleetCatalog.GetCatalogItem` | verify against `ListCatalog` | global |
+| Capabilities | `ListCapabilities`, `GrantCapability`, `RevokeCapability` | exist | admin |
+| Work project, items, graph, locks, defers | `FleetWork` (20 RPCs) | verify that graph and lock views need no new RPC | scoped |
+| Retro, pitfalls, edits | `FleetRetro`, `FleetEdit` | exist | scoped |
+| Environments | `FleetEnvironments` (12 RPCs) | exist | scoped |
+| Repos, remotes, credentials | `FleetRepos`, `FleetHosts`, `FleetCredentials` | exist | scoped or admin |
+| Submit job form | `SubmitJob` | exists | scoped |
+
+Each new RPC needs a `CLASSIFIED` entry in `tests/owner_reads.rs`, a row in the ADR-0042 table and an owner-scope test with an out-of-scope read that returns one fixed `NOT_FOUND`.
+
+## Options compared
+
+| | A (SPA, JSON API) | B (Node BFF, session split) | D (keep Topcoat) | E (SSR Node, Rust identity) |
+|---|---|---|---|---|
+| Fits the user's drivers | No SSR | Yes | No JS ecosystem | Yes |
+| Session owner | Rust | Node plus Rust | Rust | Rust, bridged by metadata |
+| CSP | Bootstrap hash in header | Nonces | Unchanged | Nonce in header, no-store |
+| Artifacts | One binary | Two | Unchanged | Two images, server unchanged |
+| New Rust work | JSON API | API plus impersonation | None | New RPCs plus session auth arm |
+| No-JS | Lost | Kept | Kept | Kept |
+| Own-only risk | Classification table | Identity forwarding | None | Auth arm needs security review |
+| Effort | High | Highest | Lowest | Highest, mostly Rust RPCs |
+| Wave C | Store kept | Same | Merged | Store kept |
+
+C stays folded into A. The Connect RPC variant is still rejected.
 
 ## Recommendation
 
-If the driver is client-side interactivity (live job tail, filtering, rich tables), choose A, with C folded in, and migrate page by page behind the existing dispatcher. Keep Topcoat routes alive until each page has an API test and a Playwright smoke test.
+Choose E. The user's answer removes the case for A (no SSR) and D (no JS ecosystem). E beats B because the session and every own-only check stay in Rust. No hard blocker appeared. Three gates remain before building: the Node gRPC client spike, the browser CSP test on a production build, and the security review of the session arm.
 
-If the driver is only the Topcoat pre-1.0 risk, choose D now and use the ADR 0041 fallback (axum with maud) when needed. That costs far less than any SvelteKit option.
+## Plan if E is chosen
 
-Reject B. Both options need the user's answer to decision 1 below before work starts.
-
-## Plan if A is chosen
-
-1. Accept the ADR with the amendments to 0041, 0051, 0062 section 3, 0070 and 0042.
-2. Add an `/api` router behind `Dispatch`. It resolves the cookie to the same `Caller` as gRPC, checks CSRF and Origin, calls Store methods, and has a route classification test.
-3. Return `Status` as a closed enum so the seven-status vocabulary has one source.
-4. Scaffold `ui/` with SvelteKit, adapter-static and SPA fallback, Tailwind 4, daisyUI and the `DESIGN.md` tokens. Add the embed route, the hash CSP and a cache split: `immutable` for hashed assets, `no-store` for `index.html` and `/api`.
-5. Port Login and the shell, then Boxes and Jobs, then Setup pages, then Access and Work.
-6. Add the Node stage to `Dockerfile.fleet-server`, a UI build and Playwright job to CI, and remove Topcoat, `passkey.js` and the `css:check` task last.
+1. Accept the ADR. Amend 0041, 0042, 0051, 0062 section 3, 0066, 0067, 0069 and 0070.
+2. Spike: a Node client calls `ListJobs` on the tonic server with a bearer token.
+3. Add the session arm to `BearerAuth`, `FleetSession` and its tests, then run the five review agents on it.
+4. Scaffold `ui/` with SvelteKit 3, adapter-node, nonce CSP and the front proxy for `/passkey/*` and unmigrated paths. Add the CSP violation test.
+5. Add the read-model RPCs, then port Login and the shell, Boxes, Jobs, then Setup, Access and Work.
+6. Add `Dockerfile.fleet-ui`, the image job and the Node CI job. Remove Topcoat, `passkey.js` and `css:check` last.
 
 ## Stopped wave C worktrees
 
-Read `ui-c1` to `ui-c4` and `ui-d1` for intent only. Under D, merge them after review. Under A, discard the render code and port the intent (tokens, `/boxes`, restyled pages, jobs list) into Svelte components.
+Read `ui-c1` to `ui-c4` and `ui-d1` for intent only. Under E, discard the render code and port the intent into Svelte components. Under D, merge after review.
 
 ## Open decisions
 
