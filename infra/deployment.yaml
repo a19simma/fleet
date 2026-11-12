@@ -34,11 +34,15 @@ spec:
           ports:
             - name: grpc
               containerPort: 7070
+            - name: internal
+              containerPort: 7071
             - name: health
               containerPort: 7072
           env:
             - name: FLEET_LISTEN
               value: "0.0.0.0:7070"
+            - name: FLEET_INTERNAL_LISTEN
+              value: "0.0.0.0:7071"
             - name: FLEET_HEALTH_LISTEN
               value: "0.0.0.0:7072"
             - name: FLEET_DATABASE_URL

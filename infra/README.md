@@ -5,7 +5,7 @@ Kubernetes manifests for fleet-server. An Argo CD Application in the cluster ope
 ## Contents
 
 - `deployment.yaml`: the fleet-server Deployment in namespace `fleet-server`.
-- `service.yaml`: a ClusterIP Service for the gRPC port (7070) and the health port (7072).
+- `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session, called only by fleet-ui) and the health port (7072).
 - `deployment-ui.yaml`: the fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
 - `service-ui.yaml`: a ClusterIP Service `fleet-ui` on port 3000, named `http`.
 - `kustomization.yaml`: lists the manifests and pins the images `harbor.simonmalm.com/fleet/fleet-server` and `harbor.simonmalm.com/fleet/fleet-ui` to tag 0.4.0. That tag is a baseline floor. Both images carry the same version on every release tag.
@@ -113,7 +113,7 @@ The deploy contract is in [docs/design/ui-rewrite.md](../docs/design/ui-rewrite.
 | `ORIGIN` | `https://fleet.simonmalm.com` |
 | `PORT` | `3000` |
 | `HOST` | `0.0.0.0` |
-| `FLEET_GRPC_URL` | `http://fleet-server:7070` |
+| `FLEET_GRPC_URL` | `http://fleet-server:7071` |
 | `FLEET_WEB_URL` | `http://fleet-server:7070` |
 | `PROTOCOL_HEADER` | `x-forwarded-proto` |
 | `ADDRESS_HEADER` | `x-forwarded-for` |

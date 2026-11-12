@@ -41,7 +41,7 @@ spec:
             - name: HOST
               value: "0.0.0.0"
             - name: FLEET_GRPC_URL
-              value: http://fleet-server:7070
+              value: http://fleet-server:7071
             - name: FLEET_WEB_URL
               value: http://fleet-server:7070
             - name: PROTOCOL_HEADER
