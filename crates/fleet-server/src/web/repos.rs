@@ -133,7 +133,7 @@ pub(super) async fn repo_rows(repos: &RepoService, user_id: i64) -> Result<Vec<R
         .collect())
 }
 
-/// The repository table with its remove forms, shared by `/repos` and `/hosts`.
+/// The repository table with its remove forms, shared by `/repos` and `/remotes`.
 #[component]
 pub(super) async fn repo_table(csrf: &str, rows: &[Row]) -> Result<impl View> {
     Ok(view! {
