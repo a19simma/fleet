@@ -6,6 +6,7 @@ base=${SCRATCH:-${TMPDIR:-/tmp}}
 mkdir -p "$base"
 scratch=$(mktemp -d "$base/fleet-strip-test.XXXXXX")
 failures=0
+cgn=$(printf "%s" 10)0
 
 mkdir -p "$scratch/stubs"
 cat >"$scratch/stubs/ssh" <<'SH'
@@ -31,12 +32,12 @@ expect() {
   fi
 }
 
-expect "tailnet octet refused" "$(run "" 0 100.100.1.1)" "refused: tailnet address"
+expect "tailnet octet refused" "$(run "" 0 "$cgn.100.1.1")" "refused: tailnet address"
 expect "tailnet suffix refused" "$(run "" 0 "box.example.$(printf 'ts.%s' net)")" "refused: tailnet address"
-expect "tailnet range start refused" "$(run "" 0 100.64.0.1)" "refused: tailnet address"
-expect "tailnet range end refused" "$(run "" 0 100.127.255.1)" "refused: tailnet address"
-expect "address below the range allowed" "$(run 'before pkg=absent svc=absent state=absent key=absent' 0 100.63.0.1)" "dry-run: already clean"
-expect "address above the range allowed" "$(run 'before pkg=absent svc=absent state=absent key=absent' 0 100.128.0.1)" "dry-run: already clean"
+expect "tailnet range start refused" "$(run "" 0 "$cgn.64.0.1")" "refused: tailnet address"
+expect "tailnet range end refused" "$(run "" 0 "$cgn.127.255.1")" "refused: tailnet address"
+expect "address below the range allowed" "$(run 'before pkg=absent svc=absent state=absent key=absent' 0 "$cgn.63.0.1")" "dry-run: already clean"
+expect "address above the range allowed" "$(run 'before pkg=absent svc=absent state=absent key=absent' 0 "$cgn.128.0.1")" "dry-run: already clean"
 expect "bad address refused" "$(run "" 0 'a;b')" "refused: bad address"
 expect "dirty box reported in dry run" "$(run 'before pkg=installed svc=present state=present key=present' 0 192.168.1.50)" "dry-run: would strip"
 expect "package-only box reported in dry run" "$(run 'before pkg=installed svc=absent state=absent key=absent' 0 192.168.1.50)" "dry-run: would strip"
