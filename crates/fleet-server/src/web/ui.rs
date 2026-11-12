@@ -14,6 +14,8 @@
     )
 )]
 
+use std::fmt::Write as _;
+
 use fleet_core::Redactor;
 use fleet_core::text::{Cap, is_hostile, sanitise_text};
 use topcoat::view::{Formatter, HtmlContext};
@@ -112,6 +114,31 @@ pub(super) fn secret_block(value: &str) -> String {
         "<div class=\"secret-block\"><pre class=\"font-mono\">{}</pre><p>This value is shown once.</p></div>",
         escape(&stripped, HtmlContext::Text),
     )
+}
+
+/// A tab strip of local links. The tab whose label equals `active` gets `aria-current="page"`.
+///
+/// Only the first tab with that label is marked. A tab whose `href` is not a local path is
+/// dropped.
+pub(super) fn tabs(active: &str, items: &[(&str, &str)]) -> String {
+    let mut marked = false;
+    let mut links = String::new();
+    for (label, href) in items.iter().filter(|(_, href)| local_path(href)) {
+        let current = !marked && *label == active;
+        marked |= current;
+        let aria = if current {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            links,
+            "<a href=\"{}\"{aria}>{}</a>",
+            attr(href),
+            text(label)
+        );
+    }
+    format!("<nav class=\"tab-strip\" aria-label=\"Sections\">{links}</nav>")
 }
 
 /// A timestamp: `datetime` and `title` carry the ISO value, the body the relative text.
@@ -283,6 +310,37 @@ mod tests {
         assert!(html.contains("datetime=\"a&amp;&quot;'x\""), "{html}");
         let html = time_cell(Some("x\" onclick=\"y"), "r");
         assert!(!html.contains("\" onclick"), "{html}");
+    }
+
+    #[test]
+    fn tabs_mark_one_active_tab_and_escape_labels() {
+        let items = [(HOSTILE, "/a"), ("Two", "/b?x=\"&y=1"), ("Two", "/c")];
+        let html = tabs("Two", &items);
+        assert_inert(&html);
+        assert!(html.starts_with("<nav class=\"tab-strip\""), "{html}");
+        assert_eq!(html.matches("aria-current=\"page\"").count(), 1, "{html}");
+        assert!(
+            html.contains("<a href=\"/b?x=&quot;&amp;y=1\" aria-current=\"page\">Two</a>"),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"/c\">Two</a>"), "{html}");
+        assert_eq!(html.matches("<a ").count(), 3, "{html}");
+    }
+
+    #[test]
+    fn tabs_with_no_matching_label_mark_none() {
+        let html = tabs("Missing", &[("One", "/a")]);
+        assert!(!html.contains("aria-current"), "{html}");
+        assert!(html.contains("<a href=\"/a\">One</a>"), "{html}");
+    }
+
+    #[test]
+    fn tabs_drop_a_href_that_is_not_a_local_path() {
+        for href in ["javascript:alert(1)", "//evil.example", "", "/a b", "/a\\b"] {
+            let html = tabs("One", &[("One", href), ("Two", "/ok")]);
+            assert_eq!(html.matches("<a ").count(), 1, "{href:?} gave {html}");
+            assert!(!html.contains("aria-current"), "{html}");
+        }
     }
 
     #[test]

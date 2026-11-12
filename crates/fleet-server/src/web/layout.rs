@@ -10,7 +10,7 @@ use topcoat::{
     view::{Child, View, component, view},
 };
 
-use super::pages::{NAV_SCRIPT_PATH, STYLE_PATH, auth, current, fail};
+use super::pages::{STYLE_PATH, auth, current, fail};
 
 /// The sidebar entry a page marks as current.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,6 @@ pub(super) enum Nav {
     Jobs,
     Profiles,
     Tokens,
-    BoxTokens,
     Credentials,
     Environments,
     Remotes,
@@ -29,20 +28,33 @@ pub(super) enum Nav {
     Account,
 }
 
-const NAV_ITEMS: [(Nav, &str, &str); 12] = [
-    (Nav::Jobs, "/jobs", "Jobs"),
-    (Nav::Profiles, "/profiles", "Profiles"),
-    (Nav::Tokens, "/tokens", "Tokens"),
-    (Nav::BoxTokens, "/box-tokens", "Box tokens"),
-    (Nav::Credentials, "/credentials", "Credentials"),
-    (Nav::Environments, "/environments", "Environments"),
-    (Nav::Remotes, "/remotes", "Remotes"),
-    (Nav::Repos, "/repos", "Repositories"),
-    (Nav::Work, "/work", "Work"),
-    (Nav::Pitfalls, "/pitfalls", "Pitfalls"),
-    (Nav::Catalog, "/catalog", "Catalog"),
-    (Nav::Account, "/account", "Account"),
-];
+/// A sidebar group: its label and its entries as variant, path and link text.
+type Group = (&'static str, &'static [(Nav, &'static str, &'static str)]);
+
+const RUN: Group = (
+    "Run",
+    &[
+        (Nav::Jobs, "/jobs", "Jobs"),
+        (Nav::Work, "/work", "Work"),
+        (Nav::Pitfalls, "/pitfalls", "Pitfalls"),
+    ],
+);
+
+const SETUP: Group = (
+    "Setup",
+    &[
+        (Nav::Profiles, "/profiles", "Profiles"),
+        (Nav::Environments, "/environments", "Environments"),
+        (Nav::Repos, "/repos", "Repositories"),
+        (Nav::Remotes, "/remotes", "Remotes"),
+        (Nav::Credentials, "/credentials", "Credentials"),
+        (Nav::Catalog, "/catalog", "Catalog"),
+    ],
+);
+
+const ACCESS: Group = ("Access", &[(Nav::Tokens, "/tokens", "Tokens")]);
+
+const GROUPS: [Group; 3] = [RUN, SETUP, ACCESS];
 
 /// Whether the viewer is an admin right now: a live `users.is_admin` read, never cached on the
 /// session, so a demoted admin loses the Catalog entry on the next request.
@@ -52,6 +64,59 @@ async fn viewer_is_admin(cx: &Cx) -> Result<bool> {
         Some(session) => auth.is_admin(session.user_id).await.map_err(fail),
         None => Ok(false),
     }
+}
+
+/// The grouped links, shared by the sidebar and the mobile menu. Catalog shows for admins only.
+#[component]
+async fn nav_groups(active: Nav, admin: bool) -> Result<impl View> {
+    Ok(view! {
+        for group in GROUPS {
+            <div class="sidebar-group">
+                <span class="sidebar-group-label">(group.0)</span>
+                for item in group.1 {
+                    if admin || item.0 != Nav::Catalog {
+                        if item.0 == active {
+                            <a class="sidebar-link" href=(item.1) aria-current="page">(item.2)</a>
+                        } else {
+                            <a class="sidebar-link" href=(item.1)>(item.2)</a>
+                        }
+                    }
+                }
+            </div>
+        }
+    })
+}
+
+/// The footer block: the account link, the user name and the sign-out form.
+#[component]
+async fn nav_footer(active: Nav, user: &str, csrf: &str) -> Result<impl View> {
+    Ok(view! {
+        <div class="sidebar-footer">
+            if active == Nav::Account {
+                <a class="sidebar-link" href="/account" aria-current="page">"Account"</a>
+            } else {
+                <a class="sidebar-link" href="/account">"Account"</a>
+            }
+            <span class="truncate px-3">(user)</span>
+            <form method="post" action="/logout">
+                <input type="hidden" name="csrf" value=(csrf)>
+                <button class="btn btn-outline btn-xs w-full" type="submit">"Sign out"</button>
+            </form>
+        </div>
+    })
+}
+
+/// The page title and one optional primary action as a label and a path.
+#[component]
+pub(super) async fn page_header(title: &str, action: Option<(&str, &str)>) -> Result<impl View> {
+    Ok(view! {
+        <header class="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <h1 class="page-title min-w-0">(title)</h1>
+            if let Some((label, href)) = action {
+                <a class="btn btn-primary btn-sm" href=(href)>(label)</a>
+            }
+        </header>
+    })
 }
 
 #[component]
@@ -73,55 +138,23 @@ pub(super) async fn shell(
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>(title)</title>
                 <link rel="stylesheet" href=(STYLE_PATH)>
-                <script src=(NAV_SCRIPT_PATH) defer=""></script>
             </head>
             <body class="bg-base-100 text-base-content">
                 <a class="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-base-300 focus:p-2" href="#app">"Skip to content"</a>
                 <div class="flex min-h-screen flex-col lg:flex-row">
-                    <nav class="hidden lg:flex lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:w-48 shrink-0 flex-col border-r border-base-300 bg-base-200" aria-label="Main">
-                        <ul class="menu menu-sm w-full">
-                            <li class="menu-title">"fleet"</li>
-                            for item in NAV_ITEMS {
-                                if admin || item.0 != Nav::Catalog {
-                                    <li>
-                                        if item.0 == active {
-                                            <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
-                                        } else {
-                                            <a href=(item.1)>(item.2)</a>
-                                        }
-                                    </li>
-                                }
-                            }
-                        </ul>
-                        <div class="mt-auto flex flex-col gap-2 border-t border-base-300 p-2 text-xs">
-                            <span class="truncate text-base-content/60">(user)</span>
-                            <form method="post" action="/logout">
-                                <input type="hidden" name="csrf" value=(csrf)>
-                                <button class="btn btn-outline btn-xs w-full" type="submit">"Sign out"</button>
-                            </form>
-                        </div>
+                    <nav class="sidebar shrink-0 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto" aria-label="Main">
+                        <span class="px-3 font-bold">"fleet"</span>
+                        nav_groups(active: active, admin: admin)
+                        nav_footer(active: active, user: user, csrf: csrf)
                     </nav>
-                    <nav class="nav-fade flex lg:hidden overflow-x-auto scroll-px-8 gap-1 border-b border-base-300 bg-base-200 p-2 text-xs" aria-label="Main mobile">
-                        <form class="shrink-0" method="post" action="/logout">
-                            <input type="hidden" name="csrf" value=(csrf)>
-                            <button class="btn btn-outline btn-xs" type="submit">"Sign out"</button>
-                        </form>
-                        <ul class="menu menu-sm menu-horizontal flex-nowrap items-center p-0 pe-8">
-                            <li class="menu-title">"fleet"</li>
-                            for item in NAV_ITEMS {
-                                if admin || item.0 != Nav::Catalog {
-                                    <li>
-                                        if item.0 == active {
-                                            <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
-                                        } else {
-                                            <a href=(item.1)>(item.2)</a>
-                                        }
-                                    </li>
-                                }
-                            }
-                        </ul>
-                    </nav>
-                    <main id="app" class="min-w-0 flex-1 p-3" data-mode=(mode) data-csrf=(csrf)>
+                    <details class="mobile-menu">
+                        <summary>"fleet"</summary>
+                        <nav class="mobile-menu-body" aria-label="Main mobile">
+                            nav_groups(active: active, admin: admin)
+                            nav_footer(active: active, user: user, csrf: csrf)
+                        </nav>
+                    </details>
+                    <main id="app" class="min-w-0 flex-1 p-4" data-mode=(mode) data-csrf=(csrf)>
                         (child)
                     </main>
                 </div>
