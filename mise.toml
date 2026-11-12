@@ -2,7 +2,7 @@
 opentofu = "1.13.1"
 "github:nextest-rs/nextest" = { version = "0.9.150", version_prefix = "cargo-nextest-" }
 "github:tailwindlabs/tailwindcss" = "4.3.3"
-node = "latest"
+node = "24.22.3"
 
 [tools.rust]
 version = "1.99"
