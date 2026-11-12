@@ -1,6 +1,8 @@
 //! fleet-server: serves the Fleet gRPC API and a plain health endpoint.
 
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ use fleet_server::cred::{CredentialService, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
-use fleet_server::service::{UpdateRelay, build_web, serve_with_environments};
+use fleet_server::service::{UpdateRelay, build_web, serve_internal, serve_with_environments};
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
 use fleet_server::update_feed::{FeedCache, FeedPoller, FeedSource, ReleaseFeed, SystemJitter};
@@ -276,27 +278,18 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         password,
     )?;
 
-    if !is_loopback(&config.listen) {
-        tracing::warn!(
-            listen = %config.listen,
-            "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway"
-        );
-    }
-    if let Some((var, addr)) = exposed_binds(&config.listen, &config.health_listen)
-        .into_iter()
-        .find(|(var, _)| *var == "FLEET_HEALTH_LISTEN")
-    {
-        tracing::warn!(
-            listen = %addr,
-            "{var} is not a loopback address; the health listener is reachable off the host"
-        );
-    }
+    warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
+    let internal = match config.internal_listen {
+        Some(addr) => Some(TcpIncoming::from(TcpListener::bind(addr).await?)),
+        None => None,
+    };
     let health = TcpListener::bind(config.health_listen).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         grpc = %config.listen,
         health = %config.health_listen,
+        internal = ?config.internal_listen,
         "fleet-server started"
     );
 
@@ -324,6 +317,17 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     ));
     let (update, feed_task) = update_relay(&config, stop_rx.clone())?;
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
+    let internal_server = internal_server(
+        Internal {
+            store: store.clone(),
+            auth: auth.clone(),
+            credentials: credential_service.clone(),
+            environments: environment_service.clone(),
+            update: update.clone(),
+        },
+        internal,
+        stop_rx.clone(),
+    );
     let grpc_server = async {
         serve_with_environments(
             &store,
@@ -345,7 +349,8 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             .await
             .map_err(BoxError::from)
     };
-    let served = async { tokio::try_join!(grpc_server, health_server).map(|_| ()) };
+    let served =
+        async { tokio::try_join!(grpc_server, internal_server, health_server).map(|_| ()) };
     let result = supervise(served, reaper, &stop_tx).await;
     if let Err(err) = retention.await {
         tracing::error!(panicked = err.is_panic(), "retention task died");
@@ -354,6 +359,59 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     result?;
     tracing::info!("fleet-server stopped");
     Ok(())
+}
+
+/// Logs a warning for each listener bound off the loopback interface.
+fn warn_exposed(config: &Config) {
+    if !is_loopback(&config.listen) {
+        tracing::warn!(
+            listen = %config.listen,
+            "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway"
+        );
+    }
+    if let Some((var, addr)) = exposed_binds(&config.listen, &config.health_listen)
+        .into_iter()
+        .find(|(var, _)| *var == "FLEET_HEALTH_LISTEN")
+    {
+        tracing::warn!(
+            listen = %addr,
+            "{var} is not a loopback address; the health listener is reachable off the host"
+        );
+    }
+}
+
+/// What the internal listener serves: the same services as the public one.
+struct Internal {
+    store: Store,
+    auth: BearerAuth,
+    credentials: Option<CredentialService>,
+    environments: Option<EnvironmentService>,
+    update: UpdateRelay,
+}
+
+/// Serves the internal gRPC listener until `stop` flips, or resolves at once when
+/// `FLEET_INTERNAL_LISTEN` is unset.
+fn internal_server(
+    routes: Internal,
+    incoming: Option<TcpIncoming>,
+    stop: watch::Receiver<bool>,
+) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>> {
+    Box::pin(async move {
+        let Some(incoming) = incoming else {
+            return Ok(());
+        };
+        serve_internal(
+            &routes.store,
+            &routes.auth,
+            routes.credentials,
+            routes.environments,
+            routes.update,
+            incoming,
+            stopped(stop),
+        )
+        .await
+        .map_err(BoxError::from)
+    })
 }
 
 async fn admin(args: &[String]) -> Result<(), AdminError> {

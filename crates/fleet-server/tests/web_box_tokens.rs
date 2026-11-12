@@ -465,12 +465,12 @@ async fn revoke_is_owner_scoped_and_marks_the_row(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn the_page_has_the_enroll_hint_and_a_nav_entry(pool: PgPool) {
+async fn the_page_has_the_enroll_hint_and_the_token_pages_link_each_other(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     let page = h.get(&alice, "/box-tokens").await;
     assert!(page.body.contains("mise run tofu:enroll"));
-    assert!(page.body.contains("href=\"/box-tokens\""));
+    assert!(page.body.contains("href=\"/tokens\""));
     let tokens = h.get(&alice, "/tokens").await;
     assert!(tokens.body.contains("href=\"/box-tokens\""));
     h.finish().await;

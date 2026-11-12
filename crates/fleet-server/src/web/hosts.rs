@@ -257,7 +257,7 @@ async fn hosts_page(cx: &Cx) -> Result<impl View> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    let admin = auth.is_admin(session.user_id).await.map_err(fail)?;
+    let admin = auth.users().is_admin(session.user_id).await.map_err(fail)?;
     let hosts = host_lines(svc, admin).await?;
     let requests = if admin {
         request_lines(svc).await?
@@ -396,7 +396,7 @@ fn address_field(form: &HashMap<String, String>) -> Option<Vec<IpAddr>> {
 async fn admin_or_missing(cx: &Cx, form: &HashMap<String, String>) -> Result<SessionInfo> {
     let auth = auth(cx)?;
     let session = signed_in(cx, auth).await?;
-    if !auth.is_admin(session.user_id).await.map_err(fail)? {
+    if !auth.users().is_admin(session.user_id).await.map_err(fail)? {
         return Err(not_found().into());
     }
     if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {

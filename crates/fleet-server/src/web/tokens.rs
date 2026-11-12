@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sqlx::PgPool;
 use topcoat::{
     Result,
     context::{Cx, app_context},
@@ -27,16 +26,10 @@ use super::passkeys::{AuthError, SessionInfo};
 use crate::cred::users::ApiTokenLabel;
 use crate::cred::{UserError, Users};
 
-const LIST: &str = "\
-SELECT id, label, \
-to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
-revoked_at IS NOT NULL FROM api_tokens WHERE user_id = $1 ORDER BY id DESC";
-
 pub(super) struct TokenSlot(pub Option<Arc<Tokens>>);
 
 pub(super) struct Tokens {
     pub users: Users,
-    pub pool: PgPool,
 }
 
 pub(super) fn tokens(cx: &Cx) -> Result<&Tokens> {
@@ -51,6 +44,7 @@ fn notice_text(code: &str) -> Option<&'static str> {
         "revoked" => "Token revoked.",
         "invalid" => "The label must be at most 64 characters with no control characters.",
         "not_found" => "No such token.",
+        "limit" => "You hold the most live tokens allowed. Revoke one first.",
         _ => return None,
     })
 }
@@ -90,18 +84,17 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    let listed: Vec<(i64, String, Option<String>, bool)> = sqlx::query_as(LIST)
-        .bind(session.user_id)
-        .fetch_all(&tokens.pool)
+    let rows: Vec<Row> = tokens
+        .users
+        .list_api_tokens(session.user_id)
         .await
-        .map_err(|_| fail(AuthError::Internal))?;
-    let rows: Vec<Row> = listed
+        .map_err(fail)?
         .into_iter()
-        .map(|(id, label, created, revoked)| Row {
-            id: id.to_string(),
-            label,
-            created: created.unwrap_or_default(),
-            revoked,
+        .map(|row| Row {
+            id: row.id.to_string(),
+            label: row.label,
+            created: row.created_at,
+            revoked: row.revoked,
         })
         .collect();
     let notice = notice_code(cx).and_then(notice_text);
@@ -111,7 +104,8 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
                 <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
                     <span class="text-primary">"$"</span>
                     <h1 class="text-sm font-bold">"API tokens"</h1>
-                    <a class="link link-hover ml-auto" href="/account">"Account"</a>
+                    <a class="link link-hover ml-auto" href="/box-tokens">"Box tokens"</a>
+                    <a class="link link-hover" href="/account">"Account"</a>
                 </header>
                 if let Some(text) = notice {
                     <p id="notice" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
@@ -168,11 +162,15 @@ async fn create(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<im
     let Ok(label) = ApiTokenLabel::new(form.get("label").map_or("", String::as_str)) else {
         return Err(back("invalid").into());
     };
-    let made = tokens
+    let made = match tokens
         .users
         .create_api_token(session.user_id, label.as_str())
         .await
-        .map_err(|_| fail(AuthError::Internal))?;
+    {
+        Ok(made) => made,
+        Err(UserError::TooManyApiTokens) => return Err(back("limit").into()),
+        Err(_) => return Err(fail(AuthError::Internal)),
+    };
     let token = String::from_utf8_lossy(made.token.expose()).into_owned();
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {

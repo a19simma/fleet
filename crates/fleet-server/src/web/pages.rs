@@ -66,7 +66,8 @@ pub(super) fn auth(cx: &Cx) -> Result<&WebAuth> {
         .ok_or_else(|| not_found().into())
 }
 
-pub(super) fn fail(err: AuthError) -> topcoat::Error {
+pub(super) fn fail(err: impl Into<AuthError>) -> topcoat::Error {
+    let err = err.into();
     match err {
         AuthError::Refused => bad_request("request refused").into(),
         AuthError::Internal => internal_server_error(err).into(),
@@ -253,6 +254,7 @@ async fn account(cx: &Cx) -> Result<impl View> {
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     let name = session.username;
     let rows: Vec<PasskeyView> = auth
+        .users()
         .list_passkeys(session.user_id)
         .await
         .map_err(fail)?
@@ -333,7 +335,8 @@ async fn delete_passkey(
         .get("id")
         .and_then(|id| id.parse::<i64>().ok())
         .ok_or_else(|| fail(AuthError::Refused))?;
-    auth.delete_passkey(session.user_id, id)
+    auth.users()
+        .delete_passkey(session.user_id, id)
         .await
         .map_err(fail)?;
     Ok(see_other("/account"))
@@ -350,6 +353,7 @@ async fn device_code(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Resu
         return Err(forbidden().into());
     };
     let code = auth
+        .users()
         .new_device_code(session.user_id, cookie.as_bytes())
         .await
         .map_err(fail)?;
@@ -510,7 +514,10 @@ async fn logout(
         return Err(forbidden().into());
     }
     if let Some(id) = session_cookie(headers(cx)) {
-        auth.logout(id.as_bytes()).await.map_err(fail)?;
+        auth.users()
+            .end_session(id.as_bytes())
+            .await
+            .map_err(fail)?;
     }
     set_cookie(cx, "", 0)?;
     Ok(see_other("/login"))
@@ -618,8 +625,7 @@ impl Web {
             })
         });
         let tokens = Tokens {
-            users: Users::new(pool.clone()),
-            pool,
+            users: Users::new(pool),
         };
         Self {
             router: Arc::new(builder(

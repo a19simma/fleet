@@ -5,7 +5,7 @@ use std::fmt;
 
 use fleet_core::credential::Secret;
 
-use super::{UserError, Users, random_hex};
+use super::{LOCK_USER, UserError, Users, random_hex};
 use crate::web::SESSION_IDLE_SECS;
 
 /// Most characters an API token label may hold.
@@ -42,11 +42,19 @@ impl ApiTokenLabel {
 /// How long a code made for a new device stays valid, in minutes.
 pub const NEW_DEVICE_CODE_TTL_MINUTES: i32 = 10;
 
+/// How long a session's `last_seen` stays unwritten after a use, in seconds. A use within this
+/// window leaves the row alone, so a burst of requests writes it once.
+pub const SESSION_TOUCH_SECS: i64 = 60;
+
 const FIND_SESSION: &str = "\
-UPDATE web_sessions s SET last_seen = now() FROM users u \
-WHERE u.id = s.user_id AND s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
-AND s.last_seen > now() - ($2::bigint * interval '1 second') \
-RETURNING s.user_id, u.username, u.is_admin, s.csrf";
+SELECT s.user_id, u.username, u.is_admin, s.csrf FROM web_sessions s JOIN users u ON u.id = s.user_id \
+WHERE s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
+AND s.last_seen > now() - ($2::bigint * interval '1 second')";
+const TOUCH_SESSION: &str = "\
+UPDATE web_sessions SET last_seen = now() \
+WHERE id_hash = sha256($1::bytea) AND expires_at > now() \
+AND last_seen > now() - ($2::bigint * interval '1 second') \
+AND last_seen <= now() - ($3::bigint * interval '1 second')";
 const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
 const LIST_TOKENS: &str = "\
 SELECT id, label, \
@@ -56,7 +64,6 @@ const LIST_KEYS: &str = "\
 SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
 to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"') \
 FROM passkeys WHERE user_id = $1 ORDER BY id";
-const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const COUNT_KEYS: &str = "SELECT count(*) FROM passkeys WHERE user_id = $1";
 const OWNS_KEY: &str = "SELECT 1 FROM passkeys WHERE id = $1 AND user_id = $2";
 const DELETE_KEY: &str = "DELETE FROM passkeys WHERE id = $1 AND user_id = $2";
@@ -117,8 +124,9 @@ pub struct PasskeyRow {
 
 impl Users {
     /// Resolves a session cookie value to its user and admin flag, or `None` when the session
-    /// is unknown, past its absolute expiry or idle for [`SESSION_IDLE_SECS`] or longer. A hit
-    /// moves the idle window.
+    /// is unknown, past its absolute expiry or idle for [`SESSION_IDLE_SECS`] or longer. It
+    /// writes nothing: the caller moves the idle window with [`Users::touch_session`] once every
+    /// check passed.
     ///
     /// # Errors
     ///
@@ -135,6 +143,22 @@ impl Users {
             is_admin,
             csrf: Secret::new(csrf),
         }))
+    }
+
+    /// Moves a live session's idle window to now, unless it was last moved within
+    /// [`SESSION_TOUCH_SECS`]. An unknown, idle or expired session is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn touch_session(&self, cookie: &[u8]) -> Result<(), UserError> {
+        sqlx::query(TOUCH_SESSION)
+            .bind(cookie)
+            .bind(SESSION_IDLE_SECS)
+            .bind(SESSION_TOUCH_SECS)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Deletes the session behind a cookie value. An unknown value is a no-op.
@@ -198,7 +222,8 @@ impl Users {
     ///
     /// # Errors
     ///
-    /// Returns [`UserError::NotFound`] for an unknown id or another user's passkey,
+    /// Returns [`UserError::NoSuchUser`] for an unknown user, [`UserError::PasskeyNotFound`]
+    /// for an unknown id or another user's passkey,
     /// [`UserError::LastPasskey`] for the user's only passkey and [`UserError::Db`].
     pub async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<(), UserError> {
         let mut tx = self.pool.begin().await?;
@@ -206,13 +231,13 @@ impl Users {
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or(UserError::NotFound)?;
+            .ok_or(UserError::NoSuchUser)?;
         sqlx::query(OWNS_KEY)
             .bind(passkey_id)
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or(UserError::NotFound)?;
+            .ok_or(UserError::PasskeyNotFound)?;
         let held: i64 = sqlx::query_scalar(COUNT_KEYS)
             .bind(user_id)
             .fetch_one(&mut *tx)

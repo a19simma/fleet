@@ -17,40 +17,27 @@ use fleet_proto::v1::{
 };
 use tonic::{Request, Response, Status};
 
-use super::{FleetService, caller_of, jobs_error};
-use crate::auth::{BrowserSession, Caller, SESSION_REQUIRED};
+use super::{FleetService, jobs_error, require_user};
+use crate::auth::{BrowserSession, SESSION_REQUIRED};
 use crate::cred::users::{ApiTokenLabel, NEW_DEVICE_CODE_TTL_MINUTES, UserError, Users};
 use crate::store::boxes_page;
 use crate::store::jobs_page::JobsPageFilters;
 use crate::store::{job_state, job_state_text};
 
-/// The fixed reason for an API token id the caller does not own or that does not exist.
-const TOKEN_NOT_FOUND: &str = "token not found";
-/// The fixed reason for a passkey id the caller does not own or that does not exist.
-const PASSKEY_NOT_FOUND: &str = "passkey not found";
-/// The fixed reason for deleting the caller's only passkey.
-const LAST_PASSKEY: &str = "the last passkey cannot be deleted";
-
-fn person<T>(request: &Request<T>) -> Result<i64, Status> {
-    caller_of(request).ok_or_else(|| Status::permission_denied(fleet_proto::ERR_NEEDS_USER_TOKEN))
+fn browser<T>(request: &Request<T>) -> Result<&BrowserSession, Status> {
+    request
+        .extensions()
+        .get::<BrowserSession>()
+        .ok_or_else(|| Status::permission_denied(SESSION_REQUIRED))
 }
 
-fn session<T>(request: &Request<T>) -> Result<(&Caller, &BrowserSession), Status> {
-    let extensions = request.extensions();
-    match (
-        extensions.get::<Caller>(),
-        extensions.get::<BrowserSession>(),
-    ) {
-        (Some(caller), Some(session)) => Ok((caller, session)),
-        _ => Err(Status::permission_denied(SESSION_REQUIRED)),
-    }
-}
-
-fn account_error(err: &UserError, not_found: &'static str) -> Status {
+fn account_error(err: &UserError) -> Status {
     match err {
         UserError::InvalidLabel => Status::invalid_argument("invalid label"),
-        UserError::NotFound => Status::not_found(not_found),
-        UserError::LastPasskey => Status::failed_precondition(LAST_PASSKEY),
+        UserError::NotFound => Status::not_found("token not found"),
+        UserError::PasskeyNotFound => Status::not_found(err.to_string()),
+        UserError::LastPasskey => Status::failed_precondition(err.to_string()),
+        UserError::TooManyApiTokens => Status::resource_exhausted(err.to_string()),
         other => {
             tracing::error!(%other, "account storage failed");
             Status::unavailable("storage unavailable")
@@ -74,11 +61,11 @@ impl FleetSession for FleetService {
         &self,
         request: Request<GetSessionRequest>,
     ) -> Result<Response<GetSessionReply>, Status> {
-        let (caller, session) = session(&request)?;
+        let session = browser(&request)?;
         Ok(Response::new(GetSessionReply {
-            user_id: caller.user_id,
+            user_id: session.caller().user_id,
             username: session.username().to_owned(),
-            is_admin: caller.is_admin,
+            is_admin: session.caller().is_admin,
             csrf: utf8(session.csrf())?,
         }))
     }
@@ -87,11 +74,11 @@ impl FleetSession for FleetService {
         &self,
         request: Request<EndSessionRequest>,
     ) -> Result<Response<EndSessionReply>, Status> {
-        let (_, session) = session(&request)?;
+        let session = browser(&request)?;
         self.users()
             .end_session(session.cookie())
             .await
-            .map_err(|err| account_error(&err, SESSION_REQUIRED))?;
+            .map_err(|err| account_error(&err))?;
         Ok(Response::new(EndSessionReply {}))
     }
 }
@@ -111,7 +98,7 @@ impl FleetBoxes for FleetService {
         &self,
         request: Request<ListBoxesPageRequest>,
     ) -> Result<Response<ListBoxesPageReply>, Status> {
-        let user_id = person(&request)?;
+        let user_id = require_user(&request)?;
         let page = self
             .store
             .list_boxes_page(user_id)
@@ -164,7 +151,7 @@ pub(super) async fn list_jobs_page(
     service: &FleetService,
     request: Request<ListJobsPageRequest>,
 ) -> Result<Response<ListJobsPageReply>, Status> {
-    let user_id = person(&request)?;
+    let user_id = require_user(&request)?;
     let filters = jobs_page_filters(request.into_inner())?;
     let rows = service
         .store
@@ -193,12 +180,12 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<ListApiTokensRequest>,
     ) -> Result<Response<ListApiTokensReply>, Status> {
-        let user_id = person(&request)?;
+        let user_id = require_user(&request)?;
         let tokens = self
             .users()
             .list_api_tokens(user_id)
             .await
-            .map_err(|err| account_error(&err, TOKEN_NOT_FOUND))?
+            .map_err(|err| account_error(&err))?
             .into_iter()
             .map(|row| ApiTokenInfo {
                 id: row.id,
@@ -214,14 +201,14 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<CreateApiTokenRequest>,
     ) -> Result<Response<CreateApiTokenReply>, Status> {
-        let user_id = person(&request)?;
-        let label = ApiTokenLabel::new(&request.get_ref().label)
-            .map_err(|err| account_error(&err, TOKEN_NOT_FOUND))?;
+        let user_id = browser(&request)?.caller().user_id;
+        let label =
+            ApiTokenLabel::new(&request.get_ref().label).map_err(|err| account_error(&err))?;
         let created = self
             .users()
             .create_api_token(user_id, label.as_str())
             .await
-            .map_err(|err| account_error(&err, TOKEN_NOT_FOUND))?;
+            .map_err(|err| account_error(&err))?;
         Ok(Response::new(CreateApiTokenReply {
             id: created.id,
             token: utf8(created.token.expose())?,
@@ -232,11 +219,11 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<RevokeApiTokenRequest>,
     ) -> Result<Response<RevokeApiTokenReply>, Status> {
-        let user_id = person(&request)?;
+        let user_id = browser(&request)?.caller().user_id;
         self.users()
             .revoke_api_token(user_id, request.get_ref().id)
             .await
-            .map_err(|err| account_error(&err, TOKEN_NOT_FOUND))?;
+            .map_err(|err| account_error(&err))?;
         Ok(Response::new(RevokeApiTokenReply {}))
     }
 
@@ -244,12 +231,12 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<ListPasskeysRequest>,
     ) -> Result<Response<ListPasskeysReply>, Status> {
-        let user_id = person(&request)?;
+        let user_id = require_user(&request)?;
         let passkeys = self
             .users()
             .list_passkeys(user_id)
             .await
-            .map_err(|err| account_error(&err, PASSKEY_NOT_FOUND))?
+            .map_err(|err| account_error(&err))?
             .into_iter()
             .map(|row| PasskeyInfo {
                 id: row.id,
@@ -264,11 +251,11 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<DeletePasskeyRequest>,
     ) -> Result<Response<DeletePasskeyReply>, Status> {
-        let user_id = person(&request)?;
+        let user_id = browser(&request)?.caller().user_id;
         self.users()
             .delete_passkey(user_id, request.get_ref().id)
             .await
-            .map_err(|err| account_error(&err, PASSKEY_NOT_FOUND))?;
+            .map_err(|err| account_error(&err))?;
         Ok(Response::new(DeletePasskeyReply {}))
     }
 
@@ -276,14 +263,14 @@ impl FleetAccount for FleetService {
         &self,
         request: Request<CreateDeviceCodeRequest>,
     ) -> Result<Response<CreateDeviceCodeReply>, Status> {
-        let (caller, session) = session(&request)?;
+        let session = browser(&request)?;
         let code = self
             .users()
-            .new_device_code(caller.user_id, session.cookie())
+            .new_device_code(session.caller().user_id, session.cookie())
             .await
             .map_err(|err| match err {
                 UserError::NotFound => Status::permission_denied(SESSION_REQUIRED),
-                other => account_error(&other, SESSION_REQUIRED),
+                other => account_error(&other),
             })?;
         Ok(Response::new(CreateDeviceCodeReply {
             code: utf8(code.expose())?,

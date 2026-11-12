@@ -11,7 +11,8 @@
 
 use fleet_server::auth::{
     ADMIN_REQUIRED, BearerAuth, CSRF_INVALID, CSRF_REQUIRED, Metadata, Presented,
-    SESSION_AND_BEARER, SESSION_INVALID, SESSION_NOT_FOR_SERVICE, SESSION_REQUIRED,
+    SESSION_AND_BEARER, SESSION_INVALID, SESSION_NOT_FOR_SERVICE, SESSION_NOT_ON_LISTENER,
+    SESSION_REQUIRED,
 };
 use fleet_server::config::Token;
 use fleet_server::cred::users::Users;
@@ -28,6 +29,10 @@ const GET_SESSION: &str = "/fleet.v1.FleetSession/GetSession";
 const END_SESSION: &str = "/fleet.v1.FleetSession/EndSession";
 
 fn auth(pool: &PgPool) -> BearerAuth {
+    public(pool).with_session_arm()
+}
+
+fn public(pool: &PgPool) -> BearerAuth {
     let box_token = Token::new(BOX.into()).unwrap();
     let client = Token::new(CLIENT.into()).unwrap();
     BearerAuth::new(&box_token, Some(&client)).with_users(Users::new(pool.clone()))
@@ -461,6 +466,9 @@ async fn bearer_tokens_never_reach_the_session_service(pool: PgPool) {
             GET_SESSION,
             END_SESSION,
             "/fleet.v1.FleetAccount/CreateDeviceCode",
+            "/fleet.v1.FleetAccount/CreateApiToken",
+            "/fleet.v1.FleetAccount/RevokeApiToken",
+            "/fleet.v1.FleetAccount/DeletePasskey",
         ] {
             let presented = Presented {
                 authorization: Some(header.as_bytes()),
@@ -521,7 +529,7 @@ async fn no_header_at_all_is_unauthenticated(pool: PgPool) {
 async fn a_session_without_a_user_store_is_refused(pool: PgPool) {
     live(&pool, false).await;
     let box_token = Token::new(BOX.into()).unwrap();
-    let bare = BearerAuth::new(&box_token, None);
+    let bare = BearerAuth::new(&box_token, None).with_session_arm();
     let result = bare
         .resolve_request(READ, &with_session(COOKIE.as_bytes(), None))
         .await;
@@ -542,4 +550,136 @@ async fn a_stored_session_with_a_malformed_value_is_still_refused(pool: PgPool) 
             .await;
         refused(result, Code::Unauthenticated, SESSION_INVALID);
     }
+}
+
+#[sqlx::test]
+async fn the_public_listener_refuses_every_session_shape(pool: PgPool) {
+    live(&pool, false).await;
+    let public = public(&pool);
+    let header = format!("Bearer {CLIENT}");
+    for (path, presented) in [
+        (READ, with_session(COOKIE.as_bytes(), None)),
+        (
+            WRITE,
+            with_session(COOKIE.as_bytes(), Some(CSRF.as_bytes())),
+        ),
+        (GET_SESSION, with_session(COOKIE.as_bytes(), None)),
+        (
+            READ,
+            Presented {
+                authorization: None,
+                session: Metadata::Repeated,
+                csrf: Metadata::Absent,
+            },
+        ),
+        (
+            READ,
+            Presented {
+                authorization: Some(header.as_bytes()),
+                session: Metadata::One(COOKIE.as_bytes()),
+                csrf: Metadata::Absent,
+            },
+        ),
+    ] {
+        let result = public.resolve_request(path, &presented).await;
+        refused(result, Code::PermissionDenied, SESSION_NOT_ON_LISTENER);
+    }
+    let bearer = Presented {
+        authorization: Some(header.as_bytes()),
+        session: Metadata::Absent,
+        csrf: Metadata::Absent,
+    };
+    public.resolve_request(READ, &bearer).await.unwrap();
+}
+
+#[sqlx::test]
+async fn an_api_token_keeps_the_account_list_rpcs(pool: PgPool) {
+    let id = user(&pool, "alice", false).await;
+    let token = Users::new(pool.clone())
+        .create_api_token(id, "t")
+        .await
+        .unwrap();
+    let api = format!("Bearer {}", String::from_utf8_lossy(token.token.expose()));
+    let presented = Presented {
+        authorization: Some(api.as_bytes()),
+        session: Metadata::Absent,
+        csrf: Metadata::Absent,
+    };
+    for path in [
+        "/fleet.v1.FleetAccount/ListApiTokens",
+        "/fleet.v1.FleetAccount/ListPasskeys",
+    ] {
+        let done = public(&pool)
+            .resolve_request(path, &presented)
+            .await
+            .unwrap();
+        assert_eq!(done.resolved.caller.unwrap().user_id, id, "{path}");
+    }
+}
+
+async fn idle_secs(pool: &PgPool) -> f64 {
+    sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - last_seen)::float8 FROM web_sessions \
+         WHERE id_hash = sha256($1::bytea)",
+    )
+    .bind(COOKIE.as_bytes())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn a_refused_request_does_not_extend_the_idle_window(pool: PgPool) {
+    let id = user(&pool, "alice", false).await;
+    session(&pool, id, COOKIE, "1 hour", "5 minutes").await;
+    let auth = auth(&pool);
+    let wrong = CSRF.replace('f', "e");
+    for (path, csrf) in [
+        (WRITE, None),
+        (WRITE, Some(wrong.as_bytes())),
+        (
+            "/fleet.v1.FleetCapabilityAdmin/ListCapabilities",
+            Some(CSRF.as_bytes()),
+        ),
+    ] {
+        auth.resolve_request(path, &with_session(COOKIE.as_bytes(), csrf))
+            .await
+            .unwrap_err();
+        assert!(idle_secs(&pool).await > 240.0, "{path} moved the window");
+    }
+    auth.resolve_request(READ, &with_session(COOKIE.as_bytes(), None))
+        .await
+        .unwrap();
+    assert!(
+        idle_secs(&pool).await < 30.0,
+        "a pass did not move the window"
+    );
+}
+
+#[sqlx::test]
+async fn a_session_seen_within_a_minute_is_not_rewritten(pool: PgPool) {
+    let id = user(&pool, "alice", false).await;
+    session(&pool, id, COOKIE, "1 hour", "40 seconds").await;
+    auth(&pool)
+        .resolve_request(READ, &with_session(COOKIE.as_bytes(), None))
+        .await
+        .unwrap();
+    assert!(
+        idle_secs(&pool).await > 35.0,
+        "a fresh session was rewritten"
+    );
+}
+
+#[sqlx::test]
+async fn a_session_seen_over_a_minute_ago_is_rewritten(pool: PgPool) {
+    let id = user(&pool, "alice", false).await;
+    session(&pool, id, COOKIE, "1 hour", "70 seconds").await;
+    auth(&pool)
+        .resolve_request(READ, &with_session(COOKIE.as_bytes(), None))
+        .await
+        .unwrap();
+    assert!(
+        idle_secs(&pool).await < 30.0,
+        "a stale session was not rewritten"
+    );
 }

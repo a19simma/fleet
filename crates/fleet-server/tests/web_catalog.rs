@@ -709,8 +709,8 @@ async fn adding_the_same_kind_and_name_under_a_new_id_is_refused(pool: PgPool) {
 
 const LINK: &str = "href=\"/catalog\"";
 const LINK_CURRENT: &str =
-    "<a class=\"menu-active\" href=\"/catalog\" aria-current=\"page\">Catalog</a>";
-const LINK_PLAIN: &str = "<a href=\"/catalog\">Catalog</a>";
+    "<a class=\"sidebar-link\" href=\"/catalog\" aria-current=\"page\">Catalog</a>";
+const LINK_PLAIN: &str = "<a class=\"sidebar-link\" href=\"/catalog\">Catalog</a>";
 
 #[sqlx::test]
 async fn an_admin_sees_the_catalog_link_on_other_pages_unmarked(pool: PgPool) {

@@ -25,11 +25,12 @@ use fleet_proto::v1::{
 };
 use fleet_server::auth::{
     BearerAuth, CSRF_HEADER, CSRF_INVALID, CSRF_REQUIRED, SESSION_HEADER, SESSION_INVALID,
-    SESSION_REQUIRED,
+    SESSION_NOT_ON_LISTENER, SESSION_REQUIRED,
 };
 use fleet_server::config::Token;
-use fleet_server::cred::users::Users;
-use fleet_server::service::router;
+use fleet_server::cred::UserError;
+use fleet_server::cred::users::{MAX_LIVE_API_TOKENS, Users};
+use fleet_server::service::{internal_router, router};
 use fleet_server::store::Store;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
@@ -46,6 +47,7 @@ const UNKNOWN_ID: i64 = 999_999;
 
 struct Rig {
     addr: SocketAddr,
+    public: SocketAddr,
     users: Users,
     pool: PgPool,
     store: Store,
@@ -98,13 +100,17 @@ async fn start(pool: PgPool) -> Rig {
     .with_users(users.clone());
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
-    tokio::spawn(router(&store, &auth).serve_with_incoming(incoming));
+    tokio::spawn(internal_router(&store, &auth).serve_with_incoming(incoming));
+    let outside = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let public = outside.local_addr().unwrap();
+    tokio::spawn(router(&store, &auth).serve_with_incoming(outside));
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
     session(&pool, alice, ALICE_COOKIE).await;
     session(&pool, bob, BOB_COOKIE).await;
     Rig {
         addr,
+        public,
         users,
         pool,
         store,
@@ -529,4 +535,185 @@ async fn create_device_code_needs_a_session(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(none, 0);
+}
+
+#[sqlx::test]
+async fn a_session_works_only_on_the_internal_listener(pool: PgPool) {
+    let rig = start(pool).await;
+    refused(
+        FleetSessionClient::new(channel(rig.public))
+            .get_session(browser(GetSessionRequest {}, ALICE_COOKIE))
+            .await,
+        Code::PermissionDenied,
+        SESSION_NOT_ON_LISTENER,
+    );
+    let reply = FleetSessionClient::new(channel(rig.addr))
+        .get_session(browser(GetSessionRequest {}, ALICE_COOKIE))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.user_id, rig.alice);
+    let token = api_token(&rig, rig.alice).await;
+    for addr in [rig.public, rig.addr] {
+        let listed = FleetAccountClient::new(channel(addr))
+            .list_api_tokens(bearer(ListApiTokensRequest {}, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.tokens.len(), 1);
+    }
+}
+
+#[sqlx::test]
+async fn revoking_an_already_revoked_own_token_is_ok(pool: PgPool) {
+    let rig = start(pool).await;
+    let mut client = FleetAccountClient::new(channel(rig.addr));
+    let created = rig.users.create_api_token(rig.alice, "t").await.unwrap();
+    for round in 0..2 {
+        client
+            .revoke_api_token(browser(
+                RevokeApiTokenRequest { id: created.id },
+                ALICE_COOKIE,
+            ))
+            .await
+            .unwrap();
+        if round == 0 {
+            sqlx::query(
+                "UPDATE api_tokens SET revoked_at = now() - interval '1 hour' WHERE id = $1",
+            )
+            .bind(created.id)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        }
+    }
+    let kept: bool = sqlx::query_scalar(
+        "SELECT revoked_at < now() - interval '30 minutes' FROM api_tokens WHERE id = $1",
+    )
+    .bind(created.id)
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert!(kept, "a repeat revoke keeps the first revoke time");
+    for id in [created.id, UNKNOWN_ID] {
+        refused(
+            client
+                .revoke_api_token(browser(RevokeApiTokenRequest { id }, BOB_COOKIE))
+                .await,
+            Code::NotFound,
+            "token not found",
+        );
+    }
+}
+
+#[sqlx::test]
+async fn an_api_token_cannot_create_revoke_or_delete(pool: PgPool) {
+    let rig = start(pool).await;
+    let first = passkey(&rig.pool, rig.alice, b"one").await;
+    passkey(&rig.pool, rig.alice, b"two").await;
+    let token = api_token(&rig, rig.alice).await;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM api_tokens WHERE user_id = $1")
+        .bind(rig.alice)
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    let mut client = FleetAccountClient::new(channel(rig.public));
+    refused(
+        client
+            .create_api_token(bearer(
+                CreateApiTokenRequest {
+                    label: "x".to_owned(),
+                },
+                &token,
+            ))
+            .await,
+        Code::PermissionDenied,
+        SESSION_REQUIRED,
+    );
+    refused(
+        client
+            .revoke_api_token(bearer(RevokeApiTokenRequest { id }, &token))
+            .await,
+        Code::PermissionDenied,
+        SESSION_REQUIRED,
+    );
+    refused(
+        client
+            .delete_passkey(bearer(DeletePasskeyRequest { id: first }, &token))
+            .await,
+        Code::PermissionDenied,
+        SESSION_REQUIRED,
+    );
+    let (tokens, live, keys): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM api_tokens WHERE user_id = $1), \
+         (SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL), \
+         (SELECT count(*) FROM passkeys WHERE user_id = $1)",
+    )
+    .bind(rig.alice)
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!((tokens, live, keys), (1, 1, 2));
+}
+
+async fn live_tokens(rig: &Rig) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(rig.alice)
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn a_shrunk_api_token_cap_refuses_one_over(pool: PgPool) {
+    let rig = start(pool).await;
+    let first = rig
+        .users
+        .create_api_token_capped(rig.alice, "a", 2)
+        .await
+        .unwrap();
+    rig.users
+        .create_api_token_capped(rig.alice, "b", 2)
+        .await
+        .unwrap();
+    let over = rig.users.create_api_token_capped(rig.alice, "c", 2).await;
+    assert!(matches!(over, Err(UserError::TooManyApiTokens)), "{over:?}");
+    assert_eq!(live_tokens(&rig).await, 2);
+    rig.users
+        .revoke_api_token(rig.alice, first.id)
+        .await
+        .unwrap();
+    rig.users
+        .create_api_token_capped(rig.alice, "d", 2)
+        .await
+        .unwrap();
+    assert_eq!(live_tokens(&rig).await, 2);
+}
+
+#[sqlx::test]
+async fn create_api_token_refuses_one_over_the_live_cap(pool: PgPool) {
+    let rig = start(pool).await;
+    for n in 0..MAX_LIVE_API_TOKENS - 1 {
+        rig.users
+            .create_api_token(rig.alice, &n.to_string())
+            .await
+            .unwrap();
+    }
+    let mut client = FleetAccountClient::new(channel(rig.addr));
+    let create = || {
+        browser(
+            CreateApiTokenRequest {
+                label: "last".to_owned(),
+            },
+            ALICE_COOKIE,
+        )
+    };
+    client.create_api_token(create()).await.unwrap();
+    assert_eq!(live_tokens(&rig).await, MAX_LIVE_API_TOKENS);
+    refused(
+        client.create_api_token(create()).await,
+        Code::ResourceExhausted,
+        "too many api tokens",
+    );
+    assert_eq!(live_tokens(&rig).await, MAX_LIVE_API_TOKENS);
 }

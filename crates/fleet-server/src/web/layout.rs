@@ -61,7 +61,7 @@ const GROUPS: [Group; 3] = [RUN, SETUP, ACCESS];
 async fn viewer_is_admin(cx: &Cx) -> Result<bool> {
     let auth = auth(cx)?;
     match current(cx, auth).await? {
-        Some(session) => auth.is_admin(session.user_id).await.map_err(fail),
+        Some(session) => auth.users().is_admin(session.user_id).await.map_err(fail),
         None => Ok(false),
     }
 }

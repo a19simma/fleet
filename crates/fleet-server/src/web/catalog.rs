@@ -41,7 +41,7 @@ pub(super) async fn admin_gate(cx: &Cx) -> Result<SessionInfo> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    if !auth.is_admin(session.user_id).await.map_err(fail)? {
+    if !auth.users().is_admin(session.user_id).await.map_err(fail)? {
         return Err(forbidden().into());
     }
     Ok(session)

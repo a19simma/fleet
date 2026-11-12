@@ -980,7 +980,8 @@ impl FleetRepos for FleetService {
     }
 }
 
-fn work_user<T>(request: &Request<T>) -> Result<i64, Status> {
+/// The user behind a per-user credential, or `PERMISSION_DENIED` for a shared token.
+fn require_user<T>(request: &Request<T>) -> Result<i64, Status> {
     caller_of(request).ok_or_else(|| Status::permission_denied(fleet_proto::ERR_NEEDS_USER_TOKEN))
 }
 
@@ -1018,7 +1019,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<CreateWorkProjectRequest>,
     ) -> Result<Response<WorkProject>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .create_work_project(user_id, request.get_ref())
@@ -1031,7 +1032,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ListWorkProjectsRequest>,
     ) -> Result<Response<ListWorkProjectsReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_work_projects(user_id)
@@ -1044,7 +1045,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<SetWorkSlicesRequest>,
     ) -> Result<Response<WorkProject>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .set_work_slices(user_id, request.get_ref())
@@ -1057,7 +1058,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<AddWorkItemRequest>,
     ) -> Result<Response<WorkItem>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .add_work_item(user_id, request.get_ref())
@@ -1070,7 +1071,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ListWorkItemsRequest>,
     ) -> Result<Response<ListWorkItemsReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_work_items(user_id, request.get_ref())
@@ -1083,7 +1084,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<GetWorkItemRequest>,
     ) -> Result<Response<GetWorkItemReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .get_work_item(user_id, request.get_ref())
@@ -1096,7 +1097,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<AddWorkDepRequest>,
     ) -> Result<Response<WorkItem>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .add_work_dep(user_id, request.get_ref())
@@ -1109,7 +1110,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<RemoveWorkDepRequest>,
     ) -> Result<Response<WorkItem>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .remove_work_dep(user_id, request.get_ref())
@@ -1122,7 +1123,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<CancelWorkRequest>,
     ) -> Result<Response<WorkItem>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .cancel_work(user_id, request.get_ref())
@@ -1135,7 +1136,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<UnblockWorkRequest>,
     ) -> Result<Response<WorkItem>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .unblock_work(user_id, request.get_ref())
@@ -1148,7 +1149,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<NextWorkRequest>,
     ) -> Result<Response<NextWorkReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .next_work(user_id, request.get_ref())
@@ -1161,7 +1162,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ClaimWorkRequest>,
     ) -> Result<Response<WorkAttempt>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .claim_work(user_id, request.get_ref())
@@ -1174,7 +1175,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<RenewLeaseRequest>,
     ) -> Result<Response<WorkAttempt>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .renew_lease(user_id, request.get_ref())
@@ -1187,7 +1188,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ImportWorkRequest>,
     ) -> Result<Response<ImportWorkReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .import_work(user_id, request.get_ref(), &self.work_redactor)
@@ -1200,7 +1201,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ExportWorkRequest>,
     ) -> Result<Response<ExportWorkReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .export_work(user_id, request.get_ref())
@@ -1213,7 +1214,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ReportAttemptRequest>,
     ) -> Result<Response<WorkAttempt>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .report_attempt(user_id, request.get_ref(), &self.work_redactor)
@@ -1226,7 +1227,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<AddWorkNoteRequest>,
     ) -> Result<Response<WorkEvent>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .add_work_note(user_id, request.get_ref())
@@ -1239,7 +1240,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<RecordWorkDeferRequest>,
     ) -> Result<Response<WorkDefer>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .record_work_defer(user_id, request.get_ref())
@@ -1252,7 +1253,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ResolveWorkDeferRequest>,
     ) -> Result<Response<WorkDefer>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .resolve_work_defer(user_id, request.get_ref())
@@ -1265,7 +1266,7 @@ impl FleetWork for FleetService {
         &self,
         request: Request<ListWorkDefersRequest>,
     ) -> Result<Response<ListWorkDefersReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_work_defers(user_id, request.get_ref())
@@ -1402,7 +1403,7 @@ impl FleetEdit for FleetService {
         &self,
         request: Request<FileEditRequest>,
     ) -> Result<Response<SuggestedEdit>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .file_edit(
@@ -1420,7 +1421,7 @@ impl FleetEdit for FleetService {
         &self,
         request: Request<ListEditsRequest>,
     ) -> Result<Response<ListEditsReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_edits(user_id, request.get_ref())
@@ -1433,7 +1434,7 @@ impl FleetEdit for FleetService {
         &self,
         request: Request<GetEditRequest>,
     ) -> Result<Response<SuggestedEdit>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .get_edit(user_id, request.get_ref())
@@ -1446,7 +1447,7 @@ impl FleetEdit for FleetService {
         &self,
         request: Request<DecideEditRequest>,
     ) -> Result<Response<SuggestedEdit>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .decide_edit(user_id, request.get_ref())
@@ -1462,7 +1463,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<OpenRetroRequest>,
     ) -> Result<Response<Retro>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .open_retro(user_id, request.get_ref(), &self.work_redactor)
@@ -1475,7 +1476,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<CloseRetroRequest>,
     ) -> Result<Response<Retro>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .close_retro(user_id, request.get_ref())
@@ -1488,7 +1489,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<ListRetrosRequest>,
     ) -> Result<Response<ListRetrosReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_retros(user_id, request.get_ref())
@@ -1501,7 +1502,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<FileImprovementRequest>,
     ) -> Result<Response<Improvement>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .file_improvement(user_id, request.get_ref(), &self.work_redactor)
@@ -1514,7 +1515,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<ListImprovementsRequest>,
     ) -> Result<Response<ListImprovementsReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_improvements(user_id, request.get_ref())
@@ -1527,7 +1528,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<DispositionImprovementRequest>,
     ) -> Result<Response<Improvement>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .disposition_improvement(user_id, request.get_ref(), &self.work_redactor)
@@ -1540,7 +1541,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<RecordPitfallRequest>,
     ) -> Result<Response<Pitfall>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .record_pitfall(user_id, request.get_ref(), &self.work_redactor)
@@ -1553,7 +1554,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<ListPitfallsRequest>,
     ) -> Result<Response<ListPitfallsReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .list_pitfalls(user_id, request.get_ref())
@@ -1566,7 +1567,7 @@ impl FleetRetro for FleetService {
         &self,
         request: Request<GetWorkBriefRequest>,
     ) -> Result<Response<GetWorkBriefReply>, Status> {
-        let user_id = work_user(&request)?;
+        let user_id = require_user(&request)?;
         let reply = self
             .store
             .get_work_brief(user_id, request.get_ref())
@@ -2013,6 +2014,42 @@ pub fn router_with_environments(
         environments,
         UpdateRelay::default(),
     ))
+}
+
+/// Builds the gRPC router of the internal listener: the services of [`router`] behind `auth`
+/// with the browser session arm on (ADR-0042). Only the UI server reaches this listener.
+pub fn internal_router(store: &Store, auth: &BearerAuth) -> Router<Stack<BearerAuth, Identity>> {
+    let auth = auth.clone().with_session_arm();
+    server().layer(auth.clone()).add_routes(routes(
+        store,
+        &auth,
+        None,
+        None,
+        UpdateRelay::default(),
+    ))
+}
+
+/// Serves the gRPC services on the internal listener until `shutdown` resolves, with the
+/// browser session arm on and no web pages. The routes match [`serve_with_environments`].
+///
+/// # Errors
+///
+/// Returns the transport error that stopped the server.
+pub async fn serve_internal(
+    store: &Store,
+    auth: &BearerAuth,
+    credentials: Option<CredentialService>,
+    environments: Option<EnvironmentService>,
+    update: UpdateRelay,
+    incoming: TcpIncoming,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), tonic::transport::Error> {
+    let auth = auth.clone().with_session_arm();
+    server()
+        .layer(auth.clone())
+        .add_routes(routes(store, &auth, credentials, environments, update))
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await
 }
 
 fn server() -> Server {

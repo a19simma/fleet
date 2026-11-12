@@ -76,13 +76,13 @@ async fn gate<'a>(cx: &'a Cx, form: &HashMap<String, String>) -> Result<(Session
 #[page("/box-tokens")]
 async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
-    let tokens = tokens(cx)?;
+    tokens(cx)?;
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
     let listed: Vec<Listed> = sqlx::query_as(LIST)
         .bind(session.user_id)
-        .fetch_all(&tokens.pool)
+        .fetch_all(auth.pool())
         .await
         .map_err(|_| fail(AuthError::Internal))?;
     let rows: Vec<Row> = listed

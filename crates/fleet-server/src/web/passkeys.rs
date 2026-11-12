@@ -24,7 +24,7 @@ use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 use crate::cred::limiter::Limiter;
 use crate::cred::password::BootstrapPassword;
-use crate::cred::users::{PasskeyRow, UserError, Users, validate_username};
+use crate::cred::users::{LOCK_USER, UserError, Users, validate_username};
 
 /// Name of the session cookie. The `__Host-` prefix pins it to the host, `Path=/` and HTTPS.
 pub const SESSION_COOKIE: &str = "__Host-fleet_session";
@@ -47,7 +47,6 @@ const UPDATE_KEY: &str = "UPDATE passkeys SET public_key = $2 WHERE credential_i
 const INSERT_KEY: &str =
     "INSERT INTO passkeys (user_id, credential_id, public_key) VALUES ($1, $2, $3)";
 const MARK_USED: &str = "UPDATE passkeys SET last_used_at = now() WHERE credential_id = $1";
-const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const LIVE_SESSION: &str = "\
 SELECT 1 FROM web_sessions WHERE id_hash = sha256($1::bytea) AND user_id = $2 \
 AND expires_at > now() AND last_seen > now() - ($3::bigint * interval '1 second')";
@@ -58,11 +57,6 @@ VALUES (sha256($1::bytea), $2, $3, now() + ($4::bigint * interval '1 second'))";
 const PURGE_SESSIONS: &str = "\
 DELETE FROM web_sessions \
 WHERE expires_at <= now() OR last_seen <= now() - ($1::bigint * interval '1 second')";
-const FIND_SESSION: &str = "\
-UPDATE web_sessions s SET last_seen = now() FROM users u \
-WHERE u.id = s.user_id AND s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
-AND s.last_seen > now() - ($2::bigint * interval '1 second') \
-RETURNING s.user_id, u.username, s.csrf";
 const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
 
 /// Why a web auth step failed. Messages are fixed text and never echo client input.
@@ -334,35 +328,8 @@ impl WebAuth {
         Ok((ceremony, challenge))
     }
 
-    /// Lists the user's passkeys in creation order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub async fn list_passkeys(&self, user_id: i64) -> Result<Vec<PasskeyRow>, AuthError> {
-        Ok(self.users.list_passkeys(user_id).await?)
-    }
-
-    /// Deletes one of the user's passkeys, never the last one, through
-    /// [`Users::delete_passkey`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Refused`] for an unknown id, another user's passkey, or the
-    /// user's only passkey.
-    pub async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<(), AuthError> {
-        Ok(self.users.delete_passkey(user_id, passkey_id).await?)
-    }
-
-    /// Issues a single-use code for registering a passkey on a new device, through
-    /// [`Users::new_device_code`]. It expires after
-    /// [`crate::cred::users::NEW_DEVICE_CODE_TTL_MINUTES`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Refused`] for a missing user or an ended session.
-    pub async fn new_device_code(&self, user_id: i64, cookie: &[u8]) -> Result<Secret, AuthError> {
-        Ok(self.users.new_device_code(user_id, cookie).await?)
+    pub(super) const fn users(&self) -> &Users {
+        &self.users
     }
 
     pub(super) const fn pool(&self) -> &PgPool {
@@ -760,43 +727,22 @@ impl WebAuth {
         Ok(session)
     }
 
-    /// Resolves a session cookie value to its user, or `None` when unknown or expired.
+    /// Resolves a session cookie value to its user, or `None` when unknown or expired, through
+    /// [`Users::resolve_session`], and moves the idle window with [`Users::touch_session`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Internal`] for a database failure.
     pub async fn session(&self, cookie: &[u8]) -> Result<Option<SessionInfo>, AuthError> {
-        let row: Option<(i64, String, String)> = sqlx::query_as(FIND_SESSION)
-            .bind(cookie)
-            .bind(SESSION_IDLE_SECS)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|(user_id, username, csrf)| SessionInfo {
-            user_id,
-            username,
-            csrf: Secret::new(csrf),
+        let Some(owner) = self.users.resolve_session(cookie).await? else {
+            return Ok(None);
+        };
+        self.users.touch_session(cookie).await?;
+        Ok(Some(SessionInfo {
+            user_id: owner.user_id,
+            username: owner.username,
+            csrf: owner.csrf,
         }))
-    }
-
-    /// Reads the admin flag of `user_id` from the database, never from a session row.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub(super) async fn is_admin(&self, user_id: i64) -> Result<bool, AuthError> {
-        self.users
-            .is_admin(user_id)
-            .await
-            .map_err(|_| AuthError::Internal)
-    }
-
-    /// Deletes the session behind a cookie value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub async fn logout(&self, cookie: &[u8]) -> Result<(), AuthError> {
-        Ok(self.users.end_session(cookie).await?)
     }
 
     async fn keys(&self, user_id: i64) -> Result<Vec<Passkey>, AuthError> {

@@ -540,6 +540,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Address of the health listener.
     pub health_listen: SocketAddr,
+    /// Address of the internal gRPC listener, from `FLEET_INTERNAL_LISTEN`. Only this listener
+    /// accepts a browser session (ADR-0042). `None` when unset or empty: no internal listener.
+    pub internal_listen: Option<SocketAddr>,
     /// Postgres connection URL.
     pub database_url: Secret,
     /// Box bearer token: `FleetIngest` and `FleetWorker`.
@@ -723,6 +726,22 @@ fn address(
             var,
             reason: err.to_string(),
         })
+}
+
+fn optional_address(
+    lookup: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    lookup(var)
+        .filter(|v| !v.is_empty())
+        .map(|raw| {
+            raw.parse()
+                .map_err(|err: std::net::AddrParseError| ConfigError::Invalid {
+                    var,
+                    reason: err.to_string(),
+                })
+        })
+        .transpose()
 }
 
 fn whole(
@@ -1008,6 +1027,7 @@ impl Config {
         Ok(Self {
             listen: address(&lookup, "FLEET_LISTEN", DEFAULT_LISTEN)?,
             health_listen: address(&lookup, "FLEET_HEALTH_LISTEN", DEFAULT_HEALTH_LISTEN)?,
+            internal_listen: optional_address(&lookup, "FLEET_INTERNAL_LISTEN")?,
             database_url: Secret::new(database_url),
             token,
             client_token,
@@ -1067,6 +1087,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.to_string(), "127.0.0.1:7070");
         assert_eq!(config.health_listen.to_string(), "0.0.0.0:7072");
+        assert_eq!(config.internal_listen, None);
         assert_eq!(config.token.expose(), TOKEN);
         assert_eq!(config.model_allowlist, None);
     }
@@ -1522,6 +1543,32 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.port(), 9000);
         assert_eq!(config.health_listen.port(), 9001);
+    }
+
+    #[test]
+    fn internal_listen_is_off_when_empty_and_parsed_when_set() {
+        let with = |raw: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("FLEET_DATABASE_URL", "postgres://h/db"),
+                ("FLEET_TOKEN", TOKEN),
+                ("FLEET_INTERNAL_LISTEN", raw),
+            ]))
+        };
+        assert_eq!(with("").unwrap().internal_listen, None);
+        assert_eq!(
+            with("0.0.0.0:7071")
+                .unwrap()
+                .internal_listen
+                .map(|a| a.to_string()),
+            Some("0.0.0.0:7071".to_owned())
+        );
+        assert!(matches!(
+            with("not an address"),
+            Err(ConfigError::Invalid {
+                var: "FLEET_INTERNAL_LISTEN",
+                ..
+            })
+        ));
     }
 
     #[test]

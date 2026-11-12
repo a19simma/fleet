@@ -400,10 +400,8 @@ async fn api_token_is_stored_as_hash_and_shown_once(pool: PgPool) {
     assert_eq!(users.authenticate(&plain).await.unwrap(), Some(alice));
     users.revoke_api_token(alice, made.id).await.unwrap();
     assert_eq!(users.authenticate(&plain).await.unwrap(), None);
-    assert!(matches!(
-        users.revoke_api_token(alice, made.id).await,
-        Err(UserError::NotFound)
-    ));
+    users.revoke_api_token(alice, made.id).await.unwrap();
+    assert_eq!(users.authenticate(&plain).await.unwrap(), None);
 }
 
 #[sqlx::test]

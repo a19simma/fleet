@@ -22,6 +22,9 @@ pub const MAX_USERNAME_LEN: usize = 64;
 /// The most active per-Box tokens one user holds.
 pub const MAX_ACTIVE_BOX_TOKENS: i64 = 20;
 
+/// Most live (unrevoked) API tokens one user may hold.
+pub const MAX_LIVE_API_TOKENS: i64 = 50;
+
 /// The default lifetime of a per-Box token in days.
 pub const DEFAULT_BOX_TOKEN_DAYS: u32 = fleet_core::box_token::DEFAULT_DAYS;
 
@@ -52,7 +55,7 @@ WHERE t.hash = sha256($1::bytea) AND t.revoked_at IS NULL";
 const FIND_USER_CODE: &str = "\
 SELECT user_id FROM setup_codes \
 WHERE hash = sha256($1::bytea) AND used_at IS NULL AND expires_at > now()";
-const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
+pub(crate) const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const REDEEM_USER_CODE: &str = "\
 UPDATE setup_codes SET used_at = now() \
 WHERE hash = sha256($1::bytea) AND used_at IS NULL AND expires_at > now() RETURNING user_id";
@@ -65,7 +68,9 @@ const AUDIT_PASSWORD_REVOKED: &str = "\
 INSERT INTO admin_audit (action, user_id, username, operator) \
 VALUES ('bootstrap_password_revoked', $1, $2, 'server')";
 const REVOKE_TOKEN: &str = "\
-UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL";
+UPDATE api_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1 AND user_id = $2";
+const COUNT_LIVE_TOKENS: &str =
+    "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL";
 
 const LOCK_BOX_TOKEN_OWNER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const EXPIRE_BOX_TOKENS: &str = "\
@@ -131,6 +136,10 @@ pub enum UserError {
     TooManyBoxTokens,
     /// The passkey is the user's only one, and deleting it would lock the user out.
     LastPasskey,
+    /// No such passkey, or it belongs to another user.
+    PasskeyNotFound,
+    /// The user already holds [`MAX_LIVE_API_TOKENS`] live API tokens.
+    TooManyApiTokens,
     /// The database failed.
     Db(sqlx::Error),
 }
@@ -151,6 +160,8 @@ impl fmt::Display for UserError {
             Self::BoxNameTaken => "box name is taken",
             Self::TooManyBoxTokens => "too many active box tokens",
             Self::LastPasskey => "the last passkey cannot be deleted",
+            Self::PasskeyNotFound => "passkey not found",
+            Self::TooManyApiTokens => "too many api tokens",
             Self::Db(_) => "user store database error",
         })
     }
@@ -375,7 +386,7 @@ mod account;
 
 pub use account::{
     ApiTokenLabel, ApiTokenRow, MAX_API_TOKEN_LABEL_CHARS, NEW_DEVICE_CODE_TTL_MINUTES, PasskeyRow,
-    SessionOwner,
+    SESSION_TOUCH_SECS, SessionOwner,
 };
 
 /// Users, API tokens and the in-memory setup code over one pool.
@@ -702,23 +713,56 @@ impl Users {
             .ok_or(UserError::BadSetupCode)
     }
 
-    /// Creates an API token for `user_id`. Only its SHA-256 is stored.
+    /// Creates an API token for `user_id`, at most [`MAX_LIVE_API_TOKENS`] live at once. Only
+    /// its SHA-256 is stored.
     ///
     /// # Errors
     ///
-    /// Returns [`UserError::Db`] for a database failure.
+    /// The errors of [`Users::create_api_token_capped`].
     pub async fn create_api_token(
         &self,
         user_id: i64,
         label: &str,
     ) -> Result<NewApiToken, UserError> {
+        self.create_api_token_capped(user_id, label, MAX_LIVE_API_TOKENS)
+            .await
+    }
+
+    /// Creates an API token for `user_id` unless the user already holds `cap` live ones. The
+    /// user row is locked `FOR UPDATE`, so two creates cannot both pass the cap. A revoked token
+    /// does not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::NoSuchUser`] for an unknown user, [`UserError::TooManyApiTokens`]
+    /// at the cap and [`UserError::Db`] for a database failure.
+    pub async fn create_api_token_capped(
+        &self,
+        user_id: i64,
+        label: &str,
+        cap: i64,
+    ) -> Result<NewApiToken, UserError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_USER)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(UserError::NoSuchUser)?;
+        let live: i64 = sqlx::query_scalar(COUNT_LIVE_TOKENS)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if live >= cap {
+            return Err(UserError::TooManyApiTokens);
+        }
         let token = Secret::new(format!("{TOKEN_PREFIX}{}", random_hex()));
         let id: i64 = sqlx::query_scalar(INSERT_TOKEN)
             .bind(user_id)
             .bind(token.expose())
             .bind(label)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(NewApiToken { id, token })
     }
 
@@ -894,12 +938,13 @@ impl Users {
         Ok(())
     }
 
-    /// Revokes the user's token. A revoked token no longer authenticates.
+    /// Revokes the user's token. A revoked token no longer authenticates. Revoking one of the
+    /// user's already revoked tokens succeeds and keeps the first revocation time.
     ///
     /// # Errors
     ///
-    /// Returns [`UserError::NotFound`] when the id is unknown, revoked or owned by another user
-    /// and [`UserError::Db`] for a database failure.
+    /// Returns [`UserError::NotFound`] when the id is unknown or owned by another user and
+    /// [`UserError::Db`] for a database failure.
     pub async fn revoke_api_token(&self, user_id: i64, token_id: i64) -> Result<(), UserError> {
         let done = sqlx::query(REVOKE_TOKEN)
             .bind(token_id)
