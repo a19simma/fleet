@@ -6,7 +6,9 @@ Kubernetes manifests for fleet-server. An Argo CD Application in the cluster ope
 
 - `deployment.yaml`: the fleet-server Deployment in namespace `fleet-server`.
 - `service.yaml`: a ClusterIP Service for the gRPC port (7070) and the health port (7072).
-- `kustomization.yaml`: lists the manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag 0.4.0. That tag is a baseline floor.
+- `deployment-ui.yaml`: the fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
+- `service-ui.yaml`: a ClusterIP Service `fleet-ui` on port 3000, named `http`.
+- `kustomization.yaml`: lists the manifests and pins the images `harbor.simonmalm.com/fleet/fleet-server` and `harbor.simonmalm.com/fleet/fleet-ui` to tag 0.4.0. That tag is a baseline floor. Both images carry the same version on every release tag.
 - `master-key-generator.yaml` and `master-key-externalsecret.yaml`: an external-secrets Password generator and an ExternalSecret that create Secret `fleet-master-key` once. See Master key. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` do the same for the bootstrap password. See Bootstrap password.
 - `check-master-key-kind.sh`: creates a uniquely named kind cluster, installs external-secrets, applies both objects, and proves a restricted pod reads the key ring file, the mount is read-only, and the key survives a forced sync, a controller restart and an ExternalSecret recreate. It deletes only its own cluster. Needs `kind`, `kubectl`, `helm` and network access.
 - `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
@@ -102,9 +104,26 @@ The server limits App mints to `MAX_APP_MINTS_PER_JOB` (34) per Job and `MAX_APP
 
 The ADR-0048 server switch for Profile `tools` is removed. The server stops startup while that variable is set, to any value, so unset it. An admin grants the `profile:tools` capability per user instead (ADR-0054). Set `FLEET_MODEL_ALLOWLIST` and also set `model_allowlist` in each Box's `/etc/fleetd/config.toml`: fleetd re-checks the model before spawn, and with no `model_allowlist` the Box trusts the server alone. A Box also needs the `[mise]` section, see [deploy/README.md](../deploy/README.md#bundled-mise-and-the-mise-section).
 
+## fleet-ui
+
+The deploy contract is in [docs/design/ui-rewrite.md](../docs/design/ui-rewrite.md#deploy-contract). The Deployment keeps the placeholder `ORIGIN=https://fleet.example.com`, like `FLEET_WEB_ORIGIN` on fleet-server. The operator patches it to the route origin. Values on the dev server:
+
+| Variable | Dev value |
+|---|---|
+| `ORIGIN` | `https://fleet.simonmalm.com` |
+| `PORT` | `3000` |
+| `HOST` | `0.0.0.0` |
+| `FLEET_GRPC_URL` | `http://fleet-server:7070` |
+| `FLEET_WEB_URL` | `http://fleet-server:7070` |
+| `PROTOCOL_HEADER` | `x-forwarded-proto` |
+| `ADDRESS_HEADER` | `x-forwarded-for` |
+| `XFF_DEPTH` | `1` |
+
+The root filesystem is read-only. An `emptyDir` at `/tmp` gives Node a writable temp directory.
+
 ## Image tag
 
-The Argo CD Image Updater with the `argocd` write-back method overrides the kustomize image tag on the Application. It needs no git write access. The `newTag` in `kustomization.yaml` is the lowest version a fresh sync uses.
+The Argo CD Image Updater with the `argocd` write-back method overrides the kustomize image tag on the Application. It needs no git write access. The `newTag` in `kustomization.yaml` is the lowest version a fresh sync uses. Track `fleet-ui` with the same tag constraint as `fleet-server`.
 
 ## Trust model
 

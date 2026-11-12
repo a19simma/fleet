@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-ui
+  namespace: fleet-server
+  labels:
+    app: fleet-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fleet-ui
+  template:
+    metadata:
+      labels:
+        app: fleet-ui
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+      containers:
+        - name: fleet-ui
+          image: harbor.simonmalm.com/fleet/fleet-ui:0.4.0
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: ORIGIN
+              value: https://fleet.example.com
+            - name: PORT
+              value: "3000"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: FLEET_GRPC_URL
+              value: http://fleet-server:7070
+            - name: FLEET_WEB_URL
+              value: http://fleet-server:7070
+            - name: PROTOCOL_HEADER
+              value: x-forwarded-proto
+            - name: ADDRESS_HEADER
+              value: x-forwarded-for
+            - name: XFF_DEPTH
+              value: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+              ephemeral-storage: 64Mi
+            limits:
+              memory: 256Mi
+              ephemeral-storage: 128Mi

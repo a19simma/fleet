@@ -10,7 +10,7 @@ failures=0
 fresh() {
   d="$scratch/$1"
   mkdir -p "$d"
-  cp "$here/kustomization.yaml" "$here/deployment.yaml" "$here/service.yaml" "$here/master-key-generator.yaml" "$here/master-key-externalsecret.yaml" "$here/bootstrap-password-generator.yaml" "$here/bootstrap-password-externalsecret.yaml" "$d/"
+  cp "$here/kustomization.yaml" "$here/deployment.yaml" "$here/service.yaml" "$here/deployment-ui.yaml" "$here/service-ui.yaml" "$here/master-key-generator.yaml" "$here/master-key-externalsecret.yaml" "$here/bootstrap-password-generator.yaml" "$here/bootstrap-password-externalsecret.yaml" "$d/"
   printf '%s\n' "$d"
 }
 
