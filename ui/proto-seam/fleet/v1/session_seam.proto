@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+service FleetSession {
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
+}
+
+message GetSessionRequest {}
+
+message GetSessionResponse {
+  int64 user_id = 1;
+  string username = 2;
+  bool is_admin = 3;
+  string csrf_token = 4;
+}

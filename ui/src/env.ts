@@ -1,0 +1,23 @@
+import { defineEnvVars } from '@sveltejs/kit/env';
+
+function optionalUrl(value: string | undefined): URL | undefined {
+	return value !== undefined && URL.canParse(value) ? new URL(value) : undefined;
+}
+
+/**
+ * Server environment.
+ *
+ * Both URLs parse to `undefined` when unset or invalid, because the build
+ * analyses routes without them. The `init` hook refuses to start the server
+ * when either is missing.
+ */
+export const variables = defineEnvVars({
+	FLEET_GRPC_URL: {
+		description: 'fleet-server gRPC base URL, plain http:// for h2c',
+		schema: optionalUrl
+	},
+	FLEET_WEB_URL: {
+		description: 'fleet-server web base URL for proxied paths',
+		schema: optionalUrl
+	}
+});
