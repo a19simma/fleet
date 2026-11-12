@@ -363,6 +363,23 @@ Before cutover, run a CLI gRPC call against the dev server (`fleet jobs list` th
 
 Rollback: point the `/` HTTPRoute rule back at `fleet-server:7070` and remove the `/passkey/` and `/static/passkey.js` rules. `fleet-server` still serves every Topcoat page, so the web UI returns to its current state with no image change. The GRPCRoute stays as it is. The `fleet-ui` Deployment can stay running or scale to zero.
 
+### Ship steps
+
+The orchestrator session runs these in order. Each step names its check; stop at the first failed check.
+
+1. Push. `git push origin feat/ui-sveltekit`, then fast-forward `main` to it after the full verify passes on the pushed commit: `git checkout main && git merge --ff-only feat/ui-sveltekit && git push origin main`.
+2. Tag. `git tag v0.5.0-rc.1 main && git push origin v0.5.0-rc.1`. The tag triggers `.forgejo/workflows/image.yml` and `release.yml`.
+3. Image tags. When the `publish` matrix is green, Harbor holds for each of `fleet/fleet-server` and `fleet/fleet-ui`: `0.5.0-rc.1-amd64`, `0.5.0-rc.1-arm64` and the manifest `0.5.0-rc.1`. No `0.5` and no `latest`, because the version carries a pre-release suffix.
+4. Digest check. For each image run `docker buildx imagetools inspect harbor.simonmalm.com/fleet/<image>:0.5.0-rc.1`. The manifest lists exactly two platforms, `linux/amd64` and `linux/arm64`, and each platform digest equals the digest of the matching `-amd64` or `-arm64` tag. Record the manifest digest of both images for the report and the rollback.
+5. Deploy the workloads. Sync the Argo CD Application for `infra/` with the image floor `0.5.0-rc.1` for both images, after adding `NetworkPolicy` to the project's allowed kinds and patching `ORIGIN` to `https://fleet.simonmalm.com`. Check: `fleet-server` serves 7070, 7071 and 7072, and the `fleet-ui` pod is Ready (its `/readyz` reaches `fleet-server:7071`). The routes do not change in this step, so the browser still reaches Topcoat.
+6. gRPC check before cutover. `mise run fleet jobs list` against the dev server passes. Record the output.
+7. Route commit order in the operator repo, one commit each, sync after each:
+   1. Leave the GRPCRoute for `/fleet.v1.` on `fleet-server:7070` as it is. If it is missing the h2c backend setting, fix that first in its own commit and re-run the gRPC check.
+   2. Add the `/passkey/` prefix and exact `/static/passkey.js` HTTPRoute rules to `fleet-server:7070`. Nothing changes for users, since `/` still points there.
+   3. Point the `/` HTTPRoute rule at `fleet-ui:3000`. This is the cutover.
+8. gRPC check after cutover. Repeat step 6. Then load `https://fleet.simonmalm.com/` in a browser, sign in with a passkey, open Boxes, Jobs and Account, and confirm the browser console shows no CSP violation beyond the one tolerated announcer `style-src-attr` report.
+9. Rollback. Revert operator commit 7.3 (point `/` back at `fleet-server:7070`) and sync; commits 7.1 and 7.2 stay, since `fleet-server` serves those paths in both states. If the images themselves are bad, set both `newTag` entries back to `0.4.3` in an Image Updater override; a 0.4.x `fleet-server` has no 7071 listener, so scale `fleet-ui` to zero first. Never delete the tag.
+
 ## Stopped wave C worktrees
 
 Read `ui-c1` to `ui-c4` and `ui-d1` for intent only. Under E, discard the render code and port the intent into Svelte components. Under D, merge after review.
