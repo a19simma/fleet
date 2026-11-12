@@ -2,22 +2,25 @@
 set -eu
 
 usage() {
-  echo "usage: install.sh --base-url <https://forge host> --repo <owner/repo> --tag <vX.Y.Z>" >&2
+  echo "usage: install.sh --base-url <https://forge host> --repo <owner/repo> --tag <vX.Y.Z> [--root <dir>]" >&2
   exit 2
 }
 
 base_url=""
 repo=""
 tag=""
+root=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base-url) [ "$#" -ge 2 ] || usage; base_url="$2"; shift 2 ;;
     --repo) [ "$#" -ge 2 ] || usage; repo="$2"; shift 2 ;;
     --tag) [ "$#" -ge 2 ] || usage; tag="$2"; shift 2 ;;
+    --root) [ "$#" -ge 2 ] || usage; root="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
 [ -n "$base_url" ] && [ -n "$repo" ] && [ -n "$tag" ] || usage
+case "$root" in ""|/*) ;; *) usage ;; esac
 
 case "$base_url" in https://*) ;; *) echo "install: --base-url must be https://" >&2; exit 2 ;; esac
 case "$base_url" in *[!A-Za-z0-9.:/_-]*) echo "install: bad --base-url" >&2; exit 2 ;; esac
@@ -56,36 +59,32 @@ mkdir "$work/bin" "$work/deploy"
 tar -xzf "$work/$fleetd_tar" -C "$work/bin" fleetd
 tar -xzf "$work/fleet-deploy.tar.gz" -C "$work/deploy"
 
-install -m 0755 -o root -g root "$work/bin/fleetd" /usr/local/bin/fleetd
+install -d -m 0755 "$root/usr/local/bin"
+install -m 0755 -o root -g root "$work/bin/fleetd" "$root/usr/local/bin/fleetd"
 
 if ! command -v pkaction >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y polkitd >/dev/null
 fi
-install -d -m 0755 /etc/sysusers.d /etc/tmpfiles.d /etc/polkit-1/rules.d /etc/systemd/system
+install -d -m 0755 "$root/etc/sysusers.d" "$root/etc/tmpfiles.d" "$root/etc/polkit-1/rules.d" "$root/etc/systemd/system"
 
 d="$work/deploy"
-install -m 0644 "$d/sysusers.d/fleet.conf" /etc/sysusers.d/fleet.conf
-install -m 0644 "$d/tmpfiles.d/fleet.conf" /etc/tmpfiles.d/fleet.conf
-install -m 0644 "$d/polkit/50-fleet-agent.rules" /etc/polkit-1/rules.d/50-fleet-agent.rules
-install -m 0644 "$d/fleet-agent@.service" /etc/systemd/system/fleet-agent@.service
-install -m 0644 "$d/fleet-env@.service" /etc/systemd/system/fleet-env@.service
-install -m 0644 "$d/fleet-tool-install@.service" /etc/systemd/system/fleet-tool-install@.service
-install -m 0644 "$d/fleetd-systemd.service" /etc/systemd/system/fleetd.service
-install -d -m 0755 /etc/claude-code
-install -m 0644 -o root -g root "$d/managed-settings.json" /etc/claude-code/managed-settings.json
+install -m 0644 "$d/sysusers.d/fleet.conf" "$root/etc/sysusers.d/fleet.conf"
+install -m 0644 "$d/tmpfiles.d/fleet.conf" "$root/etc/tmpfiles.d/fleet.conf"
+install -m 0644 "$d/polkit/50-fleet-agent.rules" "$root/etc/polkit-1/rules.d/50-fleet-agent.rules"
+install -m 0644 "$d/fleet-agent@.service" "$root/etc/systemd/system/fleet-agent@.service"
+install -m 0644 "$d/fleet-env@.service" "$root/etc/systemd/system/fleet-env@.service"
+install -m 0644 "$d/fleet-tool-install@.service" "$root/etc/systemd/system/fleet-tool-install@.service"
+install -m 0644 "$d/fleetd-systemd.service" "$root/etc/systemd/system/fleetd.service"
+install -d -m 0755 "$root/etc/claude-code"
+install -m 0644 -o root -g root "$d/managed-settings.json" "$root/etc/claude-code/managed-settings.json"
 
 systemd-sysusers
 systemd-tmpfiles --create
-install -d -m 0755 /etc/swarm /etc/fleetd
+install -d -m 0755 "$root/etc/swarm" "$root/etc/fleetd"
 
-if [ -e /etc/swarm/secrets.env ]; then
-  chown fleetd:fleetd /etc/swarm/secrets.env
-  chmod 0600 /etc/swarm/secrets.env
-fi
-
-if [ ! -e /etc/fleetd/config.toml ]; then
-  printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n' > /etc/fleetd/config.toml
-  chmod 0644 /etc/fleetd/config.toml
+if [ ! -e "$root/etc/fleetd/config.toml" ]; then
+  printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n' > "$root/etc/fleetd/config.toml"
+  chmod 0644 "$root/etc/fleetd/config.toml"
 fi
 
 systemctl daemon-reload
