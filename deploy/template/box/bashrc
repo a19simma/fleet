@@ -1,0 +1,4 @@
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+case $- in *i*) ;; *) return ;; esac
+PS1='\u@\h:\w\$ '

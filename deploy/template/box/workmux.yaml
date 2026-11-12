@@ -1,0 +1,8 @@
+mode: session
+nerdfont: false
+sandbox:
+  enabled: false
+agents:
+  cc-yolo:
+    type: claude
+    command: /usr/local/bin/swarm-claude
