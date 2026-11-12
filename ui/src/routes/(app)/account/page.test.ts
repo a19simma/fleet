@@ -10,24 +10,18 @@ import {
 	ListPasskeysReplySchema,
 	RevokeApiTokenReplySchema
 } from '#lib/gen/fleet/v1/fleet_pb.js';
-import { fakeRpc, signedIn, type FakeCall, type FakeServices } from '#lib/server/testing.js';
+import { fakeRpc, signedIn, testEvent, type FakeCall, type FakeServices } from '#lib/server/testing.js';
 import { actions, load } from './+page.server.js';
 
 type LoadEvent = Parameters<typeof load>[0];
 type ActionEvent = Parameters<typeof actions.create>[0];
 
-function form(fields: Record<string, string>): Request {
-	const body = new URLSearchParams(fields);
-	return new Request('http://ui.test/account', { method: 'POST', body });
-}
-
 function actionEvent(impl: FakeServices, fields: Record<string, string>) {
 	const log: FakeCall[] = [];
-	const ev = {
+	const ev = testEvent<ActionEvent>('/account', {
 		locals: signedIn(fakeRpc(impl, log)),
-		request: form(fields),
-		url: new URL('http://ui.test/account')
-	} as unknown as ActionEvent;
+		init: { method: 'POST', body: new URLSearchParams(fields) }
+	});
 	return { ev, log };
 }
 
@@ -55,10 +49,7 @@ describe('account load', () => {
 					)
 			}
 		});
-		const out = await load({
-			locals: signedIn(rpc),
-			setHeaders: (h: Record<string, string>) => Object.assign(headers, h)
-		} as unknown as LoadEvent);
+		const out = await load(testEvent<LoadEvent>('/account', { locals: signedIn(rpc), headers }));
 		expect(headers['cache-control']).toBe('no-store');
 		expect(out.tokens).toEqual([
 			{ id: '2', label: 'ci', createdAt: '2026-01-02 03:04 UTC', status: 'done' },
@@ -131,12 +122,12 @@ describe('account actions', () => {
 		expect(await actions.deletePasskey(ok.ev)).toEqual({ deleted: true });
 	});
 
-	it('builds the device address from the origin', async () => {
+	it('builds the device address from the configured origin, not the request', async () => {
 		const { ev, log } = actionEvent(
 			{ account: { createDeviceCode: () => Promise.resolve(create(CreateDeviceCodeReplySchema, { code: 'ABCD-1234', expiresInMinutes: 10 })) } },
 			{ csrf: 'c' }
 		);
-		expect(await actions.deviceCode(ev)).toEqual({ device: { url: 'http://ui.test/enroll/ABCD-1234', minutes: 10 } });
+		expect(await actions.deviceCode(ev)).toEqual({ device: { url: 'https://fleet.example/enroll/ABCD-1234', minutes: 10 } });
 		expect(log[0]?.csrf).toBe('c');
 	});
 });

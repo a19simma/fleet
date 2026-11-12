@@ -1,13 +1,36 @@
 import type { MessageInitShape } from '@bufbuild/protobuf';
-import { JobState, type ListJobsPageRequestSchema } from '#lib/gen/fleet/v1/fleet_pb.js';
+import type { JobState, ListJobsPageRequestSchema } from '#lib/gen/fleet/v1/fleet_pb.js';
+import { isPlainText } from '#lib/text.js';
+import { JOB_STATES, STATUS, type JobStatus } from '#lib/status.js';
+
+/** A status filter value. */
+export type StatusFilter = 'all' | JobStatus;
 
 /** Status filter values offered by the Jobs filter bar. */
-export const STATUS_FILTERS = ['all', 'running', 'queued', 'failed', 'lost', 'done', 'inactive'] as const;
+export const STATUS_FILTERS: readonly StatusFilter[] = ['all', ...JOB_STATES.map(([s]) => s)];
 /** Time window filter values. */
 export const SINCE_FILTERS = ['any', '24h', '7d', '30d'] as const;
 
-/** A status filter value. */
-export type StatusFilter = (typeof STATUS_FILTERS)[number];
+/** One option of a filter select. */
+export interface FilterOption {
+	readonly value: string;
+	readonly label: string;
+}
+
+/** Status select options, labelled from {@link STATUS}. */
+export const STATUS_OPTIONS: readonly FilterOption[] = STATUS_FILTERS.map((value) => ({
+	value,
+	label: value === 'all' ? 'All' : STATUS[value].label
+}));
+
+/** Time window select options. */
+export const SINCE_OPTIONS: readonly FilterOption[] = [
+	{ value: 'any', label: 'Any' },
+	{ value: '24h', label: '24 h' },
+	{ value: '7d', label: '7 d' },
+	{ value: '30d', label: '30 d' }
+];
+
 /** A time window filter value. */
 export type SinceFilter = (typeof SINCE_FILTERS)[number];
 
@@ -22,14 +45,7 @@ export interface JobFilters {
 
 const MAX_TEXT = 200;
 
-const STATE: Record<Exclude<StatusFilter, 'all'>, JobState> = {
-	running: JobState.RUNNING,
-	queued: JobState.QUEUED,
-	failed: JobState.FAILED,
-	lost: JobState.LOST,
-	done: JobState.SUCCEEDED,
-	inactive: JobState.CANCELLED
-};
+const STATE: ReadonlyMap<JobStatus, JobState> = new Map(JOB_STATES);
 
 const SINCE_MS: Record<Exclude<SinceFilter, 'any'>, number> = {
 	'24h': 86_400_000,
@@ -43,12 +59,7 @@ function oneOf<T extends string>(list: readonly T[], raw: string | null, fallbac
 
 function text(raw: string | null): string {
 	const v = (raw ?? '').trim();
-	if (v.length > MAX_TEXT) return '';
-	for (const ch of v) {
-		const c = ch.codePointAt(0) ?? 0;
-		if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029) return '';
-	}
-	return v;
+	return v.length > MAX_TEXT || !isPlainText(v) ? '' : v;
 }
 
 /** Parses query parameters; unknown or hostile values fall back to the default. */
@@ -65,7 +76,7 @@ export function parseFilters(params: URLSearchParams): JobFilters {
 /** Builds the `ListJobsPage` request; `since` is measured back from `nowMs`. */
 export function toRequest(f: JobFilters, nowMs: number): MessageInitShape<typeof ListJobsPageRequestSchema> {
 	return {
-		...(f.status === 'all' ? {} : { state: STATE[f.status] }),
+		...(f.status === 'all' ? {} : { state: STATE.get(f.status) }),
 		...(f.box === '' ? {} : { box: f.box }),
 		...(f.repo === '' ? {} : { repo: f.repo }),
 		...(f.since === 'any' ? {} : { sinceMs: BigInt(nowMs - SINCE_MS[f.since]) }),

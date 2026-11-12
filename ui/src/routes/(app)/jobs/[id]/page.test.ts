@@ -5,10 +5,11 @@ import { describe, expect, it } from 'vitest';
 import {
 	JobSchema,
 	JobState,
+	JobSummarySchema,
 	ReadTranscriptReplySchema,
 	type ReadTranscriptRequest
 } from '#lib/gen/fleet/v1/fleet_pb.js';
-import { fakeRpc, signedIn } from '#lib/server/testing.js';
+import { fakeRpc, signedIn, testEvent } from '#lib/server/testing.js';
 import { load } from './+page.server.js';
 import { MAX_PAGES } from './limits.js';
 
@@ -48,11 +49,7 @@ function event(opts: { state?: JobState; pages?: string[][]; query?: string; get
 			}
 		}
 	});
-	const ev = {
-		locals: signedIn(rpc),
-		params: { id: 'j-1' },
-		url: new URL(`http://ui.test/jobs/j-1${opts.query ?? ''}`)
-	} as unknown as Event;
+	const ev = testEvent<Event>(`/jobs/j-1${opts.query ?? ''}`, { locals: signedIn(rpc), params: { id: 'j-1' } });
 	return { ev, reads };
 }
 
@@ -97,10 +94,83 @@ describe('job detail load', () => {
 		expect(out.transcript.cut).toBe(true);
 	});
 
+	it.each([
+		['repeats the last sequence', [1n, 1n]],
+		['goes backwards', [5n, 3n]]
+	])('stops paging and marks the cut when the server %s', async (_name, seqs) => {
+		const reads: bigint[] = [];
+		const rpc = fakeRpc({
+			jobs: {
+				getJob: () => Promise.resolve(job),
+				readTranscript: (req) => {
+					const r = req as ReadTranscriptRequest;
+					reads.push(r.afterSeq);
+					const seq = seqs[Math.min(reads.length - 1, seqs.length - 1)] ?? 0n;
+					return Promise.resolve(
+						create(ReadTranscriptReplySchema, { chunks: [{ seq, tsMs: 1n, text: 'x', truncated: false }], done: false })
+					);
+				}
+			}
+		});
+		const out = await load(testEvent<Event>('/jobs/j-1', { locals: signedIn(rpc), params: { id: 'j-1' } }));
+		expect(reads).toEqual([0n, seqs[0]]);
+		expect(out.transcript.entries.length).toBe(1);
+		expect(out.transcript.cut).toBe(true);
+	});
+
+	it('stops at an empty page even when the server does not say done', async () => {
+		const reads: bigint[] = [];
+		const rpc = fakeRpc({
+			jobs: {
+				getJob: () => Promise.resolve(job),
+				readTranscript: (req) => {
+					reads.push((req as ReadTranscriptRequest).afterSeq);
+					return Promise.resolve(create(ReadTranscriptReplySchema, { chunks: [], done: false }));
+				}
+			}
+		});
+		const out = await load(testEvent<Event>('/jobs/j-1', { locals: signedIn(rpc), params: { id: 'j-1' } }));
+		expect(reads).toEqual([0n]);
+		expect(out.transcript.cut).toBe(false);
+	});
+
+	it('lists every summary figure the server sent, in order', async () => {
+		const full = create(JobSchema, {
+			...job,
+			summary: create(JobSummarySchema, {
+				turns: 4n,
+				durationMs: 9000n,
+				toolCalls: 7n,
+				toolErrors: 1n,
+				costEstUsd: 0.5,
+				stopReason: 'end_turn',
+				complete: true
+			})
+		});
+		const rpc = fakeRpc({
+			jobs: {
+				getJob: () => Promise.resolve(full),
+				readTranscript: () => Promise.resolve(create(ReadTranscriptReplySchema, { chunks: [], done: true }))
+			}
+		});
+		const out = await load(testEvent<Event>('/jobs/j-1', { locals: signedIn(rpc), params: { id: 'j-1' } }));
+		expect(out.summary).toEqual([
+			{ label: 'Turns', value: '4' },
+			{ label: 'Duration', value: '9s' },
+			{ label: 'Tool calls', value: '7' },
+			{ label: 'Tool errors', value: '1' },
+			{ label: 'Cost (est.)', value: '$0.50' },
+			{ label: 'Stop reason', value: 'end_turn' }
+		]);
+	});
+
 	it('picks the empty copy by job state', async () => {
 		const table: [JobState, string][] = [
 			[JobState.QUEUED, 'No transcript yet. The job has not started.'],
 			[JobState.SUCCEEDED, 'The job ended without a transcript.'],
+			[JobState.FAILED, 'The job ended without a transcript.'],
+			[JobState.LOST, 'The job ended without a transcript.'],
+			[JobState.CANCELLED, 'The job ended without a transcript.'],
 			[JobState.RUNNING, 'No transcript yet.']
 		];
 		for (const [state, copy] of table) {

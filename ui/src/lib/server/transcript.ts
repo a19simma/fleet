@@ -1,3 +1,5 @@
+import { seconds, stats, usd, type Stat } from './stats.js';
+
 /** Most entries a job page renders. */
 export const MAX_ENTRIES = 2000;
 /** Most transcript text a job page renders, in UTF-16 code units. */
@@ -6,11 +8,6 @@ export const MAX_TEXT = 256 * 1024;
 const TITLE_CHARS = 160;
 const BODY_CHARS = 16 * 1024;
 
-/** One labelled stat of the final Result entry. */
-export interface Stat {
-	readonly label: string;
-	readonly value: string;
-}
 
 /** One rendered transcript entry. */
 export interface Entry {
@@ -70,24 +67,28 @@ function toolSummary(input: unknown): string {
 	return '';
 }
 
-function seconds(ms: unknown): string | undefined {
-	return typeof ms === 'number' ? `${Math.round(ms / 1000)}s` : undefined;
+function num(v: unknown): number | undefined {
+	return typeof v === 'number' ? v : undefined;
 }
 
 function resultStats(o: Json): Stat[] {
-	const out: Stat[] = [];
-	if (typeof o['num_turns'] === 'number') out.push({ label: 'Turns', value: String(o['num_turns']) });
-	const d = seconds(o['duration_ms']);
-	if (d !== undefined) out.push({ label: 'Duration', value: d });
-	if (typeof o['total_cost_usd'] === 'number') out.push({ label: 'Cost', value: `$${o['total_cost_usd'].toFixed(2)}` });
-	return out;
+	const turns = num(o['num_turns']);
+	const ms = num(o['duration_ms']);
+	const cost = num(o['total_cost_usd']);
+	return stats([
+		['Turns', turns?.toString()],
+		['Duration', ms === undefined ? undefined : seconds(ms)],
+		['Cost', cost === undefined ? undefined : usd(cost)]
+	]);
 }
 
 /**
  * Turns stored stream-json lines into rendered entries.
  *
- * Pairs each `tool_use` with its `tool_result`, keeps lines it cannot read as
- * Raw or Meta entries, and stops at {@link MAX_ENTRIES} or {@link MAX_TEXT}.
+ * Pairs each `tool_use` with its `tool_result` and keeps lines it cannot read
+ * as Raw or Meta entries. The line that crosses {@link MAX_TEXT} is clipped;
+ * after it, only tool results and Result entries still apply. At most
+ * {@link MAX_ENTRIES} entries render.
  */
 export function buildTranscript(lines: readonly string[]): TranscriptView {
 	const entries: Entry[] = [];
@@ -95,9 +96,11 @@ export function buildTranscript(lines: readonly string[]): TranscriptView {
 	let text = 0;
 	const rawParts: string[] = [];
 	let dropped = 0;
+	let clipped = false;
+	let over = false;
 
 	const push = (e: Omit<Entry, 'id' | 'result' | 'output' | 'stats'> & Partial<Pick<Entry, 'stats'>>): Entry | undefined => {
-		if (entries.length >= MAX_ENTRIES) {
+		if (entries.length >= MAX_ENTRIES || (over && e.kind !== 'Result')) {
 			dropped++;
 			return undefined;
 		}
@@ -107,12 +110,13 @@ export function buildTranscript(lines: readonly string[]): TranscriptView {
 	};
 
 	for (const line of lines) {
-		if (dropped > 0 || text + line.length > MAX_TEXT || entries.length >= MAX_ENTRIES) {
-			dropped++;
-			continue;
+		over = text >= MAX_TEXT;
+		if (!over) {
+			const kept = line.slice(0, MAX_TEXT - text);
+			if (kept.length < line.length) clipped = true;
+			rawParts.push(kept);
+			text += kept.length + 1;
 		}
-		text += line.length + 1;
-		rawParts.push(line);
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
@@ -180,8 +184,13 @@ export function buildTranscript(lines: readonly string[]): TranscriptView {
 	return {
 		entries,
 		raw,
-		cut: dropped > 0,
-		cutText: dropped > 0 ? `Transcript cut: at least ${dropped} ${noun} not shown.` : '',
+		cut: dropped > 0 || clipped,
+		cutText:
+			dropped > 0
+				? `Transcript cut: at least ${dropped} ${noun} not shown.`
+				: clipped
+					? 'Transcript cut: some text not shown.'
+					: '',
 		failureId: entries.find((e) => e.result === 'failed')?.id
 	};
 }

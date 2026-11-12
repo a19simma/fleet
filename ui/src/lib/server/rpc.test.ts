@@ -1,8 +1,10 @@
 import { Code, ConnectError } from '@connectrpc/connect';
 import { isHttpError, isRedirect } from '@sveltejs/kit';
 import { describe, expect, it } from 'vitest';
-import { call, raise, rpcOf } from './rpc.js';
-import { fakeRpc, signedIn } from './testing.js';
+import { call, raise, requireSession, rpcOf } from './rpc.js';
+import { anonymous, fakeRpc, signedIn } from './testing.js';
+
+const here = new URL('http://ui.test/jobs?status=failed');
 
 function thrown(f: () => unknown): unknown {
 	try {
@@ -48,14 +50,21 @@ describe('raise', () => {
 });
 
 describe('rpcOf', () => {
-	it('returns the session rpc when signed in', () => {
+	it('returns the rpc the config builds for the session id', () => {
 		const rpc = fakeRpc({});
-		expect(rpcOf(signedIn(rpc))).toBe(rpc);
+		expect(rpcOf(signedIn(rpc), here)).toBe(rpc);
 	});
 
 	it('redirects when signed out and is 503 when unavailable', () => {
-		const out = thrown(() => rpcOf({ session: { kind: 'signed-out' } }));
-		expect(isRedirect(out) && out.location).toBe('/login');
-		expect(isHttpError(thrown(() => rpcOf({ session: { kind: 'unavailable' } })), 503)).toBe(true);
+		const out = thrown(() => rpcOf(anonymous(), here));
+		expect(isRedirect(out) && out.location).toBe('/login?next=%2Fjobs%3Fstatus%3Dfailed');
+		expect(isHttpError(thrown(() => rpcOf(anonymous('unavailable'), here)), 503)).toBe(true);
+	});
+});
+
+describe('requireSession', () => {
+	it('returns the signed-in session', () => {
+		const locals = signedIn(fakeRpc({}));
+		expect(requireSession(locals, here)).toBe(locals.session);
 	});
 });

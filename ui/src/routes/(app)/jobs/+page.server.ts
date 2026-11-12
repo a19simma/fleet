@@ -17,7 +17,7 @@ export interface JobRow {
 export const load = (async ({ locals, url }) => {
 	const filters = parseFilters(url.searchParams);
 	const nowMs = Date.now();
-	const reply = await call(rpcOf(locals).read().jobs.listJobsPage(toRequest(filters, nowMs)));
+	const reply = await call(rpcOf(locals, url).read().jobs.listJobsPage(toRequest(filters, nowMs)));
 	const rows: JobRow[] = reply.jobs.map((j) => ({
 		id: j.jobId,
 		status: fromJobState(j.state),

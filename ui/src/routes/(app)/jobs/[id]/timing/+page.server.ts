@@ -1,5 +1,5 @@
 import { call, rpcOf } from '#lib/server/rpc.js';
-import type { Stat } from '#lib/server/transcript.js';
+import type { Stat } from '#lib/server/stats.js';
 import type { Status } from '#lib/status.js';
 import type { PageServerLoad } from './$types';
 import { parseTaskId } from './task-id.js';
@@ -19,7 +19,7 @@ export interface TimingRow {
 
 /** Shell timing of one job plus the snapshot log of the selected task. */
 export const load = (async ({ locals, params, url }) => {
-	const reply = await call(rpcOf(locals).read().jobs.getJobTiming({ jobId: params.id }));
+	const reply = await call(rpcOf(locals, url).read().jobs.getJobTiming({ jobId: params.id }));
 	const s = reply.summary;
 	const summary: Stat[] =
 		s === undefined

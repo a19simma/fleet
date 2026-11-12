@@ -10,39 +10,30 @@ the server snapshot.
 	import StatusBadge from '#lib/components/StatusBadge.svelte';
 	import Table from '#lib/components/Table.svelte';
 	import type { PageProps } from './$types';
+	import { followLog, STREAM_LABELS, type StreamState } from './stream.js';
 
 	let { data }: PageProps = $props();
 	const base = $derived(`/jobs/${encodeURIComponent(data.jobId)}`);
 
 	let streamed = $state<string | undefined>(undefined);
-	let streamState = $state('');
+	let streamState = $state<StreamState>('idle');
 	const log = $derived(streamed ?? data.selected?.log ?? '');
 
 	$effect(() => {
 		const sel = data.selected;
 		streamed = undefined;
-		streamState = '';
+		streamState = 'idle';
 		if (sel === undefined || !sel.live) return;
 		const ctrl = new AbortController();
 		const src = `${base}/timing/log?task=${encodeURIComponent(sel.id)}`;
-		void (async () => {
-			try {
-				const res = await fetch(src, { signal: ctrl.signal });
-				if (!res.ok || res.body === null) return;
-				streamState = 'Streaming';
-				const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-				let text = '';
-				for (;;) {
-					const next = await reader.read();
-					if (next.done) break;
-					text += next.value;
-					streamed = text;
-				}
-				streamState = 'Ended';
-			} catch {
-				if (!ctrl.signal.aborted) streamState = 'Ended';
+		void followLog(fetch, src, ctrl.signal, {
+			text: (all) => {
+				streamed = all;
+			},
+			state: (s) => {
+				streamState = s;
 			}
-		})();
+		});
 		return () => ctrl.abort();
 	});
 
@@ -118,7 +109,10 @@ the server snapshot.
 				{#if data.selected.cut && streamed === undefined}
 					<Notice kind="warning">Log cut at the server limit.</Notice>
 				{/if}
-				<p class="sr-only" aria-live="polite">{streamState}</p>
+				{#if streamState === 'interrupted'}
+					<Notice kind="warning">Log stream interrupted. Reload to see the latest output.</Notice>
+				{/if}
+				<p class="sr-only" aria-live="polite">{STREAM_LABELS[streamState]}</p>
 				<pre
 					tabindex="0"
 					role="region"

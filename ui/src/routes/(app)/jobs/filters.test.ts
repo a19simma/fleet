@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { JobState } from '#lib/gen/fleet/v1/fleet_pb.js';
-import { parseFilters, toRequest } from './filters.js';
+import { STATUS_OPTIONS, parseFilters, toRequest } from './filters.js';
 
 const q = (s: string) => new URL(`http://ui.test/jobs?${s}`).searchParams;
 
@@ -40,6 +40,20 @@ describe('parseFilters', () => {
 			expect(f.box, s).toBe('');
 			expect(f.repo, s).toBe('');
 		}
+	});
+});
+
+describe('STATUS_OPTIONS', () => {
+	it('offers all plus each job status with its badge label', () => {
+		expect(STATUS_OPTIONS).toEqual([
+			{ value: 'all', label: 'All' },
+			{ value: 'running', label: 'Running' },
+			{ value: 'queued', label: 'Queued' },
+			{ value: 'failed', label: 'Failed' },
+			{ value: 'lost', label: 'Lost' },
+			{ value: 'done', label: 'Done' },
+			{ value: 'inactive', label: 'Inactive' }
+		]);
 	});
 });
 

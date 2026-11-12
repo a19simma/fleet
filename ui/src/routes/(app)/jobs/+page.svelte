@@ -11,6 +11,7 @@
 	import Time from '#lib/components/Time.svelte';
 	import { duration } from '#lib/time.js';
 	import type { PageProps } from './$types';
+	import { SINCE_OPTIONS, STATUS_OPTIONS } from './filters.js';
 
 	let { data }: PageProps = $props();
 
@@ -21,23 +22,6 @@
 		{ key: 'box', label: 'Box' },
 		{ key: 'created', label: 'Created' },
 		{ key: 'duration', label: 'Duration', numeric: true }
-	];
-
-	const statusOptions = [
-		{ value: 'all', label: 'All' },
-		{ value: 'running', label: 'Running' },
-		{ value: 'queued', label: 'Queued' },
-		{ value: 'failed', label: 'Failed' },
-		{ value: 'lost', label: 'Lost' },
-		{ value: 'done', label: 'Done' },
-		{ value: 'inactive', label: 'Inactive' }
-	];
-
-	const sinceOptions = [
-		{ value: 'any', label: 'Any' },
-		{ value: '24h', label: '24 h' },
-		{ value: '7d', label: '7 d' },
-		{ value: '30d', label: '30 d' }
 	];
 
 	const clearHref = $derived(data.filters.archived ? '/jobs?archived=1' : '/jobs');
@@ -68,10 +52,10 @@
 />
 
 <form method="get" role="search" aria-label="Filter jobs" class="mb-4 flex flex-wrap items-end gap-3">
-	<Select id="f-status" name="status" label="Status" options={statusOptions} value={data.filters.status} onchange={submitOnChange} />
+	<Select id="f-status" name="status" label="Status" options={STATUS_OPTIONS} value={data.filters.status} onchange={submitOnChange} />
 	<Field id="f-box" name="box" label="Box" value={data.filters.box} maxlength={200} />
 	<Field id="f-repo" name="repo" label="Repo" value={data.filters.repo} maxlength={200} />
-	<Select id="f-since" name="since" label="Since" options={sinceOptions} value={data.filters.since} onchange={submitOnChange} />
+	<Select id="f-since" name="since" label="Since" options={SINCE_OPTIONS} value={data.filters.since} onchange={submitOnChange} />
 	{#if data.filters.archived}<input type="hidden" name="archived" value="1" />{/if}
 	<Button>Apply</Button>
 	<a href={clearHref} class="flex h-8 items-center">Clear</a>

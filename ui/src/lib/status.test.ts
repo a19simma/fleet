@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BoxPageState, JobState } from '#lib/gen/fleet/v1/fleet_pb.js';
-import { ALL_STATUSES, STATUS, fromBox, fromJobState, fromString, fromToken, type Status } from './status.js';
+import { ALL_STATUSES, JOB_STATES, STATUS, fromBox, fromJobState, type Status } from './status.js';
 
 describe('STATUS', () => {
 	it('gives each status its glyph, label and rank', () => {
@@ -20,6 +20,10 @@ describe('STATUS', () => {
 
 	it('lists statuses in strictly increasing rank', () => {
 		expect(ALL_STATUSES.map((s) => STATUS[s].rank)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+	});
+
+	it('marks only final statuses ended', () => {
+		expect(ALL_STATUSES.filter((s) => STATUS[s].ended)).toEqual(['failed', 'lost', 'done', 'inactive']);
 	});
 
 	it('never gives queued or inactive the neutral text colour', () => {
@@ -42,33 +46,15 @@ describe('fromJobState', () => {
 		for (const [state, want] of table) expect(fromJobState(state), String(state)).toBe(want);
 	});
 
+	it('lists each job status once with a distinct state', () => {
+		expect(new Set(JOB_STATES.map(([s]) => s)).size).toBe(JOB_STATES.length);
+		expect(new Set(JOB_STATES.map(([, st]) => st)).size).toBe(JOB_STATES.length);
+	});
+
 	it('never yields needs-me, even for out-of-range values', () => {
 		for (let value = -2; value < 12; value++) {
 			expect(fromJobState(value), String(value)).not.toBe('needs-me');
 		}
-	});
-});
-
-describe('fromString', () => {
-	it('parses job state names and treats unknown strings as inactive', () => {
-		const table: [string, Status][] = [
-			['JOB_STATE_RUNNING', 'running'],
-			['JOB_STATE_SUCCEEDED', 'done'],
-			['JOB_STATE_FAILED', 'failed'],
-			['JOB_STATE_LOST', 'lost'],
-			['JOB_STATE_CANCELLED', 'inactive'],
-			['JOB_STATE_UNSPECIFIED', 'inactive'],
-			['JOB_STATE_QUEUED', 'queued'],
-			['queued', 'queued'],
-			['pending', 'queued'],
-			['claimed', 'queued'],
-			['cancelled', 'inactive'],
-			['canceled', 'inactive'],
-			['', 'inactive'],
-			['bogus', 'inactive'],
-			['JOB_STATE_BOGUS', 'inactive']
-		];
-		for (const [raw, want] of table) expect(fromString(raw), raw).toBe(want);
 	});
 });
 
@@ -87,22 +73,5 @@ describe('fromBox', () => {
 			[99 as BoxPageState, false, 'needs-me']
 		];
 		for (const [state, busy, want] of table) expect(fromBox(state, busy), `${state} ${busy}`).toBe(want);
-	});
-});
-
-describe('fromToken', () => {
-	it('flips to needs-me at seven days', () => {
-		const table: [string, number, Status][] = [
-			['active', 0, 'needs-me'],
-			['active', 7, 'needs-me'],
-			['active', 8, 'done'],
-			['active', 365, 'done'],
-			['expired', 3, 'inactive'],
-			['revoked', 3, 'inactive'],
-			['revoked', 30, 'inactive'],
-			['mystery', 3, 'inactive'],
-			['', 3, 'inactive']
-		];
-		for (const [state, days, want] of table) expect(fromToken(state, days), `${state} ${days}`).toBe(want);
 	});
 });

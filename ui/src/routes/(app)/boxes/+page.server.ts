@@ -15,8 +15,8 @@ export interface BoxRow {
 }
 
 /** The caller's own Boxes (ADR-0071), most urgent first. */
-export const load = (async ({ locals }) => {
-	const reply = await call(rpcOf(locals).read().boxes.listBoxesPage({}));
+export const load = (async ({ locals, url }) => {
+	const reply = await call(rpcOf(locals, url).read().boxes.listBoxesPage({}));
 	const rows: BoxRow[] = reply.rows.map((r) => ({
 		name: r.name,
 		status: fromBox(r.state, r.busy),

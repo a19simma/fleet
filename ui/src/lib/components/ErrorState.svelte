@@ -3,6 +3,8 @@
 Fixed copy for a page error by HTTP status. Never shows RPC text or a stack.
 -->
 <script lang="ts">
+	import { pageMessage } from '#lib/page-messages.js';
+
 	interface Props {
 		status: number;
 		retryHref?: string;
@@ -10,15 +12,7 @@ Fixed copy for a page error by HTTP status. Never shows RPC text or a stack.
 
 	let { status, retryHref }: Props = $props();
 
-	const copy = $derived(
-		status === 403
-			? 'You do not have access to this page.'
-			: status === 404
-				? 'Not found.'
-				: status === 503
-					? 'Fleet server is unreachable. Try again.'
-					: 'Something went wrong.'
-	);
+	const copy = $derived(pageMessage(status));
 	const alerting = $derived(status !== 403 && status !== 404);
 </script>
 

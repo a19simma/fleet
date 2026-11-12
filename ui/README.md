@@ -34,18 +34,24 @@ Pages call `FleetSession`, `FleetBoxes`, `FleetJobs` and `FleetAccount` through 
 |---|---|
 | `FLEET_GRPC_URL` | `fleet-server` gRPC base URL, plain `http://` (h2c) |
 | `FLEET_WEB_URL` | `fleet-server` web base URL for proxied paths |
-| `ORIGIN`, `PORT`, `HOST` | adapter-node, see the deploy contract |
+| `ORIGIN` | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
+| `PORT`, `HOST` | adapter-node, see the deploy contract |
 
-The server refuses to start when either Fleet URL is unset or not absolute.
+The server refuses to start when either Fleet URL or `ORIGIN` is unset or not absolute.
 
 ## Request path
 
 `src/hooks.server.ts` builds the handle from `#lib/server/handle.ts`:
 
-1. `/passkey/*`, `/static/passkey.js` and every path not in the ported list in `#lib/server/proxy.ts` go to `FLEET_WEB_URL` unchanged: status, `Location`, every `Set-Cookie` value and the streamed body. Add a path to the ported list when its page moves here.
-2. A `POST`, `PUT`, `PATCH` or `DELETE` that is not a form submission and has no `x-csrf-token` header gets 403.
-3. The `__Host-fleet_session` cookie is resolved through `FleetSession.GetSession` into `event.locals.session` for this request only. Node never sets that cookie.
-4. HTML responses get `Cache-Control: no-store`.
+1. A `POST`, `PUT`, `PATCH` or `DELETE` that is not a form submission and has no `x-csrf-token` header gets 403, before any proxying. The exemption is the pre-session passkey ceremonies, `/passkey/{login,setup,enroll}/{start,finish}`: they run before a session exists, so `passkey.js` has no token to send, and fleet-server binds each ceremony to its own state. The signed-in `/passkey/add/*` flow sends the header and gets no exemption.
+2. `/passkey/*`, `/static/passkey.js` and every path outside the ported list in `#lib/server/proxy.ts` go to `FLEET_WEB_URL`: status, `Location`, every `Set-Cookie` value and the streamed body. The ported list is explicit: `/`, `/login`, `/boxes`, `/jobs`, `/jobs/{id}`, `/jobs/{id}/timing`, `/jobs/{id}/timing/log`, `/account`, `/tokens`, `/healthz`, `/readyz` and `/_app/`. Everything else under `/jobs/`, such as `/jobs/{id}/shell/{cmd}/log`, stays with Rust. Add a path to the list when its page moves here.
+3. The proxy builds the upstream URL from the `FLEET_WEB_URL` origin and answers 400 to a path that holds `//`, an encoded slash or backslash, an encoded CR, LF, NUL, NEL or line separator, or exceeds 4096 bytes. It drops the client's `X-Forwarded-*`, `Forwarded`, `X-Real-IP` and every header named in `Connection`, then sets `X-Forwarded-For` from the peer address and `X-Forwarded-Host` and `X-Forwarded-Proto` from `ORIGIN`. A proxied HTML response gets `Cache-Control: no-store`, and `Content-Security-Policy: frame-ancestors 'none'` when Rust sent no policy. An unreachable upstream is a 503 with a fixed message.
+4. The `__Host-fleet_session` cookie is resolved through `FleetSession.GetSession` into `event.locals.session` for this request only. Node never sets that cookie.
+5. HTML responses get `Cache-Control: no-store`, and so do `__data.json` and form action responses of a signed-in user.
+
+`/tokens` redirects to `/account#tokens`: the Account page replaces the Rust tokens page, including revocation.
+
+Pages get their clients through `rpcOf(locals, url)`, which builds an `Rpc` for the session id from the server config. `requireSession(locals, url)` sends a signed-out visitor to `/login?next=` and answers 503 when the session lookup is unavailable.
 
 `#lib/server/grpc.ts` forwards `x-fleet-session` on every call and `x-fleet-csrf` on mutations. Neither value is logged.
 

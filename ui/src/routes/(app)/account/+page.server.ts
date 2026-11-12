@@ -1,10 +1,11 @@
 import { Code } from '@connectrpc/connect';
-import { fail, type ActionFailure } from '@sveltejs/kit';
+import { fail, type ActionFailure, type RequestEvent } from '@sveltejs/kit';
+import { serverConfig } from '#lib/server/config.js';
 import { call, raise, rpcCode, rpcOf, type FleetClients } from '#lib/server/rpc.js';
-import { fromToken, type Status } from '#lib/status.js';
+import type { Status } from '#lib/status.js';
+import { isPlainText } from '#lib/text.js';
 import type { Actions, PageServerLoad } from './$types';
 import { MAX_LABEL } from './limits.js';
-
 
 /** Which form on the page an error belongs to. */
 type FormName = 'create' | 'revoke' | 'passkey' | 'device';
@@ -42,34 +43,34 @@ function refuse(form: FormName, message: string, status = 400): ActionFailure<Fo
 	return fail(status, { form, message });
 }
 
+/** One account form action: which form it answers, its fixed copy and its call. */
+interface WriteSpec<T> {
+	readonly form: FormName;
+	readonly fallback: string;
+	readonly byCode?: Partial<Record<Code, string>>;
+	readonly run: (c: FleetClients, data: FormData) => Promise<T | ActionFailure<FormError>>;
+}
+
 async function write<T>(
-	request: Request,
-	locals: App.Locals,
-	form: FormName,
-	fallback: string,
-	run: (c: FleetClients, data: FormData) => Promise<T> | ActionFailure<FormError>,
-	byCode: Partial<Record<Code, string>> = {}
+	{ request, locals, url }: Pick<RequestEvent, 'request' | 'locals' | 'url'>,
+	spec: WriteSpec<T>
 ): Promise<T | ActionFailure<FormError>> {
-	const rpc = rpcOf(locals);
+	const rpc = rpcOf(locals, url);
 	const data = await request.formData();
 	const csrf = data.get('csrf');
 	try {
-		return await run(rpc.write(typeof csrf === 'string' ? csrf : ''), data);
+		return await spec.run(rpc.write(typeof csrf === 'string' ? csrf : ''), data);
 	} catch (err) {
 		const code = rpcCode(err);
 		if (code === Code.Unauthenticated) raise(err);
-		return refuse(form, byCode[code] ?? fallback, HTTP[code] ?? 500);
+		return refuse(spec.form, spec.byCode?.[code] ?? spec.fallback, HTTP[code] ?? 500);
 	}
 }
 
 function parseLabel(raw: FormDataEntryValue | null): string | undefined {
 	if (typeof raw !== 'string') return undefined;
 	const label = raw.trim();
-	if (label.length === 0 || [...label].length > MAX_LABEL) return undefined;
-	for (const ch of label) {
-		const cp = ch.codePointAt(0) ?? 0;
-		if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029) return undefined;
-	}
+	if (label.length === 0 || [...label].length > MAX_LABEL || !isPlainText(label)) return undefined;
 	return label;
 }
 
@@ -80,9 +81,9 @@ function parseId(raw: FormDataEntryValue | null): bigint | undefined {
 }
 
 /** Tokens and passkeys of the signed-in user. */
-export const load = (async ({ locals, setHeaders }) => {
+export const load = (async ({ locals, setHeaders, url }) => {
 	setHeaders({ 'cache-control': 'no-store' });
-	const account = rpcOf(locals).read().account;
+	const account = rpcOf(locals, url).read().account;
 	const [tokens, passkeys] = await Promise.all([call(account.listApiTokens({})), call(account.listPasskeys({}))]);
 	return {
 		tokens: tokens.tokens.map(
@@ -90,7 +91,7 @@ export const load = (async ({ locals, setHeaders }) => {
 				id: String(t.id),
 				label: t.label,
 				createdAt: t.createdAt,
-				status: fromToken(t.revoked ? 'revoked' : 'active', Number.POSITIVE_INFINITY)
+				status: t.revoked ? 'inactive' : 'done'
 			})
 		),
 		passkeys: passkeys.passkeys.map(
@@ -108,44 +109,49 @@ const LABEL_BAD = 'Label is too long or empty';
 
 /** Token, passkey and device-code writes; each sends the form's CSRF token. */
 export const actions = {
-	create: ({ request, locals }) =>
-		write(
-			request,
-			locals,
-			'create',
-			'Could not create the token',
-			async (c, data) => {
+	create: (event) =>
+		write(event, {
+			form: 'create',
+			fallback: 'Could not create the token',
+			byCode: { [Code.InvalidArgument]: LABEL_BAD },
+			run: async (c, data) => {
 				const label = parseLabel(data.get('label'));
 				if (label === undefined) return refuse('create', LABEL_BAD);
 				const reply = await c.account.createApiToken({ label });
 				return { created: { label, secret: reply.token } };
-			},
-			{ [Code.InvalidArgument]: LABEL_BAD }
-		),
-	revoke: ({ request, locals }) =>
-		write(request, locals, 'revoke', 'Could not revoke the token', async (c, data) => {
-			const id = parseId(data.get('id'));
-			if (id === undefined) return refuse('revoke', 'Could not revoke the token');
-			await c.account.revokeApiToken({ id });
-			return { revoked: true };
+			}
 		}),
-	deletePasskey: ({ request, locals }) =>
-		write(
-			request,
-			locals,
-			'passkey',
-			'Could not delete the passkey',
-			async (c, data) => {
+	revoke: (event) =>
+		write(event, {
+			form: 'revoke',
+			fallback: 'Could not revoke the token',
+			run: async (c, data) => {
+				const id = parseId(data.get('id'));
+				if (id === undefined) return refuse('revoke', 'Could not revoke the token');
+				await c.account.revokeApiToken({ id });
+				return { revoked: true };
+			}
+		}),
+	deletePasskey: (event) =>
+		write(event, {
+			form: 'passkey',
+			fallback: 'Could not delete the passkey',
+			byCode: { [Code.FailedPrecondition]: 'You cannot delete your only passkey.' },
+			run: async (c, data) => {
 				const id = parseId(data.get('id'));
 				if (id === undefined) return refuse('passkey', 'Could not delete the passkey');
 				await c.account.deletePasskey({ id });
 				return { deleted: true };
-			},
-			{ [Code.FailedPrecondition]: 'You cannot delete your only passkey.' }
-		),
-	deviceCode: ({ request, locals, url }) =>
-		write(request, locals, 'device', 'Could not create a device code', async (c) => {
-			const reply = await c.account.createDeviceCode({});
-			return { device: { url: `${url.origin}/enroll/${encodeURIComponent(reply.code)}`, minutes: reply.expiresInMinutes } };
+			}
+		}),
+	deviceCode: (event) =>
+		write(event, {
+			form: 'device',
+			fallback: 'Could not create a device code',
+			run: async (c) => {
+				const reply = await c.account.createDeviceCode({});
+				const url = new URL(`/enroll/${encodeURIComponent(reply.code)}`, serverConfig().origin);
+				return { device: { url: url.href, minutes: reply.expiresInMinutes } };
+			}
 		})
 } satisfies Actions;

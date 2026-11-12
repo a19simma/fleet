@@ -7,9 +7,9 @@ function optionalUrl(value: string | undefined): URL | undefined {
 /**
  * Server environment.
  *
- * Both URLs parse to `undefined` when unset or invalid, because the build
+ * The URLs parse to `undefined` when unset or invalid, because the build
  * analyses routes without them. The `init` hook refuses to start the server
- * when either is missing.
+ * when any is missing.
  */
 export const variables = defineEnvVars({
 	FLEET_GRPC_URL: {
@@ -18,6 +18,10 @@ export const variables = defineEnvVars({
 	},
 	FLEET_WEB_URL: {
 		description: 'fleet-server web base URL for proxied paths',
+		schema: optionalUrl
+	},
+	ORIGIN: {
+		description: 'public origin of the UI, also read by adapter-node',
 		schema: optionalUrl
 	}
 });

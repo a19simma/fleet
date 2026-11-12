@@ -18,6 +18,12 @@ export type SessionLookup =
 	| { readonly kind: 'signed-out' }
 	| { readonly kind: 'unavailable' };
 
+/** A resolved session together with the cookie value it came from. */
+export type SignedInSession = Extract<SessionLookup, { kind: 'signed-in' }> & { readonly id: string };
+
+/** The session of one request, as `event.locals.session` holds it. */
+export type RequestSession = SignedInSession | Exclude<SessionLookup, { kind: 'signed-in' }>;
+
 /**
  * The seam between the handle hook and `FleetSession`.
  *

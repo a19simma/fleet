@@ -1,7 +1,10 @@
 import { Code, ConnectError, createClient, type Client } from '@connectrpc/connect';
 import { error, isHttpError, isRedirect, redirect } from '@sveltejs/kit';
 import { FleetAccount, FleetBoxes, FleetJobs } from '#lib/gen/fleet/v1/fleet_pb.js';
+import { PAGE_MESSAGES, type PageStatus } from '#lib/page-messages.js';
+import { serverConfig } from './config.js';
 import { fleetTransport } from './grpc.js';
+import type { SignedInSession } from './session.js';
 
 /** The fleet-server services the ported pages call. */
 export interface FleetClients {
@@ -39,14 +42,6 @@ export function rpcCode(err: unknown): Code {
 	return ConnectError.from(err).code;
 }
 
-/** Fixed page messages per HTTP status. RPC text never reaches a page. */
-export const PAGE_MESSAGES = {
-	403: 'You do not have access to this page.',
-	404: 'Not found.',
-	500: 'Something went wrong.',
-	503: 'Fleet server is unreachable. Try again.'
-} as const;
-
 /**
  * Rethrows a failed call as a SvelteKit redirect or error.
  *
@@ -60,7 +55,8 @@ export function raise(err: unknown): never {
 	error(pageStatus(code), PAGE_MESSAGES[pageStatus(code)]);
 }
 
-function pageStatus(code: Code): keyof typeof PAGE_MESSAGES {
+/** The page status for a failed call's gRPC code, Unauthenticated aside. */
+export function pageStatus(code: Code): PageStatus {
 	switch (code) {
 		case Code.NotFound:
 			return 404;
@@ -84,13 +80,19 @@ export async function call<T>(p: Promise<T>): Promise<T> {
 }
 
 /**
- * The request's {@link Rpc}.
+ * The request's signed-in session.
  *
- * Signed out redirects to `/login`; an unreachable session lookup is 503.
+ * Signed out redirects to `/login` with the current path as `next`; an
+ * unreachable session lookup is 503.
  */
-export function rpcOf(locals: App.Locals): Rpc {
+export function requireSession(locals: App.Locals, url: URL): SignedInSession {
 	const s = locals.session;
-	if (s.kind === 'signed-in') return s.rpc;
+	if (s.kind === 'signed-in') return s;
 	if (s.kind === 'unavailable') error(503, PAGE_MESSAGES[503]);
-	redirect(303, '/login');
+	redirect(303, `/login?next=${encodeURIComponent(url.pathname + url.search)}`);
+}
+
+/** The request's {@link Rpc}, bound to the session {@link requireSession} returns. */
+export function rpcOf(locals: App.Locals, url: URL): Rpc {
+	return serverConfig().rpcFor(requireSession(locals, url).id);
 }
