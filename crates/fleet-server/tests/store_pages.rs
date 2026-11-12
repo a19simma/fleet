@@ -506,7 +506,7 @@ async fn boxes_running_lookup_uses_partial_index(pool: PgPool) {
         "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, \
          state, box, user_id, claimed_at, finished_at) \
          SELECT 'seed-' || g, 'seed-' || g, 'p', 'r', 'main', 'swarm/seed-' || g, false, \
-         CASE WHEN g % 1000 = 0 THEN 'RUNNING' ELSE 'SUCCEEDED' END, 'box-' || (g % 50), $1, \
+         CASE WHEN g % 1000 = 0 THEN 'RUNNING' ELSE 'SUCCEEDED' END, 'bench-' || (g % 50), $1, \
          now(), CASE WHEN g % 1000 = 0 THEN NULL ELSE now() END \
          FROM generate_series(1, 5000) g",
     )
@@ -517,7 +517,7 @@ async fn boxes_running_lookup_uses_partial_index(pool: PgPool) {
     sqlx::query("ANALYZE jobs").execute(&pool).await.unwrap();
 
     let plan: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.box = 'box-0' AND j.state = 'RUNNING')",
+        "EXPLAIN SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.box = 'bench-0' AND j.state = 'RUNNING')",
     )
     .fetch_all(&pool)
     .await
