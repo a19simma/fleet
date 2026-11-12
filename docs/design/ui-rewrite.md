@@ -279,9 +279,19 @@ Existing RPCs that change reach: `FleetCapabilityAdmin.*`, `FleetCatalogAdmin.*`
 
 Spike a, Node gRPC client against tonic: passed. Connect-ES `createGrpcTransport` with a plain `http://` base URL speaks h2c to fleet-server 0.4.3, and a bearer interceptor sets `authorization`. Versions: node 22.23.5, `@connectrpc/connect` and `@connectrpc/connect-node` 2.3.0, `@bufbuild/protobuf` and `@bufbuild/protoc-gen-es` 2.17.0 with `target=ts`, buf 1.70.0. Unary `ListJobs` returned rows. Server-streaming `StreamShellLog` ended cleanly on a cancelled job. A bad token returned `Unauthenticated`. Untested: a per-user API token (the run used the bootstrap client token) and decoding of streamed log chunks. Decision 3 resolves to Connect-ES; grpc-js is not needed.
 
-Spike b, Svelte 5 under a per-request CSP nonce: not run, no Node on the host. Pending.
+Spike b, Svelte 5 under a per-request CSP nonce: passed with two findings, neither breaks option E. Run on a production build (`node build`) in Playwright 1.65.0 Chromium headless with a `securitypolicyviolation` listener and a check of the response header. Versions: node 24.22.3, `@sveltejs/kit` 3.2.0, `svelte` 5.57.3, `@sveltejs/adapter-node` 6.0.2, vite 8.3.8. The header carries `script-src 'self' 'nonce-…'` and the directives from the target list; SvelteKit adds a `style-src` nonce only when a page inlines styles, and with Tailwind in an external stylesheet it sends `style-src 'self'`.
 
-Spike c, `Set-Cookie` pass-through and streaming in `hooks.server`: not run, no Node on the host. Pending.
+| Feature | Result |
+|---|---|
+| `$state` and `$derived` | pass |
+| `class:` toggle | pass |
+| `transition:fade` in and out | pass, no violation (Svelte 5 animates through the Web Animations API) |
+| `style:` directive | fail: SSR writes a `style="width: 10px;"` attribute, which `style-src-attr` blocks; the value applies only after hydration sets it through the CSSOM |
+| SvelteKit's `#svelte-announcer` | fail on every page: kit 3.2.0 `root.svelte` mounts it with an inline `style` attribute through the runtime template, which the policy blocks |
+
+Decision 4 resolves to keeping transitions. `style:` and `style=` are banned by ESLint `svelte/no-inline-styles`. The announcer's visually hidden rules move into `app.css`, and the browser test tolerates exactly that one violation. Firefox was not run: its system libraries (gtk3, cairo, pango) are missing and installing them needs root.
+
+Spike c, `Set-Cookie` pass-through and streaming in `hooks.server`: passed. Same versions as spike b. The proxy is a `fetch` with `redirect: 'manual'` and the request body streamed with `duplex: 'half'`, returning `new Response(upstream.body, …)` with hop-by-hop headers dropped. A Vitest test against a local node `http` server shows two `Set-Cookie` values, a 303 with its `Location`, and a chunked body whose first chunk arrives before the upstream ends. A Playwright request test repeats the cookie, 303 and body checks through `node build`, so adapter-node writes both `Set-Cookie` headers. The proxy sends `accept-encoding: identity` upstream, because undici decompresses bodies without removing `content-encoding`.
 
 ## Deploy contract
 
