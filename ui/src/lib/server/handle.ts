@@ -29,10 +29,7 @@ function isFormRequest(request: Request): boolean {
 
 function needsCsrfHeader(request: Request, pathname: string): boolean {
 	return (
-		MUTATING.has(request.method) &&
-		!isFormRequest(request) &&
-		!PRE_SESSION_PATHS.has(pathname) &&
-		!request.headers.has(CSRF_REQUEST_HEADER)
+		MUTATING.has(request.method) && !isFormRequest(request) && !PRE_SESSION_PATHS.has(pathname) && !request.headers.has(CSRF_REQUEST_HEADER)
 	);
 }
 
@@ -73,8 +70,7 @@ export function createHandle(deps: HandleDeps): Handle {
 		const response = await resolve(event);
 		const html = (response.headers.get('content-type') ?? '').startsWith('text/html');
 		const personal =
-			event.locals.session.kind === 'signed-in' &&
-			(event.url.pathname.endsWith('/__data.json') || MUTATING.has(request.method));
+			event.locals.session.kind === 'signed-in' && (event.url.pathname.endsWith('/__data.json') || MUTATING.has(request.method));
 		if (html || personal) response.headers.set('cache-control', 'no-store');
 		return response;
 	};

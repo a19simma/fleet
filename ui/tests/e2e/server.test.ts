@@ -17,10 +17,7 @@ test('proxy passes two Set-Cookie values and a 303 Location through node build',
 		.headersArray()
 		.filter((h) => h.name.toLowerCase() === 'set-cookie')
 		.map((h) => h.value);
-	expect(cookies).toEqual([
-		'__Host-fleet_session=abc; Path=/; Secure; HttpOnly; SameSite=Strict',
-		'second=2; Path=/'
-	]);
+	expect(cookies).toEqual(['__Host-fleet_session=abc; Path=/; Secure; HttpOnly; SameSite=Strict', 'second=2; Path=/']);
 });
 
 test('proxy streams an unported page body', async ({ request }) => {

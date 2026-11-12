@@ -86,22 +86,18 @@ export const load = (async ({ locals, setHeaders, url }) => {
 	const account = rpcOf(locals, url).read().account;
 	const [tokens, passkeys] = await Promise.all([call(account.listApiTokens({})), call(account.listPasskeys({}))]);
 	return {
-		tokens: tokens.tokens.map(
-			(t): TokenRow => ({
-				id: String(t.id),
-				label: t.label,
-				createdAt: t.createdAt,
-				status: t.revoked ? 'inactive' : 'done'
-			})
-		),
-		passkeys: passkeys.passkeys.map(
-			(p, i): PasskeyRow => ({
-				id: String(p.id),
-				name: `Passkey ${i + 1}`,
-				createdAt: p.createdAt,
-				lastUsedAt: p.lastUsedAt ?? 'Never'
-			})
-		)
+		tokens: tokens.tokens.map((t): TokenRow => ({
+			id: String(t.id),
+			label: t.label,
+			createdAt: t.createdAt,
+			status: t.revoked ? 'inactive' : 'done'
+		})),
+		passkeys: passkeys.passkeys.map((p, i): PasskeyRow => ({
+			id: String(p.id),
+			name: `Passkey ${i + 1}`,
+			createdAt: p.createdAt,
+			lastUsedAt: p.lastUsedAt ?? 'Never'
+		}))
 	};
 }) satisfies PageServerLoad;
 

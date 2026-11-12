@@ -8,7 +8,6 @@ export const MAX_TEXT = 256 * 1024;
 const TITLE_CHARS = 160;
 const BODY_CHARS = 16 * 1024;
 
-
 /** One rendered transcript entry. */
 export interface Entry {
 	readonly id: string;
@@ -185,12 +184,7 @@ export function buildTranscript(lines: readonly string[]): TranscriptView {
 		entries,
 		raw,
 		cut: dropped > 0 || clipped,
-		cutText:
-			dropped > 0
-				? `Transcript cut: at least ${dropped} ${noun} not shown.`
-				: clipped
-					? 'Transcript cut: some text not shown.'
-					: '',
+		cutText: dropped > 0 ? `Transcript cut: at least ${dropped} ${noun} not shown.` : clipped ? 'Transcript cut: some text not shown.' : '',
 		failureId: entries.find((e) => e.result === 'failed')?.id
 	};
 }

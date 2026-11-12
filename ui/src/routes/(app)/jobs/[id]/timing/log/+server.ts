@@ -21,9 +21,7 @@ function refuse(err: unknown): never {
 export const GET = (async ({ locals, params, url, request }) => {
 	const commandId = parseTaskId(url.searchParams.get('task'));
 	if (commandId === undefined) error(400, 'Bad task id');
-	const chunks = rpcOf(locals, url)
-		.read()
-		.jobs.streamShellLog({ jobId: params.id, commandId, fromSeq: 0 }, { signal: request.signal });
+	const chunks = rpcOf(locals, url).read().jobs.streamShellLog({ jobId: params.id, commandId, fromSeq: 0 }, { signal: request.signal });
 	const it = chunks[Symbol.asyncIterator]();
 	let first: IteratorResult<{ bytes: Uint8Array }>;
 	try {

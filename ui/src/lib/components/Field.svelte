@@ -37,8 +37,7 @@ A labelled text input with optional hint and error, both linked through
 	}: Props = $props();
 
 	const describedBy = $derived(
-		[hint !== undefined ? `${id}-hint` : '', error !== undefined ? `${id}-error` : ''].filter((s) => s !== '').join(' ') ||
-			undefined
+		[hint !== undefined ? `${id}-hint` : '', error !== undefined ? `${id}-error` : ''].filter((s) => s !== '').join(' ') || undefined
 	);
 </script>
 

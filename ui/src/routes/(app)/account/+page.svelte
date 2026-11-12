@@ -117,8 +117,7 @@ API tokens, passkeys and new-device codes. The add-passkey form keeps the ids
 								disabled={onlyPasskey}
 								pending={pending === `pk-${p.id}`}
 								pendingLabel="Deleting"
-								{...onlyPasskey ? { describedby: 'only-passkey' } : {}}
-								>Delete<span class="sr-only"> {p.name}</span></Button
+								{...onlyPasskey ? { describedby: 'only-passkey' } : {}}>Delete<span class="sr-only"> {p.name}</span></Button
 							>
 						</form>
 					</td>

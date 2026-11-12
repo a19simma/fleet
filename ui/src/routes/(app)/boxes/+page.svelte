@@ -44,8 +44,7 @@ Box list with state and last-seen time.
 			<td><StatusBadge status={r.status} {...r.never ? { label: 'Never' } : {}} /></td>
 			<td class="font-mono text-meta">{r.name}</td>
 			<td class="text-right tabular-nums">
-				{#if r.heartbeatAgeS !== undefined}{ago(r.heartbeatAgeS)}{:else}<span aria-hidden="true">–</span><span
-						class="sr-only">none</span
+				{#if r.heartbeatAgeS !== undefined}{ago(r.heartbeatAgeS)}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span
 					>{/if}
 			</td>
 			<td class="font-mono text-meta">

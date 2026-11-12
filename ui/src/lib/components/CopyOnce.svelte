@@ -41,9 +41,7 @@ hydration. The value never leaves this component.
 	<p class="mt-2 text-small">This value is shown once. Store it now.</p>
 	{#if children}{@render children()}{/if}
 	{#if mounted}
-		<button type="button" class="mt-2 h-7 rounded-field border border-line px-2 text-small hover:bg-hover" onclick={copy}
-			>Copy</button
-		>
+		<button type="button" class="mt-2 h-7 rounded-field border border-line px-2 text-small hover:bg-hover" onclick={copy}>Copy</button>
 	{/if}
 	<span aria-live="polite" class="ms-2 text-small text-muted">{copied}</span>
 </section>

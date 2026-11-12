@@ -72,8 +72,7 @@ One job: metadata, prompt and the bounded transcript.
 			<MetaGrid items={data.summary} />
 		{/if}
 		<h2 class="mt-6 mb-2 font-semibold">Prompt</h2>
-		<pre
-			class="rounded-field bg-sunken p-3 font-mono text-meta break-words whitespace-pre-wrap">{job.prompt}</pre>
+		<pre class="rounded-field bg-sunken p-3 font-mono text-meta break-words whitespace-pre-wrap">{job.prompt}</pre>
 	</div>
 
 	<section aria-labelledby="tx-h" class="min-w-0">
@@ -106,9 +105,7 @@ One job: metadata, prompt and the bounded transcript.
 				{#each tx.entries as e (e.id)}
 					<li id={e.id}>
 						<details open={e.open} class="rounded-field border border-line">
-							<summary
-								class="flex h-row cursor-pointer items-center gap-2 px-2 {e.muted ? 'text-muted' : ''}"
-							>
+							<summary class="flex h-row cursor-pointer items-center gap-2 px-2 {e.muted ? 'text-muted' : ''}">
 								<span class="font-semibold">{e.kind}</span>
 								<span class="min-w-0 flex-1 truncate">{e.title}</span>
 								{#if e.result === 'failed'}

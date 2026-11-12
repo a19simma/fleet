@@ -38,13 +38,16 @@ describe('raise', () => {
 	});
 
 	it('maps a plain Error to 500', () => {
-		expect(isHttpError(thrown(() => raise(new Error('boom'))), 500)).toBe(true);
+		expect(
+			isHttpError(
+				thrown(() => raise(new Error('boom'))),
+				500
+			)
+		).toBe(true);
 	});
 
 	it('passes an existing redirect through', async () => {
-		const err = await call(Promise.reject(thrown(() => raise(new ConnectError('x', Code.Unauthenticated))))).catch(
-			(e: unknown) => e
-		);
+		const err = await call(Promise.reject(thrown(() => raise(new ConnectError('x', Code.Unauthenticated))))).catch((e: unknown) => e);
 		expect(isRedirect(err)).toBe(true);
 	});
 });
@@ -58,7 +61,12 @@ describe('rpcOf', () => {
 	it('redirects when signed out and is 503 when unavailable', () => {
 		const out = thrown(() => rpcOf(anonymous(), here));
 		expect(isRedirect(out) && out.location).toBe('/login?next=%2Fjobs%3Fstatus%3Dfailed');
-		expect(isHttpError(thrown(() => rpcOf(anonymous('unavailable'), here)), 503)).toBe(true);
+		expect(
+			isHttpError(
+				thrown(() => rpcOf(anonymous('unavailable'), here)),
+				503
+			)
+		).toBe(true);
 	});
 });
 

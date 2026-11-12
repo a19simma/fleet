@@ -12,15 +12,15 @@ SvelteKit 3 differences that matter here: configuration goes in the `sveltekit()
 
 Run each through `mise exec --` from `ui/`.
 
-| Script | What it does |
-|---|---|
-| `npm run build` | Production build into `build/` |
-| `npm run check` | `svelte-check --fail-on-warnings` |
-| `npm run lint` | ESLint |
-| `npm test` | Vitest unit and integration tests |
-| `npm run test:e2e` | Playwright against `node build`, with a fake Rust web upstream and a fake gRPC server (`tests/e2e/fake-grpc.ts`, h2c); run `npm run build` first. Set `PW_FIREFOX=1` to add Firefox |
-| `npm run gen` | `buf generate` into `src/lib/gen` |
-| `npm run gen:check` | Regenerates and fails when `src/lib/gen` differs from the commit |
+| Script              | What it does                                                                                                                                                                        |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run build`     | Production build into `build/`                                                                                                                                                      |
+| `npm run check`     | `svelte-check --fail-on-warnings`                                                                                                                                                   |
+| `npm run lint`      | ESLint                                                                                                                                                                              |
+| `npm test`          | Vitest unit and integration tests                                                                                                                                                   |
+| `npm run test:e2e`  | Playwright against `node build`, with a fake Rust web upstream and a fake gRPC server (`tests/e2e/fake-grpc.ts`, h2c); run `npm run build` first. Set `PW_FIREFOX=1` to add Firefox |
+| `npm run gen`       | `buf generate` into `src/lib/gen`                                                                                                                                                   |
+| `npm run gen:check` | Regenerates and fails when `src/lib/gen` differs from the commit                                                                                                                    |
 
 ## Generated code is committed
 
@@ -30,12 +30,12 @@ Pages call `FleetSession`, `FleetBoxes`, `FleetJobs` and `FleetAccount` through 
 
 ## Environment
 
-| Variable | Meaning |
-|---|---|
-| `FLEET_GRPC_URL` | `fleet-server` gRPC base URL, plain `http://` (h2c) |
-| `FLEET_WEB_URL` | `fleet-server` web base URL for proxied paths |
-| `ORIGIN` | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
-| `PORT`, `HOST` | adapter-node, see the deploy contract |
+| Variable         | Meaning                                                                                                                                                                             |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FLEET_GRPC_URL` | `fleet-server` gRPC base URL, plain `http://` (h2c)                                                                                                                                 |
+| `FLEET_WEB_URL`  | `fleet-server` web base URL for proxied paths                                                                                                                                       |
+| `ORIGIN`         | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
+| `PORT`, `HOST`   | adapter-node, see the deploy contract                                                                                                                                               |
 
 The server refuses to start when either Fleet URL or `ORIGIN` is unset or not absolute.
 

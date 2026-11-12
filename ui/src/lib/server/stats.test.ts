@@ -3,7 +3,13 @@ import { seconds, stats, usd } from './stats.js';
 
 describe('stats', () => {
 	it('keeps present values in order and drops missing ones', () => {
-		expect(stats([['A', '1'], ['B', undefined], ['C', '']])).toEqual([
+		expect(
+			stats([
+				['A', '1'],
+				['B', undefined],
+				['C', '']
+			])
+		).toEqual([
 			{ label: 'A', value: '1' },
 			{ label: 'C', value: '' }
 		]);

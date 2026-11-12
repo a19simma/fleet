@@ -40,7 +40,11 @@ of the table when there are no rows. Links live in cells, never on rows.
 					{/each}
 				</tr>
 			</thead>
-			<tbody class="[&_td]:px-2 [&_td]:align-middle [&>tr]:border-b [&>tr]:border-line {compact ? '[&>tr]:h-row-compact' : '[&>tr]:h-row'} [@media(hover:hover)]:[&>tr:hover]:bg-hover">
+			<tbody
+				class="[&_td]:px-2 [&_td]:align-middle [&>tr]:border-b [&>tr]:border-line {compact
+					? '[&>tr]:h-row-compact'
+					: '[&>tr]:h-row'} [@media(hover:hover)]:[&>tr:hover]:bg-hover"
+			>
 				{#each rows as r, i (i)}
 					{@render row(r)}
 				{/each}

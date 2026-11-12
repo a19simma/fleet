@@ -44,7 +44,10 @@ describe('account load', () => {
 				listPasskeys: () =>
 					Promise.resolve(
 						create(ListPasskeysReplySchema, {
-							passkeys: [{ id: 7n, createdAt: '2026-01-01 00:00 UTC' }, { id: 9n, createdAt: 'b', lastUsedAt: 'c' }]
+							passkeys: [
+								{ id: 7n, createdAt: '2026-01-01 00:00 UTC' },
+								{ id: 9n, createdAt: 'b', lastUsedAt: 'c' }
+							]
 						})
 					)
 			}
@@ -102,12 +105,18 @@ describe('account actions', () => {
 	});
 
 	it('revokes by a positive integer id only', async () => {
-		const ok = actionEvent({ account: { revokeApiToken: () => Promise.resolve(create(RevokeApiTokenReplySchema, {})) } }, { csrf: 'c', id: '42' });
+		const ok = actionEvent(
+			{ account: { revokeApiToken: () => Promise.resolve(create(RevokeApiTokenReplySchema, {})) } },
+			{ csrf: 'c', id: '42' }
+		);
 		expect(await actions.revoke(ok.ev)).toEqual({ revoked: true });
 		expect(ok.log[0]).toMatchObject({ method: 'revokeApiToken', csrf: 'c', request: { id: 42n } });
 		for (const id of ['', '0', '-1', '1.5', '1e3', ' 1', '99999999999999999999']) {
 			const bad = actionEvent({}, { csrf: 'c', id });
-			expect(await actions.revoke(bad.ev), id).toMatchObject({ status: 400, data: { form: 'revoke', message: 'Could not revoke the token' } });
+			expect(await actions.revoke(bad.ev), id).toMatchObject({
+				status: 400,
+				data: { form: 'revoke', message: 'Could not revoke the token' }
+			});
 			expect(bad.log).toEqual([]);
 		}
 	});
@@ -118,13 +127,20 @@ describe('account actions', () => {
 			status: 409,
 			data: { form: 'passkey', message: 'You cannot delete your only passkey.' }
 		});
-		const ok = actionEvent({ account: { deletePasskey: () => Promise.resolve(create(DeletePasskeyReplySchema, {})) } }, { csrf: 'c', id: '7' });
+		const ok = actionEvent(
+			{ account: { deletePasskey: () => Promise.resolve(create(DeletePasskeyReplySchema, {})) } },
+			{ csrf: 'c', id: '7' }
+		);
 		expect(await actions.deletePasskey(ok.ev)).toEqual({ deleted: true });
 	});
 
 	it('builds the device address from the configured origin, not the request', async () => {
 		const { ev, log } = actionEvent(
-			{ account: { createDeviceCode: () => Promise.resolve(create(CreateDeviceCodeReplySchema, { code: 'ABCD-1234', expiresInMinutes: 10 })) } },
+			{
+				account: {
+					createDeviceCode: () => Promise.resolve(create(CreateDeviceCodeReplySchema, { code: 'ABCD-1234', expiresInMinutes: 10 }))
+				}
+			},
 			{ csrf: 'c' }
 		);
 		expect(await actions.deviceCode(ev)).toEqual({ device: { url: 'https://fleet.example/enroll/ABCD-1234', minutes: 10 } });

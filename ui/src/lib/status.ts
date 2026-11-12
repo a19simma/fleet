@@ -24,9 +24,7 @@ export const STATUS: Readonly<Record<Status, StatusInfo>> = {
 };
 
 /** Statuses in rank order. */
-export const ALL_STATUSES: readonly Status[] = (Object.keys(STATUS) as Status[]).sort(
-	(a, b) => STATUS[a].rank - STATUS[b].rank
-);
+export const ALL_STATUSES: readonly Status[] = (Object.keys(STATUS) as Status[]).sort((a, b) => STATUS[a].rank - STATUS[b].rank);
 
 /** A status a job can have; jobs never need the user. */
 export type JobStatus = Exclude<Status, 'needs-me'>;

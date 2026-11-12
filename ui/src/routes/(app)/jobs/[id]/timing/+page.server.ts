@@ -49,9 +49,6 @@ export const load = (async ({ locals, params, url }) => {
 		jobId: params.id,
 		summary,
 		rows,
-		selected:
-			cmd === undefined
-				? undefined
-				: { id: cmd.id, log: cmd.log, cut: cmd.logTruncated, live: cmd.endedMs === undefined }
+		selected: cmd === undefined ? undefined : { id: cmd.id, log: cmd.log, cut: cmd.logTruncated, live: cmd.endedMs === undefined }
 	};
 }) satisfies PageServerLoad;

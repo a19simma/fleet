@@ -76,9 +76,7 @@ Job list with status, repo and age filters.
 			</td>
 			<td><Time ms={j.createdMs} nowMs={data.nowMs} /></td>
 			<td class="text-right tabular-nums">
-				{#if j.durationS !== undefined}{duration(j.durationS)}{:else}<span aria-hidden="true">–</span><span
-						class="sr-only">none</span
-					>{/if}
+				{#if j.durationS !== undefined}{duration(j.durationS)}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/if}
 			</td>
 		</tr>
 	{/snippet}

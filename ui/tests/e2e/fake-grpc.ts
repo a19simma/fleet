@@ -80,7 +80,15 @@ function routes(router: ConnectRouter): void {
 			if (req.archived) return { jobs: [] };
 			return {
 				jobs: [
-					{ jobId: 'j-1', state: JobState.FAILED, box: 'alpha', repo: 'org/app', createdMs: now - 60_000n, finishedMs: now - 1000n, durationS: 59n },
+					{
+						jobId: 'j-1',
+						state: JobState.FAILED,
+						box: 'alpha',
+						repo: 'org/app',
+						createdMs: now - 60_000n,
+						finishedMs: now - 1000n,
+						durationS: 59n
+					},
 					{ jobId: 'j-2', state: JobState.RUNNING, box: 'alpha', repo: 'org/app', createdMs: now - 5000n }
 				]
 			};
@@ -114,7 +122,16 @@ function routes(router: ConnectRouter): void {
 			return {
 				summary: { wallMs: 60_000n, apiWaitMs: 30_000n, toolMs: 20_000n, shellMs: 8000n, idleMs: 1000n, overheadMs: 1000n },
 				shellCommands: [
-					{ id: 'c1', command: 'cargo test', startedMs: 1000n, endedMs: 9000n, durationMs: 8000n, exitCode: 101, log: 'test failed\n', endedBy: 'exit' },
+					{
+						id: 'c1',
+						command: 'cargo test',
+						startedMs: 1000n,
+						endedMs: 9000n,
+						durationMs: 8000n,
+						exitCode: 101,
+						log: 'test failed\n',
+						endedBy: 'exit'
+					},
 					{ id: 'c2', command: 'npm run dev', background: true, startedMs: 2000n, durationMs: 100n, log: 'snapshot\n' }
 				]
 			};

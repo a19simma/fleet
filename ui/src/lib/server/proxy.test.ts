@@ -75,17 +75,10 @@ describe('proxyRequest', () => {
 			});
 			res.end();
 		});
-		const res = await proxyRequest(
-			new Request('http://ui.test/passkey/login/finish', { method: 'POST', body: '{}' }),
-			url,
-			opts
-		);
+		const res = await proxyRequest(new Request('http://ui.test/passkey/login/finish', { method: 'POST', body: '{}' }), url, opts);
 		expect(res.status).toBe(303);
 		expect(res.headers.get('location')).toBe('/jobs?x=1');
-		expect(res.headers.getSetCookie()).toEqual([
-			'__Host-fleet_session=abc; Path=/; Secure; HttpOnly; SameSite=Strict',
-			'b=2; Path=/'
-		]);
+		expect(res.headers.getSetCookie()).toEqual(['__Host-fleet_session=abc; Path=/; Secure; HttpOnly; SameSite=Strict', 'b=2; Path=/']);
 	});
 
 	it('streams a chunked body before upstream finishes', async () => {

@@ -72,11 +72,17 @@ the server snapshot.
 			<tr>
 				<td class="max-w-80 truncate font-mono text-meta">{r.command}</td>
 				<td class="text-right tabular-nums">{r.startMs}</td>
-				<td class="text-right tabular-nums">{#if r.endMs !== undefined}{r.endMs}{:else}{@render none()}{/if}</td>
+				<td class="text-right tabular-nums"
+					>{#if r.endMs !== undefined}{r.endMs}{:else}{@render none()}{/if}</td
+				>
 				<td class="text-right tabular-nums">{r.durationMs}</td>
-				<td class="text-right tabular-nums">{#if r.exit !== undefined}{r.exit}{:else}{@render none()}{/if}</td>
+				<td class="text-right tabular-nums"
+					>{#if r.exit !== undefined}{r.exit}{:else}{@render none()}{/if}</td
+				>
 				<td>{r.background ? 'Yes' : 'No'}</td>
-				<td>{#if r.endedBy !== undefined}{r.endedBy}{:else}{@render none()}{/if}</td>
+				<td
+					>{#if r.endedBy !== undefined}{r.endedBy}{:else}{@render none()}{/if}</td
+				>
 			</tr>
 		{/snippet}
 		{#snippet empty()}<EmptyState title="No shell tasks reported." />{/snippet}
@@ -90,9 +96,7 @@ the server snapshot.
 				{#snippet row(r)}
 					<tr>
 						<td class="font-mono text-meta">
-							<a href="?task={encodeURIComponent(r.id)}" aria-current={data.selected?.id === r.id ? 'true' : undefined}
-								>{r.id}</a
-							>
+							<a href="?task={encodeURIComponent(r.id)}" aria-current={data.selected?.id === r.id ? 'true' : undefined}>{r.id}</a>
 						</td>
 						<td class="max-w-48 truncate font-mono text-meta">{r.command}</td>
 						<td><StatusBadge status={r.status} /></td>
