@@ -1,0 +1,23 @@
+FROM --platform=$BUILDPLATFORM rust:1.99-bookworm AS builder
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-pip \
+    && pip install --break-system-packages cargo-zigbuild==0.24.0 \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-musl ;; \
+      arm64) triple=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && cargo zigbuild --release --locked -p fleetd -p fleet-cli --target "$triple" \
+    && install -D "target/$triple/release/fleetd" /out/fleetd \
+    && install -D "target/$triple/release/fleet" /out/fleet
+
+FROM scratch AS export
+COPY --from=builder /out/ /

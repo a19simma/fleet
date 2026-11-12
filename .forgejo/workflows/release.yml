@@ -1,0 +1,61 @@
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: existing tag to build and publish
+        required: true
+
+jobs:
+  release:
+    runs-on: docker
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      DOCKER_BUILDKIT: '1'
+    steps:
+      - name: checkout
+        run: git clone --depth 1 --branch "$TAG" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io curl jq >/dev/null
+          docker info >/dev/null
+      - name: build
+        working-directory: src
+        run: |
+          mkdir -p ../dist
+          for arch in amd64 arm64; do
+            case "$arch" in
+              amd64) target=x86_64-unknown-linux-musl ;;
+              arm64) target=aarch64-unknown-linux-musl ;;
+            esac
+            docker build --platform "linux/$arch" -f Dockerfile.release --target export \
+              --output "type=local,dest=../out-$arch" .
+            tar -C "../out-$arch" -czf "../dist/fleetd-$target.tar.gz" fleetd
+            tar -C "../out-$arch" -czf "../dist/fleet-cli-$target.tar.gz" fleet
+          done
+          tar -C deploy -czf ../dist/fleet-deploy.tar.gz .
+          cp deploy/box/install.sh ../dist/install.sh
+          cd ../dist
+          sha256sum * > SHA256SUMS
+      - name: publish
+        run: |
+          api="${{ github.server_url }}/api/v1/repos/${{ github.repository }}"
+          tag="$TAG"
+          auth="Authorization: token $RELEASE_TOKEN"
+          id=$(curl -sf -H "$auth" "$api/releases/tags/$tag" | jq -r .id || true)
+          if [ -z "$id" ] || [ "$id" = null ]; then
+            id=$(curl -sf -X POST "$api/releases" -H "$auth" -H 'Content-Type: application/json' \
+              -d "$(jq -n --arg t "$tag" '{tag_name:$t,name:$t,draft:false,prerelease:false}')" | jq -r .id)
+          fi
+          for f in dist/*; do
+            curl -sf -X POST "$api/releases/$id/assets?name=$(basename "$f")" -H "$auth" -F "attachment=@$f" >/dev/null
+          done
