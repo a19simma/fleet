@@ -1,7 +1,7 @@
 import { create } from '@bufbuild/protobuf';
 import { describe, expect, it } from 'vitest';
 import { GetJobTimingReplySchema } from '#lib/gen/fleet/v1/fleet_pb.js';
-import { fakeRpc, signedIn } from '#lib/server/testing.js';
+import { fakeRpc, signedIn, testEvent } from '#lib/server/testing.js';
 import { load } from './+page.server.js';
 
 type Event = Parameters<typeof load>[0];
@@ -17,11 +17,7 @@ const reply = create(GetJobTimingReplySchema, {
 
 function event(query = '') {
 	const rpc = fakeRpc({ jobs: { getJobTiming: () => Promise.resolve(reply) } });
-	return {
-		locals: signedIn(rpc),
-		params: { id: 'j-1' },
-		url: new URL(`http://ui.test/jobs/j-1/timing${query}`)
-	} as unknown as Event;
+	return testEvent<Event>(`/jobs/j-1/timing${query}`, { locals: signedIn(rpc), params: { id: 'j-1' } });
 }
 
 describe('job timing load', () => {
