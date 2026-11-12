@@ -158,7 +158,7 @@ Consequences and risks:
 
 ### Build and release
 
-- New `Dockerfile.fleet-ui`: `node:22` build stage, a `prod-deps` stage with `npm ci --omit=dev --ignore-scripts`, runtime `gcr.io/distroless/nodejs22-debian13:nonroot`, `CMD ["build/index.js"]`. Unbuilt sketch from the researcher, unverified.
+- New `Dockerfile.fleet-ui`: a `node:24` build stage that runs `npm ci`, the build and `npm prune --omit=dev`, then runtime `gcr.io/distroless/nodejs24-debian13:nonroot`, `CMD ["build/index.js"]`. Both base images are pinned by digest.
 - `image.yml` gains a second image job family for `fleet-ui` with the same tag scheme as `fleet-server`. Two images, two containers, one front. Rejected: Node and the Rust binary in one image, because distroless has no shell for a supervisor and Docker recommends one service per container.
 - `Dockerfile.fleet-server` is unchanged. No Node enters the Rust build, and `cargo build` needs no Node.
 - `release.yml` is unchanged. It ships box tarballs and `install.sh`, and the server already ships as an image only.
@@ -304,7 +304,7 @@ This section is the interface the operator repo lane needs. This repo owns the i
 | `harbor.simonmalm.com/fleet/fleet-server` | unchanged | `.forgejo/workflows/image.yml` |
 | `harbor.simonmalm.com/fleet/fleet-ui` | same scheme as `fleet-server` | new job family in `.forgejo/workflows/image.yml` |
 
-Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.Z[-pre]-amd64` and `X.Y.Z[-pre]-arm64`, a multi-arch manifest `X.Y.Z[-pre]`, `X.Y` and, for releases without a pre-release suffix only, `latest`. Both images carry the same version on every release tag. ImageUpdater tracks `fleet-ui` the same way it tracks `fleet-server`, through the kustomize `images` entry in `infra/kustomization.yaml`, with the same tag constraint as `fleet-server`. A pre-release such as `0.5.0-rc.1` reaches the dev server only if that constraint admits pre-release tags; the operator lane states which.
+Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.Z[-pre]-amd64` and `X.Y.Z[-pre]-arm64`, a multi-arch manifest `X.Y.Z[-pre]`, and, for releases without a pre-release suffix only, `X.Y` and `latest`. Every release tag runs both job families with one version. One build matrix covers both images and both arches, and the publish jobs wait for every build, so neither image publishes unless all builds pass. ImageUpdater tracks `fleet-ui` the same way it tracks `fleet-server`, through the kustomize `images` entry in `infra/kustomization.yaml`, with the same tag constraint as `fleet-server`. A pre-release such as `0.5.0-rc.1` reaches the dev server only if that constraint admits pre-release tags; the operator lane states which.
 
 ### Containers
 
@@ -322,13 +322,17 @@ Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.
 | Variable | Value on the dev server |
 |---|---|
 | `ORIGIN` | `https://fleet.simonmalm.com` |
-| `PORT` | `3000` |
-| `HOST` | `0.0.0.0` |
 | `FLEET_GRPC_URL` | `http://fleet-server:7071`, the internal listener, the only one that accepts a session |
 | `FLEET_WEB_URL` | `http://fleet-server:7070`, used by the proxy for paths not yet ported |
 | `PROTOCOL_HEADER` | `x-forwarded-proto` |
 | `ADDRESS_HEADER` | `x-forwarded-for` |
 | `XFF_DEPTH` | `1` |
+
+The image sets `PORT=3000` and `HOST=0.0.0.0`; the Deployment does not repeat them.
+
+Readiness couples `fleet-ui` to `fleet-server`: `/readyz` passes only while `fleet-server` answers. This is accepted: a `fleet-server` restart makes the UI return 503 until `fleet-server` is ready.
+
+`infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
 
 `fleet-ui` holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
 

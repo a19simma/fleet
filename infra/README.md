@@ -1,6 +1,6 @@
 # infra
 
-Kubernetes manifests for fleet-server. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
+Kubernetes manifests for fleet-server and fleet-ui. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
 
 ## Contents
 
@@ -8,15 +8,16 @@ Kubernetes manifests for fleet-server. An Argo CD Application in the cluster ope
 - `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session, called only by fleet-ui) and the health port (7072).
 - `deployment-ui.yaml`: the fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
 - `service-ui.yaml`: a ClusterIP Service `fleet-ui` on port 3000, named `http`.
-- `kustomization.yaml`: lists the manifests and pins the images `harbor.simonmalm.com/fleet/fleet-server` and `harbor.simonmalm.com/fleet/fleet-ui` to tag 0.4.0. That tag is a baseline floor. Both images carry the same version on every release tag.
+- `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`; ports 7070 and 7072 stay open. On fleet-ui, port 3000 stays open. See NetworkPolicy below.
+- `kustomization.yaml`: lists the manifests and pins the images `harbor.simonmalm.com/fleet/fleet-server` and `harbor.simonmalm.com/fleet/fleet-ui` to tag `0.5.0-rc.1`. That tag is a baseline floor: fleet-ui needs the internal listener on 7071, which no 0.4.x fleet-server has. Every release tag runs both image job families with one version, and no image publishes unless every build passes.
 - `master-key-generator.yaml` and `master-key-externalsecret.yaml`: an external-secrets Password generator and an ExternalSecret that create Secret `fleet-master-key` once. See Master key. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` do the same for the bootstrap password. See Bootstrap password.
 - `check-master-key-kind.sh`: creates a uniquely named kind cluster, installs external-secrets, applies both objects, and proves a restricted pod reads the key ring file, the mount is read-only, and the key survives a forced sync, a controller restart and an ExternalSecret recreate. It deletes only its own cluster. Needs `kind`, `kubectl`, `helm` and network access.
-- `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
+- `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, NetworkPolicy, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
 - `test-check-kinds.sh`: proves the check rejects a Role, Namespace, HTTPRoute, GRPCRoute, Secret, non-ClusterIP Service, other namespace, `hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, privileged containers and containers missing a cpu, memory or ephemeral-storage request or a memory or ephemeral-storage limit. It also proves a container with or without a cpu limit is accepted.
 
 ## Allowed kinds
 
-Deployment, Service, ExternalSecret, Password (the external-secrets generator), in namespace `fleet-server`. The Argo CD project that owns the Application allows nothing else, and CI runs `check-kinds.sh` so a change outside that set fails before merge. The check also rejects Service shapes `NodePort`, `LoadBalancer`, `ExternalName` and `externalIPs`.
+Deployment, Service, ExternalSecret, Password (the external-secrets generator), NetworkPolicy, in namespace `fleet-server`. The operator adds NetworkPolicy to the Argo CD project's allowed kinds before syncing this change. The Argo CD project that owns the Application allows nothing else, and CI runs `check-kinds.sh` so a change outside that set fails before merge. The check also rejects Service shapes `NodePort`, `LoadBalancer`, `ExternalName` and `externalIPs`.
 
 The check does not cover `runAsUser`, `capabilities.add` or `serviceAccountName`. Pod Security `restricted` and the operator cover those.
 
@@ -106,20 +107,24 @@ The ADR-0048 server switch for Profile `tools` is removed. The server stops star
 
 ## fleet-ui
 
-The deploy contract is in [docs/design/ui-rewrite.md](../docs/design/ui-rewrite.md#deploy-contract). The Deployment keeps the placeholder `ORIGIN=https://fleet.example.com`, like `FLEET_WEB_ORIGIN` on fleet-server. The operator patches it to the route origin. Values on the dev server:
+The environment is in [deployment-ui.yaml](deployment-ui.yaml) and the [Deploy contract](../docs/design/ui-rewrite.md#deploy-contract). The operator patches one value:
 
 | Variable | Dev value |
 |---|---|
 | `ORIGIN` | `https://fleet.simonmalm.com` |
-| `PORT` | `3000` |
-| `HOST` | `0.0.0.0` |
-| `FLEET_GRPC_URL` | `http://fleet-server:7071` |
-| `FLEET_WEB_URL` | `http://fleet-server:7070` |
-| `PROTOCOL_HEADER` | `x-forwarded-proto` |
-| `ADDRESS_HEADER` | `x-forwarded-for` |
-| `XFF_DEPTH` | `1` |
+
+The Deployment keeps the placeholder `ORIGIN=https://fleet.example.com`, like `FLEET_WEB_ORIGIN` on fleet-server. Until the operator patches it to the route origin, SvelteKit's origin check refuses every form post with 403.
+
+Readiness on `/readyz` calls fleet-server, so a fleet-server restart takes fleet-ui out of the Service and the gateway answers 503 until fleet-server is ready again.
 
 The root filesystem is read-only. An `emptyDir` at `/tmp` gives Node a writable temp directory.
+
+## NetworkPolicy
+
+`networkpolicy.yaml` limits port 7071 on fleet-server to pods labelled `app: fleet-ui`. Operator items:
+
+- The cluster CNI must enforce NetworkPolicy. Without enforcement the policy is a no-op and any pod in the cluster reaches 7071.
+- fleet-ui port 3000 admits ingress from anywhere, because this repo does not know the gateway's namespace. The operator narrows it to the gateway namespace in its own repo.
 
 ## Image tag
 
@@ -129,7 +134,7 @@ The Argo CD Image Updater with the `argocd` write-back method overrides the kust
 
 A push to `main` here deploys code into the `fleet-server` namespace. A Deployment can read the namespace Secret and connect to the database. Protect `main`: require review and passing checks, and restrict who can push.
 
-Pod Security `restricted`, the quota and the network policy sit in the operator's repo to limit what a bad Deployment can do. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
+Pod Security `restricted`, the quota and any network policy beyond `networkpolicy.yaml` sit in the operator's repo to limit what a bad Deployment can do. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
 
 ## Local check
 

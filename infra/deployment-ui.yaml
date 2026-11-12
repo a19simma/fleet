@@ -29,17 +29,13 @@ spec:
             sizeLimit: 32Mi
       containers:
         - name: fleet-ui
-          image: harbor.simonmalm.com/fleet/fleet-ui:0.4.0
+          image: harbor.simonmalm.com/fleet/fleet-ui:0.5.0-rc.1
           ports:
             - name: http
               containerPort: 3000
           env:
             - name: ORIGIN
               value: https://fleet.example.com
-            - name: PORT
-              value: "3000"
-            - name: HOST
-              value: "0.0.0.0"
             - name: FLEET_GRPC_URL
               value: http://fleet-server:7071
             - name: FLEET_WEB_URL
@@ -57,6 +53,9 @@ spec:
             httpGet:
               path: /readyz
               port: http
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz

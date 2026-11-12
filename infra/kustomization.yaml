@@ -5,12 +5,13 @@ resources:
   - service.yaml
   - deployment-ui.yaml
   - service-ui.yaml
+  - networkpolicy.yaml
   - master-key-generator.yaml
   - master-key-externalsecret.yaml
   - bootstrap-password-generator.yaml
   - bootstrap-password-externalsecret.yaml
 images:
   - name: harbor.simonmalm.com/fleet/fleet-server
-    newTag: 0.4.0
+    newTag: 0.5.0-rc.1
   - name: harbor.simonmalm.com/fleet/fleet-ui
-    newTag: 0.4.0
+    newTag: 0.5.0-rc.1
