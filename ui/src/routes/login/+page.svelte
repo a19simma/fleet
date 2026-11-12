@@ -1,3 +1,7 @@
+<!--
+@component
+Passkey sign-in page.
+-->
 <script lang="ts">
 	import Button from '#lib/components/Button.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -9,7 +13,7 @@
 </script>
 
 <svelte:head>
-	<title>Sign in · fleet</title>
+	<title>Sign in · Fleet</title>
 	<script src="/static/passkey.js" defer></script>
 </svelte:head>
 

@@ -30,7 +30,7 @@ of the table when there are no rows. Links live in cells, never on rows.
 {#if rows.length === 0}
 	{@render empty()}
 {:else}
-	<div class="overflow-x-auto" role="region" aria-labelledby={captionId} tabindex="0">
+	<div class="relative overflow-x-auto" role="region" aria-label="{caption}, scrollable" tabindex="0">
 		<table class="w-full border-collapse text-left {compact ? 'table-compact' : ''}">
 			<caption id={captionId} class={captionHidden ? 'sr-only' : 'pb-2 text-left font-semibold'}>{caption}</caption>
 			<thead>

@@ -13,7 +13,7 @@ An operate surface: the page answers "what needs me" before anything else. The t
 
 ## Tokens
 
-The SvelteKit UI (`ui/`) defines its tokens in `ui/src/app.css`, in the Tailwind `@theme` block: `--color-surface`, `--color-sunken`, `--color-line`, `--color-hover`, `--color-fg`, `--color-muted`, `--color-link`, `--color-on-link`, `--color-success`, `--color-warning`, `--color-info`, `--color-error` and `--color-neutral` carry the dark values below, and a `prefers-color-scheme: light` block on `:root` swaps in the light ones. Type is `--text-title`, `--text-body`, `--text-small` and `--text-meta`; space is `--spacing` (4px), `--spacing-row`, `--spacing-row-compact` and `--spacing-sidebar`; widths are `--container-content-list` and `--container-content-form`; radii are `--radius-field` and `--radius-badge`. The table below names the Rust UI variables; the role order is the same in both.
+The SvelteKit UI (`ui/`) defines its tokens in `ui/src/app.css`, in the Tailwind `@theme` block: `--color-surface`, `--color-sunken`, `--color-line`, `--color-hover`, `--color-fg`, `--color-muted`, `--color-link`, `--color-on-link`, `--color-success`, `--color-warning`, `--color-info`, `--color-error` and `--color-neutral` carry the dark values below, and a `prefers-color-scheme: light` block on `:root` swaps in the light ones. Type is `--text-title`, `--text-body`, `--text-small` and `--text-meta`; space is `--spacing` (4px), `--spacing-row`, `--spacing-row-compact` and `--spacing-sidebar`; widths are `--container-content-list` and `--container-content-form`; radii are `--radius-field` and `--radius-badge`. Each row names the Rust UI variable for a role; the role order matches `ui/src/app.css`.
 
 The Rust UI's tokens live in `crates/fleet-server/ui/input.css`. Colours, radii, border and depth are daisyUI theme variables named by role, defined twice: the `console` theme (dark, default) and the `console-light` theme. A `prefers-color-scheme: light` media block repeats the light values on `:root`. A test keeps the two copies equal. Fonts, type sizes, row heights and widths are `:root` custom properties.
 
@@ -29,7 +29,7 @@ The Rust UI's tokens live in `crates/fleet-server/ui/input.css`. Colours, radii,
 | Warning | `--color-warning` | `#d29922` | `#9a6700` |
 | Info | `--color-info` | `#58a6ff` | `#0969da` |
 | Error | `--color-error` | `#f85149` | `#cf222e` |
-| Neutral | `--color-neutral` | `#30363d` | `#6e7781` |
+| Neutral | `--color-neutral` | `#6e7681` | `#6e7781` |
 | Link | `--color-link` | `#58a6ff` | `#0969da` |
 
 Each daisyUI role has a `-content` colour for text on top of it, set in `input.css`. Links use the link role, which is a separate colour from success, so a link never reads as a badge. Neutral is a fill and border colour. Text for queued and inactive uses the muted role, because neutral text fails AA in the dark theme.

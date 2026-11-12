@@ -10,11 +10,10 @@ interface Violation {
 async function recordViolations(page: Page): Promise<() => Promise<Violation[]>> {
 	await page.addInitScript(() => {
 		document.addEventListener('securitypolicyviolation', (e) => {
-			const w = window as unknown as { __csp?: { directive: string; source: string }[] };
-			(w.__csp ??= []).push({ directive: e.violatedDirective, source: e.sourceFile });
+			(window.__csp ??= []).push({ directive: e.violatedDirective, source: e.sourceFile });
 		});
 	});
-	return () => page.evaluate(() => (window as unknown as { __csp?: Violation[] }).__csp ?? []);
+	return () => page.evaluate(() => window.__csp ?? []);
 }
 
 function isKitAnnouncer(v: Violation): boolean {
@@ -31,11 +30,9 @@ async function expectCleanCsp(read: () => Promise<Violation[]>): Promise<void> {
 	expect(seen.filter(isKitAnnouncer).length).toBeLessThanOrEqual(1);
 }
 
-async function expectNoSeriousAxe(page: Page): Promise<void> {
+async function expectNoAxe(page: Page): Promise<void> {
 	const result = await new AxeBuilder({ page }).analyze();
-	const bad = result.violations
-		.filter((v) => v.impact === 'serious' || v.impact === 'critical')
-		.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) }));
+	const bad = result.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) }));
 	expect(bad).toEqual([]);
 }
 
@@ -56,7 +53,7 @@ const PAGES: readonly PageCase[] = [
 
 for (const scheme of ['light', 'dark'] as const) {
 	for (const p of PAGES) {
-		test(`${p.path} renders under the nonce CSP with no serious axe findings (${scheme})`, async ({ page }) => {
+		test(`${p.path} renders under the nonce CSP with no axe findings (${scheme})`, async ({ page }) => {
 			await page.emulateMedia({ colorScheme: scheme });
 			if (p.signedIn) await signIn(page);
 			const violations = await recordViolations(page);
@@ -67,10 +64,20 @@ for (const scheme of ['light', 'dark'] as const) {
 			expect(csp).not.toMatch(/unsafe-(inline|eval)/);
 			expect(csp).toContain("frame-ancestors 'none'");
 			await expect(page.getByRole('heading', { level: 1, name: p.heading })).toBeVisible();
-			await expectNoSeriousAxe(page);
+			await expectNoAxe(page);
 			await expectCleanCsp(violations);
 		});
 	}
+}
+
+for (const p of PAGES) {
+	test(`${p.path} does not scroll sideways at 320px`, async ({ page }) => {
+		await page.setViewportSize({ width: 320, height: 640 });
+		if (p.signedIn) await signIn(page);
+		await page.goto(p.path);
+		const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+		expect(overflow).toBe(0);
+	});
 }
 
 test('a signed-out visit to a page redirects to login with next', async ({ page }) => {

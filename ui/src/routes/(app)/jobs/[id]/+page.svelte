@@ -7,8 +7,8 @@ One job: metadata, prompt and the bounded transcript.
 	import MetaGrid from '#lib/components/MetaGrid.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import StatusBadge from '#lib/components/StatusBadge.svelte';
+	import Time from '#lib/components/Time.svelte';
 	import { STATUS } from '#lib/status.js';
-	import { absolute } from '#lib/time.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -27,6 +27,10 @@ One job: metadata, prompt and the bounded transcript.
 	{:else}
 		<span aria-hidden="true">–</span><span class="sr-only">none</span>
 	{/if}
+{/snippet}
+
+{#snippet created()}
+	<Time ms={job.createdMs} nowMs={data.nowMs} />
 {/snippet}
 
 {#snippet errorLine()}
@@ -58,7 +62,7 @@ One job: metadata, prompt and the bounded transcript.
 				{ label: 'Branch', value: job.branch, mono: true },
 				{ label: 'Phase', value: job.phase },
 				{ label: 'Progress', value: job.progress },
-				{ label: 'Created', value: absolute(job.createdMs) },
+				{ label: 'Created', snippet: created },
 				{ label: 'Pull request', snippet: prLink },
 				{ label: 'Error', snippet: errorLine }
 			]}

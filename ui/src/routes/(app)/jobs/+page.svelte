@@ -1,3 +1,7 @@
+<!--
+@component
+Job list with status, repo and age filters.
+-->
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import Button from '#lib/components/Button.svelte';
@@ -39,7 +43,7 @@
 	}
 </script>
 
-<svelte:head><title>{data.filters.archived ? 'Archived jobs' : 'Jobs'} · fleet</title></svelte:head>
+<svelte:head><title>{data.filters.archived ? 'Archived jobs' : 'Jobs'} · Fleet</title></svelte:head>
 
 <PageHeader title="Jobs" action={{ href: '/submit', label: 'Submit a job', reload: true }} />
 

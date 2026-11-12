@@ -1,3 +1,7 @@
+<!--
+@component
+Box list with state and last-seen time.
+-->
 <script lang="ts">
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import Notice from '#lib/components/Notice.svelte';
@@ -19,7 +23,7 @@
 	];
 </script>
 
-<svelte:head><title>Boxes · fleet</title></svelte:head>
+<svelte:head><title>Boxes · Fleet</title></svelte:head>
 
 <PageHeader title="Boxes">
 	{#snippet meta()}
