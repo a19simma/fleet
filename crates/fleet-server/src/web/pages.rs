@@ -31,7 +31,7 @@ use super::credentials::{Backend, CredentialSlot};
 use super::env::EnvSlot;
 use super::hosts::HostSlot;
 use super::jobs::ConsoleSlot;
-use super::layout::{Nav, bare, shell};
+use super::layout::{Nav, bare, page_header, shell};
 use super::passkeys::{AuthError, SESSION_COOKIE, SESSION_TTL_SECS, SessionInfo, WebAuth};
 use super::tokens::{TokenSlot, Tokens};
 use crate::hosts::HostService;
@@ -47,31 +47,6 @@ pub const PASSKEY_JS: &str = include_str!("../../assets/passkey.js");
 
 /// URL path of the embedded script.
 pub const SCRIPT_PATH: &str = "/static/passkey.js";
-
-/// Script that scrolls a focused top bar link clear of the right-edge fade.
-pub const NAV_FOCUS_JS: &str = r#"(function () {
-  var nav = document.querySelector('nav[aria-label="Main mobile"]');
-  if (!nav) { return; }
-  var CLEAR = 48;
-  var EDGE = 16;
-  nav.addEventListener("focusin", function (event) {
-    var target = event.target;
-    if (!(target instanceof Element)) { return; }
-    var bar = nav.getBoundingClientRect();
-    var box = target.getBoundingClientRect();
-    var over = box.right - (bar.left + nav.clientWidth - CLEAR);
-    if (over > 0) {
-      nav.scrollLeft += over;
-      return;
-    }
-    var under = bar.left + EDGE - box.left;
-    if (under > 0) { nav.scrollLeft -= under; }
-  });
-})();
-"#;
-
-/// URL path of the top bar focus script.
-pub(super) const NAV_SCRIPT_PATH: &str = "/static/navfocus.js";
 
 /// Heading rendered by the home page.
 pub const HOME_MARKER: &str = "fleet";
@@ -292,7 +267,7 @@ async fn account(cx: &Cx) -> Result<impl View> {
         .collect();
     Ok(view! {
         shell(title: "fleet account", active: Nav::Account, user: name.as_str(), csrf: csrf.as_str(), mode: "add",
-            <h1 class="mb-3 border-b border-base-300 pb-2 text-sm font-bold"><span class="text-primary">"$"</span> " "(name.as_str())</h1>
+            page_header(title: name.as_str(), action: None)
             <h2 class="mb-1 text-xs font-bold uppercase text-base-content/60">"Passkeys"</h2>
             <div class="overflow-x-auto">
                 <table class="table table-zebra table-xs">
@@ -386,10 +361,9 @@ async fn device_code(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Resu
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
         shell(title: "fleet new device", active: Nav::Account, user: session.username.as_str(), csrf: csrf.as_str(), mode: "device",
-            <h1 class="mb-3 border-b border-base-300 pb-2 text-sm font-bold"><span class="text-primary">"$"</span> " New device code"</h1>
+            page_header(title: "New device code", action: None)
             <p class="mb-3 text-xs">"Open this address on the new device. It works once and expires in 10 minutes."</p>
             <pre class="overflow-x-auto border border-base-300 bg-base-200 p-2 text-xs" id="enroll-url">(url.as_str())</pre>
-            <p class="mt-3 text-xs"><a class="link link-primary" href="/account">"Account"</a></p>
         )
     })
 }
@@ -402,11 +376,6 @@ async fn style() -> Result<([(header::HeaderName, &'static str); 1], &'static st
 #[route(GET "/static/passkey.js")]
 async fn script() -> Result<([(header::HeaderName, &'static str); 1], &'static str)> {
     Ok(([(header::CONTENT_TYPE, "text/javascript")], PASSKEY_JS))
-}
-
-#[route(GET "/static/navfocus.js")]
-async fn nav_script() -> Result<([(header::HeaderName, &'static str); 1], &'static str)> {
-    Ok(([(header::CONTENT_TYPE, "text/javascript")], NAV_FOCUS_JS))
 }
 
 #[route(POST "/passkey/setup/start")]

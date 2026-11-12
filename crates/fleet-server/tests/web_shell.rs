@@ -17,13 +17,17 @@ use std::time::Duration;
 use fleet_core::credential::Secret;
 use fleet_proto::v1::SubmitJobRequest;
 use fleet_server::auth::BearerAuth;
-use fleet_server::config::Token;
+use fleet_server::config::{Forge, RepoHosts, Token};
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
+use fleet_server::cred::repo_fake::FakeVerifier;
+use fleet_server::cred::repo_store::RepoStore;
+use fleet_server::cred::repo_verify::RepoVerifiers;
 use fleet_server::cred::store::CredentialStore;
-use fleet_server::cred::{CredentialService, FileSealer, Users};
+use fleet_server::cred::{CredentialService, FileSealer, RepoService, Users};
+use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::service::serve_with_web;
 use fleet_server::store::Store;
-use fleet_server::web::{NAV_FOCUS_JS, SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
+use fleet_server::web::{SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,9 +35,37 @@ use tokio::sync::oneshot;
 use tonic::transport::server::TcpIncoming;
 
 const WAIT: Duration = Duration::from_secs(20);
+const HOSTS: &str = "host=github.com,forge=github,api=https://api.github.com";
 const ORIGIN: &str = "https://fleet.example.com";
 const CSRF: &str = "csrf-alice-token";
-const NAV: [&str; 4] = ["/jobs", "/tokens", "/credentials", "/account"];
+const NAV: [(&str, &str); 11] = [
+    ("/jobs", "/jobs"),
+    ("/work", "/work"),
+    ("/pitfalls", "/pitfalls"),
+    ("/profiles", "/profiles"),
+    ("/environments", "/environments"),
+    ("/repos", "/repos"),
+    ("/remotes", "/remotes"),
+    ("/credentials", "/credentials"),
+    ("/tokens", "/tokens"),
+    ("/box-tokens", "/tokens"),
+    ("/account", "/account"),
+];
+
+const GROUPS: [(&str, &[&str]); 3] = [
+    ("Run", &["Jobs", "Work", "Pitfalls"]),
+    (
+        "Setup",
+        &[
+            "Profiles",
+            "Environments",
+            "Repositories",
+            "Remotes",
+            "Credentials",
+        ],
+    ),
+    ("Access", &["Tokens"]),
+];
 
 const PUBLIC: [&str; 5] = ["/", "/login", "/setup", "/setup/code", "/enroll/code"];
 
@@ -69,7 +101,6 @@ fn sealers_built_in_parallel_do_not_share_a_key_file() {
 
 struct Reply {
     status: u16,
-    content_type: String,
     body: String,
 }
 
@@ -87,11 +118,19 @@ impl Harness {
         store.migrate().await.unwrap();
         let users = Users::new(pool.clone());
         let auth = WebAuth::new(pool.clone(), users, ORIGIN, Some("example.com")).unwrap();
-        let service = CredentialService::new(
-            CredentialStore::new(pool.clone(), Arc::new(sealer())),
-            Arc::new(NoGithub),
+        let sealer = Arc::new(sealer());
+        let creds = CredentialStore::new(pool.clone(), sealer.clone());
+        let verifiers = RepoVerifiers::new(RepoHosts::parse(HOSTS).unwrap()).with(
+            Forge::Github,
+            Arc::new(FakeVerifier::ok("octo/hello", Some(true))),
         );
-        let web = Web::with_console(auth, Some(service), store.clone());
+        let repos = RepoService::new(
+            RepoStore::new(pool.clone(), creds.clone()),
+            Arc::new(verifiers),
+        );
+        let service = CredentialService::new(creds, Arc::new(NoGithub)).with_repos(repos);
+        let environments = EnvironmentService::new(EnvironmentStore::new(pool.clone(), sealer));
+        let web = Web::with_environments(auth, Some(service), Some(environments), store.clone());
         let bearer = BearerAuth::new(
             &Token::new("box-token-0123456789abcdef0123456789".to_owned()).unwrap(),
             None,
@@ -135,6 +174,14 @@ impl Harness {
         format!("{SESSION_COOKIE}={id}")
     }
 
+    async fn set_admin(&self, admin: bool) {
+        sqlx::query("UPDATE users SET is_admin = $1 WHERE username = 'alice'")
+            .bind(admin)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     async fn send(&self, request: String) -> Reply {
         let mut stream = TcpStream::connect(self.addr).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -144,15 +191,8 @@ impl Harness {
             .unwrap();
         let raw = String::from_utf8_lossy(&raw).into_owned();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-        let content_type = head
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| value.trim().to_owned())
-            .unwrap_or_default();
         Reply {
             status: head.split(' ').nth(1).unwrap().parse().unwrap(),
-            content_type,
             body: body.to_owned(),
         }
     }
@@ -185,7 +225,7 @@ impl Harness {
             assert_eq!(page.status, 200, "{path}");
             pages.push((path.to_owned(), page.body));
         }
-        for path in NAV {
+        for (path, _) in NAV {
             let page = self.get(path, Some(&cookie)).await;
             assert_eq!(page.status, 200, "{path}");
             pages.push((path.to_owned(), page.body));
@@ -527,21 +567,67 @@ fn menu_titles_use_the_muted_role() {
     );
 }
 
-#[test]
-fn nav_links_have_a_24px_minimum_target() {
-    assert!(
-        STYLE_CSS.contains(".menu a{min-block-size:24px}")
-            || STYLE_CSS.contains(".menu :where(a){min-block-size:24px}")
-            || STYLE_CSS.contains(".menu :where(a),nav .btn-xs{min-block-size:24px}"),
-        "no 24px nav link rule"
-    );
+fn box_name() -> String {
+    ["box", "-", "7"].concat()
+}
+
+fn sidebar(html: &str) -> &str {
+    let from = html.find("aria-label=\"Main\"").unwrap();
+    &html[from..from + html[from..].find("</nav>").unwrap()]
+}
+
+fn mobile_menu(html: &str) -> &str {
+    let from = html.find("<details").unwrap();
+    &html[from..from + html[from..].find("</details>").unwrap()]
+}
+
+fn groups(html: &str) -> Vec<(String, Vec<String>)> {
+    let marker = "class=\"sidebar-group-label\">";
+    let footer = html.find("class=\"sidebar-footer\"").unwrap_or(html.len());
+    let mut out = Vec::new();
+    let mut rest = &html[..footer];
+    let Some(first) = rest.find(marker) else {
+        return out;
+    };
+    rest = &rest[first + marker.len()..];
+    loop {
+        let end = rest.find(marker).unwrap_or(rest.len());
+        let chunk = &rest[..end];
+        let label = chunk[..chunk.find('<').unwrap()].to_owned();
+        let links = chunk
+            .split("<a ")
+            .skip(1)
+            .map(|a| {
+                let body = &a[a.find('>').unwrap() + 1..];
+                body[..body.find("</a>").unwrap()].to_owned()
+            })
+            .collect();
+        out.push((label, links));
+        if end == rest.len() {
+            break;
+        }
+        rest = &rest[end + marker.len()..];
+    }
+    out
+}
+
+fn current(html: &str) -> Vec<&str> {
+    tags(html, "a")
+        .into_iter()
+        .filter(|tag| tag.contains("aria-current=\"page\""))
+        .collect()
 }
 
 #[test]
-fn the_top_bar_fade_rule_masks_the_clipped_edge() {
+fn nav_links_and_the_menu_summary_meet_the_target_sizes() {
     assert!(
-        STYLE_CSS.contains(".nav-fade{") && STYLE_CSS.contains("mask-image:linear-gradient("),
-        "no nav-fade mask rule"
+        STYLE_CSS.contains(".sidebar-link{min-block-size:32px"),
+        "no 32px sidebar link rule"
+    );
+    assert!(
+        STYLE_CSS
+            .contains(".mobile-menu>summary{cursor:pointer;align-items:center;min-block-size:44px"),
+        "no 44px menu summary rule"
     );
 }
 
@@ -555,163 +641,52 @@ fn shell_buttons_have_a_24px_minimum_target() {
 }
 
 #[sqlx::test]
-async fn the_top_bar_scrolls_with_a_fade_cue_and_focus_padding(pool: PgPool) {
+async fn the_sidebar_has_three_labelled_groups_in_order(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     let page = h.get("/jobs", Some(&cookie)).await;
-    let navs = tags(&page.body, "nav");
-    let bar = navs.iter().find(|t| t.contains("lg:hidden")).unwrap();
-    let bar_class = attr(bar, "class").unwrap();
-    for want in ["nav-fade", "scroll-px-8", "overflow-x-auto", "gap-1"] {
-        assert!(bar_class.split(' ').any(|c| c == want), "{bar} {want}");
-    }
-    assert!(!bar_class.split(' ').any(|c| c == "gap-3"), "{bar}");
-    let lists = tags(&page.body, "ul");
-    let list = lists
+    let want: Vec<(String, Vec<String>)> = GROUPS
         .iter()
-        .find(|t| t.contains("menu-horizontal"))
-        .unwrap();
-    let list_class = attr(list, "class").unwrap();
-    for want in ["p-0", "pe-8"] {
-        assert!(list_class.split(' ').any(|c| c == want), "{list} {want}");
-    }
+        .map(|(label, links)| {
+            (
+                (*label).to_owned(),
+                links.iter().map(|l| (*l).to_owned()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(groups(sidebar(&page.body)), want);
+    assert_eq!(groups(mobile_menu(&page.body)), want);
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_signed_in_shell_links_the_nav_focus_script(pool: PgPool) {
+async fn catalog_appears_only_for_a_live_admin(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     let page = h.get("/jobs", Some(&cookie)).await;
-    let scripts = tags(&page.body, "script");
-    assert!(
-        scripts
-            .iter()
-            .any(|t| attr(t, "src") == Some("/static/navfocus.js")),
-        "{scripts:?}"
-    );
-    let login = h.get("/login", None).await;
-    assert!(!login.body.contains("/static/navfocus.js"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_nav_focus_script_is_served_and_clears_the_fade_zone(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let reply = h.get("/static/navfocus.js", None).await;
-    assert_eq!(reply.status, 200);
-    assert!(reply.content_type.starts_with("text/javascript"));
-    assert_eq!(reply.body, NAV_FOCUS_JS);
-    for want in [
-        "focusin",
-        "getBoundingClientRect",
-        "scrollLeft",
-        "Main mobile",
-    ] {
-        assert!(reply.body.contains(want), "{want}");
-    }
-    assert!(!reply.body.contains("innerHTML"));
-    assert!(!reply.body.contains("smooth"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_desktop_sidebar_is_sticky_and_scrolls_on_its_own(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let cookie = h.cookie().await;
+    assert!(!page.body.contains("href=\"/catalog\""));
+    h.set_admin(true).await;
     let page = h.get("/jobs", Some(&cookie)).await;
-    let navs = tags(&page.body, "nav");
-    let side = navs.iter().find(|t| t.contains("lg:w-48")).unwrap();
-    let class = attr(side, "class").unwrap();
-    for want in ["lg:sticky", "lg:top-0", "lg:h-screen", "lg:overflow-y-auto"] {
-        assert!(class.split(' ').any(|c| c == want), "{side} {want}");
-    }
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_shell_is_a_sidebar_from_lg_and_a_top_bar_below(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let cookie = h.cookie().await;
+    let setup = &groups(sidebar(&page.body))[1];
+    assert_eq!(setup.0, "Setup");
+    assert_eq!(setup.1.last().map(String::as_str), Some("Catalog"));
+    assert_eq!(page.body.matches("href=\"/catalog\"").count(), 2);
+    let catalog = h.get("/catalog", Some(&cookie)).await;
+    assert_eq!(catalog.status, 200);
+    let marked = current(sidebar(&catalog.body));
+    assert_eq!(marked.len(), 1);
+    assert_eq!(attr(marked[0], "href"), Some("/catalog"));
+    h.set_admin(false).await;
     let page = h.get("/jobs", Some(&cookie)).await;
-    assert_eq!(page.status, 200);
-    let classes = class_tokens(&page.body);
-    for want in [
-        "lg:flex",
-        "lg:w-48",
-        "lg:hidden",
-        "lg:flex-row",
-        "flex-col",
-        "overflow-x-auto",
-    ] {
-        assert!(classes.contains(want), "missing {want}");
-    }
-    let navs = tags(&page.body, "nav");
-    assert_eq!(navs.len(), 2, "{navs:?}");
-    let side = navs.iter().find(|t| t.contains("lg:w-48")).unwrap();
-    let bar = navs.iter().find(|t| t.contains("lg:hidden")).unwrap();
-    let bar_class = attr(bar, "class").unwrap();
-    for want in [
-        "flex",
-        "overflow-x-auto",
-        "gap-1",
-        "border-b",
-        "border-base-300",
-    ] {
-        assert!(bar_class.split(' ').any(|c| c == want), "{bar} {want}");
-    }
-    let side_class = attr(side, "class").unwrap();
-    assert!(side_class.split(' ').any(|c| c == "hidden"), "{side}");
-    assert_ne!(attr(side, "aria-label"), attr(bar, "aria-label"));
-    for t in &navs {
-        assert!(attr(t, "aria-label").is_some(), "{t}");
-    }
+    assert!(!page.body.contains("href=\"/catalog\""));
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_top_bar_puts_sign_out_before_the_scrolling_nav(pool: PgPool) {
+async fn the_shell_marks_exactly_one_active_item_per_container(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
-    let page = h.get("/jobs", Some(&cookie)).await;
-    let from = page.body.find("aria-label=\"Main mobile\"").unwrap();
-    let bar = &page.body[from..from + page.body[from..].find("</nav>").unwrap()];
-    let sign_out = bar.find("Sign out").unwrap();
-    let list = bar.find("<ul").unwrap();
-    assert!(sign_out < list, "Sign out must precede the nav list: {bar}");
-    assert!(!bar.contains("ml-auto"), "{bar}");
-    assert_eq!(bar.matches("name=\"csrf\"").count(), 1, "{bar}");
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn page_headers_wrap_and_may_shrink(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let cookie = h.cookie().await;
-    for path in NAV {
-        let page = h.get(path, Some(&cookie)).await;
-        let headers = tags(&page.body, "header");
-        if path == "/account" {
-            continue;
-        }
-        assert!(!headers.is_empty(), "{path}");
-        for header in headers {
-            let class = attr(header, "class").unwrap();
-            assert!(
-                class.split(' ').any(|c| c == "flex-wrap"),
-                "{path} {header}"
-            );
-            assert!(class.split(' ').any(|c| c == "min-w-0"), "{path} {header}");
-        }
-    }
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_shell_marks_exactly_the_active_nav_item(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let cookie = h.cookie().await;
-    for path in NAV {
+    for (path, active) in NAV {
         let page = h.get(path, Some(&cookie)).await;
         assert_eq!(page.status, 200, "{path}");
         assert_eq!(
@@ -719,22 +694,112 @@ async fn the_shell_marks_exactly_the_active_nav_item(pool: PgPool) {
             2,
             "{path}"
         );
-        let marked: Vec<&str> = tags(&page.body, "a")
-            .into_iter()
-            .filter(|tag| tag.contains("aria-current=\"page\""))
-            .collect();
-        assert_eq!(marked.len(), 2, "{path}");
-        for tag in marked {
-            assert_eq!(attr(tag, "href"), Some(path), "{path}");
-        }
-        assert!(page.body.contains("<nav"), "{path}");
-        for other in NAV {
-            assert!(
-                page.body.contains(&format!("href=\"{other}\"")),
-                "{path} {other}"
-            );
+        for part in [sidebar(&page.body), mobile_menu(&page.body)] {
+            let marked = current(part);
+            assert_eq!(marked.len(), 1, "{path}");
+            assert_eq!(attr(marked[0], "href"), Some(active), "{path}");
+            assert!(attr(marked[0], "class").unwrap().contains("sidebar-link"));
         }
     }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn signed_in_pages_carry_no_script_but_the_passkey_one(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    for (path, _) in NAV {
+        let page = h.get(path, Some(&cookie)).await;
+        for script in tags(&page.body, "script") {
+            assert_eq!(attr(script, "src"), Some("/static/passkey.js"), "{path}");
+        }
+    }
+    let jobs = h.get("/jobs", Some(&cookie)).await;
+    assert_eq!(tags(&jobs.body, "script"), Vec::<&str>::new());
+    assert!(!jobs.body.contains("navfocus"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_nav_focus_script_is_gone(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let reply = h.get("/static/navfocus.js", None).await;
+    assert_eq!(reply.status, 404);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_mobile_menu_is_a_details_disclosure_without_handlers(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let page = h.get("/jobs", Some(&cookie)).await;
+    let details = tags(&page.body, "details");
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(attr(details[0], "class").unwrap().contains("mobile-menu"));
+    let menu = mobile_menu(&page.body);
+    assert!(menu.contains("<summary"));
+    assert_eq!(inline_violations(menu), Vec::<String>::new());
+    assert_eq!(tags(&page.body, "nav").len(), 2);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn sign_out_and_account_live_in_the_footer_only(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let page = h.get("/jobs", Some(&cookie)).await;
+    let side = sidebar(&page.body);
+    let footer = &side[side.find("class=\"sidebar-footer\"").unwrap()..];
+    assert!(footer.contains("Sign out"));
+    assert!(footer.contains("href=\"/account\""));
+    assert!(footer.contains("alice"));
+    let before_footer = &side[..side.len() - footer.len()];
+    assert!(!before_footer.contains("Sign out"));
+    assert!(!before_footer.contains("/account"));
+    let menu = mobile_menu(&page.body);
+    let summary = &menu[..menu.find("</summary>").unwrap()];
+    assert!(!summary.contains("Sign out"));
+    assert!(!summary.contains("/account"));
+    let rest = &menu[summary.len()..];
+    assert!(rest.contains("Sign out") && rest.contains("href=\"/account\""));
+    assert_eq!(side.matches("Sign out").count(), 1);
+    assert_eq!(menu.matches("Sign out").count(), 1);
+    assert_eq!(side.matches("href=\"/account\"").count(), 1);
+    assert_eq!(menu.matches("href=\"/account\"").count(), 1);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn both_token_pages_mark_the_tokens_item(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    for path in ["/tokens", "/box-tokens"] {
+        let page = h.get(path, Some(&cookie)).await;
+        let marked = current(sidebar(&page.body));
+        assert_eq!(marked.len(), 1, "{path}");
+        assert_eq!(attr(marked[0], "href"), Some("/tokens"), "{path}");
+    }
+    let issued = h
+        .post(
+            "/box-tokens/issue",
+            &cookie,
+            &format!("csrf={CSRF}&box_name={}", box_name()),
+        )
+        .await;
+    assert_eq!(issued.status, 200, "{}", issued.body);
+    assert!(issued.body.contains("Box token issued"));
+    let marked = current(sidebar(&issued.body));
+    assert_eq!(marked.len(), 1);
+    assert_eq!(attr(marked[0], "href"), Some("/tokens"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn page_headers_have_no_shell_prompt(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let page = h.get("/account", Some(&cookie)).await;
+    assert!(!page.body.contains("text-primary\">$"), "{}", page.body);
     h.finish().await;
 }
 
