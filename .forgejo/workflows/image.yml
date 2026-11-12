@@ -7,6 +7,7 @@ on:
 
 env:
   IMAGE: harbor.simonmalm.com/fleet/fleet-server
+  IMAGE_UI: harbor.simonmalm.com/fleet/fleet-ui
 
 jobs:
   build-amd64:
@@ -111,4 +112,108 @@ jobs:
           for t in $tags; do
             docker manifest create "$IMAGE:$t" --amend "$IMAGE:$version-amd64" --amend "$IMAGE:$version-arm64"
             docker manifest push --purge "$IMAGE:$t"
+          done
+
+  build-ui-amd64:
+    runs-on: docker
+    env:
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      DOCKER_BUILDKIT: '1'
+      ARCH: amd64
+    steps:
+      - name: checkout
+        run: git clone --depth 1 --branch "${{ github.ref_name }}" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io >/dev/null
+          docker info >/dev/null
+      - name: login
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            version="${{ github.ref_name }}"
+            version="${version#v}"
+          else
+            sha="${{ github.sha }}"
+            version="ci-${sha%"${sha#???????}"}"
+          fi
+          docker build --platform "linux/$ARCH" -f Dockerfile.fleet-ui \
+            --build-arg VERSION="$version" \
+            --build-arg REVISION="${{ github.sha }}" \
+            -t "$IMAGE_UI:$version-$ARCH" .
+          docker push "$IMAGE_UI:$version-$ARCH"
+
+  build-ui-arm64:
+    runs-on: docker
+    env:
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      DOCKER_BUILDKIT: '1'
+      ARCH: arm64
+    steps:
+      - name: checkout
+        run: git clone --depth 1 --branch "${{ github.ref_name }}" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io >/dev/null
+          docker info >/dev/null
+      - name: login
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            version="${{ github.ref_name }}"
+            version="${version#v}"
+          else
+            sha="${{ github.sha }}"
+            version="ci-${sha%"${sha#???????}"}"
+          fi
+          docker build --platform "linux/$ARCH" -f Dockerfile.fleet-ui \
+            --build-arg VERSION="$version" \
+            --build-arg REVISION="${{ github.sha }}" \
+            -t "$IMAGE_UI:$version-$ARCH" .
+          docker push "$IMAGE_UI:$version-$ARCH"
+
+  publish-ui:
+    needs: [build-ui-amd64, build-ui-arm64]
+    runs-on: docker
+    env:
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+    steps:
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io >/dev/null
+      - name: login
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: manifest
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            version="${{ github.ref_name }}"
+            version="${version#v}"
+            tags="$version $(echo "$version" | cut -d. -f1,2)"
+            case "$version" in *-*) ;; *) tags="$tags latest" ;; esac
+          else
+            sha="${{ github.sha }}"
+            version="ci-${sha%"${sha#???????}"}"
+            tags="$version"
+          fi
+          for t in $tags; do
+            docker manifest create "$IMAGE_UI:$t" --amend "$IMAGE_UI:$version-amd64" --amend "$IMAGE_UI:$version-arm64"
+            docker manifest push --purge "$IMAGE_UI:$t"
           done
