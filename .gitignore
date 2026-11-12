@@ -18,3 +18,7 @@ secrets.*
 .direnv/
 *.log
 /scratch/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
