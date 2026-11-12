@@ -2,7 +2,11 @@
 //! The tests need a Postgres superuser URL in `DATABASE_URL` for `#[sqlx::test]` and live in
 //! their own binary because each one binds a socket.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code asserts by panicking"
+)]
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -365,9 +369,66 @@ fn contrast(a: &str, b: &str) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-fn token(css: &str, name: &str) -> String {
-    let start = css.find(&format!("{name}:#")).unwrap() + name.len() + 1;
-    css[start..start + 7].to_owned()
+const ROLES: [&str; 12] = [
+    "--color-hover",
+    "--color-base-100",
+    "--color-base-200",
+    "--color-base-300",
+    "--color-base-content",
+    "--color-muted",
+    "--color-link",
+    "--color-success",
+    "--color-warning",
+    "--color-info",
+    "--color-error",
+    "--color-neutral",
+];
+
+fn block<'a>(css: &'a str, marker: &str) -> &'a str {
+    let at = css
+        .find(marker)
+        .unwrap_or_else(|| panic!("no block {marker}"));
+    let tail = &css[at + marker.len()..];
+    &tail[..tail.find('}').unwrap()]
+}
+
+fn dark_theme() -> &'static str {
+    block(STYLE_CSS, "[data-theme=console]{")
+}
+
+fn light_theme() -> &'static str {
+    block(STYLE_CSS, "[data-theme=console-light]{")
+}
+
+fn light_media() -> &'static str {
+    block(
+        STYLE_CSS,
+        "@media (prefers-color-scheme:light){:root:not([data-theme]){",
+    )
+}
+
+fn token(block: &str, name: &str) -> String {
+    let start = block
+        .find(&format!("{name}:#"))
+        .unwrap_or_else(|| panic!("no token {name}"))
+        + name.len()
+        + 1;
+    let hex: String = block[start + 1..]
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .collect();
+    match hex.len() {
+        3 => {
+            let mut out = String::from("#");
+            for c in hex.chars() {
+                out.push(c);
+                out.push(c);
+            }
+            out
+        }
+        6 => format!("#{hex}"),
+        n => panic!("{name} has {n} hex digits"),
+    }
 }
 
 #[test]
@@ -377,22 +438,101 @@ fn the_contrast_helper_matches_known_ratios() {
 }
 
 #[test]
-fn menu_title_text_meets_aa_contrast_on_the_sidebar() {
-    let rule = "menu-title{color:#";
-    let at = STYLE_CSS
-        .rfind(rule)
-        .expect("no solid menu-title colour rule");
-    let fg = &STYLE_CSS[at + rule.len() - 1..at + rule.len() + 6];
-    let bg = token(STYLE_CSS, "--color-base-200");
-    let ratio = contrast(fg, &bg);
-    assert!(ratio >= 4.5, "{fg} on {bg} is {ratio:.2}");
+fn light_and_dark_both_define_every_role() {
+    for (label, css) in [
+        ("dark theme", dark_theme()),
+        ("light theme", light_theme()),
+        ("light media query", light_media()),
+    ] {
+        for role in ROLES {
+            assert!(css.contains(&format!("{role}:#")), "{label} lacks {role}");
+        }
+    }
+    for role in ROLES {
+        assert_eq!(
+            token(light_theme(), role),
+            token(light_media(), role),
+            "{role} differs between the light theme and the media query"
+        );
+    }
+}
+
+#[test]
+fn the_themes_use_the_specified_surface_and_link_colours() {
+    assert_eq!(token(dark_theme(), "--color-base-100"), "#0d1117");
+    assert_eq!(token(dark_theme(), "--color-base-200"), "#090c10");
+    assert_eq!(token(dark_theme(), "--color-link"), "#58a6ff");
+    assert_eq!(token(light_theme(), "--color-base-100"), "#ffffff");
+    assert_eq!(token(light_theme(), "--color-base-200"), "#f6f8fa");
+    assert_eq!(token(light_theme(), "--color-link"), "#0969da");
+    assert_ne!(
+        token(dark_theme(), "--color-link"),
+        token(dark_theme(), "--color-success")
+    );
+    assert_ne!(
+        token(light_theme(), "--color-link"),
+        token(light_theme(), "--color-success")
+    );
+}
+
+#[test]
+fn root_font_size_is_16px() {
+    assert!(STYLE_CSS.contains("html{font-size:16px}"), "no 16px root");
+    assert!(!STYLE_CSS.contains("font-size:13px"), "13px root remains");
+}
+
+#[test]
+fn spacing_unit_is_4px() {
+    assert!(STYLE_CSS.contains("--spacing:4px"), "no 4px spacing unit");
+    assert!(!STYLE_CSS.contains("--spacing:.25rem"));
+}
+
+#[test]
+fn text_meets_aa_contrast_on_its_surfaces_in_both_themes() {
+    for (label, css) in [("dark", dark_theme()), ("light", light_theme())] {
+        let on_surface = [
+            "--color-base-content",
+            "--color-muted",
+            "--color-link",
+            "--color-success",
+            "--color-warning",
+            "--color-info",
+            "--color-error",
+        ];
+        let on_sunken = ["--color-base-content", "--color-muted", "--color-link"];
+        let checks = [
+            ("--color-base-100", &on_surface[..]),
+            ("--color-base-200", &on_sunken[..]),
+            ("--color-hover", &on_sunken[..]),
+        ];
+        for (bg_name, fgs) in checks {
+            let bg = token(css, bg_name);
+            for fg_name in fgs {
+                let fg = token(css, fg_name);
+                let ratio = contrast(&fg, &bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{label}: {fg_name} {fg} on {bg_name} {bg} is {ratio:.2}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn menu_titles_use_the_muted_role() {
+    assert!(
+        STYLE_CSS.contains(".menu-title{color:var(--color-muted)}"),
+        "menu-title is not muted"
+    );
 }
 
 #[test]
 fn nav_links_have_a_24px_minimum_target() {
     assert!(
         STYLE_CSS.contains(".menu a{min-block-size:24px}")
-            || STYLE_CSS.contains(".menu :where(a){min-block-size:24px}"),
+            || STYLE_CSS.contains(".menu :where(a){min-block-size:24px}")
+            || STYLE_CSS.contains(".menu :where(a),nav .btn-xs{min-block-size:24px}"),
         "no 24px nav link rule"
     );
 }
@@ -408,7 +548,8 @@ fn the_top_bar_fade_rule_masks_the_clipped_edge() {
 #[test]
 fn shell_buttons_have_a_24px_minimum_target() {
     assert!(
-        STYLE_CSS.contains("nav .btn-xs{min-block-size:24px}"),
+        STYLE_CSS.contains("nav .btn-xs{min-block-size:24px}")
+            || STYLE_CSS.contains(",nav .btn-xs{min-block-size:24px}"),
         "no 24px nav button rule"
     );
 }
