@@ -1,0 +1,9 @@
+[Unit]
+Description=Pueue daemon, CLI process scheduler and manager
+
+[Service]
+Restart=on-failure
+ExecStart=/usr/local/bin/pueued -vv
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+sandbox:
+  enabled: false
+agent: cc-yolo
+post_create:
+  - jq --arg p "$WM_WORKTREE_PATH" '.projects[$p].hasTrustDialogAccepted = true' "$HOME/.claude.json" > "$HOME/.claude.json.tmp" && chmod 600 "$HOME/.claude.json.tmp" && mv "$HOME/.claude.json.tmp" "$HOME/.claude.json"
+windows:
+  - name: agent
+    panes:
+      - command: <agent>
+        focus: true
+  - name: shell
+    panes:
+      - {}
