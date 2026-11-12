@@ -631,7 +631,7 @@ impl Web {
     }
 
     /// Builds the router like [`Web::with_environments`] and serves the git remotes page from
-    /// `hosts` (ADR 0068). Without it `/hosts` answers 404.
+    /// `hosts` (ADR 0068). Without it `/remotes` answers 404.
     #[must_use]
     pub fn with_hosts(
         auth: WebAuth,
