@@ -1,24 +1,12 @@
 #!/bin/sh
 set -eu
 
-STATE=/var/lib/tailscale/tailscaled.state
-KEYFILE=/etc/swarm/tailscale-key
+MARKER=/var/lib/swarm/firstboot.done
 AGENT_HOME=/home/agent
 
-if [ -e "$STATE" ]; then
+if [ -e "$MARKER" ]; then
   exit 0
 fi
-
-systemctl enable --now tailscaled
-
-KEY=$(cat "$KEYFILE")
-if ! tailscale up --auth-key="$KEY" --advertise-tags=tag:agent-box --hostname="$(hostname)" --ssh; then
-  systemctl disable --now tailscaled || true
-  rm -f "$STATE"
-  echo "swarm-firstboot: tailscale up failed" >&2
-  exit 1
-fi
-unset KEY
 
 as_agent() {
   runuser -u agent -- env HOME="$AGENT_HOME" XDG_RUNTIME_DIR="/run/user/$(id -u agent)" "$@"
@@ -41,5 +29,8 @@ pueue_parallel() {
 best_effort as_agent git -C "$AGENT_HOME/repos/configs" pull --ff-only
 best_effort as_agent /usr/local/bin/swarm-stow
 best_effort pueue_parallel
+
+mkdir -p "$(dirname "$MARKER")"
+touch "$MARKER"
 
 exit 0
