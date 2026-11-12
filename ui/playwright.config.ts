@@ -12,6 +12,11 @@ export default defineConfig({
 	projects,
 	webServer: [
 		{
+			command: 'node --experimental-transform-types --no-warnings tests/e2e/fake-grpc.ts',
+			port: 4174,
+			reuseExistingServer: false
+		},
+		{
 			command: 'node tests/e2e/fake-upstream.mjs',
 			url: 'http://127.0.0.1:4173/ping',
 			reuseExistingServer: false,
@@ -25,7 +30,7 @@ export default defineConfig({
 				PORT: '3000',
 				HOST: '127.0.0.1',
 				ORIGIN: 'http://127.0.0.1:3000',
-				FLEET_GRPC_URL: 'http://127.0.0.1:1',
+				FLEET_GRPC_URL: 'http://127.0.0.1:4174',
 				FLEET_WEB_URL: 'http://127.0.0.1:4173'
 			}
 		}

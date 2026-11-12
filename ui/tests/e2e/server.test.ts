@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
 
-test('healthz is 200 and readyz is 503 with no fleet-server', async ({ request }) => {
+test('healthz and readyz are 200 with the fake fleet-server up', async ({ request }) => {
 	expect((await request.get('/healthz')).status()).toBe(200);
-	expect((await request.get('/readyz')).status()).toBe(503);
+	expect((await request.get('/readyz')).status()).toBe(200);
 });
 
 test('proxy passes two Set-Cookie values and a 303 Location through node build', async ({ request }) => {

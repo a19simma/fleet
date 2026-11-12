@@ -18,7 +18,7 @@ Run each through `mise exec --` from `ui/`.
 | `npm run check` | `svelte-check --fail-on-warnings` |
 | `npm run lint` | ESLint |
 | `npm test` | Vitest unit and integration tests |
-| `npm run test:e2e` | Playwright against `node build`, with a fake upstream; run `npm run build` first. Set `PW_FIREFOX=1` to add Firefox |
+| `npm run test:e2e` | Playwright against `node build`, with a fake Rust web upstream and a fake gRPC server (`tests/e2e/fake-grpc.ts`, h2c); run `npm run build` first. Set `PW_FIREFOX=1` to add Firefox |
 | `npm run gen` | `buf generate` into `src/lib/gen` |
 | `npm run gen:check` | Regenerates and fails when `src/lib/gen` differs from the commit |
 
@@ -26,7 +26,7 @@ Run each through `mise exec --` from `ui/`.
 
 `src/lib/gen` is committed. The Docker build copies only `ui/` and has node but no buf, and `crates/fleet-proto/proto` lies outside that context. Run `npm run gen` after any proto change and commit the result; `gen:check` catches a stale copy.
 
-`proto-seam/fleet/v1/session_seam.proto` declares `FleetSession.GetSession` until the real RPC lands in `crates/fleet-proto`. Its field names are a guess. When the real service lands, delete `proto-seam/`, drop its step from `gen`, and point `#lib/server/session.ts` at the real generated file.
+Pages call `FleetSession`, `FleetBoxes`, `FleetJobs` and `FleetAccount` through `#lib/server/rpc.ts`. Reads use `rpc.read()`; form actions use `rpc.write(csrf)` with the `csrf` field the form posts.
 
 ## Environment
 
@@ -53,10 +53,13 @@ The server refuses to start when either Fleet URL is unset or not absolute.
 
 ## CSP
 
-`csp.ts` holds the policy, nonce mode, sent as a header. `tests/unit/csp.test.ts` fails on `unsafe-inline` or `unsafe-eval`. Rules that follow from spike b:
+`csp.ts` holds the policy, nonce mode, sent as a header. `tests/unit/csp.test.ts` fails on `unsafe-inline` or `unsafe-eval`. Rules:
 
 - No `style=` attributes and no `style:` directives: SSR writes them as attributes, which the policy blocks. ESLint `svelte/no-inline-styles` enforces this.
-- Svelte transitions are allowed.
+- No Svelte transitions: ESLint sets `allowTransitions: false`.
+- Svelte drops `<noscript>` from SSR output. Use `#lib/components/NeedsJs.svelte`, which renders on the server and goes away on hydration.
 - SvelteKit's own `#svelte-announcer` carries an inline `style` that the policy blocks; `src/app.css` restores its visually hidden styling, and the e2e test tolerates that one violation only.
 
-The `/spike/csp` and `/spike/csp-style` pages exist for the CSP browser test.
+`tests/e2e/pages.test.ts` loads every ported page with a `securitypolicyviolation` listener and expects none apart from that announcer one.
+
+`vite.config.ts` filters the `a11y_no_noninteractive_tabindex` compiler warning: tables and `<pre>` blocks that scroll sideways are focusable regions on purpose, so keyboard users can scroll them.

@@ -14,6 +14,11 @@ createServer((req, res) => {
 		res.end();
 		return;
 	}
+	if (req.url === '/static/passkey.js') {
+		res.writeHead(200, { 'content-type': 'text/javascript' });
+		res.end('');
+		return;
+	}
 	if (req.url === '/stream') {
 		res.writeHead(200, { 'content-type': 'text/plain' });
 		res.write('first;');
