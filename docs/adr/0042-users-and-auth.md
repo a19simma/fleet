@@ -11,7 +11,7 @@ Credentials and the web UI make Fleet multi-user. The shared client token cannot
 - A **User** has a username and one or more passkeys. Login is local username plus passkey through webauthn-rs 0.5.5 (ADR-0041). No passwords. No external identity provider in v1.
 - A browser session is a server-side row. The cookie holds an opaque random id only. The `web_sessions` table came with the `jobs.user_id` migration (0018).
 - The cookie uses the `__Host-` prefix: `Secure`, `Path=/`, no `Domain`, plus `HttpOnly` and `SameSite=Strict`.
-- A session expires after 12 hours absolute or 30 minutes without use, whichever comes first. The idle window slides: each request that resolves the session renews `last_seen`, so a session in steady use lives until the 12 hour limit. The id rotates at login only: a login deletes the session the browser presented and creates a new one in the same transaction as the counter update. Only `login_finish` rotates the id, so a session keeps its id between logins. Logout deletes the row.
+- A session expires after 12 hours absolute or 30 minutes without use, whichever comes first. The idle window slides: each request that resolves the session and passes its checks moves `last_seen` to now, unless it moved within the last 60 seconds (`SESSION_TOUCH_SECS`), so a session in steady use lives until the 12 hour limit. The id rotates at login only: a login deletes the session the browser presented and creates a new one in the same transaction as the counter update. Only `login_finish` rotates the id, so a session keeps its id between logins. Logout deletes the row.
 - Every state-changing route behind a session carries a CSRF token tied to the session, checked on the server. The token sits in `web_sessions.csrf` as plaintext: it is useless without the session cookie, whose id is stored only as a hash. The Origin check on every POST route, including the pre-session passkey routes that have no token yet, stays on as a second guard and answers 403 for a foreign Origin.
 
 ### Bootstrap admin
@@ -83,31 +83,34 @@ Postgres also holds users, passkeys, sessions and API tokens. Auth on `FleetQuer
 
 `FleetEnvironments` (ADR-0067) joins the Client scope and stays out of the Box scope. All nine methods accept a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token, which maps to the Bootstrap user, with a fixed reason.
 
-`FleetHosts` (ADR-0068, not built) joins the Client scope and stays out of the Box scope. `AddHost` and `ListHosts` accept a per-user API token and are not owner scoped, because the host table is global. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` accept only an admin user, by API token or browser session (ADR-0072).
+`FleetHosts` (ADR-0068, not built) joins the Client scope and stays out of the Box scope. `AddHost` and `ListHosts` accept any Client-scope credential, the static Client token included, and are not owner scoped, because the host table is global. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` accept only an admin user, by API token or browser session (ADR-0072).
 
 ## Amendment (ADR-0072): the session arm on gRPC
 
-The SvelteKit server forwards the browser's session cookie value as `x-fleet-session` and the session's CSRF token as `x-fleet-csrf` gRPC metadata. `BearerAuth` resolves the session through `web_sessions` and `users` with the same 12 hour absolute and 30 minute idle limits, renews `last_seen`, and yields the same `Caller {user_id, is_admin}` the API token path yields. `is_admin` is read in that lookup, on every request.
+The SvelteKit server forwards the browser's session cookie value as `x-fleet-session` and the session's CSRF token as `x-fleet-csrf` gRPC metadata. Only the internal listener reads them. `fleet-server` binds it at `FLEET_INTERNAL_LISTEN` (unset: no internal listener; the image and the Deployment use `0.0.0.0:7071`) and serves the same services there with the session arm on. No route targets it; only `fleet-ui` calls it, inside the cluster. The public listener refuses any request that carries `x-fleet-session` with `UNAUTHENTICATED` "a session is not valid on this listener".
+
+On the internal listener `BearerAuth` resolves the session through `web_sessions` and `users` with the same 12 hour absolute and 30 minute idle limits and yields the same `Caller {user_id, is_admin}` the API token path yields. `is_admin` is read in that lookup, on every request. The lookup writes nothing. Once the admin and CSRF checks pass, `BearerAuth` moves `last_seen` to now, and only when the stored value is over 60 seconds old, so a refused request never extends the idle window.
 
 - The value must be 64 lowercase hex characters. Any other value, an unknown, expired or idle session, and a header sent twice give `UNAUTHENTICATED` "missing or invalid session".
 - A request with both `authorization` and `x-fleet-session` gives `UNAUTHENTICATED` "send a session or a bearer token, not both".
-- Every RPC whose name does not start with `Get`, `List`, `Read`, `Stream` or `Export` needs `x-fleet-csrf` equal to the session's token, compared in constant time. Missing gives `PERMISSION_DENIED` "csrf token required"; wrong or sent twice gives "csrf token invalid".
+- Every RPC outside the explicit read list `READ_RPCS` in `crates/fleet-server/src/auth/session.rs` needs `x-fleet-csrf`. A test parses every rpc in `fleet.proto` and fails unless each sits in exactly one of `READ_RPCS` and `WRITE_RPCS`; a path in neither is a write. The header must equal the session's token, compared in constant time. Missing gives `PERMISSION_DENIED` "csrf token required"; wrong or sent twice gives "csrf token invalid".
 - A session never yields a `BoxCaller` and is refused on `FleetIngest`, `FleetWorker` and every path outside the table below with "a session is not valid for this service".
-- `FleetSession` and `FleetAccount.CreateDeviceCode` accept a session only. The static Client token, an API token and a Box token get `PERMISSION_DENIED` "a browser session is required".
-- No log line carries either header. Refusals use fixed text and never echo a client value.
+- `FleetSession`, `FleetAccount.CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken` and `DeletePasskey` accept a session only. The static Client token, an API token and a Box token get `PERMISSION_DENIED` "a browser session is required". A stolen API token therefore cannot mint further tokens, revoke the owner's tokens or delete a passkey.
+- A user holds at most 50 live API tokens (`MAX_LIVE_API_TOKENS`). One more gives `RESOURCE_EXHAUSTED` "too many api tokens". Revoking a token the caller already revoked succeeds; another user's or an unknown id gives `NOT_FOUND` "token not found".
+- Neither header reaches a log line: the auth layer logs a refusal with only the peer address and the status code, and no request tracing layer logs metadata. `GetSessionReply` and the token and code replies print their secret field as `<redacted>` in `Debug`. Refusals use fixed text and never echo a client value.
 
-| Service or RPC | Static Client token | Per-user API token | Browser session | Box tokens |
+| Service or RPC | Static Client token | Per-user API token | Browser session (internal listener only) | Box tokens |
 | --- | --- | --- | --- | --- |
 | `FleetQuery`, `FleetJobs`, `FleetBatches`, `FleetJudge`, `FleetProfiles`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetCatalog`, `FleetHosts` (user RPCs) | yes | yes | yes | no |
 | `FleetEdit` (`DecideEdit` excepted), `FleetCredentials` | yes | yes | yes | no |
 | `DecideEdit`, `FleetEnvironments`, `FleetBoxTokens` | no | yes | yes | no |
 | `FleetBoxes` (`ListBoxesPage`) | yes, as the Bootstrap user | yes | yes | no |
-| `FleetAccount` (`CreateDeviceCode` excepted) | no | yes | yes | no |
-| `FleetSession`, `FleetAccount.CreateDeviceCode` | no | no | yes | no |
+| `FleetAccount.ListApiTokens`, `ListPasskeys` | no | yes | yes | no |
+| `FleetSession`, `FleetAccount.CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken`, `DeletePasskey` | no | no | yes | no |
 | Admin services | no | admin user | admin user | no |
 | `FleetIngest`, `FleetWorker` | no | no | no | yes |
 
-Inferred, not part of the design: the rows for `FleetCredentials`, `FleetProfiles` and the other pre-existing client services follow the client scope that `allows(Client)` already grants; ADR-0072 names only the person-only and admin rows.
+Inferred, not part of the design: the rows for `FleetCredentials`, `FleetProfiles` and the other pre-existing client services follow the client scope in `requirement` (`CLIENT_SERVICES` in `crates/fleet-server/src/auth.rs`); ADR-0072 names only the person-only and admin rows.
 
 ## Amendment (ADR-0069)
 

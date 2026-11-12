@@ -135,7 +135,7 @@ Today `BearerAuth` resolves `authorization: Bearer` to `Caller { user_id, is_adm
 Why this shape: Node holds no credential that can act as an arbitrary user, so a Node compromise yields only sessions it can already see in requests. The rejected alternative is a service credential plus a trusted `x-user` header, which makes Node an impersonation oracle and puts every own-only rule behind Node's honesty.
 
 Consequences and risks:
-- The session id becomes a bearer secret on the gRPC path. It must never be logged by Node or by `fleet-server` (extend the redactor) and must travel only on the internal network.
+- The session id becomes a bearer secret on the gRPC path. Node never logs it. `fleet-server` reads it only on the internal listener (`FLEET_INTERNAL_LISTEN`, port 7071, reached by no route), logs a refusal with only the peer and the status code, and prints `GetSessionReply.csrf` as `<redacted>` in `Debug` (ADR-0042).
 - `FleetEdit.DecideEdit`, `FleetEnvironments` and `FleetBoxTokens` demand a user caller. A session names a person, so they accept the session arm (decision 8, option one, built). ADR-0066, ADR-0067 and ADR-0069 record it.
 - The admin services accept an API token or a session whose user is admin, with `is_admin` read per request (decision 8, option one, built).
 - A security review of the new arm is required before merge.
@@ -154,7 +154,7 @@ Consequences and risks:
 - No inline `style=` attributes in markup, including from daisyUI components and Svelte `style:` string attributes. A browser test with violation reporting fails the build on any CSP violation.
 - The unit test that forbids `'unsafe-inline'` and `'unsafe-eval'` moves to the Node codebase.
 - `'unsafe-inline'` cannot be added as a fallback. Browsers ignore it once a nonce is present, and SvelteKit adds it in dev only.
-- Hard-blocker check: none found. The open risk is Svelte transitions. If a transition injects an unnonced `<style>`, drop transitions or accept `style-src-elem` hashes for them. That is decision 4.
+- Hard-blocker check: none found. The transition risk is resolved by spike b: Svelte 5 transitions run through the Web Animations API and raise no violation (decision 4).
 
 ### Build and release
 
@@ -197,15 +197,15 @@ Existing coverage is from `fleet.proto` at this commit. "Verify" means the resea
 | Sign out (revoke this session) | `FleetSession.EndSession` | new | session |
 | Boxes page (own Boxes plus own token-only names, ADR 0071) | `FleetBoxes.ListBoxesPage` over `list_boxes_page` | new, read model exists | scoped |
 | Jobs page with filters, archive tab | `FleetJobs.ListJobsPage` over `list_jobs_page` | new, read model exists | scoped |
-| Job detail with summary | `FleetJobs.GetJob` | verify whether it returns the summary of `get_job_with_summary_for` | scoped |
+| Job detail with summary | `FleetJobs.GetJob` | exists, fills `summary` when one is stored (`tests/jobs_rpc.rs`) | scoped |
 | Transcript, timing, shell log | `ReadTranscript`, `GetJobTiming`, `StreamShellLog` | exist | scoped |
 | API tokens: list, create, revoke | `FleetAccount.ListApiTokens`, `CreateApiToken`, `RevokeApiToken` | new | scoped to caller |
 | Passkeys: list, delete | `FleetAccount.ListPasskeys`, `DeletePasskey` | new | scoped to caller |
 | Device code | `FleetAccount.CreateDeviceCode` | new | scoped to caller |
 | Passkey ceremonies (login, setup, enroll, add) | none, stay HTTP routes proxied through Node | stay | public or session |
 | Box tokens | `IssueBoxToken`, `ListBoxTokens`, `RevokeBoxToken` | exist (the earlier page map listed no list RPC; the proto has `ListBoxTokens`) | scoped |
-| Profile detail and selection | `FleetProfiles.GetProfile`, `ListProfiles`; selection | verify whether a selection RPC is needed | global |
-| Catalog detail | `FleetCatalog.GetCatalogItem` | verify against `ListCatalog` | global |
+| Profile detail and selection | `FleetProfiles.GetProfile`, `ListProfiles`; selection | deferred: the Profiles pages stay proxied Topcoat pages, no selection RPC yet | global |
+| Catalog detail | `FleetCatalog.GetCatalogItem` | deferred: the Catalog pages stay proxied Topcoat pages | global |
 | Capabilities | `ListCapabilities`, `GrantCapability`, `RevokeCapability` | exist | admin |
 | Work project, items, graph, locks, defers | `FleetWork` (20 RPCs) | verify that graph and lock views need no new RPC | scoped |
 | Retro, pitfalls, edits | `FleetRetro`, `FleetEdit` | exist | scoped |
@@ -249,7 +249,7 @@ Choose E. The user's answer removes the case for A (no SSR) and D (no JS ecosyst
 Working defaults: option one of ADR 0072 decisions 2 to 8 until the user answers. An admin session reaches admin RPCs, with `is_admin` read on every request. The Node to Rust gRPC hop is plaintext inside the cluster. Only Forgejo builds images.
 
 1. Spikes, gating every later slice (results below).
-2. Session arm in `BearerAuth` (`crates/fleet-server/src/auth.rs`): `Scope::Session` built from `web_sessions` and `users`, CSRF on writes, `FleetIngest` and `FleetWorker` refused, session and bearer together refused, both headers redacted. Tests first in `tests/session_arm.rs`, each refusal asserting its fixed reason.
+2. Session arm in `BearerAuth` (`crates/fleet-server/src/auth.rs`): `Scope::Session` built from `web_sessions` and `users`, CSRF on writes, `FleetIngest` and `FleetWorker` refused, session and bearer together refused, neither header logged, the session read only on the internal listener. Tests first in `tests/session_arm.rs`, each refusal asserting its fixed reason.
 3. New RPCs, one commit per page group. Each RPC gets its `CLASSIFIED` row in `tests/owner_reads.rs` first, then a handler test with an out-of-scope `NOT_FOUND`, then the code.
 4. `ui/`: SvelteKit with adapter-node, nonce CSP, `no-store` on HTML, explicit `ORIGIN`, proxy fallback to Rust for unported paths. Pages port in this order: login and shell, Boxes, Jobs, Account and tokens, Setup, Profiles and Catalog, Access, Environments, Work. A Topcoat page goes only after its port has RPC tests and a Playwright smoke test.
 5. `Dockerfile.fleet-ui`, a `fleet-ui` job family in `.forgejo/workflows/image.yml`, a Node CI job, and `infra/deployment-ui.yaml` plus `infra/service-ui.yaml` on port 3000.
@@ -265,13 +265,13 @@ Working defaults: option one of ADR 0072 decisions 2 to 8 until the user answers
 | FleetJobs.ListJobsPage | own-only |
 | FleetJobs.GetJob (summary field added) | own-only |
 | FleetAccount.ListApiTokens | person-only, own |
-| FleetAccount.CreateApiToken | person-only, own |
-| FleetAccount.RevokeApiToken | person-only, own |
+| FleetAccount.CreateApiToken | session only, own, at most 50 live tokens |
+| FleetAccount.RevokeApiToken | session only, own, idempotent |
 | FleetAccount.ListPasskeys | person-only, own |
-| FleetAccount.DeletePasskey | person-only, own, last passkey refused |
-| FleetAccount.CreateDeviceCode | person-only |
-| FleetProfiles.SetProfileSelection | own-only |
-| FleetCatalog.GetCatalogItem | any signed-in user (ADR 0053) |
+| FleetAccount.DeletePasskey | session only, own, last passkey refused |
+| FleetAccount.CreateDeviceCode | session only |
+| FleetProfiles.SetProfileSelection | deferred, not built: Profiles stay proxied Topcoat pages |
+| FleetCatalog.GetCatalogItem | deferred, not built: Catalog stays proxied Topcoat pages |
 
 Existing RPCs that change reach: `FleetCapabilityAdmin.*`, `FleetCatalogAdmin.*` and the host admin RPCs become reachable by an admin session. `DecideEdit`, `FleetEnvironments.*` and `FleetBoxTokens.*` become reachable by a person session.
 
@@ -289,7 +289,7 @@ Spike b, Svelte 5 under a per-request CSP nonce: passed with two findings, neith
 | `style:` directive | fail: SSR writes a `style="width: 10px;"` attribute, which `style-src-attr` blocks; the value applies only after hydration sets it through the CSSOM |
 | SvelteKit's `#svelte-announcer` | fail on every page: kit 3.2.0 `root.svelte` mounts it with an inline `style` attribute through the runtime template, which the policy blocks |
 
-Decision 4 resolves to keeping transitions. `style:` and `style=` are banned by ESLint `svelte/no-inline-styles`. The announcer's visually hidden rules move into `app.css`, and the browser test tolerates exactly that one violation. Firefox was not run: its system libraries (gtk3, cairo, pango) are missing and installing them needs root.
+ADR 0072 decision 4 resolves to banning transitions: one lint rule covers style:, style= and transitions (ESLint `svelte/no-inline-styles` with `allowTransitions: false`). The announcer violation stays: kit mounts the element from its own root component, and an app cannot remove or restyle it without patching kit. Its visually hidden rules move into `app.css`, and the browser test tolerates exactly that one `style-src-attr` violation from an `/_app/immutable/` script. Firefox was not run: its system libraries (gtk3, cairo, pango) are missing and installing them needs root.
 
 Spike c, `Set-Cookie` pass-through and streaming in `hooks.server`: passed. Same versions as spike b. The proxy is a `fetch` with `redirect: 'manual'` and the request body streamed with `duplex: 'half'`, returning `new Response(upstream.body, …)` with hop-by-hop headers dropped. A Vitest test against a local node `http` server shows two `Set-Cookie` values, a 303 with its `Location`, and a chunked body whose first chunk arrives before the upstream ends. A Playwright request test repeats the cookie, 303 and body checks through `node build`, so adapter-node writes both `Set-Cookie` headers. The proxy sends `accept-encoding: identity` upstream, because undici decompresses bodies without removing `content-encoding`.
 
@@ -311,7 +311,7 @@ Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.
 | | `fleet-server` | `fleet-ui` |
 |---|---|---|
 | Service | `fleet-server` | `fleet-ui` |
-| Port and protocol | 7070, HTTP/2 cleartext (gRPC) and HTTP/1.1 (web) on one port | 3000, HTTP/1.1 |
+| Port and protocol | 7070, HTTP/2 cleartext (gRPC) and HTTP/1.1 (web) on one port; 7071 `internal`, gRPC h2c with the session arm, called only by `fleet-ui` | 3000, HTTP/1.1 |
 | Health port | 7072 | 3000 |
 | Liveness | `GET /healthz` on 7072 | `GET /healthz` on 3000 |
 | Readiness | `GET /healthz` on 7072 | `GET /readyz` on 3000: 200 once a `FleetSession.GetSession` probe call to `fleet-server` returns any gRPC status |
@@ -324,7 +324,7 @@ Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.
 | `ORIGIN` | `https://fleet.simonmalm.com` |
 | `PORT` | `3000` |
 | `HOST` | `0.0.0.0` |
-| `FLEET_GRPC_URL` | `http://fleet-server:7070` |
+| `FLEET_GRPC_URL` | `http://fleet-server:7071`, the internal listener, the only one that accepts a session |
 | `FLEET_WEB_URL` | `http://fleet-server:7070`, used by the proxy for paths not yet ported |
 | `PROTOCOL_HEADER` | `x-forwarded-proto` |
 | `ADDRESS_HEADER` | `x-forwarded-for` |
@@ -344,6 +344,8 @@ Matches go most specific first. Everything reaches the same public host, so cook
 | HTTPRoute, path prefix `/` | `fleet-ui:3000` | browser: every page, form action and asset |
 
 `fleet-ui` proxies every unported Topcoat page to `FLEET_WEB_URL`, passing `Set-Cookie` through unchanged. The route table above does not change as pages are ported. The `/passkey/` and `/static/passkey.js` rows go away when the passkey flow moves into `fleet-ui`. The device code flow is a gRPC call and needs no HTTP route.
+
+No route ever targets port 7071. A session sent through the GRPCRoute reaches 7070, which refuses it.
 
 Gateway requirements: the gRPC backend speaks h2c (`appProtocol: kubernetes.io/h2c` on the `fleet-server` Service port), request timeouts on the GRPCRoute admit server streams of at least the server's maximum wait, and the Gateway passes `Set-Cookie` and `Cookie` headers unchanged on both routes.
 
