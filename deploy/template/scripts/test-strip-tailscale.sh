@@ -14,6 +14,8 @@ cat >"$scratch/stubs/ssh" <<'SH'
 cat >/dev/null
 case "$*" in
   *"-- probe"*) printf '%s\n' "$STUB_PROBE"; exit "${STUB_CODE:-0}" ;;
+  *"-- apply"*) printf '%s\n' "$STUB_PROBE"; exit "${STUB_CODE:-0}" ;;
+  *swarm-firstboot*) exit "${STUB_PUSH:-0}" ;;
   *) exit 0 ;;
 esac
 SH
@@ -21,6 +23,10 @@ chmod +x "$scratch/stubs/ssh"
 
 run() {
   STUB_PROBE="$1" STUB_CODE="$2" PATH="$scratch/stubs:$PATH" nu "$here/strip-tailscale.nu" "$3" 2>&1 || true
+}
+
+run_apply() {
+  STUB_PROBE="$1" STUB_CODE="$2" STUB_PUSH="${4:-0}" PATH="$scratch/stubs:$PATH" nu "$here/strip-tailscale.nu" --apply "$3" 2>&1 || true
 }
 
 expect() {
@@ -46,6 +52,16 @@ expect "state-only leftover reported in dry run" "$(run 'before pkg=absent svc=a
 expect "key-only leftover reported in dry run" "$(run 'before pkg=absent svc=absent state=absent key=present' 0 192.168.1.50)" "dry-run: would strip"
 expect "clean box reported in dry run" "$(run 'before pkg=absent svc=absent state=absent key=absent' 0 192.168.1.50)" "dry-run: already clean"
 expect "busy box aborted" "$(run 'busy=units' 3 192.168.1.50)" "aborted: job running"
+ 
+clean_after='before pkg=installed svc=present state=present key=present
+after pkg=absent svc=absent state=absent key=absent'
+dirty_after='before pkg=installed svc=present state=present key=present
+after pkg=installed svc=absent state=absent key=absent'
+expect "apply reports stripped" "$(run_apply "$clean_after" 0 192.168.1.50)" "stripped"
+expect "apply with leftovers fails" "$(run_apply "$dirty_after" 0 192.168.1.50)" "failed: leftovers remain"
+expect "apply without an after line fails" "$(run_apply 'before pkg=absent svc=absent state=absent key=absent' 0 192.168.1.50)" "failed: leftovers remain"
+expect "apply aborts when the firstboot push fails" "$(run_apply "$clean_after" 0 192.168.1.50 1)" "failed: firstboot push"
+expect "apply aborts on a busy box" "$(run_apply 'busy=claude' 3 192.168.1.50)" "aborted: job running"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed" >&2

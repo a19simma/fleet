@@ -63,21 +63,21 @@ def push-firstboot [host: string] {
   $script and $unit
 }
 
+def leftovers [state: string] { ($state | str contains "installed") or ($state | str contains "present") }
+
 def strip-one [host: string, apply: bool] {
   if not (valid-host $host) { return {box: $host, result: "refused: bad address"} }
   if (tailnet-address $host) { return {box: $host, result: "refused: tailnet address, use the LAN address"} }
   let mode = if $apply { "apply" } else { "probe" }
+  if $apply and not (push-firstboot $host) { return {box: $host, result: "failed: firstboot push"} }
   let r = (remote $host $mode)
   if $r.code == 3 { return {box: $host, result: $"aborted: job running ($r.lines | str join ' ')"} }
   if $r.code != 0 { return {box: $host, result: $"failed: ssh or remote exit ($r.code)"} }
-  let state = ($r.lines | where {|l| $l | str starts-with (if $apply { "after" } else { "before" }) } | first | default "")
+  let state = ($r.lines | where {|l| $l | str starts-with (if $apply { "after" } else { "before" }) } | get 0? | default "")
   if not $apply {
-    let dirty = ($state | str contains "installed") or ($state | str contains "present")
-    return {box: $host, result: (if $dirty { "dry-run: would strip" } else { "dry-run: already clean" }), state: $state}
+    return {box: $host, result: (if (leftovers $state) { "dry-run: would strip" } else { "dry-run: already clean" }), state: $state}
   }
-  let pushed = (push-firstboot $host)
-  let clean = not (($state | str contains "installed") or ($state | str contains "present"))
-  {box: $host, result: (if $clean and $pushed { "stripped" } else { "failed: leftovers or firstboot push" }), state: $state}
+  {box: $host, result: (if $state != "" and not (leftovers $state) { "stripped" } else { "failed: leftovers remain" }), state: $state}
 }
 
 # Remove Tailscale from live Boxes. Dry run unless --apply. Hosts are LAN addresses.

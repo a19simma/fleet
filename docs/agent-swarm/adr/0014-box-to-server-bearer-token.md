@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-fleetd must prove to the Fleet server that it is a Box of this swarm. The server is a hosted service reached over a VPN. Today that VPN is the tailnet and netbird may replace it. The mechanism must work on any routable network path and must not read identity from the VPN.
+fleetd must prove to the Fleet server that it is a Box of this swarm. The server is a hosted service reached over a VPN. The mechanism must work on any routable network path and must not read identity from the VPN.
 
 ## Decision
 
@@ -23,7 +23,7 @@ Notes that refine it:
 
 - The interceptor must wrap every service. It also blocks gRPC reflection, so `grpcurl` without a proto needs the token. Behind the interceptor, reflection leaks nothing.
 - Redaction matches exact values. It misses base64, URL-encoded and split forms, so "the token cannot leak through an event" holds for literal occurrences only.
-- Not run: a tonic client, TLS, and the tailnet path. A Phase 1 pre-check confirms the tonic `MetadataValue` for `Bearer <token>` parses as ASCII with no newline.
+- Not run: a tonic client, TLS, and a routed path. A Phase 1 pre-check confirms the tonic `MetadataValue` for `Bearer <token>` parses as ASCII with no newline.
 - The `FLEET_TOKEN` entry does not exist in `/etc/swarm/secrets.env` yet. T7 used a throwaway file with the same mode and ownership.
 
 ## Downsides

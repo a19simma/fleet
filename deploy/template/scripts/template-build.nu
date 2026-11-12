@@ -120,7 +120,7 @@ def step7 [] {
   let secrets_file = "/etc/swarm/secrets.env"
   ssh-vm "sudo mkdir -p /etc/swarm"
   open --raw (box-file swarm.env.template) | ssh-vm-stdin "sudo tee /etc/swarm/box.env >/dev/null && sudo chmod 644 /etc/swarm/box.env"
-  ssh-vm $"sudo install -m 640 -o root -g agent /dev/null ($secrets_file)"
+  ssh-vm $"sudo install -m 640 -o fleetd -g agent /dev/null ($secrets_file)"
   $"CLAUDE_CODE_OAUTH_TOKEN=(read-secret claude-token)\n" | ssh-vm-stdin $"sudo tee ($secrets_file) >/dev/null"
   open --raw (box-file claude.json) | ssh-vm-stdin "umask 077; cat > /home/agent/.claude.json; chmod 600 /home/agent/.claude.json"
   let token = (read-secret github-token)

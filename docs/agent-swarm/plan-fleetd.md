@@ -339,7 +339,7 @@ The service split lets auth differ per service: all three services take the same
 
 Decided (2026-10-24, ADR-0014): a shared bearer token for the proof of concept. fleetd sends gRPC metadata `authorization: Bearer <token>`. The token is `FLEET_TOKEN` in `/etc/swarm/secrets.env`, mode 0640 `root:agent` (the existing pattern in ADR-0006), sourced from `~/.config/agent-swarm/fleet-token` on the laptop and baked like the other secrets (ADR-0005). fleetd's redaction covers it. The server compares in constant time and answers `UNAUTHENTICATED` on a mismatch. It rejects a `box` that does not match `box-<n>`.
 
-Verified in Phase 0 (T7), with a throwaway python grpcio 1.84.1 server on loopback, plain, no TLS: no token and a wrong token both give `UNAUTHENTICATED`, and the right token gives OK, from a python client and from grpcurl 1.9.4. The metadata key must be lowercase `authorization`. The secrets file at 0640 `root:agent` is readable by `agent` and denied to `nobody`. The interceptor must wrap every service, because it also blocks gRPC reflection: `grpcurl` without `-proto` fails at reflection without a token. Behind the interceptor reflection leaks nothing, so it may stay on. Not run: a tonic client, TLS, and the tailnet path (Phase 1 pre-check).
+Verified in Phase 0 (T7), with a throwaway python grpcio 1.84.1 server on loopback, plain, no TLS: no token and a wrong token both give `UNAUTHENTICATED`, and the right token gives OK, from a python client and from grpcurl 1.9.4. The metadata key must be lowercase `authorization`. The secrets file at 0640 `root:agent` is readable by `agent` and denied to `nobody`. The interceptor must wrap every service, because it also blocks gRPC reflection: `grpcurl` without `-proto` fails at reflection without a token. Behind the interceptor reflection leaks nothing, so it may stay on. Not run: a tonic client, TLS, and a routed path (Phase 1 pre-check).
 
 Identity comes from the Box (configured name, hostname, machine-id, boot id), never from the VPN. A valid token proves swarm membership, not which Box, so box names are claims.
 
@@ -486,7 +486,7 @@ Unknowns left from Phase 0. Each is a short throwaway test, run before or during
 2. The `http` hook type inside a managed file (T4 used command hooks).
 3. `managed-settings.json` and `managed-settings.d/` together: both load, and the order.
 4. Interactive sessions with http hooks from managed settings: `Stop` per turn, `Notification` timing, `idle_prompt`.
-5. A tonic client: the `authorization: Bearer <token>` metadata passes the interceptor, ideally over the tailnet with and without TLS.
+5. A tonic client: the `authorization: Bearer <token>` metadata passes the interceptor, ideally over a routed path with and without TLS.
 6. The `waiting` status from workmux, with an agent that asks for permission.
 7. Repeated T10 lag samples: many runs, long turns, many tool calls, `--resume`, disk load, and a `SessionEnd` read at the real 16 ms gap with no sleeping `Stop` hook.
 8. The `X-Fleet-Job` header with `allowedEnvVars` (added after Phase 0: no test covered it).
