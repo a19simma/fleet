@@ -1,4 +1,4 @@
-//! The git remotes page: hosts, an add form, admin removal, pending private requests and the
+//! The remotes page: hosts, an add form, admin removal, pending private requests and the
 //! registered repositories (ADR-0068).
 //!
 //! Every route needs a session, and every POST also the session's CSRF token. Add and list go
@@ -13,7 +13,8 @@
 //! pending request stays listed until an admin approves it. A host typed into a form goes through [`HostName::normalise`]
 //! first, so a hostile value is refused with a fixed notice before any request and is never
 //! echoed. Every server string is shown in [`ascii_form`]. The repository table is the one on
-//! `/repos`.
+//! `/repos`. The pages live under `/remotes`; the old `/hosts` paths answer a fixed redirect: 303
+//! for the page and 308 for each `POST`, so a stale form keeps its method and body.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -29,6 +30,7 @@ use topcoat::{
     Result,
     context::{Cx, app_context},
     router::{
+        StatusCode,
         content::Form,
         error::{SeeOther, forbidden, not_found, see_other},
         page,
@@ -67,7 +69,7 @@ fn notice_code(cx: &Cx) -> Option<&str> {
 }
 
 fn back(notice: CredentialNotice) -> SeeOther {
-    see_other(format!("/hosts?notice={}", notice.code()))
+    see_other(format!("/remotes?notice={}", notice.code()))
 }
 
 struct HostLine {
@@ -116,13 +118,13 @@ async fn host_table(csrf: &str, rows: &[HostLine], admin: bool) -> Result<impl V
                         if admin {
                             <td>(row.addresses.as_str())</td>
                             <td class="text-right">
-                                <form class="inline" method="post" action="/hosts/remove">
+                                <form class="inline" method="post" action="/remotes/remove">
                                     <input type="hidden" name="csrf" value=(csrf)>
                                     <input type="hidden" name="host" value=(row.host.as_str())>
                                     <button class="btn btn-xs btn-outline btn-error" type="submit">"Remove"</button>
                                 </form>
                                 if let Some(label) = &row.revoke {
-                                    <form class="inline" method="post" action="/hosts/revoke">
+                                    <form class="inline" method="post" action="/remotes/revoke">
                                         <input type="hidden" name="csrf" value=(csrf)>
                                         <input type="hidden" name="host" value=(row.host.as_str())>
                                         <button class="btn btn-xs btn-outline btn-warning" type="submit">"Revoke " (label.as_str())</button>
@@ -161,7 +163,7 @@ async fn request_table(csrf: &str, rows: &[RequestLine]) -> Result<impl View> {
                         <td>(row.requested.as_str())</td>
                         <td class="text-right">
                             if let Some(approval) = &row.approve {
-                                <form class="inline" method="post" action="/hosts/approve">
+                                <form class="inline" method="post" action="/remotes/approve">
                                     <input type="hidden" name="csrf" value=(csrf)>
                                     <input type="hidden" name="host" value=(row.host.as_str())>
                                     <input type="hidden" name="addresses" value=(approval.addresses.as_str())>
@@ -180,7 +182,7 @@ async fn request_table(csrf: &str, rows: &[RequestLine]) -> Result<impl View> {
 #[component]
 async fn add_form(csrf: &str) -> Result<impl View> {
     Ok(view! {
-        <form class="mt-1 flex items-end gap-2" method="post" action="/hosts/add" autocomplete="off">
+        <form class="mt-1 flex items-end gap-2" method="post" action="/remotes/add" autocomplete="off">
             <input type="hidden" name="csrf" value=(csrf)>
             <fieldset class="fieldset">
                 <label class="label" for="host-name">"Host"</label>
@@ -248,7 +250,7 @@ async fn request_lines(svc: &HostService) -> Result<Vec<RequestLine>> {
         .collect())
 }
 
-#[page("/hosts")]
+#[page("/remotes")]
 async fn hosts_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
     let svc = service(cx)?;
@@ -270,10 +272,10 @@ async fn hosts_page(cx: &Cx) -> Result<impl View> {
     let notice = notice_code(cx).and_then(notice_text);
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
-        shell(title: "fleet git remotes", active: Nav::Hosts, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
+        shell(title: "fleet remotes", active: Nav::Remotes, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
                 <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
                     <span class="text-primary">"$"</span>
-                    <h1 class="text-sm font-bold">"Git remotes"</h1>
+                    <h1 class="text-sm font-bold">"Remotes"</h1>
                     <a class="link link-hover ml-auto" href="/credentials">"Credentials"</a>
                 </header>
                 if let Some(text) = notice {
@@ -295,11 +297,43 @@ async fn hosts_page(cx: &Cx) -> Result<impl View> {
     })
 }
 
+type Moved = (StatusCode, [(&'static str, &'static str); 1], ());
+
+/// A 308 to a fixed new path, so a stale `POST` keeps its method and body.
+fn moved(to: &'static str) -> Moved {
+    (StatusCode::PERMANENT_REDIRECT, [("location", to)], ())
+}
+
+#[route(GET "/hosts")]
+async fn old_page() -> Result<SeeOther> {
+    Ok(see_other("/remotes"))
+}
+
+#[route(POST "/hosts/add")]
+async fn old_add() -> Result<Moved> {
+    Ok(moved("/remotes/add"))
+}
+
+#[route(POST "/hosts/remove")]
+async fn old_remove() -> Result<Moved> {
+    Ok(moved("/remotes/remove"))
+}
+
+#[route(POST "/hosts/approve")]
+async fn old_approve() -> Result<Moved> {
+    Ok(moved("/remotes/approve"))
+}
+
+#[route(POST "/hosts/revoke")]
+async fn old_revoke() -> Result<Moved> {
+    Ok(moved("/remotes/revoke"))
+}
+
 fn host_field(form: &HashMap<String, String>) -> Option<HostName> {
     HostName::normalise(form.get("host").map_or("", String::as_str)).ok()
 }
 
-#[route(POST "/hosts/add")]
+#[route(POST "/remotes/add")]
 async fn add(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let auth = auth(cx)?;
     let svc = service(cx)?;
@@ -319,7 +353,7 @@ async fn add(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOt
     }
 }
 
-#[route(POST "/hosts/remove")]
+#[route(POST "/remotes/remove")]
 async fn remove(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let svc = service(cx)?;
     let session = admin_post_gate(cx, &form).await?;
@@ -371,7 +405,7 @@ async fn admin_or_missing(cx: &Cx, form: &HashMap<String, String>) -> Result<Ses
     Ok(session)
 }
 
-#[route(POST "/hosts/approve")]
+#[route(POST "/remotes/approve")]
 async fn approve(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let svc = service(cx)?;
     let session = admin_or_missing(cx, &form).await?;
@@ -391,7 +425,7 @@ async fn approve(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<S
     }
 }
 
-#[route(POST "/hosts/revoke")]
+#[route(POST "/remotes/revoke")]
 async fn revoke(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let svc = service(cx)?;
     let session = admin_or_missing(cx, &form).await?;
