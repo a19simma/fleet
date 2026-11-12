@@ -24,7 +24,7 @@ use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 use crate::cred::limiter::Limiter;
 use crate::cred::password::BootstrapPassword;
-use crate::cred::users::{UserError, Users, random_hex as code_hex, validate_username};
+use crate::cred::users::{PasskeyRow, UserError, Users, validate_username};
 
 /// Name of the session cookie. The `__Host-` prefix pins it to the host, `Path=/` and HTTPS.
 pub const SESSION_COOKIE: &str = "__Host-fleet_session";
@@ -39,9 +39,6 @@ const CEREMONY_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_PER_KIND: usize = 256;
 const RANDOM_BYTES: usize = 32;
 
-/// How long a code made on the account page stays valid, in minutes.
-pub(super) const NEW_DEVICE_CODE_TTL_MINUTES: i32 = 10;
-
 const USER_BY_NAME: &str = "SELECT id FROM users WHERE lower(username) = $1";
 const KEYS_FOR_USER: &str = "SELECT public_key FROM passkeys WHERE user_id = $1 ORDER BY id";
 const KEYS_LOCKED: &str =
@@ -49,17 +46,7 @@ const KEYS_LOCKED: &str =
 const UPDATE_KEY: &str = "UPDATE passkeys SET public_key = $2 WHERE credential_id = $1";
 const INSERT_KEY: &str =
     "INSERT INTO passkeys (user_id, credential_id, public_key) VALUES ($1, $2, $3)";
-const LIST_KEYS: &str = "\
-SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
-to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"') \
-FROM passkeys WHERE user_id = $1 ORDER BY id";
-const COUNT_KEYS: &str = "SELECT count(*) FROM passkeys WHERE user_id = $1";
-const DELETE_KEY: &str = "DELETE FROM passkeys WHERE id = $1 AND user_id = $2";
 const MARK_USED: &str = "UPDATE passkeys SET last_used_at = now() WHERE credential_id = $1";
-const DELETE_OPEN_CODES: &str = "DELETE FROM setup_codes WHERE user_id = $1 AND used_at IS NULL";
-const INSERT_CODE: &str = "\
-INSERT INTO setup_codes (user_id, hash, expires_at) \
-VALUES ($1, sha256($2::bytea), now() + make_interval(mins => $3))";
 const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const LIVE_SESSION: &str = "\
 SELECT 1 FROM web_sessions WHERE id_hash = sha256($1::bytea) AND user_id = $2 \
@@ -221,17 +208,6 @@ struct Bootstrap {
     hops: usize,
 }
 
-/// One passkey as listed on the account page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PasskeyRow {
-    /// Row id, used to delete.
-    pub id: i64,
-    /// When it was created, in UTC.
-    pub created: String,
-    /// When it last signed in, in UTC, or `None` when it never has.
-    pub last_used: Option<String>,
-}
-
 impl Pending {
     fn kind(&self) -> u8 {
         match self {
@@ -364,89 +340,29 @@ impl WebAuth {
     ///
     /// Returns [`AuthError::Internal`] for a database failure.
     pub async fn list_passkeys(&self, user_id: i64) -> Result<Vec<PasskeyRow>, AuthError> {
-        let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(LIST_KEYS)
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, created, last_used)| PasskeyRow {
-                id,
-                created: created.unwrap_or_default(),
-                last_used,
-            })
-            .collect())
+        Ok(self.users.list_passkeys(user_id).await?)
     }
 
-    /// Deletes one of the user's passkeys, never the last one.
-    ///
-    /// The user row is locked first, so two concurrent deletes cannot leave the user with
-    /// none.
+    /// Deletes one of the user's passkeys, never the last one, through
+    /// [`Users::delete_passkey`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Refused`] for an unknown id, another user's passkey, or the
     /// user's only passkey.
     pub async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<(), AuthError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(LOCK_USER)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        let held: i64 = sqlx::query_scalar(COUNT_KEYS)
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if held <= 1 {
-            return Err(AuthError::Refused);
-        }
-        let done = sqlx::query(DELETE_KEY)
-            .bind(passkey_id)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        if done.rows_affected() == 0 {
-            return Err(AuthError::Refused);
-        }
-        tx.commit().await?;
-        Ok(())
+        Ok(self.users.delete_passkey(user_id, passkey_id).await?)
     }
 
-    /// Issues a single-use code for registering a passkey on a new device. It expires after
-    /// [`NEW_DEVICE_CODE_TTL_MINUTES`] and replaces the user's other open codes. `cookie`
-    /// must still name a live session of `user_id` under the user lock.
+    /// Issues a single-use code for registering a passkey on a new device, through
+    /// [`Users::new_device_code`]. It expires after
+    /// [`crate::cred::users::NEW_DEVICE_CODE_TTL_MINUTES`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Refused`] for a missing user or an ended session.
     pub async fn new_device_code(&self, user_id: i64, cookie: &[u8]) -> Result<Secret, AuthError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(LOCK_USER)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        sqlx::query(LIVE_SESSION)
-            .bind(cookie)
-            .bind(user_id)
-            .bind(SESSION_IDLE_SECS)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        sqlx::query(DELETE_OPEN_CODES)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        let code = Secret::new(code_hex());
-        sqlx::query(INSERT_CODE)
-            .bind(user_id)
-            .bind(code.expose())
-            .bind(NEW_DEVICE_CODE_TTL_MINUTES)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(code)
+        Ok(self.users.new_device_code(user_id, cookie).await?)
     }
 
     pub(super) const fn pool(&self) -> &PgPool {
@@ -880,11 +796,7 @@ impl WebAuth {
     ///
     /// Returns [`AuthError::Internal`] for a database failure.
     pub async fn logout(&self, cookie: &[u8]) -> Result<(), AuthError> {
-        sqlx::query(DELETE_SESSION)
-            .bind(cookie)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        Ok(self.users.end_session(cookie).await?)
     }
 
     async fn keys(&self, user_id: i64) -> Result<Vec<Passkey>, AuthError> {

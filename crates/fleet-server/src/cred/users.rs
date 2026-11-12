@@ -129,6 +129,8 @@ pub enum UserError {
     BoxNameTaken,
     /// The user already holds [`MAX_ACTIVE_BOX_TOKENS`] active per-Box tokens.
     TooManyBoxTokens,
+    /// The passkey is the user's only one, and deleting it would lock the user out.
+    LastPasskey,
     /// The database failed.
     Db(sqlx::Error),
 }
@@ -148,6 +150,7 @@ impl fmt::Display for UserError {
             Self::InvalidTtl => "invalid lifetime",
             Self::BoxNameTaken => "box name is taken",
             Self::TooManyBoxTokens => "too many active box tokens",
+            Self::LastPasskey => "the last passkey cannot be deleted",
             Self::Db(_) => "user store database error",
         })
     }
@@ -367,6 +370,13 @@ impl SetupRedemption {
         Ok(())
     }
 }
+
+mod account;
+
+pub use account::{
+    ApiTokenLabel, ApiTokenRow, MAX_API_TOKEN_LABEL_CHARS, NEW_DEVICE_CODE_TTL_MINUTES, PasskeyRow,
+    SessionOwner,
+};
 
 /// Users, API tokens and the in-memory setup code over one pool.
 #[derive(Clone)]

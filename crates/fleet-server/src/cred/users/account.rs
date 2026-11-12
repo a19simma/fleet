@@ -1,0 +1,268 @@
+//! The account-scoped reads and writes behind `FleetSession` and `FleetAccount` (ADR-0072):
+//! browser sessions, API token listing and passkeys. Every query binds the caller's user id.
+
+use std::fmt;
+
+use fleet_core::credential::Secret;
+
+use super::{UserError, Users, random_hex};
+use crate::web::SESSION_IDLE_SECS;
+
+/// Most characters an API token label may hold.
+pub const MAX_API_TOKEN_LABEL_CHARS: usize = 64;
+
+/// An API token label: at most [`MAX_API_TOKEN_LABEL_CHARS`] characters, no control characters,
+/// surrounding whitespace trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiTokenLabel(String);
+
+impl ApiTokenLabel {
+    /// Trims and validates a label.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::InvalidLabel`] for a label that is too long or holds a control
+    /// character.
+    pub fn new(raw: &str) -> Result<Self, UserError> {
+        let label = raw.trim();
+        if label.chars().count() > MAX_API_TOKEN_LABEL_CHARS || label.chars().any(char::is_control)
+        {
+            return Err(UserError::InvalidLabel);
+        }
+        Ok(Self(label.to_owned()))
+    }
+
+    /// The label text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How long a code made for a new device stays valid, in minutes.
+pub const NEW_DEVICE_CODE_TTL_MINUTES: i32 = 10;
+
+const FIND_SESSION: &str = "\
+UPDATE web_sessions s SET last_seen = now() FROM users u \
+WHERE u.id = s.user_id AND s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
+AND s.last_seen > now() - ($2::bigint * interval '1 second') \
+RETURNING s.user_id, u.username, u.is_admin, s.csrf";
+const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
+const LIST_TOKENS: &str = "\
+SELECT id, label, \
+to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
+revoked_at IS NOT NULL FROM api_tokens WHERE user_id = $1 ORDER BY id DESC";
+const LIST_KEYS: &str = "\
+SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
+to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"') \
+FROM passkeys WHERE user_id = $1 ORDER BY id";
+const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
+const COUNT_KEYS: &str = "SELECT count(*) FROM passkeys WHERE user_id = $1";
+const OWNS_KEY: &str = "SELECT 1 FROM passkeys WHERE id = $1 AND user_id = $2";
+const DELETE_KEY: &str = "DELETE FROM passkeys WHERE id = $1 AND user_id = $2";
+const LIVE_SESSION: &str = "\
+SELECT 1 FROM web_sessions WHERE id_hash = sha256($1::bytea) AND user_id = $2 \
+AND expires_at > now() AND last_seen > now() - ($3::bigint * interval '1 second')";
+const DELETE_OPEN_CODES: &str = "DELETE FROM setup_codes WHERE user_id = $1 AND used_at IS NULL";
+const INSERT_CODE: &str = "\
+INSERT INTO setup_codes (user_id, hash, expires_at) \
+VALUES ($1, sha256($2::bytea), now() + make_interval(mins => $3))";
+
+/// The user behind a live browser session, read with the user's admin flag in one query.
+pub struct SessionOwner {
+    /// Owner of the session.
+    pub user_id: i64,
+    /// Their username.
+    pub username: String,
+    /// The user's `users.is_admin` flag at the time of the lookup.
+    pub is_admin: bool,
+    /// The CSRF token a state-changing request must present.
+    pub csrf: Secret,
+}
+
+impl fmt::Debug for SessionOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionOwner")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("is_admin", &self.is_admin)
+            .field("csrf", &"<redacted>")
+            .finish()
+    }
+}
+
+/// One API token as listed on the account page. The value itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiTokenRow {
+    /// Row id, used to revoke.
+    pub id: i64,
+    /// The label the user gave it.
+    pub label: String,
+    /// When it was created, in UTC.
+    pub created_at: String,
+    /// Whether it was revoked.
+    pub revoked: bool,
+}
+
+/// One passkey as listed on the account page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyRow {
+    /// Row id, used to delete.
+    pub id: i64,
+    /// When it was created, in UTC.
+    pub created: String,
+    /// When it last signed in, in UTC, or `None` when it never has.
+    pub last_used: Option<String>,
+}
+
+impl Users {
+    /// Resolves a session cookie value to its user and admin flag, or `None` when the session
+    /// is unknown, past its absolute expiry or idle for [`SESSION_IDLE_SECS`] or longer. A hit
+    /// moves the idle window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn resolve_session(&self, cookie: &[u8]) -> Result<Option<SessionOwner>, UserError> {
+        let row: Option<(i64, String, bool, String)> = sqlx::query_as(FIND_SESSION)
+            .bind(cookie)
+            .bind(SESSION_IDLE_SECS)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|(user_id, username, is_admin, csrf)| SessionOwner {
+            user_id,
+            username,
+            is_admin,
+            csrf: Secret::new(csrf),
+        }))
+    }
+
+    /// Deletes the session behind a cookie value. An unknown value is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn end_session(&self, cookie: &[u8]) -> Result<(), UserError> {
+        sqlx::query(DELETE_SESSION)
+            .bind(cookie)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Lists the user's API tokens, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn list_api_tokens(&self, user_id: i64) -> Result<Vec<ApiTokenRow>, UserError> {
+        let rows: Vec<(i64, String, Option<String>, bool)> = sqlx::query_as(LIST_TOKENS)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, label, created, revoked)| ApiTokenRow {
+                id,
+                label,
+                created_at: created.unwrap_or_default(),
+                revoked,
+            })
+            .collect())
+    }
+
+    /// Lists the user's passkeys in creation order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn list_passkeys(&self, user_id: i64) -> Result<Vec<PasskeyRow>, UserError> {
+        let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(LIST_KEYS)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, created, last_used)| PasskeyRow {
+                id,
+                created: created.unwrap_or_default(),
+                last_used,
+            })
+            .collect())
+    }
+
+    /// Deletes one of the user's passkeys, never the last one.
+    ///
+    /// The user row is locked first, so two concurrent deletes cannot leave the user with
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::NotFound`] for an unknown id or another user's passkey,
+    /// [`UserError::LastPasskey`] for the user's only passkey and [`UserError::Db`].
+    pub async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<(), UserError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_USER)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        sqlx::query(OWNS_KEY)
+            .bind(passkey_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        let held: i64 = sqlx::query_scalar(COUNT_KEYS)
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if held <= 1 {
+            return Err(UserError::LastPasskey);
+        }
+        sqlx::query(DELETE_KEY)
+            .bind(passkey_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Issues a single-use code for registering a passkey on a new device. It expires after
+    /// [`NEW_DEVICE_CODE_TTL_MINUTES`] and replaces the user's other open codes. `cookie`
+    /// must still name a live session of `user_id` under the user lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::NotFound`] for a missing user or an ended session and
+    /// [`UserError::Db`].
+    pub async fn new_device_code(&self, user_id: i64, cookie: &[u8]) -> Result<Secret, UserError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_USER)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        sqlx::query(LIVE_SESSION)
+            .bind(cookie)
+            .bind(user_id)
+            .bind(SESSION_IDLE_SECS)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        sqlx::query(DELETE_OPEN_CODES)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        let code = Secret::new(random_hex());
+        sqlx::query(INSERT_CODE)
+            .bind(user_id)
+            .bind(code.expose())
+            .bind(NEW_DEVICE_CODE_TTL_MINUTES)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(code)
+    }
+}

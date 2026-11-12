@@ -24,9 +24,8 @@ use topcoat::{
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::{AuthError, SessionInfo};
+use crate::cred::users::ApiTokenLabel;
 use crate::cred::{UserError, Users};
-
-const MAX_LABEL_CHARS: usize = 64;
 
 const LIST: &str = "\
 SELECT id, label, \
@@ -72,10 +71,6 @@ struct Row {
     label: String,
     created: String,
     revoked: bool,
-}
-
-fn label_ok(label: &str) -> bool {
-    label.chars().count() <= MAX_LABEL_CHARS && !label.chars().any(char::is_control)
 }
 
 async fn gate<'a>(cx: &'a Cx, form: &HashMap<String, String>) -> Result<(SessionInfo, &'a Tokens)> {
@@ -170,13 +165,12 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
 #[page(POST "/tokens/create")]
 async fn create(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<impl View> {
     let (session, tokens) = gate(cx, &form).await?;
-    let label = form.get("label").map_or("", |label| label.trim());
-    if !label_ok(label) {
+    let Ok(label) = ApiTokenLabel::new(form.get("label").map_or("", String::as_str)) else {
         return Err(back("invalid").into());
-    }
+    };
     let made = tokens
         .users
-        .create_api_token(session.user_id, label)
+        .create_api_token(session.user_id, label.as_str())
         .await
         .map_err(|_| fail(AuthError::Internal))?;
     let token = String::from_utf8_lossy(made.token.expose()).into_owned();

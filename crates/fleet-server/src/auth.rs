@@ -27,6 +27,16 @@
 //! on the next call. `FLEET_CLIENT_TOKEN` maps to the `bootstrap` user and the box token carries
 //! no user. The result rides the request as a [`Caller`] extension, and an admin handler
 //! re-checks it with [`Caller::require_admin`]; a request with no [`Caller`] is denied there.
+//!
+//! A browser session is the third credential (ADR-0072). The web UI server forwards the session
+//! cookie value in `x-fleet-session` and, on every non-read RPC, the session's CSRF token in
+//! `x-fleet-csrf`. [`BearerAuth::resolve_request`] joins `web_sessions` and `users` with the idle
+//! and absolute expiry on every request and yields the same [`Caller`] an API token does, with
+//! `is_admin` read in that lookup. A session reaches the client scope, `FleetSession`,
+//! `FleetBoxes`, `FleetAccount` and, for an admin, the admin RPCs. It never reaches
+//! `FleetIngest` or `FleetWorker` and is never a [`BoxCaller`]. A request that carries both a
+//! session and `authorization` is refused. Neither header value is logged or echoed: every
+//! refusal carries a fixed reason.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -62,6 +72,147 @@ const EDIT: &str = "/fleet.v1.FleetEdit/";
 const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const HOSTS: &str = "/fleet.v1.FleetHosts/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
+const SESSION: &str = "/fleet.v1.FleetSession/";
+const BOXES: &str = "/fleet.v1.FleetBoxes/";
+const ACCOUNT: &str = "/fleet.v1.FleetAccount/";
+
+/// The one account RPC that needs a browser session: its code enrols a new passkey.
+pub const CREATE_DEVICE_CODE: &str = "/fleet.v1.FleetAccount/CreateDeviceCode";
+
+/// The gRPC metadata key that carries the session cookie value.
+pub const SESSION_HEADER: &str = "x-fleet-session";
+
+/// The gRPC metadata key that carries the session's CSRF token.
+pub const CSRF_HEADER: &str = "x-fleet-csrf";
+
+/// Length in bytes of a session cookie value: 32 random bytes as lowercase hex.
+pub const SESSION_VALUE_LEN: usize = 64;
+
+/// The fixed `UNAUTHENTICATED` reason for a missing, malformed, unknown, idle, expired or
+/// revoked session.
+pub const SESSION_INVALID: &str = "missing or invalid session";
+
+/// The fixed `UNAUTHENTICATED` reason when a request carries a session and `authorization`.
+pub const SESSION_AND_BEARER: &str = "send a session or a bearer token, not both";
+
+/// The fixed `PERMISSION_DENIED` reason when a session asks for a service it never reaches.
+pub const SESSION_NOT_FOR_SERVICE: &str = "a session is not valid for this service";
+
+/// The fixed `PERMISSION_DENIED` reason when a bearer token asks for a session-only RPC.
+pub const SESSION_REQUIRED: &str = "a browser session is required";
+
+/// The fixed `PERMISSION_DENIED` reason when a non-read RPC carries no CSRF token.
+pub const CSRF_REQUIRED: &str = "csrf token required";
+
+/// The fixed `PERMISSION_DENIED` reason when the CSRF token does not match the session's.
+pub const CSRF_INVALID: &str = "csrf token invalid";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the account
+/// service.
+pub const ACCOUNT_NEEDS_USER: &str = "a per-user API token or a session is required";
+
+/// The method-name prefixes of read RPCs. Any other method is a write and needs a CSRF token on
+/// the session arm.
+pub const READ_PREFIXES: [&str; 5] = ["Get", "List", "Read", "Stream", "Export"];
+
+/// Whether a gRPC path names a read RPC by its method name. Fails closed: a path with no
+/// method segment is a write.
+#[must_use]
+pub fn is_read(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(service, method)| {
+        !service.is_empty() && READ_PREFIXES.iter().any(|p| method.starts_with(p))
+    })
+}
+
+fn is_session_value(value: &[u8]) -> bool {
+    value.len() == SESSION_VALUE_LEN
+        && value
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// One metadata key as it arrived: absent, present once, or present more than once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metadata<'a> {
+    /// The key was not sent.
+    Absent,
+    /// The key was sent once with this value.
+    One(&'a [u8]),
+    /// The key was sent more than once; no value is trusted.
+    Repeated,
+}
+
+impl<'a> Metadata<'a> {
+    fn of<B>(request: &'a Request<B>, key: &str) -> Self {
+        let mut values = request.headers().get_all(key).iter();
+        match (values.next(), values.next()) {
+            (None, _) => Self::Absent,
+            (Some(value), None) => Self::One(value.as_bytes()),
+            (Some(_), Some(_)) => Self::Repeated,
+        }
+    }
+
+    const fn is_absent(self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+/// The credentials a request presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presented<'a> {
+    /// The `authorization` header value.
+    pub authorization: Option<&'a [u8]>,
+    /// The [`SESSION_HEADER`] metadata.
+    pub session: Metadata<'a>,
+    /// The [`CSRF_HEADER`] metadata.
+    pub csrf: Metadata<'a>,
+}
+
+/// The browser session a request authenticated with, set by [`BearerAuth`] next to its
+/// [`Caller`]. Its values never appear in `Debug` output.
+#[derive(Clone)]
+pub struct BrowserSession {
+    cookie: Secret,
+    username: String,
+    csrf: Secret,
+}
+
+impl BrowserSession {
+    /// The session cookie value, for ending this session or proving it is live.
+    #[must_use]
+    pub fn cookie(&self) -> &[u8] {
+        self.cookie.expose().as_bytes()
+    }
+
+    /// The signed-in user's name.
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// The session's CSRF token.
+    #[must_use]
+    pub fn csrf(&self) -> &[u8] {
+        self.csrf.expose().as_bytes()
+    }
+}
+
+impl std::fmt::Debug for BrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserSession")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`BearerAuth::resolve_request`] found.
+#[derive(Debug, Clone)]
+pub struct Authorized {
+    /// The caller and Box binding, as [`BearerAuth::resolve`] yields them.
+    pub resolved: Resolved,
+    /// The browser session, when the request used one.
+    pub session: Option<BrowserSession>,
+}
 
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage
 /// per-Box tokens.
@@ -279,6 +430,9 @@ impl BearerAuth {
                     || path.starts_with(ENVIRONMENTS)
                     || path.starts_with(HOSTS)
                     || path.starts_with(BOX_TOKENS)
+                    || path.starts_with(BOXES)
+                    || path.starts_with(ACCOUNT)
+                    || path.starts_with(SESSION)
             }
         }
     }
@@ -307,6 +461,12 @@ impl BearerAuth {
             ))
         } else if path.starts_with(BOX_TOKENS) && Self::allows(scope, path) {
             Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN))
+        } else if (path.starts_with(SESSION) || path == CREATE_DEVICE_CODE)
+            && Self::allows(scope, path)
+        {
+            Err(Status::permission_denied(SESSION_REQUIRED))
+        } else if path.starts_with(ACCOUNT) && Self::allows(scope, path) {
+            Err(Status::permission_denied(ACCOUNT_NEEDS_USER))
         } else if Self::allows(scope, path) {
             Ok(())
         } else {
@@ -427,6 +587,12 @@ impl BearerAuth {
         if path.starts_with(BOX_TOKENS) && caller.is_none() {
             return Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN));
         }
+        if path.starts_with(SESSION) || path == CREATE_DEVICE_CODE {
+            return Err(Status::permission_denied(SESSION_REQUIRED));
+        }
+        if path.starts_with(ACCOUNT) && caller.is_none() {
+            return Err(Status::permission_denied(ACCOUNT_NEEDS_USER));
+        }
         if let (Scope::Client, None, Some(users)) = (scope, caller, self.users.as_ref()) {
             let user_id = users.bootstrap_user().await.map_err(unavailable)?;
             return Ok(Resolved {
@@ -438,6 +604,95 @@ impl BearerAuth {
             });
         }
         Ok(Resolved { caller, box_caller })
+    }
+}
+
+impl BearerAuth {
+    /// Authenticates a request by whichever credential it presented: a browser session or an
+    /// `authorization` header.
+    ///
+    /// A request with both is refused with [`SESSION_AND_BEARER`]. Without a session this is
+    /// [`BearerAuth::resolve`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`BearerAuth::resolve`]; for a session, `UNAUTHENTICATED` with
+    /// [`SESSION_INVALID`], and `PERMISSION_DENIED` with [`SESSION_NOT_FOR_SERVICE`],
+    /// [`ADMIN_REQUIRED`], [`CSRF_REQUIRED`] or [`CSRF_INVALID`].
+    pub async fn resolve_request(
+        &self,
+        path: &str,
+        presented: &Presented<'_>,
+    ) -> Result<Authorized, Status> {
+        match (presented.authorization, presented.session) {
+            (Some(_), session) if !session.is_absent() => {
+                Err(Status::unauthenticated(SESSION_AND_BEARER))
+            }
+            (_, Metadata::Absent) => Ok(Authorized {
+                resolved: self.resolve(path, presented.authorization).await?,
+                session: None,
+            }),
+            (_, Metadata::Repeated) => Err(Status::unauthenticated(SESSION_INVALID)),
+            (_, Metadata::One(cookie)) => self.session_arm(path, cookie, presented.csrf).await,
+        }
+    }
+
+    async fn session_arm(
+        &self,
+        path: &str,
+        cookie: &[u8],
+        csrf: Metadata<'_>,
+    ) -> Result<Authorized, Status> {
+        let reachable =
+            Self::allows(Scope::Client, path) || path.starts_with(SESSION) || is_admin_path(path);
+        if !reachable {
+            return Err(Status::permission_denied(SESSION_NOT_FOR_SERVICE));
+        }
+        let users = self
+            .users
+            .as_ref()
+            .filter(|_| is_session_value(cookie))
+            .ok_or_else(|| Status::unauthenticated(SESSION_INVALID))?;
+        let owner = users
+            .resolve_session(cookie)
+            .await
+            .map_err(|_| Status::unavailable("user lookup unavailable"))?
+            .ok_or_else(|| Status::unauthenticated(SESSION_INVALID))?;
+        let caller = Caller {
+            user_id: owner.user_id,
+            is_admin: owner.is_admin,
+        };
+        if is_admin_path(path)
+            && !(caller.is_admin && (ADMIN_RPCS.contains(&path) || HOST_ADMIN_RPCS.contains(&path)))
+        {
+            return Err(Status::permission_denied(ADMIN_REQUIRED));
+        }
+        if !is_read(path) {
+            match csrf {
+                Metadata::Absent => return Err(Status::permission_denied(CSRF_REQUIRED)),
+                Metadata::Repeated => return Err(Status::permission_denied(CSRF_INVALID)),
+                Metadata::One(token) if !constant_time_eq(token, owner.csrf.expose()) => {
+                    return Err(Status::permission_denied(CSRF_INVALID));
+                }
+                Metadata::One(_) => {}
+            }
+        }
+        let cookie = std::str::from_utf8(cookie)
+            .map_err(|_| Status::unauthenticated(SESSION_INVALID))?
+            .to_owned();
+        let csrf = String::from_utf8(owner.csrf.expose().to_vec())
+            .map_err(|_| Status::unauthenticated(SESSION_INVALID))?;
+        Ok(Authorized {
+            resolved: Resolved {
+                caller: Some(caller),
+                box_caller: None,
+            },
+            session: Some(BrowserSession {
+                cookie: Secret::new(cookie),
+                username: owner.username,
+                csrf: Secret::new(csrf),
+            }),
+        })
     }
 }
 
@@ -480,17 +735,28 @@ where
         let spare = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, spare);
         Box::pin(async move {
-            let header = request
-                .headers()
-                .get("authorization")
-                .map(HeaderValue::as_bytes);
-            match auth.resolve(request.uri().path(), header).await {
-                Ok(Resolved { caller, box_caller }) => {
+            let presented = Presented {
+                authorization: request
+                    .headers()
+                    .get("authorization")
+                    .map(HeaderValue::as_bytes),
+                session: Metadata::of(&request, SESSION_HEADER),
+                csrf: Metadata::of(&request, CSRF_HEADER),
+            };
+            let outcome = auth.resolve_request(request.uri().path(), &presented).await;
+            match outcome {
+                Ok(Authorized {
+                    resolved: Resolved { caller, box_caller },
+                    session,
+                }) => {
                     if let Some(caller) = caller {
                         request.extensions_mut().insert(caller);
                     }
                     if let Some(box_caller) = box_caller {
                         request.extensions_mut().insert(box_caller);
+                    }
+                    if let Some(session) = session {
+                        request.extensions_mut().insert(session);
                     }
                     inner.call(request).await
                 }
