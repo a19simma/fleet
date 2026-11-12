@@ -31,7 +31,9 @@ use crate::projection::{Projection, State, project};
 use crate::stats;
 use crate::telemetry;
 
+pub mod boxes_page;
 mod ci_retry;
+pub mod jobs_page;
 mod work;
 
 pub use work::{BRIEF_TOKEN_BUDGET, BYTES_PER_TOKEN, MAX_BRIEF_CANDIDATES, MAX_OCCURRENCES};
