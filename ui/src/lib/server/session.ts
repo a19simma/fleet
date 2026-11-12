@@ -1,5 +1,5 @@
 import { Code, ConnectError, createClient } from '@connectrpc/connect';
-import { FleetSession } from '#lib/gen/fleet/v1/session_seam_pb.js';
+import { FleetSession } from '#lib/gen/fleet/v1/fleet_pb.js';
 import { fleetTransport } from './grpc.js';
 
 /** Name of the session cookie that fleet-server sets and clears. */
@@ -51,7 +51,7 @@ export function grpcSessionClient(baseUrl: URL): SessionClient {
 				return {
 					kind: 'signed-in',
 					user: { userId: res.userId, username: res.username, isAdmin: res.isAdmin },
-					csrfToken: res.csrfToken
+					csrfToken: res.csrf
 				};
 			} catch (err) {
 				const code = ConnectError.from(err).code;

@@ -3,7 +3,7 @@ import { connectNodeAdapter } from '@connectrpc/connect-node';
 import { createServer, type Http2Server } from 'node:http2';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { FleetSession } from '#lib/gen/fleet/v1/session_seam_pb.js';
+import { FleetSession } from '#lib/gen/fleet/v1/fleet_pb.js';
 import { SESSION_HEADER } from './grpc.js';
 import { grpcSessionClient } from './session.js';
 
@@ -30,7 +30,7 @@ describe('grpcSessionClient', () => {
 			r.service(FleetSession, {
 				getSession: (_req, ctx) => {
 					seen = ctx.requestHeader.get(SESSION_HEADER);
-					return { userId: 7n, username: 'ada', isAdmin: true, csrfToken: 'tok' };
+					return { userId: 7n, username: 'ada', isAdmin: true, csrf: 'tok' };
 				}
 			})
 		);

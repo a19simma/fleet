@@ -1,7 +1,7 @@
 import { createRouterTransport } from '@connectrpc/connect';
 import { createClient } from '@connectrpc/connect';
 import { describe, expect, it } from 'vitest';
-import { FleetSession } from '#lib/gen/fleet/v1/session_seam_pb.js';
+import { FleetSession } from '#lib/gen/fleet/v1/fleet_pb.js';
 import { CSRF_HEADER, SESSION_HEADER, credentialsInterceptor, type CallCredentials } from './grpc.js';
 
 async function seenHeaders(credentials: CallCredentials): Promise<Headers> {

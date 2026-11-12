@@ -19,7 +19,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "gen": "buf generate --template buf.gen.yaml ../crates/fleet-proto/proto && buf generate --template buf.gen.yaml proto-seam",
+    "gen": "buf generate --template buf.gen.yaml ../crates/fleet-proto/proto",
     "gen:check": "npm run gen && git diff --exit-code -- src/lib/gen"
   },
   "dependencies": {
@@ -28,6 +28,7 @@
     "@connectrpc/connect-node": "2.3.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
     "@bufbuild/protoc-gen-es": "2.17.0",
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.0",
