@@ -591,7 +591,7 @@ fn plan_chunks<'a>(
     plan
 }
 
-fn job_state(text: &str) -> Result<JobState, StoreError> {
+pub(crate) fn job_state(text: &str) -> Result<JobState, StoreError> {
     Ok(match text {
         "QUEUED" => JobState::Queued,
         "RUNNING" => JobState::Running,
@@ -603,7 +603,7 @@ fn job_state(text: &str) -> Result<JobState, StoreError> {
     })
 }
 
-fn job_state_text(state: JobState) -> &'static str {
+pub(crate) fn job_state_text(state: JobState) -> &'static str {
     match state {
         JobState::Unspecified => "",
         JobState::Queued => "QUEUED",
