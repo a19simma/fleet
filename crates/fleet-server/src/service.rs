@@ -1873,6 +1873,13 @@ impl FleetJobs for FleetService {
         Ok(Response::new(job))
     }
 
+    async fn list_jobs_page(
+        &self,
+        _request: Request<fleet_proto::v1::ListJobsPageRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListJobsPageReply>, Status> {
+        Err(Status::unimplemented("not yet served"))
+    }
+
     async fn list_jobs(
         &self,
         request: Request<ListJobsRequest>,

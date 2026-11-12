@@ -115,6 +115,13 @@ impl FleetJobs for Stub {
         Err(Status::unimplemented("not used"))
     }
 
+    async fn list_jobs_page(
+        &self,
+        _: Request<fleet_proto::v1::ListJobsPageRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListJobsPageReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn get_job_timing(
         &self,
         _: Request<fleet_proto::v1::GetJobTimingRequest>,
