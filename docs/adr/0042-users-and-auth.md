@@ -1,6 +1,6 @@
 # Users and auth
 
-Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056 and ADR-0069. Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
+Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069 and ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
 
 Credentials and the web UI make Fleet multi-user. The shared client token cannot say whose a Job or a credential is. This ADR adds users, browser login, per-user API tokens and Job ownership.
 
@@ -79,16 +79,40 @@ Postgres also holds users, passkeys, sessions and API tokens. Auth on `FleetQuer
 
 ## Amendment for ADR-0066 (deciding suggested edits)
 
-`FleetEdit` joins the Client scope and stays out of the Box scope. `FileEdit`, `ListEdits` and `GetEdit` accept any Client-scope credential, owner scoped. `DecideEdit` accepts only a per-user API token: the auth layer refuses the static Client token, which maps to the Bootstrap user, and the store refuses the Bootstrap user again. A Web session decides through the store in WRK-11, never over gRPC.
+`FleetEdit` joins the Client scope and stays out of the Box scope. `FileEdit`, `ListEdits` and `GetEdit` accept any Client-scope credential, owner scoped. `DecideEdit` accepts a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token, which maps to the Bootstrap user, and the store refuses the Bootstrap user again. The Topcoat page decides through the store in WRK-11; the SvelteKit UI decides over gRPC with the session arm.
 
-`FleetEnvironments` (ADR-0067) joins the Client scope and stays out of the Box scope. All nine methods accept only a per-user API token: the auth layer refuses the static Client token, which maps to the Bootstrap user, with a fixed reason.
+`FleetEnvironments` (ADR-0067) joins the Client scope and stays out of the Box scope. All nine methods accept a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token, which maps to the Bootstrap user, with a fixed reason.
 
-`FleetHosts` (ADR-0068, not built) joins the Client scope and stays out of the Box scope. `AddHost` and `ListHosts` accept a per-user API token and are not owner scoped, because the host table is global. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` accept only an admin user API token.
+`FleetHosts` (ADR-0068, not built) joins the Client scope and stays out of the Box scope. `AddHost` and `ListHosts` accept a per-user API token and are not owner scoped, because the host table is global. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` accept only an admin user, by API token or browser session (ADR-0072).
+
+## Amendment (ADR-0072): the session arm on gRPC
+
+The SvelteKit server forwards the browser's session cookie value as `x-fleet-session` and the session's CSRF token as `x-fleet-csrf` gRPC metadata. `BearerAuth` resolves the session through `web_sessions` and `users` with the same 12 hour absolute and 30 minute idle limits, renews `last_seen`, and yields the same `Caller {user_id, is_admin}` the API token path yields. `is_admin` is read in that lookup, on every request.
+
+- The value must be 64 lowercase hex characters. Any other value, an unknown, expired or idle session, and a header sent twice give `UNAUTHENTICATED` "missing or invalid session".
+- A request with both `authorization` and `x-fleet-session` gives `UNAUTHENTICATED` "send a session or a bearer token, not both".
+- Every RPC whose name does not start with `Get`, `List`, `Read`, `Stream` or `Export` needs `x-fleet-csrf` equal to the session's token, compared in constant time. Missing gives `PERMISSION_DENIED` "csrf token required"; wrong or sent twice gives "csrf token invalid".
+- A session never yields a `BoxCaller` and is refused on `FleetIngest`, `FleetWorker` and every path outside the table below with "a session is not valid for this service".
+- `FleetSession` and `FleetAccount.CreateDeviceCode` accept a session only. The static Client token, an API token and a Box token get `PERMISSION_DENIED` "a browser session is required".
+- No log line carries either header. Refusals use fixed text and never echo a client value.
+
+| Service or RPC | Static Client token | Per-user API token | Browser session | Box tokens |
+| --- | --- | --- | --- | --- |
+| `FleetQuery`, `FleetJobs`, `FleetBatches`, `FleetJudge`, `FleetProfiles`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetCatalog`, `FleetHosts` (user RPCs) | yes | yes | yes | no |
+| `FleetEdit` (`DecideEdit` excepted), `FleetCredentials` | yes | yes | yes | no |
+| `DecideEdit`, `FleetEnvironments`, `FleetBoxTokens` | no | yes | yes | no |
+| `FleetBoxes` (`ListBoxesPage`) | yes, as the Bootstrap user | yes | yes | no |
+| `FleetAccount` (`CreateDeviceCode` excepted) | no | yes | yes | no |
+| `FleetSession`, `FleetAccount.CreateDeviceCode` | no | no | yes | no |
+| Admin services | no | admin user | admin user | no |
+| `FleetIngest`, `FleetWorker` | no | no | no | yes |
+
+Inferred, not part of the design: the rows for `FleetCredentials`, `FleetProfiles` and the other pre-existing client services follow the client scope that `allows(Client)` already grants; ADR-0072 names only the person-only and admin rows.
 
 ## Amendment (ADR-0069)
 
 A User issues per-Box tokens, and `reset-passkeys` revokes them with the User's other credentials. See ADR-0069.
 
-`FleetBoxTokens` joins the Client scope and stays out of the Box scope. `IssueBoxToken`, `ListBoxTokens` and `RevokeBoxToken` accept only a per-user API token: the auth layer refuses the static Client token with a fixed reason. All three are owner scoped, and a foreign or unknown token id gives the same `NOT_FOUND`.
+`FleetBoxTokens` joins the Client scope and stays out of the Box scope. `IssueBoxToken`, `ListBoxTokens` and `RevokeBoxToken` accept a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token with a fixed reason. All three are owner scoped, and a foreign or unknown token id gives the same `NOT_FOUND`.
 
 A per-Box token reaches only the Box scope. Every Box-scope RPC refuses a request that names a Box other than the bound one with `PERMISSION_DENIED`. `ClaimJob` claims only the token user's jobs, and `GetJobCredentials` and `GetJobEnvironment` release only for a job that user owns.

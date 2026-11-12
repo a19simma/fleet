@@ -136,8 +136,8 @@ Why this shape: Node holds no credential that can act as an arbitrary user, so a
 
 Consequences and risks:
 - The session id becomes a bearer secret on the gRPC path. It must never be logged by Node or by `fleet-server` (extend the redactor) and must travel only on the internal network.
-- `FleetEdit.DecideEdit`, `FleetEnvironments` and `FleetBoxTokens` demand a user caller today. A session names a person, so inference, not part of the design: they accept the session arm. This changes ADR-0066, ADR-0067 and ADR-0069 wording, so it is decision 8.
-- The admin services accept only an API token whose user is admin. Whether a session arm may reach them is decision 8.
+- `FleetEdit.DecideEdit`, `FleetEnvironments` and `FleetBoxTokens` demand a user caller. A session names a person, so they accept the session arm (decision 8, option one, built). ADR-0066, ADR-0067 and ADR-0069 record it.
+- The admin services accept an API token or a session whose user is admin, with `is_admin` read per request (decision 8, option one, built).
 - A security review of the new arm is required before merge.
 
 ### Cookie and CSRF
