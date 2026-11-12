@@ -58,9 +58,10 @@ tar -xzf "$work/fleet-deploy.tar.gz" -C "$work/deploy"
 
 install -m 0755 -o root -g root "$work/bin/fleetd" /usr/local/bin/fleetd
 
-if [ ! -d /etc/polkit-1/rules.d ]; then
+if ! command -v pkaction >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y polkitd >/dev/null
 fi
+install -d -m 0755 /etc/sysusers.d /etc/tmpfiles.d /etc/polkit-1/rules.d /etc/systemd/system
 
 d="$work/deploy"
 install -m 0644 "$d/sysusers.d/fleet.conf" /etc/sysusers.d/fleet.conf
