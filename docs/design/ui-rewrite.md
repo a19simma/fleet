@@ -244,6 +244,45 @@ Choose E. The user's answer removes the case for A (no SSR) and D (no JS ecosyst
 5. Add the read-model RPCs, then port Login and the shell, Boxes, Jobs, then Setup, Access and Work.
 6. Add `Dockerfile.fleet-ui`, the image job and the Node CI job. Remove Topcoat, `passkey.js` and `css:check` last.
 
+## Build plan
+
+Working defaults: option one of ADR 0072 decisions 2 to 8 until the user answers. An admin session reaches admin RPCs, with `is_admin` read on every request. The Node to Rust gRPC hop is plaintext inside the cluster. Only Forgejo builds images.
+
+1. Spikes, gating every later slice (results below).
+2. Session arm in `BearerAuth` (`crates/fleet-server/src/auth.rs`): `Scope::Session` built from `web_sessions` and `users`, CSRF on writes, `FleetIngest` and `FleetWorker` refused, session and bearer together refused, both headers redacted. Tests first in `tests/session_arm.rs`, each refusal asserting its fixed reason.
+3. New RPCs, one commit per page group. Each RPC gets its `CLASSIFIED` row in `tests/owner_reads.rs` first, then a handler test with an out-of-scope `NOT_FOUND`, then the code.
+4. `ui/`: SvelteKit with adapter-node, nonce CSP, `no-store` on HTML, explicit `ORIGIN`, proxy fallback to Rust for unported paths. Pages port in this order: login and shell, Boxes, Jobs, Account and tokens, Setup, Profiles and Catalog, Access, Environments, Work. A Topcoat page goes only after its port has RPC tests and a Playwright smoke test.
+5. `Dockerfile.fleet-ui`, a `fleet-ui` job family in `.forgejo/workflows/image.yml`, a Node CI job, and `infra/deployment-ui.yaml` plus `infra/service-ui.yaml` on port 3000.
+6. Routing in the operator repo: a GRPCRoute for `/fleet.v1.*` to `fleet-server:7070`, an HTTPRoute for `/` to `fleet-ui:3000`, and an ImageUpdater entry for `fleet-ui`. WebAuthn `rp_id` and origin stay the public host. Remove Topcoat, `passkey.js`, `ui.css` and `css:check` last.
+
+### New RPC classification
+
+| RPC | Class |
+|---|---|
+| FleetSession.GetSession | public: the session value is the credential, read only |
+| FleetSession.EndSession | person-only, CSRF |
+| FleetBoxes.ListBoxesPage | own-only (ADR 0071) |
+| FleetJobs.ListJobsPage | own-only |
+| FleetJobs.GetJob (summary field added) | own-only |
+| FleetAccount.ListApiTokens | person-only, own |
+| FleetAccount.CreateApiToken | person-only, own |
+| FleetAccount.RevokeApiToken | person-only, own |
+| FleetAccount.ListPasskeys | person-only, own |
+| FleetAccount.DeletePasskey | person-only, own, last passkey refused |
+| FleetAccount.CreateDeviceCode | person-only |
+| FleetProfiles.SetProfileSelection | own-only |
+| FleetCatalog.GetCatalogItem | any signed-in user (ADR 0053) |
+
+Existing RPCs that change reach: `FleetCapabilityAdmin.*`, `FleetCatalogAdmin.*` and the host admin RPCs become reachable by an admin session. `DecideEdit`, `FleetEnvironments.*` and `FleetBoxTokens.*` become reachable by a person session.
+
+## Spike results
+
+Spike a, Node gRPC client against tonic: passed. Connect-ES `createGrpcTransport` with a plain `http://` base URL speaks h2c to fleet-server 0.4.3, and a bearer interceptor sets `authorization`. Versions: node 22.23.5, `@connectrpc/connect` and `@connectrpc/connect-node` 2.3.0, `@bufbuild/protobuf` and `@bufbuild/protoc-gen-es` 2.17.0 with `target=ts`, buf 1.70.0. Unary `ListJobs` returned rows. Server-streaming `StreamShellLog` ended cleanly on a cancelled job. A bad token returned `Unauthenticated`. Untested: a per-user API token (the run used the bootstrap client token) and decoding of streamed log chunks. Decision 3 resolves to Connect-ES; grpc-js is not needed.
+
+Spike b, Svelte 5 under a per-request CSP nonce: not run, no Node on the host. Pending.
+
+Spike c, `Set-Cookie` pass-through and streaming in `hooks.server`: not run, no Node on the host. Pending.
+
 ## Stopped wave C worktrees
 
 Read `ui-c1` to `ui-c4` and `ui-d1` for intent only. Under E, discard the render code and port the intent into Svelte components. Under D, merge after review.
