@@ -496,3 +496,46 @@ async fn rows_come_newest_first(pool: PgPool) {
         .unwrap();
     assert_eq!(ids(&rows), ["job-new", "job-old"]);
 }
+
+#[sqlx::test]
+async fn boxes_running_lookup_uses_partial_index(pool: PgPool) {
+    let store = setup(&pool).await;
+    store.migrate().await.unwrap();
+    let alice = user(&pool, "alice").await;
+    sqlx::query(
+        "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, \
+         state, box, user_id, claimed_at, finished_at) \
+         SELECT 'seed-' || g, 'seed-' || g, 'p', 'r', 'main', 'swarm/seed-' || g, false, \
+         CASE WHEN g % 1000 = 0 THEN 'RUNNING' ELSE 'SUCCEEDED' END, 'box-' || (g % 50), $1, \
+         now(), CASE WHEN g % 1000 = 0 THEN NULL ELSE now() END \
+         FROM generate_series(1, 5000) g",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE jobs").execute(&pool).await.unwrap();
+
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT EXISTS (SELECT 1 FROM jobs j WHERE j.box = 'box-0' AND j.state = 'RUNNING')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("jobs_running_box_idx"), "plan:\n{plan}");
+
+    let applied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 51")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, 1);
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE indexname = 'jobs_running_box_idx'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 1);
+}
