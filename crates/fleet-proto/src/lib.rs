@@ -615,6 +615,46 @@ impl std::fmt::Debug for v1::JobCredential {
     }
 }
 
+impl std::fmt::Debug for v1::GetSessionReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetSessionReply")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("is_admin", &self.is_admin)
+            .field("csrf", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::CreateApiTokenReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateApiTokenReply")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::IssueBoxTokenReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssueBoxTokenReply")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("box", &self.r#box)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::CreateDeviceCodeReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateDeviceCodeReply")
+            .field("code", &"<redacted>")
+            .field("expires_in_minutes", &self.expires_in_minutes)
+            .finish()
+    }
+}
+
 /// Generated `fleet.v1` messages and services.
 #[expect(
     missing_docs,

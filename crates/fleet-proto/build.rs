@@ -10,6 +10,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "fleet.v1.JobCredential",
         "fleet.v1.PutEnvironmentSecretRequest",
         "fleet.v1.JobEnvironmentSecret",
+        "fleet.v1.GetSessionReply",
+        "fleet.v1.CreateApiTokenReply",
+        "fleet.v1.IssueBoxTokenReply",
+        "fleet.v1.CreateDeviceCodeReply",
     ]);
     tonic_prost_build::configure().compile_with_config(
         config,
