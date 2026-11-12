@@ -283,6 +283,70 @@ Spike b, Svelte 5 under a per-request CSP nonce: not run, no Node on the host. P
 
 Spike c, `Set-Cookie` pass-through and streaming in `hooks.server`: not run, no Node on the host. Pending.
 
+## Deploy contract
+
+This section is the interface the operator repo lane needs. This repo owns the images, the Deployments, the Services and the kustomization under `infra/`. The operator repo owns the Gateway, the HTTPRoute and GRPCRoute objects and the ArgoCD Application with its ImageUpdater annotations.
+
+### Images
+
+| Image | Tags | Built by |
+|---|---|---|
+| `harbor.simonmalm.com/fleet/fleet-server` | unchanged | `.forgejo/workflows/image.yml` |
+| `harbor.simonmalm.com/fleet/fleet-ui` | same scheme as `fleet-server` | new job family in `.forgejo/workflows/image.yml` |
+
+Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.Z[-pre]-amd64` and `X.Y.Z[-pre]-arm64`, a multi-arch manifest `X.Y.Z[-pre]`, `X.Y` and, for releases without a pre-release suffix only, `latest`. Both images carry the same version on every release tag. ImageUpdater tracks `fleet-ui` the same way it tracks `fleet-server`, through the kustomize `images` entry in `infra/kustomization.yaml`, with the same tag constraint as `fleet-server`. A pre-release such as `0.5.0-rc.1` reaches the dev server only if that constraint admits pre-release tags; the operator lane states which.
+
+### Containers
+
+| | `fleet-server` | `fleet-ui` |
+|---|---|---|
+| Service | `fleet-server` | `fleet-ui` |
+| Port and protocol | 7070, HTTP/2 cleartext (gRPC) and HTTP/1.1 (web) on one port | 3000, HTTP/1.1 |
+| Health port | 7072 | 3000 |
+| Liveness | `GET /healthz` on 7072 | `GET /healthz` on 3000 |
+| Readiness | `GET /healthz` on 7072 | `GET /readyz` on 3000: 200 once a `FleetSession.GetSession` probe call to `fleet-server` returns any gRPC status |
+| User | nonroot | nonroot (`distroless/nodejs` `:nonroot`) |
+
+### `fleet-ui` environment
+
+| Variable | Value on the dev server |
+|---|---|
+| `ORIGIN` | `https://fleet.simonmalm.com` |
+| `PORT` | `3000` |
+| `HOST` | `0.0.0.0` |
+| `FLEET_GRPC_URL` | `http://fleet-server:7070` |
+| `FLEET_WEB_URL` | `http://fleet-server:7070`, used by the proxy for paths not yet ported |
+| `PROTOCOL_HEADER` | `x-forwarded-proto` |
+| `ADDRESS_HEADER` | `x-forwarded-for` |
+| `XFF_DEPTH` | `1` |
+
+`fleet-ui` holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
+
+### Path split on `fleet.simonmalm.com`
+
+Matches go most specific first. Everything reaches the same public host, so cookies, the WebAuthn origin and the rp_id do not change.
+
+| Match | Backend | Who calls it |
+|---|---|---|
+| GRPCRoute, service prefix `fleet.v1.` (HTTP path prefix `/fleet.v1.`) | `fleet-server:7070`, h2c | Fleet CLI, fleetd, Box agents, `fleet-ui` server side |
+| HTTPRoute, path prefix `/passkey/` | `fleet-server:7070` | browser WebAuthn ceremonies (setup, enroll, login, add) |
+| HTTPRoute, exact `/static/passkey.js` | `fleet-server:7070` | browser, until the passkey script moves into `fleet-ui` |
+| HTTPRoute, path prefix `/` | `fleet-ui:3000` | browser: every page, form action and asset |
+
+`fleet-ui` proxies every unported Topcoat page to `FLEET_WEB_URL`, passing `Set-Cookie` through unchanged. The route table above does not change as pages are ported. The `/passkey/` and `/static/passkey.js` rows go away when the passkey flow moves into `fleet-ui`. The device code flow is a gRPC call and needs no HTTP route.
+
+Gateway requirements: the gRPC backend speaks h2c (`appProtocol: kubernetes.io/h2c` on the `fleet-server` Service port), request timeouts on the GRPCRoute admit server streams of at least the server's maximum wait, and the Gateway passes `Set-Cookie` and `Cookie` headers unchanged on both routes.
+
+### WebAuthn
+
+`rp_id` stays `fleet.simonmalm.com` and the origin stays `https://fleet.simonmalm.com`. Both are set on `fleet-server` through `FLEET_WEB_RP_ID` and `FLEET_WEB_ORIGIN`. The ceremony endpoints stay in Rust, so existing passkeys keep working without re-enrolment.
+
+### Cutover and rollback
+
+Before cutover, run a CLI gRPC call against the dev server (`fleet jobs list` through `mise run fleet`) and record that it passes. Apply the routes. Repeat the call. If it fails, roll back first, then diagnose.
+
+Rollback: point the `/` HTTPRoute rule back at `fleet-server:7070` and remove the `/passkey/` and `/static/passkey.js` rules. `fleet-server` still serves every Topcoat page, so the web UI returns to its current state with no image change. The GRPCRoute stays as it is. The `fleet-ui` Deployment can stay running or scale to zero.
+
 ## Stopped wave C worktrees
 
 Read `ui-c1` to `ui-c4` and `ui-d1` for intent only. Under E, discard the render code and port the intent into Svelte components. Under D, merge after review.
