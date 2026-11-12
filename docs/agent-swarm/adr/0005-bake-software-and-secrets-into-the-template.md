@@ -1,5 +1,7 @@
 # Bake software and secrets into the template
 
+Status: Superseded in part by [ADR 0070](../../adr/0070-remove-tailscale.md): Tailscale in the baked contents, the Tailscale section, the peer-list verification and the OAuth secret.
+
 A Box must be ready to run a Job minutes after `tofu apply`, with Claude Code, the toolchain, pueue, Tailscale and credentials already in place. The provider cannot upload cloud-init snippets without ssh from Tofu to `pve`, and the Tofu token has no such access.
 
 ## Decision

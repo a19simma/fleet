@@ -4,7 +4,7 @@ Status: draft, plan only. Nothing here is built. Draft ADRs 0011-0016 are Propos
 
 v1 cut and recovery design added 2026-10-24 (see v1 cut). ADR status flip held.
 
-Network stance: the Fleet server is a hosted service reached over a VPN. Today that is the tailnet, possibly netbird later. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on Tailscale. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale stays in the repo only for ssh access to Boxes (ADR-0009) and template provisioning (ADR-0005, ADR-0006), which are separate from fleet traffic.
+Network stance: the Fleet server is a hosted service reached over a VPN. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on Tailscale. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the template and the Boxes (ADR-0070); ssh to a Box goes by LAN address.
 
 ## v1 cut
 
@@ -366,14 +366,14 @@ Projections update in the same transaction as the event insert. The change feed 
 
 | Command | Today (ADR-0009) | With the server |
 |---|---|---|
-| `fleet list` | Tailscale peer list (ADR-0009), then ssh per Box for tmux and pueue | One `ListFleet` call. Same line format: `box-N`, `box-N/<session>`, `box-N#<task id>`. Each line shows data age. Unreachable becomes `stale` or `lost` from heartbeat age |
+| `fleet list` | ssh poll per Box (ADR-0009), listing Boxes by LAN name for tmux and pueue | One `ListFleet` call. Same line format: `box-N`, `box-N/<session>`, `box-N#<task id>`. Each line shows data age. Unreachable becomes `stale` or `lost` from heartbeat age |
 | `fleet preview` | ssh `tmux capture-pane` or pueue log per cursor move | `GetPreview`: session status, prompt, last assistant message, last notification, task state, cost, result tail. Plus the best-effort transcript summary and session timeline. Live pane capture stays an explicit ssh action (`fleet preview --live`), and it is ssh access, not fleet traffic |
 | `fleet pick` | fzf over `sesh list` and `fleet list` | Unchanged except for the list source |
 | connect | `ssh -t box-N tmux new -A`, `pueue follow` | Unchanged. Attach is ssh access: it needs the Box up and the laptop able to ssh to it |
 | `fleet watch` | none | `Watch` stream of `FleetUpdate`. Prints transitions: a session going idle, a Job finishing with cost, a Box going stale |
 | `fleet drain box-N` | manual (ADR-0004) | `SetDrain`, then show readiness: pueue idle, queue empty, no unpushed commits, fleetd queue pending zero |
 
-The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no Tailscale call, identity lookup or MagicDNS assumption. The ssh fallback and attach are the only paths that touch Tailscale, as ssh access. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_TOKEN"`: reflection sits behind the same auth interceptor, so even listing services needs the token.
+The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no Tailscale call, identity lookup or MagicDNS assumption. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_TOKEN"`: reflection sits behind the same auth interceptor, so even listing services needs the token.
 
 ## Job queue seam
 
@@ -497,11 +497,11 @@ Unknowns left from Phase 0. Each is a short throwaway test, run before or during
 Numbering is stable. Decided on 2026-10-24 unless marked otherwise.
 
 1. **Where does the fleet server run?** Decided 2026-10-24.
-   - Answer: a hosted service reachable over a VPN. Today the tailnet, possibly netbird soon. Tailscale is not a hard dependency anywhere: no whois, no tailnet identity, no `tailscale` CLI calls, no MagicDNS-only assumption, no ACL tag as the auth mechanism.
+   - Answer: a hosted service reachable over a VPN. Tailscale is not a hard dependency anywhere: no whois, no tailnet identity, no `tailscale` CLI calls, no MagicDNS-only assumption, no ACL tag as the auth mechanism.
    - Server address: plain config, `FLEET_SERVER_URL` in `/etc/swarm/box.env`. Any routable network path. TLS optional by deployment.
    - Box identity in events: the Box's own hostname, machine-id and boot id, plus a configured box name. Never from the VPN.
    - VPN switch: a config change plus an ADR note.
-   - Tailscale still used by the repo, separate from fleet traffic: ssh access to Boxes and the picker's peer list (ADR-0009), and the first-boot join and OAuth key (ADR-0005, ADR-0006).
+   - Tailscale is removed from the template and the Boxes (ADR-0070). It was used for ssh access, the picker's peer list (ADR-0009) and the first-boot join (ADR-0005, ADR-0006).
    - Left to deployment, not decided here: the host platform of the server (paas Kubernetes, a VM or a VPS).
 
 2. **How does a Box authenticate to the server?** Decided 2026-10-24.

@@ -2,14 +2,14 @@
 
 ## Bounded Context
 
-Remote Proxmox VMs that run Claude Code jobs, so a 20 minute job survives laptop sleep. The laptop drives the VMs over Tailscale ssh and collects results from git remotes.
+Remote Proxmox VMs that run Claude Code jobs, so a 20 minute job survives laptop sleep. The laptop drives the VMs over ssh on the LAN and collects results from git remotes.
 
 ---
 
 ## Terms
 
 ### Box
-An agent VM on `pve`. Named `box-N`, VM ID `200+N`. Boxes use DHCP and are reached by their Tailscale hostname `box-N`. Boxes are full clones of the Template. "Agent" and "runner" are not used: Box is the canonical term. "Worker" means the Claude Code process on a Box, not the Box (ADR-0007, ADR-0008).
+An agent VM on `pve`. Named `box-N`, VM ID `200+N`. Boxes use DHCP and are reached by LAN address or a name the laptop resolves (ADR-0070). Boxes 1 and 2 are full clones of the Template and Boxes 3 and up are linked clones (`thin_from` in `tofu/boxes/main.tf`). "Agent" and "runner" are not used: Box is the canonical term. "Worker" means the Claude Code process on a Box, not the Box (ADR-0007, ADR-0008).
 
 ### Template
 VM 199. A cloud-init Debian 13 image with software and credentials baked in, converted to a Proxmox template. Boxes clone it. The `tofu/boxes-template` root creates it as the Build VM and `scripts/template-build.nu` converts it (ADR-0001, ADR-0005).
@@ -21,7 +21,7 @@ Install software and credentials into the Template before conversion, so a Box n
 VM 199 while it is a normal started VM, at the static `192.168.1.89`, before `qm template 199` converts it.
 
 ### First-boot unit
-`swarm-firstboot`, a systemd unit that runs once per clone. It joins Tailscale with an ephemeral tagged key and does a best-effort dotfiles pull (ADR-0005, ADR-0008).
+`swarm-firstboot`, a systemd unit that runs once per clone. It does a best-effort dotfiles pull and writes the marker `/var/lib/swarm/firstboot.done` (ADR-0008, ADR-0070).
 
 ### SWARM_BOX
 Environment variable set to `1` on a Box. It lets a worker push its own `swarm/` branch (ADR-0007).
@@ -79,7 +79,7 @@ The OpenTofu variable in `tofu/boxes` that sets the number of Boxes. Default 1, 
 - Scale-down is manual and graceful (ADR-0004).
 - Results go to git remotes. State in `~/jobs` is lost with the VM.
 - Remote Control (Anthropic) is rejected.
-- The guest agent is not installed. Boxes run with `agent.enabled = false`, Proxmox shows no Box IP, and Boxes are found by Tailscale name (ADR-0010).
+- The guest agent is not installed. Boxes run with `agent.enabled = false`, Proxmox shows no Box IP, and Boxes are found by LAN address or name (ADR-0010, ADR-0070).
 - No OpenBao.
 - Software and secrets are baked into the Template. No cloud-init snippets, no provider ssh (ADR-0005).
 - Credentials rotate by rebuilding the Template and re-creating Boxes. Reminders: Claude token at 11 months, GitHub PAT at 80 days (ADR-0006).
@@ -115,7 +115,6 @@ Plain files, mode 600, in `~/.config/agent-swarm/`. Same pattern as paas's `~/.c
 | File | Credential | Baked into |
 |---|---|---|
 | `claude-token` | Claude Code token from `claude setup-token` | `/etc/swarm/secrets.env` |
-| `tailscale-key` | Tailscale OAuth client secret | `/etc/swarm/tailscale-key` |
 | `github-token` | GitHub fine-grained PAT | `gh` credential store |
 | `fleet-token` | Shared bearer token for fleetd to the Fleet server (ADR-0014, proposed) | `FLEET_TOKEN` in `/etc/swarm/secrets.env` |
 

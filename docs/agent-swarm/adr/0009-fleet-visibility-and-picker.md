@@ -1,5 +1,7 @@
 # Fleet visibility and picker
 
+Status: Superseded in part by [ADR 0070](../../adr/0070-remove-tailscale.md): the Tailscale peer listing and the tailnet-only picker.
+
 Jobs run on Boxes the laptop cannot see into. The laptop already has sesh as its session picker. The user wants one list of local sessions and Boxes, with a preview of what a Box is doing, without forking sesh and without Remote Control (rejected in CONTEXT.md).
 
 ## Decision
