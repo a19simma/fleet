@@ -78,6 +78,11 @@ systemd-sysusers
 systemd-tmpfiles --create
 install -d -m 0755 /etc/swarm /etc/fleetd
 
+if [ -e /etc/swarm/secrets.env ]; then
+  chown fleetd:fleetd /etc/swarm/secrets.env
+  chmod 0600 /etc/swarm/secrets.env
+fi
+
 if [ ! -e /etc/fleetd/config.toml ]; then
   printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n' > /etc/fleetd/config.toml
   chmod 0644 /etc/fleetd/config.toml
