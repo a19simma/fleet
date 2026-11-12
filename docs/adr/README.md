@@ -64,3 +64,4 @@ Each ADR has a "Decisions (2026-10-24)" section with the choices made when the d
 | [0069](0069-per-box-tokens.md) | Per-Box tokens | Accepted 2026-11-11, server side, CLI and web page built, amends 0014, 0023, 0033 and 0042 |
 | [0070](0070-web-ui-redesign.md) | Web UI redesign: light/dark themes, three-group nav, asset scripts | Accepted 2026-11-12, amends 0051 and 0062 (section 3) |
 | [0071](0071-boxes-page-visibility.md) | Boxes page visibility | Accepted 2026-11-12, amends 0069 (consequences), builds on 0015 and 0052 |
+| [0072](0072-web-ui-stack.md) | Web UI stack: replace Topcoat or finish it | Proposed 2026-11-12, awaiting decision, would supersede 0041 in part and amend 0042, 0051, 0062 and 0070 |
