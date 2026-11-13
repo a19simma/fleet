@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "s1-embed"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
