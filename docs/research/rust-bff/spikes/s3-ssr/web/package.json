@@ -1,0 +1,18 @@
+{
+  "name": "s3-ssr-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:client": "vite build",
+    "build:ssr": "vite build -c vite.ssr.config.js",
+    "build:leak": "SSR_ENTRY=leak vite build -c vite.ssr.config.js",
+    "build:dev": "NODE_ENV=development OUT=dist-dev npm run build:client && NODE_ENV=development OUT=dist-dev npm run build:ssr",
+    "build": "npm run build:client && npm run build:ssr && npm run build:leak"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "playwright": "^1.65.0",
+    "svelte": "^5.57.3",
+    "vite": "^8.3.8"
+  }
+}
