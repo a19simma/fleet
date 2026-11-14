@@ -2,14 +2,16 @@
 
 Scope: the lookup, header and CSP code in `src/lib.rs`. Each mutant changes one line (or one constant) on its own, runs the full `cargo test --no-fail-fast`, then restores the file with `git checkout`. A mutant counts as killed when any test fails. The mutation run was a throwaway script in scratch, not committed.
 
-Total mutants: 40. Killed first time: 38. Survivors: 2. Skipped or build errors: 0.
+Total mutants: 44. Killed first time: 42. Survivors: 2. Skipped or build errors: 0.
 
 Survivors and fixes:
 
 - `resolve:trim leading slash`: no test passed a path with a leading slash to `resolve`, because `serve` trims first. Added `resolve_ignores_leading_slash`.
 - `resolve:trailing-slash branch off`: the only trailing-slash test had just `a/index.html` in the file set, so skipping the branch changed nothing. Added `resolve_trailing_slash_skips_exact_and_html`, whose set also holds `a` and `a.html`.
 
-Both mutants were rerun after the new tests and are killed.
+The 4 `style-src-attr` mutants (last four rows) change `web/vite.config.js`, rebuild the web build, and run `cargo test --test lookup`. They are not in `src/lib.rs` because the header mirrors the meta policy SvelteKit writes from that file.
+
+Both survivors were rerun after the new tests and are killed.
 
 Out of scope: `src/stream.rs` and `src/ws.rs` were not mutated. The `ws` policy tests use one hostile-value table per header.
 
@@ -55,3 +57,7 @@ Out of scope: `src/stream.rs` and `src/ws.rs` were not mutated. The `ws` policy 
 | serve:csp insert | killed | csp_hash_matches_inline_script (+1) |
 | serve:resolve path | killed | extensionless_path_serves_html_file (+4) |
 | app:me route | killed | api_me_returns_json_name |
+| csp:style-src-attr directive removed | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
+| csp:style-src-attr adds unsafe-inline | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
+| csp:style-src-attr hash truncated | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
+| csp:style-src-attr unsafe-hashes dropped | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |

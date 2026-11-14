@@ -198,6 +198,19 @@ async fn html_csp_header_mirrors_meta_and_forbids_framing() {
     }
 }
 
+const ANNOUNCER_STYLE_DIRECTIVE: &str =
+    "style-src-attr 'unsafe-hashes' 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='";
+
+#[tokio::test]
+async fn html_csp_permits_announcer_style_hash_without_unsafe_inline() {
+    for path in ["/", "/me", "/stream", "/unknown"] {
+        let res = get(path).await;
+        let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
+        assert!(csp.contains(ANNOUNCER_STYLE_DIRECTIVE), "{path}: {csp}");
+        assert!(!csp.contains("unsafe-inline"), "{path}: {csp}");
+    }
+}
+
 #[tokio::test]
 async fn csp_hash_matches_inline_script() {
     for path in ["/", "/me", "/stream", "/unknown"] {

@@ -1,29 +1,23 @@
 # S4 results: prerendered SvelteKit shell, Connect stream, websocket
 
-Run: `npm test` in `tests/e2e` against the release binary, one run, 8 tests, 7 pass, 1 `todo` test fails on purpose (V5-strict). Driver output is one JSON line per V result (`tests/e2e/out/results.jsonl`, gitignored).
+Run: `npm test` in `tests/e2e` against the release binary, one run, 9 tests, 9 pass (V1 to V8 plus V5-strict). Driver output is one JSON line per V result (`tests/e2e/out/results.jsonl`, gitignored).
 
 ## V1 to V8
 
 | V | Result | Label | Evidence |
 | --- | --- | --- | --- |
 | V1 | JS-off context renders header `Fleet shell`, nav `Home`, `Me`, `Stream`. On `/me`, JS off shows `loading`; JS on shows `Ada`. | verified | Playwright `javaScriptEnabled: false`; positive control is the JS-on context. |
-| V2 | No hydration mismatch warning, no `pageerror`, no non-CSP console message on `/`, `/me`, `/stream`. Hydration happened: `/me` `#user` became `Ada`, `/stream` list gained items. The only console output is 2 CSP errors per page (was 4 before `style="display: contents"` left `app.html`), listed below. | verified for hydration; 2 CSP style errors per page remain (see V5) | Svelte production builds strip the mismatch warning, so no deliberate-mismatch control was run. |
+| V2 | Zero console messages of type error or warning, and no `pageerror`, on `/`, `/me`, `/stream` (console arrays empty). Hydration happened: `/me` `#user` became `Ada`, `/stream` list gained items. | verified | Svelte production builds strip the mismatch warning, so no deliberate-mismatch control was run. The earlier 2 CSP style errors per page are fixed, see V5 and the V2 history below. |
 | V3 | `/` 200 (index); `/me` 200, body equals `/me.html`; `/me.html` 200; `/no/such/route` 200, body equals `200.html`; `/missing.js` 404. | verified | Fallback differs from index and from `me` (control). |
 | V4 | `_app/immutable/entry/start.DnyD8izs.js`: `public, max-age=31536000, immutable`. `/`, `/me`, `/stream`, `/200.html`, `/no/such/route`: `no-cache`. HTML carries the meta policy plus `frame-ancestors 'none'`. `/api/me`: `no-store`. | verified | Asset and shell headers differ (control). |
-| V5 | No script, connect or other non-style violations on the three pages. Each page fires 2 `style-src-attr` violations (`blocked: inline`, was 4 before the `app.html` fix), both from `chunks/DHP-FPEF.js` line 1 with an empty sample. The remaining source is the `div#svelte-announcer` that SvelteKit 3.2.0 `root.svelte` renders after mount with a long inline `style` attribute (`position: absolute; left: 0; ...`). Strict zero still fails. | script and connect verified; strict zero FAILED | Controls: an injected inline script produced `script-src-elem` violations and did not run; a `default-src 'none'` header produced script violations and blocked hydration (`#user` stayed `loading`). Strict test `V5-strict` stays marked `todo`. |
+| V5 | Zero `securitypolicyviolation` events of any directive on `/`, `/me`, `/stream`, and zero console errors or warnings there (`V5-strict` passes, no longer `todo`). The CSP now carries `style-src-attr 'unsafe-hashes' 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='`, no `unsafe-inline`. The hash is the sha256 of the `div#svelte-announcer` style attribute read from the DOM: `position: absolute; left: 0; top: 0; clip: rect(0 0 0 0); clip-path: inset(50%); overflow: hidden; white-space: nowrap; width: 1px; height: 1px`. | verified | Controls: a different inline style attribute set by a page script (`color: rgb(255, 0, 0)`) fired `style-src-attr` violations and did not apply; an injected inline script produced `script-src-elem` violations and did not run; a `default-src 'none'` header produced script violations and blocked hydration (`#user` stayed `loading`). |
 | V6 | `/stream` page showed `heartbeat:1` to `heartbeat:4` at a 200 ms interval. In-browser `fetch` with `count: 3` got `tick`, `tick`, `tick`, `heartbeat`. | verified | Real `/stream` page via connect-web, plus a raw Connect frame parse in the page. |
 | V7 | Proxy idle timeout 3 s. Heartbeat 500 ms: alive at the 8 s limit, 15 frames, last frame at 7.5 s. Silent (heartbeat 10 s): reset at 3010 ms, 0 frames. Control: same silent server direct is still open at 5 s. | PROXY-SIMULATED, Envoy unverified | `tests/e2e/idle-proxy.mjs`. It models Envoy `stream_idle_timeout` as "no bytes either way". It is not Envoy. `tests/e2e/envoy.yaml` was written and not run. |
 | V8 | Raw handshakes: allowed origin with cookie 101; foreign origin with cookie 403; allowed origin without cookie 401; wrong cookie 401; no Origin 403. Browser: same-origin with cookie echoes `ping-8`; same-origin without cookie rejected; page at a foreign origin rejected. | verified | Raw status codes isolate the cause. The browser foreign-origin case sets a `Lax` cookie, which the browser may withhold cross-site, so only the raw 403 proves the origin check. |
 
-### V2 exact console output
+### V2 history
 
-Same message, once per hydrated page load, 2 times on each of `/`, `/me`, `/stream`, type `error`, hash `sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo=`:
-
-```
-Applying inline style violates the following Content Security Policy directive 'default-src 'self''. Either the 'unsafe-inline' keyword, a hash ('sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. Note also that 'style-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked.
-```
-
-Cause: the page sets no `style-src`, so `default-src 'self'` blocks inline style attributes. The `app.html` wrapper `<div style="display: contents">` was one source and is removed (`<div id="app">`). The other is the SvelteKit announcer: `node_modules/@sveltejs/kit/src/runtime/components/root.svelte` renders `div#svelte-announcer` with an inline `style` once mounted, and the app has no switch for it. Found by dumping `[style]` elements after hydration. Visible effect not measured. Fix candidate (not tried, needs a decision): `style-src-attr 'unsafe-hashes' 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='`, which is not `unsafe-inline`.
+Before the fix each hydrated page logged the same `error` twice (`Applying inline style violates the following Content Security Policy directive 'default-src 'self''`, hash `sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo=`). Two sources: the `app.html` wrapper `<div style="display: contents">` (removed, `<div id="app">` now) and the SvelteKit `div#svelte-announcer`, which `node_modules/@sveltejs/kit/src/runtime/components/root.svelte` renders after mount with an inline `style`. The fix is the `style-src-attr` directive above. It is set in the `csp.directives` of `web/vite.config.js`, which SvelteKit 3.2.0 accepts. SvelteKit writes it into the page `<meta>` policy and the server header mirrors the meta policy, so both agree and neither permits `unsafe-inline`. Test: `html_csp_permits_announcer_style_hash_without_unsafe_inline` in `tests/lookup.rs`.
 
 ### V7 cut timings
 
@@ -52,7 +46,7 @@ The release binary rebuilt for this run is 4,986,736 B (same size); that rebuild
 
 ## Mutation summary
 
-40 mutants of the lookup, header and CSP code in `src/lib.rs`. 38 killed first time, 2 survivors (`resolve:trim leading slash`, `resolve:trailing-slash branch off`), both fixed with new tests and then killed. Detail in `MUTATION.md`. `stream.rs` and `ws.rs` were not mutated.
+44 mutants: 40 of the lookup, header and CSP code in `src/lib.rs` and 4 of the `style-src-attr` line in `web/vite.config.js`. 42 killed first time, 2 survivors (`resolve:trim leading slash`, `resolve:trailing-slash branch off`), both fixed with new tests and then killed. Detail in `MUTATION.md`. The 4 `style-src-attr` mutants were all killed on first run. `stream.rs` and `ws.rs` were not mutated.
 
 ## Wrong or unconfirmed claims in researcher findings
 
@@ -67,7 +61,7 @@ Confirmed from the real build in `web/build`:
 
 Wrong or incomplete:
 
-- The researcher's hash-CSP claim missed that `default-src 'self'` without `style-src` blocks the inline `style` attributes SvelteKit and Svelte emit. The SvelteKit default `app.html` wrapper div style attribute is blocked by hash CSP: hashes do not cover style attributes. Removing it cut the violations from 4 to 2 per page. The SvelteKit announcer div style attribute still fires 2 `style-src-attr` violations per page (V2, V5).
+- The researcher's hash-CSP claim missed that `default-src 'self'` without `style-src` blocks the inline `style` attributes SvelteKit and Svelte emit. The SvelteKit default `app.html` wrapper div style attribute is blocked by hash CSP: hashes do not cover style attributes. Removing it cut the violations from 4 to 2 per page. The SvelteKit announcer div style attribute still fired 2 `style-src-attr` violations per page until the `style-src-attr` hash directive was added; both pages now report zero (V2, V5).
 - Playwright version: the findings said 1.65.0. `npm view playwright version` returned 1.65.1, which is the pinned version.
 
 Unconfirmed:

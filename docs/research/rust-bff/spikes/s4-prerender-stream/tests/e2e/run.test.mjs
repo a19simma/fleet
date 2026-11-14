@@ -202,7 +202,7 @@ test('V1 JS-disabled context sees the prerendered shell', async () => {
   record('V1', 'verified', { header, links, userJsOff: userOff, userJsOn: userOn });
 });
 
-test('V2 hydration emits no console warning, error or pageerror', async () => {
+test('V2 hydration emits no console message of any type, no pageerror', async () => {
   const report = {};
   for (const route of ['/', '/me', '/stream']) {
     const { context, page } = await newPage();
@@ -222,13 +222,13 @@ test('V2 hydration emits no console warning, error or pageerror', async () => {
     await context.close();
     report[route] = { console: console_, pageErrors };
     assert.deepEqual(
-      console_.filter((m) => ['warning', 'error'].includes(m.type) && !isCspMessage(m.text)),
+      console_.filter((m) => ['warning', 'error'].includes(m.type)),
       [],
-      `${route} non-CSP console warnings or errors`,
+      `${route} console warnings or errors`,
     );
     assert.deepEqual(pageErrors, [], `${route} pageerrors`);
   }
-  record('V2', 'verified for hydration; 2 CSP style errors per page remain from the SvelteKit announcer, see V5', { hydrationEvidence: '/me #user became Ada, /stream list gained items', report });
+  record('V2', 'verified: zero console errors or warnings on /, /me, /stream', { hydrationEvidence: '/me #user became Ada, /stream list gained items', report });
 });
 
 test('V3 lookup order over HTTP', async () => {
@@ -292,9 +292,9 @@ test('V4 cache headers', async () => {
   record('V4', 'verified', { asset, assetHeaders, pages, apiMe });
 });
 
-const strictViolations = {};
+const strict = {};
 
-test('V5 hash CSP: no script or connect violations, positive controls produce one', async () => {
+test('V5 hash CSP: no violations, positive controls produce one', async () => {
   const tracker = () => {
     window.__violations = [];
     window.addEventListener(
@@ -324,7 +324,7 @@ test('V5 hash CSP: no script or connect violations, positive controls produce on
     const cspConsole = messages.filter((m) => isCspMessage(m.text));
     clean[route] = { totalViolations: violations.length, otherViolations, styleViolations, cspConsoleCount: cspConsole.length };
     assert.deepEqual(otherViolations, [], `${route} non-style violations`);
-    strictViolations[route] = violations.length;
+    strict[route] = { violations: violations.length, badConsole: messages.filter((m) => ['error', 'warning'].includes(m.type)) };
   }
 
   const inject = await newPage();
@@ -341,6 +341,29 @@ test('V5 hash CSP: no script or connect violations, positive controls produce on
   await inject.context.close();
   assert.ok(injected.v.length >= 1, 'control: injected inline script must violate');
   assert.equal(injected.ran, false, 'control: injected script must not run');
+
+  const attr = await newPage();
+  await attr.page.addInitScript(tracker);
+  await attr.page.goto(`${main.origin}/me`);
+  await attr.page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
+  const before = await attr.page.evaluate(() => window.__violations.length);
+  await attr.page.evaluate(() => {
+    const el = document.createElement('div');
+    el.id = 'probe-style';
+    el.textContent = 'x';
+    el.setAttribute('style', 'color: rgb(255, 0, 0)');
+    document.body.appendChild(el);
+  });
+  await sleep(300);
+  const attrResult = await attr.page.evaluate(() => ({
+    v: window.__violations,
+    color: getComputedStyle(document.querySelector('#probe-style')).color,
+  }));
+  await attr.context.close();
+  assert.equal(before, 0, 'precondition: hydrated page has no violations yet');
+  assert.ok(attrResult.v.length >= 1, 'control: a different inline style attribute must violate');
+  assert.ok(attrResult.v.every((v) => v.directive === 'style-src-attr'), 'control: violation is style-src-attr');
+  assert.notEqual(attrResult.color, 'rgb(255, 0, 0)', 'control: the different inline style must not apply');
 
   const wrong = await newPage();
   await wrong.page.addInitScript(tracker);
@@ -361,15 +384,21 @@ test('V5 hash CSP: no script or connect violations, positive controls produce on
   assert.ok(wrongResult.v.length >= 1, 'control: wrong policy must violate');
   assert.equal(wrongResult.user, 'loading', 'control: wrong policy blocks hydration');
 
-  record('V5', 'script and connect verified; 2 style-src-attr violations per page from the SvelteKit announcer (strict zero FAILED)', {
+  record('V5', 'verified: zero violations on /, /me, /stream; controls violate', {
     clean,
+    controlOtherStyleAttribute: attrResult,
     controlInjectedInline: injected,
     controlWrongPolicy: wrongResult,
   });
 });
 
-test('V5-strict zero securitypolicyviolation events of any directive', { todo: 'SvelteKit 3.2.0 root.svelte renders div#svelte-announcer with a style attribute after mount' }, () => {
-  assert.deepEqual(strictViolations, { '/': 0, '/me': 0, '/stream': 0 });
+test('V5-strict zero securitypolicyviolation events and zero console errors or warnings', () => {
+  assert.deepEqual(Object.keys(strict), ['/', '/me', '/stream'], 'precondition: V5 measured every route');
+  for (const [route, result] of Object.entries(strict)) {
+    assert.equal(result.violations, 0, `${route} violations`);
+    assert.deepEqual(result.badConsole, [], `${route} console errors or warnings`);
+  }
+  record('V5-strict', 'verified', { strict });
 });
 
 test('V6 browser receives Connect stream with heartbeats', async () => {
