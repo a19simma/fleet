@@ -4,6 +4,7 @@
 //! `--heartbeat-ms <n>` (default 30000), `--ws-origin <origin>`
 //! (repeatable, default the local origins on the port) and `--ws-session <value>`
 //! (default `dev-session`, a spike-only placeholder).
+//! The listener binds `0.0.0.0` so a container port mapping reaches it.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -62,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let service = StreamService::new(args.heartbeat)?;
     let policy = WsPolicy::new(args.origins, args.session)?;
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
     axum::serve(listener, s4_prerender_stream::app(service, policy)).await?;
     Ok(())
 }
