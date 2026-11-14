@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package s4.v1;
+
+message WatchRequest {
+  uint32 count = 1;
+}
+
+message WatchResponse {
+  string kind = 1;
+  uint64 seq = 2;
+}
+
+service StreamService {
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+}
