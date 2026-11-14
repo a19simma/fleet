@@ -11,7 +11,10 @@ use rust_embed::Embed;
 mod stream;
 mod ws;
 
-pub use stream::{InvalidHeartbeat, StreamService};
+pub use stream::{
+    InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
+    effective_duration, effective_heartbeat,
+};
 pub use ws::{InvalidPolicy, WsPolicy};
 
 /// Generated Connect and message types for `s4.v1`.

@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file stream.proto.
  */
 export const file_stream: GenFile = /*@__PURE__*/
-  fileDesc("CgxzdHJlYW0ucHJvdG8SBXM0LnYxIh0KDFdhdGNoUmVxdWVzdBINCgVjb3VudBgBIAEoDSIqCg1XYXRjaFJlc3BvbnNlEgwKBGtpbmQYASABKAkSCwoDc2VxGAIgASgEMkUKDVN0cmVhbVNlcnZpY2USNAoFV2F0Y2gSEy5zNC52MS5XYXRjaFJlcXVlc3QaFC5zNC52MS5XYXRjaFJlc3BvbnNlMAFiBnByb3RvMw");
+  fileDesc("CgxzdHJlYW0ucHJvdG8SBXM0LnYxIkgKDFdhdGNoUmVxdWVzdBINCgVjb3VudBgBIAEoDRIUCgxoZWFydGJlYXRfbXMYAiABKA0SEwoLZHVyYXRpb25fbXMYAyABKA0iKgoNV2F0Y2hSZXNwb25zZRIMCgRraW5kGAEgASgJEgsKA3NlcRgCIAEoBDJFCg1TdHJlYW1TZXJ2aWNlEjQKBVdhdGNoEhMuczQudjEuV2F0Y2hSZXF1ZXN0GhQuczQudjEuV2F0Y2hSZXNwb25zZTABYgZwcm90bzM");
 
 /**
  * @generated from message s4.v1.WatchRequest
@@ -20,6 +20,16 @@ export type WatchRequest = Message<"s4.v1.WatchRequest"> & {
    * @generated from field: uint32 count = 1;
    */
   count: number;
+
+  /**
+   * @generated from field: uint32 heartbeat_ms = 2;
+   */
+  heartbeatMs: number;
+
+  /**
+   * @generated from field: uint32 duration_ms = 3;
+   */
+  durationMs: number;
 };
 
 /**

@@ -19,6 +19,10 @@ Run: `npm test` in `tests/e2e` against the release binary, one run, 9 tests, 9 p
 
 Before the fix each hydrated page logged the same `error` twice (`Applying inline style violates the following Content Security Policy directive 'default-src 'self''`, hash `sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo=`). Two sources: the `app.html` wrapper `<div style="display: contents">` (removed, `<div id="app">` now) and the SvelteKit `div#svelte-announcer`, which `node_modules/@sveltejs/kit/src/runtime/components/root.svelte` renders after mount with an inline `style`. The fix is the `style-src-attr` directive above. It is set in the `csp.directives` of `web/vite.config.js`, which SvelteKit 3.2.0 accepts. SvelteKit writes it into the page `<meta>` policy and the server header mirrors the meta policy, so both agree and neither permits `unsafe-inline`. Test: `html_csp_permits_announcer_style_hash_without_unsafe_inline` in `tests/lookup.rs`.
 
+### Request-driven stream parameters
+
+`WatchRequest` carries `heartbeat_ms` (field 2) and `duration_ms` (field 3). `heartbeat_ms` 0 keeps the constructor default, other values are clamped to 10 ms to 60000 ms (`MIN_HEARTBEAT`, `MAX_HEARTBEAT`). `duration_ms` 0 is unbounded until the client disconnects; other values end the stream cleanly (no error trailer, end of stream) after that many ms, capped at 1 hour (`MAX_DURATION`). A duration shorter than the heartbeat interval ends the stream at the duration without sending a heartbeat. The server binary takes `--port <n>` (default 3000) and reads no environment variables. Tests: `tests/stream.rs` (wire: override, clean end, end before a long heartbeat, zero values; pure: clamp tables), `src/stream.rs` (`plan_wait` tie case), `src/main.rs` (`--port`). The `/ws` route is unchanged. Not exercised in a browser: the `/stream` page still sends `count: 0` only.
+
 ### V7 cut timings
 
 | Case | Outcome | Time |
@@ -46,7 +50,7 @@ The release binary rebuilt for this run is 4,986,736 B (same size); that rebuild
 
 ## Mutation summary
 
-44 mutants: 40 of the lookup, header and CSP code in `src/lib.rs` and 4 of the `style-src-attr` line in `web/vite.config.js`. 42 killed first time, 2 survivors (`resolve:trim leading slash`, `resolve:trailing-slash branch off`), both fixed with new tests and then killed. Detail in `MUTATION.md`. The 4 `style-src-attr` mutants were all killed on first run. `stream.rs` and `ws.rs` were not mutated.
+44 mutants: 40 of the lookup, header and CSP code in `src/lib.rs` and 4 of the `style-src-attr` line in `web/vite.config.js`. 42 killed first time, 2 survivors (`resolve:trim leading slash`, `resolve:trailing-slash branch off`), both fixed with new tests and then killed. Detail in `MUTATION.md`. The 4 `style-src-attr` mutants were all killed on first run. The stream and `--port` changes were mutated line by line in `MUTATION.md`. `stream.rs` and `ws.rs` were not mutated.
 
 ## Wrong or unconfirmed claims in researcher findings
 

@@ -80,8 +80,8 @@ async function spawnServer(heartbeatMs) {
   const origin = `http://127.0.0.1:${port}`;
   const child = spawn(
     BINARY,
-    ['--heartbeat-ms', String(heartbeatMs), '--ws-origin', origin, '--ws-session', SESSION],
-    { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' },
+    ['--port', String(port), '--heartbeat-ms', String(heartbeatMs), '--ws-origin', origin, '--ws-session', SESSION],
+    { stdio: 'ignore' },
   );
   children.add(child);
   const deadline = Date.now() + READY_DEADLINE_MS;

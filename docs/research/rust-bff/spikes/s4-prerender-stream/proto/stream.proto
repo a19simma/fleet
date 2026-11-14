@@ -4,6 +4,8 @@ package s4.v1;
 
 message WatchRequest {
   uint32 count = 1;
+  uint32 heartbeat_ms = 2;
+  uint32 duration_ms = 3;
 }
 
 message WatchResponse {

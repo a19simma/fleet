@@ -12,6 +12,35 @@ use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, Servic
 
 use crate::proto::s4::v1::{StreamService as Handler, WatchRequest, WatchResponse};
 
+/// Smallest heartbeat interval a request can ask for.
+pub const MIN_HEARTBEAT: Duration = Duration::from_millis(10);
+/// Largest heartbeat interval a request can ask for.
+pub const MAX_HEARTBEAT: Duration = Duration::from_millis(60_000);
+/// Longest stream duration a request can ask for.
+pub const MAX_DURATION: Duration = Duration::from_millis(3_600_000);
+
+/// Heartbeat interval for a request.
+///
+/// `0` keeps `default`. Any other value is clamped to
+/// [`MIN_HEARTBEAT`]..=[`MAX_HEARTBEAT`].
+pub fn effective_heartbeat(requested_ms: u32, default: Duration) -> Duration {
+    if requested_ms == 0 {
+        return default;
+    }
+    Duration::from_millis(u64::from(requested_ms)).clamp(MIN_HEARTBEAT, MAX_HEARTBEAT)
+}
+
+/// Stream duration for a request.
+///
+/// `0` is `None`, unbounded until the client disconnects. Any other value is
+/// capped at [`MAX_DURATION`].
+pub fn effective_duration(requested_ms: u32) -> Option<Duration> {
+    if requested_ms == 0 {
+        return None;
+    }
+    Some(Duration::from_millis(u64::from(requested_ms)).min(MAX_DURATION))
+}
+
 /// The heartbeat interval was zero.
 #[derive(Debug)]
 pub struct InvalidHeartbeat;
@@ -24,7 +53,8 @@ impl std::fmt::Display for InvalidHeartbeat {
 
 impl std::error::Error for InvalidHeartbeat {}
 
-/// Streams `tick` and `heartbeat` messages until the client disconnects.
+/// Streams `tick` and `heartbeat` messages until the client disconnects or the
+/// requested duration passes.
 pub struct StreamService {
     heartbeat: Duration,
     active: Arc<AtomicUsize>,
@@ -50,6 +80,25 @@ struct Cursor {
     ticks_left: u32,
     seq: u64,
     heartbeat: Duration,
+    deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Heartbeat,
+    End,
+}
+
+fn plan_wait(
+    now: tokio::time::Instant,
+    heartbeat: Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> (tokio::time::Instant, Step) {
+    let wake = now + heartbeat;
+    match deadline {
+        Some(deadline) if deadline <= wake => (deadline, Step::End),
+        _ => (wake, Step::Heartbeat),
+    }
 }
 
 async fn next_message(
@@ -59,7 +108,15 @@ async fn next_message(
         cursor.ticks_left -= 1;
         "tick"
     } else {
-        tokio::time::sleep(cursor.heartbeat).await;
+        let (wake, step) = plan_wait(
+            tokio::time::Instant::now(),
+            cursor.heartbeat,
+            cursor.deadline,
+        );
+        tokio::time::sleep_until(wake).await;
+        if step == Step::End {
+            return None;
+        }
         "heartbeat"
     };
     cursor.seq += 1;
@@ -75,8 +132,10 @@ impl StreamService {
     /// Create a service that heartbeats every `heartbeat`.
     ///
     /// Each `Watch` call sends `count` `tick` messages at once, then one
-    /// `heartbeat` per interval until the client disconnects. `seq` counts
-    /// every message on the stream from 1.
+    /// `heartbeat` per interval until the client disconnects. A request can
+    /// override the interval with `heartbeat_ms` and end the stream cleanly
+    /// after `duration_ms`; see [`effective_heartbeat`] and
+    /// [`effective_duration`]. `seq` counts every message on the stream from 1.
     pub fn new(heartbeat: Duration) -> Result<Self, InvalidHeartbeat> {
         if heartbeat.is_zero() {
             return Err(InvalidHeartbeat);
@@ -104,10 +163,32 @@ impl Handler for StreamService {
             _open: OpenGuard::open(&self.active),
             ticks_left: request.view().count,
             seq: 0,
-            heartbeat: self.heartbeat,
+            heartbeat: effective_heartbeat(request.view().heartbeat_ms, self.heartbeat),
+            deadline: effective_duration(request.view().duration_ms)
+                .map(|d| tokio::time::Instant::now() + d),
         };
         let messages: ServiceStream<WatchResponse> =
             Box::pin(futures::stream::unfold(cursor, next_message));
         Response::ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_ends_at_the_deadline_when_it_comes_first_or_ties() {
+        let now = tokio::time::Instant::now();
+        let hb = Duration::from_millis(100);
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(plan_wait(now, hb, None), (at(100), Step::Heartbeat));
+        assert_eq!(
+            plan_wait(now, hb, Some(at(101))),
+            (at(100), Step::Heartbeat)
+        );
+        assert_eq!(plan_wait(now, hb, Some(at(100))), (at(100), Step::End));
+        assert_eq!(plan_wait(now, hb, Some(at(99))), (at(99), Step::End));
+        assert_eq!(plan_wait(now, hb, Some(at(0))), (at(0), Step::End));
     }
 }

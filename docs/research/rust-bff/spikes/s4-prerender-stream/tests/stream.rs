@@ -10,7 +10,8 @@ use std::{
 
 use connectrpc::client::{ClientConfig, HttpClient};
 use s4_prerender_stream::{
-    StreamService, WsPolicy,
+    MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService, WsPolicy, effective_duration,
+    effective_heartbeat,
     proto::s4::v1::{StreamServiceClient, WatchRequest},
 };
 use tokio::{
@@ -149,6 +150,140 @@ async fn stream_ends_when_client_disconnects() {
         wait_for(&live.active, 0).await,
         "stream dropped after disconnect"
     );
+}
+
+#[tokio::test]
+async fn heartbeat_ms_overrides_the_constructor_interval() {
+    let live = start(Duration::from_secs(3600)).await;
+    let mut stream = client(&live)
+        .watch(WatchRequest {
+            heartbeat_ms: 30,
+            ..Default::default()
+        })
+        .await
+        .expect("open");
+    for want in 1..=3 {
+        let msg = timeout(WAIT, stream.message())
+            .await
+            .expect("override interval honoured")
+            .expect("ok")
+            .expect("message");
+        assert_eq!((msg.kind(), msg.seq()), ("heartbeat", want));
+    }
+}
+
+#[tokio::test]
+async fn duration_ms_ends_the_stream_cleanly() {
+    let live = start(Duration::from_millis(30)).await;
+    let mut stream = client(&live)
+        .watch(WatchRequest {
+            duration_ms: 200,
+            ..Default::default()
+        })
+        .await
+        .expect("open");
+    let mut seen = 0;
+    let end = timeout(WAIT, async {
+        loop {
+            match stream.message().await.expect("no error before the end") {
+                Some(_) => seen += 1,
+                None => return,
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "stream ended within the wait");
+    assert!(seen >= 1, "heartbeats arrived before the end: {seen}");
+    assert!(stream.error().is_none(), "clean end, no error trailer");
+    assert!(wait_for(&live.active, 0).await, "stream released");
+}
+
+#[tokio::test]
+async fn duration_ends_the_stream_even_when_the_heartbeat_is_longer() {
+    let live = start(Duration::from_secs(3600)).await;
+    let mut stream = client(&live)
+        .watch(WatchRequest {
+            count: 1,
+            duration_ms: 600,
+            ..Default::default()
+        })
+        .await
+        .expect("open");
+    let first = timeout(WAIT, stream.message())
+        .await
+        .expect("tick")
+        .expect("ok")
+        .expect("message");
+    assert_eq!(first.kind(), "tick");
+    let started = tokio::time::Instant::now();
+    let end = timeout(WAIT, stream.message())
+        .await
+        .expect("ends at the duration, not at the heartbeat")
+        .expect("ok");
+    assert!(end.is_none());
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "ended early: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn zero_heartbeat_and_duration_keep_the_old_behaviour() {
+    let live = start(Duration::from_millis(30)).await;
+    let mut stream = client(&live)
+        .watch(WatchRequest {
+            count: 1,
+            heartbeat_ms: 0,
+            duration_ms: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("open");
+    let mut kinds = Vec::new();
+    for _ in 0..6 {
+        let msg = timeout(WAIT, stream.message())
+            .await
+            .expect("no timeout")
+            .expect("ok")
+            .expect("stream stays open");
+        kinds.push(msg.kind().to_owned());
+    }
+    assert_eq!(kinds[0], "tick");
+    assert!(kinds[1..].iter().all(|k| k == "heartbeat"));
+}
+
+#[test]
+fn heartbeat_request_is_clamped_to_the_range() {
+    let default = Duration::from_secs(30);
+    assert_eq!(effective_heartbeat(0, default), default);
+    assert_eq!(effective_heartbeat(1, default), MIN_HEARTBEAT);
+    assert_eq!(effective_heartbeat(9, default), MIN_HEARTBEAT);
+    assert_eq!(effective_heartbeat(10, default), Duration::from_millis(10));
+    assert_eq!(effective_heartbeat(11, default), Duration::from_millis(11));
+    assert_eq!(effective_heartbeat(60_000, default), MAX_HEARTBEAT);
+    assert_eq!(
+        effective_heartbeat(59_999, default),
+        Duration::from_millis(59_999)
+    );
+    assert_eq!(effective_heartbeat(60_001, default), MAX_HEARTBEAT);
+    assert_eq!(effective_heartbeat(u32::MAX, default), MAX_HEARTBEAT);
+    assert_eq!(MIN_HEARTBEAT, Duration::from_millis(10));
+    assert_eq!(MAX_HEARTBEAT, Duration::from_millis(60_000));
+}
+
+#[test]
+fn duration_request_is_clamped_to_the_cap() {
+    assert_eq!(effective_duration(0), None);
+    assert_eq!(effective_duration(1), Some(Duration::from_millis(1)));
+    assert_eq!(
+        effective_duration(3_599_999),
+        Some(Duration::from_millis(3_599_999))
+    );
+    assert_eq!(effective_duration(3_600_000), Some(MAX_DURATION));
+    assert_eq!(effective_duration(3_600_001), Some(MAX_DURATION));
+    assert_eq!(effective_duration(u32::MAX), Some(MAX_DURATION));
+    assert_eq!(MAX_DURATION, Duration::from_secs(3600));
 }
 
 #[tokio::test]
