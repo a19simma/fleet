@@ -1,0 +1,57 @@
+# Mutation results
+
+Scope: the lookup, header and CSP code in `src/lib.rs`. Each mutant changes one line (or one constant) on its own, runs the full `cargo test --no-fail-fast`, then restores the file with `git checkout`. A mutant counts as killed when any test fails. The mutation run was a throwaway script in scratch, not committed.
+
+Total mutants: 40. Killed first time: 38. Survivors: 2. Skipped or build errors: 0.
+
+Survivors and fixes:
+
+- `resolve:trim leading slash`: no test passed a path with a leading slash to `resolve`, because `serve` trims first. Added `resolve_ignores_leading_slash`.
+- `resolve:trailing-slash branch off`: the only trailing-slash test had just `a/index.html` in the file set, so skipping the branch changed nothing. Added `resolve_trailing_slash_skips_exact_and_html`, whose set also holds `a` and `a.html`.
+
+Both mutants were rerun after the new tests and are killed.
+
+Out of scope: `src/stream.rs` and `src/ws.rs` were not mutated. The `ws` policy tests use one hostile-value table per header.
+
+| Mutant | Result | First killing test |
+| --- | --- | --- |
+| resolve:trim leading slash | survived, then killed after new test | resolve_ignores_leading_slash |
+| resolve:trim trailing slash | killed | resolve_trailing_slash_uses_directory_index |
+| resolve:empty check negated | killed | immutable_asset_is_cached_forever (+9) |
+| resolve:empty path candidate dropped | killed | resolve_empty_path_is_index (+1) |
+| resolve:trailing-slash branch off | survived, then killed after new test | resolve_trailing_slash_skips_exact_and_html |
+| resolve:trailing-slash candidate | killed | resolve_trailing_slash_uses_directory_index |
+| resolve:exact candidate dropped | killed | extensionless_path_serves_html_file (+5) |
+| resolve:.html candidate typo | killed | extensionless_path_serves_html_file (+1) |
+| resolve:index candidate dropped | killed | resolve_uses_directory_index |
+| resolve:find negated | killed | csp_hash_matches_inline_script (+16) |
+| resolve:extension check negated | killed | csp_hash_matches_inline_script (+7) |
+| resolve:fallback exists check dropped | killed | resolve_without_fallback_file_is_not_found |
+| resolve:fallback check or | killed | missing_file_with_extension_is_404 (+3) |
+| has_extension:contains negated | killed | csp_hash_matches_inline_script (+7) |
+| has_extension:first segment | killed | missing_file_with_extension_is_404 (+3) |
+| const FALLBACK | killed | resolve_dot_in_directory_name_still_falls_back (+2) |
+| const INDEX | killed | resolve_empty_path_is_index (+3) |
+| const IMMUTABLE value | killed | immutable_asset_is_cached_forever |
+| const IMMUTABLE max-age | killed | immutable_asset_is_cached_forever |
+| const NO_CACHE value | killed | html_extension_path_serves_file (+3) |
+| const IMMUTABLE_PREFIX widened | killed | non_immutable_app_file_is_no_cache |
+| const IMMUTABLE_PREFIX narrowed | killed | immutable_asset_is_cached_forever |
+| const API_PREFIX | killed | unknown_api_path_is_404_not_fallback |
+| csp:marker | killed | csp_for_extracts_meta_policy (+2) |
+| csp:skip marker | killed | csp_for_extracts_meta_policy (+3) |
+| csp:end quote | killed | csp_for_extracts_meta_policy (+2) |
+| csp:default policy | killed | csp_for_unterminated_meta_is_locked_down (+1) |
+| csp:frame-ancestors value | killed | csp_for_extracts_meta_policy (+3) |
+| csp:separator | killed | csp_for_extracts_meta_policy (+2) |
+| csp:fallback chain | killed | csp_for_unterminated_meta_is_locked_down (+1) |
+| me:cache header | killed | api_me_returns_json_name |
+| me:name | killed | api_me_returns_json_name |
+| serve:api guard off | killed | unknown_api_path_is_404_not_fallback |
+| serve:immutable negated | killed | html_extension_path_serves_file (+4) |
+| serve:csp html-only negated | killed | csp_hash_matches_inline_script (+1) |
+| serve:cache header insert | killed | html_extension_path_serves_file (+4) |
+| serve:content-type insert | killed | html_extension_path_serves_file (+2) |
+| serve:csp insert | killed | csp_hash_matches_inline_script (+1) |
+| serve:resolve path | killed | extensionless_path_serves_html_file (+4) |
+| app:me route | killed | api_me_returns_json_name |

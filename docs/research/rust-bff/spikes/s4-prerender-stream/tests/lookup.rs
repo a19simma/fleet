@@ -74,6 +74,18 @@ fn resolve_trailing_slash_uses_directory_index() {
 }
 
 #[test]
+fn resolve_ignores_leading_slash() {
+    let found = resolve("/a", set(&["a.html"]));
+    assert_eq!(found, Resolution::File("a.html".to_owned()));
+}
+
+#[test]
+fn resolve_trailing_slash_skips_exact_and_html() {
+    let found = resolve("a/", set(&["a", "a.html", "a/index.html"]));
+    assert_eq!(found, Resolution::File("a/index.html".to_owned()));
+}
+
+#[test]
 fn resolve_empty_path_is_index() {
     let found = resolve("", set(&["index.html"]));
     assert_eq!(found, Resolution::File("index.html".to_owned()));
