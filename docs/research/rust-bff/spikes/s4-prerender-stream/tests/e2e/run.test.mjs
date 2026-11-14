@@ -228,7 +228,7 @@ test('V2 hydration emits no console warning, error or pageerror', async () => {
     );
     assert.deepEqual(pageErrors, [], `${route} pageerrors`);
   }
-  record('V2', 'verified (hydration clean; CSP style errors recorded separately, see V5)', { hydrationEvidence: '/me #user became Ada, /stream list gained items', report });
+  record('V2', 'verified for hydration; 2 CSP style errors per page remain from the SvelteKit announcer, see V5', { hydrationEvidence: '/me #user became Ada, /stream list gained items', report });
 });
 
 test('V3 lookup order over HTTP', async () => {
@@ -299,7 +299,7 @@ test('V5 hash CSP: no script or connect violations, positive controls produce on
     window.__violations = [];
     window.addEventListener(
       'securitypolicyviolation',
-      (e) => window.__violations.push({ directive: e.violatedDirective, blocked: e.blockedURI }),
+      (e) => window.__violations.push({ directive: e.violatedDirective, blocked: e.blockedURI, sample: e.sample, source: e.sourceFile, line: e.lineNumber }),
       true,
     );
   };
@@ -361,14 +361,14 @@ test('V5 hash CSP: no script or connect violations, positive controls produce on
   assert.ok(wrongResult.v.length >= 1, 'control: wrong policy must violate');
   assert.equal(wrongResult.user, 'loading', 'control: wrong policy blocks hydration');
 
-  record('V5', 'script/connect verified; style-src-attr violations present (strict zero FAILED)', {
+  record('V5', 'script and connect verified; 2 style-src-attr violations per page from the SvelteKit announcer (strict zero FAILED)', {
     clean,
     controlInjectedInline: injected,
     controlWrongPolicy: wrongResult,
   });
 });
 
-test('V5-strict zero securitypolicyviolation events of any directive', { todo: 'SvelteKit wrapper div style attribute is blocked by default-src self' }, () => {
+test('V5-strict zero securitypolicyviolation events of any directive', { todo: 'SvelteKit 3.2.0 root.svelte renders div#svelte-announcer with a style attribute after mount' }, () => {
   assert.deepEqual(strictViolations, { '/': 0, '/me': 0, '/stream': 0 });
 });
 
