@@ -5,8 +5,9 @@ use axum::{
     http::{Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use s4_prerender_stream::{Resolution, csp_for, resolve};
+use s4_prerender_stream::{Resolution, StreamService, csp_for, resolve};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tower::ServiceExt;
 
 async fn get(path: &str) -> Response<Body> {
@@ -14,7 +15,8 @@ async fn get(path: &str) -> Response<Body> {
         .uri(path)
         .body(Body::empty())
         .expect("valid request");
-    s4_prerender_stream::app()
+    let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
+    s4_prerender_stream::app(stream)
         .oneshot(req)
         .await
         .expect("infallible")

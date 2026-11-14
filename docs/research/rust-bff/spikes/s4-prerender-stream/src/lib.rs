@@ -8,6 +8,15 @@ use axum::{
 };
 use rust_embed::Embed;
 
+mod stream;
+
+pub use stream::{InvalidHeartbeat, StreamService};
+
+/// Generated Connect and message types for `s4.v1`.
+pub mod proto {
+    connectrpc::include_generated!();
+}
+
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
 const IMMUTABLE_PREFIX: &str = "_app/immutable/";
@@ -117,7 +126,13 @@ async fn serve(uri: Uri) -> Response {
     res
 }
 
-/// Build the router.
-pub fn app() -> Router {
-    Router::new().route("/api/me", get(me)).fallback(get(serve))
+/// Build the router around a stream service.
+pub fn app(stream: StreamService) -> Router {
+    let connect = connectrpc::Router::new()
+        .add_service(std::sync::Arc::new(stream))
+        .into_axum_service();
+    Router::new()
+        .route("/api/me", get(me))
+        .route_service("/s4.v1.StreamService/{method}", connect)
+        .fallback(get(serve))
 }
