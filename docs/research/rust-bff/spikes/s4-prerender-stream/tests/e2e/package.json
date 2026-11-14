@@ -1,0 +1,11 @@
+{
+  "name": "s4-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=240000 run.test.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.65.1"
+  }
+}
