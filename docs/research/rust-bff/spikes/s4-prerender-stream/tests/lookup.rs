@@ -5,7 +5,7 @@ use axum::{
     http::{Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use s4_prerender_stream::{Resolution, StreamService, csp_for, resolve};
+use s4_prerender_stream::{Resolution, StreamService, WsPolicy, csp_for, resolve};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -16,7 +16,8 @@ async fn get(path: &str) -> Response<Body> {
         .body(Body::empty())
         .expect("valid request");
     let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
-    s4_prerender_stream::app(stream)
+    let policy = WsPolicy::new(vec![], "x".to_owned()).expect("policy");
+    s4_prerender_stream::app(stream, policy)
         .oneshot(req)
         .await
         .expect("infallible")

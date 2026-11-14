@@ -9,8 +9,10 @@ use axum::{
 use rust_embed::Embed;
 
 mod stream;
+mod ws;
 
 pub use stream::{InvalidHeartbeat, StreamService};
+pub use ws::{InvalidPolicy, WsPolicy};
 
 /// Generated Connect and message types for `s4.v1`.
 pub mod proto {
@@ -127,12 +129,13 @@ async fn serve(uri: Uri) -> Response {
 }
 
 /// Build the router around a stream service.
-pub fn app(stream: StreamService) -> Router {
+pub fn app(stream: StreamService, ws: WsPolicy) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
     Router::new()
         .route("/api/me", get(me))
         .route_service("/s4.v1.StreamService/{method}", connect)
+        .merge(ws::router(ws))
         .fallback(get(serve))
 }

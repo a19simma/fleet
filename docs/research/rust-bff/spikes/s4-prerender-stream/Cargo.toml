@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 buffa = "=0.9.1"
 buffa-types = "=0.9.1"
 connectrpc = { version = "=0.9.1", features = ["axum", "client"] }
@@ -25,3 +25,4 @@ http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
 sha2 = "0.10"
 base64 = "0.22"
+tokio-tungstenite = "0.30.0"
