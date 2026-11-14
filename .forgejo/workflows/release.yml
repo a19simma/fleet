@@ -52,11 +52,12 @@ jobs:
           [ -n "$RELEASE_TOKEN" ] || { echo "RELEASE_TOKEN secret is not set" >&2; exit 1; }
           api="${{ github.server_url }}/api/v1/repos/$RELEASES_REPO"
           tag="$TAG"
+          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
           auth="Authorization: token $RELEASE_TOKEN"
           id=$(curl -sf -H "$auth" "$api/releases/tags/$tag" | jq -r .id || true)
           if [ -z "$id" ] || [ "$id" = null ]; then
             id=$(curl -sf -X POST "$api/releases" -H "$auth" -H 'Content-Type: application/json' \
-              -d "$(jq -n --arg t "$tag" '{tag_name:$t,name:$t,draft:false,prerelease:false}')" | jq -r .id)
+              -d "$(jq -n --arg t "$tag" --argjson p "$pre" '{tag_name:$t,name:$t,draft:false,prerelease:$p}')" | jq -r .id)
           fi
           for f in dist/*; do
             curl -sf -X POST "$api/releases/$id/assets?name=$(basename "$f")" -H "$auth" -F "attachment=@$f" >/dev/null
