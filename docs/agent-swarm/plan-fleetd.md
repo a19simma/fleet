@@ -4,7 +4,7 @@ Status: draft, plan only. Nothing here is built. Draft ADRs 0011-0016 are Propos
 
 v1 cut and recovery design added 2026-10-24 (see v1 cut). ADR status flip held.
 
-Network stance: the Fleet server is a hosted service reached over a VPN. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on Tailscale. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the template and the Boxes (ADR-0070); ssh to a Box goes by LAN address.
+Network stance: the Fleet server is a hosted service reached over a VPN. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on Tailscale. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the template and the Boxes (ADR-0073); ssh to a Box goes by LAN address.
 
 ## v1 cut
 
@@ -501,7 +501,7 @@ Numbering is stable. Decided on 2026-10-24 unless marked otherwise.
    - Server address: plain config, `FLEET_SERVER_URL` in `/etc/swarm/box.env`. Any routable network path. TLS optional by deployment.
    - Box identity in events: the Box's own hostname, machine-id and boot id, plus a configured box name. Never from the VPN.
    - VPN switch: a config change plus an ADR note.
-   - Tailscale is removed from the template and the Boxes (ADR-0070). It was used for ssh access, the picker's peer list (ADR-0009) and the first-boot join (ADR-0005, ADR-0006).
+   - Tailscale is removed from the template and the Boxes (ADR-0073). It was used for ssh access, the picker's peer list (ADR-0009) and the first-boot join (ADR-0005, ADR-0006).
    - Left to deployment, not decided here: the host platform of the server (paas Kubernetes, a VM or a VPS).
 
 2. **How does a Box authenticate to the server?** Decided 2026-10-24.

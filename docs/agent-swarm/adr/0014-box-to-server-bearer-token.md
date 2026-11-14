@@ -13,7 +13,7 @@ A shared bearer token, for the proof of concept.
 - **Server address.** `FLEET_SERVER_URL` in `/etc/swarm/box.env`. Plain config, any routable address or name. TLS is optional and set by the deployment. The proto, fleetd and the server read no VPN state.
 - **Box identity.** The envelope `box` is the configured box name, sent beside the hostname, the machine-id and the boot id (ADR-0012). The server stores them as claimed. It rejects a `box` that does not match `box-<n>`. A valid token proves membership in the swarm, not which Box.
 - **Authorization.** A valid token allows ingest, heartbeat and claim of Jobs addressed to the sending `box`, and also every `FleetQuery` and `FleetJobs` call: any holder can read all Boxes and submit or cancel Jobs. Server-side checks still reject a `box` that does not match `box-<n>` on ingest and claim.
-- **Not in scope.** Tailscale is removed from the template and the Boxes (ADR-0070 in `docs/adr/`). It was separate from fleet traffic. Changing the VPN is a change to `FLEET_SERVER_URL` and a note in this ADR.
+- **Not in scope.** Tailscale is removed from the template and the Boxes (ADR-0073 in `docs/adr/`). It was separate from fleet traffic. Changing the VPN is a change to `FLEET_SERVER_URL` and a note in this ADR.
 
 ## Phase 0 result (T7)
 

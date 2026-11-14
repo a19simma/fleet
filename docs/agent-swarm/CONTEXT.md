@@ -9,7 +9,7 @@ Remote Proxmox VMs that run Claude Code jobs, so a 20 minute job survives laptop
 ## Terms
 
 ### Box
-An agent VM on `pve`. Named `box-N`, VM ID `200+N`. Boxes use DHCP and are reached by LAN address or a name the laptop resolves (ADR-0070). Boxes 1 and 2 are full clones of the Template and Boxes 3 and up are linked clones (`thin_from` in `tofu/boxes/main.tf`). "Agent" and "runner" are not used: Box is the canonical term. "Worker" means the Claude Code process on a Box, not the Box (ADR-0007, ADR-0008).
+An agent VM on `pve`. Named `box-N`, VM ID `200+N`. Boxes use DHCP and are reached by LAN address or a name the laptop resolves (ADR-0073). Boxes 1 and 2 are full clones of the Template and Boxes 3 and up are linked clones (`thin_from` in `tofu/boxes/main.tf`). "Agent" and "runner" are not used: Box is the canonical term. "Worker" means the Claude Code process on a Box, not the Box (ADR-0007, ADR-0008).
 
 ### Template
 VM 199. A cloud-init Debian 13 image with software and credentials baked in, converted to a Proxmox template. Boxes clone it. The `tofu/boxes-template` root creates it as the Build VM and `scripts/template-build.nu` converts it (ADR-0001, ADR-0005).
@@ -21,7 +21,7 @@ Install software and credentials into the Template before conversion, so a Box n
 VM 199 while it is a normal started VM, at the static `192.168.1.89`, before `qm template 199` converts it.
 
 ### First-boot unit
-`swarm-firstboot`, a systemd unit that runs once per clone. It does a best-effort dotfiles pull and writes the marker `/var/lib/swarm/firstboot.done` (ADR-0008, ADR-0070).
+`swarm-firstboot`, a systemd unit that runs once per clone. It does a best-effort dotfiles pull and writes the marker `/var/lib/swarm/firstboot.done` (ADR-0008, ADR-0073).
 
 ### SWARM_BOX
 Environment variable set to `1` on a Box. It lets a worker push its own `swarm/` branch (ADR-0007).
@@ -79,7 +79,7 @@ The OpenTofu variable in `tofu/boxes` that sets the number of Boxes. Default 1, 
 - Scale-down is manual and graceful (ADR-0004).
 - Results go to git remotes. State in `~/jobs` is lost with the VM.
 - Remote Control (Anthropic) is rejected.
-- The guest agent is not installed. Boxes run with `agent.enabled = false`, Proxmox shows no Box IP, and Boxes are found by LAN address or name (ADR-0010, ADR-0070).
+- The guest agent is not installed. Boxes run with `agent.enabled = false`, Proxmox shows no Box IP, and Boxes are found by LAN address or name (ADR-0010, ADR-0073).
 - No OpenBao.
 - Software and secrets are baked into the Template. No cloud-init snippets, no provider ssh (ADR-0005).
 - Credentials rotate by rebuilding the Template and re-creating Boxes. Reminders: Claude token at 11 months, GitHub PAT at 80 days (ADR-0006).

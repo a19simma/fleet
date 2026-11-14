@@ -4,7 +4,7 @@ Status: draft. Phase 1 is in: the listeners, the SQLite queue and the hook norma
 
 v1 cut and recovery design added 2026-10-24 (see v1 cut). ADRs 0011 to 0017 flipped to Accepted on 2026-10-24. ADR-0018 (ingest protocol) and ADR-0019 (events storage) were added and Accepted the same day. They supersede the stream and ack parts of ADR-0012, the monthly-partition line of ADR-0013 and the forwarder section below.
 
-Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the Box template and the Boxes (ADR-0070); ssh to a Box uses its LAN address.
+Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the Box template and the Boxes (ADR-0073); ssh to a Box uses its LAN address.
 
 ## Background
 

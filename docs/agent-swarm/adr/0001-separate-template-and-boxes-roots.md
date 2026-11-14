@@ -1,6 +1,6 @@
 # Separate template and boxes OpenTofu roots
 
-Status: Superseded in part by [ADR 0070](../../adr/0070-remove-tailscale.md): the `tailscaled.state` removal from the image cleanup.
+Status: Superseded in part by [ADR 0073](../../adr/0073-remove-tailscale.md): the `tailscaled.state` removal from the image cleanup.
 
 The swarm needs one image-backed Template and a variable number of Boxes. A single root would put the image download, which needs node-level privileges, in the same apply as every Box.
 
