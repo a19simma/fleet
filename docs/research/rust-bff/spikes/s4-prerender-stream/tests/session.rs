@@ -315,7 +315,7 @@ async fn errors_never_echo_the_cookie() -> TestResult {
 async fn html_shell_never_varies_by_cookie() -> TestResult {
     let fake = Fake::start().await?;
     fake.script("GetSession", signed_in("simon", true))?;
-    for path in ["/index.html", "/jobs", "/login"] {
+    for path in ["/index.html", "/jobs", "/boxes"] {
         let anon = send(path, &[], to(&fake)?).await?;
         let with = send(path, &[&session_cookie(SID)], to(&fake)?).await?;
         assert_eq!(anon.status, StatusCode::OK, "{path}");

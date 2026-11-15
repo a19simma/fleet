@@ -17,6 +17,7 @@ mod csrf;
 mod health;
 mod job;
 mod log;
+mod login;
 mod page_error;
 mod pages;
 mod proxy;
@@ -50,6 +51,8 @@ pub use job::{
 };
 
 pub use timing::{MAX_TASK_ID, MAX_TIMING_QUERY};
+
+pub use login::{MESSAGE_NEEDS_JS, SIGNED_IN_HOME};
 
 pub use log::{LogLimits, MAX_LOG_STREAMS, MESSAGE_BAD_FOLLOW};
 
@@ -223,7 +226,10 @@ async fn serve(uri: Uri) -> Response {
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback. `/api/session`, `/api/boxes`, `/api/account`,
+/// instead of the SPA fallback. `GET /login` validates the target like any
+/// shell path, then answers 303 to [`SIGNED_IN_HOME`] when fleet-server
+/// confirms the session cookie and the prerendered sign-in page otherwise,
+/// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`]. `/api/session`, `/api/boxes`, `/api/account`,
 /// `/api/jobs` and its detail and timing children answer JSON behind the
 /// session middleware, as do the account writes `POST /api/tokens`,
 /// `POST /api/tokens/{id}/revoke`, `POST /api/passkeys/{id}/delete` and
@@ -268,6 +274,7 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/tokens", get(health::tokens))
+        .route("/login", get(login::page).post(login::needs_js))
         .merge(session::routes(upstream.clone()))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)

@@ -302,6 +302,14 @@ fn proxied(segments: &[&str]) -> bool {
     }
 }
 
+pub(crate) fn is_valid_target(uri: &Uri) -> bool {
+    classify(uri).is_some()
+}
+
+pub(crate) fn bad_request() -> Response {
+    text(StatusCode::BAD_REQUEST, BAD_REQUEST)
+}
+
 /// Fallback for every path no route claims: validate, then proxy or serve the shell.
 pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
     match classify(req.uri()) {

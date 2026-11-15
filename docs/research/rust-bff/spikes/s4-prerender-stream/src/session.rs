@@ -186,6 +186,13 @@ async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, Refusal>
     })
 }
 
+pub(crate) async fn signed_in(upstream: &Upstream, headers: &HeaderMap) -> bool {
+    match from_headers(headers) {
+        Ok(id) => resolve(upstream, id).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 async fn require(State(upstream): State<Upstream>, mut req: Request, next: Next) -> Response {
     let session = match from_headers(req.headers()) {
         Ok(id) => resolve(&upstream, id).await,
