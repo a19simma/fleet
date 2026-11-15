@@ -285,15 +285,15 @@ _Avoid_: skin, dark mode
 _Avoid_: style.css, build output
 
 **Catalog**:
-The admin-curated global set of **Catalog items** that **Profiles** inherit from and switch off through a **Selection** (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. The admin-curated global set of **Catalog items** that **Profiles** inherit from and switch off through a **Selection** (ADR-0053).
 _Avoid_: library, registry
 
 **Catalog item**:
-One entry of the admin-curated global Catalog: a kind (`skill`, `subagent`, `tool` or `context`), an id, a body and an `enabled` flag only an Admin sets. Items are insert-only and versioned; an Admin disables one by clearing `enabled`, never by deleting it (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. One entry of the admin-curated global Catalog: a kind (`skill`, `subagent`, `tool` or `context`), an id, a body and an `enabled` flag only an Admin sets. Items are insert-only and versioned; an Admin disables one by clearing `enabled`, never by deleting it (ADR-0053).
 _Avoid_: plugin, library entry
 
 **Selection**:
-The sorted, duplicate-free list of **Catalog item** ids a **Profile** switches off (`disabled`). A Profile inherits every enabled item it does not list, and the list holds at most `MAX_SELECTION` (256) ids (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. Save refuses a non-empty one. The sorted, duplicate-free list of **Catalog item** ids a **Profile** switches off (`disabled`). A Profile inherits every enabled item it does not list, and the list holds at most `MAX_SELECTION` (256) ids (ADR-0053).
 _Avoid_: opt-in list, enabled list
 
 **Visibility**:
@@ -444,6 +444,35 @@ _Avoid_: exposed, public
 The default way an agent-visible **Environment secret** reaches the agent: one file under `/run/fleet/<job id>/envd/`, directory 0700 and file 0400, removed when the Job ends (ADR-0067).
 _Avoid_: secret file, mounted secret
 
+**Local profile store**:
+The per-machine store of **Profile versions** kept by the `fleet` CLI, keyed by **Profile hash** (ADR-0075, Proposed).
+_Avoid_: cache, profile dir
+
+**Local ref**:
+A name in the **Local profile store** pointing at one **Profile hash**, with its origin (ADR-0075, Proposed).
+
+**Target**:
+A config root a **Profile** applies into. In v1 it is the Claude Code user config dir (ADR-0075, Proposed).
+
+**Active profile**:
+The **Local ref** applied to a **Target** (ADR-0075, Proposed).
+_Avoid_: current version, selected profile
+
+**Applied manifest**:
+The files and settings keys an **Active profile** wrote into a **Target**, with their hashes (ADR-0075, Proposed).
+
+**Drift**:
+A difference between a **Target** and its **Applied manifest** (ADR-0075, Proposed).
+
+**Capture**:
+The direction of the Projection that reads a **Target** into a **Profile** (ADR-0076, Proposed).
+
+**Apply**:
+The direction of the Projection that writes a **Profile** into a **Target**. A Profile skill overwrites an unowned local skill of the same name (ADR-0076 and ADR-0078, Proposed).
+
+**Baseline**:
+The **Local ref** captured before the first **Apply** to a **Target**. Restoring it brings back what Apply overwrote (ADR-0075 and ADR-0078, Proposed).
+
 ## Relationships
 
 - A **Job** has many **Job Events** and at most one **Job Summary**.
@@ -459,3 +488,4 @@ _Avoid_: secret file, mounted secret
 - "token" now means **Box token**, **Client token**, **API token**, **Web session** or **Credential**. Always use the qualified term.
 - "egress" and "fixture" appear in planning notes only. No product code defines them, and ADR-0030 lists them as out of scope.
 - "bundle" and "profile" overlap. A **Bundle** is the on-disk files; a **Profile** is the named config overlaying it for one Job (ADR-0034, ADR-0035).
+- A **Target** is not a **Bundle**. A Bundle is fleetd's per-Job file set; a Target is a config root on a user's machine (ADR-0075, Proposed).
