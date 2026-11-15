@@ -1,0 +1,53 @@
+@import 'tailwindcss';
+@import './tokens.css';
+
+@source '.';
+
+@utility num {
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
+
+@theme inline reference {
+	--color-*: initial;
+	--color-surface: var(--color-surface);
+	--color-sunken: var(--color-sunken);
+	--color-line: var(--color-line);
+	--color-hover: var(--color-hover);
+	--color-fg: var(--color-fg);
+	--color-muted: var(--color-muted);
+	--color-link: var(--color-link);
+	--color-on-link: var(--color-on-link);
+	--color-success: var(--color-success);
+	--color-warning: var(--color-warning);
+	--color-info: var(--color-info);
+	--color-error: var(--color-error);
+	--color-neutral: var(--color-neutral);
+	--color-transparent: transparent;
+	--color-current: currentColor;
+
+	--font-sans: var(--font-sans);
+	--font-mono: var(--font-mono);
+
+	--text-title: var(--text-title);
+	--text-title--line-height: var(--text-title--line-height);
+	--text-title--font-weight: var(--text-title--font-weight);
+	--text-body: var(--text-body);
+	--text-body--line-height: var(--text-body--line-height);
+	--text-small: var(--text-small);
+	--text-small--line-height: var(--text-small--line-height);
+	--text-meta: var(--text-meta);
+	--text-meta--line-height: var(--text-meta--line-height);
+
+	--spacing: var(--spacing);
+	--spacing-row: var(--spacing-row);
+	--spacing-row-compact: var(--spacing-row-compact);
+	--spacing-sidebar: var(--spacing-sidebar);
+	--container-content-list: var(--container-content-list);
+	--container-content-form: var(--container-content-form);
+
+	--radius-field: var(--radius-field);
+	--radius-badge: var(--radius-badge);
+
+	--animate-status-pulse: status-pulse 2s ease-in-out infinite;
+}
