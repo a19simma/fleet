@@ -2089,6 +2089,13 @@ impl FleetWorker for MintStub {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn get_job_layers(
+        &self,
+        _: tonic::Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<tonic::Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn get_job_transcript(
         &self,
         _: tonic::Request<GetJobTranscriptRequest>,
@@ -2211,6 +2218,13 @@ impl FleetWorker for HostStub {
         &self,
         _: tonic::Request<GetProfileBlobRequest>,
     ) -> Result<tonic::Response<GetProfileBlobReply>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_job_layers(
+        &self,
+        _: tonic::Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<tonic::Response<fleet_proto::v1::GetJobLayersReply>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

@@ -65,6 +65,13 @@ impl FleetWorker for Stub {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn get_job_layers(
+        &self,
+        _: Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn get_job_transcript(
         &self,
         _: Request<GetJobTranscriptRequest>,

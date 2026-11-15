@@ -367,6 +367,15 @@ pub const ERR_LAYERS_NEED_USER_TOKEN: &str = "layers need a user token";
 /// `NOT_FOUND` text for a Box layer that is missing or not the caller's.
 pub const ERR_BOX_LAYER_NOT_FOUND: &str = "box layer not found";
 
+/// `NOT_FOUND` text for `GetJobLayers` when no running Job matches the lease and the Box.
+///
+/// An unknown Job, an invalid id, another Box, a wrong attempt and an expired lease all get it.
+pub const ERR_JOB_LAYERS_NOT_FOUND: &str = "job layers not found";
+
+/// `FAILED_PRECONDITION` text for `GetJobLayers` when a stored layer row does not match the Job
+/// pin.
+pub const ERR_JOB_LAYER_PIN_MISMATCH: &str = "job layer does not match its pin";
+
 /// `NOT_FOUND` text for a missing Platform layer version.
 pub const ERR_PLATFORM_LAYER_NOT_FOUND: &str = "platform layer not found";
 
