@@ -473,6 +473,22 @@ The direction of the Projection that writes a **Profile** into a **Target**. A P
 **Baseline**:
 The **Local ref** captured before the first **Apply** to a **Target**. Restoring it brings back what Apply overwrote (ADR-0075 and ADR-0078, Proposed).
 
+**Instruction layer**:
+Instruction text for `CLAUDE.md` and `AGENTS.md` that fleetd composes with a **Profile** for a Job: the **Platform layer** or a **Box layer** (ADR-0080, Proposed).
+_Avoid_: overlay
+
+**Platform layer**:
+The one global, admin-edited **Instruction layer**, placed before the **Profile** text. A User may turn it off per Profile or per Job; the Job records `platform=off` (ADR-0080 and ADR-0081, Proposed).
+
+**Box layer**:
+A per-User **Instruction layer** for one Box name, mode `append` or `replace` on the **Profile** text, edited and read only by the User holding that name's per-Box token (ADR-0069, ADR-0080 and ADR-0081, Proposed).
+
+**Layer pin**:
+The version and hash of one **Instruction layer** recorded on a Job: Platform at submit, Box at claim (ADR-0080, Proposed).
+
+**Composed instructions**:
+The Platform layer, Profile and Box layer text in that order, with context import lines last, that fleetd writes as `CLAUDE.md` or `AGENTS.md` (ADR-0080, Proposed).
+
 ## Relationships
 
 - A **Job** has many **Job Events** and at most one **Job Summary**.
