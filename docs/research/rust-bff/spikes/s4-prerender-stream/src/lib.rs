@@ -16,6 +16,7 @@ mod credentials;
 mod csrf;
 mod health;
 mod job;
+mod log;
 mod page_error;
 mod pages;
 mod proxy;
@@ -49,6 +50,8 @@ pub use job::{
 };
 
 pub use timing::{MAX_TASK_ID, MAX_TIMING_QUERY};
+
+pub use log::{LogLimits, MAX_LOG_STREAMS, MESSAGE_BAD_FOLLOW};
 
 pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
@@ -204,11 +207,28 @@ async fn serve(uri: Uri) -> Response {
 /// equal to the proxy's public origin, `Content-Type: application/json` and
 /// an `x-csrf-token` ([`CSRF_TOKEN_HEADER`]), else 403 with the
 /// [`PageError::Forbidden`] body before the session lookup and routing.
+///
+/// `/poc.v1.LogService/Follow` is the F16 live log with the stream's
+/// [`LogLimits`]: one exact `Origin` (403), a session cookie (401) and a free
+/// slot under the cap (503) come first; see the `log` module.
 pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
+    let limits = stream.log_limits();
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
     let origin = proxy.origin().clone();
+    let follow = connectrpc::Router::new()
+        .add_service(std::sync::Arc::new(log::LogService::new(
+            upstream.clone(),
+            limits,
+        )))
+        .into_axum_service();
+    let follow = Router::new()
+        .route_service("/poc.v1.LogService/{method}", follow)
+        .layer(axum::middleware::from_fn_with_state(
+            log::Gate::new(origin.clone(), limits),
+            log::gate,
+        ));
     Router::new()
         .route("/", get(health::root))
         .route("/healthz", get(health::healthz))
@@ -217,6 +237,7 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
         .merge(session::routes(upstream.clone()))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
+        .merge(follow)
         .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
         .layer(axum::middleware::from_fn_with_state(
             origin.clone(),

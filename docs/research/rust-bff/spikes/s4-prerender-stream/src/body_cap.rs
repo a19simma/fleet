@@ -1,4 +1,5 @@
-//! The 4 KiB request body cap on `/api/*` and the Connect stream routes.
+//! The 4 KiB request body cap on `/api/*` and the Connect stream routes
+//! `/s4.v1.StreamService/*` and `/poc.v1.LogService/*`.
 //!
 //! Every request on a guarded path is read into memory up to
 //! [`MAX_API_BODY`] bytes before routing. A declared `Content-Length` over
@@ -22,7 +23,7 @@ use crate::session::no_store;
 /// Largest request body in bytes on `/api/*` and the stream routes; one byte more is 413.
 pub const MAX_API_BODY: usize = 4096;
 
-const GUARDED: [&str; 2] = ["/api/", "/s4.v1.StreamService/"];
+const GUARDED: [&str; 3] = ["/api/", "/s4.v1.StreamService/", "/poc.v1.LogService/"];
 
 #[derive(Serialize)]
 struct ErrorBody {

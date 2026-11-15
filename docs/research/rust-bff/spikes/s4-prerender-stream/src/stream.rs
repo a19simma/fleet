@@ -10,7 +10,10 @@ use std::{
 
 use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 
-use crate::proto::s4::v1::{StreamService as Handler, WatchRequest, WatchResponse};
+use crate::{
+    LogLimits, MAX_LOG_STREAMS,
+    proto::s4::v1::{StreamService as Handler, WatchRequest, WatchResponse},
+};
 
 /// Default heartbeat interval in ms, well under the 300 s gateway idle cut.
 pub const HEARTBEAT_MS: u64 = 30_000;
@@ -60,6 +63,7 @@ impl std::error::Error for InvalidHeartbeat {}
 pub struct StreamService {
     heartbeat: Duration,
     active: Arc<AtomicUsize>,
+    log: LogLimits,
 }
 
 struct OpenGuard(Arc<AtomicUsize>);
@@ -138,6 +142,8 @@ impl StreamService {
     /// override the interval with `heartbeat_ms` and end the stream cleanly
     /// after `duration_ms`; see [`effective_heartbeat`] and
     /// [`effective_duration`]. `seq` counts every message on the stream from 1.
+    /// The same interval is the `LogService.Follow` heartbeat, with at most
+    /// [`MAX_LOG_STREAMS`] follow streams open.
     pub fn new(heartbeat: Duration) -> Result<Self, InvalidHeartbeat> {
         if heartbeat.is_zero() {
             return Err(InvalidHeartbeat);
@@ -145,7 +151,20 @@ impl StreamService {
         Ok(Self {
             heartbeat,
             active: Arc::new(AtomicUsize::new(0)),
+            log: LogLimits::new(heartbeat, MAX_LOG_STREAMS),
         })
+    }
+
+    /// Cap concurrent `LogService.Follow` streams at `max` instead of [`MAX_LOG_STREAMS`].
+    #[must_use]
+    pub const fn with_max_log_streams(mut self, max: usize) -> Self {
+        self.log = LogLimits::new(self.heartbeat, max);
+        self
+    }
+
+    /// Limits for `LogService.Follow`: this service's heartbeat and the stream cap.
+    pub const fn log_limits(&self) -> LogLimits {
+        self.log
     }
 
     /// Gauge of streams currently open.

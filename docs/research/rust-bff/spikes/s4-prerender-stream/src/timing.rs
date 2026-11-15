@@ -44,7 +44,7 @@ const fn is_task_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
 }
 
-fn parse_task_id(raw: &str) -> Option<String> {
+pub(crate) fn parse_task_id(raw: &str) -> Option<String> {
     let shaped = (1..=MAX_TASK_ID).contains(&raw.len()) && raw.bytes().all(is_task_byte);
     shaped.then(|| raw.to_owned())
 }
