@@ -64,9 +64,10 @@ Each ADR has a "Decisions (2026-10-24)" section with the choices made when the d
 | [0069](0069-per-box-tokens.md) | Per-Box tokens | Accepted 2026-11-11, server side, CLI and web page built, amends 0014, 0023, 0033 and 0042, amended by 0081 |
 | [0073](0073-remove-tailscale.md) | Remove Tailscale from the Box template and all Boxes | Proposed 2026-11-12, template, first-boot unit and strip script written, not run, supersedes the Tailscale parts of swarm ADRs 0001, 0002, 0004, 0005, 0006, 0009 and 0010, builds on 0013 and 0014 |
 | [0074](0074-fleetd-baked-into-the-template.md) | fleetd baked into the template through install.sh | Proposed 2026-11-12, `install.sh` change built, template step written, not run, amends swarm ADR 0005, builds on 0017, 0047 and 0069 |
-| [0075](0075-local-profile-store.md) | Local profile store and checkout | Proposed 2026-11-15, not built, builds on 0034, 0035, 0052, 0063 and 0078 |
-| [0076](0076-profile-projection.md) | Projection between Claude Code user config and Profile | Proposed 2026-11-15, not built, builds on 0034, 0048, 0054, 0063, 0075 and 0078 |
+| [0075](0075-local-profile-store.md) | Local profile store and checkout | Proposed 2026-11-15, not built, builds on 0034, 0035, 0052, 0063 and 0078 (Catalog removal), pairs with 0076, 0077 and 0079 |
+| [0076](0076-profile-projection.md) | Projection between Claude Code user config and Profile | Proposed 2026-11-15, not built, builds on 0034, 0048, 0054, 0063, 0075 and 0078 (Catalog removal), pairs with 0079 and 0080 |
 | [0077](0077-trust-on-applying-a-profile.md) | Trust on applying a downloaded Profile | Proposed 2026-11-15, not built, builds on 0034, 0035, 0052, 0063, 0075 and 0076 |
 | [0078](0078-inline-skills-in-user-profiles.md) | Remove the Catalog: Profile content is inline only | Proposed 2026-11-15, not built, supersedes 0053, amends 0034 and 0035, builds on 0052, 0054, 0063, 0075, 0076 and 0077 |
+| [0079](0079-shared-profile-pull.md) | Shared profile pull for Boxes and laptops | Proposed 2026-11-15, not built, amends 0023 and 0035, builds on 0042, 0052, 0069, 0075, 0076, 0077, 0078, 0080 and 0081 |
 | [0080](0080-instruction-layers.md) | Instruction layers | Proposed 2026-11-15, not built, builds on 0034, 0035, 0044, 0069, 0075, 0076, 0077 and 0078 |
 | [0081](0081-layer-ownership-and-visibility.md) | Layer ownership and visibility | Proposed 2026-11-15, not built, amends 0069, builds on 0080 |

@@ -1,6 +1,6 @@
 # Projection between Claude Code user config and Profile
 
-Status: Proposed 2026-11-15. Not built. Builds on 0034, 0048, 0054, 0063, 0075 and ADR-0078 (Catalog removal). Pairs with ADR-0080 (layers).
+Status: Proposed 2026-11-15. Not built. Builds on 0034, 0048, 0054, 0063, 0075 and ADR-0078 (Catalog removal). Pairs with ADR-0079 (shared pull) and ADR-0080 (layers).
 
 ## Context
 
@@ -9,6 +9,7 @@ ADR-0075 stores Profiles locally and applies them to a Target. Something has to 
 ## Decision
 
 - **Projection.** A pure module in `fleet-core` with two functions. Capture reads a file tree snapshot of a Target into a Profile plus a report of dropped items. Apply plan turns a Profile into a list of owned file writes and one keyed settings merge.
+- **Target kinds.** The apply plan is the one builder of ADR-0079 and takes a `TargetKind`. This ADR's Projection is the `User` kind: the Claude Code user config dir, applied by `fleet profile use`. The `JobBundle` kind is fleetd's per-Job `CLAUDE_CONFIG_DIR` and shares the same path guard, `fleet_core::profile::local_path`.
 - **Allowlist.** Only these mappings exist:
 
 | Profile field | Target path | Owned unit |

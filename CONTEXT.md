@@ -454,6 +454,12 @@ A name in the **Local profile store** pointing at one **Profile hash**, with its
 **Target**:
 A config root a **Profile** applies into. In v1 it is the Claude Code user config dir (ADR-0075, Proposed).
 
+**Target kind**:
+`User` for the Claude Code user config dir on a laptop, `JobBundle` for a Job's `CLAUDE_CONFIG_DIR` on a Box (ADR-0079, Proposed).
+
+**Shared pull**:
+The one `fleet_core` fetch, verify and apply plan path that both the `fleet` CLI and fleetd call for a **Profile** (ADR-0079, Proposed).
+
 **Active profile**:
 The **Local ref** applied to a **Target** (ADR-0075, Proposed).
 _Avoid_: current version, selected profile
