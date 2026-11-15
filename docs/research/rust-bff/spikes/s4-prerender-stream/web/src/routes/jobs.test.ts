@@ -74,4 +74,32 @@ describe('job routes', () => {
 		const src = read(TIMING);
 		expect(src).toMatch(/\{#if isTaskId\(r\.id\)\}\s*<a href="\?task=\{r\.id\}"/u);
 	});
+
+	test('job_pages_title_not_found_without_raw_id', () => {
+		for (const rel of [DETAIL, TIMING]) {
+			expect(read(rel), rel).toMatch(/<title>\{jobTitle\('[^']+', id, ctl\.error\)\}<\/title>/u);
+		}
+	});
+
+	test('job_links_have_min_target', () => {
+		const detail = read(DETAIL);
+		for (const part of [
+			'<a class="inline-flex min-h-6 items-center" href="{base}/timing">Timing</a>',
+			'<a class="inline-flex min-h-6 items-center" href="/jobs">All jobs</a>',
+			'<a id="raw-toggle" class="inline-flex min-h-6 items-center" href={base}>Pretty</a>',
+			'<a id="raw-toggle" class="inline-flex min-h-6 items-center" href="{base}?raw=1">Raw</a>',
+			'<a class="inline-flex min-h-6 items-center" href="#tx-end">Jump to end</a>'
+		]) {
+			expect(detail).toContain(part);
+		}
+		const timing = read(TIMING);
+		expect(timing).toContain('<a class="inline-flex min-h-6 items-center" href={base}>Job</a>');
+		expect(timing).toMatch(/<a href="\?task=\{r\.id\}" class="inline-flex min-h-6 items-center"/u);
+	});
+
+	test('job_timing_cells_title_and_nowrap', () => {
+		const src = read(TIMING);
+		expect(src.match(/<td class="max-w-\d+ truncate font-mono text-meta" title=\{r\.command\}>\{r\.command\}<\/td>/gu)).toHaveLength(2);
+		expect(src).toContain('<td class="font-mono text-meta whitespace-nowrap">');
+	});
 });

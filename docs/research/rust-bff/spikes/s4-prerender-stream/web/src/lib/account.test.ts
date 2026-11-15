@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { ACCOUNT_PATH, LABEL_BAD, MAX_LABEL, isAccountId, loadAccount, parseLabel } from './account.js';
+import { ACCOUNT_PATH, LABEL_BAD, MAX_LABEL, displayDate, isAccountId, loadAccount, parseLabel, tokenLabel } from './account.js';
 import { AccountPage } from './account.svelte.js';
 
 type FetchFn = typeof fetch;
@@ -255,5 +255,19 @@ describe('AccountPage', () => {
 		await page.deletePasskey('3');
 		expect(calls).toHaveLength(0);
 		expect(page.errors.passkey).toBe('Could not delete the passkey');
+	});
+});
+
+describe('account display', () => {
+	test('account_token_label_reads_active_or_revoked', () => {
+		expect(tokenLabel('done')).toBe('Active');
+		expect(tokenLabel('inactive')).toBe('Revoked');
+	});
+
+	test('account_display_date_formats_iso_and_keeps_bad_input', () => {
+		expect(displayDate('2026-01-02T03:04:05Z')).toBe('2026-01-02 03:04 UTC');
+		expect(displayDate('2026-01-02T03:04:05.678+02:00')).toBe('2026-01-02 01:04 UTC');
+		expect(displayDate('not a date')).toBe('not a date');
+		expect(displayDate('')).toBe('');
 	});
 });

@@ -50,6 +50,19 @@ export type WriteResult =
 	| { readonly kind: 'signed-out'; readonly href: string }
 	| { readonly kind: 'failed'; readonly message: string | undefined };
 
+/** Badge text for a token status: `Active` for a live token, `Revoked` for a revoked one. */
+export function tokenLabel(status: TokenRow['status']): string {
+	return status === 'done' ? 'Active' : 'Revoked';
+}
+
+/** `YYYY-MM-DD HH:MM UTC` for an ISO 8601 timestamp; any other text comes back unchanged. */
+export function displayDate(iso: string): string {
+	const ms = Date.parse(iso);
+	if (Number.isNaN(ms)) return iso;
+	const text = new Date(ms).toISOString();
+	return `${text.slice(0, 10)} ${text.slice(11, 16)} UTC`;
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
 	return typeof v === 'object' && v !== null && !Array.isArray(v);
 }

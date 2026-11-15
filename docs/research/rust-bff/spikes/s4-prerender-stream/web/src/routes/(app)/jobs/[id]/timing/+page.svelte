@@ -15,6 +15,7 @@ change and on unmount. Served by the `200.html` fallback.
 	import StatusBadge from '#lib/console/components/StatusBadge.svelte';
 	import Table from '#lib/console/components/Table.svelte';
 	import { browserTimer } from '#lib/follow.js';
+	import { jobTitle } from '#lib/job.js';
 	import { connectFollowTransport } from '#lib/log-transport.js';
 	import { isTaskId, STREAM_LABELS, taskFromSearch } from '#lib/timing.js';
 	import { TimingPage } from '#lib/timing.svelte.js';
@@ -55,7 +56,7 @@ change and on unmount. Served by the `200.html` fallback.
 	];
 </script>
 
-<svelte:head><title>Timing of {id} · Fleet</title></svelte:head>
+<svelte:head><title>{jobTitle('Timing of', id, ctl.error)}</title></svelte:head>
 
 {#snippet none()}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/snippet}
 
@@ -64,7 +65,7 @@ change and on unmount. Served by the `200.html` fallback.
 {:else if t !== undefined}
 	<header class="mb-4 flex flex-wrap items-center justify-between gap-2">
 		<h1 class="text-title">Timing of <span class="font-mono">{t.jobId}</span></h1>
-		<a href={base}>Job</a>
+		<a class="inline-flex min-h-6 items-center" href={base}>Job</a>
 	</header>
 
 	{#if t.summary.length > 0}
@@ -75,7 +76,7 @@ change and on unmount. Served by the `200.html` fallback.
 		<Table id="breakdown" caption="Time breakdown (job-relative ms)" columns={breakdown} rows={t.rows} compact>
 			{#snippet row(r)}
 				<tr>
-					<td class="max-w-80 truncate font-mono text-meta">{r.command}</td>
+					<td class="max-w-80 truncate font-mono text-meta" title={r.command}>{r.command}</td>
 					<td class="text-right tabular-nums">{r.startMs}</td>
 					<td class="text-right tabular-nums"
 						>{#if r.endMs !== undefined}{r.endMs}{:else}{@render none()}{/if}</td
@@ -100,14 +101,14 @@ change and on unmount. Served by the `200.html` fallback.
 				<Table id="tasks" caption="Shell tasks" columns={tasks} rows={t.rows} compact>
 					{#snippet row(r)}
 						<tr>
-							<td class="font-mono text-meta">
+							<td class="font-mono text-meta whitespace-nowrap">
 								{#if isTaskId(r.id)}
-									<a href="?task={r.id}" aria-current={selected?.id === r.id ? 'true' : undefined}>{r.id}</a>
+									<a href="?task={r.id}" class="inline-flex min-h-6 items-center" aria-current={selected?.id === r.id ? 'true' : undefined}>{r.id}</a>
 								{:else}
 									{r.id}
 								{/if}
 							</td>
-							<td class="max-w-48 truncate font-mono text-meta">{r.command}</td>
+							<td class="max-w-48 truncate font-mono text-meta" title={r.command}>{r.command}</td>
 							<td><StatusBadge status={r.status} /></td>
 						</tr>
 					{/snippet}

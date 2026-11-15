@@ -13,6 +13,7 @@ by the `200.html` fallback.
 	import StatusBadge from '#lib/console/components/StatusBadge.svelte';
 	import Time from '#lib/console/components/Time.svelte';
 	import { statusInfo } from '#lib/console/index.js';
+	import { jobTitle } from '#lib/job.js';
 	import { JobPage } from '#lib/job.svelte.js';
 
 	const ctl = new JobPage(
@@ -33,7 +34,7 @@ by the `200.html` fallback.
 	});
 </script>
 
-<svelte:head><title>Job {id} · Fleet</title></svelte:head>
+<svelte:head><title>{jobTitle('Job', id, ctl.error)}</title></svelte:head>
 
 {#if ctl.error !== undefined}
 	<ErrorState status={ctl.error} retryHref={page.url.pathname + page.url.search} />
@@ -68,8 +69,8 @@ by the `200.html` fallback.
 			<StatusBadge status={job.status} />
 		</h1>
 		<nav aria-label="Job links" class="flex gap-4">
-			<a href="{base}/timing">Timing</a>
-			<a href="/jobs">All jobs</a>
+			<a class="inline-flex min-h-6 items-center" href="{base}/timing">Timing</a>
+			<a class="inline-flex min-h-6 items-center" href="/jobs">All jobs</a>
 		</nav>
 	</header>
 
@@ -105,11 +106,11 @@ by the `200.html` fallback.
 			<div class="mb-2 flex flex-wrap items-center gap-4 text-small">
 				<span class="text-muted">{d.transcript.lines.length} entries</span>
 				{#if d.raw}
-					<a id="raw-toggle" href={base}>Pretty</a>
+					<a id="raw-toggle" class="inline-flex min-h-6 items-center" href={base}>Pretty</a>
 				{:else}
-					<a id="raw-toggle" href="{base}?raw=1">Raw</a>
+					<a id="raw-toggle" class="inline-flex min-h-6 items-center" href="{base}?raw=1">Raw</a>
 				{/if}
-				<a href="#tx-end">Jump to end</a>
+				<a class="inline-flex min-h-6 items-center" href="#tx-end">Jump to end</a>
 			</div>
 			{#if d.transcript.cut}
 				<Notice kind="warning">{d.transcript.cutText} <a href="{base}?raw=1">Open raw for the full stream.</a></Notice>

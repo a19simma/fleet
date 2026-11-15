@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { isJobId, jobApiPath, loadJob, summaryStats } from './job.js';
+import { isJobId, jobApiPath, jobTitle, loadJob, summaryStats } from './job.js';
 import { JobPage } from './job.svelte.js';
 
 const JOB = {
@@ -36,6 +36,14 @@ describe('job detail', () => {
 		expect(isJobId('42')).toBe(true);
 		expect(isJobId('9223372036854775807')).toBe(true);
 		for (const bad of ['', '0', '042', '9223372036854775808', '1a', '-1', ' 1', '1/2', '%31']) expect(isJobId(bad), bad).toBe(false);
+	});
+
+	test('job_title_hides_invalid_id_in_every_state', () => {
+		expect(jobTitle('Job', '<x>', undefined)).toBe('Not found · Fleet');
+		expect(jobTitle('Job', '<x>', 500)).toBe('Not found · Fleet');
+		expect(jobTitle('Job', '42', 404)).toBe('Not found · Fleet');
+		expect(jobTitle('Job', '42', undefined)).toBe('Job 42 · Fleet');
+		expect(jobTitle('Timing of', '42', 503)).toBe('Timing of 42 · Fleet');
 	});
 
 	test('job_api_path_sends_raw_only_when_set', () => {

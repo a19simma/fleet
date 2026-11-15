@@ -83,16 +83,21 @@ export function timingApiPath(id: string, task: string | undefined): string {
 	return task === undefined ? `/api/jobs/${id}/timing` : `/api/jobs/${id}/timing?task=${task}`;
 }
 
-/** The summary in fleet-ui order and wording; none when the server reported none. */
+/** Milliseconds as `1,234 ms`, grouped in thousands. */
+export function formatMs(ms: number): string {
+	return `${ms.toLocaleString('en-US')} ms`;
+}
+
+/** The summary in fleet-ui order and wording, values with a unit; none when the server reported none. */
 export function timingSummary(s: TimingSummary | undefined): Stat[] {
 	if (s === undefined) return [];
 	return [
-		{ label: 'Wall', value: String(s.wallMs) },
-		{ label: 'API wait', value: String(s.apiWaitMs) },
-		{ label: 'Tools', value: String(s.toolMs) },
-		{ label: 'Shell', value: String(s.shellMs) },
-		{ label: 'Idle', value: String(s.idleMs) },
-		{ label: 'Overhead', value: String(s.overheadMs) }
+		{ label: 'Wall', value: formatMs(s.wallMs) },
+		{ label: 'API wait', value: formatMs(s.apiWaitMs) },
+		{ label: 'Tools', value: formatMs(s.toolMs) },
+		{ label: 'Shell', value: formatMs(s.shellMs) },
+		{ label: 'Idle', value: formatMs(s.idleMs) },
+		{ label: 'Overhead', value: formatMs(s.overheadMs) }
 	];
 }
 

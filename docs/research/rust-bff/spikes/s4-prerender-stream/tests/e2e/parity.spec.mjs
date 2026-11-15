@@ -387,7 +387,7 @@ test('F15 /jobs/<id>/timing shows the summary, command rows and the ?task= log',
   await expect(rows(page, 'breakdown')).toHaveCount(2);
   await expect(rows(page, 'tasks').first()).toContainText('cargo test');
   await expect(page.locator('#timing-summary dt')).toHaveText(['Wall', 'API wait', 'Tools', 'Shell', 'Idle', 'Overhead']);
-  await expect(page.locator('#timing-summary dd')).toHaveText(['1000', '400', '300', '200', '60', '40']);
+  await expect(page.locator('#timing-summary dd')).toHaveText(['1,000 ms', '400 ms', '300 ms', '200 ms', '60 ms', '40 ms']);
   expect((await apiGet(stack, '/api/jobs/42/timing')).json.summary).toEqual(BASELINE.GetJobTiming.ok.summary);
   await page.goto(`${stack.origin}/jobs/42/timing?task=t-1`);
   await settled(page);

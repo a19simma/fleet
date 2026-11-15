@@ -96,13 +96,17 @@ describe('timing', () => {
 	test('timing_summary_labels', () => {
 		expect(timingSummary(undefined)).toEqual([]);
 		expect(timingSummary(SUMMARY)).toEqual([
-			{ label: 'Wall', value: '100' },
-			{ label: 'API wait', value: '40' },
-			{ label: 'Tools', value: '30' },
-			{ label: 'Shell', value: '20' },
-			{ label: 'Idle', value: '7' },
-			{ label: 'Overhead', value: '3' }
+			{ label: 'Wall', value: '100 ms' },
+			{ label: 'API wait', value: '40 ms' },
+			{ label: 'Tools', value: '30 ms' },
+			{ label: 'Shell', value: '20 ms' },
+			{ label: 'Idle', value: '7 ms' },
+			{ label: 'Overhead', value: '3 ms' }
 		]);
+	});
+
+	test('timing_summary_values_group_thousands_with_unit', () => {
+		expect(timingSummary({ ...SUMMARY, wallMs: 1_234_567 })[0]).toEqual({ label: 'Wall', value: '1,234,567 ms' });
 	});
 
 	test('timing_load_rows_in_every_status', async () => {

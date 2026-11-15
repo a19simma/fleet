@@ -90,4 +90,19 @@ describe('shell routes', () => {
 			expect(src).not.toContain(bad);
 		}
 	});
+
+	test('account_page_badge_hint_and_dates', () => {
+		const src = read('(app)/account/+page.svelte');
+		expect(src).toContain('<StatusBadge status={t.status} label={tokenLabel(t.status)} />');
+		expect(src).toContain('ctl.account?.passkeys.length === 1');
+		expect(src).not.toContain('<= 1');
+		expect(src).toContain('<time class="whitespace-nowrap" datetime={t.createdAt}>{displayDate(t.createdAt)}</time>');
+		expect(src).toContain('<time class="whitespace-nowrap" datetime={p.createdAt}>{displayDate(p.createdAt)}</time>');
+	});
+
+	test('root_error_page_titles_by_status_and_links_jobs', () => {
+		const src = read('+error.svelte');
+		expect(src).toContain("<title>{page.status === 404 ? 'Not found' : 'Error'} · Fleet</title>");
+		expect(src).toContain('<a class="inline-flex min-h-6 items-center" href="/jobs" data-sveltekit-reload>Go to jobs</a>');
+	});
 });

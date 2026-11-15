@@ -63,6 +63,11 @@ export function isJobId(id: string): boolean {
 	return /^[1-9][0-9]{0,18}$/u.test(id) && BigInt(id) <= MAX_I64;
 }
 
+/** The page title for job `id`; a malformed id or a 404 reads as not found, so the raw route param never reaches the title. */
+export function jobTitle(prefix: string, id: string, error: number | undefined): string {
+	return isJobId(id) && error !== 404 ? `${prefix} ${id} · Fleet` : 'Not found · Fleet';
+}
+
 /** The BFF path for job `id`; carries `?raw=1` only for the raw view. */
 export function jobApiPath(id: string, raw: boolean): string {
 	return raw ? `/api/jobs/${id}?raw=1` : `/api/jobs/${id}`;

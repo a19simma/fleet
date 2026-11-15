@@ -43,4 +43,30 @@ describe('login, boxes and jobs routes', () => {
 			for (const bad of ['{@html', 'page.url', 'searchParams', 'localStorage', 'console.']) expect(src, `${rel} ${bad}`).not.toContain(bad);
 		}
 	});
+
+	test('list_pages_show_busy_loading_until_data_or_error', () => {
+		for (const rel of [BOXES, JOBS]) {
+			expect(read(rel), rel).toMatch(/\{:else\}\s*<p class="text-muted" aria-busy="true">Loading<\/p>\s*\{\/if\}/u);
+		}
+	});
+
+	test('jobs_empty_hint_has_no_literal_backticks', () => {
+		expect(read(JOBS)).not.toContain('`fleet submit`');
+	});
+
+	test('boxes_needs_me_summary_is_status_not_alert', () => {
+		const src = read(BOXES);
+		expect(src).not.toContain('<Notice kind="warning">');
+		expect(src).toMatch(/<p id="needs-me" role="status"/u);
+	});
+
+	test('boxes_refresh_shows_on_error', () => {
+		expect(read(BOXES)).toMatch(/\{:else if ctl\.error !== undefined\}\s*<a class="[^"]*min-h-6[^"]*" href="\/boxes" data-sveltekit-reload>Refresh<\/a>/u);
+	});
+
+	test('list_table_links_have_min_target', () => {
+		for (const rel of [BOXES, JOBS]) {
+			expect(read(rel), rel).toContain('<a class="inline-flex min-h-6 items-center font-mono text-meta" href="/jobs/{encodeURIComponent(');
+		}
+	});
 });

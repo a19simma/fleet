@@ -14,7 +14,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 	import Notice from '#lib/console/components/Notice.svelte';
 	import StatusBadge from '#lib/console/components/StatusBadge.svelte';
 	import Table from '#lib/console/components/Table.svelte';
-	import { MAX_LABEL } from '#lib/account.js';
+	import { MAX_LABEL, displayDate, tokenLabel } from '#lib/account.js';
 	import { AccountPage } from '#lib/account.svelte.js';
 	import { SESSION_CONTEXT, type Session } from '#lib/session.js';
 
@@ -27,7 +27,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 	);
 
 	const ready = $derived(session()?.csrf !== undefined);
-	const onlyPasskey = $derived((ctl.account?.passkeys.length ?? 0) <= 1);
+	const onlyPasskey = $derived(ctl.account?.passkeys.length === 1);
 
 	onMount(() => {
 		const abort = new AbortController();
@@ -85,9 +85,9 @@ a device address show once in CopyOnce and are dropped on dismiss.
 			<Table id="token-table" caption="API tokens" captionHidden columns={tokenCols} rows={ctl.account.tokens}>
 				{#snippet row(t)}
 					<tr>
-						<td><StatusBadge status={t.status} /></td>
+						<td><StatusBadge status={t.status} label={tokenLabel(t.status)} /></td>
 						<td>{t.label}</td>
-						<td class="text-meta">{t.createdAt}</td>
+						<td class="text-meta"><time class="whitespace-nowrap" datetime={t.createdAt}>{displayDate(t.createdAt)}</time></td>
 						<td>
 							{#if t.status !== 'inactive'}
 								<form onsubmit={onSubmit(() => ctl.revoke(t.id))}>
@@ -124,7 +124,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 				{#snippet row(p)}
 					<tr>
 						<td>{p.name}</td>
-						<td class="text-meta">{p.createdAt}</td>
+						<td class="text-meta"><time class="whitespace-nowrap" datetime={p.createdAt}>{displayDate(p.createdAt)}</time></td>
 						<td class="text-meta">{p.lastUsedAt}</td>
 						<td>
 							<form onsubmit={onSubmit(() => ctl.deletePasskey(p.id))}>

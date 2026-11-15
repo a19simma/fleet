@@ -92,7 +92,7 @@ The prerendered shell holds the default filter bar, never rows.
 		{#snippet row(j)}
 			<tr>
 				<td><StatusBadge status={j.status} /></td>
-				<td><a class="font-mono text-meta" href="/jobs/{encodeURIComponent(j.id)}">{j.id}</a></td>
+				<td><a class="inline-flex min-h-6 items-center font-mono text-meta" href="/jobs/{encodeURIComponent(j.id)}">{j.id}</a></td>
 				<td>{j.repo}</td>
 				<td class="font-mono text-meta">
 					{#if j.box !== ''}{j.box}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/if}
@@ -111,7 +111,7 @@ The prerendered shell holds the default filter bar, never rows.
 			{:else}
 				<EmptyState
 					title="No jobs yet"
-					hint="Submit a job from the CLI with `fleet submit` or from the web."
+					hint="Submit a job from the CLI with fleet submit or from the web."
 					action={{ href: '/submit', label: 'Submit a job', reload: true }}
 				/>
 			{/if}
@@ -120,4 +120,6 @@ The prerendered shell holds the default filter bar, never rows.
 	{#if d.capped}
 		<p class="mt-2 text-small text-muted">Showing the newest 100. Narrow the filters to see older jobs.</p>
 	{/if}
+{:else}
+	<p class="text-muted" aria-busy="true">Loading</p>
 {/if}
