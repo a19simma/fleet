@@ -20,6 +20,22 @@ async function raw(url, init = {}) {
 
 const cookie = { cookie: `__Host-fleet_session=${SID}` };
 
+const FORBIDDEN = { error: 'forbidden', message: 'You do not have access to this page.' };
+
+function guarded(origin) {
+  return { ...cookie, origin, 'content-type': 'application/json', 'x-csrf-token': CSRF };
+}
+
+async function apiPost(stack, path, body) {
+  const res = await raw(`${stack.origin}${path}`, { method: 'POST', headers: guarded(stack.origin), body: JSON.stringify(body) });
+  return { ...res, json: res.body === '' ? undefined : JSON.parse(res.body) };
+}
+
+async function apiGet(stack, path) {
+  const res = await raw(`${stack.origin}${path}`, { headers: cookie });
+  return { ...res, json: JSON.parse(res.body) };
+}
+
 test('F1 / answers 303 to /jobs and the browser lands on the jobs page', async ({ page, stack }) => {
   const res = await raw(`${stack.origin}/`);
   expect(res.status).toBe(303);
@@ -53,6 +69,12 @@ test('F3 /readyz is 200 on any answer but Unavailable and 503 on Unavailable or 
   await raw(`${stack.origin}/readyz`, { headers: cookie });
   const [call] = await callsSince(control, from, 'GetSession');
   expect(call.session).toEqual([]);
+
+  await control.script('GetSession', { status: CODE.DEADLINE_EXCEEDED });
+  const deadline = await raw(`${stack.origin}/readyz`);
+  expect(deadline.status).toBe(503);
+  await control.script('GetSession', { status: CODE.INTERNAL });
+  expect((await raw(`${stack.origin}/readyz`)).status).toBe(200);
 });
 
 test('F4 /tokens answers 303 to /account#tokens', async ({ page, stack }) => {
@@ -121,6 +143,20 @@ test('F7 unported nav links proxy to the web router with forwarding headers repl
   const values = (name) => repos.headers.filter(([n]) => n === name).map(([, v]) => v);
   expect(values('x-forwarded-for')).toEqual(['127.0.0.1']);
   expect(values('x-forwarded-host')).not.toContain('evil.example');
+
+  const offFrom = (await control.web()).length;
+  const shell = await raw(`${stack.origin}/settings`);
+  expect(shell.status).toBe(200);
+  expect(shell.headers.get('content-type')).toMatch(/^text\/html/);
+  expect(shell.body).not.toContain('Topcoat page');
+  const notCeremony = await raw(`${stack.origin}/passkey/other/start`, { method: 'POST' });
+  expect(notCeremony.status).toBe(405);
+  expect(notCeremony.headers.get('allow')).toBe('GET,HEAD');
+  expect(notCeremony.body).toBe('');
+  const hostile = await raw(`${stack.origin}/work/%2Fetc`);
+  expect(hostile.status).toBe(400);
+  expect(hostile.body).toBe('Bad request');
+  expect((await control.web()).slice(offFrom)).toEqual([]);
 });
 
 test('F8 /login renders the passkey form with passkey.js; signed in goes to /jobs; no-JS POST is 400', async ({ page, stack, control, guard }) => {
@@ -135,8 +171,14 @@ test('F8 /login renders the passkey form with passkey.js; signed in goes to /job
   await expect(page.locator('html')).toHaveAttribute('data-passkey-js', 'loaded');
   await page.waitForLoadState('networkidle');
 
+  const postFrom = await mark(control);
+  const webFrom = (await control.web()).length;
   const post = await raw(`${stack.origin}/login`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'username=a' });
   expect(post.status).toBe(400);
+  expect(post.body).toBe('Passkey sign-in needs JavaScript in this browser.');
+  expect(post.headers.get('cache-control')).toBe('no-store');
+  expect(await callsSince(control, postFrom)).toEqual([]);
+  expect((await control.web()).slice(webFrom)).toEqual([]);
 
   await control.script('GetSession', BASELINE.GetSession);
   const signedIn = await raw(`${stack.origin}/login`, { headers: cookie });
@@ -163,6 +205,13 @@ test('F9 passkey ceremonies proxy with Set-Cookie passed through and no CSRF hea
   for (const path of ['/passkey/setup/finish', '/passkey/enroll/start', '/static/passkey.js']) {
     expect((await raw(`${stack.origin}${path}`, { method: path.endsWith('.js') ? 'GET' : 'POST' })).status, path).toBe(200);
   }
+
+  const bare = (await control.web()).length;
+  const noCsrf = await raw(`${stack.origin}/passkey/login/finish`, { method: 'POST', headers: { origin: stack.foreign, 'content-type': 'application/json' }, body: '{}' });
+  expect(noCsrf.status).toBe(200);
+  const [forwarded] = (await control.web()).slice(bare);
+  expect(`${forwarded.method} ${forwarded.target}`).toBe('POST /passkey/login/finish');
+  expect(forwarded.headers.map(([n]) => n)).not.toContain('x-csrf-token');
 });
 
 test('F10 sign out posts the form csrf to the proxied /logout and lands on /login', async ({ page, stack, control, guard }) => {
@@ -200,6 +249,14 @@ test('F12 /boxes lists boxes by status rank then name with the needs-me count', 
   const [call] = await callsSince(control, from, 'ListBoxesPage');
   expect(call.session).toEqual([SID]);
 
+  const asOfMs = Date.UTC(2026, 10, 15, 12, 0, 0);
+  await control.script('ListBoxesPage', { ok: { ...BASELINE.ListBoxesPage.ok, asOfMs } });
+  expect((await apiGet(stack, '/api/boxes')).json.asOfMs).toBe(asOfMs);
+  await page.reload();
+  await settled(page);
+  await expect(page.getByText(/^As of/)).toBeVisible();
+  await expect(page.locator('time[datetime="2026-11-15T12:00:00.000Z"]')).toHaveCount(1);
+
   await control.script('ListBoxesPage', { ok: { asOfMs: Date.now(), rows: [] } });
   await page.reload();
   await settled(page);
@@ -231,6 +288,50 @@ test('F13 /jobs lists jobs and applies status, box, repo and since filters from 
   expect(JSON.parse(bad.body)).toEqual({ error: 'bad request' });
 });
 
+test('F13 /jobs caps at 100 rows, honours archived and flags filtered; refusals never call upstream', async ({ page, stack, control }) => {
+  const job = (i) => ({ jobId: String(1000 + i), state: 4, box: 'b-live', repo: 'org/repo', createdMs: Date.now() - i * 1000, durationS: 1 });
+  await control.script('ListJobsPage', { ok: { jobs: Array.from({ length: 101 }, (_, i) => job(i)) } });
+  const capped = await apiGet(stack, '/api/jobs');
+  expect(capped.json.rows).toHaveLength(100);
+  expect(capped.json.capped).toBe(true);
+  expect(capped.json.filtered).toBe(false);
+  await page.goto(`${stack.origin}/jobs`);
+  await settled(page);
+  await expect(rows(page, 'jobs')).toHaveCount(100);
+  await expect(page.getByText('Showing the newest 100. Narrow the filters to see older jobs.')).toBeVisible();
+
+  await control.script('ListJobsPage', { ok: { jobs: Array.from({ length: 99 }, (_, i) => job(i)) } });
+  expect((await apiGet(stack, '/api/jobs')).json.capped).toBe(false);
+  await page.reload();
+  await settled(page);
+  await expect(rows(page, 'jobs')).toHaveCount(99);
+  await expect(page.getByText(/Showing the newest 100/)).toHaveCount(0);
+
+  await control.script('ListJobsPage', { ok: { jobs: [] } });
+  const archived = await apiGet(stack, '/api/jobs?archived=1');
+  expect(archived.json.filters).toEqual({ status: 'all', box: '', repo: '', since: 'any', archived: true });
+  expect(archived.json.filtered).toBe(false);
+  await page.goto(`${stack.origin}/jobs?archived=1`);
+  await settled(page);
+  await expect(page.getByRole('link', { name: 'Archive' })).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByText('No archived jobs')).toBeVisible();
+
+  const filtered = await apiGet(stack, '/api/jobs?box=b-live');
+  expect(filtered.json.filtered).toBe(true);
+  await page.goto(`${stack.origin}/jobs?box=b-live`);
+  await settled(page);
+  await expect(page.getByText('No jobs match these filters')).toBeVisible();
+
+  expect((await apiGet(stack, `/api/jobs?box=${'b'.repeat(200)}`)).status).toBe(200);
+  const from = await mark(control);
+  for (const q of [`box=${'b'.repeat(201)}`, `repo=${'r'.repeat(201)}`, 'since=1d', 'archived=2', 'status=Running', 'box=%20pad']) {
+    const res = await raw(`${stack.origin}/api/jobs?${q}`, { headers: cookie });
+    expect(res.status, q).toBe(400);
+    expect(JSON.parse(res.body), q).toEqual({ error: 'bad request' });
+  }
+  expect(await callsSince(control, from)).toEqual([]);
+});
+
 test('F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle', async ({ page, stack, control }) => {
   await page.goto(`${stack.origin}/jobs/42`);
   await settled(page);
@@ -250,12 +351,40 @@ test('F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle', 
   await expect(page.locator('#job-meta a[href^="javascript"]')).toHaveCount(0);
 });
 
+test('F14 transcript paging stops at MAX_PAGES and on a page that does not advance seq', async ({ page, stack, control }) => {
+  const MAX_PAGES = 20;
+  const pages = Array.from({ length: MAX_PAGES }, (_, i) => ({ ok: { chunks: [{ seq: i + 1, text: `page ${i + 1}` }], done: false } }));
+  await control.queue('ReadTranscript', pages);
+  let from = await mark(control);
+  const capped = await apiGet(stack, '/api/jobs/42?raw=1');
+  expect(await callsSince(control, from, 'ReadTranscript')).toHaveLength(MAX_PAGES);
+  expect(capped.json.transcript).toEqual({
+    lines: pages.map((p) => p.ok.chunks[0].text),
+    cut: true,
+    cutText: 'Transcript cut: the count of entries not shown is unknown.',
+  });
+
+  await control.queue('ReadTranscript', [
+    { ok: { chunks: [{ seq: 5, text: 'advanced' }], done: false } },
+    { ok: { chunks: [{ seq: 5, text: 'replayed' }], done: false } },
+  ]);
+  from = await mark(control);
+  await page.goto(`${stack.origin}/jobs/42?raw=1`);
+  await settled(page);
+  expect(await callsSince(control, from, 'ReadTranscript')).toHaveLength(2);
+  await expect(page.locator('pre[aria-label="Raw transcript"]')).toHaveText('advanced');
+  await expect(page.getByText('Transcript cut: the count of entries not shown is unknown.')).toBeVisible();
+});
+
 test('F15 /jobs/<id>/timing shows the summary, command rows and the ?task= log', async ({ page, stack }) => {
   await page.goto(`${stack.origin}/jobs/42/timing`);
   await settled(page);
   await expect(page.locator('#timing-summary')).toBeVisible();
   await expect(rows(page, 'breakdown')).toHaveCount(2);
   await expect(rows(page, 'tasks').first()).toContainText('cargo test');
+  await expect(page.locator('#timing-summary dt')).toHaveText(['Wall', 'API wait', 'Tools', 'Shell', 'Idle', 'Overhead']);
+  await expect(page.locator('#timing-summary dd')).toHaveText(['1000', '400', '300', '200', '60', '40']);
+  expect((await apiGet(stack, '/api/jobs/42/timing')).json.summary).toEqual(BASELINE.GetJobTiming.ok.summary);
   await page.goto(`${stack.origin}/jobs/42/timing?task=t-1`);
   await settled(page);
   await expect(page.locator('#task-log')).toContainText('test result: ok');
@@ -292,6 +421,13 @@ test('F16 log endpoint refuses a foreign Origin in the browser and never calls u
   expect(res.status()).toBe(403);
   expect(await res.request().headerValue('origin')).toBe(stack.foreign);
   await expect(page.locator('#stream-state')).toHaveAttribute('data-state', 'interrupted');
+  const direct = await raw(`${stack.origin}/poc.v1.LogService/Follow`, {
+    method: 'POST',
+    headers: { ...cookie, origin: stack.foreign, 'content-type': 'application/connect+proto' },
+    body: new Uint8Array([0, 0, 0, 0, 0]),
+  });
+  expect(direct.status).toBe(403);
+  expect(JSON.parse(direct.body)).toEqual(FORBIDDEN);
   expect(await callsSince(control, from, 'StreamShellLog')).toEqual([]);
   expect(await callsSince(control, from, 'GetJobTiming')).toHaveLength(1);
 });
@@ -348,9 +484,58 @@ test('F18 csrf endpoint refuses a foreign Origin in the browser with no upstream
   await page.getByRole('button', { name: 'Create token' }).click();
   const res = await refused;
   expect(res.status()).toBe(403);
+  expect(await res.json()).toEqual(FORBIDDEN);
   await expectGuardHeaders(res.request(), stack.foreign);
   expect(await callsSince(control, from, 'CreateApiToken')).toEqual([]);
   await expect(page.getByTestId('new-token-value')).toHaveCount(0);
+});
+
+test('F18 label is trimmed, 1 to 64 chars and plain text; refusals never call upstream', async ({ stack, control }) => {
+  const wide = '\u00e9'.repeat(64);
+  let from = await mark(control);
+  const ok = await apiPost(stack, '/api/tokens', { label: ` ${wide}\t` });
+  expect(ok.status).toBe(200);
+  expect(ok.json).toEqual({ label: wide, secret: 'fleet_e2e_token_secret' });
+  expect(await callsSince(control, from, 'CreateApiToken')).toHaveLength(1);
+
+  const refusal = { error: 'bad request', message: 'Label is too long or empty' };
+  from = await mark(control);
+  for (const label of ['\u00e9'.repeat(65), '   ', '', 'a\u0007b', 'a\u2028b', 'a\u0085b']) {
+    const res = await apiPost(stack, '/api/tokens', { label });
+    expect(res.status, JSON.stringify(label)).toBe(400);
+    expect(res.json, JSON.stringify(label)).toEqual(refusal);
+  }
+  const missing = await apiPost(stack, '/api/tokens', {});
+  expect(missing.status).toBe(400);
+  expect(missing.json).toEqual(refusal);
+  expect(await callsSince(control, from, 'CreateApiToken')).toEqual([]);
+});
+
+test('F9 /api writes without the x-csrf-token header are refused before any upstream call', async ({ stack, control }) => {
+  const from = await mark(control);
+  const headers = guarded(stack.origin);
+  delete headers['x-csrf-token'];
+  const res = await raw(`${stack.origin}/api/tokens`, { method: 'POST', headers, body: JSON.stringify({ label: 'ci' }) });
+  expect(res.status).toBe(403);
+  expect(JSON.parse(res.body)).toEqual(FORBIDDEN);
+  expect(res.headers.get('cache-control')).toBe('no-store');
+  expect(await callsSince(control, from)).toEqual([]);
+});
+
+test('F19 revoke id must match ^[1-9][0-9]{0,18}$ within i64; refusals never call upstream', async ({ stack, control }) => {
+  let from = await mark(control);
+  const max = await apiPost(stack, '/api/tokens/9223372036854775807/revoke', {});
+  expect(max.status).toBe(200);
+  expect(max.json).toEqual({ revoked: true });
+  expect(await callsSince(control, from, 'RevokeApiToken')).toHaveLength(1);
+
+  from = await mark(control);
+  for (const id of ['0', '01', '9223372036854775808', '12345678901234567890', '-1', '1a', '%31']) {
+    const res = await apiPost(stack, `/api/tokens/${id}/revoke`, {});
+    expect(res.status, id).toBe(400);
+    expect(res.json, id).toEqual({ error: 'bad request', message: 'Could not revoke the token' });
+  }
+  expect(await callsSince(control, from, 'RevokeApiToken')).toEqual([]);
 });
 
 test('F19 revoke token posts with csrf and calls RevokeApiToken', async ({ page, stack, control }) => {

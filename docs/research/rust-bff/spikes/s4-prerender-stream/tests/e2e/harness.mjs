@@ -8,6 +8,8 @@ import { test as base, expect } from '@playwright/test';
 import { DEBUG_DIR } from './paths.mjs';
 
 const READY_DEADLINE_MS = 20_000;
+const BIND_ATTEMPTS = 5;
+const ADDR_IN_USE = /address already in use/i;
 const LOG_CAP_BYTES = 1 << 20;
 const PORT_LINE_CAP = 4096;
 const COOKIE = '__Host-fleet_session';
@@ -77,9 +79,22 @@ function launch(file, args, logBase, onLine) {
   const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   const closeOut = capture(child.stdout, `${logBase}.out.log`, onLine);
   const closeErr = capture(child.stderr, `${logBase}.err.log`);
-  const exited = new Promise((r) => child.once('exit', r));
+  let spawnError;
+  const exited = new Promise((r) => {
+    child.once('close', () => r());
+    child.once('error', (error) => {
+      spawnError = error;
+      r();
+    });
+  });
+  child.stdin.on('error', () => {});
   return {
     child,
+    exited,
+    errLog: `${logBase}.err.log`,
+    get spawnError() {
+      return spawnError;
+    },
     async stop() {
       if (child.exitCode === null && child.signalCode === null) {
         try {
@@ -94,29 +109,40 @@ function launch(file, args, logBase, onLine) {
   };
 }
 
-async function startFake(runDir, tag) {
+/**
+ * Starts the fake and resolves with its ports.
+ *
+ * Rejects when the binary cannot spawn, exits before its port line, or prints none within the deadline.
+ */
+export async function startFake(runDir, tag, file = path.join(DEBUG_DIR, 'examples', 'fake-fleet')) {
   let resolveLine;
   const lineP = new Promise((r) => {
     resolveLine = r;
   });
-  const proc = launch(path.join(DEBUG_DIR, 'examples', 'fake-fleet'), ['--port', '0'], path.join(runDir, `fake-${tag}`), resolveLine);
-  const timer = sleep(READY_DEADLINE_MS).then(() => undefined);
-  const line = await Promise.race([lineP, timer]);
+  const proc = launch(file, ['--port', '0'], path.join(runDir, `fake-${tag}`), resolveLine);
+  const exitedEarly = proc.exited.then(() => 'exited');
+  const timer = sleep(READY_DEADLINE_MS).then(() => 'deadline');
+  const line = await Promise.race([lineP, exitedEarly, timer]);
   let ports;
   try {
-    ports = JSON.parse(line ?? '');
-  } catch {
+    if (line === 'exited') throw new Error(proc.spawnError ? 'fake-fleet failed to spawn' : 'fake-fleet exited before its port line');
+    if (line === 'deadline') throw new Error('fake-fleet printed no port line before the deadline');
+    try {
+      ports = JSON.parse(line ?? '');
+    } catch {
+      throw new Error('fake-fleet printed no port line');
+    }
+  } catch (error) {
     await proc.stop();
-    throw new Error('fake-fleet printed no port line');
+    throw error;
   }
   return { ...proc, ports };
 }
 
-async function startS4(runDir, tag, fakePorts) {
-  const port = await freePort();
+async function launchS4(runDir, tag, fakePorts, port, file) {
   const origin = `http://127.0.0.1:${port}`;
   const proc = launch(
-    path.join(DEBUG_DIR, 's4-prerender-stream'),
+    file,
     [
       '--port', String(port),
       '--origin', origin,
@@ -125,19 +151,47 @@ async function startS4(runDir, tag, fakePorts) {
     ],
     path.join(runDir, `s4-${tag}`),
   );
+  let gone = false;
+  proc.exited.then(() => {
+    gone = true;
+  });
   const deadline = Date.now() + READY_DEADLINE_MS;
   for (;;) {
-    if (proc.child.exitCode !== null || Date.now() > deadline) {
+    if (gone) {
       await proc.stop();
-      throw new Error('s4 did not become healthy');
+      const err = fs.existsSync(proc.errLog) ? fs.readFileSync(proc.errLog, 'utf8') : '';
+      return { retry: ADDR_IN_USE.test(err), error: new Error(proc.spawnError ? 's4 failed to spawn' : 's4 exited before it became healthy') };
+    }
+    if (Date.now() > deadline) {
+      await proc.stop();
+      return { retry: false, error: new Error('s4 did not become healthy before the deadline') };
     }
     try {
       const res = await fetch(`${origin}/healthz`, { signal: AbortSignal.timeout(1_000) });
-      if (res.status === 200) break;
+      if (res.status === 200 && !gone) {
+        await sleep(200);
+        if (!gone) return { proc: { ...proc, port, origin, foreign: `http://localhost:${port}` } };
+      }
     } catch {}
-    await sleep(100);
+    await Promise.race([sleep(100), proc.exited]);
   }
-  return { ...proc, port, origin, foreign: `http://localhost:${port}` };
+}
+
+/**
+ * Starts s4 on a port from `pickPort` and resolves once `/healthz` answers from the live child.
+ *
+ * A child that exits with "address already in use" is relaunched on a fresh port, at most `BIND_ATTEMPTS` times.
+ * Any other early exit or a spawn error rejects at once.
+ */
+export async function startS4(runDir, tag, fakePorts, { pickPort = freePort, file = path.join(DEBUG_DIR, 's4-prerender-stream') } = {}) {
+  let last;
+  for (let attempt = 1; attempt <= BIND_ATTEMPTS; attempt++) {
+    const result = await launchS4(runDir, `${tag}-a${attempt}`, fakePorts, await pickPort(), file);
+    if (result.proc) return { ...result.proc, attempts: attempt };
+    last = result.error;
+    if (!result.retry) throw last;
+  }
+  throw new Error(`s4 could not bind a port in ${BIND_ATTEMPTS} attempts`, { cause: last });
 }
 
 /** Client for the fake's control API. */

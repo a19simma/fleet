@@ -2,9 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { OUT_DIR } from './paths.mjs';
-
-/** Returns one entry per log file and credential found in `dir`. */
+/** Returns `{ logs, leaks }`: the `.log` file names in `dir` and one `"<file>: <credential>"` entry per credential found in a log. */
 function grepLogs(dir, secrets) {
   const logs = fs.readdirSync(dir).filter((f) => f.endsWith('.log'));
   const leaks = [];
@@ -17,9 +15,8 @@ function grepLogs(dir, secrets) {
   return { logs, leaks };
 }
 
-function plantedControl() {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const dir = path.join(OUT_DIR, `grep-control-${stamp}-${randomBytes(3).toString('hex')}`);
+function plantedControl(runDir) {
+  const dir = path.join(runDir, 'grep-control');
   fs.mkdirSync(dir, { recursive: true });
   const sentinels = [`e2e-sid-${randomBytes(12).toString('hex')}`, `e2e-csrf-${randomBytes(12).toString('hex')}`];
   fs.writeFileSync(
@@ -37,7 +34,7 @@ export default async function globalTeardown() {
   const runDir = process.env.S4_E2E_RUN;
   const secrets = [process.env.S4_E2E_SID, process.env.S4_E2E_CSRF];
   if (!runDir || secrets.some((s) => !s)) throw new Error('log grep: run directory or credentials missing');
-  plantedControl();
+  plantedControl(runDir);
   const { logs, leaks } = grepLogs(runDir, secrets);
   if (!logs.some((f) => f.startsWith('s4-'))) throw new Error('log grep: no s4 log captured');
   const control = logs.some(
