@@ -1,0 +1,192 @@
+//! `fleet profile push`: uploads Local refs to the server with `CreateProfile`.
+//!
+//! Every ref is read hash-verified from the store and passes the capture checks again before
+//! the first call, so a refusal sends nothing. Server failures map to fixed messages that echo
+//! no server text.
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::PathBuf;
+
+use fleet_core::ProfileHash;
+use fleet_proto::v1::{CreateProfileRequest, ProfileVersion};
+use tonic::{Code, Status};
+
+use crate::profile::ProfilesClient;
+use crate::profile::local::{self, INVALID, LocalEnv, UNKNOWN_REF};
+use crate::{CliError, Scrub};
+
+/// Exit 1: the server denied the caller this profile or its contents.
+pub const PERMISSION_DENIED: &str =
+    "the server refused the push: permission denied for this profile or its contents";
+/// Exit 1: the server could not be reached or is shutting down.
+pub const UNAVAILABLE: &str = "the server is unavailable: retry the push";
+/// Exit 1: the request or the reply exceeds the profile message size limit.
+pub const OVERSIZED: &str = "the push or the server reply exceeds the profile size limit";
+/// Exit 1: the server refused the name or the content as invalid.
+pub const REJECTED: &str = "the server refused the profile or its name as invalid";
+/// Exit 1: the server refused the client token.
+pub const UNAUTHENTICATED: &str = "the server refused the client token";
+/// Exit 1: any other server failure.
+pub const FAILED: &str = "the server failed the push";
+/// Exit 5: the server reports a hash other than the one of the bytes sent.
+pub const MISMATCH: &str =
+    "refused: the server reported a profile hash that differs from the local one";
+
+/// Arguments of `fleet profile push`.
+#[derive(Debug, clap::Args)]
+pub struct PushArgs {
+    /// Local profile name.
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub name: Option<String>,
+    /// Push every local profile but baselines.
+    #[arg(long)]
+    pub all: bool,
+    /// Server profile name; the local name when absent.
+    #[arg(long = "as", value_name = "SERVER_NAME", conflicts_with = "all")]
+    pub as_name: Option<String>,
+    /// Store root; beats `FLEET_PROFILE_STORE`.
+    #[arg(long)]
+    pub store: Option<PathBuf>,
+    /// Print the canonical JSON that would be sent and send nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// One checked Profile ready to send.
+#[derive(Debug)]
+pub struct Outgoing {
+    local: String,
+    server: String,
+    hash: ProfileHash,
+    content_json: String,
+}
+
+/// The refs `push` sends and the Baselines `--all` skipped, in name order.
+#[derive(Debug, Default)]
+pub struct Plan {
+    outgoing: Vec<Outgoing>,
+    skipped: Vec<String>,
+}
+
+/// Reads and checks every ref `args` names. Nothing is sent.
+///
+/// # Errors
+///
+/// Returns [`CliError::Content`] for a secret, an invalid Profile or a store that fails
+/// verification, [`CliError::Refused`] for an unknown ref and [`CliError::Usage`] for a bad
+/// ref name.
+pub fn prepare(args: &PushArgs, env: &LocalEnv) -> Result<Plan, CliError> {
+    let (store, refs) = local::open_refs(args.store.as_deref(), env)?;
+    let mut plan = Plan::default();
+    let mut add = |name: &str, entry| -> Result<(), CliError> {
+        let profile = local::checked(&store, entry)?;
+        let content_json =
+            String::from_utf8(profile.canonical_json()).map_err(|_| CliError::Content(INVALID))?;
+        plan.outgoing.push(Outgoing {
+            local: name.to_owned(),
+            server: args.as_name.clone().unwrap_or_else(|| name.to_owned()),
+            hash: entry.hash,
+            content_json,
+        });
+        Ok(())
+    };
+    match &args.name {
+        Some(raw) if !args.all => {
+            let name = local::parse_ref(raw)?;
+            let entry = refs.get(&name).ok_or(CliError::Refused(UNKNOWN_REF))?;
+            add(name.as_str(), entry)?;
+        }
+        _ => {
+            for (name, entry) in refs.iter() {
+                if local::is_baseline(name, entry) {
+                    plan.skipped.push(name.as_str().to_owned());
+                } else {
+                    add(name.as_str(), entry)?;
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// `push --dry-run`: prints each ref, the server name, the hash and the exact canonical JSON.
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] when the output cannot be written.
+pub fn print_dry_run(plan: &Plan, out: &mut impl Write) -> Result<(), CliError> {
+    let mut text = skipped(plan);
+    for item in &plan.outgoing {
+        let _ = writeln!(
+            text,
+            "would push {} as {} {}\n{}",
+            item.local,
+            local::one_line(&item.server),
+            item.hash,
+            item.content_json
+        );
+    }
+    out.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn skipped(plan: &Plan) -> String {
+    let mut text = String::new();
+    for name in &plan.skipped {
+        let _ = writeln!(text, "skipped {name}: baseline");
+    }
+    text
+}
+
+fn refusal(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => PERMISSION_DENIED,
+        Code::Unavailable => UNAVAILABLE,
+        Code::ResourceExhausted | Code::OutOfRange => OVERSIZED,
+        Code::InvalidArgument => REJECTED,
+        Code::Unauthenticated => UNAUTHENTICATED,
+        _ => FAILED,
+    })
+}
+
+fn write_reply(
+    out: &mut impl Write,
+    scrub: &Scrub,
+    local: &str,
+    reply: &ProfileVersion,
+) -> std::io::Result<()> {
+    writeln!(out, "local: {local}")?;
+    writeln!(out, "name: {}", scrub.ident(&reply.name))?;
+    writeln!(out, "version: {}", reply.version)?;
+    writeln!(out, "hash: {}", scrub.ident(&reply.hash))?;
+    writeln!(out, "created: {}", if reply.created { "yes" } else { "no" })
+}
+
+/// `fleet profile push`: sends each checked Profile with `CreateProfile` and prints the server
+/// version. Stops at the first failure.
+pub(crate) async fn push(
+    client: &mut ProfilesClient,
+    scrub: &Scrub,
+    plan: Plan,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    out.write_all(skipped(&plan).as_bytes())?;
+    for item in plan.outgoing {
+        let reply = client
+            .create_profile(CreateProfileRequest {
+                name: item.server,
+                content_json: item.content_json,
+                content_toml: String::new(),
+                edit: false,
+            })
+            .await
+            .map_err(|s| refusal(&s))?
+            .into_inner();
+        if reply.hash != item.hash.to_string() {
+            return Err(CliError::Content(MISMATCH));
+        }
+        write_reply(out, scrub, &item.local, &reply)?;
+    }
+    Ok(())
+}

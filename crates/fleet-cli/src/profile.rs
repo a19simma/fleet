@@ -533,7 +533,7 @@ pub mod local {
         RefName::new(raw).map_err(store_error)
     }
 
-    fn is_baseline(name: &RefName, entry: &RefEntry) -> bool {
+    pub(crate) fn is_baseline(name: &RefName, entry: &RefEntry) -> bool {
         name.as_str().eq_ignore_ascii_case(BASELINE) || entry.origin == BASELINE
     }
 
@@ -784,6 +784,34 @@ pub mod local {
         Ok(())
     }
 
+    /// Opens the store a reading verb such as `push` names and reads its refs.
+    pub(crate) fn open_refs(
+        store: Option<&Path>,
+        env: &LocalEnv,
+    ) -> Result<(Store, Refs), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let refs = opened.read_refs().map_err(store_error)?;
+        Ok((opened, refs))
+    }
+
+    /// Parses a ref name, refusing an invalid one as a usage error.
+    pub(crate) fn parse_ref(raw: &str) -> Result<RefName, CliError> {
+        ref_name(raw)
+    }
+
+    /// Reads the hash-verified object `entry` names and re-runs the validation and secret
+    /// checks of capture on it.
+    pub(crate) fn checked(store: &Store, entry: &RefEntry) -> Result<Profile, CliError> {
+        let profile = store.get(&entry.hash).map_err(store_error)?;
+        profile
+            .validate()
+            .map_err(|e| capture_refusal(CaptureError::Invalid(e)))?;
+        scan_secrets(&profile)?;
+        Ok(profile)
+    }
+
     fn capture_live(target: &Path) -> Result<projection::Captured, CliError> {
         let snapshot = read_target(target)?;
         let captured = projection::capture(TargetKind::User, &snapshot).map_err(capture_refusal)?;
@@ -861,7 +889,7 @@ pub mod local {
         Ok(())
     }
 
-    fn one_line(text: &str) -> String {
+    pub(crate) fn one_line(text: &str) -> String {
         sanitise_text(
             &fleet_core::Redactor::new(None::<String>),
             text,

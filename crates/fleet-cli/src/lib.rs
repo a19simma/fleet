@@ -15,6 +15,7 @@ mod pretty;
 pub mod profile;
 pub mod profile_apply;
 pub mod profile_store;
+pub mod profile_sync;
 pub mod repo;
 pub mod retro;
 pub mod stats;
@@ -381,6 +382,9 @@ pub enum ProfileAction {
         #[arg(long)]
         force: bool,
     },
+    /// Upload a local profile, or every one but baselines, with the canonical JSON stored.
+    /// Re-runs the secret check first; a refusal sends nothing.
+    Push(profile_sync::PushArgs),
     /// Delete store objects no local profile, active pointer or switch journal refers to.
     Gc {
         /// Store root; beats `FLEET_PROFILE_STORE`.
@@ -1192,6 +1196,22 @@ async fn run_family(
     retro::execute(call, &mut session.retro, &session.scrub, out).await
 }
 
+async fn run_push(
+    args: &profile_sync::PushArgs,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let plan = profile_sync::prepare(args, local)?;
+    if args.dry_run {
+        return profile_sync::print_dry_run(&plan, out);
+    }
+    let session = session(env, timeouts).await?;
+    let mut client = session.profiles;
+    profile_sync::push(&mut client, &session.scrub, plan, out).await
+}
+
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
@@ -1241,6 +1261,7 @@ async fn run_profile(
         ProfileAction::Gc { store, dry_run } => {
             profile::local::gc(store.as_deref(), dry_run, local, out)
         }
+        ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;
