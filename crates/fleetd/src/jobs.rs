@@ -1967,6 +1967,62 @@ mod tests {
         }
     }
 
+    fn kimi_selecting(item_id: &str) -> Result<(Job, Profile), Box<dyn std::error::Error>> {
+        let profile = Profile {
+            selection: fleet_core::Selection::from_json(
+                format!(r#"[{{"item_id":"{item_id}"}}]"#).as_bytes(),
+            )?,
+            ..Profile::default()
+        };
+        let job = Job {
+            agent: "kimi".into(),
+            ..profile_job(&profile)
+        };
+        Ok((job, profile))
+    }
+
+    fn snapshot_subagent(
+        id: &str,
+    ) -> Result<fleet_proto::v1::CatalogItem, fleet_core::catalog::CatalogError> {
+        let item = fleet_core::catalog::CatalogItem::new(
+            fleet_core::catalog::CatalogKind::Subagent,
+            id,
+            id,
+            "body",
+        )?;
+        Ok(fleet_proto::v1::CatalogItem {
+            id: id.to_owned(),
+            kind: fleet_proto::v1::CatalogKind::Subagent.into(),
+            name: id.to_owned(),
+            content: "body".to_owned(),
+            digest: item.digest().to_vec(),
+            admin_enabled: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_kimi_job_without_a_snapshot_loads_its_profile_with_no_catalog_note() -> TestResult {
+        let (job, profile) = kimi_selecting("agent-0")?;
+        let fx = fixture(Ok(reply_for(&job, profile.canonical_json())))?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        assert!(fx.runner.load_profile(&job, shutdown).await.is_ok());
+        assert!(fx.runner.agent.has_profile(&job));
+        assert!(!fx.runner.agent.has_notes(&job));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_kimi_job_with_a_legacy_snapshot_queues_a_catalog_note() -> TestResult {
+        let (job, profile) = kimi_selecting("agent-0")?;
+        let mut reply = reply_for(&job, profile.canonical_json());
+        reply.catalog = vec![snapshot_subagent("agent-0")?, snapshot_subagent("agent-1")?];
+        let fx = fixture(Ok(reply))?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        assert!(fx.runner.load_profile(&job, shutdown).await.is_ok());
+        assert!(fx.runner.agent.has_notes(&job));
+        Ok(())
+    }
+
     fn errors(reports: &mut mpsc::UnboundedReceiver<ReportJobRequest>) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(report) = reports.try_recv() {
