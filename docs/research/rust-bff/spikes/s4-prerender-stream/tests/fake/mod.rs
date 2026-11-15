@@ -2,7 +2,8 @@
 //!
 //! [`Fake::start`] serves `FleetSession`, `FleetBoxes`, `FleetJobs` and
 //! `FleetAccount` on an ephemeral `127.0.0.1` port. Each RPC answers with the
-//! [`Reply`] scripted for its method name, [`Reply::Empty`] when unscripted.
+//! next [`Reply`] queued for its method name by [`Fake::script_queue`], else
+//! the [`Reply`] scripted for it, [`Reply::Empty`] when unscripted.
 //! `StreamShellLog` plays the [`Step`] list from [`Fake::script_stream`]. Every
 //! call is recorded as a [`Call`] with its session and CSRF metadata, and a
 //! handler dropped before it finished counts as a cancellation.
@@ -154,6 +155,7 @@ impl std::error::Error for UnknownMethod {}
 
 struct State {
     replies: Mutex<HashMap<&'static str, Reply>>,
+    queues: Mutex<HashMap<&'static str, VecDeque<Reply>>>,
     steps: Mutex<Vec<Step>>,
     calls: Mutex<Vec<Call>>,
     cancellations: watch::Sender<usize>,
@@ -205,6 +207,16 @@ impl Handler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(call);
+        let queued = self
+            .state
+            .queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(method)
+            .and_then(VecDeque::pop_front);
+        if let Some(reply) = queued {
+            return reply;
+        }
         self.state
             .replies
             .lock()
@@ -343,6 +355,7 @@ impl Fake {
         let addr = listener.local_addr()?;
         let state = Arc::new(State {
             replies: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
             steps: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             cancellations: watch::Sender::new(0),
@@ -391,6 +404,22 @@ impl Fake {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, reply);
+        Ok(())
+    }
+
+    /// Queue `replies` for the next calls of `method`, one per call, ahead of its [`Fake::script`] reply.
+    pub fn script_queue(&self, method: &str, replies: Vec<Reply>) -> Result<(), UnknownMethod> {
+        let key = METHODS
+            .iter()
+            .find(|m| **m == method)
+            .ok_or(UnknownMethod)?;
+        self.state
+            .queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .extend(replies);
         Ok(())
     }
 

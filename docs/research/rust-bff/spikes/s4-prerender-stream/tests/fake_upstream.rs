@@ -64,6 +64,31 @@ async fn ok_reply_carries_the_scripted_message() -> TestResult {
 }
 
 #[tokio::test]
+async fn queued_replies_answer_in_order_then_the_sticky_reply() -> TestResult {
+    let fake = Fake::start().await?;
+    let first = GetSessionReply {
+        username: "first".into(),
+        ..GetSessionReply::default()
+    };
+    let sticky = GetSessionReply {
+        username: "sticky".into(),
+        ..GetSessionReply::default()
+    };
+    fake.script("GetSession", Reply::ok(&sticky))?;
+    fake.script_queue(
+        "GetSession",
+        vec![Reply::ok(&first), Reply::Status(Code::NotFound)],
+    )?;
+    assert_eq!(get_session(&fake).await??, first);
+    let second = get_session(&fake).await?;
+    assert_eq!(second.map_err(|s| s.code()), Err(Code::NotFound));
+    assert_eq!(get_session(&fake).await??, sticky);
+    assert_eq!(get_session(&fake).await??, sticky);
+    assert!(fake.script_queue("Nope", vec![Reply::Empty]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unscripted_reply_is_empty() -> TestResult {
     let fake = Fake::start().await?;
     assert_eq!(get_session(&fake).await??, GetSessionReply::default());

@@ -57,7 +57,7 @@ const ARCHIVED_FILTERS: [(&str, bool); 2] = [("0", false), ("1", true)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Status {
+pub(crate) enum Status {
     NeedsMe,
     Failed,
     Lost,
@@ -80,6 +80,13 @@ impl Status {
         }
     }
 
+    pub(crate) const fn ended(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::Lost | Self::Done | Self::Inactive
+        )
+    }
+
     fn from_box(state: i32, busy: bool) -> Self {
         match BoxPageState::try_from(state) {
             Ok(BoxPageState::Live) if busy => Self::Running,
@@ -90,7 +97,7 @@ impl Status {
         }
     }
 
-    fn from_job(state: i32) -> Self {
+    pub(crate) fn from_job(state: i32) -> Self {
         match JobState::try_from(state) {
             Ok(JobState::Running) => Self::Running,
             Ok(JobState::Queued) => Self::Queued,
@@ -277,6 +284,19 @@ struct BadRequest {
     error: &'static str,
 }
 
+/// 400 `{"error":"bad request"}` with `no-store`, for a refused page request.
+pub(crate) fn bad_request() -> Response {
+    no_store(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(BadRequest {
+                error: "bad request",
+            }),
+        )
+            .into_response(),
+    )
+}
+
 /// Parse the `/api/jobs` filters ahead of the session middleware.
 ///
 /// A hostile query is 400 `{"error":"bad request"}` with no upstream call.
@@ -286,15 +306,7 @@ pub(crate) async fn filter_gate(mut req: Request, next: Next) -> Response {
             req.extensions_mut().insert(filters);
             next.run(req).await
         }
-        Err(BadFilter) => no_store(
-            (
-                StatusCode::BAD_REQUEST,
-                Json(BadRequest {
-                    error: "bad request",
-                }),
-            )
-                .into_response(),
-        ),
+        Err(BadFilter) => bad_request(),
     }
 }
 
@@ -320,7 +332,7 @@ struct JobsBody {
     rows: Vec<JobRow>,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -370,6 +382,23 @@ pub(crate) async fn jobs(
 #[cfg(test)]
 mod tests {
     use super::Status;
+
+    #[test]
+    fn ended_matches_the_fleet_ui_table() {
+        let ended: Vec<bool> = [
+            Status::NeedsMe,
+            Status::Failed,
+            Status::Lost,
+            Status::Running,
+            Status::Queued,
+            Status::Done,
+            Status::Inactive,
+        ]
+        .iter()
+        .map(|s| s.ended())
+        .collect();
+        assert_eq!(ended, vec![false, true, true, false, false, true, true]);
+    }
 
     #[test]
     fn ranks_follow_the_fleet_ui_order() {

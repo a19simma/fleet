@@ -13,7 +13,7 @@ use tonic::{
 };
 
 use crate::{
-    Credentials,
+    Credentials, MAX_PAGES,
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
 };
 
@@ -28,6 +28,7 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Upstream {
     channel: Channel,
     ready_timeout: Duration,
+    max_pages: usize,
 }
 
 impl Upstream {
@@ -36,7 +37,14 @@ impl Upstream {
         Self {
             channel,
             ready_timeout,
+            max_pages: MAX_PAGES,
         }
+    }
+
+    /// Cap `GET /api/jobs/{id}` at `max_pages` `ReadTranscript` calls instead of [`MAX_PAGES`].
+    #[must_use]
+    pub fn with_max_pages(self, max_pages: usize) -> Self {
+        Self { max_pages, ..self }
     }
 
     /// Lazily connecting channel to `url` with [`READY_TIMEOUT`].
@@ -58,6 +66,10 @@ impl Upstream {
 
     pub(crate) const fn call_timeout(&self) -> Duration {
         self.ready_timeout
+    }
+
+    pub(crate) const fn max_pages(&self) -> usize {
+        self.max_pages
     }
 }
 

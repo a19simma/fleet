@@ -19,6 +19,7 @@ use tonic::Code;
 use crate::{
     Credentials, Csrf, SessionId, Upstream,
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
+    job::{job, job_gate},
     pages::{boxes, filter_gate, jobs},
 };
 
@@ -236,11 +237,17 @@ pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
         .route("/api/jobs", get(jobs))
         .route_layer(from_fn_with_state(upstream.clone(), require))
         .route_layer(from_fn(filter_gate));
+    let detail = Router::new()
+        .route("/api/jobs/", get(job))
+        .route("/api/jobs/{id}", get(job))
+        .route_layer(from_fn_with_state(upstream.clone(), require))
+        .route_layer(from_fn(job_gate));
     Router::new()
         .route("/api/session", get(session_json))
         .route("/api/boxes", get(boxes))
         .route_layer(from_fn_with_state(upstream, require))
         .merge(jobs)
+        .merge(detail)
 }
 
 #[cfg(test)]

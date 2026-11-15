@@ -11,6 +11,7 @@ use rust_embed::Embed;
 
 mod credentials;
 mod health;
+mod job;
 mod page_error;
 mod pages;
 mod proxy;
@@ -26,6 +27,11 @@ pub use health::{READY_TIMEOUT, Upstream};
 
 pub use page_error::{
     MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PageError,
+};
+
+pub use job::{
+    CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, MAX_JOB_QUERY,
+    MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES, PAGE_LIMIT,
 };
 
 pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
