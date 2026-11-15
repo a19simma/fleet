@@ -167,6 +167,7 @@ test('F8 /login renders the passkey form with passkey.js; signed in goes to /job
   expect(signedOut.headers.get('cache-control')).toBe('no-store');
   await page.goto(`${stack.origin}/login`);
   await expect(page.locator('main#app[data-mode="login"] form#passkey-form #username')).toBeVisible();
+  await expect(page.locator('#app')).toHaveCount(1);
   await expect(page.locator('#status')).toHaveAttribute('role', 'status');
   await expect(page.locator('html')).toHaveAttribute('data-passkey-js', 'loaded');
   await page.waitForLoadState('networkidle');
@@ -335,6 +336,9 @@ test('F13 /jobs caps at 100 rows, honours archived and flags filtered; refusals 
 test('F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle', async ({ page, stack, control }) => {
   await page.goto(`${stack.origin}/jobs/42`);
   await settled(page);
+  await expect(page.locator('#needs-js')).toHaveCount(0);
+  await expect(page.locator('main')).toHaveCount(1);
+  await expect(page.locator('#app')).toHaveCount(1);
   await expect(page.locator('#job-meta')).toContainText('org/repo');
   await expect(page.locator('#job-meta a[href="https://github.example/org/repo/pull/7"]')).toBeVisible();
   await expect(page.locator('ol[aria-label="Transcript entries"]')).toContainText('hello transcript line');
@@ -649,8 +653,14 @@ test('F25 without JavaScript the shell renders the needs-JS notice on app pages 
       await expect(page.getByText('Fleet needs JavaScript in this browser to load this page.'), p).toBeVisible();
       await expect(page.locator('tbody tr'), p).toHaveCount(0);
     }
+    for (const p of ['/jobs/4217', '/jobs/4217/timing']) {
+      await page.goto(`${stack.origin}${p}`);
+      await expect(page.locator('main#needs-js').getByText('Fleet needs JavaScript in this browser to load this page.'), p).toBeVisible();
+      await expect(page.locator('main'), p).toHaveCount(1);
+    }
     await page.goto(`${stack.origin}/login`);
     await expect(page.getByText('Passkey sign-in needs JavaScript in this browser.')).toBeVisible();
+    await expect(page.locator('#app')).toHaveCount(1);
   } finally {
     await context.close();
   }

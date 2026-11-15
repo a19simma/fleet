@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { NEEDS_JS_PAGE } from './lib/messages.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MARKER = 'http-equiv="content-security-policy" content="';
@@ -11,6 +12,9 @@ const STYLE_SRC_ATTR = "style-src-attr 'unsafe-hashes' 'sha256-S8qMpvofolR8Mpjy4
 
 let out = '';
 let metas: string[][] = [];
+let pages: Record<string, string> = {};
+
+const count = (html: string, needle: string) => html.split(needle).length - 1;
 
 function metaOf(html: string): string[] {
 	const at = html.indexOf(MARKER);
@@ -37,9 +41,13 @@ beforeAll(() => {
 		env: { ...process.env, S4_BUILD_OUT: out }
 	});
 	expect(run.status, run.stderr).toBe(0);
-	const pages = readdirSync(out).filter((f) => f.endsWith('.html'));
-	expect(pages).toContain('200.html');
-	metas = pages.map((f) => metaOf(readFileSync(join(out, f), 'utf8')));
+	pages = Object.fromEntries(
+		readdirSync(out)
+			.filter((f) => f.endsWith('.html'))
+			.map((f) => [f, readFileSync(join(out, f), 'utf8')])
+	);
+	expect(Object.keys(pages)).toContain('200.html');
+	metas = Object.values(pages).map(metaOf);
 }, 120_000);
 
 afterAll(() => {
@@ -63,5 +71,34 @@ describe('built meta csp', () => {
 
 	test('meta_csp_style_src_attr_unchanged', () => {
 		for (const meta of metas) expect(named(meta, 'style-src-attr')).toEqual([STYLE_SRC_ATTR]);
+	});
+});
+
+describe('built shell', () => {
+	test('app_html_shell_div_is_not_app', () => {
+		const src = readFileSync(join(ROOT, 'src/app.html'), 'utf8');
+		expect(src).not.toContain('id="app"');
+		expect(src).toContain('<div id="shell">%sveltekit.body%</div>');
+	});
+
+	test('built_pages_have_at_most_one_app_id', () => {
+		for (const [name, html] of Object.entries(pages)) expect(count(html, 'id="app"'), name).toBeLessThanOrEqual(1);
+	});
+
+	test('fallback_shell_has_needs_js_main_with_shared_copy', () => {
+		const html = pages['200.html'] ?? '';
+		const at = html.indexOf('<main id="needs-js"');
+		expect(at).toBeGreaterThan(-1);
+		const main = html.slice(at, html.indexOf('</main>', at));
+		expect(main).toContain(NEEDS_JS_PAGE);
+		expect(main).toContain('role="alert"');
+		expect(count(html, '<main')).toBe(1);
+		expect(html.indexOf('<div id="shell">')).toBeGreaterThan(at);
+	});
+
+	test('prerendered_pages_have_no_fallback_notice', () => {
+		const others = Object.entries(pages).filter(([name]) => name !== '200.html');
+		expect(others.length).toBeGreaterThan(0);
+		for (const [name, html] of others) expect(html, name).not.toContain('id="needs-js"');
 	});
 });

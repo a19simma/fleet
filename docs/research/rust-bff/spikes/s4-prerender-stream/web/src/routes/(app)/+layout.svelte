@@ -48,10 +48,12 @@ notice says the data needs JavaScript.
 	csrf={session?.csrf}
 	busy={result === undefined}
 >
-	<NeedsJs message={NEEDS_JS_PAGE} />
-	{#if result?.kind === 'error'}
-		<ErrorState status={result.status} retryHref={page.url.pathname + page.url.search} />
-	{:else}
-		{@render children()}
-	{/if}
+	<div class="flex flex-col gap-4">
+		<NeedsJs message={NEEDS_JS_PAGE} />
+		{#if result?.kind === 'error'}
+			<ErrorState status={result.status} retryHref={page.url.pathname + page.url.search} />
+		{:else}
+			{@render children()}
+		{/if}
+	</div>
 </Sidebar>

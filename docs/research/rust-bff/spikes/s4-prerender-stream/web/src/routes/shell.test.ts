@@ -48,6 +48,17 @@ describe('shell routes', () => {
 		}
 	});
 
+	test('shell_app_layout_content_is_flex_col_with_gap', () => {
+		const src = read('(app)/+layout.svelte');
+		expect(src).toMatch(/<div class="flex flex-col gap-4">\s*<NeedsJs message=\{NEEDS_JS_PAGE\} \/>/u);
+	});
+
+	test('shell_root_layout_removes_fallback_notice_on_mount', () => {
+		const src = read('+layout.svelte');
+		expect(src).toContain("document.getElementById('needs-js')?.remove()");
+		expect(src).toMatch(/onMount\(/u);
+	});
+
 	test('shell_app_layout_shares_session_context', () => {
 		const src = read('(app)/+layout.svelte');
 		expect(src).toContain('setContext(SESSION_CONTEXT, () => session)');
