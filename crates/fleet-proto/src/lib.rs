@@ -350,6 +350,32 @@ pub const ERR_NEEDS_USER_TOKEN: &str = "credentials need a user token";
 /// token acts as the bootstrap user and names no person.
 pub const ERR_ENV_NEEDS_USER_TOKEN: &str = "environments need a user token";
 
+pub use fleet_core::MAX_LAYER_TEXT_BYTES;
+
+/// Most Platform layer versions one `ListPlatformLayerVersions` reply carries, newest first.
+pub const MAX_LAYER_VERSIONS_LISTED: usize = 500;
+
+/// gRPC path prefix of the `FleetLayers` service.
+pub const LAYERS_PATH: &str = "/fleet.v1.FleetLayers/";
+
+/// gRPC path of `SetPlatformLayer`, the one admin-only layer RPC.
+pub const SET_PLATFORM_LAYER_PATH: &str = "/fleet.v1.FleetLayers/SetPlatformLayer";
+
+/// `PERMISSION_DENIED` text for a layer RPC called without a per-user API token.
+pub const ERR_LAYERS_NEED_USER_TOKEN: &str = "layers need a user token";
+
+/// `NOT_FOUND` text for a Box layer that is missing or not the caller's.
+pub const ERR_BOX_LAYER_NOT_FOUND: &str = "box layer not found";
+
+/// `NOT_FOUND` text for a missing Platform layer version.
+pub const ERR_PLATFORM_LAYER_NOT_FOUND: &str = "platform layer not found";
+
+/// `INVALID_ARGUMENT` text for layer text over [`MAX_LAYER_TEXT_BYTES`].
+pub const ERR_LAYER_TOO_LARGE: &str = "layer text is too large";
+
+/// `INVALID_ARGUMENT` text for a Box layer set without an append or replace mode.
+pub const ERR_BOX_LAYER_MODE: &str = "box layer mode must be append or replace";
+
 /// The `SubmitJobRequest.environment` value that asks for no Environment (ADR-0067 decision 10).
 /// No Environment name can equal it, since a name starts with a letter or a digit.
 pub const ENV_NONE: &str = "-";

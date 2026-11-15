@@ -61,6 +61,7 @@ const EDIT: &str = "/fleet.v1.FleetEdit/";
 const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const HOSTS: &str = "/fleet.v1.FleetHosts/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
+const LAYERS: &str = fleet_proto::LAYERS_PATH;
 
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage
 /// per-Box tokens.
@@ -97,8 +98,14 @@ pub const HOST_ADMIN_RPCS: [&str; 4] = [
     "/fleet.v1.FleetHosts/ListHostRequests",
 ];
 
+/// The one `FleetLayers` RPC that needs an admin (ADR-0081). The other layer RPCs need a
+/// per-user API token.
+pub const LAYER_ADMIN_RPCS: [&str; 1] = [fleet_proto::SET_PLATFORM_LAYER_PATH];
+
 fn is_admin_path(path: &str) -> bool {
-    path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH) || HOST_ADMIN_RPCS.contains(&path)
+    path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH)
+        || HOST_ADMIN_RPCS.contains(&path)
+        || LAYER_ADMIN_RPCS.contains(&path)
 }
 
 fn out_of_scope(path: &str) -> Status {
@@ -272,6 +279,7 @@ impl BearerAuth {
                     || path.starts_with(ENVIRONMENTS)
                     || path.starts_with(HOSTS)
                     || path.starts_with(BOX_TOKENS)
+                    || path.starts_with(LAYERS)
             }
         }
     }
@@ -300,6 +308,10 @@ impl BearerAuth {
             ))
         } else if path.starts_with(BOX_TOKENS) && Self::allows(scope, path) {
             Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN))
+        } else if path.starts_with(LAYERS) && Self::allows(scope, path) {
+            Err(Status::permission_denied(
+                fleet_proto::ERR_LAYERS_NEED_USER_TOKEN,
+            ))
         } else if Self::allows(scope, path) {
             Ok(())
         } else {
@@ -393,7 +405,9 @@ impl BearerAuth {
             return match caller {
                 Some(caller)
                     if caller.is_admin
-                        && (ADMIN_RPCS.contains(&path) || HOST_ADMIN_RPCS.contains(&path)) =>
+                        && (ADMIN_RPCS.contains(&path)
+                            || HOST_ADMIN_RPCS.contains(&path)
+                            || LAYER_ADMIN_RPCS.contains(&path)) =>
                 {
                     Ok(Resolved {
                         caller: Some(caller),
@@ -419,6 +433,11 @@ impl BearerAuth {
         }
         if path.starts_with(BOX_TOKENS) && caller.is_none() {
             return Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN));
+        }
+        if path.starts_with(LAYERS) && caller.is_none() {
+            return Err(Status::permission_denied(
+                fleet_proto::ERR_LAYERS_NEED_USER_TOKEN,
+            ));
         }
         if let (Scope::Client, None, Some(users)) = (scope, caller, self.users.as_ref()) {
             let user_id = users.bootstrap_user().await.map_err(unavailable)?;

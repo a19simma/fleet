@@ -72,6 +72,84 @@ service FleetHosts {
   rpc ListHostRequests(ListHostRequestsRequest) returns (ListHostRequestsReply);
 }
 
+// Instruction layers (ADR-0080, ADR-0081). Client scope, per-user API token only. Every
+// signed-in User reads the Platform layer; only an admin sets it. A Box layer is read and set
+// only by the User holding an active per-Box token for that Box name; any other caller gets
+// NOT_FOUND. A set stores a new version only when the hash (or Box layer mode) changes.
+service FleetLayers {
+  rpc GetPlatformLayer(GetPlatformLayerRequest) returns (PlatformLayer);
+  rpc ListPlatformLayerVersions(ListPlatformLayerVersionsRequest) returns (ListPlatformLayerVersionsReply);
+  rpc SetPlatformLayer(SetPlatformLayerRequest) returns (SetPlatformLayerReply);
+  rpc GetBoxLayer(GetBoxLayerRequest) returns (BoxLayer);
+  rpc SetBoxLayer(SetBoxLayerRequest) returns (SetBoxLayerReply);
+}
+
+message PlatformLayer {
+  int32 version = 1;
+  string text = 2;
+  // Lowercase hex sha256 of text.
+  string hash = 3;
+}
+
+// Absent version means the newest. NOT_FOUND when no such version exists.
+message GetPlatformLayerRequest {
+  optional int32 version = 1;
+}
+
+message ListPlatformLayerVersionsRequest {}
+
+message PlatformLayerVersionInfo {
+  int32 version = 1;
+  string hash = 2;
+  string created_at = 3;
+}
+
+// Newest first, at most MAX_LAYER_VERSIONS_LISTED entries.
+message ListPlatformLayerVersionsReply {
+  repeated PlatformLayerVersionInfo versions = 1;
+}
+
+// text is at most MAX_LAYER_TEXT_BYTES bytes.
+message SetPlatformLayerRequest {
+  string text = 1;
+}
+
+message SetPlatformLayerReply {
+  PlatformLayer layer = 1;
+  // False when the text matched the newest version and nothing was stored.
+  bool created = 2;
+}
+
+enum BoxLayerMode {
+  BOX_LAYER_MODE_UNSPECIFIED = 0;
+  BOX_LAYER_MODE_APPEND = 1;
+  BOX_LAYER_MODE_REPLACE = 2;
+}
+
+message BoxLayer {
+  int32 version = 1;
+  BoxLayerMode mode = 2;
+  string text = 3;
+  string hash = 4;
+}
+
+// Absent version means the newest.
+message GetBoxLayerRequest {
+  string box = 1;
+  optional int32 version = 2;
+}
+
+message SetBoxLayerRequest {
+  string box = 1;
+  BoxLayerMode mode = 2;
+  string text = 3;
+}
+
+message SetBoxLayerReply {
+  BoxLayer layer = 1;
+  bool created = 2;
+}
+
 // Per-Box tokens (ADR-0069). Client scope, per-user API token only: the static client token is
 // refused. Every RPC is owner scoped. A token binds to one Box name and the issuing user.
 service FleetBoxTokens {
