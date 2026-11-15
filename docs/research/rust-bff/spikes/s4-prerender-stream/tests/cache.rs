@@ -22,7 +22,7 @@ use axum::{
 use fake::{Fake, Reply};
 use fake_web::FakeWeb;
 use s4_prerender_stream::fleet::v1::GetSessionReply;
-use s4_prerender_stream::{StreamService, Upstream, WebProxy};
+use s4_prerender_stream::{MAX_PROXY_BODY, StreamService, Upstream, WebProxy};
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
@@ -44,6 +44,14 @@ struct Row {
     cookie: bool,
     status: StatusCode,
     cache: Option<&'static str>,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl Row {
+    fn header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_owned()));
+        self
+    }
 }
 
 fn row(
@@ -61,6 +69,7 @@ fn row(
         cookie,
         status,
         cache,
+        headers: Vec::new(),
     }
 }
 
@@ -88,6 +97,9 @@ async fn send(row: &Row, fake: &Fake, web: &str) -> Result<(StatusCode, Option<S
         .uri(row.path.as_str());
     if row.cookie {
         req = req.header(header::COOKIE, COOKIE);
+    }
+    for (name, value) in &row.headers {
+        req = req.header(*name, value.as_str());
     }
     let mut req = req.body(Body::empty())?;
     req.extensions_mut()
@@ -280,6 +292,51 @@ async fn every_response_class_gets_its_cache_control() -> TestResult {
         idle,
     )
     .await
+}
+
+#[tokio::test]
+async fn proxied_html_and_proxy_refusals_are_no_store() -> TestResult {
+    let fake = Fake::start().await?;
+    let web = FakeWeb::start().await?;
+    web.answer(fake_web::Answer::new(
+        200,
+        &[
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", UPSTREAM_CACHE),
+        ],
+        "<p>x</p>",
+    ));
+    let rows = [
+        row(
+            "proxied html",
+            Method::GET,
+            "/work",
+            false,
+            StatusCode::OK,
+            NO_STORE,
+        ),
+        row(
+            "proxy 411",
+            Method::POST,
+            "/logout",
+            false,
+            StatusCode::LENGTH_REQUIRED,
+            NO_STORE,
+        )
+        .header("transfer-encoding", "chunked"),
+        row(
+            "proxy 413",
+            Method::POST,
+            "/logout",
+            false,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            NO_STORE,
+        )
+        .header("content-length", &(MAX_PROXY_BODY + 1).to_string()),
+    ];
+    run(&rows, &fake, &web.url()).await?;
+    assert_eq!(web.seen().len(), 1);
+    Ok(())
 }
 
 #[tokio::test]

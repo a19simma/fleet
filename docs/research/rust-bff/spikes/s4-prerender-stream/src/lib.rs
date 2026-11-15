@@ -59,7 +59,8 @@ pub use log::{LogLimits, MAX_LOG_STREAMS, MESSAGE_BAD_FOLLOW};
 pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
 pub use proxy::{
-    BAD_REQUEST, InvalidWebUrl, MAX_PROXY_BODY, MAX_PROXY_PATH, UPSTREAM_DOWN, WebProxy,
+    BAD_REQUEST, InvalidWebUrl, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT,
+    UPSTREAM_DOWN, WebProxy,
 };
 
 pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
@@ -84,7 +85,7 @@ pub mod fleet {
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
-const NO_STORE: &str = "no-store";
+pub(crate) const NO_STORE: &str = "no-store";
 const IMMUTABLE_PREFIX: &str = "_app/immutable/";
 const API_PREFIX: &str = "api/";
 const INDEX: &str = "index.html";
@@ -238,11 +239,12 @@ async fn serve(uri: Uri) -> Response {
 /// instead of the SPA fallback. `GET /login` validates the target like any
 /// shell path, then answers 303 to [`SIGNED_IN_HOME`] when fleet-server
 /// confirms the session cookie and the prerendered sign-in page otherwise,
-/// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`]. `/api/session`, `/api/boxes`, `/api/account`,
-/// `/api/jobs` and its detail and timing children answer JSON behind the
-/// session middleware, as do the account writes `POST /api/tokens`,
-/// `POST /api/tokens/{id}/revoke`, `POST /api/passkeys/{id}/delete` and
-/// `POST /api/device-codes`; every other path under `/api/` is 404.
+/// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`].
+/// `/api/session`, `/api/boxes`, `/api/account`, `/api/jobs` and its detail
+/// and timing children answer JSON behind the session middleware, as do the
+/// account writes `POST /api/tokens`, `POST /api/tokens/{id}/revoke`,
+/// `POST /api/passkeys/{id}/delete` and `POST /api/device-codes`. Every other
+/// path under `/api/` is 404 on `GET` or `HEAD` and 405 on any other method.
 ///
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
@@ -272,6 +274,7 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
     let origin = proxy.origin().clone();
+    let origin_host = proxy.origin_host().clone();
     let follow = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(log::LogService::new(
             upstream.clone(),
@@ -300,5 +303,6 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
             csrf::guard,
         ))
         .layer(axum::Extension(account_write::PublicOrigin(origin)))
+        .layer(axum::Extension(origin_host))
         .layer(axum::middleware::from_fn(body_cap::cap))
 }

@@ -1,97 +1,34 @@
 //! F17 `GET /api/account`: tokens and passkeys loaded in parallel, against the fake upstream.
 
+#[path = "fake/app.rs"]
+mod app;
 #[expect(dead_code, reason = "this binary uses only part of the shared fake")]
 mod fake;
 
 use std::time::{Duration, Instant};
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, Request, StatusCode, header},
-};
+use app::{Answer, Error, signed_in_fake};
+use axum::http::StatusCode;
 use fake::{Fake, Reply};
 use s4_prerender_stream::fleet::v1::{
-    ApiTokenInfo, GetSessionReply, ListApiTokensReply, ListPasskeysReply, PasskeyInfo,
+    ApiTokenInfo, ListApiTokensReply, ListPasskeysReply, PasskeyInfo,
 };
 use s4_prerender_stream::{
-    MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, StreamService,
-    Upstream, WebProxy,
+    MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE,
 };
 use serde_json::{Value, json};
-use tonic::{Code, transport::Channel};
-use tower::ServiceExt;
+use tonic::Code;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
-const COOKIE: &str = "__Host-fleet_session=sid-abc123";
 const ACCOUNT: &str = "/api/account";
 const TOKENS: &str = "ListApiTokens";
 const PASSKEYS: &str = "ListPasskeys";
 
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Answer {
-    fn json(&self) -> Result<Value, serde_json::Error> {
-        serde_json::from_slice(&self.body)
-    }
-
-    fn cache(&self) -> Option<&str> {
-        self.headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-    }
-}
-
-fn idle_proxy() -> Result<WebProxy, Error> {
-    let origin = url::Url::parse("https://fleet.example")?;
-    let web = url::Url::parse("http://127.0.0.1:1")?;
-    Ok(WebProxy::new(&origin, &web)?)
-}
-
-async fn signed_in_fake() -> Result<Fake, Error> {
-    let fake = Fake::start().await?;
-    fake.script(
-        "GetSession",
-        Reply::ok(&GetSessionReply {
-            user_id: 7,
-            username: "simon".to_owned(),
-            is_admin: false,
-            csrf: "csrf-tok".to_owned(),
-        }),
-    )?;
-    Ok(fake)
-}
-
 async fn send_with(fake: &Fake, call_timeout: Duration) -> Result<Answer, Error> {
-    let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, call_timeout);
-    let stream = StreamService::new(Duration::from_secs(1))?;
-    let req = Request::builder()
-        .uri(ACCOUNT)
-        .header(header::COOKIE, COOKIE)
-        .body(Body::empty())?;
-    let res = tokio::time::timeout(
-        OUTER,
-        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
-    )
-    .await??;
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await?
-        .to_vec();
-    Ok(Answer {
-        status,
-        headers,
-        body,
-    })
+    app::get(fake, ACCOUNT, call_timeout, OUTER).await
 }
 
 async fn send(fake: &Fake) -> Result<Answer, Error> {
@@ -262,8 +199,8 @@ async fn token_rows_carry_only_public_fields() -> TestResult {
 
 #[tokio::test]
 async fn calls_run_concurrently() -> TestResult {
-    const DELAY: Duration = Duration::from_secs(3);
-    const BOTH_SEEN_BY: Duration = Duration::from_millis(1500);
+    const DELAY: Duration = Duration::from_secs(5);
+    const BOTH_SEEN_BY: Duration = Duration::from_millis(500);
     let fake = signed_in_fake().await?;
     fake.script(TOKENS, Reply::Slow(DELAY))?;
     fake.script(PASSKEYS, Reply::Slow(DELAY))?;
@@ -282,7 +219,20 @@ async fn calls_run_concurrently() -> TestResult {
         "both calls not recorded before either replied"
     );
     assert_eq!(answer.status, StatusCode::OK);
-    assert!(started.elapsed() < DELAY * 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_call_cancels_its_sibling() -> TestResult {
+    const LONG_CALL: Duration = Duration::from_secs(120);
+    let fake = signed_in_fake().await?;
+    let mut cancelled = fake.cancellations();
+    fake.script(TOKENS, Reply::Late(CALL_TIMEOUT, Code::Unavailable))?;
+    fake.script(PASSKEYS, Reply::Slow(LONG_CALL))?;
+    let answer = send_with(&fake, LONG_CALL).await?;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(count(&fake, PASSKEYS), 1);
+    tokio::time::timeout(Duration::from_secs(10), cancelled.wait_for(|n| *n >= 1)).await??;
     Ok(())
 }
 

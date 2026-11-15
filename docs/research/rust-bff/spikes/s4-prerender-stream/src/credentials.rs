@@ -3,8 +3,9 @@
 //! Mirrors `CallCredentials` and `credentialsInterceptor` in the UI's
 //! `ui/src/lib/server/grpc.ts`: an anonymous call sends neither header, a
 //! read sends `x-fleet-session`, a mutation sends `x-fleet-session` and
-//! `x-fleet-csrf`. Values are validated once at construction and never
-//! appear in `Debug` output or error messages.
+//! `x-fleet-csrf`. Values are validated once at construction, marked
+//! sensitive for tonic and `http`, and never appear in `Debug` output or
+//! error messages.
 
 use std::fmt;
 
@@ -58,7 +59,10 @@ fn validate(raw: &str) -> Result<AsciiMetadataValue, InvalidCredential> {
     if !raw.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(InvalidCredential::IllegalByte);
     }
-    MetadataValue::try_from(raw).map_err(|_| InvalidCredential::IllegalByte)
+    let mut value: AsciiMetadataValue =
+        MetadataValue::try_from(raw).map_err(|_| InvalidCredential::IllegalByte)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// A validated browser session id.
@@ -83,9 +87,12 @@ impl fmt::Debug for SessionId {
     }
 }
 
-/// A validated CSRF token.
+/// A validated CSRF token, kept as metadata and as the text it was built from.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Csrf(AsciiMetadataValue);
+pub struct Csrf {
+    value: AsciiMetadataValue,
+    text: Box<str>,
+}
 
 impl Csrf {
     /// Validate `raw` as a CSRF token.
@@ -95,11 +102,14 @@ impl Csrf {
     /// [`InvalidCredential`] when `raw` is empty, over
     /// [`MAX_CREDENTIAL_LEN`] bytes, or holds a byte outside visible ASCII.
     pub fn new(raw: &str) -> Result<Self, InvalidCredential> {
-        validate(raw).map(Self)
+        validate(raw).map(|value| Self {
+            value,
+            text: raw.into(),
+        })
     }
 
     pub(crate) fn expose(&self) -> &str {
-        self.0.to_str().unwrap_or_default()
+        &self.text
     }
 }
 
@@ -131,7 +141,7 @@ impl Interceptor for Credentials {
             metadata.insert(SESSION_HEADER, session.0.clone());
         }
         if let Self::Mutation(_, csrf) = self {
-            metadata.insert(CSRF_HEADER, csrf.0.clone());
+            metadata.insert(CSRF_HEADER, csrf.value.clone());
         }
         Ok(request)
     }
@@ -139,7 +149,10 @@ impl Interceptor for Credentials {
 
 #[cfg(test)]
 mod tests {
-    use super::{Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SessionId};
+    use super::{
+        CSRF_HEADER, Credentials, Csrf, Interceptor, InvalidCredential, MAX_CREDENTIAL_LEN,
+        MetadataValue, Request, SESSION_HEADER, SessionId,
+    };
 
     fn hostile() -> Vec<(&'static str, String, InvalidCredential)> {
         vec![
@@ -191,6 +204,19 @@ mod tests {
             assert!(SessionId::new(raw).is_ok(), "session {raw}");
             assert!(Csrf::new(raw).is_ok(), "csrf {raw}");
         }
+    }
+
+    #[test]
+    fn forwarded_values_are_marked_sensitive() -> Result<(), InvalidCredential> {
+        let mut creds = Credentials::Mutation(SessionId::new("sid")?, Csrf::new("tok")?);
+        let Ok(req) = creds.call(Request::new(())) else {
+            panic!("interceptor refused");
+        };
+        for key in [SESSION_HEADER, CSRF_HEADER] {
+            let value = req.metadata().get(key);
+            assert!(value.is_some_and(MetadataValue::is_sensitive), "{key}");
+        }
+        Ok(())
     }
 
     #[test]

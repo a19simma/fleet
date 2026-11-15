@@ -58,14 +58,23 @@ fn idle_proxy() -> Result<WebProxy, Error> {
     Ok(WebProxy::new(&origin, &web)?)
 }
 
-fn upstream(fake: &Fake) -> Result<Upstream, Error> {
+fn upstream(fake: &Fake, call_timeout: Duration) -> Result<Upstream, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    Ok(Upstream::new(channel, CALL_TIMEOUT))
+    Ok(Upstream::new(channel, call_timeout))
 }
 
 async fn start(fake: &Fake, heartbeat: Duration, cap: usize) -> Result<Live, Error> {
+    start_with(fake, heartbeat, cap, CALL_TIMEOUT).await
+}
+
+async fn start_with(
+    fake: &Fake,
+    heartbeat: Duration,
+    cap: usize,
+    call_timeout: Duration,
+) -> Result<Live, Error> {
     let stream = StreamService::new(heartbeat)?.with_max_log_streams(cap);
-    let app = s4_prerender_stream::app(stream, upstream(fake)?, idle_proxy()?);
+    let app = s4_prerender_stream::app(stream, upstream(fake, call_timeout)?, idle_proxy()?);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -334,6 +343,31 @@ async fn upstream_refusal_at_open_maps_through_the_f22_table() -> TestResult {
 }
 
 #[tokio::test]
+async fn upstream_that_never_answers_the_open_ends_unavailable_after_the_call_timeout() -> TestResult
+{
+    let fake = Fake::start().await?;
+    fake.script("StreamShellLog", Reply::Slow(Duration::from_secs(3600)))?;
+    let call = Duration::from_millis(200);
+    let live = start_with(&fake, Duration::from_secs(3600), MAX_LOG_STREAMS, call).await?;
+    let started = Instant::now();
+    let err = timeout(OUTER, async {
+        let mut stream = client(&live)?.follow(follow_request(0)).await?;
+        loop {
+            match stream.message().await {
+                Err(err) => return Ok::<_, Error>(err),
+                Ok(None) => return Ok(stream.error().cloned().ok_or("no error")?),
+                Ok(Some(_)) => {}
+            }
+        }
+    })
+    .await??;
+    assert!(started.elapsed() >= call);
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(shell_log_calls(&fake, 1).await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_disconnect_cancels_the_upstream_call() -> TestResult {
     let fake = Fake::start().await?;
     fake.script_stream(vec![up_chunk(1, b"a", UpShellStatus::Running)]);
@@ -401,7 +435,7 @@ async fn origin_and_cookie_are_checked_before_any_upstream_call() -> TestResult 
     for (n, (origins, cookie, want)) in refused.into_iter().enumerate() {
         let app = s4_prerender_stream::app(
             StreamService::new(Duration::from_secs(1))?,
-            upstream(&fake)?,
+            upstream(&fake, CALL_TIMEOUT)?,
             idle_proxy()?,
         );
         let mut req = Request::post(FOLLOW)
@@ -515,7 +549,7 @@ async fn follow_body_over_4_kib_is_413() -> TestResult {
     let fake = Fake::start().await?;
     let app = s4_prerender_stream::app(
         StreamService::new(Duration::from_secs(1))?,
-        upstream(&fake)?,
+        upstream(&fake, CALL_TIMEOUT)?,
         idle_proxy()?,
     );
     let req = Request::post(FOLLOW)

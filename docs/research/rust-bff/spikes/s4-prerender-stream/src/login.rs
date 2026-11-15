@@ -6,6 +6,7 @@
 //! JavaScript, so it is 400 with fixed text, as fleet-ui's `fail(400)`.
 
 use axum::{
+    Extension,
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -20,8 +21,12 @@ pub const MESSAGE_NEEDS_JS: &str = "Passkey sign-in needs JavaScript in this bro
 
 const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
-pub(crate) async fn page(State(upstream): State<Upstream>, req: Request) -> Response {
-    if !proxy::is_valid_target(req.uri()) {
+pub(crate) async fn page(
+    State(upstream): State<Upstream>,
+    Extension(origin): Extension<proxy::OriginHost>,
+    req: Request,
+) -> Response {
+    if !proxy::is_valid_target(&req, &origin) {
         return proxy::bad_request();
     }
     if session::signed_in(&upstream, req.headers()).await {

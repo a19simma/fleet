@@ -10,6 +10,8 @@
 //! [`MESSAGE_ONLY_PASSKEY`] at 500 (decision 3 = A). No reply echoes client
 //! input or upstream status text.
 
+use std::fmt::Write as _;
+
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -27,7 +29,7 @@ use crate::{
         CreateApiTokenRequest, CreateDeviceCodeRequest, DeletePasskeyRequest,
         RevokeApiTokenRequest, fleet_account_client::FleetAccountClient,
     },
-    session::no_store,
+    session::{error_json, no_store},
 };
 
 /// Longest token label in characters, equal to fleet-server `web::tokens::MAX_LABEL_CHARS`.
@@ -80,14 +82,8 @@ const DEVICE: Form = Form {
     precondition: MESSAGE_DEVICE_CODE,
 };
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
-    message: &'static str,
-}
-
 fn failure(status: StatusCode, error: &'static str, message: &'static str) -> Response {
-    no_store((status, Json(ErrorBody { error, message })).into_response())
+    error_json(status, error, Some(message))
 }
 
 fn bad_request(message: &'static str) -> Response {
@@ -281,7 +277,7 @@ fn encode_uri_component(raw: &str) -> String {
         if is_uri_component(b) {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out

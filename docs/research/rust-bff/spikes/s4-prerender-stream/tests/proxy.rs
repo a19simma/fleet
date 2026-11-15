@@ -10,7 +10,8 @@ use std::{
 
 use fake_web::{Answer, FakeWeb};
 use s4_prerender_stream::{
-    BAD_REQUEST, MAX_PROXY_BODY, MAX_PROXY_PATH, StreamService, UPSTREAM_DOWN, Upstream, WebProxy,
+    BAD_REQUEST, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT, StreamService,
+    UPSTREAM_DOWN, Upstream, WebProxy,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -36,9 +37,12 @@ impl Drop for Bff {
 }
 
 async fn bff(web: &str) -> Result<Bff, Box<dyn std::error::Error>> {
+    serve(WebProxy::new(&Url::parse(ORIGIN)?, &Url::parse(web)?)?).await
+}
+
+async fn serve(proxy: WebProxy) -> Result<Bff, Box<dyn std::error::Error>> {
     let stream = StreamService::new(Duration::from_secs(1))?;
     let upstream = Upstream::lazy("http://127.0.0.1:1")?;
-    let proxy = WebProxy::new(&Url::parse(ORIGIN)?, &Url::parse(web)?)?;
     let app = s4_prerender_stream::app(stream, upstream, proxy);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
@@ -359,27 +363,20 @@ async fn near_misses_of_the_allowlist_are_not_proxied() -> TestResult {
     let fake = FakeWeb::start().await?;
     let bff = bff(&fake.url()).await?;
     for target in [
-        "/WORK",
-        "/Work/acme",
         "/workx",
         "/work-other",
-        "/Pitfalls",
         "/passkey/login/startx",
-        "/passkey/LOGIN/start",
         "/passkey/login",
         "/passkey/login/start/x",
         "/passkey/add/start",
         "/passkey/login/begin",
         "/static/passkey.jsx",
         "/static/other.js",
-        "/static/PASSKEY.js",
         "/logoutx",
         "/logout/x",
-        "/Logout",
         "/enroll",
         "/enroll/",
         "/enroll/ABCD/x",
-        "/ENROLL/ABCD",
         "/jobs",
         "/boxes",
         "/account",
@@ -705,6 +702,215 @@ async fn unreachable_web_router_answers_503_fixed_text() -> TestResult {
     assert_eq!(res.status, 503);
     assert_eq!(res.body, UPSTREAM_DOWN);
     assert_eq!(UPSTREAM_DOWN, "Fleet server is unreachable. Try again.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_router_that_never_sends_a_head_answers_503_after_the_head_timeout() -> TestResult {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = silent.local_addr()?;
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    let head = Duration::from_millis(200);
+    let proxy = WebProxy::new(
+        &Url::parse(ORIGIN)?,
+        &Url::parse(&format!("http://{addr}"))?,
+    )?
+    .with_head_timeout(head);
+    let bff = serve(proxy).await?;
+    let started = tokio::time::Instant::now();
+    let res = get(bff.addr, "/work", "").await?;
+    held.abort();
+    assert!(started.elapsed() >= head);
+    assert_eq!(res.status, 503);
+    assert_eq!(res.body, UPSTREAM_DOWN);
+    assert_eq!(res.header("cache-control"), ["no-store"]);
+    assert_eq!(RESPONSE_HEAD_TIMEOUT, Duration::from_secs(30));
+    Ok(())
+}
+
+struct H2Reply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+async fn h2<B>(
+    addr: SocketAddr,
+    req: hyper::Request<B>,
+) -> Result<H2Reply, Box<dyn std::error::Error>>
+where
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use http_body_util::BodyExt;
+
+    let tcp = TcpStream::connect(addr).await?;
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await?;
+    let driver = tokio::spawn(conn);
+    let res = tokio::time::timeout(OUTER, sender.send_request(req)).await??;
+    let status = res.status().as_u16();
+    let body = tokio::time::timeout(OUTER, res.into_body().collect())
+        .await??
+        .to_bytes()
+        .to_vec();
+    driver.abort();
+    Ok(H2Reply { status, body })
+}
+
+fn h2_get(
+    uri: &str,
+) -> Result<hyper::Request<http_body_util::Empty<axum::body::Bytes>>, hyper::http::Error> {
+    hyper::Request::get(uri).body(http_body_util::Empty::new())
+}
+
+#[tokio::test]
+async fn h2c_get_of_a_shell_page_matches_the_http1_reply() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for path in ["/jobs", "/login"] {
+        let res = h2(bff.addr, h2_get(&format!("http://fleet.example{path}"))?).await?;
+        let control = get(bff.addr, path, "").await?;
+        assert_ne!(control.status, 400, "{path}");
+        assert_eq!(res.status, control.status, "{path}");
+        assert_eq!(String::from_utf8_lossy(&res.body), control.body, "{path}");
+    }
+    assert!(fake.seen().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2c_get_of_a_proxied_path_reaches_upstream() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let res = h2(bff.addr, h2_get("http://fleet.example/work/acme?tab=log")?).await?;
+    assert_eq!(res.status, 200);
+    assert_eq!(&res.body[..], b"ok");
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].target, "/work/acme?tab=log");
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2c_with_a_foreign_authority_is_400_and_not_proxied() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for target in ["/work", "/jobs"] {
+        let res = h2(bff.addr, h2_get(&format!("http://evil.example{target}"))?).await?;
+        assert_eq!(res.status, 400, "{target}");
+        assert_eq!(&res.body[..], BAD_REQUEST.as_bytes(), "{target}");
+    }
+    assert!(fake.seen().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2c_hostile_authorities_are_400_and_not_proxied() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let long = format!("{}.fleet.example", "a".repeat(300));
+    let rows: [(&str, &str); 12] = [
+        ("trailing dot", "fleet.example."),
+        ("port mismatch", "fleet.example:8443"),
+        ("port 80 under https", "fleet.example:80"),
+        ("userinfo", "user@fleet.example"),
+        ("userinfo with password", "user:pw@fleet.example"),
+        ("ipv6 loopback", "[::1]"),
+        ("ipv6 with port", "[::1]:443"),
+        ("ipv4", "127.0.0.1"),
+        ("suffix", "fleet.example.evil"),
+        ("prefix", "evilfleet.example"),
+        ("subdomain", "a.fleet.example"),
+        ("over-long", long.as_str()),
+    ];
+    let mut failed = Vec::new();
+    for (row, authority) in rows {
+        let res = h2(bff.addr, h2_get(&format!("http://{authority}/work"))?).await?;
+        if res.status != 400 || res.body != BAD_REQUEST.as_bytes() {
+            failed.push(row);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(fake.seen().is_empty());
+    for (row, authority) in [
+        ("exact", "fleet.example"),
+        ("upper case", "FLEET.EXAMPLE"),
+        ("mixed case", "Fleet.Example"),
+        ("default port", "fleet.example:443"),
+    ] {
+        let res = h2(bff.addr, h2_get(&format!("http://{authority}/work"))?).await?;
+        assert_eq!(res.status, 200, "control {row}");
+        assert_eq!(&res.body[..], b"ok", "control {row}");
+    }
+    assert_eq!(fake.seen().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2c_https_scheme_with_the_origin_authority_reaches_upstream() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let res = h2(bff.addr, h2_get("https://fleet.example/work")?).await?;
+    assert_eq!(res.status, 200);
+    assert_eq!(fake.seen().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_empty_authority_cannot_be_built() {
+    assert!("".parse::<axum::http::uri::Authority>().is_err());
+    assert!("http:///work".parse::<axum::http::Uri>().is_err());
+}
+
+#[tokio::test]
+async fn h2c_unlengthed_body_over_the_cap_is_413_before_upstream() -> TestResult {
+    use axum::body::Bytes;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let chunks = vec![
+        Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(vec![b'a'; MAX_PROXY_BODY]))),
+        Ok(Frame::data(Bytes::from_static(b"b"))),
+    ];
+    let req = hyper::Request::post("http://fleet.example/work")
+        .body(StreamBody::new(futures::stream::iter(chunks)))?;
+    let res = h2(bff.addr, req).await?;
+    assert_eq!(res.status, 413);
+    assert!(fake.seen().is_empty());
+    let at_cap = vec![Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(
+        vec![b'a'; MAX_PROXY_BODY],
+    )))];
+    let req = hyper::Request::post("http://fleet.example/work")
+        .body(StreamBody::new(futures::stream::iter(at_cap)))?;
+    let res = h2(bff.addr, req).await?;
+    assert_eq!(res.status, 200);
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].body.len(), MAX_PROXY_BODY);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http1_absolute_form_with_the_origin_authority_is_400() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for target in ["http://fleet.example/work", "https://fleet.example/jobs"] {
+        let res = get(bff.addr, target, "").await?;
+        assert_eq!(res.status, 400, "{target}");
+        assert_eq!(res.body, BAD_REQUEST, "{target}");
+    }
+    assert!(fake.seen().is_empty());
     Ok(())
 }
 

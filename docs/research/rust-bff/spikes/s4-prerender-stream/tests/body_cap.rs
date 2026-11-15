@@ -202,6 +202,35 @@ async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResul
 }
 
 #[tokio::test]
+async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> TestResult {
+    let fake = signed_in().await?;
+    let channel = Channel::from_shared(fake.uri())?.connect_lazy();
+    let upstream = Upstream::new(channel, Duration::from_secs(5));
+    let stream = StreamService::new(Duration::from_secs(1))?;
+    let chunks = vec![
+        Ok(Bytes::from_static(b"ab")),
+        Err(std::io::Error::other("reset")),
+    ];
+    let req = Request::builder()
+        .uri("/api/session")
+        .header(header::COOKIE, COOKIE)
+        .body(Body::from_stream(futures::stream::iter(chunks)))?;
+    let res = tokio::time::timeout(
+        OUTER,
+        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
+    )
+    .await??;
+    let status = res.status();
+    let cache = res.headers().get(header::CACHE_CONTROL).cloned();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(cache.as_ref().map(|v| v.as_bytes()), Some(&b"no-store"[..]));
+    assert_eq!(&body[..], br#"{"error":"bad request"}"#);
+    assert_eq!(fake.calls().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_api_path_over_cap_is_413() -> TestResult {
     let (status, _) = send(
         Method::POST,

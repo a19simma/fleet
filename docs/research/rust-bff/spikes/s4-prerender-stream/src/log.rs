@@ -13,9 +13,10 @@
 //! and feeds every upstream item into a channel. The reply stream selects
 //! over that channel and a heartbeat timer that restarts after every
 //! message, so a heartbeat goes out after each `heartbeat` of silence.
-//! An upstream error is the last item the task sends, so the stream ends
-//! after it. Dropping the reply stream, as a client disconnect does, aborts the task
-//! and with it the upstream call.
+//! The open waits at most the upstream call timeout, then ends the stream
+//! with `unavailable`. An upstream error is the last item the task sends, so
+//! the stream ends after it. Dropping the reply stream, as a client
+//! disconnect does, aborts the task and with it the upstream call.
 
 use std::{sync::Arc, time::Duration};
 

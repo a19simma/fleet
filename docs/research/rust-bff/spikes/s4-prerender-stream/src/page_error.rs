@@ -7,14 +7,12 @@
 //! never carries RPC text.
 
 use axum::{
-    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
 use tonic::Code;
 
-use crate::{Refusal, session::no_store};
+use crate::{Refusal, session::error_json};
 
 /// Page message for 403, copied from fleet-ui `PAGE_MESSAGES`.
 pub const MESSAGE_FORBIDDEN: &str = "You do not have access to this page.";
@@ -74,18 +72,12 @@ impl PageError {
     }
 }
 
-#[derive(Serialize)]
-struct Body {
-    error: &'static str,
-    message: &'static str,
-}
-
 impl IntoResponse for PageError {
     fn into_response(self) -> Response {
         let Some((error, message)) = self.body() else {
             return Refusal::Unauthenticated.into_response();
         };
-        no_store((self.status(), Json(Body { error, message })).into_response())
+        error_json(self.status(), error, Some(message))
     }
 }
 
