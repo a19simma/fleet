@@ -14,9 +14,13 @@ use std::task::{Context, Poll, Waker};
 
 use fleet_core::Profile;
 use fleet_core::ProfileInvalid;
-use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind};
+use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind, RunnerKind};
+use fleet_core::layer::compose;
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::local_path::LocalPathRefusal;
+use fleet_core::profile::projection::{
+    JOB_CTX_DIR, Owned, PlanError, PlanInput, TargetKind, TargetSnapshot, Trust, apply_plan,
+};
 use fleet_core::profile::pull::{
     Fetched, ProfilePin, ProfileSource, PullError, Pulled, SnapshotItem, SnapshotPolicy,
     SourceError, pull,
@@ -32,7 +36,6 @@ use crate::floor::{self, BoxCeilings};
 
 const CLAUDE_MD: &str = "CLAUDE.md";
 const SETTINGS: &str = "settings.json";
-const CTX_DIR: &str = ".claude/ctx";
 const SKILLS_DIR: &str = "skills";
 const AGENTS_DIR: &str = "agents";
 const SKILL_FILE: &str = "SKILL.md";
@@ -42,8 +45,12 @@ const PLACEHOLDER: &str = "{prompt}";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyError {
-    /// Two overlay paths are equal when compared without case.
+    /// Two overlay paths are equal, or equal after case folding or Unicode normalization.
     Collision,
+    /// An overlay path or legacy item name is refused by the strict path guard.
+    Path,
+    /// The core apply plan refused the composed input.
+    Plan,
     /// A context file path holds whitespace, which an `@` import line cannot carry.
     ImportPath,
     /// A catalog item would overwrite a file of the default bundle.
@@ -61,6 +68,8 @@ impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Collision => f.write_str("profile paths collide when compared without case"),
+            Self::Path => f.write_str("profile path or item name is refused by the path guard"),
+            Self::Plan => f.write_str("profile could not be planned"),
             Self::ImportPath => f.write_str("profile context file path holds whitespace"),
             Self::DefaultPath => f.write_str("catalog item path collides with the default bundle"),
             Self::Subagent => f.write_str("catalog subagent loosens the floor"),
@@ -155,7 +164,7 @@ fn item_path(item: &CatalogItem) -> Option<PathBuf> {
             item.name()
         ))),
         CatalogKind::Subagent => Some(PathBuf::from(format!("{AGENTS_DIR}/{}.md", item.name()))),
-        CatalogKind::Context => Some(PathBuf::from(format!("{CTX_DIR}/{}.md", item.name()))),
+        CatalogKind::Context => Some(PathBuf::from(format!("{JOB_CTX_DIR}/{}.md", item.name()))),
         CatalogKind::Tool => None,
     }
 }
@@ -247,34 +256,16 @@ fn catalog_tools(items: &[CatalogItem]) -> Result<Vec<ToolSpec>, ApplyError> {
         .collect()
 }
 
-fn claude_md(default: &Bundle, profile: &Profile, items: &[CatalogItem]) -> Vec<u8> {
-    let mut text = profile.claude_md.clone().unwrap_or_else(|| {
-        default
-            .files()
-            .get(std::path::Path::new(CLAUDE_MD))
-            .map(|raw| String::from_utf8_lossy(raw).into_owned())
-            .unwrap_or_default()
-    });
-    let has_imports =
-        !profile.context_files.is_empty() || items.iter().any(|i| i.kind() == CatalogKind::Context);
-    if has_imports && !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+fn plan_error(err: PlanError) -> ApplyError {
+    match err {
+        PlanError::Path(
+            LocalPathRefusal::CaseCollision
+            | LocalPathRefusal::NormalizationCollision
+            | LocalPathRefusal::Duplicate,
+        ) => ApplyError::Collision,
+        PlanError::Path(_) => ApplyError::Path,
+        _ => ApplyError::Plan,
     }
-    for file in &profile.context_files {
-        text.push('@');
-        text.push_str(CTX_DIR);
-        text.push('/');
-        text.push_str(&file.path);
-        text.push('\n');
-    }
-    for item in items.iter().filter(|i| i.kind() == CatalogKind::Context) {
-        text.push('@');
-        text.push_str(CTX_DIR);
-        text.push('/');
-        text.push_str(item.name());
-        text.push_str(".md\n");
-    }
-    text.into_bytes()
 }
 
 fn overlay(
@@ -290,75 +281,104 @@ fn overlay(
     {
         return Err(ApplyError::ImportPath);
     }
-    let mut added: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for file in &profile.context_files {
-        added.push((
-            PathBuf::from(format!("{CTX_DIR}/{}", file.path)),
-            file.text.clone().into_bytes(),
-        ));
-    }
-    for skill in &profile.skills {
-        for file in &skill.files {
-            added.push((
-                PathBuf::from(format!("{SKILLS_DIR}/{}/{}", skill.name, file.path)),
-                file.text.clone().into_bytes(),
-            ));
-        }
-    }
     let taken: BTreeSet<String> = default
         .files()
         .keys()
         .map(|path| path.to_string_lossy().to_lowercase())
         .collect();
-    for item in items {
-        if item.kind() == CatalogKind::Subagent && !subagent_within_floor(item.body()) {
+    let subagents = profile
+        .subagents
+        .iter()
+        .map(fleet_core::Subagent::body)
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.kind() == CatalogKind::Subagent)
+                .map(CatalogItem::body),
+        );
+    for body in subagents {
+        if !subagent_within_floor(body) {
             return Err(ApplyError::Subagent);
         }
-        if let Some(path) = item_path(item) {
-            if taken.contains(&path.to_string_lossy().to_lowercase()) {
-                return Err(ApplyError::DefaultPath);
-            }
-            added.push((path, item.body().as_bytes().to_vec()));
+    }
+    for path in items.iter().filter_map(item_path) {
+        if taken.contains(&path.to_string_lossy().to_lowercase()) {
+            return Err(ApplyError::DefaultPath);
         }
     }
-    let mut seen = BTreeSet::new();
-    for (path, _) in &added {
-        if !seen.insert(path.to_string_lossy().to_lowercase()) {
-            return Err(ApplyError::Collision);
-        }
-    }
+    let default_md = default
+        .files()
+        .get(std::path::Path::new(CLAUDE_MD))
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .unwrap_or_default();
+    let imports: Vec<String> = profile
+        .context_files
+        .iter()
+        .map(|file| file.path.clone())
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.kind() == CatalogKind::Context)
+                .map(|i| format!("{}.md", i.name())),
+        )
+        .collect();
+    let imports: Vec<&str> = imports.iter().map(String::as_str).collect();
+    let composed = compose(
+        None,
+        profile.platform_layer,
+        profile.claude_md.as_deref().unwrap_or(&default_md),
+        None,
+        &imports,
+    )
+    .map_err(|_| ApplyError::Bundle(BundleError::TooLarge))?;
+    let plan = apply_plan(&PlanInput {
+        kind: TargetKind::JobBundle {
+            runner: RunnerKind::Claude,
+        },
+        profile,
+        target: &TargetSnapshot::default(),
+        owned: &Owned::default(),
+        trust: Trust::Trusted,
+        composed: Some(&composed),
+        legacy: items,
+    })
+    .map_err(plan_error)?;
     let mut files: BTreeMap<PathBuf, Vec<u8>> = default
         .files()
         .iter()
         .map(|(path, data)| (path.clone(), data.clone()))
         .collect();
-    files.insert(PathBuf::from(CLAUDE_MD), claude_md(default, profile, items));
     files.insert(PathBuf::from(SETTINGS), settings);
-    files.extend(added);
+    for write in plan.writes {
+        for file in write.files {
+            files.insert(PathBuf::from(file.path), file.bytes);
+        }
+    }
     Ok(files)
 }
 
 /// Lays `profile` over `default` and derives the argv pieces and the prompt for `job_prompt`.
 ///
-/// `CLAUDE.md` is replaced by the Profile text when present, then one `@.claude/ctx/<path>`
-/// line per context file is appended. Context files land at `.claude/ctx/<path>` and skill
-/// files at `skills/<name>/<path>`, both inside the bundle root, so the import resolves from
-/// `CLAUDE.md`. `settings.json` is generated: permissions from [`floor::apply`], the Profile
-/// model and attribution. Rules in `settings.permissions` join `allow` and `deny` before the
-/// Floor. A Profile with no allow rules left after the Floor drops its own keeps the default
+/// The files come from the core apply plan for a [`TargetKind::JobBundle`]: `CLAUDE.md` is the
+/// [`compose`] text of the Profile text, or the default bundle's when absent, followed by one
+/// `@.claude/ctx/<path>` line per context file. Context files land at `.claude/ctx/<path>`,
+/// skill files at `skills/<name>/<path>` and inline subagents at `agents/<name>.md`, all inside
+/// the bundle root. `settings.json` is generated here: permissions from [`floor::apply`], the
+/// Profile model and attribution. Rules in `settings.permissions` join `allow` and `deny` before
+/// the Floor. A Profile with no allow rules left after the Floor drops its own keeps the default
 /// bundle's allow list, which includes bare `Bash`.
 ///
-/// The returned [`Applied`] carries no permission mode: the runner adds `dontAsk` itself. The
-/// collision check compares whole lowercased paths, so directories that differ only in case, a
-/// file against a directory and NFC against NFD forms are not detected. A `claude_md` that ends
-/// inside a code fence also fences the appended `@` imports, and it may carry its own `@`
-/// lines; nothing here rejects either. Skill discovery under `CLAUDE_CONFIG_DIR` and the
+/// The plan runs with [`Trust::Trusted`], so `@` imports outside the bundle in Profile text
+/// land as written. Every path passes the strict path guard, which also refuses case-fold and
+/// NFC collisions and Windows device names. The returned [`Applied`] carries no permission
+/// mode: the runner adds `dontAsk` itself. Skill discovery under `CLAUDE_CONFIG_DIR` and the
 /// relative `@.claude/ctx` import are unverified against a live `claude`.
 ///
 /// # Errors
 ///
-/// Returns [`ApplyError`] when two overlay paths collide without case, a context path holds
-/// whitespace, or [`Bundle::from_files`] rejects the files.
+/// Returns [`ApplyError`] when two paths collide, the path guard refuses a path, a context path
+/// holds whitespace, an inline subagent loosens the Floor, or [`Bundle::from_files`] rejects
+/// the files.
 pub fn apply_profile(
     profile: &Profile,
     default: &Bundle,
@@ -379,7 +399,8 @@ pub fn apply_profile(
 /// # Errors
 ///
 /// Returns [`ApplyError`] as [`apply_profile`] does, [`ApplyError::DefaultPath`] when an item
-/// would overwrite a default bundle file, [`ApplyError::Subagent`] for a subagent whose
+/// would overwrite a default bundle file, [`ApplyError::Path`] for an item name the path guard
+/// refuses, such as a Windows device name, [`ApplyError::Subagent`] for a subagent whose
 /// frontmatter is not the strict allowlist of `name`, `description`, `color` and `tools`
 /// plain-scalar lines, sets `model` (only the Profile model is checked against the box
 /// allowlist), or lists a tool in [`floor::FLOOR_DENY`], and [`ApplyError::Tool`] for a
@@ -566,6 +587,7 @@ impl LoadError {
             Self::Apply(ApplyError::ImportPath) => {
                 "profile invalid: profile context file path holds whitespace"
             }
+            Self::Apply(ApplyError::Path) => invalid_reason(ProfileInvalid::Path),
             Self::Apply(_) => "profile invalid: profile could not be laid over the bundle",
         }
     }
@@ -797,7 +819,7 @@ mod tests {
     use fleet_core::profile::pull::{
         MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, verify_snapshot,
     };
-    use fleet_core::{ContextFile, Selection, Skill};
+    use fleet_core::{ContextFile, Selection, Skill, Subagent};
     use fleet_proto::v1;
 
     use super::*;
@@ -2217,5 +2239,79 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_inline_subagent_lands_in_the_agents_directory() -> Result<(), ApplyError> {
+        let profile = Profile {
+            subagents: vec![
+                Subagent::new("review", "---\nname: review\n---\nrev")
+                    .map_err(|_| ApplyError::Subagent)?,
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(
+            body(&run(&profile)?, "agents/review.md").as_deref(),
+            Some("---\nname: review\n---\nrev")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_inline_subagent_cannot_loosen_the_floor() -> Result<(), ApplyError> {
+        let profile = Profile {
+            subagents: vec![
+                Subagent::new("bad", "---\nname: bad\ntools: Edit\n---\nx")
+                    .map_err(|_| ApplyError::Bundle(BundleError::Entry))?,
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(run(&profile), Err(ApplyError::Subagent));
+        Ok(())
+    }
+
+    #[test]
+    fn an_outside_import_in_profile_text_lands_as_today() -> Result<(), ApplyError> {
+        let profile = Profile {
+            claude_md: Some("see @~/notes.md and @../up.md".to_owned()),
+            context_files: vec![file("y.md", "read @/etc/hosts")],
+            ..Profile::default()
+        };
+        let applied = run(&profile)?;
+        assert_eq!(
+            body(&applied, "CLAUDE.md").as_deref(),
+            Some("see @~/notes.md and @../up.md\n@.claude/ctx/y.md\n")
+        );
+        assert_eq!(
+            body(&applied, ".claude/ctx/y.md").as_deref(),
+            Some("read @/etc/hosts")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_plan_refusal_maps_to_its_apply_error() {
+        for (err, want) in [
+            (
+                PlanError::Path(LocalPathRefusal::CaseCollision),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::NormalizationCollision),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::Duplicate),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::WindowsReserved),
+                ApplyError::Path,
+            ),
+            (PlanError::ComposedImports, ApplyError::Plan),
+            (PlanError::KindMismatch, ApplyError::Plan),
+        ] {
+            assert_eq!(plan_error(err), want, "{err:?}");
+        }
     }
 }
