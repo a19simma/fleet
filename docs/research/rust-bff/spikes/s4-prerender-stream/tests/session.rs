@@ -40,6 +40,12 @@ impl Answer {
     }
 }
 
+fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error>> {
+    let origin = url::Url::parse("https://fleet.example")?;
+    let web = url::Url::parse("http://127.0.0.1:1")?;
+    Ok(s4_prerender_stream::WebProxy::new(&origin, &web)?)
+}
+
 fn to(fake: &Fake) -> Result<Upstream, Box<dyn std::error::Error>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     Ok(Upstream::new(channel, READY_TIMEOUT))
@@ -57,7 +63,7 @@ async fn send(
     }
     let res = tokio::time::timeout(
         OUTER,
-        s4_prerender_stream::app(stream, upstream).oneshot(req.body(Body::empty())?),
+        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req.body(Body::empty())?),
     )
     .await??;
     let status = res.status();

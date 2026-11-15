@@ -35,13 +35,19 @@ impl Drop for Live {
     }
 }
 
+fn idle_proxy() -> s4_prerender_stream::WebProxy {
+    let origin = url::Url::parse("https://fleet.example").expect("origin");
+    let web = url::Url::parse("http://127.0.0.1:1").expect("web");
+    s4_prerender_stream::WebProxy::new(&origin, &web).expect("proxy")
+}
+
 async fn start(heartbeat: Duration) -> Live {
     let service = StreamService::new(heartbeat).expect("non-zero interval");
     let active = service.active_streams();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let upstream = s4_prerender_stream::Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
-    let app = s4_prerender_stream::app(service, upstream);
+    let app = s4_prerender_stream::app(service, upstream, idle_proxy());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

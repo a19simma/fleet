@@ -76,3 +76,7 @@ Unconfirmed:
 
 - Envoy `stream_idle_timeout` default of 5 minutes comes from Envoy docs and was not rechecked here. Cilium's actual setting is unverified. Envoy is not installed; V7 uses a Node proxy that mimics the idle semantics, and `tests/e2e/envoy.yaml` was not run.
 - The advice that effects do not run during hydrate was not tested separately; `onMount` ran after hydration and `/me` updated.
+
+## Path proxy (F7, F9, F10, F11)
+
+`src/proxy.rs` forwards an allowlist to `--web-url` with a hyper-util client: the ten nav roots and every path under them (F7), `/passkey/{login,setup,enroll}/{start,finish}` and `/static/passkey.js` (F9), `/logout` (F10) and `/enroll/<code>` (F11). Matching is exact and case-sensitive per segment. Every fallback path is validated first and a hostile one is 400 `Bad request` with no upstream request. The client's `X-Forwarded-For` is replaced with the peer address, never appended to, as `proxy.ts` does (decision 1). Request bodies need `Content-Length` (411 otherwise) and at most 64 KiB (413). `tests/proxy.rs` (17 tests) drives a real socket against the recording fake in `tests/fake/web.rs`; 15 of them fail on the pre-proxy fallback, and one mutation per guard turns at least one test red except `insert` versus `append` on `X-Forwarded-For`, which is equivalent after the strip.

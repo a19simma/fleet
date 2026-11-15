@@ -100,7 +100,6 @@ impl Config {
     }
 
     /// Public origin of this server.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by a later lane"))]
     pub(crate) const fn origin(&self) -> &Url {
         &self.origin
     }
@@ -111,7 +110,6 @@ impl Config {
     }
 
     /// fleet-server web listener URL.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by a later lane"))]
     pub(crate) const fn web_url(&self) -> &Url {
         &self.web_url
     }

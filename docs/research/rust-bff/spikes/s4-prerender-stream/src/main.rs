@@ -4,14 +4,15 @@
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
 //! required absolute http or https URLs. The stream heartbeat default is
 //! [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
-//! is built at startup and shared by every handler. The listener binds `0.0.0.0` so a container port
+//! is built at startup and shared by every handler. Paths of the
+//! fleet-server web router are proxied to `--web-url`. The listener binds `0.0.0.0` so a container port
 //! mapping reaches it.
 
 mod config;
 
 use std::{net::SocketAddr, process::ExitCode, time::Duration};
 
-use s4_prerender_stream::{HEARTBEAT_MS, StreamService, Upstream};
+use s4_prerender_stream::{HEARTBEAT_MS, StreamService, Upstream, WebProxy};
 
 use crate::config::Config;
 
@@ -41,9 +42,15 @@ async fn main() -> ExitCode {
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let service = StreamService::new(Duration::from_millis(HEARTBEAT_MS))?;
     let upstream = Upstream::lazy(config.grpc_url().as_str())?;
+    let proxy = WebProxy::new(config.origin(), config.web_url())?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
-    axum::serve(listener, s4_prerender_stream::app(service, upstream)).await?;
+    let app = s4_prerender_stream::app(service, upstream, proxy);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

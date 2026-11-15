@@ -26,12 +26,18 @@ struct Answer {
     body: String,
 }
 
+fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error>> {
+    let origin = url::Url::parse("https://fleet.example")?;
+    let web = url::Url::parse("http://127.0.0.1:1")?;
+    Ok(s4_prerender_stream::WebProxy::new(&origin, &web)?)
+}
+
 async fn get(path: &str, upstream: Upstream) -> Result<Answer, Box<dyn std::error::Error>> {
     let stream = StreamService::new(Duration::from_secs(1))?;
     let req = Request::builder().uri(path).body(Body::empty())?;
     let res = tokio::time::timeout(
         OUTER,
-        s4_prerender_stream::app(stream, upstream).oneshot(req),
+        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
     )
     .await??;
     let status = res.status();

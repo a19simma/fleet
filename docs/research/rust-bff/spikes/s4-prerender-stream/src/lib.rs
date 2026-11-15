@@ -2,6 +2,7 @@
 
 use axum::{
     Router,
+    extract::Request,
     http::{HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -10,6 +11,7 @@ use rust_embed::Embed;
 
 mod credentials;
 mod health;
+mod proxy;
 mod session;
 mod stream;
 
@@ -19,6 +21,10 @@ pub use credentials::{
 };
 
 pub use health::{READY_TIMEOUT, Upstream};
+
+pub use proxy::{
+    BAD_REQUEST, InvalidWebUrl, MAX_PROXY_BODY, MAX_PROXY_PATH, UPSTREAM_DOWN, WebProxy,
+};
 
 pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
 
@@ -152,7 +158,12 @@ async fn serve(uri: Uri) -> Response {
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
 /// instead of the SPA fallback. `/api/session` answers the session JSON
 /// behind the session middleware; every other path under `/api/` is 404.
-pub fn app(stream: StreamService, upstream: Upstream) -> Router {
+///
+/// Every other path is validated first (400 when hostile), then the
+/// fleet-server web router paths go through `proxy` with any method and the
+/// rest get the shell on `GET` or `HEAD` (405 otherwise). The proxy needs the
+/// peer address: serve with `into_make_service_with_connect_info::<SocketAddr>()`.
+pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
@@ -164,5 +175,5 @@ pub fn app(stream: StreamService, upstream: Upstream) -> Router {
         .merge(session::routes(upstream.clone()))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
-        .fallback(get(serve))
+        .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
 }

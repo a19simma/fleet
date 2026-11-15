@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower::ServiceExt;
 
+fn idle_proxy() -> s4_prerender_stream::WebProxy {
+    let origin = url::Url::parse("https://fleet.example").expect("origin");
+    let web = url::Url::parse("http://127.0.0.1:1").expect("web");
+    s4_prerender_stream::WebProxy::new(&origin, &web).expect("proxy")
+}
+
 async fn get(path: &str) -> Response<Body> {
     let req = Request::builder()
         .uri(path)
@@ -17,7 +23,7 @@ async fn get(path: &str) -> Response<Body> {
         .expect("valid request");
     let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
     let upstream = Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
-    s4_prerender_stream::app(stream, upstream)
+    s4_prerender_stream::app(stream, upstream, idle_proxy())
         .oneshot(req)
         .await
         .expect("infallible")

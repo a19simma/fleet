@@ -1226,6 +1226,8 @@ dependencies = [
  "connectrpc-build",
  "futures",
  "http-body-util",
+ "hyper-util",
+ "percent-encoding",
  "prost",
  "rust-embed",
  "serde",
