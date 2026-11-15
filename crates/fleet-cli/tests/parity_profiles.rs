@@ -144,8 +144,8 @@ struct Row {
 }
 
 const D_UPSERT_EXISTING: &str = "the CLI upsert replaces the content of an existing id; the web add form refuses an existing id";
-const D_UNKNOWN_ITEM: &str = "the CLI can name any item id and the server refuses an unknown one; the web form only offers catalog rows, so an unknown id cannot be sent";
-const D_DISABLED_ITEM: &str = "the CLI can name an admin-disabled item; the web form renders it without a toggle so it cannot be switched";
+const D_UNKNOWN_ITEM: &str = "the CLI can name any item id and the server refuses the selection; the web form only offers catalog rows, so an unknown id cannot be sent";
+const D_DISABLED_ITEM: &str = "the CLI can name an admin-disabled item and the server refuses the selection; the web form renders it without a toggle so it cannot be switched";
 const D_HOSTILE_PROMPT: &str =
     "both refuse a control character in the prompt, with different message text";
 const D_UNKNOWN_CAP: &str = "both refuse the unknown capability as invalid, with different text";
@@ -552,15 +552,20 @@ impl Rig {
     }
 
     async fn profile(&self, owner: &Persona, name: &str, json: &str, shared: bool) -> i64 {
-        create_owned(
-            &self.pool,
-            Some(owner.id),
-            None,
-            name,
-            ProfileContent::Json(json),
-        )
-        .await
-        .unwrap();
+        let parsed = Profile::from_json(json.as_bytes()).unwrap();
+        if parsed.selection.is_empty() {
+            create_owned(
+                &self.pool,
+                Some(owner.id),
+                None,
+                name,
+                ProfileContent::Json(json),
+            )
+            .await
+            .unwrap();
+        } else {
+            self.legacy(owner, name, &parsed).await;
+        }
         sqlx::query_scalar(
             "UPDATE profile SET visibility = $3 WHERE owner_user_id = $1 AND name = $2 RETURNING id",
         )
@@ -570,6 +575,36 @@ impl Rig {
         .fetch_one(&self.pool)
         .await
         .unwrap()
+    }
+
+    async fn legacy(&self, owner: &Persona, name: &str, profile: &Profile) {
+        let canonical = profile.canonical_json();
+        let hash = profile.hash();
+        sqlx::query(
+            "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(canonical.as_slice())
+        .bind(i32::try_from(canonical.len()).unwrap())
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
+             RETURNING id",
+        )
+        .bind(owner.id)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO profile_version (profile_id, version, hash) VALUES ($1, 1, $2)")
+            .bind(id)
+            .bind(hash.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     async fn item(&self, id: &str, enabled: bool) {
@@ -687,7 +722,11 @@ fn web_outcome(reply: &Reply, observed: Vec<String>) -> Outcome {
         200 | 303 => Outcome::Done(observed),
         403 => Outcome::Refused(Refusal::Forbidden, String::new()),
         404 => Outcome::Refused(Refusal::NotFound, String::new()),
-        400 => Outcome::Refused(Refusal::Invalid, reply.body.trim().to_owned()),
+        400 => {
+            let body = reply.body.trim();
+            let text = body.strip_prefix("bad request: ").unwrap_or(body);
+            Outcome::Refused(Refusal::Invalid, text.to_owned())
+        }
         other => Outcome::Unexpected(format!("{other}: {}", reply.body)),
     }
 }

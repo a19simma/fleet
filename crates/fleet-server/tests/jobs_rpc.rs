@@ -954,6 +954,65 @@ async fn profile(pool: &PgPool, owner: i64, name: &str, json: &str) {
         .unwrap();
 }
 
+async fn legacy_profile(pool: &PgPool, owner: i64, name: &str, json: &str) {
+    let profile = fleet_core::Profile::from_json(json.as_bytes()).unwrap();
+    let canonical = profile.canonical_json();
+    let hash = profile.hash();
+    sqlx::query(
+        "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
+         ON CONFLICT (hash) DO NOTHING",
+    )
+    .bind(hash.as_bytes().as_slice())
+    .bind(canonical.as_slice())
+    .bind(i32::try_from(canonical.len()).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
+         ON CONFLICT (owner_user_id, name) DO NOTHING",
+    )
+    .bind(owner)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM profile WHERE owner_user_id = $1 AND name = $2")
+            .bind(owner)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let existing: Option<i32> = sqlx::query_scalar(
+        "SELECT version FROM profile_version WHERE profile_id = $1 AND hash = $2",
+    )
+    .bind(id)
+    .bind(hash.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    if let Some(version) = existing {
+        sqlx::query("UPDATE profile SET latest_version = $2 WHERE id = $1")
+            .bind(id)
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query(
+            "INSERT INTO profile_version (profile_id, version, hash) \
+             SELECT $1, COALESCE(MAX(version), 0) + 1, $2 FROM profile_version \
+             WHERE profile_id = $1",
+        )
+        .bind(id)
+        .bind(hash.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn seed(pool: &PgPool) {
     item(pool, "s1", "skill", "skill one", true).await;
     item(pool, "s2", "skill", "skill two", true).await;
@@ -991,7 +1050,7 @@ async fn submit_with_a_profile_stores_the_frozen_set(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1027,9 +1086,9 @@ async fn submit_pins_the_version_a_re_save_moved_latest_to(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     profile(&pool, user, "alpha", r#"{"claude_md":"other"}"#).await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1050,7 +1109,7 @@ async fn the_runner_kind_decides_what_is_dropped(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", "kimi"))
@@ -1085,7 +1144,7 @@ async fn later_catalog_edits_do_not_change_a_queued_job(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1144,7 +1203,7 @@ async fn a_repeat_key_with_another_profile_is_a_conflict(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     profile(&pool, user, "beta", r#"{"claude_md":"y"}"#).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     jobs.submit_job(with_profile("k1", "alpha", ""))
@@ -1169,7 +1228,7 @@ async fn a_private_profile_of_another_user_looks_like_an_absent_one(pool: PgPool
     seed(&pool).await;
     let (ann, _) = user_with_token(&pool, "ann").await;
     let (_, bob) = user_with_token(&pool, "bob").await;
-    profile(&pool, ann, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, ann, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &bob);
     let private = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1205,7 +1264,7 @@ async fn a_caller_without_a_user_cannot_submit_a_profile(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, _) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     sqlx::query("UPDATE profile SET visibility = 'shared'")
         .execute(&pool)
         .await
@@ -1226,7 +1285,7 @@ async fn hostile_profile_names_are_refused_before_any_write(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let hostile = [
         "a\r".to_owned(),
@@ -1331,7 +1390,7 @@ async fn a_selection_naming_a_missing_item_is_refused(pool: PgPool) {
     seed(&pool).await;
     item(&pool, "gone", "skill", "soon removed", true).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(
+    legacy_profile(
         &pool,
         user,
         "alpha",
@@ -1378,7 +1437,7 @@ async fn submit_waits_on_the_catalog_and_profile_rows(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let addr = serve_users(&pool, &store);
     for (n, (hold, needle)) in [
         (
@@ -1420,7 +1479,7 @@ async fn the_pin_and_snapshot_columns_keep_their_all_or_none_rules(pool: PgPool)
     store(pool.clone()).await;
     seed(&pool).await;
     let (user, _) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let pid: i64 = sqlx::query_scalar("SELECT id FROM profile")
         .fetch_one(&pool)
         .await

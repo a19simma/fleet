@@ -1639,15 +1639,13 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::InvalidProfile`] when the name or content fails validation or
-    /// `caller` is `None` or not a stored user ([`ProfileFault::Unowned`]), or when a selection
-    /// id is absent from the catalog or admin-disabled,
+    /// Returns [`StoreError::InvalidProfile`] when the name or content fails validation, when a
+    /// path fails the strict path guard, when the content carries any selection
+    /// ([`ProfileFault::Selection`], refused before the store is queried), or when `caller` is
+    /// `None` or not a stored user ([`ProfileFault::Unowned`]),
     /// [`StoreError::ToolsNotGranted`] when the content has tools and `caller` does not hold
-    /// `profile:tools` (checked first, by `require_tools_grant`) or when the selection names a
-    /// `tool` item and `caller` lacks it (the selection faults come in the order `UnknownItem`,
-    /// `ItemDisabled`, `ToolsNotGranted`), [`StoreError::ModelDenied`] when the store has an
-    /// allowlist and the profile model is outside it, and [`StoreError::Database`] when a query
-    /// fails.
+    /// `profile:tools`, [`StoreError::ModelDenied`] when the store has an allowlist and the
+    /// profile model is outside it, and [`StoreError::Database`] when a query fails.
     pub async fn create_profile(
         &self,
         caller: Option<i64>,
@@ -1664,10 +1662,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Same as [`Store::create_profile`], including an invalid selection id,
-    /// [`StoreError::ToolsNotGranted`] when tools are present or the selection names a `tool`
-    /// item and `caller` does not hold the capability, and [`StoreError::ModelDenied`] when
-    /// the store has an allowlist and the profile model is outside it.
+    /// Same as [`Store::create_profile`]: [`ProfileFault::Selection`] for any selection, a
+    /// path that fails the strict guard, [`StoreError::ToolsNotGranted`] when tools are present
+    /// and `caller` does not hold the capability, and [`StoreError::ModelDenied`] when the
+    /// store has an allowlist and the profile model is outside it.
     pub async fn create_profile_content(
         &self,
         caller: Option<i64>,

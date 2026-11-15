@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
+use fleet_core::Profile;
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
 use fleet_server::cred::admin::{AdminCommand, run as admin_run};
+use fleet_server::profiles::ERR_PROFILE_SELECTION;
 use fleet_server::service::router;
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -25,6 +27,7 @@ const ONE: &str = r#"{"claude_md":"one","max_turns":5}"#;
 const ONE_CANONICAL: &str = r#"{"claude_md":"one","max_turns":5}"#;
 const ONE_REORDERED: &str = r#"{ "max_turns": 5, "claude_md": "one" }"#;
 const TWO: &str = r#"{"claude_md":"two"}"#;
+const LEGACY: &str = r#"{"claude_md":"one","max_turns":5,"selection":[{"item_id":"style","enabled":false},{"item_id":"tdd","enabled":false}]}"#;
 
 async fn serve(pool: PgPool) -> SocketAddr {
     let store = Store::new(pool.clone());
@@ -374,9 +377,66 @@ async fn show_as(admin: &Admin, target: &str) -> String {
     out
 }
 
+async fn assert_selection_refused(admin: &Admin, args: &[&str], stdin: &[u8]) {
+    let (result, out) = run_as(admin, args, stdin).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.exit_code(), 1);
+    let text = err.to_string();
+    assert!(text.contains("InvalidArgument"), "{text}");
+    assert!(text.contains(ERR_PROFILE_SELECTION), "{text}");
+    assert_eq!(out, "");
+}
+
+async fn pin_legacy_selection(pool: &PgPool, name: &str, json: &str) {
+    let profile = Profile::from_json(json.as_bytes()).unwrap();
+    let canonical = profile.canonical_json();
+    let hash = profile.hash();
+    sqlx::query("INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3)")
+        .bind(hash.as_bytes().as_slice())
+        .bind(canonical.as_slice())
+        .bind(i32::try_from(canonical.len()).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM profile WHERE name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profile_version (profile_id, version, hash) VALUES ($1, 2, $2)")
+        .bind(id)
+        .bind(hash.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[sqlx::test]
-async fn item_off_then_on_round_trips_the_selection(pool: PgPool) {
+async fn item_off_is_refused_with_the_selection_message_and_writes_nothing(pool: PgPool) {
     let admin = serve_admin(pool).await;
+    add_item(&admin, "skill", "tdd", true).await;
+    run_as(
+        &admin,
+        &["profile", "create", "alpha", "--file", "-"],
+        ONE.as_bytes(),
+    )
+    .await
+    .0
+    .unwrap();
+    assert_selection_refused(
+        &admin,
+        &["profile", "item", "alpha", "skill", "tdd", "off"],
+        b"",
+    )
+    .await;
+    let shown = show_as(&admin, "alpha").await;
+    assert_eq!(field(&shown, "version"), "1");
+    assert_eq!(field(&shown, "selection"), "-");
+}
+
+#[sqlx::test]
+async fn item_on_keeping_a_legacy_selection_is_refused_and_writes_nothing(pool: PgPool) {
+    let admin = serve_admin(pool.clone()).await;
     add_item(&admin, "skill", "tdd", true).await;
     add_item(&admin, "context", "style", true).await;
     run_as(
@@ -387,56 +447,20 @@ async fn item_off_then_on_round_trips_the_selection(pool: PgPool) {
     .await
     .0
     .unwrap();
-
-    let (result, out) = run_as(
+    pin_legacy_selection(&pool, "alpha", LEGACY).await;
+    assert_selection_refused(
         &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "off"],
+        &["profile", "item", "alpha", "skill", "tdd", "on"],
         b"",
     )
     .await;
-    result.unwrap();
-    assert_eq!(field(&out, "name"), "alpha");
-    assert_eq!(field(&out, "version"), "2");
-    assert_eq!(field(&out, "created"), "yes");
-    assert_eq!(field(&show_as(&admin, "alpha").await, "selection"), "tdd");
-
-    let (result, _) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "context", "style", "off"],
-        b"",
-    )
-    .await;
-    result.unwrap();
     let shown = show_as(&admin, "alpha").await;
+    assert_eq!(field(&shown, "version"), "2");
     assert_eq!(field(&shown, "selection"), "style,tdd");
-    assert!(
-        field(&shown, "content").contains("\"claude_md\":\"one\""),
-        "{shown}"
-    );
-
-    let (result, out) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "on"],
-        b"",
-    )
-    .await;
-    result.unwrap();
-    assert_eq!(field(&out, "version"), "4");
-    assert_eq!(field(&show_as(&admin, "alpha").await, "selection"), "style");
-
-    let (result, out) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "on"],
-        b"",
-    )
-    .await;
-    result.unwrap();
-    assert_eq!(field(&out, "version"), "4");
-    assert_eq!(field(&out, "created"), "no");
 }
 
 #[sqlx::test]
-async fn item_off_twice_is_idempotent(pool: PgPool) {
+async fn item_on_of_an_item_already_on_writes_no_version(pool: PgPool) {
     let admin = serve_admin(pool).await;
     add_item(&admin, "skill", "tdd", true).await;
     run_as(
@@ -447,17 +471,20 @@ async fn item_off_twice_is_idempotent(pool: PgPool) {
     .await
     .0
     .unwrap();
-    let args = ["profile", "item", "alpha", "skill", "tdd", "off"];
-    run_as(&admin, &args, b"").await.0.unwrap();
-    let (result, out) = run_as(&admin, &args, b"").await;
+    let (result, out) = run_as(
+        &admin,
+        &["profile", "item", "alpha", "skill", "tdd", "on"],
+        b"",
+    )
+    .await;
     result.unwrap();
-    assert_eq!(field(&out, "version"), "2");
+    assert_eq!(field(&out, "version"), "1");
     assert_eq!(field(&out, "created"), "no");
 }
 
 #[sqlx::test]
-async fn an_unknown_item_surfaces_the_server_text_and_writes_nothing(pool: PgPool) {
-    let admin = serve_admin(pool).await;
+async fn prompt_on_a_legacy_selection_profile_is_refused(pool: PgPool) {
+    let admin = serve_admin(pool.clone()).await;
     run_as(
         &admin,
         &["profile", "create", "alpha", "--file", "-"],
@@ -466,65 +493,14 @@ async fn an_unknown_item_surfaces_the_server_text_and_writes_nothing(pool: PgPoo
     .await
     .0
     .unwrap();
-    let (result, out) = run_as(
+    pin_legacy_selection(&pool, "alpha", LEGACY).await;
+    assert_selection_refused(
         &admin,
-        &["profile", "item", "alpha", "skill", "ghost", "off"],
-        b"",
+        &["profile", "prompt", "alpha", "--file", "-"],
+        b"be brief",
     )
     .await;
-    let err = result.unwrap_err();
-    assert_eq!(err.exit_code(), 1);
-    let text = err.to_string();
-    assert!(text.contains("InvalidArgument"), "{text}");
-    assert!(text.contains("not in the catalog"), "{text}");
-    assert_eq!(out, "");
-    assert_eq!(field(&show_as(&admin, "alpha").await, "version"), "1");
-}
-
-#[sqlx::test]
-async fn a_disabled_item_surfaces_the_server_text(pool: PgPool) {
-    let admin = serve_admin(pool).await;
-    add_item(&admin, "skill", "off", false).await;
-    run_as(
-        &admin,
-        &["profile", "create", "alpha", "--file", "-"],
-        ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    let (result, _) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "skill", "off", "off"],
-        b"",
-    )
-    .await;
-    let text = result.unwrap_err().to_string();
-    assert!(text.contains("InvalidArgument"), "{text}");
-    assert!(text.contains("admin disabled"), "{text}");
-}
-
-#[sqlx::test]
-async fn a_tool_item_without_the_grant_is_permission_denied(pool: PgPool) {
-    let admin = serve_admin(pool).await;
-    add_item(&admin, "tool", "node", true).await;
-    run_as(
-        &admin,
-        &["profile", "create", "alpha", "--file", "-"],
-        ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    let (result, out) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "tool", "node", "off"],
-        b"",
-    )
-    .await;
-    let text = result.unwrap_err().to_string();
-    assert!(text.contains("PermissionDenied"), "{text}");
-    assert_eq!(out, "");
+    assert_eq!(field(&show_as(&admin, "alpha").await, "version"), "2");
 }
 
 #[sqlx::test]
@@ -593,19 +569,10 @@ fn hostile_kind_and_state_are_refused_by_the_parser() {
 #[sqlx::test]
 async fn prompt_sets_replaces_and_keeps_other_fields(pool: PgPool) {
     let admin = serve_admin(pool).await;
-    add_item(&admin, "skill", "tdd", true).await;
     run_as(
         &admin,
         &["profile", "create", "alpha", "--file", "-"],
         ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    run_as(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "off"],
-        b"",
     )
     .await
     .0
@@ -619,13 +586,13 @@ async fn prompt_sets_replaces_and_keeps_other_fields(pool: PgPool) {
     )
     .await;
     result.unwrap();
-    assert_eq!(field(&out, "version"), "3");
+    assert_eq!(field(&out, "version"), "2");
     let shown = show_as(&admin, "alpha").await;
     assert!(
         field(&shown, "content").contains(r#""authored_prompt":"be brief\nand kind\té""#),
         "{shown}"
     );
-    assert_eq!(field(&shown, "selection"), "tdd");
+    assert_eq!(field(&shown, "selection"), "-");
     assert!(
         field(&shown, "content").contains("\"claude_md\":\"one\""),
         "{shown}"
@@ -638,7 +605,7 @@ async fn prompt_sets_replaces_and_keeps_other_fields(pool: PgPool) {
     )
     .await;
     result.unwrap();
-    assert_eq!(field(&out, "version"), "4");
+    assert_eq!(field(&out, "version"), "3");
     assert_eq!(field(&show_as(&admin, "alpha").await, "prompt"), "second");
 }
 
