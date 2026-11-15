@@ -15,6 +15,7 @@ pub mod forge;
 pub mod graph;
 pub mod host;
 mod id;
+pub mod layer;
 pub mod model_allowlist;
 mod normalize;
 /// Profile content, its hash, and the local-write path guard in [`profile::local_path`].
@@ -34,6 +35,10 @@ pub use ct::constant_time_eq;
 pub use envelope::{Envelope, Identity, Priority, SCHEMA_VERSION, Source, kind};
 pub use error::Error;
 pub use id::EventId;
+pub use layer::{
+    BoxLayer, BoxLayerMode, Composed, LayerError, LayerHash, MAX_INSTRUCTION_BYTES,
+    MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
+};
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use profile::{
     Attribution, ContextFile, EnvFlag, ItemId, MAX_PROMPT_TEXT_BYTES, MAX_SELECTION, OwnerId,
