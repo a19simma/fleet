@@ -1,11 +1,13 @@
 <!--
 @component
 Job list with status, Box, repo, age and archive filters read from
-`location.search` after mount, then `GET /api/jobs` with only the keys set.
+`location.search` after every navigation, including tab switches and
+back/forward, then `GET /api/jobs` with only the keys set.
 The prerendered shell holds the default filter bar, never rows.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy } from 'svelte';
+	import { afterNavigate } from '$app/navigation';
 	import Button from '#lib/console/components/Button.svelte';
 	import EmptyState from '#lib/console/components/EmptyState.svelte';
 	import ErrorState from '#lib/console/components/ErrorState.svelte';
@@ -26,11 +28,15 @@ The prerendered shell holds the default filter bar, never rows.
 		() => location.pathname + location.search
 	);
 
-	onMount(() => {
-		const abort = new AbortController();
+	let abort: AbortController | undefined;
+
+	afterNavigate(() => {
+		abort?.abort();
+		abort = new AbortController();
 		void ctl.load(location.search, abort.signal);
-		return () => abort.abort();
 	});
+
+	onDestroy(() => abort?.abort());
 
 	const f = $derived(ctl.filters);
 	const clearHref = $derived(f.archived ? '/jobs?archived=1' : '/jobs');

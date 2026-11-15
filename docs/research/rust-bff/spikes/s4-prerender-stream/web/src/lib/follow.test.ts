@@ -82,6 +82,14 @@ describe('Follower', () => {
 		expect(h.chunks).toEqual([7]);
 	});
 
+	test('follow_drops_chunk_below_next_seq', async () => {
+		const h = harness([{ frames: [chunk(5), chunk(3, ShellStatus.DONE), chunk(5, ShellStatus.DONE), chunk(6, ShellStatus.DONE)] }], 5);
+		h.follower.start();
+		await flush();
+		expect(h.chunks).toEqual([5, 6]);
+		expect(h.follower.state).toBe('ended');
+	});
+
 	test('follow_default_from_seq_is_zero', async () => {
 		const h = harness([{ frames: [chunk(0, ShellStatus.DONE)] }]);
 		h.follower.start();

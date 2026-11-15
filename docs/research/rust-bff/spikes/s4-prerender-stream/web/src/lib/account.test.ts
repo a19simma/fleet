@@ -30,6 +30,18 @@ const ACCOUNT = {
 const EMPTY = { tokens: [], passkeys: [] };
 const SECRET = 'fleet_s3cr3t-value-xyz';
 
+function deferred() {
+	const calls: { url: string; settle: (r: Reply) => void }[] = [];
+	const fn: FetchFn = (input) =>
+		new Promise<Response>((resolve) => {
+			calls.push({ url: String(input), settle: (r) => resolve(new Response(JSON.stringify(r.body), { status: r.status })) });
+		});
+	const page = new AccountPage(fn, () => 'csrf-1', () => {}, () => '/account');
+	return { page, calls };
+}
+
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
 function harness(replies: Reply[], signedIn = true) {
 	const csrf = signedIn ? 'csrf-1' : undefined;
 	const calls: Request[] = [];
@@ -162,6 +174,68 @@ describe('AccountPage', () => {
 		for (const s of Object.values(stores)) expect(s).not.toHaveBeenCalled();
 		for (const l of logs) expect(l).not.toHaveBeenCalled();
 		expect(calls.map((c) => c.url).join(' ')).not.toContain(SECRET);
+	});
+
+	test('create_token_keeps_secret_and_account_when_reload_fails', async () => {
+		const { page } = harness([
+			{ status: 200, body: ACCOUNT },
+			{ status: 200, body: { label: 'ci', secret: SECRET } },
+			{ status: 503, body: { error: 'unavailable' } }
+		]);
+		await page.load();
+		expect(await page.create('ci')).toBe(true);
+		expect(page.loadError).toBeUndefined();
+		expect(page.account?.tokens).toHaveLength(2);
+		expect(page.created).toEqual({ label: 'ci', secret: SECRET });
+		expect(page.reloadFailed).toBe(true);
+	});
+
+	test('device_code_survives_failed_reload_after_revoke', async () => {
+		const { page } = harness([
+			{ status: 200, body: ACCOUNT },
+			{ status: 200, body: { url: 'https://fleet.test/enroll/abc', minutes: 10 } },
+			{ status: 200, body: { revoked: true } },
+			{ status: 500, body: { error: 'internal' } },
+			{ status: 200, body: EMPTY }
+		]);
+		await page.load();
+		await page.deviceCode();
+		await page.revoke('7');
+		expect(page.loadError).toBeUndefined();
+		expect(page.device?.url).toBe('https://fleet.test/enroll/abc');
+		expect(page.reloadFailed).toBe(true);
+		await page.load();
+		expect(page.reloadFailed).toBe(false);
+	});
+
+	test('pending_tracks_each_write_by_key', async () => {
+		const { page, calls } = deferred();
+		const revoke = page.revoke('7');
+		const device = page.deviceCode();
+		expect([...page.pending].sort()).toEqual(['device', 'revoke-7']);
+		calls[1]?.settle({ status: 200, body: { url: 'https://fleet.test/enroll/abc', minutes: 10 } });
+		await device;
+		expect([...page.pending]).toEqual(['revoke-7']);
+		calls[0]?.settle({ status: 200, body: { revoked: true } });
+		await tick();
+		expect(page.pending.size).toBe(0);
+		calls[2]?.settle({ status: 200, body: EMPTY });
+		await revoke;
+	});
+
+	test('post_write_reloads_apply_only_the_newest', async () => {
+		const { page, calls } = deferred();
+		const a = page.revoke('7');
+		const b = page.revoke('8');
+		calls[0]?.settle({ status: 200, body: { revoked: true } });
+		calls[1]?.settle({ status: 200, body: { revoked: true } });
+		await tick();
+		expect(calls.map((c) => new URL(c.url, 'http://s4.test').pathname)).toEqual(['/api/tokens/7/revoke', '/api/tokens/8/revoke', ACCOUNT_PATH, ACCOUNT_PATH]);
+		calls[3]?.settle({ status: 200, body: EMPTY });
+		await b;
+		calls[2]?.settle({ status: 200, body: ACCOUNT });
+		await a;
+		expect(page.account).toEqual({ tokens: [], passkeys: [] });
 	});
 
 	test('create_token_bad_label_sends_nothing', async () => {

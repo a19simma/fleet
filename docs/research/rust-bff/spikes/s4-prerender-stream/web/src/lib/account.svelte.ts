@@ -19,7 +19,8 @@ const FALLBACK: Record<FormName, string> = {
 export class AccountPage {
 	account: Account | undefined = $state();
 	loadError: number | undefined = $state();
-	pending = $state('');
+	reloadFailed = $state(false);
+	pending: ReadonlySet<string> = $state(new Set());
 	errors: Partial<Record<FormName, string>> = $state({});
 	created: { label: string; secret: string } | undefined = $state();
 	device: { url: string; minutes: number } | undefined = $state();
@@ -28,6 +29,7 @@ export class AccountPage {
 	readonly #csrf: () => string | undefined;
 	readonly #navigate: (href: string) => void;
 	readonly #path: () => string;
+	#generation = 0;
 
 	constructor(fetchFn: typeof fetch, csrf: () => string | undefined, navigate: (href: string) => void, path: () => string) {
 		this.#fetch = fetchFn;
@@ -36,14 +38,31 @@ export class AccountPage {
 		this.#path = path;
 	}
 
-	/** Reads the account; a 401 goes to sign-in. */
+	/** Reads the account; a 401 goes to sign-in. Only the newest of overlapping reads applies. */
 	async load(signal?: AbortSignal): Promise<void> {
+		await this.#read(false, signal);
+	}
+
+	/**
+	 * Re-reads the account after a write. A failure keeps the shown account, and with it any
+	 * one-time secret, and sets {@link AccountPage.reloadFailed}.
+	 */
+	async #reload(): Promise<void> {
+		await this.#read(true);
+	}
+
+	async #read(keep: boolean, signal?: AbortSignal): Promise<void> {
+		this.#generation += 1;
+		const generation = this.#generation;
 		const r = await loadAccount(this.#fetch, this.#path(), signal);
-		if (r.kind === 'aborted') return;
+		if (generation !== this.#generation || r.kind === 'aborted') return;
 		if (r.kind === 'signed-out') this.#navigate(r.href);
-		else if (r.kind === 'error') this.loadError = r.status;
-		else {
+		else if (r.kind === 'error') {
+			if (keep && this.account !== undefined) this.reloadFailed = true;
+			else this.loadError = r.status;
+		} else {
 			this.loadError = undefined;
+			this.reloadFailed = false;
 			this.account = r.account;
 		}
 	}
@@ -54,13 +73,15 @@ export class AccountPage {
 			this.errors = { ...this.errors, [form]: FALLBACK[form] };
 			return undefined;
 		}
-		this.pending = key;
+		this.pending = new Set([...this.pending, key]);
 		this.errors = { ...this.errors, [form]: undefined };
 		let r: WriteResult;
 		try {
 			r = await postJson(this.#fetch, apiPath, body, csrf, this.#path());
 		} finally {
-			this.pending = '';
+			const rest = new Set(this.pending);
+			rest.delete(key);
+			this.pending = rest;
 		}
 		if (r.kind === 'signed-out') {
 			this.#navigate(r.href);
@@ -93,7 +114,7 @@ export class AccountPage {
 			return false;
 		}
 		this.created = created;
-		await this.load();
+		await this.#reload();
 		return true;
 	}
 
@@ -101,14 +122,14 @@ export class AccountPage {
 	async revoke(id: string): Promise<void> {
 		if (!isAccountId(id)) return this.#fail('revoke', FALLBACK.revoke);
 		const body = await this.#write('revoke', `revoke-${id}`, `/api/tokens/${id}/revoke`, {});
-		if (body !== undefined) await this.load();
+		if (body !== undefined) await this.#reload();
 	}
 
 	/** Deletes passkey `id`, then reloads. */
 	async deletePasskey(id: string): Promise<void> {
 		if (!isAccountId(id)) return this.#fail('passkey', FALLBACK.passkey);
 		const body = await this.#write('passkey', `pk-${id}`, `/api/passkeys/${id}/delete`, {});
-		if (body !== undefined) await this.load();
+		if (body !== undefined) await this.#reload();
 	}
 
 	/** Creates a one-time device code and shows its URL and lifetime. */
