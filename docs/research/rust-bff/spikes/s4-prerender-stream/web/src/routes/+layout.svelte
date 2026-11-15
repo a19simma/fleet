@@ -1,9 +1,15 @@
-<script>
-  let { children } = $props();
+<!--
+@component
+Root layout: renders the page. The signed-in shell lives in `(app)/+layout.svelte`.
+-->
+<script lang="ts">
+	import type { Snippet } from 'svelte';
+
+	interface Props {
+		children: Snippet;
+	}
+
+	let { children }: Props = $props();
 </script>
 
-<header><h1 id="brand">Fleet shell</h1></header>
-<nav>
-  <a href="/">Home</a>
-</nav>
-<main>{@render children()}</main>
+{@render children()}

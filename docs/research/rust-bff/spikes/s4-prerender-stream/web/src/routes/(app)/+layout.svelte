@@ -1,0 +1,53 @@
+<!--
+@component
+Signed-in shell: the kit sidebar with the Run, Setup and Access groups, filled
+from `GET /api/session` after mount. Signed out goes to `/login?next=`; a
+failed session read shows the fixed error copy. Before hydration a NeedsJs
+notice says the data needs JavaScript.
+-->
+<script lang="ts">
+	import type { Snippet } from 'svelte';
+	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import ErrorState from '#lib/console/components/ErrorState.svelte';
+	import NeedsJs from '#lib/console/components/NeedsJs.svelte';
+	import Sidebar from '#lib/console/components/Sidebar.svelte';
+	import { navGroups } from '#lib/nav.js';
+	import { loadSession, type SessionResult } from '#lib/session.js';
+
+	interface Props {
+		children: Snippet;
+	}
+
+	let { children }: Props = $props();
+	let result: SessionResult | undefined = $state();
+
+	const session = $derived(result?.kind === 'signed-in' ? result.session : undefined);
+	const groups = $derived(navGroups(session?.user.isAdmin === true));
+
+	onMount(() => {
+		const ctl = new AbortController();
+		void loadSession(fetch, location.pathname + location.search, ctl.signal).then((r) => {
+			if (r.kind === 'aborted') return;
+			if (r.kind === 'signed-out') location.assign(r.href);
+			else result = r;
+		});
+		return () => ctl.abort();
+	});
+</script>
+
+<Sidebar
+	{groups}
+	currentPath={page.url.pathname}
+	userName={session?.user.name ?? ''}
+	signOutAction="/logout"
+	csrf={session?.csrf}
+	busy={result === undefined}
+>
+	<NeedsJs message="Fleet needs JavaScript in this browser to load this page." />
+	{#if result?.kind === 'error'}
+		<ErrorState status={result.status} retryHref={page.url.pathname + page.url.search} />
+	{:else}
+		{@render children()}
+	{/if}
+</Sidebar>
