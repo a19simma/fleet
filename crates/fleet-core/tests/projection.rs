@@ -1,0 +1,1122 @@
+//! Tests for `fleet_core::profile::projection`: capture and the apply plan of ADR-0076.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+
+use fleet_core::profile::local_path::LocalPathRefusal;
+use fleet_core::profile::projection::{
+    BLOCK_BEGIN, BLOCK_END, Captured, ClaudeMdOwnership, DropReason, Dropped, Owned, Plan,
+    PlanError, PlanInput, Prior, TargetKind, TargetSnapshot, Trust, apply_plan, capture,
+};
+use fleet_core::text::is_hostile;
+use fleet_core::tools::ToolSpec;
+use fleet_core::{
+    Attribution, Composed, ContextFile, PlatformLayer, Profile, Settings, SettingsPermissions,
+    Skill, Subagent, compose,
+};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn snapshot(files: &[(&str, &str)], settings: Option<Value>) -> TargetSnapshot {
+    TargetSnapshot {
+        files: files
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), t.as_bytes().to_vec()))
+            .collect(),
+        settings,
+    }
+}
+
+fn plan_with(
+    profile: &Profile,
+    target: &TargetSnapshot,
+    owned: &Owned,
+    trust: Trust,
+    composed: Option<&Composed>,
+) -> Result<Plan, PlanError> {
+    apply_plan(&PlanInput {
+        kind: TargetKind::User,
+        profile,
+        target,
+        owned,
+        trust,
+        composed,
+    })
+}
+
+fn plan(profile: &Profile, target: &TargetSnapshot, trust: Trust) -> Result<Plan, PlanError> {
+    plan_with(profile, target, &Owned::default(), trust, None)
+}
+
+fn capture_user(target: &TargetSnapshot) -> Result<Captured, Box<dyn Error>> {
+    Ok(capture(TargetKind::User, target)?)
+}
+
+fn file(path: &str, text: &str) -> ContextFile {
+    ContextFile {
+        path: path.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+fn text_of(snapshot: &TargetSnapshot, path: &str) -> Result<String, Box<dyn Error>> {
+    let bytes = snapshot.files.get(path).ok_or("file missing")?;
+    Ok(String::from_utf8(bytes.clone())?)
+}
+
+fn rules(settings: &Value, key: &str) -> Vec<String> {
+    settings
+        .pointer(&format!("/permissions/{key}"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn full_profile() -> Result<Profile, Box<dyn Error>> {
+    Ok(Profile {
+        claude_md: Some("# Notes\n\nBe brief.\n".to_owned()),
+        context_files: vec![
+            file("guide.md", "guide text\n"),
+            file("ref/api.md", "api\n"),
+        ],
+        skills: vec![
+            Skill {
+                name: "lint".to_owned(),
+                files: vec![file("SKILL.md", "lint skill\n"), file("ref/x.md", "x\n")],
+            },
+            Skill {
+                name: "review".to_owned(),
+                files: vec![file("SKILL.md", "review skill\n")],
+            },
+        ],
+        subagents: vec![
+            Subagent::new("planner", "plan things\n")?,
+            Subagent::new("tester", "test things\n")?,
+        ],
+        model: Some("sonnet".to_owned()),
+        allow: vec!["Bash(ls:*)".to_owned(), "Read".to_owned()],
+        deny: vec!["WebFetch".to_owned()],
+        settings: Some(Settings {
+            attribution: Some(Attribution {
+                commit: Some("by fleet".to_owned()),
+                pr: Some("pr by fleet".to_owned()),
+            }),
+            ..Settings::default()
+        }),
+        ..Profile::default()
+    })
+}
+
+#[test]
+fn round_trip_capture_apply_capture_is_equal_per_field() -> TestResult {
+    let original = full_profile()?;
+    let empty = TargetSnapshot::default();
+    let first = plan(&original, &empty, Trust::Trusted)?.apply_to(&empty);
+    let captured = capture_user(&first)?;
+    let again = plan(&captured.profile, &empty, Trust::Trusted)?.apply_to(&empty);
+    let recaptured = capture_user(&again)?;
+    for profile in [&captured.profile, &recaptured.profile] {
+        assert_eq!(profile.claude_md, original.claude_md);
+        assert_eq!(profile.context_files, original.context_files);
+        assert_eq!(profile.skills, original.skills);
+        assert_eq!(profile.subagents, original.subagents);
+        assert_eq!(profile.model, original.model);
+        assert_eq!(profile.allow, original.allow);
+        assert_eq!(profile.deny, original.deny);
+        assert_eq!(profile.settings, original.settings);
+    }
+    assert_eq!(captured.dropped, Vec::new());
+    assert_eq!(first, again);
+    Ok(())
+}
+
+#[test]
+fn subagents_project_to_agents_name_md() -> TestResult {
+    let profile = Profile {
+        subagents: vec![Subagent::new("planner", "plan things\n")?],
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &TargetSnapshot::default(), Trust::Untrusted)?;
+    let paths: Vec<&str> = plan
+        .writes
+        .iter()
+        .flat_map(|w| w.files.iter().map(|f| f.path.as_str()))
+        .collect();
+    assert_eq!(paths, vec!["agents/planner.md"]);
+    assert_eq!(
+        plan.owned.files,
+        BTreeSet::from(["agents/planner.md".to_owned()])
+    );
+    Ok(())
+}
+
+fn dropped_for(key: &str) -> Result<Vec<Dropped>, Box<dyn Error>> {
+    let mut settings = serde_json::Map::new();
+    settings.insert(key.to_owned(), json!({"x": "secret-ish"}));
+    settings.insert("model".to_owned(), json!("sonnet"));
+    let captured = capture_user(&snapshot(&[], Some(Value::Object(settings))))?;
+    assert_eq!(captured.profile.model.as_deref(), Some("sonnet"));
+    Ok(captured.dropped)
+}
+
+#[test]
+fn capture_drops_hooks() -> TestResult {
+    assert_eq!(
+        dropped_for("hooks")?,
+        vec![Dropped {
+            item: "hooks".to_owned(),
+            reason: DropReason::Hooks
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_mcp_servers() -> TestResult {
+    assert_eq!(
+        dropped_for("mcpServers")?,
+        vec![Dropped {
+            item: "mcpServers".to_owned(),
+            reason: DropReason::McpServers
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_env() -> TestResult {
+    assert_eq!(
+        dropped_for("env")?,
+        vec![Dropped {
+            item: "env".to_owned(),
+            reason: DropReason::Env
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_api_key_helper() -> TestResult {
+    assert_eq!(
+        dropped_for("apiKeyHelper")?,
+        vec![Dropped {
+            item: "apiKeyHelper".to_owned(),
+            reason: DropReason::ApiKeyHelper
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_unknown_key() -> TestResult {
+    assert_eq!(
+        dropped_for("statusLine")?,
+        vec![Dropped {
+            item: "statusLine".to_owned(),
+            reason: DropReason::UnknownKey
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_unknown_permissions_key() -> TestResult {
+    let captured = capture_user(&snapshot(
+        &[],
+        Some(json!({"permissions": {"allow": ["Read"], "defaultMode": "acceptEdits"}})),
+    ))?;
+    assert_eq!(captured.profile.allow, vec!["Read".to_owned()]);
+    assert_eq!(
+        captured.dropped,
+        vec![Dropped {
+            item: "permissions.defaultMode".to_owned(),
+            reason: DropReason::UnknownKey
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_sanitises_hostile_settings_keys() -> TestResult {
+    let hostile = [
+        "a\rb",
+        "a\r\nb",
+        "a\u{85}b",
+        "a\u{2028}b",
+        "a\u{202e}b",
+        "a\u{e0041}b",
+        "a\0b",
+        "a\nb",
+    ];
+    for key in hostile {
+        let mut settings = serde_json::Map::new();
+        settings.insert(key.to_owned(), json!(1));
+        let captured = capture_user(&snapshot(&[], Some(Value::Object(settings))))?;
+        assert_eq!(
+            captured.dropped,
+            vec![Dropped {
+                item: "ab".to_owned(),
+                reason: DropReason::UnknownKey
+            }],
+            "{key:?}"
+        );
+    }
+    let long = "k".repeat(4096);
+    let mut settings = serde_json::Map::new();
+    settings.insert(long, json!(1));
+    let captured = capture_user(&snapshot(&[], Some(Value::Object(settings))))?;
+    let item = &captured.dropped.first().ok_or("no drop")?.item;
+    assert_eq!(item.len(), fleet_core::MAX_PATH_BYTES);
+    assert!(!item.chars().any(is_hostile));
+    Ok(())
+}
+
+#[test]
+fn capture_drops_an_uppercase_subagent_name() -> TestResult {
+    let captured = capture_user(&snapshot(
+        &[
+            ("agents/Review.md", "review\n"),
+            ("agents/planner.md", "plan\n"),
+        ],
+        None,
+    ))?;
+    assert_eq!(
+        captured
+            .profile
+            .subagents
+            .iter()
+            .map(Subagent::name)
+            .collect::<Vec<_>>(),
+        vec!["planner"]
+    );
+    assert_eq!(
+        captured.dropped,
+        vec![Dropped {
+            item: "agents/Review.md".to_owned(),
+            reason: DropReason::SubagentName
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_drops_non_subagent_files_and_binary_and_dot_files() -> TestResult {
+    let mut target = snapshot(
+        &[
+            ("agents/x/y.md", "nested\n"),
+            ("agents/notes.txt", "txt\n"),
+            ("skills/lint/.hidden", "dot\n"),
+            ("skills/stray.md", "stray\n"),
+            ("skills/Bad Name/SKILL.md", "x\n"),
+            ("history.jsonl", "{}\n"),
+        ],
+        None,
+    );
+    target
+        .files
+        .insert("skills/lint/bin.dat".to_owned(), vec![0xff, 0xfe, 0x00]);
+    let captured = capture_user(&target)?;
+    assert_eq!(captured.profile, Profile::default());
+    let reasons: BTreeMap<String, DropReason> = captured
+        .dropped
+        .into_iter()
+        .map(|d| (d.item, d.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        BTreeMap::from([
+            ("agents/x/y.md".to_owned(), DropReason::NotSubagentFile),
+            ("agents/notes.txt".to_owned(), DropReason::NotSubagentFile),
+            (
+                "skills/lint/.hidden".to_owned(),
+                DropReason::Path(LocalPathRefusal::LeadingDot)
+            ),
+            ("skills/stray.md".to_owned(), DropReason::NotInSkill),
+            (
+                "skills/Bad Name/SKILL.md".to_owned(),
+                DropReason::SkillName(LocalPathRefusal::SkillName)
+            ),
+            ("skills/lint/bin.dat".to_owned(), DropReason::Binary),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn deny_applies_without_trust() -> TestResult {
+    let profile = Profile {
+        deny: vec!["WebFetch".to_owned()],
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &TargetSnapshot::default(), Trust::Untrusted)?;
+    let settings = plan.settings.ok_or("settings unchanged")?;
+    assert_eq!(rules(&settings, "deny"), vec!["WebFetch".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn allow_is_withheld_without_trust() -> TestResult {
+    let profile = Profile {
+        allow: vec!["Bash".to_owned()],
+        settings: Some(Settings {
+            permissions: Some(SettingsPermissions {
+                allow: vec!["Read".to_owned()],
+                deny: Vec::new(),
+            }),
+            ..Settings::default()
+        }),
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &TargetSnapshot::default(), Trust::Untrusted)?;
+    assert_eq!(plan.settings, None);
+    assert_eq!(
+        plan.withheld_allow,
+        vec!["Bash".to_owned(), "Read".to_owned()]
+    );
+    assert_eq!(plan.owned.allow, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn allow_applies_with_trust() -> TestResult {
+    let profile = Profile {
+        allow: vec!["Bash".to_owned()],
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &TargetSnapshot::default(), Trust::Trusted)?;
+    let settings = plan.settings.ok_or("settings unchanged")?;
+    assert_eq!(rules(&settings, "allow"), vec!["Bash".to_owned()]);
+    assert_eq!(plan.withheld_allow, Vec::<String>::new());
+    assert_eq!(plan.owned.allow, vec!["Bash".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn user_permission_entries_survive_apply_and_switch() -> TestResult {
+    let target = snapshot(
+        &[],
+        Some(json!({
+            "permissions": {"allow": ["Read", "Bash(git:*)"], "deny": ["Edit"], "ask": ["Write"]},
+            "hooks": {"x": 1},
+        })),
+    );
+    let first = Profile {
+        allow: vec!["Read".to_owned(), "Grep".to_owned()],
+        deny: vec!["WebFetch".to_owned()],
+        ..Profile::default()
+    };
+    let one = plan(&first, &target, Trust::Trusted)?;
+    let applied = one.apply_to(&target);
+    let settings = applied.settings.clone().ok_or("no settings")?;
+    assert_eq!(
+        rules(&settings, "allow"),
+        vec![
+            "Read".to_owned(),
+            "Bash(git:*)".to_owned(),
+            "Grep".to_owned()
+        ]
+    );
+    assert_eq!(
+        rules(&settings, "deny"),
+        vec!["Edit".to_owned(), "WebFetch".to_owned()]
+    );
+    assert_eq!(one.owned.allow, vec!["Grep".to_owned()]);
+    assert_eq!(settings.get("hooks"), Some(&json!({"x": 1})));
+    assert_eq!(
+        settings.pointer("/permissions/ask"),
+        Some(&json!(["Write"]))
+    );
+    let two = plan_with(
+        &Profile::default(),
+        &applied,
+        &one.owned,
+        Trust::Trusted,
+        None,
+    )?;
+    let after = two.apply_to(&applied).settings.ok_or("no settings")?;
+    assert_eq!(
+        rules(&after, "allow"),
+        vec!["Read".to_owned(), "Bash(git:*)".to_owned()]
+    );
+    assert_eq!(rules(&after, "deny"), vec!["Edit".to_owned()]);
+    Ok(())
+}
+
+fn ctx_profile(paths: &[&str]) -> Profile {
+    Profile {
+        context_files: paths.iter().map(|p| file(p, "ctx\n")).collect(),
+        ..Profile::default()
+    }
+}
+
+#[test]
+fn managed_block_is_inserted_into_an_unowned_claude_md() -> TestResult {
+    let target = snapshot(&[("CLAUDE.md", "user text\n")], None);
+    let plan = plan(&ctx_profile(&["a.md"]), &target, Trust::Untrusted)?;
+    let after = plan.apply_to(&target);
+    assert_eq!(
+        text_of(&after, "CLAUDE.md")?,
+        format!("user text\n\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\n")
+    );
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.prior, Prior::BlockEdit);
+    assert_eq!(plan.owned.claude_md, Some(ClaudeMdOwnership::Block));
+    Ok(())
+}
+
+#[test]
+fn managed_block_is_replaced_in_place() -> TestResult {
+    let target = snapshot(&[("CLAUDE.md", "user text\n")], None);
+    let one = plan(&ctx_profile(&["a.md"]), &target, Trust::Untrusted)?;
+    let mut applied = one.apply_to(&target);
+    let edited = format!("{}more user text\n", text_of(&applied, "CLAUDE.md")?);
+    applied
+        .files
+        .insert("CLAUDE.md".to_owned(), edited.into_bytes());
+    let two = plan_with(
+        &ctx_profile(&["b.md"]),
+        &applied,
+        &one.owned,
+        Trust::Untrusted,
+        None,
+    )?;
+    let after = two.apply_to(&applied);
+    assert_eq!(
+        text_of(&after, "CLAUDE.md")?,
+        format!("user text\nmore user text\n\n{BLOCK_BEGIN}\n@fleet-ctx/b.md\n{BLOCK_END}\n")
+    );
+    assert_eq!(two.removes, vec!["fleet-ctx/a.md".to_owned()]);
+    assert!(!after.files.contains_key("fleet-ctx/a.md"));
+    Ok(())
+}
+
+#[test]
+fn managed_block_is_removed_when_no_context_remains() -> TestResult {
+    let target = snapshot(&[("CLAUDE.md", "user text\n")], None);
+    let one = plan(&ctx_profile(&["a.md"]), &target, Trust::Untrusted)?;
+    let applied = one.apply_to(&target);
+    let two = plan_with(
+        &Profile::default(),
+        &applied,
+        &one.owned,
+        Trust::Untrusted,
+        None,
+    )?;
+    let after = two.apply_to(&applied);
+    assert_eq!(text_of(&after, "CLAUDE.md")?, "user text\n");
+    assert_eq!(two.owned.claude_md, None);
+    Ok(())
+}
+
+#[test]
+fn whole_owned_claude_md_is_removed_when_the_profile_drops_it() -> TestResult {
+    let profile = Profile {
+        claude_md: Some("mine\n".to_owned()),
+        ..Profile::default()
+    };
+    let empty = TargetSnapshot::default();
+    let one = plan(&profile, &empty, Trust::Untrusted)?;
+    let applied = one.apply_to(&empty);
+    let two = plan_with(
+        &Profile::default(),
+        &applied,
+        &one.owned,
+        Trust::Untrusted,
+        None,
+    )?;
+    assert_eq!(two.removes, vec!["CLAUDE.md".to_owned()]);
+    assert!(!two.apply_to(&applied).files.contains_key("CLAUDE.md"));
+    Ok(())
+}
+
+#[test]
+fn a_marker_line_in_claude_md_is_refused() {
+    for marker in [BLOCK_BEGIN, BLOCK_END] {
+        let profile = Profile {
+            claude_md: Some(format!("text\n  {marker}\nmore\n")),
+            ..Profile::default()
+        };
+        assert_eq!(
+            plan(&profile, &TargetSnapshot::default(), Trust::Trusted),
+            Err(PlanError::MarkerInText)
+        );
+    }
+}
+
+#[test]
+fn an_import_outside_the_target_needs_trust() -> TestResult {
+    for line in [
+        "@/etc/x",
+        "@~/.ssh/id_ed25519",
+        "@../x",
+        "@a/../../x",
+        "@C:\\x",
+        "@\\\\server\\x",
+    ] {
+        let profile = Profile {
+            claude_md: Some(format!("text\n{line}\n")),
+            ..Profile::default()
+        };
+        assert_eq!(
+            plan(&profile, &TargetSnapshot::default(), Trust::Untrusted),
+            Err(PlanError::ImportNeedsTrust),
+            "{line}"
+        );
+        plan(&profile, &TargetSnapshot::default(), Trust::Trusted)?;
+    }
+    let inside = Profile {
+        claude_md: Some("@fleet-ctx/a.md\n".to_owned()),
+        ..Profile::default()
+    };
+    plan(&inside, &TargetSnapshot::default(), Trust::Untrusted)?;
+    Ok(())
+}
+
+#[test]
+fn capture_never_emits_tools() -> TestResult {
+    let captured = capture_user(&snapshot(
+        &[("CLAUDE.md", "x\n")],
+        Some(json!({"tools": [{"name": "t", "command": ["true"]}]})),
+    ))?;
+    assert_eq!(captured.profile.tools, Vec::new());
+    assert_eq!(
+        captured.dropped,
+        vec![Dropped {
+            item: "tools".to_owned(),
+            reason: DropReason::UnknownKey
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn apply_plan_never_writes_tools() -> TestResult {
+    let with_tools = Profile {
+        tools: vec![ToolSpec::new("jq", "1.7")?],
+        model: Some("sonnet".to_owned()),
+        ..Profile::default()
+    };
+    let without = Profile {
+        model: Some("sonnet".to_owned()),
+        ..Profile::default()
+    };
+    let target = TargetSnapshot::default();
+    assert_eq!(
+        plan(&with_tools, &target, Trust::Trusted)?,
+        plan(&without, &target, Trust::Trusted)?
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unowned_same_name_skill_is_overwritten_baseline_first() -> TestResult {
+    let target = snapshot(
+        &[
+            ("skills/review/SKILL.md", "local review\n"),
+            ("skills/review/extra.md", "local extra\n"),
+        ],
+        None,
+    );
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "review".to_owned(),
+            files: vec![file("SKILL.md", "profile review\n")],
+        }],
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &target, Trust::Untrusted)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.unit, "skills/review");
+    assert_eq!(write.prior, Prior::BaselineFirst);
+    let after = plan.apply_to(&target);
+    assert_eq!(
+        text_of(&after, "skills/review/SKILL.md")?,
+        "profile review\n"
+    );
+    assert!(!after.files.contains_key("skills/review/extra.md"));
+    Ok(())
+}
+
+#[test]
+fn skill_priors_cover_absent_identical_and_owned() -> TestResult {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "review".to_owned(),
+            files: vec![file("SKILL.md", "same\n")],
+        }],
+        ..Profile::default()
+    };
+    let prior = |target: &TargetSnapshot, owned: &Owned| -> Result<Prior, Box<dyn Error>> {
+        let plan = plan_with(&profile, target, owned, Trust::Untrusted, None)?;
+        Ok(plan.writes.first().ok_or("no write")?.prior)
+    };
+    let same = snapshot(&[("skills/review/SKILL.md", "same\n")], None);
+    let other = snapshot(&[("skills/review/SKILL.md", "other\n")], None);
+    let owned = Owned {
+        skill_dirs: BTreeSet::from(["skills/review".to_owned()]),
+        ..Owned::default()
+    };
+    assert_eq!(
+        prior(&TargetSnapshot::default(), &Owned::default())?,
+        Prior::Absent
+    );
+    assert_eq!(prior(&same, &Owned::default())?, Prior::Identical);
+    assert_eq!(prior(&other, &owned)?, Prior::Owned);
+    assert_eq!(prior(&other, &Owned::default())?, Prior::BaselineFirst);
+    Ok(())
+}
+
+#[test]
+fn file_priors_cover_absent_identical_owned_and_conflict() -> TestResult {
+    let profile = ctx_profile(&["a.md"]);
+    let prior = |target: &TargetSnapshot, owned: &Owned| -> Result<Prior, Box<dyn Error>> {
+        let plan = plan_with(&profile, target, owned, Trust::Untrusted, None)?;
+        Ok(plan
+            .writes
+            .iter()
+            .find(|w| w.unit == "fleet-ctx/a.md")
+            .ok_or("no write")?
+            .prior)
+    };
+    let same = snapshot(&[("fleet-ctx/a.md", "ctx\n")], None);
+    let other = snapshot(&[("fleet-ctx/a.md", "other\n")], None);
+    let owned = Owned {
+        files: BTreeSet::from(["fleet-ctx/a.md".to_owned()]),
+        ..Owned::default()
+    };
+    assert_eq!(
+        prior(&TargetSnapshot::default(), &Owned::default())?,
+        Prior::Absent
+    );
+    assert_eq!(prior(&same, &Owned::default())?, Prior::Identical);
+    assert_eq!(prior(&other, &owned)?, Prior::Owned);
+    assert_eq!(prior(&other, &Owned::default())?, Prior::Conflict);
+    Ok(())
+}
+
+#[test]
+fn composed_text_replaces_the_managed_block() -> TestResult {
+    let profile = Profile {
+        claude_md: Some("profile text\n".to_owned()),
+        context_files: vec![file("a.md", "ctx\n")],
+        ..Profile::default()
+    };
+    let composed = compose(None, PlatformLayer::On, "layered text\n", None, &[])?;
+    let target = TargetSnapshot::default();
+    let plan = plan_with(
+        &profile,
+        &target,
+        &Owned::default(),
+        Trust::Untrusted,
+        Some(&composed),
+    )?;
+    let after = plan.apply_to(&target);
+    assert_eq!(
+        text_of(&after, "CLAUDE.md")?,
+        format!("{BLOCK_BEGIN}\nlayered text\n{BLOCK_END}\n")
+    );
+    assert_eq!(text_of(&after, "fleet-ctx/a.md")?, "ctx\n");
+    let without = plan_with(&profile, &target, &Owned::default(), Trust::Untrusted, None)?;
+    assert_eq!(
+        text_of(&without.apply_to(&target), "CLAUDE.md")?,
+        format!("profile text\n\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn composed_text_with_a_marker_line_is_refused() -> TestResult {
+    let composed = compose(None, PlatformLayer::On, BLOCK_END, None, &[])?;
+    assert_eq!(
+        plan_with(
+            &Profile::default(),
+            &TargetSnapshot::default(),
+            &Owned::default(),
+            Trust::Trusted,
+            Some(&composed),
+        ),
+        Err(PlanError::MarkerInText)
+    );
+    Ok(())
+}
+
+const HOSTILE_PATHS: [(&str, LocalPathRefusal); 14] = [
+    ("../x", LocalPathRefusal::Traversal),
+    ("a/../../x", LocalPathRefusal::Traversal),
+    ("/etc/passwd", LocalPathRefusal::Absolute),
+    ("C:\\x", LocalPathRefusal::Absolute),
+    ("a\\b", LocalPathRefusal::Backslash),
+    ("a//b", LocalPathRefusal::EmptyComponent),
+    ("a/", LocalPathRefusal::EmptyComponent),
+    ("./a", LocalPathRefusal::DotComponent),
+    (".git/config", LocalPathRefusal::LeadingDot),
+    ("a\u{2028}b", LocalPathRefusal::Hostile),
+    ("a\rb", LocalPathRefusal::Hostile),
+    ("CON", LocalPathRefusal::WindowsReserved),
+    ("notes/a:b", LocalPathRefusal::StreamSeparator),
+    ("a.", LocalPathRefusal::TrailingDotOrSpace),
+];
+
+fn refused(profile: &Profile) -> Result<PlanError, Box<dyn Error>> {
+    match plan(profile, &TargetSnapshot::default(), Trust::Trusted) {
+        Ok(_) => Err("plan accepted a hostile path".into()),
+        Err(err) => Ok(err),
+    }
+}
+
+#[test]
+fn hostile_context_paths_are_refused() -> TestResult {
+    for (path, refusal) in HOSTILE_PATHS {
+        assert_eq!(
+            refused(&ctx_profile(&[path]))?,
+            PlanError::Path(refusal),
+            "{path:?}"
+        );
+    }
+    let long = "é".repeat(129);
+    assert_eq!(
+        refused(&ctx_profile(&[&long]))?,
+        PlanError::Path(LocalPathRefusal::TooLong)
+    );
+    Ok(())
+}
+
+#[test]
+fn hostile_skill_file_paths_are_refused() -> TestResult {
+    for (path, refusal) in HOSTILE_PATHS {
+        let profile = Profile {
+            skills: vec![Skill {
+                name: "lint".to_owned(),
+                files: vec![file(path, "x\n")],
+            }],
+            ..Profile::default()
+        };
+        assert_eq!(refused(&profile)?, PlanError::Path(refusal), "{path:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn hostile_skill_names_are_refused() -> TestResult {
+    let rows = [
+        ("../x", LocalPathRefusal::SkillName),
+        ("a/b", LocalPathRefusal::SkillName),
+        (".x", LocalPathRefusal::SkillName),
+        ("", LocalPathRefusal::SkillName),
+        ("a b", LocalPathRefusal::SkillName),
+        ("CON", LocalPathRefusal::WindowsReserved),
+    ];
+    let long = "a".repeat(65);
+    for (name, refusal) in rows
+        .into_iter()
+        .chain([(long.as_str(), LocalPathRefusal::SkillName)])
+    {
+        let profile = Profile {
+            skills: vec![Skill {
+                name: name.to_owned(),
+                files: vec![file("SKILL.md", "x\n")],
+            }],
+            ..Profile::default()
+        };
+        assert_eq!(refused(&profile)?, PlanError::Path(refusal), "{name:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn composed_paths_that_collide_are_refused() -> TestResult {
+    let case = Profile {
+        skills: ["Review", "review"]
+            .into_iter()
+            .map(|name| Skill {
+                name: name.to_owned(),
+                files: vec![file("SKILL.md", "x\n")],
+            })
+            .collect(),
+        ..Profile::default()
+    };
+    assert_eq!(
+        refused(&case)?,
+        PlanError::Path(LocalPathRefusal::CaseCollision)
+    );
+    let nfc = ctx_profile(&["caf\u{e9}.md", "cafe\u{301}.md"]);
+    assert_eq!(
+        refused(&nfc)?,
+        PlanError::Path(LocalPathRefusal::NormalizationCollision)
+    );
+    let fold = ctx_profile(&["Notes.md", "notes.md"]);
+    assert_eq!(
+        refused(&fold)?,
+        PlanError::Path(LocalPathRefusal::CaseCollision)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_composed_path_over_the_byte_cap_is_refused() -> TestResult {
+    let path = ["a", "b", "c", "d"].map(|c| c.repeat(61)).join("/");
+    assert_eq!(path.len(), 247);
+    assert_eq!(
+        refused(&ctx_profile(&[&path]))?,
+        PlanError::Path(LocalPathRefusal::TooLong)
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_refuses_a_malformed_managed_block() {
+    for text in [
+        format!("x\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n"),
+        format!("x\n{BLOCK_END}\n"),
+        format!("{BLOCK_BEGIN}\n{BLOCK_END}\n{BLOCK_BEGIN}\n{BLOCK_END}\n"),
+    ] {
+        assert_eq!(
+            capture(TargetKind::User, &snapshot(&[("CLAUDE.md", &text)], None)),
+            Err(fleet_core::profile::projection::CaptureError::ManagedBlock)
+        );
+    }
+}
+
+const OUTSIDE_IMPORTS: [&str; 9] = [
+    "@~/.ssh/id_ed25519\n",
+    "see @~/.ssh/id_ed25519 first\n",
+    "@../x\n",
+    "@/etc/passwd\n",
+    "read @fleet-ctx\\..\\x now\n",
+    "use `@~/.ssh/id_ed25519` here\n",
+    "```\n@~/.ssh/id_ed25519\n```\n",
+    "\t@/etc/passwd\n",
+    "(@~/x)\n",
+];
+
+const INSIDE_IMPORTS: [&str; 3] = [
+    "@fleet-ctx/notes.md\n",
+    "see @fleet-ctx/notes.md for more\n",
+    "mail a@b.com or first.last@example.com\n",
+];
+
+fn import_verdict(profile: &Profile, composed: Option<&Composed>) -> Result<(), PlanError> {
+    plan_with(
+        profile,
+        &TargetSnapshot::default(),
+        &Owned::default(),
+        Trust::Untrusted,
+        composed,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn any_import_token_in_claude_md_outside_the_target_needs_trust() -> TestResult {
+    for text in OUTSIDE_IMPORTS {
+        let profile = Profile {
+            claude_md: Some(format!("intro\n{text}")),
+            ..Profile::default()
+        };
+        assert_eq!(
+            import_verdict(&profile, None),
+            Err(PlanError::ImportNeedsTrust),
+            "{text:?}"
+        );
+        plan(&profile, &TargetSnapshot::default(), Trust::Trusted)?;
+    }
+    for text in INSIDE_IMPORTS {
+        let profile = Profile {
+            claude_md: Some(text.to_owned()),
+            ..Profile::default()
+        };
+        import_verdict(&profile, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_outside_import_in_a_context_file_needs_trust() -> TestResult {
+    for text in OUTSIDE_IMPORTS {
+        let profile = Profile {
+            context_files: vec![file("a.md", text)],
+            ..Profile::default()
+        };
+        assert_eq!(
+            import_verdict(&profile, None),
+            Err(PlanError::ImportNeedsTrust),
+            "{text:?}"
+        );
+        plan(&profile, &TargetSnapshot::default(), Trust::Trusted)?;
+    }
+    for text in INSIDE_IMPORTS {
+        import_verdict(&ctx_profile_text("a.md", text), None)?;
+    }
+    Ok(())
+}
+
+fn ctx_profile_text(path: &str, text: &str) -> Profile {
+    Profile {
+        context_files: vec![file(path, text)],
+        ..Profile::default()
+    }
+}
+
+#[test]
+fn an_outside_import_in_composed_text_needs_trust() -> TestResult {
+    for text in OUTSIDE_IMPORTS {
+        let composed = compose(None, PlatformLayer::On, text, None, &[])?;
+        assert_eq!(
+            import_verdict(&Profile::default(), Some(&composed)),
+            Err(PlanError::ImportNeedsTrust),
+            "{text:?}"
+        );
+    }
+    for text in INSIDE_IMPORTS {
+        let composed = compose(None, PlatformLayer::On, text, None, &[])?;
+        import_verdict(&Profile::default(), Some(&composed))?;
+    }
+    Ok(())
+}
+
+fn first_prior(
+    profile: &Profile,
+    target: &TargetSnapshot,
+    unit: &str,
+) -> Result<Prior, Box<dyn Error>> {
+    let plan = plan(profile, target, Trust::Untrusted)?;
+    Ok(plan
+        .writes
+        .iter()
+        .find(|w| w.unit == unit)
+        .ok_or("no write")?
+        .prior)
+}
+
+#[test]
+fn a_case_variant_local_subagent_is_the_same_file() -> TestResult {
+    let profile = Profile {
+        subagents: vec![Subagent::new("review", "profile review\n")?],
+        ..Profile::default()
+    };
+    let other = snapshot(&[("agents/Review.md", "local review\n")], None);
+    let same = snapshot(&[("AGENTS/REVIEW.md", "profile review\n")], None);
+    assert_eq!(
+        first_prior(&profile, &other, "agents/review.md")?,
+        Prior::Conflict
+    );
+    assert_eq!(
+        first_prior(&profile, &same, "agents/review.md")?,
+        Prior::Identical
+    );
+    let owned = Owned {
+        files: BTreeSet::from(["agents/Review.md".to_owned()]),
+        ..Owned::default()
+    };
+    let plan = plan_with(&profile, &other, &owned, Trust::Untrusted, None)?;
+    assert_eq!(plan.writes.first().ok_or("no write")?.prior, Prior::Owned);
+    assert_eq!(plan.removes, Vec::<String>::new());
+    let after = plan.apply_to(&other);
+    assert_eq!(
+        after.files.keys().collect::<Vec<_>>(),
+        vec!["agents/review.md"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_case_or_normalisation_variant_context_file_is_the_same_file() -> TestResult {
+    let profile = ctx_profile_text("caf\u{e9}.md", "ctx\n");
+    let other = snapshot(&[("FLEET-CTX/Cafe\u{301}.md", "other\n")], None);
+    let same = snapshot(&[("fleet-ctx/CAF\u{c9}.md", "ctx\n")], None);
+    assert_eq!(
+        first_prior(&profile, &other, "fleet-ctx/caf\u{e9}.md")?,
+        Prior::Conflict
+    );
+    assert_eq!(
+        first_prior(&profile, &same, "fleet-ctx/caf\u{e9}.md")?,
+        Prior::Identical
+    );
+    Ok(())
+}
+
+#[test]
+fn a_case_variant_skill_dir_is_the_same_unit() -> TestResult {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "review".to_owned(),
+            files: vec![file("SKILL.md", "same\n")],
+        }],
+        ..Profile::default()
+    };
+    let same = snapshot(&[("Skills/Review/skill.md", "same\n")], None);
+    let other = snapshot(
+        &[
+            ("skills/Review/SKILL.md", "other\n"),
+            ("skills/Review/extra.md", "x\n"),
+            ("skills/reviewer/SKILL.md", "keep\n"),
+        ],
+        None,
+    );
+    assert_eq!(
+        first_prior(&profile, &same, "skills/review")?,
+        Prior::Identical
+    );
+    assert_eq!(
+        first_prior(&profile, &other, "skills/review")?,
+        Prior::BaselineFirst
+    );
+    let owned = Owned {
+        skill_dirs: BTreeSet::from(["skills/REVIEW".to_owned()]),
+        ..Owned::default()
+    };
+    let kept = plan_with(&profile, &other, &owned, Trust::Untrusted, None)?;
+    assert_eq!(kept.writes.first().ok_or("no write")?.prior, Prior::Owned);
+    assert_eq!(kept.removes, Vec::<String>::new());
+    let after = kept.apply_to(&other);
+    assert_eq!(
+        after.files.keys().collect::<Vec<_>>(),
+        vec!["skills/review/SKILL.md", "skills/reviewer/SKILL.md"]
+    );
+    let dropped = plan_with(&Profile::default(), &other, &owned, Trust::Untrusted, None)?;
+    assert_eq!(dropped.removes, vec!["skills/REVIEW".to_owned()]);
+    assert_eq!(
+        dropped.apply_to(&other).files.keys().collect::<Vec<_>>(),
+        vec!["skills/reviewer/SKILL.md"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_tampered_manifest_path_refuses_the_plan() -> TestResult {
+    let target = snapshot(&[("x", "keep\n")], None);
+    for (path, refusal) in [
+        ("../x", LocalPathRefusal::Traversal),
+        ("/etc/passwd", LocalPathRefusal::Absolute),
+        ("CON", LocalPathRefusal::WindowsReserved),
+    ] {
+        for owned in [
+            Owned {
+                files: BTreeSet::from([path.to_owned()]),
+                ..Owned::default()
+            },
+            Owned {
+                skill_dirs: BTreeSet::from([path.to_owned()]),
+                ..Owned::default()
+            },
+        ] {
+            assert_eq!(
+                plan_with(&Profile::default(), &target, &owned, Trust::Trusted, None),
+                Err(PlanError::Path(refusal)),
+                "{path:?}"
+            );
+        }
+    }
+    let valid = Owned {
+        files: BTreeSet::from(["fleet-ctx/old.md".to_owned()]),
+        ..Owned::default()
+    };
+    let plan = plan_with(&Profile::default(), &target, &valid, Trust::Trusted, None)?;
+    assert_eq!(plan.removes, vec!["fleet-ctx/old.md".to_owned()]);
+    Ok(())
+}
