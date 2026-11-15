@@ -21,6 +21,7 @@ mod login;
 mod page_error;
 mod pages;
 mod proxy;
+mod security_headers;
 mod session;
 mod timing;
 
@@ -37,6 +38,7 @@ pub use account_write::{
 pub use body_cap::{BODY_READ_TIMEOUT, MAX_API_BODY, MESSAGE_BODY_TIMEOUT};
 
 pub use csrf::{CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE};
+pub use security_headers::HSTS;
 
 pub use health::{CALL_TIMEOUT, READY_TIMEOUT, Upstream};
 
@@ -199,7 +201,7 @@ async fn retired() -> Response {
     not_found()
 }
 
-async fn serve(uri: Uri) -> Response {
+async fn serve_shell(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with(API_PREFIX) || REMOVED.contains(&path.trim_end_matches('/')) {
         return not_found();
@@ -260,7 +262,8 @@ async fn serve(uri: Uri) -> Response {
 ///
 /// Inside the body cap, every `/api/*` request with a method other than
 /// `GET`, `HEAD` or `OPTIONS` passes the CSRF guard first: one `Origin`
-/// equal to the proxy's public origin, `Content-Type: application/json` and
+/// equal to the proxy's public origin, one `Content-Type` whose media type
+/// is `application/json` in any case, parameters allowed, and
 /// an `x-csrf-token` ([`CSRF_TOKEN_HEADER`]), else 403 with the
 /// [`PageError::Forbidden`] body before the session lookup and routing.
 ///
@@ -278,6 +281,7 @@ pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
     let body_read_timeout = proxy.body_read_timeout();
     let origin = proxy.origin().clone();
     let origin_host = proxy.origin_host().clone();
+    let https = origin.as_bytes().starts_with(b"https://");
     let follow = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(log::LogService::new(
             upstream.clone(),
@@ -311,4 +315,24 @@ pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
             body_read_timeout,
             body_cap::cap,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            https,
+            security_headers::apply,
+        ))
+}
+
+/// Serves `app` on `listener` over HTTP/1.1 and h2c prior knowledge.
+///
+/// The binary's only serve path. It attaches the peer address the proxy
+/// needs, as `into_make_service_with_connect_info::<SocketAddr>()`.
+///
+/// # Errors
+///
+/// The IO error that ends the accept loop.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }

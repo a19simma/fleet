@@ -280,18 +280,29 @@ fn header_values_cannot_carry_cr_or_lf() {
 }
 
 #[tokio::test]
-async fn content_type_guard_refuses_everything_but_bare_json() -> TestResult {
+async fn content_type_guard_refuses_every_media_type_but_json() -> TestResult {
     let cases = vec![
         Case::content_type("missing", &[]),
         Case::content_type("empty", &[b""]),
+        Case::content_type("whitespace only", &[b"   "]),
+        Case::content_type("tab only", &[b"\t"]),
         Case::content_type("text plain", &[b"text/plain"]),
         Case::content_type("form", &[b"application/x-www-form-urlencoded"]),
         Case::content_type("multipart", &[b"multipart/form-data; boundary=x"]),
-        Case::content_type("charset param", &[b"application/json; charset=utf-8"]),
-        Case::content_type("title case", &[b"Application/Json"]),
-        Case::content_type("upper case", &[b"APPLICATION/JSON"]),
-        Case::content_type("trailing space", &[b"application/json "]),
+        Case::content_type("json5", &[b"application/json5"]),
         Case::content_type("suffix", &[b"application/jsonx"]),
+        Case::content_type("list", &[b"application/json, text/plain"]),
+        Case::content_type("leading space", &[b" application/json"]),
+        Case::content_type("trailing space", &[b"application/json "]),
+        Case::content_type("leading tab", &[b"\tapplication/json"]),
+        Case::content_type("nel obs-text", &[b"application/json\x85"]),
+        Case::content_type("nel inside", &[b"application\x85/json"]),
+        Case::content_type("u+2028", &["application/json\u{2028}".as_bytes()]),
+        Case::content_type("cyrillic a", &["\u{430}pplication/json".as_bytes()]),
+        Case::content_type("fullwidth solidus", &["application\u{ff0f}json".as_bytes()]),
+        Case::content_type("no subtype", &[b"application/"]),
+        Case::content_type("no slash", &[b"applicationjson"]),
+        Case::content_type("param without value", &[b"application/json; charset"]),
         Case::content_type("structured suffix", &[b"application/merge-patch+json"]),
         Case::content_type("text json", &[b"text/json"]),
         Case::content_type(
@@ -301,6 +312,41 @@ async fn content_type_guard_refuses_everything_but_bare_json() -> TestResult {
         Case::content_type("duplicate mixed", &[b"application/json", b"text/plain"]),
     ];
     assert_refused(cases).await
+}
+
+#[test]
+fn content_type_cr_and_lf_cannot_be_injected() {
+    for raw in [
+        &b"application/json\r"[..],
+        b"application/json\n",
+        b"application/json\r\nx-evil: 1",
+        b"text/plain\r\n\r\napplication/json",
+    ] {
+        assert!(HeaderValue::from_bytes(raw).is_err());
+    }
+}
+
+#[tokio::test]
+async fn content_type_guard_admits_json_in_any_case_with_parameters() -> TestResult {
+    for value in [
+        "application/json",
+        "Application/Json",
+        "APPLICATION/JSON",
+        "application/json; charset=utf-8",
+        "application/json;charset=UTF-8",
+        "application/json;",
+        "application/json; charset=\"utf-8\"",
+    ] {
+        let fake = signed_in().await?;
+        let case = Case::content_type("admitted", &[value.as_bytes()]);
+        let got = send(&fake, Method::POST, PATH, &case).await?;
+        assert_eq!(got.status, StatusCode::OK, "{value}");
+        assert!(
+            fake.calls().iter().any(|c| c.method == "RevokeApiToken"),
+            "{value}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

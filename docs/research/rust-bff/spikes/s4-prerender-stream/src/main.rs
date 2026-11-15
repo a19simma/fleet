@@ -2,11 +2,14 @@
 //!
 //! No environment variables are read. Flags: `--port <n>` (default 3000),
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
-//! required absolute http or https URLs. The log stream runs under
+//! required absolute URLs: `--origin` http or https, `--grpc-url` and
+//! `--web-url` plain http, `--grpc-url` with no path. HSTS is sent only
+//! under an https `--origin`. The log stream runs under
 //! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
 //! is built at startup and shared by every handler. Paths of the
 //! fleet-server web router are proxied to `--web-url`. The listener binds
-//! `0.0.0.0` so a container port mapping reaches it.
+//! `0.0.0.0` so a container port mapping reaches it and speaks HTTP/1.1 and
+//! h2c prior knowledge through [`s4_prerender_stream::serve`].
 
 mod config;
 
@@ -47,11 +50,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
     let app = s4_prerender_stream::app(LogLimits::default(), upstream, proxy);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    s4_prerender_stream::serve(listener, app).await?;
     Ok(())
 }
 

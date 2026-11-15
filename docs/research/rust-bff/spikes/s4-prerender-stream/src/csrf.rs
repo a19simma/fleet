@@ -2,7 +2,9 @@
 //!
 //! A request on `/api/*` with any method but `GET`, `HEAD` and `OPTIONS`
 //! needs exactly one `Origin` header byte-equal to the configured origin,
-//! exactly one `Content-Type` byte-equal to `application/json`, and exactly
+//! exactly one `Content-Type` that parses as a media type with essence
+//! `application/json` (ASCII case-insensitive, parameters allowed, no
+//! surrounding whitespace, visible ASCII only), and exactly
 //! one `x-csrf-token` that validates as a [`Csrf`]. A failure is 403 with
 //! the fixed [`PageError::Forbidden`] body before the session lookup and
 //! before routing. The guard is a second check: handlers forward the token
@@ -20,7 +22,7 @@ use crate::{Csrf, PageError};
 /// Request header the SPA sends its CSRF token in.
 pub const CSRF_TOKEN_HEADER: &str = "x-csrf-token";
 
-/// The one `Content-Type` value a mutating `/api/*` request may carry.
+/// The media type essence a mutating `/api/*` request's `Content-Type` must have.
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 
 const API_PREFIX: &str = "/api/";
@@ -36,8 +38,18 @@ fn origin_ok(headers: &HeaderMap, origin: &HeaderValue) -> bool {
 }
 
 fn content_type_ok(headers: &HeaderMap) -> bool {
-    only(headers, &header::CONTENT_TYPE)
-        .is_some_and(|sent| sent.as_bytes() == JSON_CONTENT_TYPE.as_bytes())
+    only(headers, &header::CONTENT_TYPE).is_some_and(|sent| is_json(sent.as_bytes()))
+}
+
+fn is_json(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    if !text.bytes().all(|b| b.is_ascii_graphic() || b == b' ') || text.trim_matches(' ') != text {
+        return false;
+    }
+    text.parse::<mime::Mime>()
+        .is_ok_and(|media| media.essence_str() == JSON_CONTENT_TYPE)
 }
 
 fn token(headers: &HeaderMap) -> Option<Csrf> {

@@ -36,6 +36,8 @@ pub(crate) enum ConfigError {
     Userinfo(&'static str),
     QueryOrFragment(&'static str),
     OriginPath,
+    NotPlainHttp(&'static str),
+    GrpcPath,
 }
 
 impl fmt::Display for ConfigError {
@@ -51,6 +53,8 @@ impl fmt::Display for ConfigError {
             Self::Userinfo(flag) => write!(f, "{flag} must not carry userinfo"),
             Self::QueryOrFragment(flag) => write!(f, "{flag} must not carry a query or fragment"),
             Self::OriginPath => write!(f, "{ORIGIN} must be a bare origin with no path"),
+            Self::NotPlainHttp(flag) => write!(f, "{flag} needs an http URL"),
+            Self::GrpcPath => write!(f, "{GRPC_URL} must have no path"),
         }
     }
 }
@@ -86,11 +90,15 @@ impl Config {
         if origin.path() != "/" {
             return Err(ConfigError::OriginPath);
         }
+        let grpc_url = plain_http(GRPC_URL, grpc_url)?;
+        if grpc_url.path() != "/" {
+            return Err(ConfigError::GrpcPath);
+        }
         Ok(Self {
             port,
             origin,
-            grpc_url: http_url(GRPC_URL, grpc_url)?,
-            web_url: http_url(WEB_URL, web_url)?,
+            grpc_url,
+            web_url: plain_http(WEB_URL, web_url)?,
         })
     }
 
@@ -113,6 +121,16 @@ impl Config {
     pub(crate) const fn web_url(&self) -> &Url {
         &self.web_url
     }
+}
+
+/// An [`http_url`] with scheme `http`: the tonic channel has no TLS feature
+/// and [`WebProxy`](s4_prerender_stream::WebProxy) speaks plain HTTP only.
+fn plain_http(flag: &'static str, raw: Option<String>) -> Result<Url, ConfigError> {
+    let url = http_url(flag, raw)?;
+    if url.scheme() != "http" {
+        return Err(ConfigError::NotPlainHttp(flag));
+    }
+    Ok(url)
 }
 
 fn http_url(flag: &'static str, raw: Option<String>) -> Result<Url, ConfigError> {
@@ -205,7 +223,6 @@ mod tests {
             for good in [
                 "http://[::1]:7071",
                 "HTTP://Example.test:7071",
-                "https://example.test",
                 "http://127.0.0.1:7070/",
             ] {
                 assert!(
@@ -214,13 +231,59 @@ mod tests {
                 );
             }
         }
+        assert!(Config::parse(with(ORIGIN, "https://example.test").into_iter()).is_ok());
     }
 
     #[test]
-    fn grpc_and_web_urls_keep_a_path() {
+    fn upstream_urls_refuse_what_their_clients_cannot_speak() {
+        let rows: &[(&str, &str, &str)] = &[
+            (
+                GRPC_URL,
+                "https://fleet.example.test",
+                "--grpc-url needs an http URL",
+            ),
+            (
+                GRPC_URL,
+                "HTTPS://fleet.example.test:7071/",
+                "--grpc-url needs an http URL",
+            ),
+            (
+                GRPC_URL,
+                "http://fleet.example.test/rpc",
+                "--grpc-url must have no path",
+            ),
+            (
+                GRPC_URL,
+                "http://fleet.example.test//",
+                "--grpc-url must have no path",
+            ),
+            (
+                GRPC_URL,
+                "https://fleet.example.test/rpc",
+                "--grpc-url needs an http URL",
+            ),
+            (
+                WEB_URL,
+                "https://fleet.example.test",
+                "--web-url needs an http URL",
+            ),
+            (
+                WEB_URL,
+                "HTTPS://fleet.example.test:7070/",
+                "--web-url needs an http URL",
+            ),
+        ];
+        for (flag, value, want) in rows {
+            assert_eq!(refusal(flag, value), *want, "{flag} {value:?}");
+            assert!(!want.contains("example"), "{want}");
+        }
+    }
+
+    #[test]
+    fn web_url_path_is_accepted_and_ignored_by_the_proxy() {
         let config =
-            Config::parse(with(GRPC_URL, "https://fleet.example.test/rpc").into_iter()).unwrap();
-        assert_eq!(config.grpc_url().path(), "/rpc");
+            Config::parse(with(WEB_URL, "http://fleet.example.test/web").into_iter()).unwrap();
+        assert_eq!(config.web_url().path(), "/web");
     }
 
     #[test]

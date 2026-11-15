@@ -300,6 +300,7 @@ impl WebProxy {
             return text(StatusCode::BAD_REQUEST, BAD_REQUEST);
         };
         let mut headers = strip(&parts.headers, &CLIENT_FORWARDING);
+        join_cookies(&mut headers);
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Ok(peer) = HeaderValue::from_str(&peer.to_string()) {
             headers.insert(HeaderName::from_static("x-forwarded-for"), peer);
@@ -404,6 +405,30 @@ fn strip(source: &HeaderMap, drop: &[&str]) -> HeaderMap {
     out
 }
 
+/// Joins every `Cookie` field into one, separated by `; `.
+///
+/// An HTTP/2 client may send each cookie as its own field (RFC 9113
+/// section 8.2.3); the HTTP/1 upstream expects one `Cookie` line.
+fn join_cookies(headers: &mut HeaderMap) {
+    let mut values = headers.get_all(header::COOKIE).iter();
+    let Some(first) = values.next() else {
+        return;
+    };
+    let mut joined = first.as_bytes().to_vec();
+    let mut many = false;
+    for value in values {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(value.as_bytes());
+        many = true;
+    }
+    if !many {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, value);
+    }
+}
+
 const fn visible(byte: u8) -> bool {
     byte.is_ascii_graphic() && !matches!(byte, b'/' | b'\\' | b'%')
 }
@@ -471,7 +496,7 @@ pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
         None => text(StatusCode::BAD_REQUEST, BAD_REQUEST),
         Some(Route::Proxy) => proxy.forward(req).await,
         Some(Route::Shell) if req.method() == Method::GET || req.method() == Method::HEAD => {
-            crate::serve(req.uri().clone()).await
+            crate::serve_shell(req.uri().clone()).await
         }
         Some(Route::Shell) => (
             StatusCode::METHOD_NOT_ALLOWED,

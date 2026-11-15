@@ -34,7 +34,7 @@ pub(crate) async fn page(
         res.headers_mut().insert(header::CACHE_CONTROL, NO_STORE);
         return res;
     }
-    let mut res = crate::serve(req.uri().clone()).await;
+    let mut res = crate::serve_shell(req.uri().clone()).await;
     res.headers_mut().insert(header::CACHE_CONTROL, NO_STORE);
     res
 }
