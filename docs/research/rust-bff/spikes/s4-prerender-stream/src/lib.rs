@@ -8,7 +8,13 @@ use axum::{
 };
 use rust_embed::Embed;
 
+mod credentials;
 mod stream;
+
+pub use credentials::{
+    CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
+    SessionId,
+};
 
 pub use stream::{
     HEARTBEAT_MS, InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
