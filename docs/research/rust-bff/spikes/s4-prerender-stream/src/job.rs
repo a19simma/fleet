@@ -3,16 +3,16 @@
 //! Copies the fleet-ui job page load: `GetJob`, then `ReadTranscript` pages
 //! of [`PAGE_LIMIT`] chunks until the reply is done, a page is empty, a page
 //! does not advance `seq`, or the page cap passes. The id and the query are
-//! checked in [`job_gate`] before the session lookup, so a hostile request
-//! is 400 with no upstream call. fleet-ui checks neither.
+//! checked by the [`JobQuery`] extractor before the session lookup, so a
+//! hostile request is 400 with no upstream call. fleet-ui checks neither.
 //!
 //! The transcript goes out as plain lines. The pretty entry view of fleet-ui
 //! `buildTranscript` is not built here.
 
 use axum::{
-    Extension, Json,
-    extract::{Request, State},
-    middleware::Next,
+    Json,
+    extract::{FromRequestParts, State},
+    http::request::Parts,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -23,8 +23,9 @@ use crate::{
         GetJobRequest, Job, JobSummary, ReadTranscriptRequest, fleet_jobs_client::FleetJobsClient,
     },
     page_error::call,
-    pages::{Status, bad_request, now_ms},
-    session::no_store,
+    pages::{Status, now_ms},
+    record_id::RecordId,
+    session::{bad_request, no_store},
 };
 
 /// Chunks asked for per `ReadTranscript` call, copied from fleet-ui.
@@ -56,13 +57,8 @@ const RAW_VALUES: [(&str, bool); 2] = [("0", false), ("1", true)];
 /// A validated `/api/jobs/{id}` request.
 #[derive(Clone, Debug)]
 pub(crate) struct JobQuery {
-    id: String,
+    id: RecordId,
     raw: bool,
-}
-
-pub(crate) fn parse_id(raw: &str) -> Option<String> {
-    let shaped = raw.bytes().all(|b| b.is_ascii_digit()) && !raw.starts_with('0');
-    (shaped && raw.parse::<i64>().is_ok()).then(|| raw.to_owned())
 }
 
 fn parse_raw(query: Option<&str>) -> Option<bool> {
@@ -82,23 +78,21 @@ fn parse_raw(query: Option<&str>) -> Option<bool> {
 }
 
 fn parse_request(path: &str, query: Option<&str>) -> Option<JobQuery> {
-    let id = parse_id(path.strip_prefix("/api/jobs/")?)?;
+    let id = RecordId::parse(path.strip_prefix("/api/jobs/")?)?;
     Some(JobQuery {
         id,
         raw: parse_raw(query)?,
     })
 }
 
-/// Check the id and `?raw` ahead of the session middleware.
+/// Checks the id and `?raw`; declare it before [`Session`] in a handler.
 ///
 /// A hostile request is 400 `{"error":"bad request"}` with no upstream call.
-pub(crate) async fn job_gate(mut req: Request, next: Next) -> Response {
-    match parse_request(req.uri().path(), req.uri().query()) {
-        Some(query) => {
-            req.extensions_mut().insert(query);
-            next.run(req).await
-        }
-        None => bad_request(),
+impl<S: Send + Sync> FromRequestParts<S> for JobQuery {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
+        parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request)
     }
 }
 
@@ -257,16 +251,16 @@ fn job_view(job: Job) -> (JobView, Option<SummaryView>) {
 }
 
 pub(crate) async fn job(
+    query: JobQuery,
     session: Session,
     State(upstream): State<Upstream>,
-    Extension(query): Extension<JobQuery>,
 ) -> Response {
     let limit = upstream.call_timeout();
     let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
     let job = match call(
         limit,
         client.get_job(GetJobRequest {
-            job_id: query.id.clone(),
+            job_id: query.id.to_string(),
         }),
     )
     .await
@@ -280,7 +274,7 @@ pub(crate) async fn job(
     let mut pages = 0;
     while !done && pages < upstream.max_pages() {
         let request = ReadTranscriptRequest {
-            job_id: query.id.clone(),
+            job_id: query.id.to_string(),
             after_seq,
             limit: PAGE_LIMIT,
         };
@@ -314,15 +308,7 @@ pub(crate) async fn job(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_id, parse_raw};
-
-    #[test]
-    fn id_rule_matches_the_pattern_and_i64() {
-        assert_eq!(parse_id("7").as_deref(), Some("7"));
-        assert_eq!(parse_id(&i64::MAX.to_string()), Some(i64::MAX.to_string()));
-        assert_eq!(parse_id("9223372036854775808"), None);
-        assert_eq!(parse_id("0"), None);
-    }
+    use super::parse_raw;
 
     #[test]
     fn raw_defaults_off() {

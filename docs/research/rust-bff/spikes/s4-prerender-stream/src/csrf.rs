@@ -33,7 +33,8 @@ fn only<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a HeaderValue
     values.next().is_none().then_some(first)
 }
 
-fn origin_ok(headers: &HeaderMap, origin: &HeaderValue) -> bool {
+/// True when `headers` hold exactly one `Origin`, byte-equal to `origin`.
+pub(crate) fn origin_ok(headers: &HeaderMap, origin: &HeaderValue) -> bool {
     only(headers, &header::ORIGIN).is_some_and(|sent| sent.as_bytes() == origin.as_bytes())
 }
 
@@ -91,5 +92,51 @@ impl<S: Send + Sync> FromRequestParts<S> for Csrf {
             .get::<Self>()
             .cloned()
             .ok_or(PageError::Forbidden)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_ok;
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    fn headers(values: &[&[u8]]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for v in values {
+            if let Ok(v) = HeaderValue::from_bytes(v) {
+                map.append(header::ORIGIN, v);
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn origin_must_be_one_exact_value() {
+        let want = HeaderValue::from_static("https://fleet.example");
+        assert!(origin_ok(&headers(&[b"https://fleet.example"]), &want));
+        let hostile: [&[&[u8]]; 19] = [
+            &[],
+            &[b""],
+            &[b"null"],
+            &[b"https://fleet.example/"],
+            &[b"https://FLEET.example"],
+            &[b"HTTPS://fleet.example"],
+            &[b"https://fleet.example:443"],
+            &[b"http://fleet.example"],
+            &[b"https://fleet.example "],
+            &[b" https://fleet.example"],
+            &[b"https://fleet.example\t"],
+            &[b"https://fleet.example.evil"],
+            &[b"https://evil@fleet.example"],
+            &[b"https://fleet\\example"],
+            &[b"https://[::1]"],
+            &[b"https://fleet.example\xc2\x85"],
+            &[b"https://fleet.example\xe2\x80\xa8"],
+            &[b"https://fleet.example", b"https://fleet.example"],
+            &[b"https://evil.example", b"https://fleet.example"],
+        ];
+        for (n, case) in hostile.iter().enumerate() {
+            assert!(!origin_ok(&headers(case), &want), "row {n}");
+        }
     }
 }

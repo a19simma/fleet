@@ -486,14 +486,15 @@ pub(crate) fn is_valid_target(req: &Request, origin: &OriginHost) -> bool {
     classify(req.version(), req.uri(), origin).is_some()
 }
 
-pub(crate) fn bad_request() -> Response {
+/// 400 [`BAD_REQUEST`] as plain text, for a refused request target.
+pub(crate) fn bad_target() -> Response {
     text(StatusCode::BAD_REQUEST, BAD_REQUEST)
 }
 
 /// Fallback for every path no route claims: validate, then proxy or serve the shell.
 pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
     match classify(req.version(), req.uri(), proxy.origin_host()) {
-        None => text(StatusCode::BAD_REQUEST, BAD_REQUEST),
+        None => bad_target(),
         Some(Route::Proxy) => proxy.forward(req).await,
         Some(Route::Shell) if req.method() == Method::GET || req.method() == Method::HEAD => {
             crate::serve_shell(req.uri().clone()).await

@@ -32,7 +32,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderValue, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -48,11 +48,12 @@ use tonic::Code;
 use crate::{
     Credentials, MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE,
     PageError, SessionId, Upstream,
+    csrf::origin_ok,
     fleet::v1::{StreamShellLogChunk, StreamShellLogRequest, fleet_jobs_client::FleetJobsClient},
-    job::parse_id,
     proto::poc::v1::{
         Chunk, FollowRequest, FollowResponse, LogService as Handler, follow_response,
     },
+    record_id::RecordId,
     session::error_json,
     session::session_cookie,
     timing::parse_task_id,
@@ -234,14 +235,6 @@ impl Gate {
     }
 }
 
-fn origin_ok(headers: &HeaderMap, origin: &HeaderValue) -> bool {
-    let mut sent = headers.get_all(header::ORIGIN).iter();
-    match (sent.next(), sent.next()) {
-        (Some(one), None) => one.as_bytes() == origin.as_bytes(),
-        _ => false,
-    }
-}
-
 pub(crate) async fn gate(State(gate): State<Gate>, mut req: Request, next: Next) -> Response {
     if !origin_ok(req.headers(), &gate.origin) {
         return PageError::Forbidden.into_response();
@@ -397,9 +390,10 @@ impl Handler for LogService {
             return Err(ConnectError::unauthenticated(MESSAGE_UNAUTHENTICATED));
         };
         let view = request.view();
-        let (Some(job_id), Some(command_id)) =
-            (parse_id(view.job_id), parse_task_id(view.command_id))
-        else {
+        let (Some(job_id), Some(command_id)) = (
+            RecordId::parse(view.job_id).map(|id| id.to_string()),
+            parse_task_id(view.command_id),
+        ) else {
             return Err(ConnectError::invalid_argument(MESSAGE_BAD_FOLLOW));
         };
         let req = StreamShellLogRequest {
@@ -422,51 +416,5 @@ impl Handler for LogService {
         let frames: ServiceStream<FollowResponse> =
             Box::pin(futures::stream::unfold(follow, next_frame));
         connectrpc::Response::ok(frames)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::origin_ok;
-    use axum::http::{HeaderMap, HeaderValue, header};
-
-    fn headers(values: &[&[u8]]) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for v in values {
-            if let Ok(v) = HeaderValue::from_bytes(v) {
-                map.append(header::ORIGIN, v);
-            }
-        }
-        map
-    }
-
-    #[test]
-    fn origin_must_be_one_exact_value() {
-        let want = HeaderValue::from_static("https://fleet.example");
-        assert!(origin_ok(&headers(&[b"https://fleet.example"]), &want));
-        let hostile: [&[&[u8]]; 19] = [
-            &[],
-            &[b""],
-            &[b"null"],
-            &[b"https://fleet.example/"],
-            &[b"https://FLEET.example"],
-            &[b"HTTPS://fleet.example"],
-            &[b"https://fleet.example:443"],
-            &[b"http://fleet.example"],
-            &[b"https://fleet.example "],
-            &[b" https://fleet.example"],
-            &[b"https://fleet.example\t"],
-            &[b"https://fleet.example.evil"],
-            &[b"https://evil@fleet.example"],
-            &[b"https://fleet\\example"],
-            &[b"https://[::1]"],
-            &[b"https://fleet.example\xc2\x85"],
-            &[b"https://fleet.example\xe2\x80\xa8"],
-            &[b"https://fleet.example", b"https://fleet.example"],
-            &[b"https://evil.example", b"https://fleet.example"],
-        ];
-        for (n, case) in hostile.iter().enumerate() {
-            assert!(!origin_ok(&headers(case), &want), "row {n}");
-        }
     }
 }

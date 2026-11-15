@@ -1,4 +1,4 @@
-//! F5 and F6: the `/api/*` session middleware and `GET /api/session` against the fake upstream.
+//! F5 and F6: the `/api/*` session extractor and `GET /api/session` against the fake upstream.
 
 #[expect(dead_code, reason = "this binary uses only part of the shared fake")]
 mod fake;

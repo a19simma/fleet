@@ -8,10 +8,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    Extension, Json,
-    extract::{Request, State},
-    http::StatusCode,
-    middleware::Next,
+    Json,
+    extract::{FromRequestParts, State},
+    http::request::Parts,
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
@@ -24,7 +23,7 @@ use crate::{
         fleet_boxes_client::FleetBoxesClient, fleet_jobs_client::FleetJobsClient,
     },
     page_error::call,
-    session::{error_json, no_store},
+    session::{bad_request, no_store},
 };
 
 /// `/api/jobs` keeps at most this many rows and sets `capped` once it holds this many.
@@ -279,21 +278,14 @@ fn parse_filters(query: Option<&str>) -> Result<JobFilters, BadFilter> {
     })
 }
 
-/// 400 `{"error":"bad request"}` with `no-store`, for a refused page request.
-pub(crate) fn bad_request() -> Response {
-    error_json(StatusCode::BAD_REQUEST, "bad request", None)
-}
-
-/// Parse the `/api/jobs` filters ahead of the session middleware.
+/// Parses the `/api/jobs` filters; declare it before [`Session`] in a handler.
 ///
 /// A hostile query is 400 `{"error":"bad request"}` with no upstream call.
-pub(crate) async fn filter_gate(mut req: Request, next: Next) -> Response {
-    match parse_filters(req.uri().query()) {
-        Ok(filters) => {
-            req.extensions_mut().insert(filters);
-            next.run(req).await
-        }
-        Err(BadFilter) => bad_request(),
+impl<S: Send + Sync> FromRequestParts<S> for JobFilters {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
+        parse_filters(parts.uri.query()).map_err(|BadFilter| bad_request())
     }
 }
 
@@ -328,9 +320,9 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 pub(crate) async fn jobs(
+    filters: JobFilters,
     session: Session,
     State(upstream): State<Upstream>,
-    Extension(filters): Extension<JobFilters>,
 ) -> Response {
     let now_ms = now_ms();
     let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
@@ -370,35 +362,25 @@ pub(crate) async fn jobs(
 mod tests {
     use super::Status;
 
+    const ORDER: [Status; 7] = [
+        Status::NeedsMe,
+        Status::Failed,
+        Status::Lost,
+        Status::Running,
+        Status::Queued,
+        Status::Done,
+        Status::Inactive,
+    ];
+
     #[test]
     fn ended_matches_the_fleet_ui_table() {
-        let ended: Vec<bool> = [
-            Status::NeedsMe,
-            Status::Failed,
-            Status::Lost,
-            Status::Running,
-            Status::Queued,
-            Status::Done,
-            Status::Inactive,
-        ]
-        .iter()
-        .map(|s| s.ended())
-        .collect();
+        let ended: Vec<bool> = ORDER.iter().map(|s| s.ended()).collect();
         assert_eq!(ended, vec![false, true, true, false, false, true, true]);
     }
 
     #[test]
     fn ranks_follow_the_fleet_ui_order() {
-        let order = [
-            Status::NeedsMe,
-            Status::Failed,
-            Status::Lost,
-            Status::Running,
-            Status::Queued,
-            Status::Done,
-            Status::Inactive,
-        ];
-        let ranks: Vec<u8> = order.iter().map(|s| s.rank()).collect();
+        let ranks: Vec<u8> = ORDER.iter().map(|s| s.rank()).collect();
         assert_eq!(ranks, vec![0, 1, 2, 3, 4, 5, 6]);
     }
 }

@@ -1,17 +1,16 @@
-//! The `/api/*` session middleware and `GET /api/session`.
+//! The `/api/*` session extractor and `GET /api/session`.
 //!
-//! Every `/api/*` route reads the `__Host-fleet_session` cookie once,
-//! validates it into a [`SessionId`], and resolves it with
-//! `FleetSession.GetSession`. Handlers receive the result as a [`Session`].
+//! Every `/api/*` handler extracts a [`Session`]: the extractor reads the
+//! `__Host-fleet_session` cookie once, validates it into a [`SessionId`],
+//! and resolves it with `FleetSession.GetSession`.
 //! Replies on refusal are fixed JSON bodies that never echo the cookie.
 //! Like fleet-ui `getSession`, Unauthenticated, PermissionDenied and NotFound
 //! mean signed out (401); every other failure is 503 with the F22 body.
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Request, State},
+    extract::{FromRef, FromRequestParts},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
-    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -23,9 +22,9 @@ use crate::{
     account::account,
     account_write::{create_token, delete_passkey, device_code, revoke_token},
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
-    job::{job, job_gate},
-    pages::{boxes, filter_gate, jobs},
-    timing::{timing, timing_gate},
+    job::job,
+    pages::{boxes, jobs},
+    timing::timing,
 };
 
 /// Name of the browser session cookie set by fleet-server.
@@ -35,8 +34,8 @@ const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
 /// A session fleet-server confirmed for this request.
 ///
-/// Built only by the `/api/*` middleware; extract it in a handler on a
-/// route registered in [`routes`].
+/// Extracting it resolves the session cookie upstream; a refusal is the
+/// [`PageError::Unauthenticated`] or [`PageError::Unavailable`] reply.
 #[derive(Clone, Debug)]
 pub struct Session {
     id: SessionId,
@@ -72,15 +71,6 @@ impl Session {
     }
 }
 
-/// Why a request got no session. Carries no part of the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// No valid session: no cookie, a malformed one, or fleet-server refused it.
-    Unauthenticated,
-    /// fleet-server did not answer in time, answered any other code, or sent an unusable reply.
-    Unavailable,
-}
-
 #[derive(Serialize)]
 struct ErrorBody {
     error: &'static str,
@@ -99,13 +89,9 @@ pub(crate) fn error_json(
     no_store((status, Json(ErrorBody { error, message })).into_response())
 }
 
-impl IntoResponse for Refusal {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Unauthenticated => error_json(StatusCode::UNAUTHORIZED, "unauthenticated", None),
-            Self::Unavailable => PageError::Unavailable.into_response(),
-        }
-    }
+/// 400 `{"error":"bad request"}` with `no-store`, for a refused page request.
+pub(crate) fn bad_request() -> Response {
+    error_json(StatusCode::BAD_REQUEST, "bad request", None)
 }
 
 pub(crate) fn no_store(mut res: Response) -> Response {
@@ -121,14 +107,14 @@ const fn is_cookie_octet(b: u8) -> bool {
 ///
 /// Fails closed: a missing, duplicated, value-less or malformed session
 /// cookie, or a value outside the RFC 6265 cookie-octet set, is
-/// [`Refusal::Unauthenticated`].
+/// [`PageError::Unauthenticated`].
 ///
 /// # Errors
 ///
-/// [`Refusal::Unauthenticated`] in every case above.
+/// [`PageError::Unauthenticated`] in every case above.
 pub fn session_cookie<'a>(
     values: impl IntoIterator<Item = &'a [u8]>,
-) -> Result<SessionId, Refusal> {
+) -> Result<SessionId, PageError> {
     let mut found = None;
     for value in values {
         for pair in value.split(|&b| b == b';') {
@@ -142,20 +128,20 @@ pub fn session_cookie<'a>(
                 continue;
             }
             if found.is_some() {
-                return Err(Refusal::Unauthenticated);
+                return Err(PageError::Unauthenticated);
             }
             found = raw.get(1..);
         }
     }
-    let raw = found.ok_or(Refusal::Unauthenticated)?;
+    let raw = found.ok_or(PageError::Unauthenticated)?;
     if !raw.iter().copied().all(is_cookie_octet) {
-        return Err(Refusal::Unauthenticated);
+        return Err(PageError::Unauthenticated);
     }
-    let raw = std::str::from_utf8(raw).map_err(|_| Refusal::Unauthenticated)?;
-    SessionId::new(raw).map_err(|_| Refusal::Unauthenticated)
+    let raw = std::str::from_utf8(raw).map_err(|_| PageError::Unauthenticated)?;
+    SessionId::new(raw).map_err(|_| PageError::Unauthenticated)
 }
 
-fn from_headers(headers: &HeaderMap) -> Result<SessionId, Refusal> {
+fn from_headers(headers: &HeaderMap) -> Result<SessionId, PageError> {
     session_cookie(
         headers
             .get_all(header::COOKIE)
@@ -164,14 +150,16 @@ fn from_headers(headers: &HeaderMap) -> Result<SessionId, Refusal> {
     )
 }
 
-const fn refusal_for(code: Code) -> Refusal {
+const fn refusal_for(code: Code) -> PageError {
     match code {
-        Code::Unauthenticated | Code::PermissionDenied | Code::NotFound => Refusal::Unauthenticated,
-        _ => Refusal::Unavailable,
+        Code::Unauthenticated | Code::PermissionDenied | Code::NotFound => {
+            PageError::Unauthenticated
+        }
+        _ => PageError::Unavailable,
     }
 }
 
-async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, Refusal> {
+async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, PageError> {
     let mut client =
         FleetSessionClient::with_interceptor(upstream.channel(), Credentials::Read(id.clone()));
     let reply = tokio::time::timeout(
@@ -179,10 +167,10 @@ async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, Refusal>
         client.get_session(GetSessionRequest {}),
     )
     .await
-    .map_err(|_| Refusal::Unavailable)?
+    .map_err(|_| PageError::Unavailable)?
     .map_err(|status| refusal_for(status.code()))?
     .into_inner();
-    let csrf = Csrf::new(&reply.csrf).map_err(|_| Refusal::Unavailable)?;
+    let csrf = Csrf::new(&reply.csrf).map_err(|_| PageError::Unavailable)?;
     Ok(Session {
         id,
         username: reply.username,
@@ -198,29 +186,16 @@ pub(crate) async fn signed_in(upstream: &Upstream, headers: &HeaderMap) -> bool 
     }
 }
 
-async fn require(State(upstream): State<Upstream>, mut req: Request, next: Next) -> Response {
-    let session = match from_headers(req.headers()) {
-        Ok(id) => resolve(&upstream, id).await,
-        Err(refusal) => Err(refusal),
-    };
-    match session {
-        Ok(session) => {
-            req.extensions_mut().insert(session);
-            next.run(req).await
-        }
-        Err(refusal) => refusal.into_response(),
-    }
-}
+impl<S> FromRequestParts<S> for Session
+where
+    S: Send + Sync,
+    Upstream: FromRef<S>,
+{
+    type Rejection = PageError;
 
-impl<S: Send + Sync> FromRequestParts<S> for Session {
-    type Rejection = Refusal;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Refusal> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or(Refusal::Unauthenticated)
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, PageError> {
+        let id = from_headers(&parts.headers)?;
+        resolve(&Upstream::from_ref(state), id).await
     }
 }
 
@@ -248,43 +223,36 @@ async fn session_json(session: Session) -> Response {
     no_store(Json(body).into_response())
 }
 
-/// Every `/api/*` route, each behind the session middleware.
+/// Every `/api/*` route, each handler extracting a [`Session`].
 ///
-/// `/api/jobs` parses its filters in [`filter_gate`] first, so a hostile
-/// query is 400 before the session lookup reaches fleet-server. The job
-/// detail and timing routes check their id and query the same way. The
-/// account writes check their input in the handler, after the session.
-pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
-    let jobs = Router::new()
-        .route("/api/jobs", get(jobs))
-        .route_layer(from_fn_with_state(upstream.clone(), require))
-        .route_layer(from_fn(filter_gate));
-    let detail = Router::new()
-        .route("/api/jobs/", get(job))
-        .route("/api/jobs/{id}", get(job))
-        .route_layer(from_fn_with_state(upstream.clone(), require))
-        .route_layer(from_fn(job_gate));
-    let breakdown = Router::new()
-        .route("/api/jobs/{id}/timing", get(timing))
-        .route_layer(from_fn_with_state(upstream.clone(), require))
-        .route_layer(from_fn(timing_gate));
+/// `/api/jobs`, the job detail and the timing routes extract their
+/// validated query before the [`Session`], so a hostile request is 400
+/// before the session lookup reaches fleet-server. The account writes check
+/// their input in the handler, after the session. A method no route on a
+/// matched path takes resolves the session first, then answers 405.
+pub(crate) fn routes() -> Router<Upstream> {
     Router::new()
         .route("/api/session", get(session_json))
         .route("/api/boxes", get(boxes))
         .route("/api/account", get(account))
+        .route("/api/jobs", get(jobs))
+        .route("/api/jobs/", get(job))
+        .route("/api/jobs/{id}", get(job))
+        .route("/api/jobs/{id}/timing", get(timing))
         .route("/api/tokens", post(create_token))
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/passkeys/{id}/delete", post(delete_passkey))
         .route("/api/device-codes", post(device_code))
-        .route_layer(from_fn_with_state(upstream, require))
-        .merge(jobs)
-        .merge(detail)
-        .merge(breakdown)
+        .method_not_allowed_fallback(not_allowed)
+}
+
+async fn not_allowed(_: Session) -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Refusal, SESSION_COOKIE, session_cookie};
+    use super::{PageError, SESSION_COOKIE, session_cookie};
 
     struct Case {
         name: &'static str,
@@ -342,7 +310,7 @@ mod tests {
     fn hostile_values_are_refused() {
         for case in hostile() {
             let got = session_cookie(case.values.iter().map(Vec::as_slice));
-            assert_eq!(got.err(), Some(Refusal::Unauthenticated), "{}", case.name);
+            assert_eq!(got.err(), Some(PageError::Unauthenticated), "{}", case.name);
         }
     }
 

@@ -1,7 +1,7 @@
 //! F18 to F21: token, passkey and device-code writes from the account page.
 //!
 //! Copies the fleet-ui account form actions. Each route sits behind the CSRF
-//! guard and the session middleware, forwards the guarded token with
+//! guard and the session extractor, forwards the guarded token with
 //! [`Session::mutation`], and answers JSON with `Cache-Control: no-store`.
 //! A refused input is 400 with a fixed message before any write RPC. An
 //! upstream failure maps through [`PageError::from_code`] with the route's
@@ -24,11 +24,13 @@ use tonic::Code;
 use url::Url;
 
 use crate::{
-    Csrf, PageError, Refusal, Session, Upstream,
+    Csrf, PageError, Session, Upstream,
     fleet::v1::{
         CreateApiTokenRequest, CreateDeviceCodeRequest, DeletePasskeyRequest,
         RevokeApiTokenRequest, fleet_account_client::FleetAccountClient,
     },
+    page_error::call_code,
+    record_id::RecordId,
     session::{error_json, no_store},
 };
 
@@ -48,7 +50,6 @@ pub const MESSAGE_DELETE_PASSKEY: &str = "Could not delete the passkey";
 pub const MESSAGE_DEVICE_CODE: &str = "Could not create a device code";
 
 const ENROLL_PATH: &str = "/enroll/";
-const MAX_ID_DIGITS: usize = 19;
 
 /// The public origin the device-code URL is built on.
 #[derive(Clone, Debug)]
@@ -95,38 +96,16 @@ fn internal(form: Form) -> Response {
 }
 
 fn upstream_failure(form: Form, code: Option<Code>) -> Response {
-    let Some(code) = code else {
-        return failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            form.fallback,
-        );
-    };
     let message = match code {
-        Code::InvalidArgument => return bad_request(form.invalid),
-        Code::FailedPrecondition => form.precondition,
+        Some(Code::InvalidArgument) => return bad_request(form.invalid),
+        Some(Code::FailedPrecondition) => form.precondition,
         _ => form.fallback,
     };
-    let page = PageError::from_code(code);
-    let error = match page {
-        PageError::Unauthenticated => return Refusal::Unauthenticated.into_response(),
-        PageError::Forbidden => "forbidden",
-        PageError::NotFound => "not found",
-        PageError::Unavailable => "unavailable",
-        PageError::Internal => "internal",
-    };
-    failure(page.status(), error, message)
-}
-
-async fn run<T>(
-    limit: std::time::Duration,
-    fut: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
-) -> Result<T, Option<Code>> {
-    tokio::time::timeout(limit, fut)
-        .await
-        .map_err(|_| None)?
-        .map(tonic::Response::into_inner)
-        .map_err(|status| Some(status.code()))
+    let page = PageError::from_failure(code);
+    if page == PageError::Unauthenticated {
+        return page.into_response();
+    }
+    failure(page.status(), page.error_name(), message)
 }
 
 fn is_js_whitespace(c: char) -> bool {
@@ -141,15 +120,6 @@ fn label(raw: &str) -> Option<&str> {
     let label = raw.trim_matches(is_js_whitespace);
     let ok = !label.is_empty() && label.chars().count() <= MAX_LABEL && label.chars().all(is_plain);
     ok.then_some(label)
-}
-
-fn record_id(raw: &str) -> Option<i64> {
-    let bytes = raw.as_bytes();
-    let first = *bytes.first()?;
-    let ok = (b'1'..=b'9').contains(&first)
-        && bytes.len() <= MAX_ID_DIGITS
-        && bytes.iter().all(u8::is_ascii_digit);
-    ok.then(|| raw.parse().ok()).flatten()
 }
 
 fn segment<'a>(uri: &'a Uri, prefix: &str, suffix: &str) -> Option<&'a str> {
@@ -195,7 +165,7 @@ pub(crate) async fn create_token(
     let request = CreateApiTokenRequest {
         label: label.to_owned(),
     };
-    let reply = match run(upstream.call_timeout(), client.create_api_token(request)).await {
+    let reply = match call_code(upstream.call_timeout(), client.create_api_token(request)).await {
         Ok(reply) => reply,
         Err(code) => return upstream_failure(CREATE, code),
     };
@@ -222,13 +192,13 @@ pub(crate) async fn revoke_token(
     State(upstream): State<Upstream>,
     uri: Uri,
 ) -> Response {
-    let Some(id) = segment(&uri, "/api/tokens/", "/revoke").and_then(record_id) else {
+    let Some(id) = segment(&uri, "/api/tokens/", "/revoke").and_then(RecordId::parse) else {
         return bad_request(MESSAGE_REVOKE_TOKEN);
     };
     let mut client =
         FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
-    let request = RevokeApiTokenRequest { id };
-    match run(upstream.call_timeout(), client.revoke_api_token(request)).await {
+    let request = RevokeApiTokenRequest { id: id.get() };
+    match call_code(upstream.call_timeout(), client.revoke_api_token(request)).await {
         Ok(_) => no_store(Json(Revoked { revoked: true }).into_response()),
         Err(code) => upstream_failure(REVOKE, code),
     }
@@ -245,13 +215,13 @@ pub(crate) async fn delete_passkey(
     State(upstream): State<Upstream>,
     uri: Uri,
 ) -> Response {
-    let Some(id) = segment(&uri, "/api/passkeys/", "/delete").and_then(record_id) else {
+    let Some(id) = segment(&uri, "/api/passkeys/", "/delete").and_then(RecordId::parse) else {
         return bad_request(MESSAGE_DELETE_PASSKEY);
     };
     let mut client =
         FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
-    let request = DeletePasskeyRequest { id };
-    match run(upstream.call_timeout(), client.delete_passkey(request)).await {
+    let request = DeletePasskeyRequest { id: id.get() };
+    match call_code(upstream.call_timeout(), client.delete_passkey(request)).await {
         Ok(_) => no_store(Json(Deleted { deleted: true }).into_response()),
         Err(code) => upstream_failure(PASSKEY, code),
     }
@@ -297,7 +267,7 @@ pub(crate) async fn device_code(
 ) -> Response {
     let mut client =
         FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
-    let reply = match run(
+    let reply = match call_code(
         upstream.call_timeout(),
         client.create_device_code(CreateDeviceCodeRequest {}),
     )
@@ -320,29 +290,7 @@ pub(crate) async fn device_code(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LABEL, encode_uri_component, is_js_whitespace, label, record_id};
-
-    #[test]
-    fn record_id_follows_the_fleet_ui_rule() {
-        assert_eq!(record_id("1"), Some(1));
-        assert_eq!(record_id("9223372036854775807"), Some(i64::MAX));
-        for raw in [
-            "",
-            "0",
-            "01",
-            "+1",
-            "-1",
-            " 1",
-            "1 ",
-            "9223372036854775808",
-            "99999999999999999999",
-            "1\r",
-            "1\u{85}",
-            "\u{661}",
-        ] {
-            assert_eq!(record_id(raw), None, "{raw:?}");
-        }
-    }
+    use super::{MAX_LABEL, encode_uri_component, is_js_whitespace, label};
 
     #[test]
     fn label_counts_chars_not_bytes() {

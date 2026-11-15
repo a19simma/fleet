@@ -12,7 +12,7 @@ use axum::{
 };
 use tonic::Code;
 
-use crate::{Refusal, session::error_json};
+use crate::session::error_json;
 
 /// Page message for 403, copied from fleet-ui `PAGE_MESSAGES`.
 pub const MESSAGE_FORBIDDEN: &str = "You do not have access to this page.";
@@ -26,7 +26,7 @@ pub const MESSAGE_UNAVAILABLE: &str = "Fleet server is unreachable. Try again.";
 /// How a page data call failed, as the browser sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageError {
-    /// 401 `{"error":"unauthenticated"}`, the same body as [`Refusal::Unauthenticated`].
+    /// 401 `{"error":"unauthenticated"}` with no message: no valid session.
     Unauthenticated,
     /// 403 with [`MESSAGE_FORBIDDEN`].
     Forbidden,
@@ -61,23 +61,39 @@ impl PageError {
         }
     }
 
-    const fn body(self) -> Option<(&'static str, &'static str)> {
+    /// The `error` field of this error's JSON body.
+    pub(crate) const fn error_name(self) -> &'static str {
+        match self {
+            Self::Unauthenticated => "unauthenticated",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not found",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+        }
+    }
+
+    const fn message(self) -> Option<&'static str> {
         match self {
             Self::Unauthenticated => None,
-            Self::Forbidden => Some(("forbidden", MESSAGE_FORBIDDEN)),
-            Self::NotFound => Some(("not found", MESSAGE_NOT_FOUND)),
-            Self::Unavailable => Some(("unavailable", MESSAGE_UNAVAILABLE)),
-            Self::Internal => Some(("internal", MESSAGE_INTERNAL)),
+            Self::Forbidden => Some(MESSAGE_FORBIDDEN),
+            Self::NotFound => Some(MESSAGE_NOT_FOUND),
+            Self::Unavailable => Some(MESSAGE_UNAVAILABLE),
+            Self::Internal => Some(MESSAGE_INTERNAL),
+        }
+    }
+
+    /// The page error for a failed call: `None` is a timeout, so [`Self::Unavailable`].
+    pub(crate) const fn from_failure(code: Option<Code>) -> Self {
+        match code {
+            Some(code) => Self::from_code(code),
+            None => Self::Unavailable,
         }
     }
 }
 
 impl IntoResponse for PageError {
     fn into_response(self) -> Response {
-        let Some((error, message)) = self.body() else {
-            return Refusal::Unauthenticated.into_response();
-        };
-        error_json(self.status(), error, Some(message))
+        error_json(self.status(), self.error_name(), self.message())
     }
 }
 
@@ -90,9 +106,21 @@ pub(crate) async fn call<T>(
     limit: std::time::Duration,
     fut: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 ) -> Result<T, PageError> {
+    call_code(limit, fut).await.map_err(PageError::from_failure)
+}
+
+/// Await one upstream call under `limit`, keeping the raw failure code.
+///
+/// # Errors
+///
+/// `None` when `limit` passes first, else the call's status code.
+pub(crate) async fn call_code<T>(
+    limit: std::time::Duration,
+    fut: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, Option<Code>> {
     tokio::time::timeout(limit, fut)
         .await
-        .map_err(|_| PageError::Unavailable)?
+        .map_err(|_| None)?
         .map(tonic::Response::into_inner)
-        .map_err(|status| PageError::from_code(status.code()))
+        .map_err(|status| Some(status.code()))
 }

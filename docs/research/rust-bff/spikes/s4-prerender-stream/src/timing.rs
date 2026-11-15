@@ -2,14 +2,14 @@
 //!
 //! Copies the fleet-ui timing page load: one `GetJobTiming` call, the six
 //! summary figures, one row per shell command, and the log of the command
-//! named by `?task=`. The id and the query are checked in [`timing_gate`]
-//! before the session lookup, so a hostile request is 400 with no upstream
-//! call. fleet-ui drops an invalid task id to no selection instead.
+//! named by `?task=`. The id and the query are checked by the [`TimingQuery`]
+//! extractor before the session lookup, so a hostile request is 400 with no
+//! upstream call. fleet-ui drops an invalid task id to no selection instead.
 
 use axum::{
-    Extension, Json,
-    extract::{Request, State},
-    middleware::Next,
+    Json,
+    extract::{FromRequestParts, State},
+    http::request::Parts,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -19,10 +19,10 @@ use crate::{
     fleet::v1::{
         GetJobTimingRequest, ShellCommand, TimingSummary, fleet_jobs_client::FleetJobsClient,
     },
-    job::parse_id,
     page_error::call,
-    pages::{Status, bad_request},
-    session::no_store,
+    pages::Status,
+    record_id::RecordId,
+    session::{bad_request, no_store},
 };
 
 /// Longest shell command id, copied from fleet-ui `MAX_TASK_ID`.
@@ -36,7 +36,7 @@ const TIMING_SUFFIX: &str = "/timing";
 /// A validated `/api/jobs/{id}/timing` request.
 #[derive(Clone, Debug)]
 pub(crate) struct TimingQuery {
-    id: String,
+    id: RecordId,
     task: Option<String>,
 }
 
@@ -69,21 +69,19 @@ fn parse_request(path: &str, query: Option<&str>) -> Option<TimingQuery> {
         .strip_prefix("/api/jobs/")?
         .strip_suffix(TIMING_SUFFIX)?;
     Some(TimingQuery {
-        id: parse_id(id)?,
+        id: RecordId::parse(id)?,
         task: parse_task(query)?,
     })
 }
 
-/// Check the id and `?task` ahead of the session middleware.
+/// Checks the id and `?task`; declare it before [`Session`] in a handler.
 ///
 /// A hostile request is 400 `{"error":"bad request"}` with no upstream call.
-pub(crate) async fn timing_gate(mut req: Request, next: Next) -> Response {
-    match parse_request(req.uri().path(), req.uri().query()) {
-        Some(query) => {
-            req.extensions_mut().insert(query);
-            next.run(req).await
-        }
-        None => bad_request(),
+impl<S: Send + Sync> FromRequestParts<S> for TimingQuery {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
+        parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request)
     }
 }
 
@@ -165,13 +163,13 @@ struct TimingBody {
 }
 
 pub(crate) async fn timing(
+    query: TimingQuery,
     session: Session,
     State(upstream): State<Upstream>,
-    Extension(query): Extension<TimingQuery>,
 ) -> Response {
     let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
     let request = GetJobTimingRequest {
-        job_id: query.id.clone(),
+        job_id: query.id.to_string(),
     };
     let reply = match call(upstream.call_timeout(), client.get_job_timing(request)).await {
         Ok(reply) => reply,
@@ -191,7 +189,7 @@ pub(crate) async fn timing(
             })
     });
     let body = TimingBody {
-        job_id: query.id,
+        job_id: query.id.to_string(),
         summary: reply.summary.map(SummaryView::from),
         rows,
         selected,

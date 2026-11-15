@@ -21,6 +21,7 @@ mod login;
 mod page_error;
 mod pages;
 mod proxy;
+mod record_id;
 mod security_headers;
 mod session;
 mod timing;
@@ -67,7 +68,7 @@ pub use proxy::{
     RESPONSE_IDLE_TIMEOUT, UPSTREAM_DOWN, WebProxy,
 };
 
-pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
+pub use session::{SESSION_COOKIE, Session, session_cookie};
 
 /// Generated Connect and message types for `poc.v1`.
 pub mod proto {
@@ -246,7 +247,7 @@ async fn serve_shell(uri: Uri) -> Response {
 /// confirms the session cookie and the prerendered sign-in page otherwise,
 /// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`].
 /// `/api/session`, `/api/boxes`, `/api/account`, `/api/jobs` and its detail
-/// and timing children answer JSON behind the session middleware, as do the
+/// and timing children answer JSON behind the session extractor, as do the
 /// account writes `POST /api/tokens`, `POST /api/tokens/{id}/revoke`,
 /// `POST /api/passkeys/{id}/delete` and `POST /api/device-codes`. Every other
 /// path under `/api/` is 404 on `GET` or `HEAD` and 405 on any other method.
@@ -300,7 +301,7 @@ pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
         .route("/readyz", get(health::readyz))
         .route("/tokens", get(health::tokens))
         .route("/login", get(login::page).post(login::needs_js))
-        .merge(session::routes(upstream.clone()))
+        .merge(session::routes())
         .with_state(upstream)
         .route(RETIRED_WATCH, axum::routing::any(retired))
         .merge(follow)
