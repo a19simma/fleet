@@ -10,6 +10,7 @@ use axum::{
 use rust_embed::Embed;
 
 mod account;
+mod account_write;
 mod body_cap;
 mod credentials;
 mod csrf;
@@ -25,6 +26,11 @@ mod timing;
 pub use credentials::{
     CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
     SessionId,
+};
+
+pub use account_write::{
+    MAX_LABEL, MESSAGE_CREATE_TOKEN, MESSAGE_DELETE_PASSKEY, MESSAGE_DEVICE_CODE, MESSAGE_LABEL,
+    MESSAGE_ONLY_PASSKEY, MESSAGE_REVOKE_TOKEN,
 };
 
 pub use body_cap::MAX_API_BODY;
@@ -180,9 +186,11 @@ async fn serve(uri: Uri) -> Response {
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback. `/api/session`, `/api/boxes`, `/api/jobs` and its
-/// detail and timing children answer JSON behind the session middleware; every other path under
-/// `/api/` is 404.
+/// instead of the SPA fallback. `/api/session`, `/api/boxes`, `/api/account`,
+/// `/api/jobs` and its detail and timing children answer JSON behind the
+/// session middleware, as do the account writes `POST /api/tokens`,
+/// `POST /api/tokens/{id}/revoke`, `POST /api/passkeys/{id}/delete` and
+/// `POST /api/device-codes`; every other path under `/api/` is 404.
 ///
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
@@ -197,19 +205,6 @@ async fn serve(uri: Uri) -> Response {
 /// an `x-csrf-token` ([`CSRF_TOKEN_HEADER`]), else 403 with the
 /// [`PageError::Forbidden`] body before the session lookup and routing.
 pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
-    app_with(stream, upstream, proxy, Router::new())
-}
-
-/// [`app`] with extra `/api/*` routes behind the session middleware.
-///
-/// Handlers on `api` extract [`Session`] and the guarded [`Csrf`]. The
-/// shipped binary calls [`app`], which adds none.
-pub fn app_with(
-    stream: StreamService,
-    upstream: Upstream,
-    proxy: WebProxy,
-    api: Router<Upstream>,
-) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
@@ -219,10 +214,14 @@ pub fn app_with(
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/tokens", get(health::tokens))
-        .merge(session::routes(upstream.clone(), api))
+        .merge(session::routes(upstream.clone()))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
         .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
-        .layer(axum::middleware::from_fn_with_state(origin, csrf::guard))
+        .layer(axum::middleware::from_fn_with_state(
+            origin.clone(),
+            csrf::guard,
+        ))
+        .layer(axum::Extension(account_write::PublicOrigin(origin)))
         .layer(axum::middleware::from_fn(body_cap::cap))
 }

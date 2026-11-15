@@ -6,21 +6,14 @@ mod fake;
 use std::time::Duration;
 
 use axum::{
-    Router,
     body::Body,
-    extract::State,
     http::{HeaderValue, Method, Request, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::post,
 };
 use fake::{Fake, Reply};
-use s4_prerender_stream::fleet::v1::{
-    GetSessionReply, RevokeApiTokenReply, RevokeApiTokenRequest,
-    fleet_account_client::FleetAccountClient,
-};
+use s4_prerender_stream::fleet::v1::{GetSessionReply, RevokeApiTokenReply, RevokeApiTokenRequest};
 use s4_prerender_stream::{
-    CSRF_TOKEN_HEADER, Csrf, JSON_CONTENT_TYPE, MAX_CREDENTIAL_LEN, MESSAGE_FORBIDDEN, PageError,
-    Session, StreamService, Upstream, WebProxy,
+    CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE, MAX_CREDENTIAL_LEN, MESSAGE_FORBIDDEN,
+    MESSAGE_REVOKE_TOKEN, StreamService, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -32,7 +25,7 @@ type Error = Box<dyn std::error::Error>;
 const OUTER: Duration = Duration::from_secs(30);
 const COOKIE: &str = "__Host-fleet_session=sid-abc123";
 const ORIGIN: &str = "https://fleet.example";
-const PATH: &str = "/api/seam/revoke";
+const PATH: &str = "/api/tokens/7/revoke";
 const TOKEN: &str = "csrf-tok";
 
 #[derive(Clone)]
@@ -87,22 +80,6 @@ impl Answer {
     }
 }
 
-async fn revoke(State(upstream): State<Upstream>, session: Session, sent: Csrf) -> Response {
-    let mut client =
-        FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
-    match client
-        .revoke_api_token(RevokeApiTokenRequest { id: 7 })
-        .await
-    {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(status) => PageError::from_code(status.code()).into_response(),
-    }
-}
-
-fn seam() -> Router<Upstream> {
-    Router::new().route(PATH, post(revoke).put(revoke).patch(revoke).delete(revoke))
-}
-
 fn idle_proxy() -> Result<WebProxy, Error> {
     let origin = url::Url::parse(ORIGIN)?;
     let web = url::Url::parse("http://127.0.0.1:1")?;
@@ -147,7 +124,7 @@ async fn send(fake: &Fake, method: Method, path: &str, case: &Case) -> Result<An
             [127, 0, 0, 1],
             40000,
         ))));
-    let app = s4_prerender_stream::app_with(stream, upstream, idle_proxy()?, seam());
+    let app = s4_prerender_stream::app(stream, upstream, idle_proxy()?);
     let res = tokio::time::timeout(OUTER, app.oneshot(req)).await??;
     let status = res.status();
     let cache = res
@@ -181,21 +158,11 @@ async fn assert_refused(cases: Vec<Case>) -> TestResult {
     Ok(())
 }
 
-async fn assert_reaches_rpc(case: &Case, method: Method) -> TestResult {
-    let fake = signed_in().await?;
-    let got = send(&fake, method, PATH, case).await?;
-    assert_eq!(got.status, StatusCode::NO_CONTENT, "{}", case.name);
-    let calls = fake.calls();
-    let methods: Vec<_> = calls.iter().map(|c| c.method).collect();
-    assert_eq!(methods, ["GetSession", "RevokeApiToken"], "{}", case.name);
-    Ok(())
-}
-
 #[tokio::test]
 async fn good_request_reaches_the_rpc_and_forwards_the_token() -> TestResult {
     let fake = signed_in().await?;
     let got = send(&fake, Method::POST, PATH, &Case::good("good")).await?;
-    assert_eq!(got.status, StatusCode::NO_CONTENT);
+    assert_eq!(got.status, StatusCode::OK);
     let calls = fake.calls();
     let mutation = calls
         .iter()
@@ -213,9 +180,13 @@ async fn good_request_reaches_the_rpc_and_forwards_the_token() -> TestResult {
 }
 
 #[tokio::test]
-async fn every_unsafe_method_passes_with_good_headers() -> TestResult {
-    for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
-        assert_reaches_rpc(&Case::good("good"), method).await?;
+async fn other_unsafe_methods_pass_the_guard_and_reach_no_handler() -> TestResult {
+    for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+        let fake = signed_in().await?;
+        let got = send(&fake, method.clone(), PATH, &Case::good("good")).await?;
+        assert_eq!(got.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        let methods: Vec<_> = fake.calls().iter().map(|c| c.method).collect();
+        assert_eq!(methods, ["GetSession"], "{method}");
     }
     Ok(())
 }
@@ -226,7 +197,7 @@ async fn token_at_the_cap_is_forwarded() -> TestResult {
     let fake = signed_in().await?;
     let case = Case::token("at cap", vec![at_cap.clone().into_bytes()]);
     let got = send(&fake, Method::POST, PATH, &case).await?;
-    assert_eq!(got.status, StatusCode::NO_CONTENT);
+    assert_eq!(got.status, StatusCode::OK);
     let calls = fake.calls();
     let mutation = calls
         .iter()
@@ -248,7 +219,10 @@ async fn fake_refusing_the_token_is_403() -> TestResult {
     )
     .await?;
     assert_eq!(got.status, StatusCode::FORBIDDEN);
-    assert_eq!(got.json()?, forbidden());
+    assert_eq!(
+        got.json()?,
+        json!({"error": "forbidden", "message": MESSAGE_REVOKE_TOKEN})
+    );
     assert_eq!(got.cache.as_deref(), Some("no-store"));
     let calls = fake.calls();
     let mutation = calls

@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Serialize;
 use tonic::Code;
@@ -21,6 +21,7 @@ use tonic::Code;
 use crate::{
     Credentials, Csrf, PageError, SessionId, Upstream,
     account::account,
+    account_write::{create_token, delete_passkey, device_code, revoke_token},
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
     job::{job, job_gate},
     pages::{boxes, filter_gate, jobs},
@@ -240,8 +241,8 @@ async fn session_json(session: Session) -> Response {
 /// `/api/jobs` parses its filters in [`filter_gate`] first, so a hostile
 /// query is 400 before the session lookup reaches fleet-server. The job
 /// detail and timing routes check their id and query the same way. The
-/// routes in `api` share the session middleware.
-pub(crate) fn routes(upstream: Upstream, api: Router<Upstream>) -> Router<Upstream> {
+/// account writes check their input in the handler, after the session.
+pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
     let jobs = Router::new()
         .route("/api/jobs", get(jobs))
         .route_layer(from_fn_with_state(upstream.clone(), require))
@@ -255,9 +256,14 @@ pub(crate) fn routes(upstream: Upstream, api: Router<Upstream>) -> Router<Upstre
         .route("/api/jobs/{id}/timing", get(timing))
         .route_layer(from_fn_with_state(upstream.clone(), require))
         .route_layer(from_fn(timing_gate));
-    api.route("/api/session", get(session_json))
+    Router::new()
+        .route("/api/session", get(session_json))
         .route("/api/boxes", get(boxes))
         .route("/api/account", get(account))
+        .route("/api/tokens", post(create_token))
+        .route("/api/tokens/{id}/revoke", post(revoke_token))
+        .route("/api/passkeys/{id}/delete", post(delete_passkey))
+        .route("/api/device-codes", post(device_code))
         .route_layer(from_fn_with_state(upstream, require))
         .merge(jobs)
         .merge(detail)
