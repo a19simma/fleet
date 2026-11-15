@@ -235,6 +235,48 @@ describe('Follower', () => {
 		expect(h.states).toEqual(['streaming', 'idle']);
 	});
 
+	test('follow_restart_after_stop_in_backoff_gets_full_retry_cap', async () => {
+		const h = harness([]);
+		h.follower.start();
+		await flush();
+		for (let i = 0; i < 3; i++) {
+			h.timer.fire();
+			await flush();
+		}
+		expect(h.requests).toHaveLength(4);
+		h.follower.stop();
+		h.follower.start();
+		await flush();
+		while (h.timer.pending.size > 0) {
+			h.timer.fire();
+			await flush();
+		}
+		expect(h.requests).toHaveLength(4 + 1 + FOLLOW_RETRY_CAP);
+		expect(h.timer.delays.slice(4)).toEqual([1000, 2000, 4000, 8000, 8000]);
+		expect(h.follower.state).toBe('interrupted');
+	});
+
+	test('follow_stop_clears_reason', async () => {
+		const h = harness([{ frames: [], error: 'not_found' }]);
+		h.follower.start();
+		await flush();
+		expect(h.follower.reason).toBe('not_found');
+		h.follower.stop();
+		expect(h.follower.reason).toBeUndefined();
+	});
+
+	test('follow_restart_after_stop_forgets_terminal_status', async () => {
+		const h = harness([{ frames: [chunk(1, ShellStatus.DONE)] }, { frames: [] }]);
+		h.follower.start();
+		await flush();
+		expect(h.follower.state).toBe('ended');
+		h.follower.stop();
+		h.follower.start();
+		await flush();
+		expect(h.follower.state).toBe('streaming');
+		expect(h.timer.pending.size).toBe(1);
+	});
+
 	test('follow_stop_aborts_open_stream_and_drops_late_frames', async () => {
 		let release: () => void = () => undefined;
 		const gate = new Promise<void>((r) => (release = r));

@@ -122,12 +122,15 @@ export class Follower {
 		this.#connect();
 	}
 
-	/** Aborts the open stream and cancels any pending retry. */
+	/** Aborts the open stream, cancels any pending retry and forgets the retry count, reason and last status. */
 	stop(): void {
 		this.#abort?.abort();
 		this.#abort = undefined;
 		if (this.#timer !== undefined) this.#opts.timer.clear(this.#timer);
 		this.#timer = undefined;
+		this.#attempts = 0;
+		this.#reason = undefined;
+		this.#lastStatus = undefined;
 		this.#set('idle');
 	}
 
