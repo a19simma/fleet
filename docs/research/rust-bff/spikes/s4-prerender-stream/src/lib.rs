@@ -85,6 +85,14 @@ const IMMUTABLE_PREFIX: &str = "_app/immutable/";
 const API_PREFIX: &str = "api/";
 const INDEX: &str = "index.html";
 const FALLBACK: &str = "200.html";
+const HEADER_DIRECTIVES: [(&str, &str); 4] = [
+    ("object-src", "object-src 'none'"),
+    ("base-uri", "base-uri 'none'"),
+    ("form-action", "form-action 'self'"),
+    ("img-src", "img-src 'self'"),
+];
+/// Directives CSP3 tells browsers to ignore in a `<meta>` policy.
+const META_IGNORED: [&str; 3] = ["frame-ancestors", "report-uri", "sandbox"];
 const FRAME_ANCESTORS: &str = "frame-ancestors 'none'";
 const META_MARKER: &str = "http-equiv=\"content-security-policy\" content=\"";
 const DEFAULT_POLICY: &str = "default-src 'self'";
@@ -140,14 +148,40 @@ pub fn resolve(path: &str, exists: impl Fn(&str) -> bool) -> Resolution {
 
 /// Build the response policy from the CSP `<meta>` tag of a prerendered page.
 ///
-/// The `<meta>` policy cannot carry `frame-ancestors`, so the header adds it.
-/// A page without the tag gets a locked-down default.
+/// The header drops every `<meta>` directive that browsers ignore in a
+/// `<meta>` policy (`frame-ancestors`, `report-uri`, `sandbox`), appends
+/// `object-src 'none'`, `base-uri 'none'`, `form-action 'self'` and
+/// `img-src 'self'` each only when the `<meta>` policy lacks a directive of
+/// that name, and always ends with `frame-ancestors 'none'`. Names compare
+/// ASCII case-insensitively. A page without the tag gets a locked-down default.
 pub fn csp_for(html: &str) -> String {
-    let policy = html.find(META_MARKER).and_then(|at| {
-        let rest = &html[at + META_MARKER.len()..];
-        rest.find('"').map(|end| &rest[..end])
-    });
-    format!("{}; {FRAME_ANCESTORS}", policy.unwrap_or(DEFAULT_POLICY))
+    let policy = html
+        .find(META_MARKER)
+        .and_then(|at| {
+            let rest = &html[at + META_MARKER.len()..];
+            rest.find('"').map(|end| &rest[..end])
+        })
+        .unwrap_or(DEFAULT_POLICY);
+    let name_of = |d: &str| {
+        d.split_ascii_whitespace()
+            .next()
+            .map(str::to_ascii_lowercase)
+    };
+    let kept: Vec<&str> = policy
+        .split(';')
+        .filter(|d| name_of(d).is_none_or(|n| !META_IGNORED.contains(&n.as_str())))
+        .collect();
+    let present: Vec<String> = kept.iter().filter_map(|d| name_of(d)).collect();
+    let mut out = kept.join(";").trim().to_owned();
+    for (name, directive) in HEADER_DIRECTIVES {
+        if !present.iter().any(|p| p == name) {
+            out.push_str("; ");
+            out.push_str(directive);
+        }
+    }
+    out.push_str("; ");
+    out.push_str(FRAME_ANCESTORS);
+    out
 }
 
 async fn serve(uri: Uri) -> Response {
