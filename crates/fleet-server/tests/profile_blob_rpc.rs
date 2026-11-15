@@ -530,6 +530,11 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
         "skill one",
     )
     .unwrap();
+    freeze_into(
+        pool,
+        &[fleet_core::catalog::CatalogEntry::new(item.clone(), true)],
+    )
+    .await;
     let expected = fleet_proto::v1::CatalogItem {
         id: "s1".to_owned(),
         kind: fleet_proto::v1::CatalogKind::Skill as i32,
@@ -609,24 +614,57 @@ fn entries(count: usize, body_len: usize) -> Vec<fleet_core::catalog::CatalogEnt
         .collect()
 }
 
-async fn freeze_into(pool: &PgPool, items: &[fleet_core::catalog::CatalogEntry]) {
-    let set = fleet_core::catalog::resolve(
-        fleet_core::catalog::RunnerKind::Claude,
-        &fleet_core::Selection::default(),
-        items,
-    )
-    .unwrap();
-    let snapshot = fleet_server::jobs::Snapshot::freeze(&set).unwrap();
+async fn freeze_into(pool: &PgPool, entries: &[fleet_core::catalog::CatalogEntry]) {
+    let items: Vec<_> = entries.iter().map(|e| e.item().clone()).collect();
+    let (catalog, notes, hash) = stored_columns(&items);
     sqlx::query(
         "UPDATE jobs SET snapshot_catalog = $1::jsonb, snapshot_notes = $2::jsonb, \
          snapshot_hash = $3",
     )
-    .bind(snapshot.catalog_json())
-    .bind(snapshot.notes_json())
-    .bind(snapshot.hash().as_slice())
+    .bind(catalog)
+    .bind(notes)
+    .bind(hash)
     .execute(pool)
     .await
     .unwrap();
+}
+
+fn stored_columns(items: &[fleet_core::catalog::CatalogItem]) -> (String, String, Vec<u8>) {
+    use sha2::{Digest, Sha256};
+    let len = |n: usize| u64::try_from(n).unwrap().to_be_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(b"fleet-job-snapshot-v1");
+    hasher.update(len(items.len()));
+    for item in items {
+        for field in [
+            item.kind().as_str(),
+            item.id().as_str(),
+            item.name(),
+            item.body(),
+        ] {
+            hasher.update(len(field.len()));
+            hasher.update(field.as_bytes());
+        }
+    }
+    hasher.update(len(0));
+    let catalog = serde_json::Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id().as_str(),
+                    "kind": item.kind().as_str(),
+                    "name": item.name(),
+                    "content": item.body(),
+                })
+            })
+            .collect(),
+    );
+    (
+        catalog.to_string(),
+        "[]".to_owned(),
+        hasher.finalize().to_vec(),
+    )
 }
 
 async fn raw_snapshot(pool: &PgPool, count: usize, body_len: usize) {

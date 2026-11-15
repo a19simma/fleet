@@ -3,7 +3,6 @@
 use std::fmt::{self, Write};
 use std::str::FromStr;
 
-use fleet_core::catalog::{CatalogEntry, CatalogItem, MAX_CATALOG, RunnerKind, resolve};
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
 use fleet_core::{Profile, ProfileError, ProfileHash, ProfileInvalid, Visibility};
@@ -19,7 +18,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 
 use crate::cred::capability::PROFILE_TOOLS;
-use crate::jobs::{JobInvalid, Snapshot, kind_of};
+use crate::jobs::Snapshot;
 use crate::store::{DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, StoreError};
 
 /// Longest accepted profile name, in bytes.
@@ -199,8 +198,6 @@ const SELECT_PINNED_FOR_SUBMIT: &str = "SELECT p.id, v.version, v.hash, b.conten
      JOIN profile_blob b ON b.hash = v.hash LIMIT 1";
 const READ_TOOLS_GRANT: &str =
     "SELECT user_id FROM user_capabilities WHERE user_id = $1 AND capability = $2 FOR SHARE";
-const LOCK_CATALOG: &str = "SELECT id, kind, name, content, admin_enabled FROM catalog_items \
-     ORDER BY id LIMIT $1 FOR SHARE";
 const SELECT_LEASED_BLOB: &str = "SELECT j.profile_name, j.profile_version, j.profile_hash, \
      j.snapshot_catalog::text AS snapshot_catalog, j.snapshot_notes::text AS snapshot_notes, \
      j.snapshot_hash, j.user_id, v.hash AS version_hash, b.content FROM jobs j \
@@ -827,9 +824,10 @@ fn wire_visibility(text: &str) -> Result<i32, StoreError> {
 /// The pinned model is checked against `allowlist` too, so a job queued before the list was set
 /// or narrowed is refused here. The list is process configuration and takes no lock.
 ///
-/// The reply catalog is the snapshot stored on the job row at submit, read in the same query
-/// as the lease. The live catalog is never read, so an admin edit, disable or delete after
-/// submit changes nothing.
+/// The reply catalog is the snapshot stored on the job row, read in the same query as the
+/// lease. Submit no longer stores one, so only a job queued by an earlier release carries a
+/// snapshot, served unchanged. A job without one gets an empty catalog. The live catalog is
+/// never read.
 ///
 /// # Errors
 ///
@@ -927,12 +925,11 @@ fn catalog_over_cap(catalog: &str, max_items: usize, max_bytes: usize) -> bool {
     items.len() > max_items || bytes > max_bytes
 }
 
-/// The profile version a job pins, with the effective catalog set frozen for it.
+/// The profile version a job pins.
 pub(crate) struct Pinned {
     pub(crate) profile_id: i64,
     pub(crate) version: i32,
     pub(crate) hash: Vec<u8>,
-    pub(crate) snapshot: Snapshot,
     pub(crate) tools_granted: bool,
 }
 
@@ -981,41 +978,18 @@ pub(crate) fn check_profile_tools(profile: &Profile, granted: bool) -> Result<()
     }
 }
 
-async fn lock_catalog(conn: &mut PgConnection) -> Result<Vec<CatalogEntry>, StoreError> {
-    let corrupt = || StoreError::OutOfRange("catalog item");
-    let limit = i64::try_from(MAX_CATALOG + 1).map_err(|_| corrupt())?;
-    let rows = sqlx::query(LOCK_CATALOG)
-        .bind(limit)
-        .fetch_all(conn)
-        .await?;
-    rows.iter()
-        .map(|row| {
-            let kind = kind_of(&row.try_get::<String, _>("kind")?).ok_or_else(corrupt)?;
-            let item = CatalogItem::new(
-                kind,
-                &row.try_get::<String, _>("id")?,
-                &row.try_get::<String, _>("name")?,
-                &row.try_get::<String, _>("content")?,
-            )
-            .map_err(|_| corrupt())?;
-            Ok(CatalogEntry::new(item, row.try_get("admin_enabled")?))
-        })
-        .collect()
-}
-
-/// Reads the latest version of the profile `name` as the user `caller` and freezes the
-/// catalog set it resolves to for `runner`, in the caller's transaction.
+/// Reads the latest version of the profile `name` as the user `caller`, in the caller's
+/// transaction. The catalog is not read and no snapshot is taken.
 ///
 /// The name resolves like [`get_for`]: the caller's own profile first, then a shared one. The
-/// chosen profile row and every catalog row are locked `FOR SHARE` until the transaction ends,
-/// so a concurrent unshare, version rewrite or catalog edit waits for the job insert.
+/// chosen profile row is locked `FOR SHARE` until the transaction ends, so a concurrent
+/// unshare or version rewrite waits for the job insert.
 ///
 /// # Errors
 ///
 /// [`StoreError::UnknownProfile`] when the caller cannot read a profile of that name, whether
-/// it is absent or someone else's private one. [`JobInvalid::Snapshot`] when the selection
-/// names an item the catalog lacks or the set passes the blob catalog caps. A stored profile
-/// or catalog row that fails its own validation is [`StoreError::OutOfRange`].
+/// it is absent or someone else's private one. A stored profile that fails its own validation
+/// is [`StoreError::OutOfRange`].
 /// [`StoreError::ModelDenied`] when `allowlist` is set and the pinned model is outside it. A
 /// database error.
 pub(crate) async fn pin_for_submit(
@@ -1023,7 +997,6 @@ pub(crate) async fn pin_for_submit(
     caller: i64,
     allowlist: Option<&ModelAllowlist>,
     name: &str,
-    runner: RunnerKind,
 ) -> Result<Pinned, StoreError> {
     validate_name(name)?;
     let row = sqlx::query(SELECT_PINNED_FOR_SUBMIT)
@@ -1043,13 +1016,10 @@ pub(crate) async fn pin_for_submit(
     let tools_granted = read_tools_grant(conn, caller).await?;
     check_profile_tools(&profile, tools_granted)?;
     require_model(allowlist, profile.model.as_deref())?;
-    let entries = lock_catalog(conn).await?;
-    let set = resolve(runner, &profile.selection, &entries).map_err(|_| JobInvalid::Snapshot)?;
     Ok(Pinned {
         profile_id: row.try_get("id")?,
         version: row.try_get("version")?,
         hash,
-        snapshot: Snapshot::freeze(&set)?,
         tools_granted,
     })
 }

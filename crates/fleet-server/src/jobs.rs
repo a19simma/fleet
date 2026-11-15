@@ -2,9 +2,7 @@
 
 use std::fmt;
 
-use fleet_core::catalog::{
-    CatalogItem, CatalogKind, EffectiveSet, NoteReason, ResolveNote, RunnerKind, validate_id,
-};
+use fleet_core::catalog::{CatalogItem, CatalogKind, NoteReason, ResolveNote, validate_id};
 use fleet_core::constant_time_eq;
 use fleet_core::environment::EnvironmentName;
 use fleet_proto::v1::{
@@ -15,7 +13,7 @@ use fleet_proto::{
     CI_RETRY_KEY_PREFIX, MAX_BLOB_CATALOG_ITEMS, MAX_MODEL_BYTES, MAX_VERDICT_REASON_BYTES,
     MAX_VERDICT_SCORE, is_ci_log, is_ci_url, is_plain_text, is_swarm_branch, validate_blob_catalog,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::environments::EnvRequest;
@@ -95,9 +93,6 @@ pub enum JobInvalid {
     Profile,
     /// The environment field is neither empty, `-` nor a valid Environment name.
     Environment,
-    /// The profile's effective catalog set cannot be frozen: the selection names an item the
-    /// catalog lacks, or the set passes the blob catalog caps.
-    Snapshot,
 }
 
 impl fmt::Display for JobInvalid {
@@ -121,7 +116,6 @@ impl fmt::Display for JobInvalid {
             Self::Verdict => "invalid verdict",
             Self::Profile => "invalid profile",
             Self::Environment => "invalid environment",
-            Self::Snapshot => "profile catalog set cannot be frozen",
         })
     }
 }
@@ -431,16 +425,6 @@ pub(crate) fn validate_terminal(
     }))
 }
 
-/// Maps a validated agent name to the runner kind the catalog resolves for.
-pub(crate) fn runner_kind(agent: &str) -> Option<RunnerKind> {
-    match agent {
-        "claude" => Some(RunnerKind::Claude),
-        "codex" => Some(RunnerKind::Codex),
-        "kimi" => Some(RunnerKind::Kimi),
-        _ => None,
-    }
-}
-
 const SNAPSHOT_DOMAIN: &[u8] = b"fleet-job-snapshot-v1";
 
 pub(crate) fn kind_of(name: &str) -> Option<CatalogKind> {
@@ -482,8 +466,10 @@ fn feed(hasher: &mut Sha256, field: &[u8]) {
     hasher.update(field);
 }
 
-/// The effective catalog set of a job, frozen at submit: item versions with their bodies, the
-/// notes for dropped items, and a digest over both.
+/// The effective catalog set an earlier release froze on a job at submit.
+///
+/// It holds item versions with their bodies, the notes for dropped items, and a digest over
+/// both. Submit stores none now; the type reads and checks the snapshots older jobs still carry.
 ///
 /// The digest is sha256 over a domain tag, the item count, each item as length-prefixed kind,
 /// id, name and body, the note count and each note as length-prefixed kind, id and reason.
@@ -496,32 +482,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Freezes a resolved set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JobInvalid::Snapshot`] when the set passes [`MAX_BLOB_CATALOG_ITEMS`] items
-    /// or the blob catalog byte cap, or a note carries a reason this server cannot store.
-    pub fn freeze(set: &EffectiveSet) -> Result<Self, JobInvalid> {
-        Self::build(set.items().to_vec(), set.notes().to_vec())
-    }
-
-    fn build(items: Vec<CatalogItem>, notes: Vec<ResolveNote>) -> Result<Self, JobInvalid> {
+    fn build(items: Vec<CatalogItem>, notes: Vec<ResolveNote>) -> Option<Self> {
         if items.len() > MAX_BLOB_CATALOG_ITEMS
             || notes.iter().any(|n| reason_name(n.reason).is_none())
         {
-            return Err(JobInvalid::Snapshot);
+            return None;
         }
         let snapshot = Self {
             hash: digest(&items, &notes),
             items,
             notes,
         };
-        if validate_blob_catalog(&snapshot.wire_items()) {
-            Ok(snapshot)
-        } else {
-            Err(JobInvalid::Snapshot)
-        }
+        validate_blob_catalog(&snapshot.wire_items()).then_some(snapshot)
     }
 
     /// The 32-byte digest of the snapshot content.
@@ -556,45 +528,6 @@ impl Snapshot {
                 admin_enabled: true,
             })
             .collect()
-    }
-
-    /// The items as the JSON array stored in `jobs.snapshot_catalog`.
-    #[must_use]
-    pub fn catalog_json(&self) -> String {
-        Value::Array(
-            self.items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "id": item.id().as_str(),
-                        "kind": item.kind().as_str(),
-                        "name": item.name(),
-                        "content": item.body(),
-                    })
-                })
-                .collect(),
-        )
-        .to_string()
-    }
-
-    /// The notes as the JSON array stored in `jobs.snapshot_notes`.
-    #[must_use]
-    pub fn notes_json(&self) -> String {
-        Value::Array(
-            self.notes
-                .iter()
-                .filter_map(|note| {
-                    reason_name(note.reason).map(|reason| {
-                        json!({
-                            "id": note.id.as_str(),
-                            "kind": note.kind.as_str(),
-                            "reason": reason,
-                        })
-                    })
-                })
-                .collect(),
-        )
-        .to_string()
     }
 
     /// Rebuilds a snapshot from its stored columns and checks every item, the caps and the
@@ -632,7 +565,7 @@ impl Snapshot {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        let snapshot = Self::build(items, notes).ok()?;
+        let snapshot = Self::build(items, notes)?;
         constant_time_eq(snapshot.hash(), hash).then_some(snapshot)
     }
 }
@@ -667,9 +600,44 @@ fn digest(items: &[CatalogItem], notes: &[ResolveNote]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use fleet_core::Selection;
-    use fleet_core::catalog::{CatalogEntry, resolve};
+    use fleet_core::catalog::{CatalogEntry, RunnerKind, resolve};
+
+    use serde_json::json;
 
     use super::*;
+
+    fn catalog_json(snap: &Snapshot) -> String {
+        Value::Array(
+            snap.items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id().as_str(),
+                        "kind": item.kind().as_str(),
+                        "name": item.name(),
+                        "content": item.body(),
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    }
+
+    fn notes_json(snap: &Snapshot) -> String {
+        Value::Array(
+            snap.notes
+                .iter()
+                .map(|note| {
+                    json!({
+                        "id": note.id.as_str(),
+                        "kind": note.kind.as_str(),
+                        "reason": reason_name(note.reason).unwrap(),
+                    })
+                })
+                .collect(),
+        )
+        .to_string()
+    }
 
     fn entries(bodies: [&str; 2]) -> Vec<CatalogEntry> {
         let skill = |id: &str, body: &str, on: bool| {
@@ -688,7 +656,7 @@ mod tests {
     fn frozen(bodies: [&str; 2], selection: &[u8]) -> Snapshot {
         let selection = Selection::from_json(selection).unwrap();
         let set = resolve(RunnerKind::Claude, &selection, &entries(bodies)).unwrap();
-        Snapshot::freeze(&set).unwrap()
+        Snapshot::build(set.items().to_vec(), set.notes().to_vec()).unwrap()
     }
 
     #[test]
@@ -737,18 +705,9 @@ mod tests {
     }
 
     #[test]
-    fn every_agent_maps_to_its_own_runner() {
-        assert_eq!(runner_kind("claude"), Some(RunnerKind::Claude));
-        assert_eq!(runner_kind("codex"), Some(RunnerKind::Codex));
-        assert_eq!(runner_kind("kimi"), Some(RunnerKind::Kimi));
-        assert_eq!(runner_kind("Claude"), None);
-        assert_eq!(runner_kind(""), None);
-    }
-
-    #[test]
     fn stored_form_round_trips_and_rejects_tampering() {
         let snap = frozen(["x", "y"], b"[]");
-        let (catalog, notes) = (snap.catalog_json(), snap.notes_json());
+        let (catalog, notes) = (catalog_json(&snap), notes_json(&snap));
         assert_eq!(
             Snapshot::from_stored(&catalog, &notes, snap.hash()),
             Some(snap.clone())

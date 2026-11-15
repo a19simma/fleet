@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
-use fleet_core::catalog::RunnerKind;
 use fleet_core::model_allowlist::{ModelAllowlist, ModelDenied};
 use fleet_core::{BoxName, Envelope, EventId, SCHEMA_VERSION};
 use fleet_proto::v1::{
@@ -23,7 +22,7 @@ use crate::batches::{self, BatchInvalid};
 use crate::environments::{self, EnvPin, EnvRequest, PinRefusal};
 use crate::jobs::{
     JobInvalid, MAX_CHUNKS_PER_REPORT, MAX_PHASE_CHARS, MAX_PROGRESS_CHARS, MAX_TRANSCRIPT_BYTES,
-    MAX_TRANSCRIPT_ROWS, MIN_CHUNK_COST_BYTES, NewJob, runner_kind, validate_ci, validate_job_id,
+    MAX_TRANSCRIPT_ROWS, MIN_CHUNK_COST_BYTES, NewJob, validate_ci, validate_job_id,
     validate_judge, validate_submit, validate_terminal, validate_verdict,
 };
 use crate::profiles::{self, ProfileContent, ProfileFault, Viewer};
@@ -172,9 +171,9 @@ const KEY_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_ke
 
 const INSERT_JOB_WITH_PROFILE: &str = "\
 INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, agent, \
-profile_name, profile_id, profile_version, profile_hash, snapshot_catalog, snapshot_notes, snapshot_hash, \
-profile_tools_granted, environment_id, environment_version) \
-VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13::text::jsonb, $14::text::jsonb, $15, $16, $17, $18) \
+profile_name, profile_id, profile_version, profile_hash, profile_tools_granted, environment_id, \
+environment_version) \
+VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
 ON CONFLICT (idempotency_key) DO NOTHING \
 RETURNING job_id";
 
@@ -1068,13 +1067,12 @@ impl Store {
 
     /// Queues a job, or returns the one already stored under the same idempotency key.
     ///
-    /// A request that names a profile needs a user: the profile is read as that user, its
-    /// effective catalog set is resolved for the job's runner, and the set, its notes and
-    /// its hash are stored on the job in the insert transaction under `FOR SHARE` locks on the
-    /// profile and catalog rows. The same transaction re-reads the owner's `profile:tools`
-    /// grant under `FOR SHARE` on the owner row and on the grant row when one exists, and
-    /// stamps the result on the job. Later catalog edits never change a stored job. A repeat
-    /// under the same key skips the resolution and returns the stored job.
+    /// A request that names a profile needs a user: the profile is read as that user and its
+    /// version is pinned on the job in the insert transaction under a `FOR SHARE` lock on the
+    /// profile row. No catalog snapshot is stored. The same transaction re-reads the owner's
+    /// `profile:tools` grant under `FOR SHARE` on the owner row and on the grant row when one
+    /// exists, and stamps the result on the job. A repeat under the same key skips the pin and
+    /// returns the stored job.
     ///
     /// The request is validated once, by [`validate_submit`]. The job id is a fresh
     /// ULID-shaped [`EventId`]. The insert uses `ON CONFLICT (idempotency_key) DO NOTHING`,
@@ -1153,9 +1151,8 @@ impl Store {
         tx: &mut sqlx::PgConnection,
         caller: i64,
         name: &str,
-        runner: RunnerKind,
     ) -> Result<profiles::Pinned, StoreError> {
-        profiles::pin_for_submit(tx, caller, self.model_allowlist.as_ref(), name, runner).await
+        profiles::pin_for_submit(tx, caller, self.model_allowlist.as_ref(), name).await
     }
 
     async fn insert_pinned(
@@ -1172,10 +1169,7 @@ impl Store {
             .await?;
         if !stored {
             let profile = match &job.profile {
-                Some(name) => {
-                    let runner = runner_kind(job.agent).ok_or(JobInvalid::Agent)?;
-                    Some((name, self.pin_profile(&mut tx, caller, name, runner).await?))
-                }
+                Some(name) => Some((name, self.pin_profile(&mut tx, caller, name).await?)),
                 None => None,
             };
             let keys = environments::DefaultKeys {
@@ -1203,9 +1197,6 @@ impl Store {
                     .bind(pinned.profile_id)
                     .bind(pinned.version)
                     .bind(pinned.hash)
-                    .bind(pinned.snapshot.catalog_json())
-                    .bind(pinned.snapshot.notes_json())
-                    .bind(pinned.snapshot.hash().as_slice())
                     .bind(pinned.tools_granted)
                     .bind(environment_id)
                     .bind(version)
@@ -1826,7 +1817,8 @@ impl Store {
     }
 
     /// Reads the profile blob a running job pins, authorised against its lease. The reply catalog
-    /// is the snapshot frozen on the job at submit, never the live catalog.
+    /// is the snapshot stored on a job queued by an earlier release, or empty, never the live
+    /// catalog.
     ///
     /// The job must be `RUNNING` at `attempt` on `box_name` with an unexpired lease. A job
     /// that does not exist gives the same error as a lease mismatch. The model allowlist is
