@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build"
+    "build": "vite build",
+    "kit:sync": "node ../../console-kit/sync.mjs ..",
+    "kit:check": "node ../../console-kit/sync.mjs --check .."
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",
