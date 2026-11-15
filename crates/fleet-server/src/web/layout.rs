@@ -6,13 +6,13 @@
 
 use topcoat::{
     Result,
-    context::Cx,
     view::{Child, View, component, view},
 };
 
-use super::pages::{NAV_SCRIPT_PATH, STYLE_PATH, auth, current, fail};
+use super::pages::{NAV_SCRIPT_PATH, STYLE_PATH};
 
-/// The sidebar entry a page marks as current.
+/// The sidebar entry a page marks as current. [`Nav::Admin`] has no entry, so an admin page
+/// marks none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Nav {
     Jobs,
@@ -25,11 +25,11 @@ pub(super) enum Nav {
     Repos,
     Work,
     Pitfalls,
-    Catalog,
     Account,
+    Admin,
 }
 
-const NAV_ITEMS: [(Nav, &str, &str); 12] = [
+const NAV_ITEMS: [(Nav, &str, &str); 11] = [
     (Nav::Jobs, "/jobs", "Jobs"),
     (Nav::Profiles, "/profiles", "Profiles"),
     (Nav::Tokens, "/tokens", "Tokens"),
@@ -40,23 +40,11 @@ const NAV_ITEMS: [(Nav, &str, &str); 12] = [
     (Nav::Repos, "/repos", "Repositories"),
     (Nav::Work, "/work", "Work"),
     (Nav::Pitfalls, "/pitfalls", "Pitfalls"),
-    (Nav::Catalog, "/catalog", "Catalog"),
     (Nav::Account, "/account", "Account"),
 ];
 
-/// Whether the viewer is an admin right now: a live `users.is_admin` read, never cached on the
-/// session, so a demoted admin loses the Catalog entry on the next request.
-async fn viewer_is_admin(cx: &Cx) -> Result<bool> {
-    let auth = auth(cx)?;
-    match current(cx, auth).await? {
-        Some(session) => auth.is_admin(session.user_id).await.map_err(fail),
-        None => Ok(false),
-    }
-}
-
 #[component]
 pub(super) async fn shell(
-    cx: &Cx,
     title: &str,
     active: Nav,
     user: &str,
@@ -64,7 +52,6 @@ pub(super) async fn shell(
     mode: &str,
     child: Child<'_>,
 ) -> Result<impl View> {
-    let admin = viewer_is_admin(cx).await?;
     Ok(view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -82,15 +69,13 @@ pub(super) async fn shell(
                         <ul class="menu menu-sm w-full">
                             <li class="menu-title">"fleet"</li>
                             for item in NAV_ITEMS {
-                                if admin || item.0 != Nav::Catalog {
-                                    <li>
-                                        if item.0 == active {
-                                            <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
-                                        } else {
-                                            <a href=(item.1)>(item.2)</a>
-                                        }
-                                    </li>
-                                }
+                                <li>
+                                    if item.0 == active {
+                                        <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
+                                    } else {
+                                        <a href=(item.1)>(item.2)</a>
+                                    }
+                                </li>
                             }
                         </ul>
                         <div class="mt-auto flex flex-col gap-2 border-t border-base-300 p-2 text-xs">
@@ -109,15 +94,13 @@ pub(super) async fn shell(
                         <ul class="menu menu-sm menu-horizontal flex-nowrap items-center p-0 pe-8">
                             <li class="menu-title">"fleet"</li>
                             for item in NAV_ITEMS {
-                                if admin || item.0 != Nav::Catalog {
-                                    <li>
-                                        if item.0 == active {
-                                            <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
-                                        } else {
-                                            <a href=(item.1)>(item.2)</a>
-                                        }
-                                    </li>
-                                }
+                                <li>
+                                    if item.0 == active {
+                                        <a class="menu-active" href=(item.1) aria-current="page">(item.2)</a>
+                                    } else {
+                                        <a href=(item.1)>(item.2)</a>
+                                    }
+                                </li>
                             }
                         </ul>
                     </nav>

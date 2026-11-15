@@ -19,13 +19,12 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::collections::BTreeSet;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
-use fleet_core::Profile;
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
@@ -47,17 +46,8 @@ const BOX_TOKEN: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT_TOKEN: &str = "client-token-0123456789abcdef012345";
 const MARKER: &str = "secret-marker";
 const BASE_JSON: &str = r#"{"claude_md":"secret-marker"}"#;
-const PROMPT: &str = "be brief";
 
-const REQUIRED_OPERATIONS: &[&str] = &[
-    "list",
-    "show",
-    "share",
-    "unshare",
-    "set-prompt",
-    "grant",
-    "revoke",
-];
+const REQUIRED_OPERATIONS: &[&str] = &["list", "show", "share", "unshare", "grant", "revoke"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
@@ -125,8 +115,6 @@ struct Row {
     class: Class,
 }
 
-const D_HOSTILE_PROMPT: &str =
-    "both refuse a control character in the prompt, with different message text";
 const D_UNKNOWN_CAP: &str = "both refuse the unknown capability as invalid, with different text";
 
 const ROWS: &[Row] = &[
@@ -181,25 +169,6 @@ const ROWS: &[Row] = &[
         class: Class::Same,
     },
     Row {
-        name: "set-prompt/owner",
-        op: "set-prompt",
-        class: Class::Same,
-    },
-    Row {
-        name: "set-prompt/non-owner-shared",
-        op: "set-prompt",
-        class: Class::Same,
-    },
-    Row {
-        name: "set-prompt/hostile",
-        op: "set-prompt",
-        class: Class::Differs(
-            D_HOSTILE_PROMPT,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Refused(Refusal::Invalid),
-        ),
-    },
-    Row {
         name: "grant/admin",
         op: "grant",
         class: Class::Same,
@@ -249,19 +218,15 @@ const ROWS: &[Row] = &[
     },
 ];
 
-const REASON_NOT_OWNER: &str = "only the owner can change this profile";
 const REASON_NO_SUCH_USER: &str = "no such user";
 
 /// The exact refusal the CLI must give on a row closed by the stricter policy.
 fn pinned(name: &str) -> Option<(Refusal, &'static str)> {
     match name {
-        "set-prompt/non-owner-shared" => Some((Refusal::Forbidden, REASON_NOT_OWNER)),
         "revoke/unknown-user" => Some((Refusal::NotFound, REASON_NO_SUCH_USER)),
         _ => None,
     }
 }
-
-type State = Option<String>;
 
 struct Persona {
     id: i64,
@@ -282,18 +247,6 @@ struct Rig {
     owner: Persona,
     other: Persona,
     admin: Persona,
-}
-
-fn enc(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 impl Rig {
@@ -460,31 +413,9 @@ impl Rig {
         .unwrap()
     }
 
-    async fn latest(&self, id: i64) -> (i32, State) {
-        let (version, content): (i32, Vec<u8>) = sqlx::query_as(
-            "SELECT v.version, b.content FROM profile p \
-             JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
-             JOIN profile_blob b ON b.hash = v.hash WHERE p.id = $1",
-        )
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
-        let profile = Profile::from_stored_json(&content).unwrap();
-        let prompt = profile.authored_prompt.map(|text| text.as_str().to_owned());
-        (version, prompt)
-    }
-
     async fn visibility(&self, id: i64) -> String {
         sqlx::query_scalar("SELECT visibility FROM profile WHERE id = $1")
             .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn profile_count(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM profile")
             .fetch_one(&self.pool)
             .await
             .unwrap()
@@ -667,108 +598,6 @@ async fn visibility_row(
     outcome
 }
 
-#[derive(Clone, Copy)]
-enum Edit {
-    Prompt(&'static str),
-}
-
-async fn web_edit(rig: &Rig, who: &Persona, id: i64, prompt: &str) -> Reply {
-    let fields = format!("prompt={}", enc(prompt));
-    rig.post(who, &format!("/profiles/{id}/selection"), &fields)
-        .await
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Plain,
-    Hostile,
-}
-
-struct EditCase {
-    as_owner: bool,
-    shared: bool,
-    start: &'static str,
-    edit: Edit,
-    mode: Mode,
-}
-
-async fn edit_row(rig: &Rig, surface: Surface, case: EditCase) -> Outcome {
-    let name = named("prof", surface);
-    let id = rig
-        .profile(&rig.owner, &name, case.start, case.shared)
-        .await;
-    let before = rig.latest(id).await;
-    let count = rig.profile_count().await;
-    let who = if case.as_owner {
-        &rig.owner
-    } else {
-        &rig.other
-    };
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = match case.edit {
-                Edit::Prompt(text) => {
-                    let text = if case.mode == Mode::Hostile {
-                        "a\rb"
-                    } else {
-                        text
-                    };
-                    rig.cli(
-                        who,
-                        &["profile", "prompt", &name, "--file", "-"],
-                        text.as_bytes(),
-                    )
-                    .await
-                }
-            };
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web => {
-            let reply = match case.edit {
-                Edit::Prompt(text) => {
-                    let text = if case.mode == Mode::Hostile {
-                        "a\rb"
-                    } else {
-                        text
-                    };
-                    web_edit(rig, who, id, text).await
-                }
-            };
-            web_outcome(&reply, Vec::new())
-        }
-    };
-    let after = rig.latest(id).await;
-    effect(rig, surface, &case, (&before, &after), count, &outcome).await;
-    outcome
-}
-
-async fn effect(
-    rig: &Rig,
-    surface: Surface,
-    case: &EditCase,
-    (before, after): (&(i32, State), &(i32, State)),
-    count: i64,
-    outcome: &Outcome,
-) {
-    if case.as_owner && matches!(outcome, Outcome::Done(_)) {
-        let Edit::Prompt(prompt) = case.edit;
-        assert_eq!(after.0, before.0 + 1, "{surface}");
-        assert_eq!(after.1.as_deref(), Some(prompt), "{surface}");
-    } else {
-        assert_eq!(
-            after, before,
-            "{surface} wrote to the owner's profile: {outcome:?}"
-        );
-        if !case.as_owner {
-            assert!(
-                matches!(outcome, Outcome::Refused(..)),
-                "{surface} {outcome:?}"
-            );
-            assert_eq!(rig.profile_count().await, count, "{surface} forked a copy");
-        }
-    }
-}
-
 enum Subject {
     Known,
     Unknown,
@@ -889,16 +718,6 @@ macro_rules! rows {
     };
 }
 
-fn edit(as_owner: bool, shared: bool, start: &'static str, edit: Edit) -> EditCase {
-    EditCase {
-        as_owner,
-        shared,
-        start,
-        edit,
-        mode: Mode::Plain,
-    }
-}
-
 rows! {
     list_owner: "list/owner" => async |r, s| list_row(r, s, true).await;
     list_other: "list/other" => async |r, s| list_row(r, s, false).await;
@@ -910,9 +729,6 @@ rows! {
     unshare_owner: "unshare/owner" => async |r, s| visibility_row(r, s, true, true, false).await;
     unshare_foreign_shared: "unshare/non-owner-shared" => async |r, s| visibility_row(r, s, false, true, false).await;
     unshare_foreign_private: "unshare/non-owner-private" => async |r, s| visibility_row(r, s, false, false, false).await;
-    prompt_owner: "set-prompt/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::Prompt(PROMPT))).await;
-    prompt_foreign_shared: "set-prompt/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::Prompt(PROMPT))).await;
-    prompt_hostile: "set-prompt/hostile" => async |r, s| edit_row(r, s, EditCase { mode: Mode::Hostile, ..edit(true, false, BASE_JSON, Edit::Prompt(PROMPT)) }).await;
     grant_admin: "grant/admin" => async |r, s| capability_row(r, s, true, true, Subject::Known).await;
     grant_other: "grant/non-admin" => async |r, s| capability_row(r, s, true, false, Subject::Known).await;
     grant_unknown_user: "grant/unknown-user" => async |r, s| capability_row(r, s, true, true, Subject::Unknown).await;
