@@ -400,6 +400,860 @@ fn write_content(
     writeln!(out, "content: {}", scrub.ident(&reply.content_json))
 }
 
+/// Local verbs of `fleet profile`: capture, local, diff and rm. None opens a connection.
+///
+/// Refusals use fixed messages that never echo Target content, paths or ref names: exit 4
+/// for a local conflict, exit 5 for refused content.
+pub mod local {
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::{self, Write as _};
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::{Path, PathBuf};
+
+    use fleet_core::profile::projection::{
+        self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, CaptureError, SKILLS_DIR, TargetKind, TargetSnapshot,
+    };
+    use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
+    use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Profile, ProfileHash, ProfileInvalid};
+    use fleet_proto::MAX_PROFILE_JSON_BYTES;
+    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Map, Value};
+    use sha2::{Digest, Sha256};
+
+    use crate::CliError;
+    use crate::profile_store::{
+        RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot, resolve_store_root,
+    };
+
+    /// Exit 4: another fleet process holds the store lock.
+    pub const LOCK_HELD: &str = "the local profile store is locked by another fleet process";
+    /// Exit 4: capture would move an existing ref.
+    pub const NAME_TAKEN: &str =
+        "a local profile with this name exists: remove it with fleet profile rm first";
+    /// Exit 4: rm of a ref that is active on a Target, without `--force`.
+    pub const ACTIVE_REF: &str =
+        "the local profile is active on a target: pass --force to remove it";
+    /// Exit 4: rm of a Baseline, without `--force`.
+    pub const BASELINE_REF: &str = "the local profile is a baseline: pass --force to remove it";
+    /// Exit 5: a captured text matches a secret pattern. Names no value.
+    pub const SECRET: &str =
+        "refused: a captured text looks like a secret (the check is best effort)";
+    /// Exit 5: the Target exceeds a Profile size or count limit.
+    pub const CAP: &str = "refused: the target exceeds a profile size limit";
+    /// Exit 5: a captured path or file name is refused or two paths collide.
+    pub const HOSTILE_PATH: &str =
+        "refused: a captured path is not allowed or collides with another";
+    /// Exit 5: the Target root or an entry in it is a symlink or not a regular file.
+    pub const SYMLINK: &str = "refused: the target holds a symbolic link or a special file";
+    /// Exit 5: `settings.json` is not JSON, not an object, or repeats a key.
+    pub const SETTINGS: &str = "refused: settings.json is not a JSON object without repeated keys";
+    /// Exit 5: `CLAUDE.md` holds a malformed managed block.
+    pub const MANAGED_BLOCK: &str = "refused: CLAUDE.md holds a malformed managed block";
+    /// Exit 5: the captured Profile fails validation for another reason.
+    pub const INVALID: &str = "refused: the captured profile is not valid";
+    /// Exit 5: a store object, `refs.json` or an active pointer fails verification.
+    pub const TAMPERED: &str = "refused: the local profile store failed verification";
+    /// Exit 2: `baseline` names the ref captured before the first `use`.
+    pub const RESERVED: &str =
+        "the name baseline is reserved for the profile captured before the first use";
+    /// Exit 1: no ref has the name.
+    pub const UNKNOWN_REF: &str = "no local profile has this name";
+    /// Exit 1: `diff` without names and no active ref on the Target.
+    pub const NO_ACTIVE: &str = "no local profile is active on the target";
+    /// Exit 1: the Target is missing or not a directory.
+    pub const NOT_DIR: &str = "the target is not a directory";
+    /// Exit 2: `HOME` is unset or relative.
+    pub const NO_HOME: &str = "HOME must be set to an absolute path";
+
+    const BASELINE: &str = "baseline";
+    const SETTINGS_FILE: &str = "settings.json";
+    const DEFAULT_TARGET: &str = ".claude";
+    const TARGETS_DIR: &str = "targets";
+    const ACTIVE_FILE: &str = "active";
+    const MAX_WALK_ENTRIES: usize = 1024;
+    const MAX_TARGETS: usize = 4096;
+    const MAX_ACTIVE_BYTES: usize = 4096;
+    const HASH_PREFIX: usize = 12;
+    const LABEL_BYTES: usize = 200;
+    const CONTEXT_LINES: usize = 3;
+
+    /// The environment the local verbs read, taken once from the variable lookup.
+    #[derive(Debug, Clone, Default)]
+    pub struct LocalEnv {
+        home: Option<String>,
+        store: Option<String>,
+        xdg_data_home: Option<String>,
+        cwd: Option<PathBuf>,
+    }
+
+    impl LocalEnv {
+        /// Reads `HOME`, `FLEET_PROFILE_STORE` and `XDG_DATA_HOME` through `lookup`.
+        ///
+        /// The working directory comes from the process and resolves a relative `--target` or `--store`.
+        pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+            Self {
+                home: lookup("HOME"),
+                store: lookup(STORE_VAR),
+                xdg_data_home: lookup("XDG_DATA_HOME"),
+                cwd: std::env::current_dir().ok(),
+            }
+        }
+    }
+
+    struct Paths {
+        home: PathBuf,
+        cwd: PathBuf,
+    }
+
+    impl Paths {
+        fn new(env: &LocalEnv) -> Result<Self, CliError> {
+            let home = env
+                .home
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|h| h.is_absolute())
+                .ok_or_else(|| CliError::Usage(NO_HOME.into()))?;
+            Ok(Self {
+                home,
+                cwd: env
+                    .cwd
+                    .clone()
+                    .ok_or_else(|| std::io::Error::other("no working directory"))?,
+            })
+        }
+
+        fn store_root(&self, env: &LocalEnv, flag: Option<&Path>) -> Result<StoreRoot, CliError> {
+            resolve_store_root(
+                flag,
+                env.store.as_deref().map(std::ffi::OsStr::new),
+                env.xdg_data_home.as_deref().map(std::ffi::OsStr::new),
+                &self.home,
+                &self.cwd,
+            )
+            .map_err(store_error)
+        }
+
+        fn target_input(&self, flag: Option<&Path>) -> PathBuf {
+            flag.map_or_else(
+                || self.home.join(DEFAULT_TARGET),
+                |path| self.cwd.join(path),
+            )
+        }
+
+        fn target(&self, flag: Option<&Path>) -> Result<PathBuf, CliError> {
+            let joined = self.target_input(flag);
+            let meta =
+                std::fs::symlink_metadata(&joined).map_err(|_| CliError::Refused(NOT_DIR))?;
+            if meta.file_type().is_symlink() {
+                return Err(CliError::Content(SYMLINK));
+            }
+            if !meta.is_dir() {
+                return Err(CliError::Refused(NOT_DIR));
+            }
+            Ok(std::fs::canonicalize(&joined)?)
+        }
+    }
+
+    fn store_error(e: StoreError) -> CliError {
+        match e {
+            StoreError::LockHeld => CliError::Conflict(LOCK_HELD),
+            StoreError::Tampered
+            | StoreError::NotRegularFile
+            | StoreError::MissingObject
+            | StoreError::InvalidRefs => CliError::Content(TAMPERED),
+            StoreError::TooLarge => CliError::Content(CAP),
+            StoreError::InvalidRefName | StoreError::NotAbsolute | StoreError::ForbiddenRoot => {
+                CliError::Usage(e.to_string())
+            }
+            StoreError::Io(kind) => CliError::Io(kind.into()),
+        }
+    }
+
+    fn capture_refusal(e: CaptureError) -> CliError {
+        CliError::Content(match e {
+            CaptureError::SettingsShape => SETTINGS,
+            CaptureError::ManagedBlock => MANAGED_BLOCK,
+            CaptureError::Path(_) => HOSTILE_PATH,
+            CaptureError::Invalid(ProfileInvalid::SecretLike) => SECRET,
+            CaptureError::Invalid(
+                ProfileInvalid::TooManyEntries
+                | ProfileInvalid::TotalTooLarge
+                | ProfileInvalid::FileTooLarge,
+            ) => CAP,
+            _ => INVALID,
+        })
+    }
+
+    fn ref_name(raw: &str) -> Result<RefName, CliError> {
+        RefName::new(raw).map_err(store_error)
+    }
+
+    fn is_baseline(name: &RefName, entry: &RefEntry) -> bool {
+        name.as_str().eq_ignore_ascii_case(BASELINE) || entry.origin == BASELINE
+    }
+
+    /// The id of a Target: the lowercase hex sha256 of its canonical absolute path.
+    pub fn target_id(target: &Path) -> String {
+        let digest = Sha256::digest(target.as_os_str().as_encoded_bytes());
+        digest.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    /// The active pointer file of a Target: `<store>/targets/<target-id>/active`.
+    ///
+    /// The file holds `{"name": <ref name>, "hash": <Profile hash>}`.
+    pub fn active_path(store: &Path, target: &Path) -> PathBuf {
+        store
+            .join(TARGETS_DIR)
+            .join(target_id(target))
+            .join(ACTIVE_FILE)
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WireActive {
+        name: String,
+        hash: String,
+    }
+
+    #[cfg(unix)]
+    fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                    .bits()
+                    .cast_signed(),
+            )
+            .open(path)
+    }
+
+    #[cfg(not(unix))]
+    fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(path)
+    }
+
+    fn read_capped(path: &Path, cap: usize, over: CliError) -> Result<Vec<u8>, CliError> {
+        let file = open_no_follow(path).map_err(|_| CliError::Content(SYMLINK))?;
+        if !file.metadata()?.is_file() {
+            return Err(CliError::Content(SYMLINK));
+        }
+        let mut bytes = Vec::new();
+        file.take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            return Err(over);
+        }
+        Ok(bytes)
+    }
+
+    fn read_active(path: &Path) -> Result<Option<(RefName, ProfileHash)>, CliError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let tampered = || CliError::Content(TAMPERED);
+        let bytes = read_capped(path, MAX_ACTIVE_BYTES, tampered()).map_err(|_| tampered())?;
+        let Strict(value) = serde_json::from_slice(&bytes).map_err(|_| tampered())?;
+        let wire: WireActive = serde_json::from_value(value).map_err(|_| tampered())?;
+        let name = RefName::new(&wire.name).map_err(|_| tampered())?;
+        let hash = ProfileHash::from_hex(&wire.hash).map_err(|_| tampered())?;
+        Ok(Some((name, hash)))
+    }
+
+    fn active_anywhere(root: &Path, name: &RefName, hash: &ProfileHash) -> Result<bool, CliError> {
+        let entries = match std::fs::read_dir(root.join(TARGETS_DIR)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_TARGETS {
+                return Err(CliError::Content(TAMPERED));
+            }
+            let pointer = read_active(&entry?.path().join(ACTIVE_FILE))?;
+            if pointer.is_some_and(|(n, h)| n == *name && h == *hash) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    struct Strict(Value);
+
+    impl<'de> Deserialize<'de> for Strict {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(StrictVisitor).map(Strict)
+        }
+    }
+
+    struct StrictVisitor;
+
+    impl<'de> Visitor<'de> for StrictVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON without repeated keys")
+        }
+
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::from(v))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::from(v))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+            Ok(Value::from(v))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(Strict(v)) = seq.next_element()? {
+                out.push(v);
+            }
+            Ok(Value::Array(out))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut out = Map::new();
+            while let Some((key, Strict(v))) = map.next_entry::<String, Strict>()? {
+                if out.insert(key, v).is_some() {
+                    return Err(de::Error::custom("repeated key"));
+                }
+            }
+            Ok(Value::Object(out))
+        }
+    }
+
+    #[derive(Default)]
+    struct Walk {
+        files: BTreeMap<String, Vec<u8>>,
+        entries: usize,
+        total: usize,
+    }
+
+    impl Walk {
+        fn visit(&mut self, root: &Path, rel: &str) -> Result<(), CliError> {
+            let path = root.join(rel);
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_dir() {
+                let mut names = Vec::new();
+                for entry in std::fs::read_dir(&path)? {
+                    let name = entry?.file_name();
+                    let name = name.to_str().ok_or(CliError::Content(HOSTILE_PATH))?;
+                    self.entries += 1;
+                    if self.entries > MAX_WALK_ENTRIES {
+                        return Err(CliError::Content(CAP));
+                    }
+                    names.push(format!("{rel}/{name}"));
+                }
+                names.sort();
+                for child in names {
+                    self.visit(root, &child)?;
+                }
+                return Ok(());
+            }
+            let bytes = read_capped(&path, MAX_FILE_BYTES, CliError::Content(CAP))?;
+            self.total += bytes.len();
+            if self.total > MAX_TOTAL_BYTES {
+                return Err(CliError::Content(CAP));
+            }
+            self.files.insert(rel.to_owned(), bytes);
+            Ok(())
+        }
+    }
+
+    fn read_settings(root: &Path) -> Result<Option<Value>, CliError> {
+        let path = root.join(SETTINGS_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let bytes = read_capped(&path, MAX_PROFILE_JSON_BYTES, CliError::Content(CAP))?;
+        let Strict(value) =
+            serde_json::from_slice(&bytes).map_err(|_| CliError::Content(SETTINGS))?;
+        Ok(Some(value))
+    }
+
+    fn read_target(root: &Path) -> Result<TargetSnapshot, CliError> {
+        let mut walk = Walk::default();
+        for area in [CLAUDE_MD, SKILLS_DIR, AGENTS_DIR, CTX_DIR] {
+            walk.visit(root, area)?;
+        }
+        Ok(TargetSnapshot {
+            files: walk.files,
+            settings: read_settings(root)?,
+        })
+    }
+
+    fn secret_scanner() -> fleet_core::Redactor {
+        fleet_core::Redactor::new(None::<String>)
+            .with_installation_tokens()
+            .with_box_tokens()
+    }
+
+    fn strings(value: &Value, found: &mut dyn FnMut(&str) -> bool) -> bool {
+        match value {
+            Value::String(s) => found(s),
+            Value::Array(items) => items.iter().any(|v| strings(v, found)),
+            Value::Object(map) => map.iter().any(|(k, v)| found(k) || strings(v, found)),
+            _ => false,
+        }
+    }
+
+    fn scan_secrets(profile: &Profile) -> Result<(), CliError> {
+        let scanner = secret_scanner();
+        let value: Value = serde_json::from_slice(&profile.canonical_json())
+            .map_err(|_| CliError::Content(INVALID))?;
+        let mut hit = |text: &str| matches!(scanner.redact_str(text), Cow::Owned(_));
+        if strings(&value, &mut hit) {
+            return Err(CliError::Content(SECRET));
+        }
+        Ok(())
+    }
+
+    fn capture_live(target: &Path) -> Result<projection::Captured, CliError> {
+        let snapshot = read_target(target)?;
+        let captured = projection::capture(TargetKind::User, &snapshot).map_err(capture_refusal)?;
+        scan_secrets(&captured.profile)?;
+        Ok(captured)
+    }
+
+    /// Arguments of `fleet profile capture`.
+    #[derive(Debug)]
+    pub struct CaptureArgs {
+        /// The ref name.
+        pub name: String,
+        /// The Target directory, `~/.claude` when absent.
+        pub target: Option<PathBuf>,
+        /// The store root flag.
+        pub store: Option<PathBuf>,
+        /// Print the result without storing.
+        pub dry_run: bool,
+    }
+
+    /// `fleet profile capture`: project the Target into a Profile and store it under a new ref.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Content`] for a secret, a cap, a symlink, bad settings or an invalid
+    /// Profile, [`CliError::Conflict`] when the name exists or the store is locked, and
+    /// [`CliError::Usage`] for a bad or reserved name.
+    pub fn capture(
+        args: &CaptureArgs,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let name = ref_name(&args.name)?;
+        if name.as_str().eq_ignore_ascii_case(BASELINE) {
+            return Err(CliError::Usage(RESERVED.into()));
+        }
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, args.store.as_deref())?;
+        let target = paths.target(args.target.as_deref())?;
+        let captured = capture_live(&target)?;
+        let hash = captured.profile.hash();
+        let mut report = String::new();
+        for dropped in &captured.dropped {
+            let _ = writeln!(
+                report,
+                "dropped {}: {}",
+                dropped.item,
+                dropped.reason.message()
+            );
+        }
+        if args.dry_run {
+            let _ = writeln!(report, "would capture {} {hash}", name.as_str());
+            out.write_all(report.as_bytes())?;
+            return Ok(());
+        }
+        let store = Store::open(&root).map_err(store_error)?;
+        let lock = store.lock().map_err(store_error)?;
+        let mut refs = store.read_refs().map_err(store_error)?;
+        if refs.get(&name).is_some() {
+            return Err(CliError::Conflict(NAME_TAKEN));
+        }
+        store.put(&lock, &captured.profile).map_err(store_error)?;
+        let label = name.as_str().to_owned();
+        refs.insert(
+            name,
+            RefEntry {
+                hash,
+                origin: "local".into(),
+                provenance: "capture".into(),
+            },
+        );
+        store.write_refs(&lock, &refs).map_err(store_error)?;
+        let _ = writeln!(report, "captured {label} {hash}");
+        out.write_all(report.as_bytes())?;
+        Ok(())
+    }
+
+    fn one_line(text: &str) -> String {
+        sanitise_text(
+            &fleet_core::Redactor::new(None::<String>),
+            text,
+            Cap::Bytes(LABEL_BYTES),
+        )
+        .text
+    }
+
+    #[derive(Serialize)]
+    struct LocalRow<'a> {
+        name: &'a str,
+        hash: String,
+        origin: String,
+        provenance: String,
+        active: bool,
+    }
+
+    /// `fleet profile local`: list refs, `*` on the one active on the Target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Content`] when the store or the active pointer fails verification.
+    pub fn local(
+        target: Option<&Path>,
+        store: Option<&Path>,
+        json: bool,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let refs = opened.read_refs().map_err(store_error)?;
+        let active = match paths.target(target) {
+            Ok(target) => read_active(&active_path(root.path(), &target))?,
+            Err(_) => None,
+        };
+        let rows: Vec<LocalRow<'_>> = refs
+            .iter()
+            .map(|(name, entry)| LocalRow {
+                name: name.as_str(),
+                hash: entry.hash.to_string(),
+                origin: one_line(&entry.origin),
+                provenance: one_line(&entry.provenance),
+                active: active
+                    .as_ref()
+                    .is_some_and(|(n, h)| n == name && *h == entry.hash),
+            })
+            .collect();
+        let mut text = String::new();
+        if json {
+            text = serde_json::to_string_pretty(&rows).map_err(|_| CliError::Content(INVALID))?;
+            text.push('\n');
+        } else {
+            for row in &rows {
+                let _ = writeln!(
+                    text,
+                    "{} {} {} {} {}",
+                    if row.active { '*' } else { ' ' },
+                    row.name,
+                    row.hash.get(..HASH_PREFIX).unwrap_or(&row.hash),
+                    row.origin,
+                    row.provenance
+                );
+            }
+        }
+        out.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    fn view(profile: &Profile) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Ok(Value::Object(map)) = serde_json::from_slice(&profile.canonical_json()) else {
+            return out;
+        };
+        let text = |v: &Value| match v {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+        let files = |v: &Value| -> Vec<(String, String)> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| Some((f.get("path")?.as_str()?.to_owned(), text(f.get("text")?))))
+                .collect()
+        };
+        for (key, value) in &map {
+            match key.as_str() {
+                "claude_md" => {
+                    out.insert(CLAUDE_MD.to_owned(), text(value));
+                }
+                "context_files" => {
+                    for (path, body) in files(value) {
+                        out.insert(format!("{CTX_DIR}/{path}"), body);
+                    }
+                }
+                "skills" => {
+                    for skill in value.as_array().into_iter().flatten() {
+                        let name = skill
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        for (path, body) in files(skill.get("files").unwrap_or(&Value::Null)) {
+                            out.insert(format!("{SKILLS_DIR}/{name}/{path}"), body);
+                        }
+                    }
+                }
+                "settings" => {
+                    for (inner, v) in value.as_object().into_iter().flatten() {
+                        out.insert(format!("settings.{inner}"), text(v));
+                    }
+                }
+                _ => {
+                    out.insert(key.clone(), text(value));
+                }
+            }
+        }
+        out
+    }
+
+    fn line_diff(left: &str, right: &str, out: &mut String) {
+        let a: Vec<&str> = left.lines().collect();
+        let b: Vec<&str> = right.lines().collect();
+        let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let room = a.len().min(b.len()) - pre;
+        let suf = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take(room)
+            .take_while(|(x, y)| x == y)
+            .count();
+        for line in a.iter().take(pre).skip(pre.saturating_sub(CONTEXT_LINES)) {
+            let _ = writeln!(out, " {line}");
+        }
+        for line in a.iter().skip(pre).take(a.len() - pre - suf) {
+            let _ = writeln!(out, "-{line}");
+        }
+        for line in b.iter().skip(pre).take(b.len() - pre - suf) {
+            let _ = writeln!(out, "+{line}");
+        }
+        for line in a.iter().skip(a.len() - suf).take(CONTEXT_LINES) {
+            let _ = writeln!(out, " {line}");
+        }
+    }
+
+    fn render_diff(left: (&str, &Profile), right: (&str, &Profile)) -> String {
+        let scanner = secret_scanner();
+        let clean = |t: &str| sanitise_lines(&scanner, t, Cap::Bytes(usize::MAX)).text;
+        let (lv, rv) = (view(left.1), view(right.1));
+        let keys: BTreeSet<&String> = lv.keys().chain(rv.keys()).collect();
+        let mut out = String::new();
+        for key in keys {
+            let (l, r) = (lv.get(key), rv.get(key));
+            if l == r {
+                continue;
+            }
+            let key = one_line(key);
+            let side = |label: &str, present: bool| {
+                if present {
+                    format!("{label}/{key}")
+                } else {
+                    "/dev/null".to_owned()
+                }
+            };
+            let _ = writeln!(out, "--- {}", side(left.0, l.is_some()));
+            let _ = writeln!(out, "+++ {}", side(right.0, r.is_some()));
+            line_diff(
+                &clean(l.map_or("", String::as_str)),
+                &clean(r.map_or("", String::as_str)),
+                &mut out,
+            );
+        }
+        out
+    }
+
+    fn load(store: &Store, refs: &Refs, raw: &str) -> Result<(String, Profile), CliError> {
+        let name = ref_name(raw)?;
+        let entry = refs.get(&name).ok_or(CliError::Refused(UNKNOWN_REF))?;
+        let profile = store.get(&entry.hash).map_err(store_error)?;
+        Ok((name.as_str().to_owned(), profile))
+    }
+
+    /// Arguments of `fleet profile diff`.
+    #[derive(Debug)]
+    pub struct DiffArgs {
+        /// The left ref; the active ref when absent.
+        pub a: Option<String>,
+        /// The right ref; the live Target when absent.
+        pub b: Option<String>,
+        /// The Target directory, `~/.claude` when absent.
+        pub target: Option<PathBuf>,
+        /// The store root flag.
+        pub store: Option<PathBuf>,
+    }
+
+    /// `fleet profile diff`: two refs, a ref and the live Target, or the active ref and the
+    /// live Target. Text is sanitised before printing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Refused`] for an unknown name or no active ref, and the capture
+    /// refusals when the live Target is read.
+    pub fn diff(args: &DiffArgs, env: &LocalEnv, out: &mut impl Write) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, args.store.as_deref())?;
+        let store = Store::open(&root).map_err(store_error)?;
+        let refs = store.read_refs().map_err(store_error)?;
+        let live = || -> Result<(String, Profile), CliError> {
+            let target = paths.target(args.target.as_deref())?;
+            Ok(("live".to_owned(), capture_live(&target)?.profile))
+        };
+        let (left, right) = match (&args.a, &args.b) {
+            (Some(a), Some(b)) => (load(&store, &refs, a)?, load(&store, &refs, b)?),
+            (Some(a), None) => (load(&store, &refs, a)?, live()?),
+            (None, _) => {
+                let target = paths.target(args.target.as_deref())?;
+                let (name, hash) = read_active(&active_path(root.path(), &target))?
+                    .ok_or(CliError::Refused(NO_ACTIVE))?;
+                let profile = store.get(&hash).map_err(store_error)?;
+                ((name.as_str().to_owned(), profile), live()?)
+            }
+        };
+        let text = render_diff((&left.0, &left.1), (&right.0, &right.1));
+        out.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    /// `fleet profile rm`: remove a ref. The active ref and a Baseline need `force`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Conflict`] for the active ref or a Baseline without `force` or a
+    /// held lock, and [`CliError::Refused`] for an unknown name.
+    pub fn rm(
+        name: &str,
+        store: Option<&Path>,
+        force: bool,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let name = ref_name(name)?;
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let lock = opened.lock().map_err(store_error)?;
+        let refs = opened.read_refs().map_err(store_error)?;
+        let entry = refs.get(&name).ok_or(CliError::Refused(UNKNOWN_REF))?;
+        if !force {
+            if is_baseline(&name, entry) {
+                return Err(CliError::Conflict(BASELINE_REF));
+            }
+            if active_anywhere(root.path(), &name, &entry.hash)? {
+                return Err(CliError::Conflict(ACTIVE_REF));
+            }
+        }
+        let mut kept = Refs::default();
+        for (n, e) in refs.iter().filter(|(n, _)| **n != name) {
+            kept.insert(n.clone(), e.clone());
+        }
+        opened.write_refs(&lock, &kept).map_err(store_error)?;
+        writeln!(out, "removed {}", name.as_str())?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use fleet_core::profile::local_path::LocalPathRefusal;
+
+        #[test]
+        fn a_relative_target_resolves_against_the_injected_cwd() {
+            let home = tempfile::tempdir().unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            std::fs::create_dir(cwd.path().join("t")).unwrap();
+            let env = LocalEnv {
+                home: Some(home.path().to_str().unwrap().to_owned()),
+                cwd: Some(cwd.path().to_path_buf()),
+                ..LocalEnv::default()
+            };
+            let target = Paths::new(&env)
+                .unwrap()
+                .target(Some(Path::new("t")))
+                .unwrap();
+            assert_eq!(target, std::fs::canonicalize(cwd.path().join("t")).unwrap());
+        }
+
+        fn shown(e: &CliError) -> (u8, String) {
+            (e.exit_code(), e.to_string())
+        }
+
+        #[test]
+        fn a_capture_path_collision_is_refused_content() {
+            let e = capture_refusal(CaptureError::Path(LocalPathRefusal::CaseCollision));
+            assert_eq!(shown(&e), (5, HOSTILE_PATH.to_owned()));
+        }
+
+        #[test]
+        fn a_kind_mismatch_is_reported_as_invalid() {
+            let e = capture_refusal(CaptureError::KindMismatch);
+            assert_eq!(shown(&e), (5, INVALID.to_owned()));
+        }
+
+        #[test]
+        fn a_store_object_failing_its_hash_is_refused_content() {
+            for e in [
+                StoreError::Tampered,
+                StoreError::NotRegularFile,
+                StoreError::MissingObject,
+                StoreError::InvalidRefs,
+            ] {
+                assert_eq!(shown(&store_error(e)), (5, TAMPERED.to_owned()));
+            }
+            assert_eq!(
+                shown(&store_error(StoreError::TooLarge)),
+                (5, CAP.to_owned())
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_non_utf8_file_name_is_refused_content() {
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(dir) = tempfile::tempdir() else {
+                panic!("tempdir");
+            };
+            let name = std::ffi::OsStr::from_bytes(b"fleet-ctx/\xff.md");
+            let _ = std::fs::create_dir(dir.path().join("fleet-ctx"));
+            let _ = std::fs::write(dir.path().join(name), b"x");
+            let e = read_target(dir.path()).err();
+            assert_eq!(e.as_ref().map(shown), Some((5, HOSTILE_PATH.to_owned())));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,7 @@ pub mod work;
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -350,6 +351,56 @@ pub enum ProfileAction {
         #[arg(long)]
         file: String,
     },
+    /// Capture a Claude Code config directory into a new local profile. Prints dropped items.
+    Capture {
+        /// Local profile name: 1 to 64 of letters, digits, `.`, `_` and `-`.
+        name: String,
+        /// Target directory; `~/.claude` when absent. A relative path is resolved once.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print dropped items and the hash without storing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List local profiles with `*` on the one active on the target.
+    Local {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff two local profiles, one against the live target, or the active one against it.
+    Diff {
+        /// Left local profile; the active one when absent.
+        a: Option<String>,
+        /// Right local profile; the live target when absent.
+        b: Option<String>,
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Remove a local profile. The active one and a baseline need `--force`.
+    Rm {
+        /// Local profile name.
+        name: String,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Remove even the active profile or a baseline.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// A column `fleet stats` groups its rows by.
@@ -392,6 +443,12 @@ pub enum CliError {
     Credential(CredentialNotice),
     /// A command was refused with fixed text that is not a credential notice.
     Refused(&'static str),
+    /// A local conflict with fixed text: a held store lock, an existing name, the active ref
+    /// or a Baseline.
+    Conflict(&'static str),
+    /// Refused content with fixed text: a secret, a cap, a symlink, a hostile path or a failed
+    /// verification.
+    Content(&'static str),
     /// `edit apply` refused or failed. The message is fixed text and scrubbed git output.
     Apply(String),
     /// The server issued a per-Box token and writing it to the output failed. The token is lost,
@@ -415,11 +472,13 @@ impl CliError {
     }
 
     /// Process exit code: 2 for usage and configuration errors, 3 for a job with no timing
-    /// report, 1 for everything else.
+    /// report, 4 for a local conflict, 5 for refused content, 1 for everything else.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(_) | Self::Usage(_) => 2,
             Self::NoTimingReport => 3,
+            Self::Conflict(_) => 4,
+            Self::Content(_) => 5,
             Self::Connect(_)
             | Self::Rpc(_)
             | Self::Io(_)
@@ -619,7 +678,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Config(e) => write!(f, "{e}"),
             Self::Usage(m) | Self::Apply(m) => write!(f, "{m}"),
-            Self::Refused(m) => f.write_str(m),
+            Self::Refused(m) | Self::Conflict(m) | Self::Content(m) => f.write_str(m),
             Self::Connect(m) => write!(f, "cannot connect: {m}"),
             Self::Rpc(s) => write!(
                 f,
@@ -1144,14 +1203,56 @@ async fn run_family(
     retro::execute(call, &mut session.retro, &session.scrub, out).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per profile verb; each arm only routes to its module"
+)]
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
+    local: &profile::local::LocalEnv,
     timeouts: bool,
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     match action {
+        ProfileAction::Capture {
+            name,
+            target,
+            store,
+            dry_run,
+        } => {
+            let args = profile::local::CaptureArgs {
+                name,
+                target,
+                store,
+                dry_run,
+            };
+            profile::local::capture(&args, local, out)
+        }
+        ProfileAction::Local {
+            target,
+            store,
+            json,
+        } => profile::local::local(target.as_deref(), store.as_deref(), json, local, out),
+        ProfileAction::Diff {
+            a,
+            b,
+            target,
+            store,
+        } => profile::local::diff(
+            &profile::local::DiffArgs {
+                a,
+                b,
+                target,
+                store,
+            },
+            local,
+            out,
+        ),
+        ProfileAction::Rm { name, store, force } => {
+            profile::local::rm(&name, store.as_deref(), force, local, out)
+        }
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;
@@ -1318,8 +1419,14 @@ pub async fn run_with_tty(
         insecure,
         command,
     } = cli;
+    let local = profile::local::LocalEnv::from_lookup(&lookup);
     let env = resolve(server, insecure, lookup);
-    Box::pin(dispatch(command, &env, timeouts, color, tty, stdin, out))
+    let flags = Flags {
+        timeouts,
+        color,
+        tty,
+    };
+    Box::pin(dispatch(command, &env, &local, flags, stdin, out))
         .await
         .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
 }
@@ -1336,6 +1443,13 @@ async fn run_logs(
     logs::logs(&session.jobs, &session.scrub, id, follow, view, out).await
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Flags {
+    timeouts: bool,
+    color: bool,
+    tty: bool,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per command; each arm only routes to its module"
@@ -1343,12 +1457,16 @@ async fn run_logs(
 async fn dispatch(
     command: Command,
     env: &Resolution,
-    timeouts: bool,
-    color: bool,
-    tty: bool,
+    local: &profile::local::LocalEnv,
+    flags: Flags,
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let Flags {
+        timeouts,
+        color,
+        tty,
+    } = flags;
     match command {
         Command::List => {
             let mut session = session(env, timeouts).await?;
@@ -1440,7 +1558,7 @@ async fn dispatch(
             run_batch(action, env, timeouts, stdin, out).await?;
         }
         Command::Profile { action } => {
-            Box::pin(run_profile(action, env, timeouts, stdin, out)).await?;
+            Box::pin(run_profile(action, env, local, timeouts, stdin, out)).await?;
         }
         Command::Credential { action } => run_credential(action, env, timeouts, stdin, out).await?,
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
