@@ -65,6 +65,8 @@ spec:
               value: fleet.example.com
             - name: FLEET_WEB_ORIGIN
               value: https://fleet.example.com
+            - name: FLEET_WEB_EXTRA_ORIGINS
+              value: https://poc.example.com,https://poc-kit.example.com
             - name: FLEET_MASTER_KEY_FILE
               value: /etc/fleet/master-key/keyring
             - name: FLEET_BOOTSTRAP_PASSWORD

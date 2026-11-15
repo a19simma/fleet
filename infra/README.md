@@ -1,15 +1,15 @@
 # infra
 
-Kubernetes manifests for fleet-server and fleet-ui. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
+Kubernetes manifests for fleet-server. fleet-ui is not deployed: `deployment-ui.yaml` and `service-ui.yaml` stay in this directory for later, and `kustomization.yaml` does not list them. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
 
 ## Contents
 
 - `deployment.yaml`: the fleet-server Deployment in namespace `fleet-server`.
 - `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session, called only by fleet-ui) and the health port (7072).
-- `deployment-ui.yaml`: the fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
-- `service-ui.yaml`: a ClusterIP Service `fleet-ui` on port 3000, named `http`.
-- `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`; ports 7070 and 7072 stay open. On fleet-ui, port 3000 stays open. See NetworkPolicy below.
-- `kustomization.yaml`: lists the manifests and pins the images `harbor.simonmalm.com/fleet/fleet-server` and `harbor.simonmalm.com/fleet/fleet-ui` to tag `0.5.0-rc.1`. That tag is a baseline floor: fleet-ui needs the internal listener on 7071, which no 0.4.x fleet-server has. Every release tag runs both image job families with one version, and no image publishes unless every build passes.
+- `deployment-ui.yaml`: not deployed, kept for later. The fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
+- `service-ui.yaml`: not deployed, kept for later. A ClusterIP Service `fleet-ui` on port 3000, named `http`.
+- `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`; ports 7070 and 7072 stay open. On fleet-ui, port 3000 stays open. With fleet-ui not deployed, no pod in this directory matches `app: fleet-ui`. See NetworkPolicy below.
+- `kustomization.yaml`: lists the deployed manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag `0.5.0-rc.1`. That tag is a baseline floor. It lists neither the fleet-ui manifests nor the fleet-ui image.
 - `master-key-generator.yaml` and `master-key-externalsecret.yaml`: an external-secrets Password generator and an ExternalSecret that create Secret `fleet-master-key` once. See Master key. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` do the same for the bootstrap password. See Bootstrap password.
 - `check-master-key-kind.sh`: creates a uniquely named kind cluster, installs external-secrets, applies both objects, and proves a restricted pod reads the key ring file, the mount is read-only, and the key survives a forced sync, a controller restart and an ExternalSecret recreate. It deletes only its own cluster. Needs `kind`, `kubectl`, `helm` and network access.
 - `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, NetworkPolicy, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
@@ -34,6 +34,7 @@ The operator owns everything this directory leaves out.
 - A Gateway named `fleet` in namespace `fleet-server` with an HTTPS listener named `https` and its certificate exist.
 - This repo ships no routes. The operator owns the HTTPRoute and the GRPCRoute, in its own repo under the Argo project `routes`, along with the Gateway, the host and TLS.
 - The operator patches `FLEET_WEB_RP_ID` (the bare host) and `FLEET_WEB_ORIGIN` (`https://` plus the host) on the Deployment so both match the route host. The Deployment keeps the placeholders `fleet.example.com` and `https://fleet.example.com`. The web UI needs both set.
+- The operator patches `FLEET_WEB_EXTRA_ORIGINS` the same way: a comma separated list of extra `https://` origins trusted on the passkey routes, one per PoC host. The Deployment keeps the placeholders `https://poc.example.com,https://poc-kit.example.com`.
 - Both routes share one host and one listener. The Gateway API spec says an implementation MAY reject one of them (the oldest wins). Cilium behaviour is unverified here. The operator checks the `Accepted` status of each route.
 - The gateway must redirect HTTP to HTTPS. Browsers honour `Strict-Transport-Security` only when it arrives over HTTPS, so the header does not protect a first plain HTTP request.
 - Header and idle timeouts for the shared HTTP/1.1 and h2c port are not route fields. The operator sets them in the gateway implementation's policy, for example a client traffic policy with a client request header timeout and an idle timeout, and keeps them short enough to bound slow clients.
@@ -65,7 +66,7 @@ The operator must enable etcd encryption at rest. Without it the Secret sits in 
 
 ## Server variables
 
-The Deployment sets `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN`, `FLEET_DATABASE_URL`, `FLEET_TOKEN`, `FLEET_CLIENT_TOKEN`, `FLEET_WEB_RP_ID`, `FLEET_WEB_ORIGIN`, `FLEET_MASTER_KEY_FILE`, `FLEET_BOOTSTRAP_PASSWORD` (optional, see [Bootstrap password](#bootstrap-password)), `FLEET_TRUSTED_PROXY_HOPS` and `FLEET_UPDATE_REPO`. Its only volume is the master key. `FLEET_UPDATE_REPO` is a plain env value, not a Secret, because the repository slug is public. The other fleet-server variables below are not set by default:
+The Deployment sets `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN`, `FLEET_DATABASE_URL`, `FLEET_TOKEN`, `FLEET_CLIENT_TOKEN`, `FLEET_WEB_RP_ID`, `FLEET_WEB_ORIGIN`, `FLEET_WEB_EXTRA_ORIGINS`, `FLEET_MASTER_KEY_FILE`, `FLEET_BOOTSTRAP_PASSWORD` (optional, see [Bootstrap password](#bootstrap-password)), `FLEET_TRUSTED_PROXY_HOPS` and `FLEET_UPDATE_REPO`. Its only volume is the master key. `FLEET_UPDATE_REPO` is a plain env value, not a Secret, because the repository slug is public. The other fleet-server variables below are not set by default:
 
 | Variable | Meaning |
 | --- | --- |
@@ -107,6 +108,8 @@ The ADR-0048 server switch for Profile `tools` is removed. The server stops star
 
 ## fleet-ui
 
+fleet-ui is not deployed. Its manifests stay here for later and the kustomization does not list them. When it returns, the notes below apply.
+
 The environment is in [deployment-ui.yaml](deployment-ui.yaml) and the [Deploy contract](../docs/design/ui-rewrite.md#deploy-contract). The operator patches one value:
 
 | Variable | Dev value |
@@ -121,14 +124,14 @@ The root filesystem is read-only. An `emptyDir` at `/tmp` gives Node a writable 
 
 ## NetworkPolicy
 
-`networkpolicy.yaml` limits port 7071 on fleet-server to pods labelled `app: fleet-ui`. Operator items:
+`networkpolicy.yaml` limits port 7071 on fleet-server to pods labelled `app: fleet-ui`. With fleet-ui not deployed, nothing in this directory reaches 7071; any other client needs its own policy in the operator's repo. Operator items:
 
 - The cluster CNI must enforce NetworkPolicy. Without enforcement the policy is a no-op and any pod in the cluster reaches 7071.
 - fleet-ui port 3000 admits ingress from anywhere, because this repo does not know the gateway's namespace. The operator narrows it to the gateway namespace in its own repo.
 
 ## Image tag
 
-The Argo CD Image Updater with the `argocd` write-back method overrides the kustomize image tag on the Application. It needs no git write access. The `newTag` in `kustomization.yaml` is the lowest version a fresh sync uses. Track `fleet-ui` with the same tag constraint as `fleet-server`.
+The Argo CD Image Updater with the `argocd` write-back method overrides the kustomize image tag on the Application. It needs no git write access. The `newTag` in `kustomization.yaml` is the lowest version a fresh sync uses.
 
 ## Trust model
 

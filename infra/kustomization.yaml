@@ -3,8 +3,6 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
-  - deployment-ui.yaml
-  - service-ui.yaml
   - networkpolicy.yaml
   - master-key-generator.yaml
   - master-key-externalsecret.yaml
@@ -12,6 +10,4 @@ resources:
   - bootstrap-password-externalsecret.yaml
 images:
   - name: harbor.simonmalm.com/fleet/fleet-server
-    newTag: 0.5.0-rc.1
-  - name: harbor.simonmalm.com/fleet/fleet-ui
     newTag: 0.5.0-rc.1
