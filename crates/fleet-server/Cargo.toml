@@ -48,6 +48,8 @@ url = "2.5.8"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
+proc-macro2 = "1"
+syn = { version = "2.0.119", features = ["full", "visit"] }
 
 [lints]
 workspace = true

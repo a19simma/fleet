@@ -15,7 +15,7 @@ use topcoat::{
     context::{Cx, app_context},
     router::{
         Body, BodyLimit, HeaderMap, HeaderValue, IntoPath, Layer, LayerFuture, Next, OriginLayer,
-        OriginPolicy, Path, PathBuf, Router, RouterBuilderDiscoverExt,
+        OriginPolicy, Path, PathBuf, PathSegment, Router, RouterBuilder, RouterBuilderDiscoverExt,
         content::{Form, Json},
         error::{bad_request, forbidden, internal_server_error, not_found, see_other},
         header, page,
@@ -62,11 +62,54 @@ pub(super) const WELL_KNOWN_WEBAUTHN: &str = "/.well-known/webauthn";
 /// `no-store`.
 pub(super) const WELL_KNOWN_CACHE_CONTROL: &str = "public, max-age=300";
 
-/// Route prefixes whose posts also trust the extra origins: the passkey ceremonies and
+/// The routes whose posts also trust the extra origins: the passkey ceremonies and
 /// `/logout`. Every other route trusts the primary origin only.
-const EXTRA_ORIGIN_ROUTES: [&str; 2] = ["/passkey", "/logout"];
+pub const EXTRA_ORIGIN_SCOPES: [ExtraOriginScope; 2] = [
+    ExtraOriginScope::Below("/passkey"),
+    ExtraOriginScope::Exact("/logout"),
+];
 
-const EXTRA_ORIGIN_EXEMPT: [&str; 2] = ["/passkey/{*rest}", "/logout"];
+/// A route scope that trusts the extra origins.
+///
+/// The router-wide [`OriginPolicy`] exemption and the [`ScopedOrigins`] layer that replaces
+/// it both come from one value, so an exemption cannot exist without its check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraOriginScope {
+    /// Every route below the prefix, such as `/passkey/login/start` below `/passkey`.
+    Below(&'static str),
+    /// The one route at the path.
+    Exact(&'static str),
+}
+
+impl ExtraOriginScope {
+    /// The path the router-wide policy exempts.
+    fn exempt_path(self) -> PathBuf {
+        match self {
+            Self::Below(prefix) => {
+                let mut path = prefix.into_path().into_owned();
+                path += PathSegment::CatchAll("rest");
+                path
+            }
+            Self::Exact(path) => path.into_path().into_owned(),
+        }
+    }
+
+    /// Whether the router-wide policy exempts the request path `path`.
+    #[must_use]
+    pub fn covers(self, path: &str) -> bool {
+        self.exempt_path().matches(path)
+    }
+
+    fn layer(self, check: OriginLayer) -> ScopedOrigins {
+        let path = match self {
+            Self::Below(path) | Self::Exact(path) => path,
+        };
+        ScopedOrigins {
+            path: path.into_path().into_owned(),
+            check,
+        }
+    }
+}
 
 const CSRF_HEADER: &str = "x-csrf-token";
 const SESSION_ID_LEN: usize = 64;
@@ -572,7 +615,7 @@ impl Layer for ScopedOrigins {
 }
 
 /// Builds the router. Browser posts trust the primary origin of `auth` everywhere; the extra
-/// origins of `auth` are trusted only on [`EXTRA_ORIGIN_ROUTES`], which the router-wide
+/// origins of `auth` are trusted only on [`EXTRA_ORIGIN_SCOPES`], which the router-wide
 /// policy exempts and a [`ScopedOrigins`] layer checks instead. Without `auth` no origin is
 /// trusted.
 fn builder(
@@ -588,21 +631,23 @@ fn builder(
         .flat_map(|auth| auth.extra_origins().iter().cloned())
         .collect();
     let (store, tokens) = console.unzip();
-    let [passkey_routes, logout_route] = EXTRA_ORIGIN_ROUTES.map(|path| ScopedOrigins {
-        path: path.into_path().into_owned(),
-        check: OriginLayer::new(
+    let scoped = EXTRA_ORIGIN_SCOPES.map(|scope| {
+        let check = OriginLayer::new(
             OriginPolicy::new().trust_origins(primary.iter().chain(&extra).cloned()),
-        ),
+        );
+        (scope.exempt_path(), scope.layer(check))
     });
-    Router::builder()
-        .discover()
-        .origin_policy(
-            OriginPolicy::new()
-                .trust_origins(primary)
-                .exempt_paths(EXTRA_ORIGIN_EXEMPT),
+    let (exempt, layers): (Vec<PathBuf>, Vec<ScopedOrigins>) = scoped.into_iter().unzip();
+    layers
+        .into_iter()
+        .fold(
+            Router::builder().discover().origin_policy(
+                OriginPolicy::new()
+                    .trust_origins(primary)
+                    .exempt_paths(exempt),
+            ),
+            RouterBuilder::layer,
         )
-        .layer(passkey_routes)
-        .layer(logout_route)
         .layer(BodyLimit::max(MAX_BODY_BYTES))
         .app_context(AuthSlot(auth))
         .app_context(CredentialSlot(credentials))
