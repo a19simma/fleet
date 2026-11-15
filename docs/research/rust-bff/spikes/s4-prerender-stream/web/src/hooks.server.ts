@@ -4,6 +4,8 @@ import { NEEDS_JS_PAGE } from '#lib/messages.js';
 
 const FALLBACK_PATH = '/[fallback]';
 const SHELL = '<div id="shell">';
+const HEAD_END = '</head>';
+const TITLE = '<title>Fleet</title>';
 
 const NOTICE =
 	'<main id="needs-js" class="p-4 lg:p-6">' +
@@ -12,9 +14,9 @@ const NOTICE =
 	`<span class="min-w-0"><span class="sr-only">Warning:</span>${NEEDS_JS_PAGE}</span>` +
 	'</div></main>';
 
-/** Puts the static needs-JS notice before the shell in the `200.html` fallback; other pages pass through. */
+/** Gives the `200.html` fallback a fixed title and puts the static needs-JS notice before its shell; other pages pass through. */
 export const handle: Handle = ({ event, resolve }) =>
 	resolve(event, {
 		transformPageChunk: ({ html }) =>
-			event.url.pathname === FALLBACK_PATH ? html.replace(SHELL, NOTICE + SHELL) : html
+			event.url.pathname === FALLBACK_PATH ? html.replace(HEAD_END, TITLE + HEAD_END).replace(SHELL, NOTICE + SHELL) : html
 	});

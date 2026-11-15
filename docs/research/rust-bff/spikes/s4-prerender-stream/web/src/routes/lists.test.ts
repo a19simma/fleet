@@ -9,6 +9,12 @@ const JOBS = '(app)/jobs/+page.svelte';
 const LOGIN = 'login/+page.svelte';
 
 describe('login, boxes and jobs routes', () => {
+	test('boxes_needs_me_sr_label_is_followed_by_a_space', () => {
+		const src = read(BOXES);
+		expect(src).toContain('<span class="sr-only">Warning:</span> {d.needsMe}');
+		expect(src).not.toContain('<span class="sr-only">Warning: </span>');
+	});
+
 	test('login_page_loads_passkey_script_with_its_hooks', () => {
 		const src = read(LOGIN);
 		for (const part of [

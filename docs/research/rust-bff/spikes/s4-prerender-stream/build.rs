@@ -9,4 +9,5 @@ fn main() {
         .compile_protos(&["proto/fleet/v1/fleet.proto"], &["proto/"])
         .expect("compile fleet proto");
     println!("cargo:rerun-if-changed=proto");
+    println!("cargo:rerun-if-changed=web/build");
 }

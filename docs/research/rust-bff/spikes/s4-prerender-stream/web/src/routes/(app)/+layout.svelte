@@ -4,7 +4,8 @@ Signed-in shell: the kit sidebar with the Run, Setup and Access groups, filled
 from `GET /api/session` after mount. Pages read the session through
 `SESSION_CONTEXT`. Signed out goes to `/login?next=`; a
 failed session read shows the fixed error copy. Before hydration a NeedsJs
-notice says the data needs JavaScript.
+notice says the data needs JavaScript, and `main` is marked busy only from mount
+until the session read settles.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -23,6 +24,7 @@ notice says the data needs JavaScript.
 
 	let { children }: Props = $props();
 	let result: SessionResult | undefined = $state();
+	let mounted = $state(false);
 
 	const session = $derived(result?.kind === 'signed-in' ? result.session : undefined);
 	const groups = $derived(navGroups(session?.user.isAdmin === true));
@@ -30,6 +32,7 @@ notice says the data needs JavaScript.
 	setContext(SESSION_CONTEXT, () => session);
 
 	onMount(() => {
+		mounted = true;
 		const ctl = new AbortController();
 		void loadSession(fetch, location.pathname + location.search, ctl.signal).then((r) => {
 			if (r.kind === 'aborted') return;
@@ -46,7 +49,7 @@ notice says the data needs JavaScript.
 	userName={session?.user.name ?? ''}
 	signOutAction="/logout"
 	csrf={session?.csrf}
-	busy={result === undefined}
+	busy={mounted && result === undefined}
 >
 	<div class="flex flex-col gap-4">
 		<NeedsJs message={NEEDS_JS_PAGE} />

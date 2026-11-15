@@ -55,7 +55,7 @@ mount. The prerendered shell holds the header only, never rows.
 		<p id="needs-me" role="status" class="mb-4 flex items-baseline gap-2 rounded-field border border-s-[3px] border-neutral border-s-warning bg-sunken px-3 py-2">
 			<span class="shrink-0" aria-hidden="true">{statusInfo('needs-me').glyph}</span>
 			<span class="min-w-0"
-				><span class="sr-only">Warning: </span>{d.needsMe}
+				><span class="sr-only">Warning:</span> {d.needsMe}
 				{d.needsMe === 1 ? 'Box has' : 'Boxes have'} not reported a heartbeat.</span
 			>
 		</p>

@@ -99,7 +99,12 @@ describe('job routes', () => {
 
 	test('job_timing_cells_title_and_nowrap', () => {
 		const src = read(TIMING);
-		expect(src.match(/<td class="max-w-\d+ truncate font-mono text-meta" title=\{r\.command\}>\{r\.command\}<\/td>/gu)).toHaveLength(2);
+		expect(src.match(/<td class="max-w-\d+ truncate font-mono text-meta(?: sm:max-w-\d+)?" title=\{r\.command\}>\{r\.command\}<\/td>/gu)).toHaveLength(2);
 		expect(src).toContain('<td class="font-mono text-meta whitespace-nowrap">');
+	});
+
+	test('job_timing_tasks_command_narrows_below_sm', () => {
+		const src = read(TIMING);
+		expect(src).toContain('<td class="max-w-32 truncate font-mono text-meta sm:max-w-48" title={r.command}>{r.command}</td>');
 	});
 });

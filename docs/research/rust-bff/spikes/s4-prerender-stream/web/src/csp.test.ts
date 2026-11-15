@@ -96,6 +96,25 @@ describe('built shell', () => {
 		expect(html.indexOf('<div id="shell">')).toBeGreaterThan(at);
 	});
 
+	test('fallback_shell_has_fixed_title', () => {
+		const html = pages['200.html'] ?? '';
+		expect(count(html, '<title')).toBe(1);
+		expect(html).toContain('<title>Fleet</title>');
+	});
+
+	test('prerendered_pages_have_exactly_one_title', () => {
+		for (const [name, html] of Object.entries(pages)) expect(count(html, '<title'), name).toBe(1);
+	});
+
+	test('prerendered_main_app_is_not_busy', () => {
+		for (const name of ['jobs.html', 'boxes.html']) {
+			const html = pages[name] ?? '';
+			const at = html.indexOf('<main id="app"');
+			expect(at, name).toBeGreaterThan(-1);
+			expect(html.slice(at, html.indexOf('>', at)), name).not.toContain('aria-busy');
+		}
+	});
+
 	test('prerendered_pages_have_no_fallback_notice', () => {
 		const others = Object.entries(pages).filter(([name]) => name !== '200.html');
 		expect(others.length).toBeGreaterThan(0);

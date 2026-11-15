@@ -108,7 +108,7 @@ change and on unmount. Served by the `200.html` fallback.
 									{r.id}
 								{/if}
 							</td>
-							<td class="max-w-48 truncate font-mono text-meta" title={r.command}>{r.command}</td>
+							<td class="max-w-32 truncate font-mono text-meta sm:max-w-48" title={r.command}>{r.command}</td>
 							<td><StatusBadge status={r.status} /></td>
 						</tr>
 					{/snippet}
