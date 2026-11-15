@@ -13,6 +13,7 @@ pub mod logs;
 pub mod patch;
 mod pretty;
 pub mod profile;
+pub mod profile_apply;
 pub mod profile_store;
 pub mod repo;
 pub mod retro;

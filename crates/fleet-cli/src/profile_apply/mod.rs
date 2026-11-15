@@ -1,0 +1,632 @@
+//! Journaled apply engine behind `fleet profile use` and `fleet profile recover` (ADR-0075).
+//!
+//! A switch writes `journal.json` first, stages the new units in `<T>/.fleet-stage-<txn>/`,
+//! copies the old manifest, pointer and `settings.json` to `aside/<txn>/`, then per unit
+//! renames the old unit to `<T>/.fleet-aside-<txn>/` and the staged unit into place. It then
+//! writes `settings.json`, the Applied manifest and the active pointer, marks the journal
+//! committed and deletes the aside and stage directories. [`recover`] rolls a staged journal
+//! back and a committed one forward. Every path the engine moves or deletes in the Target comes
+//! from the plan or the journal through [`LocalPath`].
+
+mod fs;
+mod record;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fleet_core::profile::local_path::LocalPath;
+use fleet_core::profile::projection::{
+    self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, Owned, PlanError, PlanInput, Prior, SKILLS_DIR,
+    TargetKind, TargetSnapshot, Trust,
+};
+use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, ProfileHash};
+use fleet_proto::MAX_PROFILE_JSON_BYTES;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use fs::{Entry, Fs, RealFs};
+pub use record::Manifest;
+use record::{Journal, Phase, Txn, Unit, active_json, parse_strict};
+
+use crate::CliError;
+use crate::profile::local::{
+    CAP, HOSTILE_PATH, MANAGED_BLOCK, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF, target_id,
+};
+use crate::profile_store::{RefName, Store, StoreError, StoreLock};
+
+/// Exit 4: the journal is malformed or names a path the guard refuses; it is kept.
+pub const JOURNAL_INVALID: &str =
+    "refused: the switch journal is not valid and is kept for inspection";
+/// Exit 4: the Profile would replace an unowned file or skill directory with other content.
+pub const UNOWNED: &str = "refused: the target holds an unowned file the profile would replace";
+/// Exit 5: the Profile cannot be planned onto the Target.
+pub const PLAN: &str = "refused: the profile cannot be applied to the target";
+/// Exit 5: the Profile imports a file outside the Target without `--trust`.
+pub const NEEDS_TRUST: &str =
+    "refused: the profile imports a file outside the target: pass --trust";
+/// Exit 5: the Applied manifest is malformed.
+pub const STATE: &str = "refused: the applied manifest of the target is not valid";
+
+const TARGETS_DIR: &str = "targets";
+const MANIFEST_FILE: &str = "manifest.json";
+const ACTIVE_FILE: &str = "active";
+const JOURNAL_FILE: &str = "journal.json";
+const ASIDE_DIR: &str = "aside";
+const SETTINGS_FILE: &str = "settings.json";
+const STAGE_PREFIX: &str = ".fleet-stage-";
+const ASIDE_PREFIX: &str = ".fleet-aside-";
+const SETTINGS_TMP_PREFIX: &str = ".settings.json.fleet-";
+const TMP_SUFFIX: &str = ".tmp";
+const UNITS_DIR: &str = "units";
+const DISCARD_DIR: &str = "discard";
+const MAX_WALK_ENTRIES: usize = 1024;
+
+/// What a finished switch applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The hash of the applied Profile.
+    pub hash: ProfileHash,
+    /// `allow` rules held back for lack of `--trust`.
+    pub withheld_allow: Vec<String>,
+}
+
+/// What [`recover`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// No journal: no switch was interrupted.
+    Nothing,
+    /// A journal before the commit point: the Target holds the old Profile again.
+    RolledBack,
+    /// A committed journal: the cleanup finished.
+    RolledForward,
+}
+
+struct Paths {
+    target: PathBuf,
+    state: PathBuf,
+}
+
+impl Paths {
+    fn new(store: &Store, target: &Path) -> Self {
+        Self {
+            target: target.to_path_buf(),
+            state: store.root().join(TARGETS_DIR).join(target_id(target)),
+        }
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.state.join(JOURNAL_FILE)
+    }
+
+    fn manifest(&self) -> PathBuf {
+        self.state.join(MANIFEST_FILE)
+    }
+
+    fn active(&self) -> PathBuf {
+        self.state.join(ACTIVE_FILE)
+    }
+
+    fn store_aside(&self, txn: &Txn) -> PathBuf {
+        self.state.join(ASIDE_DIR).join(txn.as_str())
+    }
+
+    fn stage(&self, txn: &Txn) -> PathBuf {
+        self.target.join(format!("{STAGE_PREFIX}{}", txn.as_str()))
+    }
+
+    fn target_aside(&self, txn: &Txn) -> PathBuf {
+        self.target.join(format!("{ASIDE_PREFIX}{}", txn.as_str()))
+    }
+
+    fn settings_tmp(&self, txn: &Txn) -> PathBuf {
+        settings_tmp_in(&self.target, txn)
+    }
+}
+
+fn settings_tmp_in(dir: &Path, txn: &Txn) -> PathBuf {
+    dir.join(format!("{SETTINGS_TMP_PREFIX}{}", txn.as_str()))
+}
+
+fn under(root: &Path, path: &LocalPath) -> PathBuf {
+    path.as_str()
+        .split('/')
+        .fold(root.to_path_buf(), |acc, part| acc.join(part))
+}
+
+fn tmp_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(TMP_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+fn store_error(e: StoreError) -> CliError {
+    match e {
+        StoreError::Io(kind) => CliError::Io(kind.into()),
+        StoreError::TooLarge => CliError::Content(CAP),
+        _ => CliError::Content(TAMPERED),
+    }
+}
+
+fn plan_error(e: PlanError) -> CliError {
+    CliError::Content(match e {
+        PlanError::ImportNeedsTrust => NEEDS_TRUST,
+        PlanError::ManagedBlock => MANAGED_BLOCK,
+        PlanError::SettingsShape => SETTINGS,
+        PlanError::Path(_) => HOSTILE_PATH,
+        _ => PLAN,
+    })
+}
+
+fn new_txn() -> Result<Txn, CliError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let low = u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(0);
+    Txn::new(format!("{:x}{low:x}", std::process::id()))
+        .ok_or_else(|| CliError::Io(std::io::ErrorKind::InvalidData.into()))
+}
+
+fn write_atomic(fs: &impl Fs, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = tmp_of(path);
+    fs.write(&tmp, bytes)?;
+    fs.rename(&tmp, path)?;
+    path.parent().map_or(Ok(()), |dir| fs.sync_dir(dir))
+}
+
+fn read_file(fs: &impl Fs, path: &Path, cap: usize) -> Result<Vec<u8>, CliError> {
+    let bytes = fs.read(path, cap)?;
+    if bytes.len() > cap {
+        return Err(CliError::Content(CAP));
+    }
+    Ok(bytes)
+}
+
+fn ensure_parent(fs: &impl Fs, path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), |dir| fs.create_dir_all(dir))
+}
+
+fn remove_dir_if_present(fs: &impl Fs, path: &Path) -> std::io::Result<()> {
+    if fs.entry(path)? == Entry::Dir {
+        fs.remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn remove_file_if_present(fs: &impl Fs, path: &Path) -> std::io::Result<()> {
+    if fs.entry(path)? == Entry::File {
+        fs.remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Walk {
+    files: BTreeMap<String, Vec<u8>>,
+    entries: usize,
+    total: usize,
+}
+
+impl Walk {
+    fn visit(&mut self, fs: &impl Fs, root: &Path, rel: &str) -> Result<(), CliError> {
+        let path = rel
+            .split('/')
+            .fold(root.to_path_buf(), |acc, p| acc.join(p));
+        match fs.entry(&path)? {
+            Entry::Absent => Ok(()),
+            Entry::Symlink | Entry::Other => Err(CliError::Content(SYMLINK)),
+            Entry::Dir => {
+                let mut names = fs.list(&path, MAX_WALK_ENTRIES)?;
+                self.entries += names.len();
+                if self.entries > MAX_WALK_ENTRIES {
+                    return Err(CliError::Content(CAP));
+                }
+                names.sort();
+                for name in names {
+                    self.visit(fs, root, &format!("{rel}/{name}"))?;
+                }
+                Ok(())
+            }
+            Entry::File => {
+                let bytes = read_file(fs, &path, MAX_FILE_BYTES)?;
+                self.total += bytes.len();
+                if self.total > MAX_TOTAL_BYTES {
+                    return Err(CliError::Content(CAP));
+                }
+                self.files.insert(rel.to_owned(), bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn settings_bytes(fs: &impl Fs, target: &Path) -> Result<Option<Vec<u8>>, CliError> {
+    let link = target.join(SETTINGS_FILE);
+    match fs.entry(&link)? {
+        Entry::Absent => Ok(None),
+        Entry::File | Entry::Symlink => {
+            let resolved = fs.canonicalize(&link)?;
+            if fs.entry(&resolved)? != Entry::File {
+                return Err(CliError::Content(SETTINGS));
+            }
+            read_file(fs, &resolved, MAX_PROFILE_JSON_BYTES).map(Some)
+        }
+        Entry::Dir | Entry::Other => Err(CliError::Content(SETTINGS)),
+    }
+}
+
+fn read_target(fs: &impl Fs, target: &Path) -> Result<TargetSnapshot, CliError> {
+    let mut walk = Walk::default();
+    for area in [CLAUDE_MD, SKILLS_DIR, AGENTS_DIR, CTX_DIR] {
+        walk.visit(fs, target, area)?;
+    }
+    let settings = match settings_bytes(fs, target)? {
+        Some(bytes) => Some(parse_strict(&bytes).ok_or(CliError::Content(SETTINGS))?),
+        None => None,
+    };
+    Ok(TargetSnapshot {
+        files: walk.files,
+        settings,
+    })
+}
+
+fn read_manifest(fs: &impl Fs, paths: &Paths) -> Result<Option<Manifest>, CliError> {
+    let path = paths.manifest();
+    match fs.entry(&path)? {
+        Entry::Absent => Ok(None),
+        Entry::File => {
+            let bytes = read_file(fs, &path, MAX_PROFILE_JSON_BYTES)?;
+            Manifest::parse(&bytes)
+                .map(Some)
+                .ok_or(CliError::Content(STATE))
+        }
+        _ => Err(CliError::Content(STATE)),
+    }
+}
+
+/// Reads the Applied manifest of `target`, `None` before the first switch.
+///
+/// # Errors
+///
+/// Returns [`CliError::Content`] with [`STATE`] for a malformed manifest, or an I/O error.
+pub fn manifest(fs: &impl Fs, store: &Store, target: &Path) -> Result<Option<Manifest>, CliError> {
+    read_manifest(fs, &Paths::new(store, target))
+}
+
+fn render_settings(value: &Value) -> Result<Vec<u8>, CliError> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| CliError::Content(SETTINGS))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn write_settings(fs: &impl Fs, paths: &Paths, txn: &Txn, bytes: &[u8]) -> Result<(), CliError> {
+    let link = paths.target.join(SETTINGS_FILE);
+    let existing = fs.entry(&link)? != Entry::Absent;
+    let resolved = if existing {
+        fs.canonicalize(&link)?
+    } else {
+        link
+    };
+    let dir = resolved
+        .parent()
+        .ok_or(CliError::Content(SETTINGS))?
+        .to_path_buf();
+    let tmp = settings_tmp_in(&dir, txn);
+    let result = (|| {
+        fs.write(&tmp, bytes)?;
+        if existing {
+            fs.copy_mode(&resolved, &tmp)?;
+        }
+        fs.rename(&tmp, &resolved)?;
+        fs.sync_dir(&dir)
+    })();
+    if result.is_err() {
+        let _ = remove_file_if_present(fs, &tmp);
+    }
+    Ok(result?)
+}
+
+/// Applies the Local ref `name` to `target`, finishing an interrupted switch first.
+///
+/// `target` is the canonical Target path. The switch refuses an unowned unit with other
+/// content; the Baseline that would take it over is not captured here. On a failure the
+/// engine rolls the switch back before it returns; when that fails too, the journal stays and
+/// [`recover`] finishes the job. Once the switch commits it reports success, and a cleanup
+/// that fails after that point is left to [`recover`].
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] for an unowned collision or an invalid journal,
+/// [`CliError::Content`] for a refused plan, a store failure or a cap, and
+/// [`CliError::Refused`] for an unknown ref.
+pub fn switch(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+) -> Result<Applied, CliError> {
+    recover(fs, store, lock, target)?;
+    let paths = Paths::new(store, target);
+    let refs = store.read_refs().map_err(store_error)?;
+    let hash = refs.get(name).ok_or(CliError::Refused(UNKNOWN_REF))?.hash;
+    let profile = store.get(&hash).map_err(store_error)?;
+    let previous = read_manifest(fs, &paths)?;
+    let owned = previous
+        .as_ref()
+        .map_or_else(Owned::default, |m| m.owned.clone());
+    let snapshot = read_target(fs, target)?;
+    let plan = projection::apply_plan(&PlanInput {
+        kind: TargetKind::User,
+        profile: &profile,
+        target: &snapshot,
+        owned: &owned,
+        trust,
+        composed: None,
+        legacy: &[],
+    })
+    .map_err(plan_error)?;
+    if plan
+        .writes
+        .iter()
+        .any(|w| matches!(w.prior, Prior::Conflict | Prior::BaselineFirst))
+    {
+        return Err(CliError::Conflict(UNOWNED));
+    }
+    let journal = Journal {
+        txn: new_txn()?,
+        name: name.clone(),
+        from: previous.map(|m| m.hash),
+        to: hash,
+        phase: Phase::Staged,
+        units: units(fs, &paths, &plan)?,
+        settings_old: match plan.settings {
+            Some(_) => Some(fs.entry(&target.join(SETTINGS_FILE))? != Entry::Absent),
+            None => None,
+        },
+        manifest_old: fs.entry(&paths.manifest())? != Entry::Absent,
+        active_old: fs.entry(&paths.active())? != Entry::Absent,
+    };
+    let result = run(fs, &paths, &plan, journal);
+    if result.is_err() {
+        let _ = finish(fs, &paths);
+    }
+    result.map(|()| Applied {
+        hash,
+        withheld_allow: plan.withheld_allow,
+    })
+}
+
+fn units(fs: &impl Fs, paths: &Paths, plan: &projection::Plan) -> Result<Vec<Unit>, CliError> {
+    let removes = plan.removes.iter().map(|u| (u, false));
+    let writes = plan.writes.iter().map(|w| (&w.unit, true));
+    let mut out = Vec::new();
+    for (unit, new) in removes.chain(writes) {
+        let path = LocalPath::new(unit).map_err(|_| CliError::Content(HOSTILE_PATH))?;
+        let old = fs.entry(&under(&paths.target, &path))? != Entry::Absent;
+        if old || new {
+            out.push(Unit { path, old, new });
+        }
+    }
+    Ok(out)
+}
+
+fn copy_aside(fs: &impl Fs, from: &Path, to: &Path) -> Result<(), CliError> {
+    let bytes = read_file(fs, from, MAX_PROFILE_JSON_BYTES)?;
+    Ok(write_atomic(fs, to, &bytes)?)
+}
+
+fn run(
+    fs: &impl Fs,
+    paths: &Paths,
+    plan: &projection::Plan,
+    mut journal: Journal,
+) -> Result<(), CliError> {
+    let txn = journal.txn.clone();
+    fs.create_dir_all(&paths.state)?;
+    write_atomic(fs, &paths.journal(), &journal.to_json())?;
+
+    let stage = paths.stage(&txn);
+    for file in plan.writes.iter().flat_map(|w| &w.files) {
+        let path = LocalPath::new(&file.path).map_err(|_| CliError::Content(HOSTILE_PATH))?;
+        let staged = under(&stage, &path);
+        ensure_parent(fs, &staged)?;
+        fs.write(&staged, &file.bytes)?;
+    }
+
+    let aside = paths.store_aside(&txn);
+    fs.create_dir_all(&aside)?;
+    if journal.manifest_old {
+        copy_aside(fs, &paths.manifest(), &aside.join(MANIFEST_FILE))?;
+    }
+    if journal.active_old {
+        copy_aside(fs, &paths.active(), &aside.join(ACTIVE_FILE))?;
+    }
+    if journal.settings_old == Some(true) {
+        let bytes = settings_bytes(fs, &paths.target)?.unwrap_or_default();
+        write_atomic(fs, &aside.join(SETTINGS_FILE), &bytes)?;
+    }
+
+    let kept = paths.target_aside(&txn).join(UNITS_DIR);
+    for unit in &journal.units {
+        let live = under(&paths.target, &unit.path);
+        if unit.old {
+            let away = under(&kept, &unit.path);
+            ensure_parent(fs, &away)?;
+            fs.rename(&live, &away)?;
+        }
+        if unit.new {
+            ensure_parent(fs, &live)?;
+            fs.rename(&under(&stage, &unit.path), &live)?;
+        }
+    }
+    fs.sync_dir(&paths.target)?;
+
+    let settings = match &plan.settings {
+        Some(value) => {
+            let bytes = render_settings(value)?;
+            write_settings(fs, paths, &txn, &bytes)?;
+            Some(sha256_hex(&bytes))
+        }
+        None => None,
+    };
+
+    let manifest = Manifest {
+        name: journal.name.clone(),
+        hash: journal.to,
+        owned: plan.owned.clone(),
+        files: read_back(fs, paths, plan)?,
+        settings,
+    };
+    write_atomic(fs, &paths.manifest(), &manifest.to_json())?;
+    write_atomic(
+        fs,
+        &paths.active(),
+        &active_json(&journal.name, &journal.to),
+    )?;
+
+    journal.phase = Phase::Committed;
+    write_atomic(fs, &paths.journal(), &journal.to_json())?;
+    let _ = cleanup(fs, paths, &txn);
+    Ok(())
+}
+
+fn read_back(
+    fs: &impl Fs,
+    paths: &Paths,
+    plan: &projection::Plan,
+) -> Result<BTreeMap<String, String>, CliError> {
+    let mut files = BTreeMap::new();
+    for file in plan.writes.iter().flat_map(|w| &w.files) {
+        let path = LocalPath::new(&file.path).map_err(|_| CliError::Content(HOSTILE_PATH))?;
+        let bytes = read_file(fs, &under(&paths.target, &path), MAX_FILE_BYTES)?;
+        files.insert(file.path.clone(), sha256_hex(&bytes));
+    }
+    Ok(files)
+}
+
+fn cleanup(fs: &impl Fs, paths: &Paths, txn: &Txn) -> Result<(), CliError> {
+    remove_dir_if_present(fs, &paths.stage(txn))?;
+    remove_dir_if_present(fs, &paths.target_aside(txn))?;
+    remove_file_if_present(fs, &paths.settings_tmp(txn))?;
+    let link = paths.target.join(SETTINGS_FILE);
+    if fs.entry(&link)? != Entry::Absent
+        && let Some(dir) = fs
+            .canonicalize(&link)
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
+    {
+        remove_file_if_present(fs, &settings_tmp_in(dir, txn))?;
+    }
+    remove_dir_if_present(fs, &paths.store_aside(txn))?;
+    fs.remove_file(&paths.journal())?;
+    fs.sync_dir(&paths.state)?;
+    Ok(())
+}
+
+fn restore_record(fs: &impl Fs, live: &Path, copy: &Path, old: bool) -> Result<(), CliError> {
+    if old {
+        if fs.entry(copy)? == Entry::File {
+            copy_aside(fs, copy, live)?;
+        }
+    } else {
+        remove_file_if_present(fs, live)?;
+    }
+    Ok(())
+}
+
+fn roll_back(fs: &impl Fs, paths: &Paths, journal: &Journal) -> Result<(), CliError> {
+    let txn = &journal.txn;
+    let kept = paths.target_aside(txn).join(UNITS_DIR);
+    let discard = paths.target_aside(txn).join(DISCARD_DIR);
+    for unit in journal.units.iter().rev() {
+        let live = under(&paths.target, &unit.path);
+        let away = under(&kept, &unit.path);
+        let live_there = fs.entry(&live)? != Entry::Absent;
+        let away_there = fs.entry(&away)? != Entry::Absent;
+        if live_there && (away_there || !unit.old) {
+            let trash = under(&discard, &unit.path);
+            ensure_parent(fs, &trash)?;
+            fs.rename(&live, &trash)?;
+        }
+        if away_there {
+            fs.rename(&away, &live)?;
+        }
+    }
+    fs.sync_dir(&paths.target)?;
+
+    let aside = paths.store_aside(txn);
+    if let Some(old) = journal.settings_old {
+        let copy = aside.join(SETTINGS_FILE);
+        if old {
+            if fs.entry(&copy)? == Entry::File {
+                let bytes = read_file(fs, &copy, MAX_PROFILE_JSON_BYTES)?;
+                write_settings(fs, paths, txn, &bytes)?;
+            }
+        } else {
+            remove_file_if_present(fs, &paths.target.join(SETTINGS_FILE))?;
+        }
+    }
+    restore_record(
+        fs,
+        &paths.manifest(),
+        &aside.join(MANIFEST_FILE),
+        journal.manifest_old,
+    )?;
+    restore_record(
+        fs,
+        &paths.active(),
+        &aside.join(ACTIVE_FILE),
+        journal.active_old,
+    )
+}
+
+fn finish(fs: &impl Fs, paths: &Paths) -> Result<Recovered, CliError> {
+    for record in [paths.journal(), paths.manifest(), paths.active()] {
+        remove_file_if_present(fs, &tmp_of(&record))?;
+    }
+    let path = paths.journal();
+    let bytes = match fs.entry(&path)? {
+        Entry::Absent => return Ok(Recovered::Nothing),
+        Entry::File => read_file(fs, &path, MAX_PROFILE_JSON_BYTES)
+            .map_err(|_| CliError::Conflict(JOURNAL_INVALID))?,
+        _ => return Err(CliError::Conflict(JOURNAL_INVALID)),
+    };
+    let journal = Journal::parse(&bytes).ok_or(CliError::Conflict(JOURNAL_INVALID))?;
+    let done = match journal.phase {
+        Phase::Committed => Recovered::RolledForward,
+        Phase::Staged => {
+            roll_back(fs, paths, &journal)?;
+            Recovered::RolledBack
+        }
+    };
+    cleanup(fs, paths, &journal.txn)?;
+    Ok(done)
+}
+
+/// Finishes or rolls back an interrupted switch on `target` from its journal.
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] with [`JOURNAL_INVALID`] and keeps the journal when it is
+/// malformed or names a path the guard refuses; an I/O error leaves the journal for a retry.
+pub fn recover(
+    fs: &impl Fs,
+    store: &Store,
+    _lock: &StoreLock,
+    target: &Path,
+) -> Result<Recovered, CliError> {
+    finish(fs, &Paths::new(store, target))
+}
