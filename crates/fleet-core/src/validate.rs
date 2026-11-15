@@ -115,6 +115,8 @@ pub enum ProfileInvalid {
     TooManyTools,
     /// Two `tools` entries share a name.
     DuplicateTool,
+    /// Two `subagents` entries share a name.
+    DuplicateSubagent,
 }
 
 impl fmt::Display for ProfileInvalid {
@@ -138,6 +140,7 @@ impl fmt::Display for ProfileInvalid {
             Self::SecretLike => "profile text looks like a secret",
             Self::TooManyTools => "profile holds too many tools",
             Self::DuplicateTool => "a profile tool name is repeated",
+            Self::DuplicateSubagent => "a profile subagent name is repeated",
         })
     }
 }
@@ -273,11 +276,25 @@ impl Profile {
         .into_iter()
         .flatten()
         .chain(self.files().map(|file| file.text.as_str()))
+        .chain(self.subagents.iter().map(crate::profile::Subagent::body))
         .chain(attribution)
     }
 
+    fn check_subagents(&self) -> Result<(), ProfileInvalid> {
+        let mut names = BTreeSet::new();
+        if self
+            .subagents
+            .iter()
+            .all(|subagent| names.insert(subagent.name()))
+        {
+            Ok(())
+        } else {
+            Err(ProfileInvalid::DuplicateSubagent)
+        }
+    }
+
     fn check_caps(&self) -> Result<(), ProfileInvalid> {
-        if self.files().count() > MAX_ENTRIES {
+        if self.files().count() + self.subagents.len() > MAX_ENTRIES {
             return Err(ProfileInvalid::TooManyEntries);
         }
         let file_texts = self
@@ -300,6 +317,7 @@ impl Profile {
         .flatten()
         .map(str::len)
         .chain(self.files().map(|file| file.text.len()))
+        .chain(self.subagents.iter().map(|subagent| subagent.body().len()))
         .sum();
         if total > MAX_TOTAL_BYTES {
             return Err(ProfileInvalid::TotalTooLarge);
@@ -424,9 +442,9 @@ impl Profile {
     ///
     /// Checked, in this order:
     ///
-    /// - Caps: at most [`MAX_ENTRIES`] entries (a context file or a skill file), at most
-    ///   [`MAX_TOTAL_BYTES`] text bytes over `claude_md`, `prompt_prefix`, `prompt_template` and
-    ///   every file, and at most [`MAX_FILE_BYTES`] for `claude_md` and each file. The
+    /// - Caps: at most [`MAX_ENTRIES`] entries (a context file, a skill file or a subagent), at
+    ///   most [`MAX_TOTAL_BYTES`] text bytes over `claude_md`, `prompt_prefix`, `prompt_template`,
+    ///   every file and every subagent body, and at most [`MAX_FILE_BYTES`] for `claude_md` and each file. The
     ///   attribution text is scanned for secrets but counts toward neither cap, so the
     ///   effective total can exceed ADR-0034's 4 MiB by the attribution length.
     /// - Scalars: `model` is non-empty, at most [`MAX_MODEL_BYTES`] bytes, with no control
@@ -454,6 +472,8 @@ impl Profile {
     /// - Env: every `env_flags` name is in [`ENV_FLAG_ALLOWLIST`]. Values are `"0"` or `"1"` by
     ///   type.
     /// - Template: `prompt_template` holds `{prompt}` once and no other `{` or `}`.
+    /// - Subagents: names are unique by bytes. Name shape and body size hold by type
+    ///   ([`crate::profile::Subagent`]); bodies join the text lint below.
     /// - Text: no NUL byte, and no text that looks like a secret: `ghp_`, `ghs_` or `ghu_` plus
     ///   20 alphanumerics, `github_pat_`, `sk-` plus 20 of `[A-Za-z0-9_-]`, `-----BEGIN`, `AKIA`
     ///   plus 16 uppercase alphanumerics, or a JWT shape. This is a best-effort lint, not a
@@ -476,6 +496,7 @@ impl Profile {
             }
         }
         self.check_template()?;
+        self.check_subagents()?;
         self.check_text()
     }
 }

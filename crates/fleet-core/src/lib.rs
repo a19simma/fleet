@@ -37,9 +37,10 @@ pub use id::EventId;
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use profile::{
     Attribution, ContextFile, EnvFlag, ItemId, MAX_PROMPT_TEXT_BYTES, MAX_SELECTION, OwnerId,
-    OwnerIdError, PROFILE_HASH_DOMAIN, PROFILE_HASH_DOMAIN_V2, PROFILE_HASH_DOMAIN_V3, Profile,
-    ProfileError, ProfileHash, PromptText, PromptTextError, Selection, SelectionError, Settings,
-    SettingsPermissions, Skill, Visibility, VisibilityError,
+    OwnerIdError, PROFILE_HASH_DOMAIN, PROFILE_HASH_DOMAIN_V2, PROFILE_HASH_DOMAIN_V3,
+    PROFILE_HASH_DOMAIN_V4, PlatformLayer, Profile, ProfileError, ProfileHash, PromptText,
+    PromptTextError, Selection, SelectionError, Settings, SettingsPermissions, Skill, Subagent,
+    SubagentError, Visibility, VisibilityError,
 };
 pub use redact::{
     BOX_TOKEN_HEX_LEN, BOX_TOKEN_PREFIX, INSTALLATION_TOKEN_MIN_BODY, MIN_SECRET_LEN, PLACEHOLDER,
