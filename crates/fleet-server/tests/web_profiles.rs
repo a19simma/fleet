@@ -152,6 +152,43 @@ impl Harness {
         .unwrap()
     }
 
+    async fn legacy_profile(&self, owner: &Session, name: &str, json: &str) -> i64 {
+        let profile = fleet_core::Profile::from_json(json.as_bytes()).unwrap();
+        let canonical = profile.canonical_json();
+        let hash = profile.hash();
+        sqlx::query(
+            "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
+             ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(canonical.as_slice())
+        .bind(i32::try_from(canonical.len()).unwrap())
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
+             RETURNING id",
+        )
+        .bind(owner.user_id)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO profile_version (profile_id, version, hash) VALUES ($1, 1, $2)")
+            .bind(id)
+            .bind(hash.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE profile SET latest_version = 1 WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        id
+    }
+
     async fn item(&self, id: &str, kind: &str, enabled: bool) {
         sqlx::query(
             "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
@@ -433,7 +470,7 @@ async fn the_editor_lists_catalog_items_per_kind_with_toggles(pool: PgPool) {
     h.item("cx-one", "context", true).await;
     h.item("tl-one", "tool", true).await;
     let json = r#"{"selection":[{"item_id":"sk-off","enabled":false}]}"#;
-    let id = h.profile(&alice, "mine", json, false).await;
+    let id = h.legacy_profile(&alice, "mine", json).await;
     let page = h.get(&alice, &format!("/profiles/{id}")).await;
     assert_eq!(page.status, 200);
     for kind in ["skill", "subagent", "tool", "context"] {
@@ -487,15 +524,14 @@ async fn the_prompt_is_escaped_in_the_textarea(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn saving_stores_the_switched_off_items_and_the_prompt(pool: PgPool) {
+async fn saving_with_every_item_on_stores_the_prompt(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     h.item("sk-on", "skill", true).await;
-    h.item("sk-off", "skill", true).await;
     h.item("sk-admin", "skill", false).await;
     let id = h.profile(&alice, "mine", "{}", false).await;
     let body = format!(
-        "csrf={}&on_sk-on=1&on_sk-admin=1&on_nope=1&prompt=be%20brief%0D%0Aplease",
+        "csrf={}&on_sk-on=1&on_nope=1&prompt=be%20brief%0D%0Aplease",
         alice.csrf
     );
     let reply = h
@@ -508,64 +544,43 @@ async fn saving_stores_the_switched_off_items_and_the_prompt(pool: PgPool) {
     let (version, json) = h.latest(id).await;
     assert_eq!(version, 2);
     assert_eq!(json["authored_prompt"], "be brief\nplease");
-    assert_eq!(
-        json["selection"],
-        serde_json::json!([{"item_id": "sk-off", "enabled": false}])
-    );
-    let body = format!("csrf={}&on_sk-on=1&prompt=", alice.csrf);
-    let reply = h
-        .post(&alice, &format!("/profiles/{id}/selection"), &body)
-        .await;
-    assert_eq!(reply.status, 303);
-    let (version, json) = h.latest(id).await;
-    assert_eq!(version, 3);
-    assert!(json.get("authored_prompt").is_none());
-    assert_eq!(
-        json["selection"],
-        serde_json::json!([{"item_id": "sk-off", "enabled": false}])
-    );
-    let body = format!("csrf={}&on_sk-off=1&prompt=", alice.csrf);
-    let reply = h
-        .post(&alice, &format!("/profiles/{id}/selection"), &body)
-        .await;
-    assert_eq!(reply.status, 303);
-    let (version, json) = h.latest(id).await;
-    assert_eq!(version, 4);
-    assert_eq!(
-        json["selection"],
-        serde_json::json!([{"item_id": "sk-on", "enabled": false}])
-    );
-    assert!(json.get("authored_prompt").is_none());
+    assert!(json.get("selection").is_none(), "{json}");
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn switching_an_item_off_then_on_returns_to_the_first_version(pool: PgPool) {
+async fn switching_an_item_off_is_refused_with_the_fixed_message_and_writes_nothing(pool: PgPool) {
     let h = Harness::start(pool.clone()).await;
     let alice = h.session("alice", 'a').await;
     h.item("sk-on", "skill", true).await;
+    h.item("sk-two", "skill", true).await;
     let id = h.profile(&alice, "mine", "{}", false).await;
     let path = format!("/profiles/{id}/selection");
-    let off = format!("csrf={}&prompt=", alice.csrf);
-    assert_eq!(h.post(&alice, &path, &off).await.status, 303);
-    let page = h.get(&alice, &format!("/profiles/{id}")).await;
-    assert!(page.body.contains("<dd>2</dd>"), "{}", page.body);
-    assert!(!checkbox(&page.body, "on_sk-on").contains("checked"));
-    let on = format!("csrf={}&on_sk-on=1&prompt=", alice.csrf);
-    assert_eq!(h.post(&alice, &path, &on).await.status, 303);
-    let page = h.get(&alice, &format!("/profiles/{id}")).await;
-    assert!(page.body.contains("<dd>1</dd>"), "{}", page.body);
-    assert!(checkbox(&page.body, "on_sk-on").contains("checked"));
-    let listing = h.get(&alice, "/profiles").await;
-    assert!(listing.body.contains("<td>1</td>"), "{}", listing.body);
-    assert!(!listing.body.contains("<td>2</td>"), "{}", listing.body);
+    for off in [
+        format!("csrf={}&on_sk-two=1&prompt=", alice.csrf),
+        format!("csrf={}&prompt=hi", alice.csrf),
+    ] {
+        let reply = h.post(&alice, &path, &off).await;
+        assert_eq!(reply.status, 400, "{off}");
+        assert!(
+            reply.body.contains(profiles::ERR_PROFILE_SELECTION),
+            "{}",
+            reply.body
+        );
+    }
     let rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM profile_version WHERE profile_id = $1")
             .bind(id)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(rows, 2);
+    assert_eq!(rows, 1);
+    let (version, json) = h.latest(id).await;
+    assert_eq!(version, 1);
+    assert!(json.get("selection").is_none(), "{json}");
+    let on = format!("csrf={}&on_sk-on=1&on_sk-two=1&prompt=", alice.csrf);
+    assert_eq!(h.post(&alice, &path, &on).await.status, 303);
+    assert_eq!(h.latest(id).await.0, 1);
     h.finish().await;
 }
 
@@ -591,21 +606,6 @@ async fn a_refused_save_writes_nothing(pool: PgPool) {
     assert_eq!(h.post(&bob, &shared, &body).await.status, 403);
     assert_eq!(h.latest(mine).await.0, 1);
     assert_eq!(h.latest(open).await.0, 1);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_save_for_a_tool_item_needs_the_grant(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let alice = h.session("alice", 'a').await;
-    h.item("tl-one", "tool", true).await;
-    let id = h.profile(&alice, "mine", "{}", false).await;
-    let body = format!("csrf={}&prompt=", alice.csrf);
-    let reply = h
-        .post(&alice, &format!("/profiles/{id}/selection"), &body)
-        .await;
-    assert_eq!(reply.status, 403);
-    assert_eq!(h.latest(id).await.0, 1);
     h.finish().await;
 }
 

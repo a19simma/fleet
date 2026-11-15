@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use fleet_core::catalog::{CatalogEntry, CatalogItem, MAX_CATALOG, RunnerKind, resolve};
 use fleet_core::model_allowlist::ModelAllowlist;
+use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
 use fleet_core::{Profile, ProfileError, ProfileHash, ProfileInvalid, Visibility};
 use fleet_proto::v1::{
     GetProfileBlobReply, ListProfilesReply, Profile as WireProfile, ProfileRef, ProfileSummary,
@@ -60,14 +61,11 @@ impl From<Option<i64>> for Viewer {
 /// [`ProfileFault::Unowned`].
 pub const ERR_PROFILE_SUBMIT_UNOWNED: &str = "profile submit needs a user token";
 
-/// The refusal for a selection id that is not in the catalog.
-pub const ERR_PROFILE_UNKNOWN_ITEM: &str =
-    "profile selection names an item that is not in the catalog";
-/// The refusal for a selection id an admin disabled.
-pub const ERR_PROFILE_ITEM_DISABLED: &str = "profile selection names an item an admin disabled";
+/// The fixed message for a save that carries a non-empty selection, on every save path.
+pub const ERR_PROFILE_SELECTION: &str = "a new profile version cannot carry a selection";
 
 /// The refusal text for a save, submit or blob serve of a profile with `tools`, or a save that
-/// names a `tool` catalog item, by a user without `profile:tools`.
+/// by a user without `profile:tools`.
 pub const ERR_PROFILE_TOOLS_NOT_GRANTED: &str = "profile tools need the profile:tools capability";
 
 /// The `UNAVAILABLE` message for a blob read whose stored catalog snapshot passes the item or
@@ -201,8 +199,6 @@ const SELECT_PINNED_FOR_SUBMIT: &str = "SELECT p.id, v.version, v.hash, b.conten
      JOIN profile_blob b ON b.hash = v.hash LIMIT 1";
 const READ_TOOLS_GRANT: &str =
     "SELECT user_id FROM user_capabilities WHERE user_id = $1 AND capability = $2 FOR SHARE";
-const LOCK_SELECTED: &str =
-    "SELECT kind, admin_enabled FROM catalog_items WHERE id = ANY($1) FOR SHARE";
 const LOCK_CATALOG: &str = "SELECT id, kind, name, content, admin_enabled FROM catalog_items \
      ORDER BY id LIMIT $1 FOR SHARE";
 const SELECT_LEASED_BLOB: &str = "SELECT j.profile_name, j.profile_version, j.profile_hash, \
@@ -241,10 +237,10 @@ pub enum ProfileFault {
     NotOwner,
     /// The profile has versions, which are insert-only, so the row cannot be removed.
     HasVersions,
-    /// The selection names an id that is not in the catalog.
-    UnknownItem,
-    /// The selection names an item an admin disabled. Submit drops an admin-disabled item; save refuses it.
-    ItemDisabled,
+    /// A new version from any save path carries a non-empty selection (ADR-0078).
+    Selection,
+    /// A context-file path, skill name or skill file path fails the local-write guard.
+    LocalPath(LocalPathRefusal),
 }
 
 impl fmt::Display for ProfileFault {
@@ -258,8 +254,8 @@ impl fmt::Display for ProfileFault {
             Self::Unowned => f.write_str(ERR_PROFILE_UNOWNED),
             Self::NotOwner => f.write_str("only the owner can change this profile"),
             Self::HasVersions => f.write_str("profile has versions and cannot be deleted"),
-            Self::UnknownItem => f.write_str(ERR_PROFILE_UNKNOWN_ITEM),
-            Self::ItemDisabled => f.write_str(ERR_PROFILE_ITEM_DISABLED),
+            Self::Selection => f.write_str(ERR_PROFILE_SELECTION),
+            Self::LocalPath(refusal) => f.write_str(refusal.message()),
         }
     }
 }
@@ -334,9 +330,11 @@ pub fn validate_name(name: &str) -> Result<(), ProfileFault> {
     }
 }
 
-/// Validates a create request. This is the only check on these fields. Tools are not gated
-/// here: the store checks the `profile:tools` capability of the saving user inside its
-/// transaction.
+/// Validates a create or edit request.
+///
+/// This is the only check on these fields. Tools are not gated here: the store checks the
+/// `profile:tools` capability of the saving user inside its transaction. A non-empty selection
+/// is refused with [`ProfileFault::Selection`].
 ///
 /// # Errors
 ///
@@ -345,25 +343,41 @@ pub fn validate_create(
     name: &str,
     content: ProfileContent<'_>,
 ) -> Result<NewProfile, ProfileFault> {
+    let profile = parse_named(name, content)?;
+    refuse_selection(&profile)?;
+    Ok(new_profile(name, profile))
+}
+
+fn parse_named(name: &str, content: ProfileContent<'_>) -> Result<Profile, ProfileFault> {
     validate_name(name)?;
+    parse_body(content)
+}
+
+fn refuse_selection(profile: &Profile) -> Result<(), ProfileFault> {
+    profile
+        .check_new_version()
+        .map_err(|_| ProfileFault::Selection)
+}
+
+fn new_profile(name: &str, profile: Profile) -> NewProfile {
     let Body {
         canonical,
         hash,
         has_tools,
         model,
         selection,
-    } = validate_body(content)?;
-    Ok(NewProfile {
+    } = body_of(profile);
+    NewProfile {
         name: name.to_owned(),
         canonical,
         hash,
         has_tools,
         model,
         selection,
-    })
+    }
 }
 
-fn validate_body(content: ProfileContent<'_>) -> Result<Body, ProfileFault> {
+fn parse_body(content: ProfileContent<'_>) -> Result<Profile, ProfileFault> {
     if content.text().len() > MAX_PROFILE_JSON_BYTES {
         return Err(ProfileFault::TooLarge);
     }
@@ -372,14 +386,47 @@ fn validate_body(content: ProfileContent<'_>) -> Result<Body, ProfileFault> {
         ProfileContent::Toml(text) => Profile::from_toml(text),
     }
     .map_err(ProfileFault::Malformed)?;
+    guard_paths(&profile).map_err(ProfileFault::LocalPath)?;
     profile.validate().map_err(ProfileFault::Invalid)?;
-    Ok(Body {
+    Ok(profile)
+}
+
+/// Runs every path a Profile writes through the local-write guard before [`Profile::validate`].
+///
+/// Context-file paths, skill names and the composed `skills/<name>/<file>` paths are checked
+/// one by one, then each set for collisions, so `Foo` and `foo` as skill names are refused.
+fn guard_paths(profile: &Profile) -> Result<(), LocalPathRefusal> {
+    let mut context = Vec::with_capacity(profile.context_files.len());
+    for file in &profile.context_files {
+        context.push(LocalPath::new(&file.path)?);
+    }
+    check_collisions(&context)?;
+    let mut names = Vec::with_capacity(profile.skills.len());
+    let mut composed = Vec::new();
+    for skill in &profile.skills {
+        let name = SkillName::new(&skill.name)?;
+        names.push(LocalPath::new(name.as_str())?);
+        for file in &skill.files {
+            LocalPath::new(&file.path)?;
+            composed.push(LocalPath::new(&format!(
+                "skills/{}/{}",
+                name.as_str(),
+                file.path
+            ))?);
+        }
+    }
+    check_collisions(&names)?;
+    check_collisions(&composed)
+}
+
+fn body_of(profile: Profile) -> Body {
+    Body {
         canonical: profile.canonical_json(),
         hash: profile.hash(),
         has_tools: !profile.tools.is_empty(),
         selection: profile.selection.ids().map(ToString::to_string).collect(),
         model: profile.model,
-    })
+    }
 }
 
 /// Refuses a model outside `allowlist` with [`StoreError::ModelDenied`].
@@ -440,14 +487,11 @@ fn text_of(bytes: Vec<u8>) -> Result<String, StoreError> {
 /// # Errors
 ///
 /// Returns [`ProfileFault::Unowned`] with nothing written when `caller` is `None` or not a
-/// stored user, any validation fault of [`validate_create`], [`StoreError::ToolsNotGranted`]
-/// when the profile has `tools` and the owner lacks `profile:tools` (checked first, by
-/// `require_tools_grant`), then the selection faults in order: [`ProfileFault::UnknownItem`]
-/// when a selected id has no catalog row, [`ProfileFault::ItemDisabled`] when a selected item
-/// is admin-disabled, and [`StoreError::ToolsNotGranted`] when the selection names a `tool`
-/// catalog item and the owner lacks `profile:tools`,
-/// [`StoreError::ModelDenied`] when `allowlist` is set and the profile model is outside it, and
-/// a database error.
+/// stored user, any validation fault of [`validate_create`] (among them
+/// [`ProfileFault::Selection`] for a non-empty selection and [`ProfileFault::LocalPath`] for a
+/// path the local-write guard refuses), [`StoreError::ToolsNotGranted`] when the profile has
+/// `tools` and the owner lacks `profile:tools`, [`StoreError::ModelDenied`] when `allowlist`
+/// is set and the profile model is outside it, and a database error.
 pub async fn create_owned(
     pool: &PgPool,
     caller: Option<i64>,
@@ -463,14 +507,16 @@ pub async fn create_owned(
 
 /// Saves a new version of the caller's own profile `name`, and never creates one.
 ///
-/// Checks the content like [`create_owned`], then refuses before any write when the caller owns
-/// no profile of that name. A profile with versions cannot be deleted, so an owned row seen here
-/// stays.
+/// Checks the name and parses the content, then refuses before any write when the caller owns
+/// no profile of that name. Only then are the model and the selection checked, so a non-owner
+/// gets the ownership refusal whatever the content. A profile with versions cannot be deleted, so an
+/// owned row seen here stays.
 ///
 /// # Errors
 ///
 /// Those of [`create_owned`], plus [`ProfileFault::NotOwner`] when only someone else's shared
 /// profile has the name and [`StoreError::NotFound`] when no profile the caller can see has it.
+/// Both come before [`StoreError::ModelDenied`] and [`ProfileFault::Selection`].
 pub async fn edit_owned(
     pool: &PgPool,
     caller: Option<i64>,
@@ -479,16 +525,15 @@ pub async fn edit_owned(
     content: ProfileContent<'_>,
 ) -> Result<ProfileVersion, StoreError> {
     let owner = caller.ok_or(ProfileFault::Unowned)?;
-    let new = validate_create(name, content)?;
-    require_model(allowlist, new.model.as_deref())?;
+    let profile = parse_named(name, content)?;
     let own: bool = sqlx::query_scalar(OWN_EXISTS)
         .bind(owner)
-        .bind(&new.name)
+        .bind(name)
         .fetch_one(pool)
         .await?;
     if !own {
         let foreign: bool = sqlx::query_scalar(FOREIGN_SHARED_EXISTS)
-            .bind(&new.name)
+            .bind(name)
             .bind(owner)
             .fetch_one(pool)
             .await?;
@@ -498,7 +543,9 @@ pub async fn edit_owned(
             StoreError::NotFound
         });
     }
-    store_version(pool, owner, new).await
+    require_model(allowlist, profile.model.as_deref())?;
+    refuse_selection(&profile)?;
+    store_version(pool, owner, new_profile(name, profile)).await
 }
 
 async fn store_version(
@@ -517,7 +564,6 @@ async fn store_version(
     if new.has_tools {
         require_tools_grant(&mut tx, owner).await?;
     }
-    check_selection(&mut tx, owner, &new.selection).await?;
     sqlx::query(INSERT_BLOB)
         .bind(new.hash.as_bytes().as_slice())
         .bind(new.canonical.as_slice())
@@ -641,25 +687,23 @@ async fn lock_for_owner(
 
 /// Adds a version to the profile `profile_id`, which only its owner may do.
 ///
-/// The content is validated before any query. The profile row is then locked `FOR UPDATE`
-/// inside the transaction and its owner compared with `caller`. Identical content returns
+/// The content is parsed and path-guarded before any query. The profile row is then locked
+/// `FOR UPDATE` inside the transaction and its owner compared with `caller`. Only an owner's
+/// save reaches the model allowlist and then the selection refusal: a non-empty selection is refused with
+/// [`ProfileFault::Selection`] (ADR-0078), so the web selection editor can save a profile only
+/// with every item on. Identical content returns
 /// the existing version with `created` false and makes it the latest, so content equal to
 /// an older version moves latest back to that version without a new row.
 ///
 /// # Errors
 ///
-/// Returns [`ProfileFault::Unowned`] for a `None` caller, any validation fault of the
+/// In order: [`ProfileFault::Unowned`] for a `None` caller, any parse or path fault of the
 /// content, [`StoreError::NotFound`] for an absent profile or a private one owned by someone
 /// else, [`ProfileFault::NotOwner`] for a shared one owned by someone else,
-/// [`StoreError::ToolsNotGranted`] when the content has `tools` and `caller` lacks
-/// `profile:tools` (checked first, by `require_tools_grant`), then the selection faults in
-/// order: [`ProfileFault::UnknownItem`] when a selected id has no catalog row,
-/// [`ProfileFault::ItemDisabled`] when a selected item is admin-disabled, and
-/// [`StoreError::ToolsNotGranted`] when the selection names a `tool` catalog item and
-/// `caller` lacks `profile:tools` (all inside the transaction after the `FOR UPDATE` lock on
-/// the profile row),
-/// [`StoreError::ModelDenied`] when `allowlist` is set and the model is outside
-/// it, and a database error. Every refusal writes nothing.
+/// [`StoreError::ModelDenied`] when `allowlist` is set and the model is outside it,
+/// [`ProfileFault::Selection`] for a non-empty selection, [`StoreError::ToolsNotGranted`] when the
+/// content has `tools` and `caller` lacks `profile:tools`, and a database error. Every refusal
+/// writes nothing.
 pub async fn update_owned(
     pool: &PgPool,
     caller: Option<i64>,
@@ -668,16 +712,17 @@ pub async fn update_owned(
     content: ProfileContent<'_>,
 ) -> Result<ProfileVersion, StoreError> {
     let caller = caller.ok_or(ProfileFault::Unowned)?;
-    let body = validate_body(content)?;
-    require_model(allowlist, body.model.as_deref())?;
-    let size = i32::try_from(body.canonical.len())
-        .map_err(|_| StoreError::OutOfRange("profile content"))?;
+    let profile = parse_body(content)?;
     let mut tx = pool.begin().await?;
     let locked = lock_for_owner(&mut tx, caller, profile_id).await?;
+    require_model(allowlist, profile.model.as_deref())?;
+    refuse_selection(&profile)?;
+    let body = body_of(profile);
+    let size = i32::try_from(body.canonical.len())
+        .map_err(|_| StoreError::OutOfRange("profile content"))?;
     if body.has_tools {
         require_tools_grant(&mut tx, caller).await?;
     }
-    check_selection(&mut tx, caller, &body.selection).await?;
     sqlx::query(INSERT_BLOB)
         .bind(body.hash.as_bytes().as_slice())
         .bind(body.canonical.as_slice())
@@ -923,45 +968,6 @@ async fn require_tools_grant(conn: &mut PgConnection, user: i64) -> Result<(), S
     } else {
         Err(StoreError::ToolsNotGranted)
     }
-}
-
-/// Checks a saved selection against the catalog on `conn`, in the save transaction.
-///
-/// One keyed read takes the named catalog rows `FOR SHARE`, so an admin edit in flight
-/// finishes first and a later one waits for the save. `ids` holds at most
-/// [`fleet_core::MAX_SELECTION`] distinct ids, so the read is bounded.
-///
-/// # Errors
-///
-/// [`ProfileFault::UnknownItem`] when an id has no catalog row, [`ProfileFault::ItemDisabled`]
-/// when a row is admin-disabled, [`StoreError::ToolsNotGranted`] when a `tool` row is named and
-/// `owner` lacks `profile:tools`, and a database error. The faults are reported in that order.
-async fn check_selection(
-    conn: &mut PgConnection,
-    owner: i64,
-    ids: &[String],
-) -> Result<(), StoreError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let rows = sqlx::query(LOCK_SELECTED)
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await?;
-    if rows.len() != ids.len() {
-        return Err(ProfileFault::UnknownItem.into());
-    }
-    let mut has_tool = false;
-    for row in &rows {
-        if !row.try_get::<bool, _>("admin_enabled")? {
-            return Err(ProfileFault::ItemDisabled.into());
-        }
-        has_tool |= row.try_get::<String, _>("kind")? == "tool";
-    }
-    if has_tool && !read_tools_grant(conn, owner).await? {
-        return Err(StoreError::ToolsNotGranted);
-    }
-    Ok(())
 }
 
 /// Refuses with [`StoreError::ToolsNotGranted`] when `profile` has tools and `granted` is false.

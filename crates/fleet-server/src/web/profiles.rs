@@ -11,7 +11,8 @@
 //! (checked means on), admin-disabled items greyed and not togglable, a note on items a Kimi
 //! job drops, and a textarea for the authored prompt. The save posts to
 //! `/profiles/{id}/selection` and writes a new version through
-//! [`profiles::update_owned`], which re-checks the selection against the catalog.
+//! [`profiles::update_owned`], which refuses any non-empty selection (ADR-0078): the save
+//! answers 400 with nothing written unless every item is on.
 
 use std::collections::{HashMap, HashSet};
 
@@ -437,6 +438,9 @@ async fn selection_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> R
     .await
     {
         Ok(_) => Ok(see_other(format!("/profiles/{}", found.id))),
+        Err(StoreError::InvalidProfile(ProfileFault::Selection)) => {
+            Err(bad_request(profiles::ERR_PROFILE_SELECTION).into())
+        }
         Err(
             StoreError::InvalidProfile(ProfileFault::NotOwner)
             | StoreError::ToolsNotGranted
