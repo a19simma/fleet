@@ -5,7 +5,7 @@ Kubernetes manifests for fleet-server. fleet-ui is not deployed: `deployment-ui.
 ## Contents
 
 - `deployment.yaml`: the fleet-server Deployment in namespace `fleet-server`.
-- `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session, called only by fleet-ui) and the health port (7072).
+- `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session; fleet-ui is not deployed, and the PoC frontends in another repo call it) and the health port (7072).
 - `deployment-ui.yaml`: not deployed, kept for later. The fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
 - `service-ui.yaml`: not deployed, kept for later. A ClusterIP Service `fleet-ui` on port 3000, named `http`.
 - `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`; ports 7070 and 7072 stay open. On fleet-ui, port 3000 stays open. With fleet-ui not deployed, no pod in this directory matches `app: fleet-ui`. See NetworkPolicy below.
@@ -34,7 +34,7 @@ The operator owns everything this directory leaves out.
 - A Gateway named `fleet` in namespace `fleet-server` with an HTTPS listener named `https` and its certificate exist.
 - This repo ships no routes. The operator owns the HTTPRoute and the GRPCRoute, in its own repo under the Argo project `routes`, along with the Gateway, the host and TLS.
 - The operator patches `FLEET_WEB_RP_ID` (the bare host) and `FLEET_WEB_ORIGIN` (`https://` plus the host) on the Deployment so both match the route host. The Deployment keeps the placeholders `fleet.example.com` and `https://fleet.example.com`. The web UI needs both set.
-- The operator patches `FLEET_WEB_EXTRA_ORIGINS` the same way: a comma separated list of extra `https://` origins trusted on the passkey routes, one per PoC host. The Deployment keeps the placeholders `https://poc.example.com,https://poc-kit.example.com`.
+- The operator patches `FLEET_WEB_EXTRA_ORIGINS` the same way: a comma separated list of extra `https://` origins trusted on the passkey routes, one per PoC host. The Deployment keeps the placeholders `https://poc.example.com,https://poc-kit.example.com`. Until the operator patches real values, those placeholders turn on `GET /.well-known/webauthn`, which lists the two placeholder origins. An empty value turns the list and the endpoint off (404). Only `/passkey/*` and `/logout` trust the extra origins; every other route refuses them. An invalid value stops startup.
 - Both routes share one host and one listener. The Gateway API spec says an implementation MAY reject one of them (the oldest wins). Cilium behaviour is unverified here. The operator checks the `Accepted` status of each route.
 - The gateway must redirect HTTP to HTTPS. Browsers honour `Strict-Transport-Security` only when it arrives over HTTPS, so the header does not protect a first plain HTTP request.
 - Header and idle timeouts for the shared HTTP/1.1 and h2c port are not route fields. The operator sets them in the gateway implementation's policy, for example a client traffic policy with a client request header timeout and an idle timeout, and keeps them short enough to bound slow clients.
@@ -114,7 +114,7 @@ The environment is in [deployment-ui.yaml](deployment-ui.yaml) and the [Deploy c
 
 | Variable | Dev value |
 |---|---|
-| `ORIGIN` | `https://fleet.simonmalm.com` |
+| `ORIGIN` | `https://fleet.example.com` |
 
 The Deployment keeps the placeholder `ORIGIN=https://fleet.example.com`, like `FLEET_WEB_ORIGIN` on fleet-server. Until the operator patches it to the route origin, SvelteKit's origin check refuses every form post with 403.
 

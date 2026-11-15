@@ -252,7 +252,7 @@ Working defaults: option one of ADR 0072 decisions 2 to 8 until the user answers
 2. Session arm in `BearerAuth` (`crates/fleet-server/src/auth.rs`): `Scope::Session` built from `web_sessions` and `users`, CSRF on writes, `FleetIngest` and `FleetWorker` refused, session and bearer together refused, neither header logged, the session read only on the internal listener. Tests first in `tests/session_arm.rs`, each refusal asserting its fixed reason.
 3. New RPCs, one commit per page group. Each RPC gets its `CLASSIFIED` row in `tests/owner_reads.rs` first, then a handler test with an out-of-scope `NOT_FOUND`, then the code.
 4. `ui/`: SvelteKit with adapter-node, nonce CSP, `no-store` on HTML, explicit `ORIGIN`, proxy fallback to Rust for unported paths. Pages port in this order: login and shell, Boxes, Jobs, Account and tokens, Setup, Profiles and Catalog, Access, Environments, Work. A Topcoat page goes only after its port has RPC tests and a Playwright smoke test.
-5. `Dockerfile.fleet-ui`, a `fleet-ui` job family in `.forgejo/workflows/image.yml`, a Node CI job, and `infra/deployment-ui.yaml` plus `infra/service-ui.yaml` on port 3000.
+5. `Dockerfile.fleet-ui`, a `fleet-ui` job family in `.forgejo/workflows/image.yml`, a Node CI job, and `infra/deployment-ui.yaml` plus `infra/service-ui.yaml` on port 3000. Both manifests exist; `infra/kustomization.yaml` does not list them, so infra deploys no fleet-ui today.
 6. Routing in the operator repo: a GRPCRoute for `/fleet.v1.*` to `fleet-server:7070`, an HTTPRoute for `/` to `fleet-ui:3000`, and an ImageUpdater entry for `fleet-ui`. WebAuthn `rp_id` and origin stay the public host. Remove Topcoat, `passkey.js`, `ui.css` and `css:check` last.
 
 ### New RPC classification
@@ -304,14 +304,14 @@ This section is the interface the operator repo lane needs. This repo owns the i
 | `harbor.simonmalm.com/fleet/fleet-server` | unchanged | `.forgejo/workflows/image.yml` |
 | `harbor.simonmalm.com/fleet/fleet-ui` | same scheme as `fleet-server` | new job family in `.forgejo/workflows/image.yml` |
 
-Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.Z[-pre]-amd64` and `X.Y.Z[-pre]-arm64`, a multi-arch manifest `X.Y.Z[-pre]`, and, for releases without a pre-release suffix only, `X.Y` and `latest`. Every release tag runs both job families with one version. One build matrix covers both images and both arches, and the publish jobs wait for every build, so neither image publishes unless all builds pass. ImageUpdater tracks `fleet-ui` the same way it tracks `fleet-server`, through the kustomize `images` entry in `infra/kustomization.yaml`, with the same tag constraint as `fleet-server`. A pre-release such as `0.5.0-rc.1` reaches the dev server only if that constraint admits pre-release tags; the operator lane states which.
+Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.Z[-pre]-amd64` and `X.Y.Z[-pre]-arm64`, a multi-arch manifest `X.Y.Z[-pre]`, and, for releases without a pre-release suffix only, `X.Y` and `latest`. Every release tag runs both job families with one version. One build matrix covers both images and both arches, and the publish jobs wait for every build, so neither image publishes unless all builds pass. Once `infra/kustomization.yaml` lists fleet-ui again, ImageUpdater tracks `fleet-ui` the same way it tracks `fleet-server`, through a kustomize `images` entry, with the same tag constraint. Today the kustomization lists neither the fleet-ui manifests nor its image. A pre-release such as `0.5.0-rc.1` reaches the dev server only if that constraint admits pre-release tags; the operator lane states which.
 
 ### Containers
 
 | | `fleet-server` | `fleet-ui` |
 |---|---|---|
 | Service | `fleet-server` | `fleet-ui` |
-| Port and protocol | 7070, HTTP/2 cleartext (gRPC) and HTTP/1.1 (web) on one port; 7071 `internal`, gRPC h2c with the session arm, called only by `fleet-ui` | 3000, HTTP/1.1 |
+| Port and protocol | 7070, HTTP/2 cleartext (gRPC) and HTTP/1.1 (web) on one port; 7071 `internal`, gRPC h2c with the session arm, called by `fleet-ui` when deployed and today by the PoC frontends | 3000, HTTP/1.1 |
 | Health port | 7072 | 3000 |
 | Liveness | `GET /healthz` on 7072 | `GET /healthz` on 3000 |
 | Readiness | `GET /healthz` on 7072 | `GET /readyz` on 3000: 200 once a `FleetSession.GetSession` probe call to `fleet-server` returns any gRPC status |
@@ -321,7 +321,7 @@ Tag scheme for both images, from the git tag `vX.Y.Z[-pre]`: per-arch tags `X.Y.
 
 | Variable | Value on the dev server |
 |---|---|
-| `ORIGIN` | `https://fleet.simonmalm.com` |
+| `ORIGIN` | `https://fleet.example.com` |
 | `FLEET_GRPC_URL` | `http://fleet-server:7071`, the internal listener, the only one that accepts a session |
 | `FLEET_WEB_URL` | `http://fleet-server:7070`, used by the proxy for paths not yet ported |
 | `PROTOCOL_HEADER` | `x-forwarded-proto` |
@@ -334,9 +334,9 @@ Readiness couples `fleet-ui` to `fleet-server`: `/readyz` passes only while `fle
 
 `infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
 
-`fleet-ui` holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
+`fleet-ui` is not deployed today (see `infra/README.md`). It holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
 
-### Path split on `fleet.simonmalm.com`
+### Path split on `fleet.example.com`
 
 Matches go most specific first. Everything reaches the same public host, so cookies, the WebAuthn origin and the rp_id do not change.
 
@@ -355,7 +355,7 @@ Gateway requirements: the gRPC backend speaks h2c (`appProtocol: kubernetes.io/h
 
 ### WebAuthn
 
-`rp_id` stays `fleet.simonmalm.com` and the origin stays `https://fleet.simonmalm.com`. Both are set on `fleet-server` through `FLEET_WEB_RP_ID` and `FLEET_WEB_ORIGIN`. The ceremony endpoints stay in Rust, so existing passkeys keep working without re-enrolment.
+`rp_id` stays the public host (placeholder `fleet.example.com`) and the origin stays `https://` plus that host (placeholder `https://fleet.example.com`). Both are set on `fleet-server` through `FLEET_WEB_RP_ID` and `FLEET_WEB_ORIGIN`. The ceremony endpoints stay in Rust, so existing passkeys keep working without re-enrolment.
 
 ### Cutover and rollback
 
@@ -371,13 +371,13 @@ The orchestrator session runs these in order. Each step names its check; stop at
 2. Tag. `git tag v0.5.0-rc.1 main && git push origin v0.5.0-rc.1`. The tag triggers `.forgejo/workflows/image.yml` and `release.yml`.
 3. Image tags. When the `publish` matrix is green, Harbor holds for each of `fleet/fleet-server` and `fleet/fleet-ui`: `0.5.0-rc.1-amd64`, `0.5.0-rc.1-arm64` and the manifest `0.5.0-rc.1`. No `0.5` and no `latest`, because the version carries a pre-release suffix.
 4. Digest check. For each image run `docker buildx imagetools inspect harbor.simonmalm.com/fleet/<image>:0.5.0-rc.1`. The manifest lists exactly two platforms, `linux/amd64` and `linux/arm64`, and each platform digest equals the digest of the matching `-amd64` or `-arm64` tag. Record the manifest digest of both images for the report and the rollback.
-5. Deploy the workloads. Sync the Argo CD Application for `infra/` with the image floor `0.5.0-rc.1` for both images, after adding `NetworkPolicy` to the project's allowed kinds and patching `ORIGIN` to `https://fleet.simonmalm.com`. Check: `fleet-server` serves 7070, 7071 and 7072, and the `fleet-ui` pod is Ready (its `/readyz` reaches `fleet-server:7071`). The routes do not change in this step, so the browser still reaches Topcoat.
+5. Deploy the workloads. This step needs fleet-ui back in `infra/kustomization.yaml`; today infra deploys fleet-server only. Sync the Argo CD Application for `infra/` with the image floor `0.5.0-rc.1` for both images, after adding `NetworkPolicy` to the project's allowed kinds and patching `ORIGIN` to the public origin (placeholder `https://fleet.example.com`). Check: `fleet-server` serves 7070, 7071 and 7072, and the `fleet-ui` pod is Ready (its `/readyz` reaches `fleet-server:7071`). The routes do not change in this step, so the browser still reaches Topcoat.
 6. gRPC check before cutover. `mise run fleet jobs list` against the dev server passes. Record the output.
 7. Route commit order in the operator repo, one commit each, sync after each:
    1. Leave the GRPCRoute for `/fleet.v1.` on `fleet-server:7070` as it is. If it is missing the h2c backend setting, fix that first in its own commit and re-run the gRPC check.
    2. Add the `/passkey/` prefix and exact `/static/passkey.js` HTTPRoute rules to `fleet-server:7070`. Nothing changes for users, since `/` still points there.
    3. Point the `/` HTTPRoute rule at `fleet-ui:3000`. This is the cutover.
-8. gRPC check after cutover. Repeat step 6. Then load `https://fleet.simonmalm.com/` in a browser, sign in with a passkey, open Boxes, Jobs and Account, and confirm the browser console shows no CSP violation beyond the one tolerated announcer `style-src-attr` report.
+8. gRPC check after cutover. Repeat step 6. Then load `https://fleet.example.com/` in a browser, sign in with a passkey, open Boxes, Jobs and Account, and confirm the browser console shows no CSP violation beyond the one tolerated announcer `style-src-attr` report.
 9. Rollback. Revert operator commit 7.3 (point `/` back at `fleet-server:7070`) and sync; commits 7.1 and 7.2 stay, since `fleet-server` serves those paths in both states. If the images themselves are bad, set both `newTag` entries back to `0.4.3` in an Image Updater override; a 0.4.x `fleet-server` has no 7071 listener, so scale `fleet-ui` to zero first. Never delete the tag.
 
 ## Stopped wave C worktrees

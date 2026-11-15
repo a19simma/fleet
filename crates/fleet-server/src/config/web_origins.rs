@@ -114,7 +114,9 @@ pub struct ExtraOrigins {
 
 impl ExtraOrigins {
     /// Parses the comma-separated `raw` value. An empty value gives an empty list. `primary` is
-    /// the raw `FLEET_WEB_ORIGIN`; a non-empty list without it is refused.
+    /// the raw `FLEET_WEB_ORIGIN`; a non-empty list without it is refused. When `primary` does
+    /// not parse as a URL, the duplicate-of-primary check is skipped and no entry is refused for
+    /// matching it.
     ///
     /// # Errors
     ///
