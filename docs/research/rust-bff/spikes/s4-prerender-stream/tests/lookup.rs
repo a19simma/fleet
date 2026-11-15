@@ -5,7 +5,7 @@ use axum::{
     http::{Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use s4_prerender_stream::{Resolution, StreamService, csp_for, resolve};
+use s4_prerender_stream::{Resolution, StreamService, Upstream, csp_for, resolve};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -16,7 +16,8 @@ async fn get(path: &str) -> Response<Body> {
         .body(Body::empty())
         .expect("valid request");
     let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
-    s4_prerender_stream::app(stream)
+    let upstream = Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
+    s4_prerender_stream::app(stream, upstream)
         .oneshot(req)
         .await
         .expect("infallible")
@@ -41,7 +42,7 @@ fn set(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
 }
 
 async fn first_immutable() -> String {
-    let html = text(get("/").await).await;
+    let html = text(get("/index.html").await).await;
     let start = html.find("_app/immutable/").expect("immutable link");
     let rest = &html[start..];
     let end = rest.find('"').expect("quote");
@@ -115,8 +116,8 @@ fn resolve_without_fallback_file_is_not_found() {
 }
 
 #[tokio::test]
-async fn root_serves_index_no_cache() {
-    let res = get("/").await;
+async fn index_serves_no_cache() {
+    let res = get("/index.html").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache");
     assert!(header_of(&res, header::CONTENT_TYPE).starts_with("text/html"));
@@ -129,7 +130,7 @@ async fn extensionless_path_serves_html_file() {
     assert_eq!(res.status(), StatusCode::OK);
     let via_html = text(get("/200.html").await).await;
     assert_eq!(text(res).await, via_html);
-    assert_ne!(via_html, text(get("/").await).await);
+    assert_ne!(via_html, text(get("/index.html").await).await);
 }
 
 #[tokio::test]
@@ -182,7 +183,7 @@ async fn non_immutable_app_file_is_no_cache() {
 
 #[tokio::test]
 async fn html_csp_header_mirrors_meta_and_forbids_framing() {
-    for path in ["/", "/200", "/unknown"] {
+    for path in ["/index.html", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         let body = text(res).await;
@@ -202,7 +203,7 @@ const ANNOUNCER_STYLE_DIRECTIVE: &str =
 
 #[tokio::test]
 async fn html_csp_permits_announcer_style_hash_without_unsafe_inline() {
-    for path in ["/", "/200", "/unknown"] {
+    for path in ["/index.html", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         assert!(csp.contains(ANNOUNCER_STYLE_DIRECTIVE), "{path}: {csp}");
@@ -212,7 +213,7 @@ async fn html_csp_permits_announcer_style_hash_without_unsafe_inline() {
 
 #[tokio::test]
 async fn csp_hash_matches_inline_script() {
-    for path in ["/", "/200", "/unknown"] {
+    for path in ["/index.html", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         let body = text(res).await;

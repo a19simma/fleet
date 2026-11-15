@@ -9,12 +9,15 @@ use axum::{
 use rust_embed::Embed;
 
 mod credentials;
+mod health;
 mod stream;
 
 pub use credentials::{
     CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
     SessionId,
 };
+
+pub use health::{READY_TIMEOUT, Upstream};
 
 pub use stream::{
     HEARTBEAT_MS, InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
@@ -137,15 +140,24 @@ async fn serve(uri: Uri) -> Response {
     res
 }
 
-/// Build the router around a stream service.
+/// Build the router around a stream service and the shared upstream.
 ///
-/// The retired paths `/ws`, `/me` and `/stream` answer 404 instead of the
-/// SPA fallback, as does everything under `/api/`.
-pub fn app(stream: StreamService) -> Router {
+/// `/` redirects 303 to `/jobs` and `/tokens` to `/account#tokens` ahead of
+/// the SPA fallback. `/healthz` answers `ok`; `/readyz` answers 200 `ready`
+/// when an anonymous `GetSession` gets any reply but `Unavailable` or
+/// `DeadlineExceeded` within the upstream's probe timeout, else 503
+/// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
+/// instead of the SPA fallback, as does everything under `/api/`.
+pub fn app(stream: StreamService, upstream: Upstream) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
     Router::new()
+        .route("/", get(health::root))
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route("/tokens", get(health::tokens))
+        .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
         .fallback(get(serve))
 }

@@ -40,7 +40,8 @@ async fn start(heartbeat: Duration) -> Live {
     let active = service.active_streams();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let app = s4_prerender_stream::app(service);
+    let upstream = s4_prerender_stream::Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
+    let app = s4_prerender_stream::app(service, upstream);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

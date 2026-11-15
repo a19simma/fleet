@@ -106,7 +106,6 @@ impl Config {
     }
 
     /// fleet-server internal gRPC URL.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by a later lane"))]
     pub(crate) const fn grpc_url(&self) -> &Url {
         &self.grpc_url
     }

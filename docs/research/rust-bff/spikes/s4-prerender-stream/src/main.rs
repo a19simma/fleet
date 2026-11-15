@@ -3,14 +3,15 @@
 //! No environment variables are read. Flags: `--port <n>` (default 3000),
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
 //! required absolute http or https URLs. The stream heartbeat default is
-//! [`HEARTBEAT_MS`]. The listener binds `0.0.0.0` so a container port
+//! [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
+//! is built at startup and shared by every handler. The listener binds `0.0.0.0` so a container port
 //! mapping reaches it.
 
 mod config;
 
 use std::{net::SocketAddr, process::ExitCode, time::Duration};
 
-use s4_prerender_stream::{HEARTBEAT_MS, StreamService};
+use s4_prerender_stream::{HEARTBEAT_MS, StreamService, Upstream};
 
 use crate::config::Config;
 
@@ -39,9 +40,10 @@ async fn main() -> ExitCode {
 
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let service = StreamService::new(Duration::from_millis(HEARTBEAT_MS))?;
+    let upstream = Upstream::lazy(config.grpc_url().as_str())?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
-    axum::serve(listener, s4_prerender_stream::app(service)).await?;
+    axum::serve(listener, s4_prerender_stream::app(service, upstream)).await?;
     Ok(())
 }
 
