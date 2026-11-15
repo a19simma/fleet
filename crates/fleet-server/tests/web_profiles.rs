@@ -1,7 +1,7 @@
 //! The profile pages over HTTP: session and CSRF gates, owner-only share buttons, read-only
-//! views for others, escaping and refusals that leave the profile unchanged. The tests need
-//! a Postgres superuser URL in `DATABASE_URL` for `#[sqlx::test]` and live in their own
-//! binary because each one binds a socket.
+//! views for others, inline subagents, no selection editor, escaping and refusals that leave
+//! the profile unchanged. The tests need a Postgres superuser URL in `DATABASE_URL` for
+//! `#[sqlx::test]` and live in their own binary because each one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
@@ -65,17 +64,8 @@ impl Harness {
         Self::start_with(pool, true).await
     }
 
-    async fn start_allowing(pool: PgPool, models: &str) -> Self {
-        Self::launch(pool, true, Some(models)).await
-    }
-
     async fn start_with(pool: PgPool, configured: bool) -> Self {
-        Self::launch(pool, configured, None).await
-    }
-
-    async fn launch(pool: PgPool, configured: bool, models: Option<&str>) -> Self {
-        let allowlist = models.map(|raw| ModelAllowlist::parse(raw).unwrap());
-        let store = Store::new(pool.clone()).with_model_allowlist(allowlist);
+        let store = Store::new(pool.clone());
         store.migrate().await.unwrap();
         let users = Users::new(pool.clone());
         let auth = WebAuth::new(pool.clone(), users, ORIGIN, Some("example.com")).unwrap();
@@ -150,43 +140,6 @@ impl Harness {
         .fetch_one(&self.pool)
         .await
         .unwrap()
-    }
-
-    async fn legacy_profile(&self, owner: &Session, name: &str, json: &str) -> i64 {
-        let profile = fleet_core::Profile::from_json(json.as_bytes()).unwrap();
-        let canonical = profile.canonical_json();
-        let hash = profile.hash();
-        sqlx::query(
-            "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
-             ON CONFLICT (hash) DO NOTHING",
-        )
-        .bind(hash.as_bytes().as_slice())
-        .bind(canonical.as_slice())
-        .bind(i32::try_from(canonical.len()).unwrap())
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
-             RETURNING id",
-        )
-        .bind(owner.user_id)
-        .bind(name)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO profile_version (profile_id, version, hash) VALUES ($1, 1, $2)")
-            .bind(id)
-            .bind(hash.as_bytes().as_slice())
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE profile SET latest_version = 1 WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .unwrap();
-        id
     }
 
     async fn item(&self, id: &str, kind: &str, enabled: bool) {
@@ -451,188 +404,74 @@ async fn every_rendered_value_is_escaped(pool: PgPool) {
     h.finish().await;
 }
 
-fn checkbox<'a>(body: &'a str, name: &str) -> &'a str {
-    let key = format!("name=\"{name}\"");
-    let at = body.find(&key).unwrap();
-    let start = body[..at].rfind("<input").unwrap();
-    let end = at + body[at..].find('>').unwrap();
-    &body[start..end]
-}
-
 #[sqlx::test]
-async fn the_editor_lists_catalog_items_per_kind_with_toggles(pool: PgPool) {
+async fn the_owner_page_has_no_selection_form_and_no_prompt_editor(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     h.item("sk-on", "skill", true).await;
-    h.item("sk-off", "skill", true).await;
-    h.item("sk-admin", "skill", false).await;
-    h.item("ag-one", "subagent", true).await;
-    h.item("cx-one", "context", true).await;
-    h.item("tl-one", "tool", true).await;
-    let json = r#"{"selection":[{"item_id":"sk-off","enabled":false}]}"#;
-    let id = h.legacy_profile(&alice, "mine", json).await;
+    let id = h
+        .profile(&alice, "mine", r#"{"authored_prompt":"be brief"}"#, false)
+        .await;
     let page = h.get(&alice, &format!("/profiles/{id}")).await;
     assert_eq!(page.status, 200);
-    for kind in ["skill", "subagent", "tool", "context"] {
-        assert!(page.body.contains(&format!("id=\"kind-{kind}\"")), "{kind}");
-    }
-    assert!(page.body.contains(&format!("/profiles/{id}/selection")));
-    let on = checkbox(&page.body, "on_sk-on");
-    assert!(on.contains("checked") && !on.contains("disabled"));
-    let off = checkbox(&page.body, "on_sk-off");
-    assert!(!off.contains("checked") && !off.contains("disabled"));
-    let admin = checkbox(&page.body, "on_sk-admin");
-    assert!(admin.contains("disabled") && !admin.contains("checked"));
-    assert!(page.body.contains("disabled by admin"));
-    assert!(page.body.contains("id=\"note-ag-one\""));
-    assert!(page.body.contains("Kimi"));
-    assert!(!page.body.contains("id=\"note-sk-on\""));
-    assert!(page.body.contains("<textarea"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_non_owner_sees_no_editor(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let alice = h.session("alice", 'a').await;
-    let bob = h.session("bob", 'b').await;
-    h.item("sk-on", "skill", true).await;
-    let id = h.profile(&alice, "open", "{}", true).await;
-    let page = h.get(&bob, &format!("/profiles/{id}")).await;
-    assert_eq!(page.status, 200);
-    assert!(!page.body.contains("<textarea"));
+    assert!(page.body.contains("id=\"share\""));
+    assert!(!page.body.contains("id=\"selection\""));
     assert!(!page.body.contains("/selection"));
+    assert!(!page.body.contains("<textarea"));
     assert!(!page.body.contains("on_sk-on"));
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_prompt_is_escaped_in_the_textarea(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let alice = h.session("alice", 'a').await;
-    let hostile = "</textarea><script>alert(1)</script><b onclick=\"y\">'&amp;";
-    let json = serde_json::json!({ "authored_prompt": hostile }).to_string();
-    let id = h.profile(&alice, "mine", &json, false).await;
-    let page = h.get(&alice, &format!("/profiles/{id}")).await;
-    assert_eq!(page.status, 200);
-    assert!(!page.body.contains("<script>alert"));
-    assert!(!page.body.contains("</textarea><script"));
-    assert!(!page.body.contains("<b onclick"));
-    assert!(page.body.contains("&lt;/textarea&gt;&lt;script&gt;"));
-    assert!(page.body.contains("&amp;amp;"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn saving_with_every_item_on_stores_the_prompt(pool: PgPool) {
+async fn a_post_to_the_old_selection_route_is_not_found_and_writes_nothing(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     h.item("sk-on", "skill", true).await;
-    h.item("sk-admin", "skill", false).await;
     let id = h.profile(&alice, "mine", "{}", false).await;
-    let body = format!(
-        "csrf={}&on_sk-on=1&on_nope=1&prompt=be%20brief%0D%0Aplease",
-        alice.csrf
-    );
+    let body = format!("csrf={}&on_sk-on=1&prompt=hi", alice.csrf);
     let reply = h
         .post(&alice, &format!("/profiles/{id}/selection"), &body)
         .await;
-    assert_eq!(
-        (reply.status, reply.location()),
-        (303, format!("/profiles/{id}"))
-    );
-    let (version, json) = h.latest(id).await;
-    assert_eq!(version, 2);
-    assert_eq!(json["authored_prompt"], "be brief\nplease");
-    assert!(json.get("selection").is_none(), "{json}");
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn switching_an_item_off_is_refused_with_the_fixed_message_and_writes_nothing(pool: PgPool) {
-    let h = Harness::start(pool.clone()).await;
-    let alice = h.session("alice", 'a').await;
-    h.item("sk-on", "skill", true).await;
-    h.item("sk-two", "skill", true).await;
-    let id = h.profile(&alice, "mine", "{}", false).await;
-    let path = format!("/profiles/{id}/selection");
-    for off in [
-        format!("csrf={}&on_sk-two=1&prompt=", alice.csrf),
-        format!("csrf={}&prompt=hi", alice.csrf),
-    ] {
-        let reply = h.post(&alice, &path, &off).await;
-        assert_eq!(reply.status, 400, "{off}");
-        assert!(
-            reply.body.contains(profiles::ERR_PROFILE_SELECTION),
-            "{}",
-            reply.body
-        );
-    }
-    let rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM profile_version WHERE profile_id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(rows, 1);
+    assert_eq!(reply.status, 404);
     let (version, json) = h.latest(id).await;
     assert_eq!(version, 1);
-    assert!(json.get("selection").is_none(), "{json}");
-    let on = format!("csrf={}&on_sk-on=1&on_sk-two=1&prompt=", alice.csrf);
-    assert_eq!(h.post(&alice, &path, &on).await.status, 303);
-    assert_eq!(h.latest(id).await.0, 1);
+    assert!(json.get("authored_prompt").is_none(), "{json}");
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn a_refused_save_writes_nothing(pool: PgPool) {
+async fn the_page_lists_inline_subagents_escaped_for_owner_and_reader(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     let bob = h.session("bob", 'b').await;
-    h.item("sk-on", "skill", true).await;
-    let mine = h.profile(&alice, "mine", "{}", false).await;
-    let open = h.profile(&alice, "open", "{}", true).await;
-    let path = format!("/profiles/{mine}/selection");
-    for body in ["", "csrf=", "csrf=wrong", "prompt=x"] {
-        assert_eq!(h.post(&alice, &path, body).await.status, 403, "{body}");
+    let json = serde_json::json!({
+        "subagents": [
+            { "name": "reviewer", "body": "review-marker <script>alert(1)</script>" },
+            { "name": "planner", "body": "plan-marker" }
+        ]
+    })
+    .to_string();
+    let id = h.profile(&alice, "agents", &json, true).await;
+    for who in [&alice, &bob] {
+        let page = h.get(who, &format!("/profiles/{id}")).await;
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("id=\"subagents\""));
+        assert!(page.body.contains("id=\"subagent-reviewer\""));
+        assert!(page.body.contains("id=\"subagent-planner\""));
+        assert!(!page.body.contains("<script>alert"));
+        assert!(page.body.contains("review-marker &lt;script&gt;"));
     }
-    let forbidden = format!("csrf={}&prompt=a%0Db", alice.csrf);
-    assert_eq!(h.post(&alice, &path, &forbidden).await.status, 400);
-    let over = format!("csrf={}&prompt={}", alice.csrf, "x".repeat(70_000));
-    assert_eq!(h.post(&alice, &path, &over).await.status, 413);
-    let body = format!("csrf={}&prompt=hi", bob.csrf);
-    assert_eq!(h.post(&bob, &path, &body).await.status, 404);
-    let shared = format!("/profiles/{open}/selection");
-    assert_eq!(h.post(&bob, &shared, &body).await.status, 403);
-    assert_eq!(h.latest(mine).await.0, 1);
-    assert_eq!(h.latest(open).await.0, 1);
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn a_save_obeys_the_model_allowlist(pool: PgPool) {
-    let h = Harness::start_allowing(pool, "opus").await;
-    let alice = h.session("alice", 'a').await;
-    let id = h
-        .profile(&alice, "mine", r#"{"model":"sonnet"}"#, false)
-        .await;
-    let body = format!("csrf={}&prompt=hi", alice.csrf);
-    let reply = h
-        .post(&alice, &format!("/profiles/{id}/selection"), &body)
-        .await;
-    assert_eq!(reply.status, 403);
-    assert_eq!(h.latest(id).await.0, 1);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn empty_kinds_are_not_rendered(pool: PgPool) {
+async fn a_profile_without_subagents_shows_no_subagent_section(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    h.item("sk-on", "skill", true).await;
-    let id = h.profile(&alice, "mine", "{}", false).await;
+    let id = h.profile(&alice, "plain", "{}", false).await;
     let page = h.get(&alice, &format!("/profiles/{id}")).await;
-    assert!(page.body.contains("id=\"kind-skill\""));
-    assert!(!page.body.contains("id=\"kind-tool\""));
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("id=\"content\""));
+    assert!(!page.body.contains("id=\"subagents\""));
     h.finish().await;
 }

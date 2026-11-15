@@ -686,9 +686,8 @@ async fn lock_for_owner(
 ///
 /// The content is parsed and path-guarded before any query. The profile row is then locked
 /// `FOR UPDATE` inside the transaction and its owner compared with `caller`. Only an owner's
-/// save reaches the model allowlist and then the selection refusal: a non-empty selection is refused with
-/// [`ProfileFault::Selection`] (ADR-0078), so the web selection editor can save a profile only
-/// with every item on. Identical content returns
+/// save reaches the model allowlist and then the selection refusal: a non-empty selection is
+/// refused with [`ProfileFault::Selection`] (ADR-0078). Identical content returns
 /// the existing version with `created` false and makes it the latest, so content equal to
 /// an older version moves latest back to that version without a new row.
 ///

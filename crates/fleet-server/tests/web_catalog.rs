@@ -1,7 +1,8 @@
 //! The `/users/{id}/capabilities` page behind `admin_gate`: GET and POST against no session, a
-//! non-admin, an admin, an admin demoted after login, and a missing or wrong CSRF token; the
-//! admin-only Catalog nav link; then grant and revoke as an admin. The tests need a Postgres superuser URL in `DATABASE_URL` for
-//! `#[sqlx::test]` and live in their own binary because each one binds a socket.
+//! non-admin, an admin, an admin demoted after login, and a missing or wrong CSRF token; no
+//! Catalog nav link and no `/catalog` page; then grant and revoke as an admin. The tests need a
+//! Postgres superuser URL in `DATABASE_URL` for `#[sqlx::test]` and live in their own binary
+//! because each one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -357,60 +358,50 @@ async fn post_as_an_admin_with_a_wrong_csrf_is_forbidden(pool: PgPool) {
 }
 
 const LINK: &str = "href=\"/catalog\"";
-const LINK_CURRENT: &str =
-    "<a class=\"menu-active\" href=\"/catalog\" aria-current=\"page\">Catalog</a>";
-const LINK_PLAIN: &str = "<a href=\"/catalog\">Catalog</a>";
 
 #[sqlx::test]
-async fn an_admin_sees_the_catalog_link_on_other_pages_unmarked(pool: PgPool) {
+async fn no_page_shows_a_catalog_link_to_an_admin_or_a_non_admin(pool: PgPool) {
     let h = Harness::start(pool).await;
     let root = h.session("root", 'b', true).await;
-    for path in ["/account", "/jobs", "/tokens"] {
-        let (status, _, page) = h.fetch("GET", path, Some(&root.cookie), None).await;
-        assert_eq!(status, 200, "{path}");
-        assert!(page.contains(LINK_PLAIN), "{path}");
-        assert!(!page.contains(LINK_CURRENT), "{path}");
-    }
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_non_admin_sees_no_catalog_link(pool: PgPool) {
-    let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a', false).await;
-    for path in ["/account", "/jobs", "/tokens"] {
-        let (status, _, page) = h.fetch("GET", path, Some(&alice.cookie), None).await;
+    let caps = caps_path(root.user_id);
+    for (who, path) in [
+        (&root, "/account"),
+        (&root, "/jobs"),
+        (&root, "/tokens"),
+        (&root, "/profiles"),
+        (&root, caps.as_str()),
+        (&alice, "/account"),
+        (&alice, "/jobs"),
+    ] {
+        let (status, _, page) = h.fetch("GET", path, Some(&who.cookie), None).await;
         assert_eq!(status, 200, "{path}");
-        assert!(!page.contains(LINK), "{path}");
         assert!(page.contains("href=\"/account\""), "{path}");
+        assert!(!page.contains(LINK), "{path}");
     }
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn a_demoted_admin_loses_the_catalog_link_on_the_next_request(pool: PgPool) {
+async fn the_catalog_pages_are_not_found_for_an_admin(pool: PgPool) {
     let h = Harness::start(pool).await;
     let root = h.session("root", 'b', true).await;
-    let (_, _, page) = h.fetch("GET", "/account", Some(&root.cookie), None).await;
-    assert!(page.contains(LINK_PLAIN));
-    h.users.set_admin(root.user_id, false).await.unwrap();
-    let (status, _, page) = h.fetch("GET", "/account", Some(&root.cookie), None).await;
-    assert_eq!(status, 200);
-    assert!(!page.contains(LINK));
+    for path in ["/catalog", "/catalog/sk-one"] {
+        let (status, _, _) = h.fetch("GET", path, Some(&root.cookie), None).await;
+        assert_eq!(status, 404, "{path}");
+    }
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_capability_page_marks_the_catalog_link_current(pool: PgPool) {
+async fn the_capability_page_marks_no_nav_entry_current(pool: PgPool) {
     let h = Harness::start(pool).await;
     let root = h.session("root", 'b', true).await;
     let path = caps_path(root.user_id);
     let (status, _, page) = h.fetch("GET", &path, Some(&root.cookie), None).await;
     assert_eq!(status, 200);
-    assert!(page.contains(LINK_CURRENT));
-    assert!(!page.contains(LINK_PLAIN));
-    assert_eq!(page.matches("aria-current=\"page\"").count(), 2);
-    assert_eq!(page.matches(LINK_CURRENT).count(), 2);
+    assert!(page.contains("href=\"/profiles\""));
+    assert_eq!(page.matches("aria-current=\"page\"").count(), 0);
     h.finish().await;
 }
 
