@@ -10,7 +10,6 @@ use std::time::Duration;
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
 use fleet_core::Profile;
-use fleet_core::catalog::{CatalogItem, CatalogKind};
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
@@ -292,19 +291,42 @@ async fn list_shows_owner_and_visibility_and_share_flips_it(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn show_prints_owner_visibility_selection_and_prompt(pool: PgPool) {
+async fn show_prints_owner_visibility_and_prompt(pool: PgPool) {
     let addr = serve(pool).await;
     create(addr, "alpha", ONE).await;
     let (result, out) = cli(addr, &["profile", "show", "alpha"]).await;
     result.unwrap();
     assert_eq!(field(&out, "visibility"), "private");
     assert_ne!(field(&out, "owner"), "");
-    assert_eq!(field(&out, "selection"), "-");
     assert_eq!(field(&out, "prompt"), "-");
     cli(addr, &["profile", "share", "alpha"]).await.0.unwrap();
     let (result, out) = cli(addr, &["profile", "show", "alpha@1"]).await;
     result.unwrap();
     assert_eq!(field(&out, "visibility"), "shared");
+}
+
+#[test]
+fn profile_help_lists_no_selection_or_item_subcommand() {
+    let err = Cli::try_parse_from(["fleet", "profile", "--help"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = err.render().to_string().to_lowercase();
+    assert!(help.contains("capture"), "{help}");
+    assert!(!help.contains("selection"), "{help}");
+    assert!(!help.contains("catalog"), "{help}");
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.trim_start().starts_with("item ")),
+        "{help}"
+    );
+}
+
+#[test]
+fn profile_item_is_an_unknown_subcommand_with_exit_2() {
+    let err = Cli::try_parse_from(["fleet", "profile", "item", "alpha", "skill", "tdd", "off"])
+        .unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    assert_eq!(err.exit_code(), 2);
 }
 
 #[sqlx::test]
@@ -321,7 +343,6 @@ async fn share_of_an_unknown_name_fails_and_prints_nothing(pool: PgPool) {
 struct Admin {
     addr: SocketAddr,
     token: String,
-    pool: PgPool,
 }
 
 async fn serve_admin(pool: PgPool) -> Admin {
@@ -336,7 +357,6 @@ async fn serve_admin(pool: PgPool) -> Admin {
     Admin {
         addr,
         token: String::from_utf8(token.token.expose().to_vec()).unwrap(),
-        pool,
     }
 }
 
@@ -360,20 +380,6 @@ async fn run_as(admin: &Admin, args: &[&str], stdin: &[u8]) -> (Result<(), CliEr
     .await
     .unwrap();
     (result, String::from_utf8_lossy(&out).into_owned())
-}
-
-async fn add_item(admin: &Admin, kind: CatalogKind, id: &str) {
-    let item = CatalogItem::new(kind, id, id, "body").unwrap();
-    sqlx::query(
-        "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
-         VALUES ($1, $2, $1, 'body', $3, true)",
-    )
-    .bind(id)
-    .bind(kind.as_str())
-    .bind(item.digest().as_slice())
-    .execute(&admin.pool)
-    .await
-    .unwrap();
 }
 
 async fn show_as(admin: &Admin, target: &str) -> String {
@@ -417,77 +423,6 @@ async fn pin_legacy_selection(pool: &PgPool, name: &str, json: &str) {
 }
 
 #[sqlx::test]
-async fn item_off_is_refused_with_the_selection_message_and_writes_nothing(pool: PgPool) {
-    let admin = serve_admin(pool).await;
-    add_item(&admin, CatalogKind::Skill, "tdd").await;
-    run_as(
-        &admin,
-        &["profile", "create", "alpha", "--file", "-"],
-        ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    assert_selection_refused(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "off"],
-        b"",
-    )
-    .await;
-    let shown = show_as(&admin, "alpha").await;
-    assert_eq!(field(&shown, "version"), "1");
-    assert_eq!(field(&shown, "selection"), "-");
-}
-
-#[sqlx::test]
-async fn item_on_keeping_a_legacy_selection_is_refused_and_writes_nothing(pool: PgPool) {
-    let admin = serve_admin(pool.clone()).await;
-    add_item(&admin, CatalogKind::Skill, "tdd").await;
-    add_item(&admin, CatalogKind::Context, "style").await;
-    run_as(
-        &admin,
-        &["profile", "create", "alpha", "--file", "-"],
-        ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    pin_legacy_selection(&pool, "alpha", LEGACY).await;
-    assert_selection_refused(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "on"],
-        b"",
-    )
-    .await;
-    let shown = show_as(&admin, "alpha").await;
-    assert_eq!(field(&shown, "version"), "2");
-    assert_eq!(field(&shown, "selection"), "style,tdd");
-}
-
-#[sqlx::test]
-async fn item_on_of_an_item_already_on_writes_no_version(pool: PgPool) {
-    let admin = serve_admin(pool).await;
-    add_item(&admin, CatalogKind::Skill, "tdd").await;
-    run_as(
-        &admin,
-        &["profile", "create", "alpha", "--file", "-"],
-        ONE.as_bytes(),
-    )
-    .await
-    .0
-    .unwrap();
-    let (result, out) = run_as(
-        &admin,
-        &["profile", "item", "alpha", "skill", "tdd", "on"],
-        b"",
-    )
-    .await;
-    result.unwrap();
-    assert_eq!(field(&out, "version"), "1");
-    assert_eq!(field(&out, "created"), "no");
-}
-
-#[sqlx::test]
 async fn prompt_on_a_legacy_selection_profile_is_refused(pool: PgPool) {
     let admin = serve_admin(pool.clone()).await;
     run_as(
@@ -508,66 +443,8 @@ async fn prompt_on_a_legacy_selection_profile_is_refused(pool: PgPool) {
     assert_eq!(field(&show_as(&admin, "alpha").await, "version"), "2");
 }
 
-#[sqlx::test]
-async fn item_of_an_unknown_profile_is_not_found(pool: PgPool) {
-    let admin = serve_admin(pool).await;
-    let (result, out) = run_as(
-        &admin,
-        &["profile", "item", "missing", "skill", "tdd", "off"],
-        b"",
-    )
-    .await;
-    let text = result.unwrap_err().to_string();
-    assert!(text.contains("NotFound"), "{text}");
-    assert_eq!(out, "");
-}
-
-#[sqlx::test]
-async fn hostile_item_arguments_are_usage_errors_without_a_connection(pool: PgPool) {
-    drop(pool);
-    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let long = "a".repeat(65);
-    let ids = [
-        "",
-        "A",
-        "a b",
-        "a\n",
-        "a\r\n",
-        "a\u{85}",
-        "a\u{2028}",
-        "../x",
-        "a:b",
-        "a\\b",
-        "_a",
-        "\u{e9}",
-        "a\0b",
-        long.as_str(),
-        "[::1]",
-        "u@h",
-    ];
-    for id in ids {
-        let (result, out) = cli(dead, &["profile", "item", "alpha", "skill", id, "off"]).await;
-        let err = result.unwrap_err();
-        assert_eq!(err.exit_code(), 2, "{id:?}");
-        assert!(matches!(err, CliError::Usage(_)), "{id:?}");
-        assert_eq!(out, "");
-    }
-}
-
 #[test]
-fn hostile_kind_and_state_are_refused_by_the_parser() {
-    for kind in ["", "Skill", "skills", "skill\n", "tool ", "x", "\u{e9}"] {
-        let args = ["fleet", "profile", "item", "alpha", kind, "tdd", "off"];
-        assert!(Cli::try_parse_from(args).is_err(), "{kind:?}");
-    }
-    for state in ["", "ON", "true", "1", "on ", "enable"] {
-        let args = ["fleet", "profile", "item", "alpha", "skill", "tdd", state];
-        assert!(Cli::try_parse_from(args).is_err(), "{state:?}");
-    }
-    for kind in ["skill", "subagent", "tool", "context"] {
-        let args = ["fleet", "profile", "item", "alpha", kind, "tdd", "on"];
-        assert!(Cli::try_parse_from(args).is_ok(), "{kind}");
-    }
+fn prompt_without_a_file_is_refused_by_the_parser() {
     assert!(Cli::try_parse_from(["fleet", "profile", "prompt", "alpha"]).is_err());
 }
 
@@ -597,7 +474,6 @@ async fn prompt_sets_replaces_and_keeps_other_fields(pool: PgPool) {
         field(&shown, "content").contains(r#""authored_prompt":"be brief\nand kind\té""#),
         "{shown}"
     );
-    assert_eq!(field(&shown, "selection"), "-");
     assert!(
         field(&shown, "content").contains("\"claude_md\":\"one\""),
         "{shown}"

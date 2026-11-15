@@ -6,8 +6,7 @@
 //! the same observed set, or both refused with the same refusal class and, where the web
 //! renders a reason, the same text. `Differs` names a documented gap and passes only while
 //! the two surfaces still disagree, so closing a gap turns its row red until the entry is
-//! changed to `Same`. `Absent` on a surface means the web form cannot express the request.
-//! Every row also asserts its guarded side effect against the database on each surface.
+//! changed to `Same`. Every row also asserts its guarded side effect against the database on each surface.
 //!
 //! The web renders no reason text for a 403 or a 404, only the status, so for those the two
 //! surfaces are compared by refusal class: `PermissionDenied` is 403, `NotFound` is 404 and
@@ -47,22 +46,14 @@ const ORIGIN: &str = "https://fleet.example.com";
 const BOX_TOKEN: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT_TOKEN: &str = "client-token-0123456789abcdef012345";
 const MARKER: &str = "secret-marker";
-const ON: &str = "sk-a";
-const SECOND: &str = "sk-b";
-const GONE: &str = "sk-gone";
 const BASE_JSON: &str = r#"{"claude_md":"secret-marker"}"#;
-const OFF_JSON: &str =
-    r#"{"claude_md":"secret-marker","selection":[{"item_id":"sk-a","enabled":false}]}"#;
 const PROMPT: &str = "be brief";
-const SEED_BODY: &str = "body";
 
 const REQUIRED_OPERATIONS: &[&str] = &[
     "list",
     "show",
     "share",
     "unshare",
-    "item-on",
-    "item-off",
     "set-prompt",
     "grant",
     "revoke",
@@ -94,7 +85,6 @@ enum Refusal {
 enum Outcome {
     Done(Vec<String>),
     Refused(Refusal, String),
-    Absent,
     Unexpected(String),
 }
 
@@ -113,14 +103,12 @@ fn agree(cli: &Outcome, web: &Outcome) -> bool {
 enum Shape {
     Done,
     Refused(Refusal),
-    Absent,
 }
 
 fn shape(outcome: &Outcome) -> Option<Shape> {
     match outcome {
         Outcome::Done(_) => Some(Shape::Done),
         Outcome::Refused(kind, _) => Some(Shape::Refused(*kind)),
-        Outcome::Absent => Some(Shape::Absent),
         Outcome::Unexpected(_) => None,
     }
 }
@@ -137,8 +125,6 @@ struct Row {
     class: Class,
 }
 
-const D_UNKNOWN_ITEM: &str = "the CLI can name any item id and the server refuses the selection; the web form only offers catalog rows, so an unknown id cannot be sent";
-const D_DISABLED_ITEM: &str = "the CLI can name an admin-disabled item and the server refuses the selection; the web form renders it without a toggle so it cannot be switched";
 const D_HOSTILE_PROMPT: &str =
     "both refuse a control character in the prompt, with different message text";
 const D_UNKNOWN_CAP: &str = "both refuse the unknown capability as invalid, with different text";
@@ -192,49 +178,6 @@ const ROWS: &[Row] = &[
     Row {
         name: "unshare/non-owner-private",
         op: "unshare",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/owner",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/non-owner-shared",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/non-owner-private",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/unknown-item",
-        op: "item-off",
-        class: Class::Differs(
-            D_UNKNOWN_ITEM,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Absent,
-        ),
-    },
-    Row {
-        name: "item-off/admin-disabled",
-        op: "item-off",
-        class: Class::Differs(
-            D_DISABLED_ITEM,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Absent,
-        ),
-    },
-    Row {
-        name: "item-on/owner",
-        op: "item-on",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-on/no-change",
-        op: "item-on",
         class: Class::Same,
     },
     Row {
@@ -312,15 +255,13 @@ const REASON_NO_SUCH_USER: &str = "no such user";
 /// The exact refusal the CLI must give on a row closed by the stricter policy.
 fn pinned(name: &str) -> Option<(Refusal, &'static str)> {
     match name {
-        "item-off/non-owner-shared" | "set-prompt/non-owner-shared" => {
-            Some((Refusal::Forbidden, REASON_NOT_OWNER))
-        }
+        "set-prompt/non-owner-shared" => Some((Refusal::Forbidden, REASON_NOT_OWNER)),
         "revoke/unknown-user" => Some((Refusal::NotFound, REASON_NO_SUCH_USER)),
         _ => None,
     }
 }
 
-type State = (Vec<String>, Option<String>);
+type State = Option<String>;
 
 struct Persona {
     id: i64,
@@ -499,20 +440,15 @@ impl Rig {
     }
 
     async fn profile(&self, owner: &Persona, name: &str, json: &str, shared: bool) -> i64 {
-        let parsed = Profile::from_json(json.as_bytes()).unwrap();
-        if parsed.selection.is_empty() {
-            create_owned(
-                &self.pool,
-                Some(owner.id),
-                None,
-                name,
-                ProfileContent::Json(json),
-            )
-            .await
-            .unwrap();
-        } else {
-            self.legacy(owner, name, &parsed).await;
-        }
+        create_owned(
+            &self.pool,
+            Some(owner.id),
+            None,
+            name,
+            ProfileContent::Json(json),
+        )
+        .await
+        .unwrap();
         sqlx::query_scalar(
             "UPDATE profile SET visibility = $3 WHERE owner_user_id = $1 AND name = $2 RETURNING id",
         )
@@ -522,56 +458,6 @@ impl Rig {
         .fetch_one(&self.pool)
         .await
         .unwrap()
-    }
-
-    async fn legacy(&self, owner: &Persona, name: &str, profile: &Profile) {
-        let canonical = profile.canonical_json();
-        let hash = profile.hash();
-        sqlx::query(
-            "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(hash.as_bytes().as_slice())
-        .bind(canonical.as_slice())
-        .bind(i32::try_from(canonical.len()).unwrap())
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
-             RETURNING id",
-        )
-        .bind(owner.id)
-        .bind(name)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO profile_version (profile_id, version, hash) VALUES ($1, 1, $2)")
-            .bind(id)
-            .bind(hash.as_bytes().as_slice())
-            .execute(&self.pool)
-            .await
-            .unwrap();
-    }
-
-    async fn item(&self, id: &str, enabled: bool) {
-        sqlx::query(
-            "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
-             VALUES ($1, 'skill', $1, $3, sha256($2::bytea), $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(SEED_BODY.as_bytes())
-        .bind(SEED_BODY)
-        .bind(enabled)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-    }
-
-    async fn catalog(&self) {
-        self.item(ON, true).await;
-        self.item(SECOND, true).await;
-        self.item(GONE, false).await;
     }
 
     async fn latest(&self, id: i64) -> (i32, State) {
@@ -585,13 +471,8 @@ impl Rig {
         .await
         .unwrap();
         let profile = Profile::from_stored_json(&content).unwrap();
-        let off = profile
-            .selection
-            .ids()
-            .map(|id| id.as_str().to_owned())
-            .collect();
         let prompt = profile.authored_prompt.map(|text| text.as_str().to_owned());
-        (version, (off, prompt))
+        (version, prompt)
     }
 
     async fn visibility(&self, id: i64) -> String {
@@ -618,13 +499,6 @@ impl Rig {
         .fetch_one(&self.pool)
         .await
         .unwrap()
-    }
-
-    async fn enabled_items(&self) -> Vec<String> {
-        sqlx::query_scalar("SELECT id FROM catalog_items WHERE admin_enabled ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .unwrap()
     }
 }
 
@@ -698,7 +572,6 @@ fn named(base: &str, surface: Surface) -> String {
 }
 
 async fn list_row(rig: &Rig, surface: Surface, as_owner: bool) -> Outcome {
-    rig.catalog().await;
     rig.profile(&rig.owner, "hidden", BASE_JSON, false).await;
     rig.profile(&rig.owner, "open", BASE_JSON, true).await;
     rig.profile(&rig.other, "otto-own", BASE_JSON, false).await;
@@ -796,29 +669,11 @@ async fn visibility_row(
 
 #[derive(Clone, Copy)]
 enum Edit {
-    ItemOff(&'static str),
-    ItemOn(&'static str),
     Prompt(&'static str),
 }
 
-impl Edit {
-    fn expected(self) -> (Vec<String>, Option<&'static str>) {
-        match self {
-            Self::ItemOff(id) => (vec![id.to_owned()], None),
-            Self::ItemOn(_) => (Vec::new(), None),
-            Self::Prompt(text) => (Vec::new(), Some(text)),
-        }
-    }
-}
-
-async fn web_edit(rig: &Rig, who: &Persona, id: i64, off: &[&str], prompt: &str) -> Reply {
-    let mut fields = String::new();
-    for item in rig.enabled_items().await {
-        if !off.contains(&item.as_str()) {
-            let _ = write!(fields, "on_{item}=1&");
-        }
-    }
-    let _ = write!(fields, "prompt={}", enc(prompt));
+async fn web_edit(rig: &Rig, who: &Persona, id: i64, prompt: &str) -> Reply {
+    let fields = format!("prompt={}", enc(prompt));
     rig.post(who, &format!("/profiles/{id}/selection"), &fields)
         .await
 }
@@ -827,7 +682,6 @@ async fn web_edit(rig: &Rig, who: &Persona, id: i64, off: &[&str], prompt: &str)
 enum Mode {
     Plain,
     Hostile,
-    WebAbsent,
 }
 
 struct EditCase {
@@ -839,7 +693,6 @@ struct EditCase {
 }
 
 async fn edit_row(rig: &Rig, surface: Surface, case: EditCase) -> Outcome {
-    rig.catalog().await;
     let name = named("prof", surface);
     let id = rig
         .profile(&rig.owner, &name, case.start, case.shared)
@@ -851,18 +704,9 @@ async fn edit_row(rig: &Rig, surface: Surface, case: EditCase) -> Outcome {
     } else {
         &rig.other
     };
-    let start_off = before.1.0.clone();
     let outcome = match surface {
         Surface::Cli => {
             let (result, _) = match case.edit {
-                Edit::ItemOff(item) => {
-                    rig.cli(who, &["profile", "item", &name, "skill", item, "off"], b"")
-                        .await
-                }
-                Edit::ItemOn(item) => {
-                    rig.cli(who, &["profile", "item", &name, "skill", item, "on"], b"")
-                        .await
-                }
                 Edit::Prompt(text) => {
                     let text = if case.mode == Mode::Hostile {
                         "a\rb"
@@ -879,30 +723,15 @@ async fn edit_row(rig: &Rig, surface: Surface, case: EditCase) -> Outcome {
             };
             cli_outcome(&result, Vec::new())
         }
-        Surface::Web if case.mode == Mode::WebAbsent => Outcome::Absent,
         Surface::Web => {
             let reply = match case.edit {
-                Edit::ItemOff(item) => {
-                    let mut off: Vec<&str> = start_off.iter().map(String::as_str).collect();
-                    off.push(item);
-                    web_edit(rig, who, id, &off, "").await
-                }
-                Edit::ItemOn(item) => {
-                    let off: Vec<&str> = start_off
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|kept| *kept != item)
-                        .collect();
-                    web_edit(rig, who, id, &off, "").await
-                }
                 Edit::Prompt(text) => {
                     let text = if case.mode == Mode::Hostile {
                         "a\rb"
                     } else {
                         text
                     };
-                    let off: Vec<&str> = start_off.iter().map(String::as_str).collect();
-                    web_edit(rig, who, id, &off, text).await
+                    web_edit(rig, who, id, text).await
                 }
             };
             web_outcome(&reply, Vec::new())
@@ -922,20 +751,9 @@ async fn effect(
     outcome: &Outcome,
 ) {
     if case.as_owner && matches!(outcome, Outcome::Done(_)) {
-        let (mut off, prompt) = case.edit.expected();
-        if let Edit::ItemOff(_) = case.edit {
-            off.extend(before.1.0.iter().cloned());
-            off.sort();
-        }
-        let unchanged =
-            matches!(case.edit, Edit::ItemOn(id) if !before.1.0.iter().any(|kept| kept == id));
-        if unchanged {
-            assert_eq!(after, before, "{surface} no-op changed the profile");
-        } else {
-            assert_eq!(after.0, before.0 + 1, "{surface}");
-            assert_eq!(after.1.0, off, "{surface}");
-            assert_eq!(after.1.1.as_deref(), prompt, "{surface}");
-        }
+        let Edit::Prompt(prompt) = case.edit;
+        assert_eq!(after.0, before.0 + 1, "{surface}");
+        assert_eq!(after.1.as_deref(), Some(prompt), "{surface}");
     } else {
         assert_eq!(
             after, before,
@@ -1092,13 +910,6 @@ rows! {
     unshare_owner: "unshare/owner" => async |r, s| visibility_row(r, s, true, true, false).await;
     unshare_foreign_shared: "unshare/non-owner-shared" => async |r, s| visibility_row(r, s, false, true, false).await;
     unshare_foreign_private: "unshare/non-owner-private" => async |r, s| visibility_row(r, s, false, false, false).await;
-    off_owner: "item-off/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_foreign_shared: "item-off/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_foreign_private: "item-off/non-owner-private" => async |r, s| edit_row(r, s, edit(false, false, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_unknown: "item-off/unknown-item" => async |r, s| edit_row(r, s, EditCase { mode: Mode::WebAbsent, ..edit(true, false, BASE_JSON, Edit::ItemOff("nope")) }).await;
-    off_disabled: "item-off/admin-disabled" => async |r, s| edit_row(r, s, EditCase { mode: Mode::WebAbsent, ..edit(true, false, BASE_JSON, Edit::ItemOff(GONE)) }).await;
-    on_owner: "item-on/owner" => async |r, s| edit_row(r, s, edit(true, false, OFF_JSON, Edit::ItemOn(ON))).await;
-    on_no_change: "item-on/no-change" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::ItemOn(ON))).await;
     prompt_owner: "set-prompt/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::Prompt(PROMPT))).await;
     prompt_foreign_shared: "set-prompt/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::Prompt(PROMPT))).await;
     prompt_hostile: "set-prompt/hostile" => async |r, s| edit_row(r, s, EditCase { mode: Mode::Hostile, ..edit(true, false, BASE_JSON, Edit::Prompt(PROMPT)) }).await;
@@ -1157,7 +968,6 @@ fn agreement_compares_the_class_and_the_text() {
         &Outcome::Done(Vec::new()),
         &refused(Refusal::Forbidden, "")
     ));
-    assert!(!agree(&Outcome::Absent, &Outcome::Absent));
     assert!(!agree(
         &Outcome::Done(vec!["a".to_owned()]),
         &Outcome::Done(Vec::new())

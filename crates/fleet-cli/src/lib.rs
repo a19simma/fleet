@@ -306,7 +306,7 @@ pub enum ProfileAction {
     },
     /// List every profile with its latest version, hash, owner and visibility.
     List,
-    /// Show a profile: owner, visibility, selection, authored prompt, content, version and hash.
+    /// Show a profile: owner, visibility, authored prompt, content, version and hash.
     Show {
         /// Profile name, or `name@version` for a pinned version.
         target: String,
@@ -320,21 +320,6 @@ pub enum ProfileAction {
     Unshare {
         /// Profile name.
         name: String,
-    },
-    /// Switch one catalog item on or off in a profile. Saves a new version, or keeps the
-    /// current one when nothing changes. The server refuses an id it does not know.
-    Item {
-        /// Profile name.
-        profile: String,
-        /// Item kind: skill, subagent, tool or context. Checked for spelling only; the server
-        /// matches the id alone, so the same id under another kind is also switched off.
-        #[arg(value_parser = ["skill", "subagent", "tool", "context"])]
-        kind: String,
-        /// Catalog item id: 1 to 64 characters of lowercase letters, digits, `_` and `-`.
-        id: String,
-        /// `off` stores the item as switched off; `on` removes it from the stored selection.
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
     },
     /// Set the authored prompt of a profile from a file or stdin. Saves a new version, or
     /// keeps the current one when nothing changes. Empty input clears the prompt.
@@ -1207,10 +1192,6 @@ async fn run_family(
     retro::execute(call, &mut session.retro, &session.scrub, out).await
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per profile verb; each arm only routes to its module"
-)]
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
@@ -1286,24 +1267,6 @@ async fn run_profile(
             let session = session(env, timeouts).await?;
             let mut client = session.profiles;
             profile::set_shared(&mut client, &session.scrub, name, false, out).await
-        }
-        ProfileAction::Item {
-            profile: name,
-            kind: _,
-            id,
-            state,
-        } => {
-            let id = profile::item_id(&id)?;
-            let session = session(env, timeouts).await?;
-            let mut client = session.profiles;
-            profile::edit(
-                &mut client,
-                &session.scrub,
-                name,
-                |content| profile::set_item(content, &id, state == "on"),
-                out,
-            )
-            .await
         }
         ProfileAction::Prompt {
             profile: name,
