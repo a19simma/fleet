@@ -1,0 +1,380 @@
+//! Local Profile store: content-addressed objects, named refs and a single-writer lock.
+//!
+//! Layout under the root: `lock`, `objects/<hash>.json` (canonical Profile bytes, read-only,
+//! re-hashed on every read) and `refs.json` (name to hash, origin and provenance).
+
+mod lock;
+mod root;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fleet_core::{Profile, ProfileHash};
+use fleet_proto::MAX_PROFILE_JSON_BYTES;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub use lock::StoreLock;
+pub use root::{STORE_VAR, StoreRoot, resolve_store_root};
+
+/// A store failure. Messages are fixed and never echo paths or stored content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// The home or working directory handed to the resolver is relative.
+    NotAbsolute,
+    /// The chosen root lies inside `~/.config/fleet`.
+    ForbiddenRoot,
+    /// Another live process holds the store lock.
+    LockHeld,
+    /// A stored object's bytes do not match its hash.
+    Tampered,
+    /// A stored object is a symlink or not a regular file.
+    NotRegularFile,
+    /// No object exists for the hash.
+    MissingObject,
+    /// A stored file exceeds the size cap.
+    TooLarge,
+    /// `refs.json` is malformed, has a duplicate key or a bad name or hash.
+    InvalidRefs,
+    /// A ref name is outside the allowed alphabet or length.
+    InvalidRefName,
+    /// A filesystem operation failed.
+    Io(ErrorKind),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAbsolute => write!(
+                f,
+                "profile store: home or working directory is not absolute"
+            ),
+            Self::ForbiddenRoot => write!(
+                f,
+                "profile store: root must not be inside the fleet config directory"
+            ),
+            Self::LockHeld => write!(f, "profile store: locked by another fleet process"),
+            Self::Tampered => write!(f, "profile store: object does not match its hash"),
+            Self::NotRegularFile => write!(f, "profile store: object is not a regular file"),
+            Self::MissingObject => write!(f, "profile store: object not found"),
+            Self::TooLarge => write!(f, "profile store: file exceeds the size limit"),
+            Self::InvalidRefs => write!(f, "profile store: refs.json is invalid"),
+            Self::InvalidRefName => write!(f, "profile store: invalid profile name"),
+            Self::Io(kind) => write!(f, "profile store: filesystem error: {kind}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+fn io(e: &std::io::Error) -> StoreError {
+    StoreError::Io(e.kind())
+}
+
+const REF_NAME_MAX: usize = 64;
+
+/// A local profile name: 1 to 64 of `A-Z a-z 0-9 . _ -`, not starting with `.` or `-`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RefName(String);
+
+impl RefName {
+    /// Validates a name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidRefName`] for any other input.
+    pub fn new(raw: &str) -> Result<Self, StoreError> {
+        let ok = (1..=REF_NAME_MAX).contains(&raw.len())
+            && !raw.starts_with(['.', '-'])
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if ok {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(StoreError::InvalidRefName)
+        }
+    }
+
+    /// The name text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One ref: the object it names and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefEntry {
+    /// The object hash.
+    pub hash: ProfileHash,
+    /// Where the Profile came from, such as `local` or `server`.
+    pub origin: String,
+    /// Free-form provenance, such as the server Profile id and version.
+    pub provenance: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireEntry {
+    hash: String,
+    origin: String,
+    provenance: String,
+}
+
+/// The name to object map stored in `refs.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refs(BTreeMap<RefName, RefEntry>);
+
+impl Refs {
+    /// The entry for `name`.
+    pub fn get(&self, name: &RefName) -> Option<&RefEntry> {
+        self.0.get(name)
+    }
+
+    /// Sets `name` to `entry`, returning the previous entry.
+    pub fn insert(&mut self, name: RefName, entry: RefEntry) -> Option<RefEntry> {
+        self.0.insert(name, entry)
+    }
+
+    /// Every ref in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&RefName, &RefEntry)> {
+        self.0.iter()
+    }
+
+    fn to_json(&self) -> Vec<u8> {
+        let wire: BTreeMap<&str, WireEntry> = self
+            .0
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.as_str(),
+                    WireEntry {
+                        hash: entry.hash.to_string(),
+                        origin: entry.origin.clone(),
+                        provenance: entry.provenance.clone(),
+                    },
+                )
+            })
+            .collect();
+        #[expect(
+            clippy::expect_used,
+            reason = "a map of strings always serialises to JSON"
+        )]
+        let mut out = serde_json::to_vec_pretty(&wire).expect("refs serialise");
+        out.push(b'\n');
+        out
+    }
+}
+
+impl<'de> Deserialize<'de> for Refs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RefsVisitor;
+        impl<'de> Visitor<'de> for RefsVisitor {
+            type Value = Refs;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a map of profile names")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Refs, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((name, wire)) = map.next_entry::<String, WireEntry>()? {
+                    let name = RefName::new(&name).map_err(|_| de::Error::custom("bad name"))?;
+                    let hash = ProfileHash::from_hex(&wire.hash)
+                        .map_err(|_| de::Error::custom("bad hash"))?;
+                    let entry = RefEntry {
+                        hash,
+                        origin: wire.origin,
+                        provenance: wire.provenance,
+                    };
+                    if out.insert(name, entry).is_some() {
+                        return Err(de::Error::custom("duplicate name"));
+                    }
+                }
+                Ok(Refs(out))
+            }
+        }
+        deserializer.deserialize_map(RefsVisitor)
+    }
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// An opened store rooted at a resolved [`StoreRoot`].
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+fn read_capped(file: std::fs::File) -> Result<Vec<u8>, StoreError> {
+    let cap = u64::try_from(MAX_PROFILE_JSON_BYTES).map_err(|_| StoreError::TooLarge)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io(&e))?;
+    if bytes.len() > MAX_PROFILE_JSON_BYTES {
+        return Err(StoreError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+fn write_replace(target: &Path, bytes: &[u8], read_only: bool) -> Result<(), StoreError> {
+    let dir = target
+        .parent()
+        .ok_or(StoreError::Io(ErrorKind::InvalidInput))?;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{n}", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| io(&e))?;
+        file.write_all(bytes).map_err(|e| io(&e))?;
+        file.sync_all().map_err(|e| io(&e))?;
+        if read_only {
+            let mut perms = file.metadata().map_err(|e| io(&e))?.permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(0o444);
+            }
+            #[cfg(not(unix))]
+            perms.set_readonly(true);
+            file.set_permissions(perms).map_err(|e| io(&e))?;
+        }
+        std::fs::rename(&tmp, target).map_err(|e| io(&e))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+impl Store {
+    /// Opens the store, creating the root and `objects/` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when a directory cannot be created.
+    pub fn open(root: &StoreRoot) -> Result<Self, StoreError> {
+        let root = root.path().to_path_buf();
+        std::fs::create_dir_all(root.join("objects")).map_err(|e| io(&e))?;
+        Ok(Self { root })
+    }
+
+    /// The store root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Takes the single-writer lock, recovering a lock left by a pid that no longer runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::LockHeld`] when a live process, or an unreadable lock, holds it.
+    pub fn lock(&self) -> Result<StoreLock, StoreError> {
+        lock::acquire(&self.root.join("lock"))
+    }
+
+    fn object_path(&self, hash: &ProfileHash) -> PathBuf {
+        self.root.join("objects").join(format!("{hash}.json"))
+    }
+
+    /// Writes `profile` as `objects/<hash>.json` (read-only) and returns its hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::TooLarge`] past the Profile size cap, else [`StoreError::Io`].
+    pub fn put(&self, _lock: &StoreLock, profile: &Profile) -> Result<ProfileHash, StoreError> {
+        let bytes = profile.canonical_json();
+        if bytes.len() > MAX_PROFILE_JSON_BYTES {
+            return Err(StoreError::TooLarge);
+        }
+        let hash = profile.hash();
+        write_replace(&self.object_path(&hash), &bytes, true)?;
+        Ok(hash)
+    }
+
+    /// Reads the object for `hash`, refusing a symlink, a non-file, or bytes that are not the
+    /// canonical form of a Profile with that hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::MissingObject`], [`StoreError::NotRegularFile`],
+    /// [`StoreError::TooLarge`] or [`StoreError::Tampered`].
+    pub fn get(&self, hash: &ProfileHash) -> Result<Profile, StoreError> {
+        let path = self.object_path(hash);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Err(StoreError::NotRegularFile),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(StoreError::MissingObject),
+            Err(e) => return Err(io(&e)),
+        }
+        let file = open_no_follow(&path).map_err(|_| StoreError::NotRegularFile)?;
+        if !file.metadata().map_err(|e| io(&e))?.is_file() {
+            return Err(StoreError::NotRegularFile);
+        }
+        let bytes = read_capped(file)?;
+        let profile = Profile::from_stored_json(&bytes).map_err(|_| StoreError::Tampered)?;
+        if profile.canonical_json() != bytes || profile.hash() != *hash {
+            return Err(StoreError::Tampered);
+        }
+        Ok(profile)
+    }
+
+    /// Reads `refs.json`; an absent file is an empty map. Every named object must exist as a
+    /// regular file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidRefs`] for bad JSON, duplicate keys, a bad name or a
+    /// non-hex hash, [`StoreError::MissingObject`] for a hash with no object,
+    /// [`StoreError::TooLarge`] past the cap.
+    pub fn read_refs(&self) -> Result<Refs, StoreError> {
+        let file = match open_no_follow(&self.root.join("refs.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Refs::default()),
+            Err(_) => return Err(StoreError::InvalidRefs),
+        };
+        let bytes = read_capped(file)?;
+        let refs: Refs = serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRefs)?;
+        for (_, entry) in refs.iter() {
+            match std::fs::symlink_metadata(self.object_path(&entry.hash)) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                Ok(_) => return Err(StoreError::NotRegularFile),
+                Err(_) => return Err(StoreError::MissingObject),
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Replaces `refs.json` via a temporary file and rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::TooLarge`] past the cap, else [`StoreError::Io`].
+    pub fn write_refs(&self, _lock: &StoreLock, refs: &Refs) -> Result<(), StoreError> {
+        let bytes = refs.to_json();
+        if bytes.len() > MAX_PROFILE_JSON_BYTES {
+            return Err(StoreError::TooLarge);
+        }
+        write_replace(&self.root.join("refs.json"), &bytes, false)
+    }
+}
