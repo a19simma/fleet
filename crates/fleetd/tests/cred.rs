@@ -1077,7 +1077,11 @@ async fn run_loads_the_profile_before_it_fetches_credentials() -> TestResult {
     let mut lane = lane(Ok(good()), Renew::Quiet, None).await?;
     let (_trigger, shutdown) = Shutdown::channel();
     let job = Job {
-        profile: Some(ProfileRef::default()),
+        profile: Some(ProfileRef {
+            name: "p".to_owned(),
+            version: 1,
+            hash: "a".repeat(64),
+        }),
         ..repo_job()
     };
     let result = bounded(Box::pin(lane.runner.run(job, shutdown))).await?;

@@ -50,7 +50,7 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use fleet_core::Redactor;
@@ -88,6 +88,7 @@ use crate::telemetry::Terminal as Ending;
 use crate::toolhook::HookHub;
 use fleet_core::host::HostKind;
 use fleet_core::model_allowlist::ModelAllowlist;
+use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceError, pull};
 mod ci;
 mod codex;
 mod kimi;
@@ -284,6 +285,33 @@ pub fn env_forbidden(name: &str) -> bool {
     STRIPPED_ENV.contains(&name)
         || name.starts_with("FLEETD_")
         || crate::jobenv::reserved_telemetry_name(name)
+}
+
+/// A [`ProfileSource`] over one `GetProfileBlob` call of a [`Reporter`].
+///
+/// It keeps the blob it read, so a refusal can tell a bad `tools` entry from other malformed
+/// bytes.
+struct BlobSource<'a, R> {
+    reporter: &'a R,
+    request: GetProfileBlobRequest,
+    content: OnceLock<Vec<u8>>,
+}
+
+impl<R: Reporter> ProfileSource for BlobSource<'_, R> {
+    type Body = io::Cursor<Vec<u8>>;
+
+    async fn fetch(&self) -> Result<Fetched<Self::Body>, SourceError> {
+        let reply = self
+            .reporter
+            .profile_blob(self.request.clone())
+            .await
+            .map_err(|status| {
+                tracing::warn!(code = ?status.code(), "profile blob fetch failed");
+                profile_apply::source_error(&status)
+            })?;
+        self.content.get_or_init(|| reply.content.clone());
+        profile_apply::fetched(reply)
+    }
 }
 
 /// Sends one `ReportJob` call. The seam lets tests run without a server.
@@ -1018,17 +1046,19 @@ impl<R: Reporter> AgentRunner<R> {
             attempt: job.attempt,
             r#box: box_name.to_owned(),
         };
-        let reply = self
-            .reporter
-            .profile_blob(request)
+        let source = BlobSource {
+            reporter: &self.reporter,
+            request,
+            content: OnceLock::new(),
+        };
+        let pin = profile_apply::job_pin(reference);
+        let pulled = pull(&source, Some(&pin), SnapshotPolicy::Verify)
             .await
-            .map_err(|status| {
-                tracing::warn!(code = ?status.code(), "profile blob fetch failed");
-                LoadError::Fetch
+            .map_err(|err| {
+                LoadError::from_pull(err, source.content.get().map_or(&[], Vec::as_slice))
             })?;
-        let applied = profile_apply::load_stamped(
-            reference,
-            &reply,
+        let applied = profile_apply::apply_pulled(
+            &pulled,
             &self.config.bundle,
             &self.ceilings(),
             self.config.model_allowlist.as_ref(),
@@ -1041,7 +1071,7 @@ impl<R: Reporter> AgentRunner<R> {
                 "profile allow rules dropped by the floor"
             );
         }
-        self.queue_dropped_notes(job, &reply);
+        self.queue_dropped_notes(job, &pulled.profile, &pulled.snapshot);
         self.profiles
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1052,20 +1082,19 @@ impl<R: Reporter> AgentRunner<R> {
     /// Keeps a note for each subagent the job's runner drops, collapsed past `MAX_DROPPED_NOTES`,
     /// for the first stream of the job.
     ///
-    /// The catalog comes from the blob [`profile_apply::load_stamped`] just validated, and the
-    /// selection from its Profile. A catalog or selection that does not resolve, or a runner
-    /// that drops no subagent, keeps nothing.
-    fn queue_dropped_notes(&self, job: &Job, reply: &GetProfileBlobReply) {
-        let Ok(profile) = fleet_core::Profile::from_stored_json(&reply.content) else {
-            return;
-        };
-        let Ok(catalog) = profile_apply::validated_catalog(&reply.catalog) else {
-            return;
-        };
+    /// The catalog is the snapshot the core pull just verified, and the selection comes from
+    /// its Profile. A selection that does not resolve, or a runner that drops no subagent,
+    /// keeps nothing.
+    fn queue_dropped_notes(
+        &self,
+        job: &Job,
+        profile: &fleet_core::Profile,
+        catalog: &[fleet_core::catalog::CatalogEntry],
+    ) {
         let notes = crate::agent::notes::dropped_subagent_events(
             &job.agent,
             &profile.selection,
-            &catalog,
+            catalog,
             &self.job_redactor(&job.job_id),
             0,
             0,
@@ -3463,6 +3492,65 @@ mod tests {
             Redactor::default(),
         );
         assert_eq!(runner.load_profile(&job, "b").await, Err(LoadError::Fetch));
+    }
+
+    #[tokio::test]
+    async fn a_bad_tool_entry_in_a_fetched_blob_keeps_its_own_reason() {
+        let (job, mut reply) = profile_job(&Profile::default());
+        reply.content = br#"{"tools":[{"name":"emacs","version":"1"}]}"#.to_vec();
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::ToolEntry)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetched_context_path_with_a_leading_dot_is_refused() {
+        let profile = Profile {
+            context_files: vec![fleet_core::ContextFile {
+                path: ".github/x.md".to_owned(),
+                text: "x".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        let (job, reply) = profile_job(&profile);
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::Invalid(fleet_core::ProfileInvalid::Path))
+        );
+        assert!(!runner.has_profile(&job));
+    }
+
+    #[tokio::test]
+    async fn a_fetched_windows_device_name_path_is_refused() {
+        let profile = Profile {
+            context_files: vec![fleet_core::ContextFile {
+                path: "notes/CON.md".to_owned(),
+                text: "x".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        let (job, reply) = profile_job(&profile);
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::Invalid(fleet_core::ProfileInvalid::Path))
+        );
+        assert!(!runner.has_profile(&job));
     }
 
     #[tokio::test]
