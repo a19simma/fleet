@@ -1,7 +1,7 @@
 //! Embedded prerendered SvelteKit shell served by axum.
 
 use axum::{
-    Json, Router,
+    Router,
     http::{HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -9,13 +9,11 @@ use axum::{
 use rust_embed::Embed;
 
 mod stream;
-mod ws;
 
 pub use stream::{
     InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
     effective_duration, effective_heartbeat,
 };
-pub use ws::{InvalidPolicy, WsPolicy};
 
 /// Generated Connect and message types for `s4.v1`.
 pub mod proto {
@@ -31,6 +29,7 @@ const FALLBACK: &str = "200.html";
 const FRAME_ANCESTORS: &str = "frame-ancestors 'none'";
 const META_MARKER: &str = "http-equiv=\"content-security-policy\" content=\"";
 const DEFAULT_POLICY: &str = "default-src 'self'";
+const REMOVED: [&str; 3] = ["ws", "me", "stream"];
 
 /// Files built by SvelteKit, embedded at compile time.
 #[derive(Embed)]
@@ -92,16 +91,9 @@ pub fn csp_for(html: &str) -> String {
     format!("{}; {FRAME_ANCESTORS}", policy.unwrap_or(DEFAULT_POLICY))
 }
 
-async fn me() -> Response {
-    let mut res = Json(serde_json::json!({ "name": "Ada" })).into_response();
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res
-}
-
 async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if path.starts_with(API_PREFIX) {
+    if path.starts_with(API_PREFIX) || REMOVED.contains(&path.trim_end_matches('/')) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Resolution::File(name) = resolve(path, |p| Build::get(p).is_some()) else {
@@ -132,13 +124,14 @@ async fn serve(uri: Uri) -> Response {
 }
 
 /// Build the router around a stream service.
-pub fn app(stream: StreamService, ws: WsPolicy) -> Router {
+///
+/// The retired paths `/ws`, `/me` and `/stream` answer 404 instead of the
+/// SPA fallback, as does everything under `/api/`.
+pub fn app(stream: StreamService) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
     Router::new()
-        .route("/api/me", get(me))
         .route_service("/s4.v1.StreamService/{method}", connect)
-        .merge(ws::router(ws))
         .fallback(get(serve))
 }

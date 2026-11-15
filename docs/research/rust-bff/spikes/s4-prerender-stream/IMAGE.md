@@ -19,16 +19,10 @@ Flags:
 
 - `--port <n>`: listen port. The image passes `--port 8080`. Default 3000 outside the image.
 - `--heartbeat-ms <n>`: heartbeat interval for the stream. Default 30000.
-- `--ws-origin <origin>`: allowed WebSocket origin. Repeatable. Default `http://127.0.0.1:<port>` and `http://localhost:<port>`, so a deployed host must pass its public origin.
-- `--ws-session <value>`: the session value `/ws` accepts. Default `dev-session`, a PoC placeholder. It is a command-line argument, so the deploy manifest supplies it. Use a PoC value only and commit no real secret.
 
 The server binds `0.0.0.0` on the container port 8080. The image runs as user 65532:65532. The root filesystem stays read-only.
 
 ## Endpoints
 
 - `/`: embedded shell.
-- `/me`: page.
-- `/stream`: prerendered stream page.
-- `/api/me`: JSON.
-- `/ws`: WebSocket, checked against `--ws-origin` and `--ws-session`.
 - `/s4.v1.StreamService/Watch`: Connect server-streaming RPC. Request fields `heartbeat_ms` and `duration_ms` set the heartbeat interval and the stream length.

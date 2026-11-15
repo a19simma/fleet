@@ -1,11 +1,11 @@
-//! Lookup order, cache headers, CSP header and `/api/me` of the embedded shell.
+//! Lookup order, cache headers, CSP header and retired routes of the embedded shell.
 
 use axum::{
     body::Body,
     http::{Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use s4_prerender_stream::{Resolution, StreamService, WsPolicy, csp_for, resolve};
+use s4_prerender_stream::{Resolution, StreamService, csp_for, resolve};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -16,8 +16,7 @@ async fn get(path: &str) -> Response<Body> {
         .body(Body::empty())
         .expect("valid request");
     let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
-    let policy = WsPolicy::new(vec![], "x".to_owned()).expect("policy");
-    s4_prerender_stream::app(stream, policy)
+    s4_prerender_stream::app(stream)
         .oneshot(req)
         .await
         .expect("infallible")
@@ -126,16 +125,16 @@ async fn root_serves_index_no_cache() {
 
 #[tokio::test]
 async fn extensionless_path_serves_html_file() {
-    let res = get("/me").await;
+    let res = get("/200").await;
     assert_eq!(res.status(), StatusCode::OK);
-    let via_html = text(get("/me.html").await).await;
+    let via_html = text(get("/200.html").await).await;
     assert_eq!(text(res).await, via_html);
     assert_ne!(via_html, text(get("/").await).await);
 }
 
 #[tokio::test]
 async fn html_extension_path_serves_file() {
-    let res = get("/stream.html").await;
+    let res = get("/index.html").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache");
     assert!(header_of(&res, header::CONTENT_TYPE).starts_with("text/html"));
@@ -183,7 +182,7 @@ async fn non_immutable_app_file_is_no_cache() {
 
 #[tokio::test]
 async fn html_csp_header_mirrors_meta_and_forbids_framing() {
-    for path in ["/", "/me", "/stream", "/unknown"] {
+    for path in ["/", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         let body = text(res).await;
@@ -203,7 +202,7 @@ const ANNOUNCER_STYLE_DIRECTIVE: &str =
 
 #[tokio::test]
 async fn html_csp_permits_announcer_style_hash_without_unsafe_inline() {
-    for path in ["/", "/me", "/stream", "/unknown"] {
+    for path in ["/", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         assert!(csp.contains(ANNOUNCER_STYLE_DIRECTIVE), "{path}: {csp}");
@@ -213,7 +212,7 @@ async fn html_csp_permits_announcer_style_hash_without_unsafe_inline() {
 
 #[tokio::test]
 async fn csp_hash_matches_inline_script() {
-    for path in ["/", "/me", "/stream", "/unknown"] {
+    for path in ["/", "/200", "/unknown"] {
         let res = get(path).await;
         let csp = header_of(&res, header::CONTENT_SECURITY_POLICY).to_owned();
         let body = text(res).await;
@@ -226,13 +225,11 @@ async fn csp_hash_matches_inline_script() {
 }
 
 #[tokio::test]
-async fn api_me_returns_json_name() {
-    let res = get("/api/me").await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert!(header_of(&res, header::CONTENT_TYPE).starts_with("application/json"));
-    assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-store");
-    let body: serde_json::Value = serde_json::from_str(&text(res).await).expect("json");
-    assert_eq!(body, serde_json::json!({"name": "Ada"}));
+async fn removed_routes_are_404() {
+    for path in ["/ws", "/api/me", "/me", "/stream", "/me/", "/stream/"] {
+        assert_eq!(get(path).await.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(get("/no/such/route").await.status(), StatusCode::OK);
 }
 
 #[tokio::test]

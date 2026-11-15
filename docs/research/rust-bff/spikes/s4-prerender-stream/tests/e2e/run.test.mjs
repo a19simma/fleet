@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -15,7 +13,6 @@ import { startIdleProxy } from './idle-proxy.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const BINARY = path.resolve(here, '../../target/release/s4-prerender-stream');
 const OUT_DIR = path.join(here, 'out');
-const SESSION = 'e2e-session';
 const GLOBAL_DEADLINE_MS = 300_000;
 const READY_DEADLINE_MS = 10_000;
 const PROXY_IDLE_MS = 3_000;
@@ -80,7 +77,7 @@ async function spawnServer(heartbeatMs) {
   const origin = `http://127.0.0.1:${port}`;
   const child = spawn(
     BINARY,
-    ['--port', String(port), '--heartbeat-ms', String(heartbeatMs), '--ws-origin', origin, '--ws-session', SESSION],
+    ['--port', String(port), '--heartbeat-ms', String(heartbeatMs)],
     { stdio: 'ignore' },
   );
   children.add(child);
@@ -126,34 +123,6 @@ function watchRequest(origin, count, signal) {
   });
 }
 
-function wsHandshake(port, headers) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1',
-      port,
-      path: '/ws',
-      headers: {
-        Connection: 'Upgrade',
-        Upgrade: 'websocket',
-        'Sec-WebSocket-Version': '13',
-        'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
-        ...headers,
-      },
-    });
-    req.setTimeout(5_000, () => req.destroy(new Error('handshake timeout')));
-    req.on('upgrade', (res, socket) => {
-      socket.destroy();
-      resolve(res.statusCode);
-    });
-    req.on('response', (res) => {
-      res.resume();
-      resolve(res.statusCode);
-    });
-    req.on('error', reject);
-    req.end();
-  });
-}
-
 before(async () => {
   main = await spawnServer(200);
   browser = await chromium.launch();
@@ -179,45 +148,32 @@ async function newPage(options = {}) {
 }
 
 test('V1 JS-disabled context sees the prerendered shell', async () => {
-  const raw = await (await fetch(`${main.origin}/me`)).text();
+  const raw = await (await fetch(`${main.origin}/`)).text();
   assert.ok(raw.includes('Fleet shell'), 'precondition: prerendered HTML holds the header');
 
   const off = await newPage({ javaScriptEnabled: false });
-  await off.page.goto(`${main.origin}/me`);
+  await off.page.goto(`${main.origin}/`);
   const header = await off.page.locator('#brand').innerText();
   const links = await off.page.locator('nav a').allInnerTexts();
-  const userOff = await off.page.locator('#user').innerText();
+  const home = await off.page.locator('#home').innerText();
   await off.context.close();
 
-  const on = await newPage();
-  await on.page.goto(`${main.origin}/me`);
-  await on.page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
-  const userOn = await on.page.locator('#user').innerText();
-  await on.context.close();
-
   assert.equal(header, 'Fleet shell');
-  assert.deepEqual(links, ['Home', 'Me', 'Stream']);
-  assert.equal(userOff, 'loading');
-  assert.equal(userOn, 'Ada');
-  record('V1', 'verified', { header, links, userJsOff: userOff, userJsOn: userOn });
+  assert.deepEqual(links, ['Home']);
+  assert.equal(home, 'Prerendered home');
+  record('V1', 'verified', { header, links, home });
 });
 
 test('V2 hydration emits no console message of any type, no pageerror', async () => {
   const report = {};
-  for (const route of ['/', '/me', '/stream']) {
+  for (const route of ['/']) {
     const { context, page } = await newPage();
     const console_ = [];
     const pageErrors = [];
     page.on('console', (m) => console_.push({ type: m.type(), text: m.text() }));
     page.on('pageerror', (e) => pageErrors.push(String(e)));
     await page.goto(`${main.origin}${route}`);
-    if (route === '/me') {
-      await page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
-    } else if (route === '/stream') {
-      await page.waitForFunction(() => document.querySelectorAll('#events li').length >= 1, null, { timeout: 5_000 });
-    } else {
-      await page.waitForLoadState('networkidle');
-    }
+    await page.waitForLoadState('networkidle');
     await sleep(500);
     await context.close();
     report[route] = { console: console_, pageErrors };
@@ -228,7 +184,7 @@ test('V2 hydration emits no console message of any type, no pageerror', async ()
     );
     assert.deepEqual(pageErrors, [], `${route} pageerrors`);
   }
-  record('V2', 'verified: zero console errors or warnings on /, /me, /stream', { hydrationEvidence: '/me #user became Ada, /stream list gained items', report });
+  record('V2', 'verified: zero console errors or warnings on /', { report });
 });
 
 test('V3 lookup order over HTTP', async () => {
@@ -238,33 +194,28 @@ test('V3 lookup order over HTTP', async () => {
   };
   const fallback = await get('/200.html');
   const index = await get('/');
-  const me = await get('/me');
-  const meHtml = await get('/me.html');
+  const retired = {};
+  for (const p of ['/me', '/stream', '/ws', '/api/me']) retired[p] = (await get(p)).status;
   const unknown = await get('/no/such/route');
   const missingJs = await get('/missing.js');
   assert.equal(fallback.status, 200);
   assert.notEqual(fallback.body, index.body, 'control: fallback differs from index');
-  assert.notEqual(fallback.body, me.body, 'control: fallback differs from me');
   assert.equal(index.status, 200);
   assert.ok(index.body.includes('Prerendered home'));
-  assert.equal(me.status, 200);
-  assert.ok(me.body.includes('id="me"'));
-  assert.equal(me.body, meHtml.body);
-  assert.equal(meHtml.status, 200);
+  for (const [p, status] of Object.entries(retired)) assert.equal(status, 404, `${p} retired`);
   assert.equal(unknown.status, 200);
   assert.equal(unknown.body, fallback.body);
   assert.equal(missingJs.status, 404);
   record('V3', 'verified', {
     '/': index.status,
-    '/me': { status: me.status, equalsMeHtml: me.body === meHtml.body },
-    '/me.html': meHtml.status,
+    retired,
     '/no/such/route': { status: unknown.status, equals200html: unknown.body === fallback.body },
     '/missing.js': missingJs.status,
   });
 });
 
 test('V4 cache headers', async () => {
-  const html = await (await fetch(`${main.origin}/me`)).text();
+  const html = await (await fetch(`${main.origin}/`)).text();
   const asset = /href="\.\/(_app\/immutable\/[^"]+\.js)"/.exec(html)?.[1];
   assert.ok(asset, 'precondition: an immutable asset link in the shell');
   const head = async (p) => {
@@ -278,8 +229,7 @@ test('V4 cache headers', async () => {
   };
   const assetHeaders = await head(`/${asset}`);
   const pages = {};
-  for (const p of ['/', '/me', '/stream', '/200.html', '/no/such/route']) pages[p] = await head(p);
-  const apiMe = await head('/api/me');
+  for (const p of ['/', '/200.html', '/no/such/route']) pages[p] = await head(p);
   assert.equal(assetHeaders.status, 200);
   assert.equal(assetHeaders.cache, 'public, max-age=31536000, immutable');
   for (const [p, h] of Object.entries(pages)) {
@@ -288,8 +238,7 @@ test('V4 cache headers', async () => {
     assert.match(h.csp ?? '', /script-src 'self' 'sha256-/, `${p} csp hash`);
   }
   assert.notEqual(assetHeaders.cache, pages['/'].cache, 'control: asset and shell differ');
-  assert.equal(apiMe.cache, 'no-store');
-  record('V4', 'verified', { asset, assetHeaders, pages, apiMe });
+  record('V4', 'verified', { asset, assetHeaders, pages });
 });
 
 const strict = {};
@@ -304,19 +253,13 @@ test('V5 hash CSP: no violations, positive controls produce one', async () => {
     );
   };
   const clean = {};
-  for (const route of ['/', '/me', '/stream']) {
+  for (const route of ['/']) {
     const { context, page } = await newPage();
     await page.addInitScript(tracker);
     const messages = [];
     page.on('console', (m) => messages.push({ type: m.type(), text: m.text() }));
     await page.goto(`${main.origin}${route}`);
-    if (route === '/me') {
-      await page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
-    } else if (route === '/stream') {
-      await page.waitForFunction(() => document.querySelectorAll('#events li').length >= 1, null, { timeout: 5_000 });
-    } else {
-      await page.waitForLoadState('networkidle');
-    }
+    await page.waitForLoadState('networkidle');
     const violations = await page.evaluate(() => window.__violations);
     await context.close();
     const styleViolations = violations.filter((v) => v.directive.startsWith('style-src'));
@@ -329,8 +272,8 @@ test('V5 hash CSP: no violations, positive controls produce one', async () => {
 
   const inject = await newPage();
   await inject.page.addInitScript(tracker);
-  await inject.page.goto(`${main.origin}/me`);
-  await inject.page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
+  await inject.page.goto(`${main.origin}/`);
+  await inject.page.waitForLoadState('networkidle');
   await inject.page.evaluate(() => {
     const s = document.createElement('script');
     s.textContent = 'window.__ran = true';
@@ -344,8 +287,8 @@ test('V5 hash CSP: no violations, positive controls produce one', async () => {
 
   const attr = await newPage();
   await attr.page.addInitScript(tracker);
-  await attr.page.goto(`${main.origin}/me`);
-  await attr.page.waitForFunction(() => document.querySelector('#user')?.textContent === 'Ada', null, { timeout: 5_000 });
+  await attr.page.goto(`${main.origin}/`);
+  await attr.page.waitForLoadState('networkidle');
   const before = await attr.page.evaluate(() => window.__violations.length);
   await attr.page.evaluate(() => {
     const el = document.createElement('div');
@@ -367,24 +310,21 @@ test('V5 hash CSP: no violations, positive controls produce one', async () => {
 
   const wrong = await newPage();
   await wrong.page.addInitScript(tracker);
-  await wrong.page.route('**/me', async (route) => {
+  await wrong.page.route(`${main.origin}/`, async (route) => {
     const res = await route.fetch();
     await route.fulfill({
       response: res,
       headers: { ...res.headers(), 'content-security-policy': "default-src 'none'" },
     });
   });
-  await wrong.page.goto(`${main.origin}/me`);
+  await wrong.page.goto(`${main.origin}/`);
   await sleep(1_000);
-  const wrongResult = await wrong.page.evaluate(() => ({
-    v: window.__violations,
-    user: document.querySelector('#user')?.textContent,
-  }));
+  const wrongResult = await wrong.page.evaluate(() => ({ v: window.__violations }));
   await wrong.context.close();
   assert.ok(wrongResult.v.length >= 1, 'control: wrong policy must violate');
-  assert.equal(wrongResult.user, 'loading', 'control: wrong policy blocks hydration');
+  assert.ok(wrongResult.v.some((v) => v.directive.startsWith('script-src')), 'control: wrong policy blocks scripts');
 
-  record('V5', 'verified: zero violations on /, /me, /stream; controls violate', {
+  record('V5', 'verified: zero violations on /; controls violate', {
     clean,
     controlOtherStyleAttribute: attrResult,
     controlInjectedInline: injected,
@@ -393,7 +333,7 @@ test('V5 hash CSP: no violations, positive controls produce one', async () => {
 });
 
 test('V5-strict zero securitypolicyviolation events and zero console errors or warnings', () => {
-  assert.deepEqual(Object.keys(strict), ['/', '/me', '/stream'], 'precondition: V5 measured every route');
+  assert.deepEqual(Object.keys(strict), ['/'], 'precondition: V5 measured every route');
   for (const [route, result] of Object.entries(strict)) {
     assert.equal(result.violations, 0, `${route} violations`);
     assert.deepEqual(result.badConsole, [], `${route} console errors or warnings`);
@@ -403,13 +343,7 @@ test('V5-strict zero securitypolicyviolation events and zero console errors or w
 
 test('V6 browser receives Connect stream with heartbeats', async () => {
   const { context, page } = await newPage();
-  await page.goto(`${main.origin}/stream`);
-  await page.waitForFunction(() => document.querySelectorAll('#events li').length >= 4, null, { timeout: 8_000 });
-  const events = await page.locator('#events li').allInnerTexts();
-  const heartbeats = events.filter((e) => e.startsWith('heartbeat:'));
-  assert.ok(heartbeats.length >= 3, `heartbeats seen: ${heartbeats.length}`);
-  const seqs = events.map((e) => Number(e.split(':')[1]));
-  assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), 'seq increasing');
+  await page.goto(`${main.origin}/`);
 
   const ticks = await page.evaluate(async () => {
     const body = JSON.stringify({ count: 3 });
@@ -446,7 +380,7 @@ test('V6 browser receives Connect stream with heartbeats', async () => {
   await context.close();
   assert.deepEqual(ticks.slice(0, 3), ['tick', 'tick', 'tick']);
   assert.equal(ticks[3], 'heartbeat');
-  record('V6', 'verified', { pageEvents: events, heartbeatIntervalMs: 200, inBrowserKinds: ticks });
+  record('V6', 'verified', { heartbeatIntervalMs: 200, inBrowserKinds: ticks });
 });
 
 async function timedStream(origin, maxMs) {
@@ -512,69 +446,4 @@ test('V7 stream idle timeout (PROXY-SIMULATED, Envoy unverified)', async () => {
     await beating.stop();
     await silent.stop();
   }
-});
-
-test('V8 websocket origin and cookie checks', async () => {
-  const good = main.origin;
-  const evil = 'http://evil.example';
-  const raw = {
-    goodOriginCookie: await wsHandshake(main.port, { Origin: good, Cookie: `session=${SESSION}` }),
-    crossOriginCookie: await wsHandshake(main.port, { Origin: evil, Cookie: `session=${SESSION}` }),
-    goodOriginNoCookie: await wsHandshake(main.port, { Origin: good }),
-    goodOriginWrongCookie: await wsHandshake(main.port, { Origin: good, Cookie: 'session=wrong' }),
-    noOriginCookie: await wsHandshake(main.port, { Cookie: `session=${SESSION}` }),
-  };
-  assert.equal(raw.goodOriginCookie, 101, 'control: allowed handshake succeeds');
-  assert.equal(raw.crossOriginCookie, 403);
-  assert.equal(raw.goodOriginNoCookie, 401);
-  assert.equal(raw.goodOriginWrongCookie, 401);
-  assert.equal(raw.noOriginCookie, 403);
-
-  const attempt = (page) =>
-    page.evaluate(
-      (url) =>
-        new Promise((resolve) => {
-          const ws = new WebSocket(url);
-          const timer = setTimeout(() => resolve({ result: 'timeout' }), 5_000);
-          ws.onopen = () => ws.send('ping-8');
-          ws.onmessage = (e) => {
-            clearTimeout(timer);
-            ws.close();
-            resolve({ result: 'echo', data: e.data });
-          };
-          ws.onerror = () => {
-            clearTimeout(timer);
-            resolve({ result: 'rejected' });
-          };
-        }),
-      `ws://127.0.0.1:${main.port}/ws`,
-    );
-  const cookie = { name: 'session', value: SESSION, url: main.origin, sameSite: 'Lax' };
-
-  const same = await newPage();
-  await same.context.addCookies([cookie]);
-  await same.page.goto(`${main.origin}/`);
-  const sameOk = await attempt(same.page);
-  await same.context.close();
-
-  const nocookie = await newPage();
-  await nocookie.page.goto(`${main.origin}/`);
-  const noCookie = await attempt(nocookie.page);
-  await nocookie.context.close();
-
-  const cross = await newPage();
-  await cross.context.addCookies([cookie]);
-  await cross.page.route(`${evil}/`, (route) =>
-    route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>x</title>' }),
-  );
-  await cross.page.goto(`${evil}/`);
-  const origin = await cross.page.evaluate(() => location.origin);
-  const crossResult = await attempt(cross.page);
-  await cross.context.close();
-
-  assert.equal(origin, evil, 'precondition: page really runs at the foreign origin');
-  assert.deepEqual(sameOk, { result: 'echo', data: 'ping-8' }, 'control: same-origin with cookie echoes');
-  assert.equal(noCookie.result, 'rejected');
-  assert.equal(crossResult.result, 'rejected');
-  record('V8', 'verified', { rawHandshakeStatus: raw, browser: { sameOriginWithCookie: sameOk, sameOriginNoCookie: noCookie, crossOriginWithCookie: crossResult } });
 });

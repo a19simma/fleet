@@ -1,5 +1,7 @@
 # S4 results: prerendered SvelteKit shell, Connect stream, websocket
 
+Removed after this run: `/ws`, `/api/me` and the `/me` and `/stream` stub pages, with V8 and its `tests/ws.rs`. Those paths now answer 404 (`removed_routes_are_404` in `tests/lookup.rs`); other extension-less paths still get the `200.html` fallback. The e2e driver now covers `/` only and V6 runs its in-page `fetch` from `/`. The rows below record the run before the removal.
+
 Run: `npm test` in `tests/e2e` against the release binary, one run, 9 tests, 9 pass (V1 to V8 plus V5-strict). Driver output is one JSON line per V result (`tests/e2e/out/results.jsonl`, gitignored).
 
 ## V1 to V8
@@ -21,7 +23,7 @@ Before the fix each hydrated page logged the same `error` twice (`Applying inlin
 
 ### Request-driven stream parameters
 
-`WatchRequest` carries `heartbeat_ms` (field 2) and `duration_ms` (field 3). `heartbeat_ms` 0 keeps the constructor default, other values are clamped to 10 ms to 60000 ms (`MIN_HEARTBEAT`, `MAX_HEARTBEAT`). `duration_ms` 0 is unbounded until the client disconnects; other values end the stream cleanly (no error trailer, end of stream) after that many ms, capped at 1 hour (`MAX_DURATION`). A duration shorter than the heartbeat interval ends the stream at the duration without sending a heartbeat. The server binary takes `--port <n>` (default 3000) and reads no environment variables. Tests: `tests/stream.rs` (wire: override, clean end, end before a long heartbeat, zero values; pure: clamp tables), `src/stream.rs` (`plan_wait` tie case), `src/main.rs` (`--port`). The `/ws` route is unchanged. Not exercised in a browser: the `/stream` page still sends `count: 0` only.
+`WatchRequest` carries `heartbeat_ms` (field 2) and `duration_ms` (field 3). `heartbeat_ms` 0 keeps the constructor default, other values are clamped to 10 ms to 60000 ms (`MIN_HEARTBEAT`, `MAX_HEARTBEAT`). `duration_ms` 0 is unbounded until the client disconnects; other values end the stream cleanly (no error trailer, end of stream) after that many ms, capped at 1 hour (`MAX_DURATION`). A duration shorter than the heartbeat interval ends the stream at the duration without sending a heartbeat. The server binary takes `--port <n>` (default 3000) and reads no environment variables. Tests: `tests/stream.rs` (wire: override, clean end, end before a long heartbeat, zero values; pure: clamp tables), `src/stream.rs` (`plan_wait` tie case), `src/main.rs` (`--port`). The `/ws` route and the `/stream` page were later removed.
 
 ### V7 cut timings
 

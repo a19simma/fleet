@@ -10,7 +10,7 @@ use std::{
 
 use connectrpc::client::{ClientConfig, HttpClient};
 use s4_prerender_stream::{
-    MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService, WsPolicy, effective_duration,
+    MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService, effective_duration,
     effective_heartbeat,
     proto::s4::v1::{StreamServiceClient, WatchRequest},
 };
@@ -40,8 +40,7 @@ async fn start(heartbeat: Duration) -> Live {
     let active = service.active_streams();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let policy = WsPolicy::new(vec![], "x".to_owned()).expect("policy");
-    let app = s4_prerender_stream::app(service, policy);
+    let app = s4_prerender_stream::app(service);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
