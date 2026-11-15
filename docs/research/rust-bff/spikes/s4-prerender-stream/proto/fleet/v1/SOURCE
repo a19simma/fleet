@@ -1,0 +1,4 @@
+Copied verbatim from the fleet repository.
+Branch: feat/ui-sveltekit
+Commit: 67fa19e2a29e6cb539f94ecea82ea594d7bc4159
+Path: crates/fleet-proto/proto/fleet/v1/fleet.proto
