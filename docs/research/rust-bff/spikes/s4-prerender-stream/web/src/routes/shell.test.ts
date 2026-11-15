@@ -33,4 +33,36 @@ describe('shell routes', () => {
 			expect(src).toContain(part);
 		}
 	});
+
+	test('shell_app_layout_shares_session_context', () => {
+		const src = read('(app)/+layout.svelte');
+		expect(src).toContain('setContext(SESSION_CONTEXT, () => session)');
+	});
+
+	test('account_page_uses_kit_and_controller', () => {
+		const src = read('(app)/account/+page.svelte');
+		for (const part of [
+			'components/CopyOnce.svelte',
+			'components/Table.svelte',
+			'components/EmptyState.svelte',
+			'components/ErrorState.svelte',
+			'getContext',
+			'SESSION_CONTEXT',
+			'new AccountPage(',
+			'title="No API tokens"',
+			'title="No passkeys"',
+			'You cannot delete your only passkey.',
+			'expires in {ctl.device.minutes} minutes',
+			'maxlength={MAX_LABEL}'
+		]) {
+			expect(src).toContain(part);
+		}
+	});
+
+	test('account_page_never_persists_or_logs_or_injects', () => {
+		const src = read('(app)/account/+page.svelte');
+		for (const bad of ['{@html', 'localStorage', 'sessionStorage', 'console.', 'history.', 'goto(', 'searchParams']) {
+			expect(src).not.toContain(bad);
+		}
+	});
 });

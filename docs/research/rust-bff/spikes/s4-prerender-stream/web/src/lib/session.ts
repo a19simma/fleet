@@ -11,6 +11,9 @@ export const MAX_NEXT_LENGTH = 2048;
 
 const MAX_DECODE_ROUNDS = 4;
 
+/** Context key under which the `(app)` layout shares a getter for the current {@link Session}. */
+export const SESSION_CONTEXT = Symbol('session');
+
 /**
  * Body of a 200 from `GET /api/session`, the shape fleet-ui's `(app)/+layout.server.ts` returns.
  *
