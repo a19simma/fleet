@@ -6,8 +6,11 @@
 //! writes `settings.json`, the Applied manifest and the active pointer, marks the journal
 //! committed and deletes the aside and stage directories. [`recover`] rolls a staged journal
 //! back and a committed one forward. Every path the engine moves or deletes in the Target comes
-//! from the plan or the journal through [`LocalPath`].
+//! from the plan or the journal through [`LocalPath`]. Drift and the Baseline are checked and
+//! captured before the journal.
 
+mod baseline;
+mod drift;
 mod fs;
 mod record;
 
@@ -41,6 +44,10 @@ pub const JOURNAL_INVALID: &str =
     "refused: the switch journal is not valid and is kept for inspection";
 /// Exit 4: the Profile would replace an unowned file or skill directory with other content.
 pub const UNOWNED: &str = "refused: the target holds an unowned file the profile would replace";
+/// Exit 4: the Target differs from its Applied manifest.
+pub const DRIFT: &str = "refused: the target differs from the applied profile";
+/// Exit 4: the Baseline of the Target cannot be captured without loss.
+pub const BASELINE: &str = "refused: the baseline of the target cannot be captured";
 /// Exit 5: the Profile cannot be planned onto the Target.
 pub const PLAN: &str = "refused: the profile cannot be applied to the target";
 /// Exit 5: the Profile imports a file outside the Target without `--trust`.
@@ -338,15 +345,18 @@ fn write_settings(fs: &impl Fs, paths: &Paths, txn: &Txn, bytes: &[u8]) -> Resul
 
 /// Applies the Local ref `name` to `target`, finishing an interrupted switch first.
 ///
-/// `target` is the canonical Target path. The switch refuses an unowned unit with other
-/// content; the Baseline that would take it over is not captured here. On a failure the
+/// `target` is the canonical Target path. The switch refuses Drift against the Applied
+/// manifest and an unowned file with other bytes. Before the first switch on a Target it
+/// captures the Baseline, which holds every unowned unit the switch adopts or overwrites; an
+/// unowned skill directory with other content is then overwritten. On a failure the
 /// engine rolls the switch back before it returns; when that fails too, the journal stays and
 /// [`recover`] finishes the job. Once the switch commits it reports success, and a cleanup
 /// that fails after that point is left to [`recover`].
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Conflict`] for an unowned collision or an invalid journal,
+/// Returns [`CliError::Conflict`] for Drift, an unowned collision, a Baseline that cannot be
+/// captured or an invalid journal,
 /// [`CliError::Content`] for a refused plan, a store failure or a cap, and
 /// [`CliError::Refused`] for an unknown ref.
 pub fn switch(
@@ -367,6 +377,12 @@ pub fn switch(
         .as_ref()
         .map_or_else(Owned::default, |m| m.owned.clone());
     let snapshot = read_target(fs, target)?;
+    if let Some(applied) = &previous {
+        let active = store.get(&applied.hash).map_err(store_error)?;
+        if drift::drifted(applied, &active, &snapshot) {
+            return Err(CliError::Conflict(DRIFT));
+        }
+    }
     let plan = projection::apply_plan(&PlanInput {
         kind: TargetKind::User,
         profile: &profile,
@@ -377,12 +393,11 @@ pub fn switch(
         legacy: &[],
     })
     .map_err(plan_error)?;
-    if plan
-        .writes
-        .iter()
-        .any(|w| matches!(w.prior, Prior::Conflict | Prior::BaselineFirst))
-    {
+    if plan.writes.iter().any(|w| w.prior == Prior::Conflict) {
         return Err(CliError::Conflict(UNOWNED));
+    }
+    if previous.is_none() {
+        baseline::capture(store, lock, target, &plan, &snapshot)?;
     }
     let journal = Journal {
         txn: new_txn()?,
