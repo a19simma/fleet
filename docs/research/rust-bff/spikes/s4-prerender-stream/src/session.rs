@@ -239,8 +239,9 @@ async fn session_json(session: Session) -> Response {
 ///
 /// `/api/jobs` parses its filters in [`filter_gate`] first, so a hostile
 /// query is 400 before the session lookup reaches fleet-server. The job
-/// detail and timing routes check their id and query the same way.
-pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
+/// detail and timing routes check their id and query the same way. The
+/// routes in `api` share the session middleware.
+pub(crate) fn routes(upstream: Upstream, api: Router<Upstream>) -> Router<Upstream> {
     let jobs = Router::new()
         .route("/api/jobs", get(jobs))
         .route_layer(from_fn_with_state(upstream.clone(), require))
@@ -254,8 +255,7 @@ pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
         .route("/api/jobs/{id}/timing", get(timing))
         .route_layer(from_fn_with_state(upstream.clone(), require))
         .route_layer(from_fn(timing_gate));
-    Router::new()
-        .route("/api/session", get(session_json))
+    api.route("/api/session", get(session_json))
         .route("/api/boxes", get(boxes))
         .route("/api/account", get(account))
         .route_layer(from_fn_with_state(upstream, require))

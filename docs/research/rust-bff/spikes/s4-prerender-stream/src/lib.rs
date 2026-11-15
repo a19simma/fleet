@@ -12,6 +12,7 @@ use rust_embed::Embed;
 mod account;
 mod body_cap;
 mod credentials;
+mod csrf;
 mod health;
 mod job;
 mod page_error;
@@ -27,6 +28,8 @@ pub use credentials::{
 };
 
 pub use body_cap::MAX_API_BODY;
+
+pub use csrf::{CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE};
 
 pub use health::{READY_TIMEOUT, Upstream};
 
@@ -187,18 +190,39 @@ async fn serve(uri: Uri) -> Response {
 /// [`MAX_API_BODY`] bytes on `/api/*` or the stream routes is 413 before any
 /// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. The proxy needs the
 /// peer address: serve with `into_make_service_with_connect_info::<SocketAddr>()`.
+///
+/// Inside the body cap, every `/api/*` request with a method other than
+/// `GET`, `HEAD` or `OPTIONS` passes the CSRF guard first: one `Origin`
+/// equal to the proxy's public origin, `Content-Type: application/json` and
+/// an `x-csrf-token` ([`CSRF_TOKEN_HEADER`]), else 403 with the
+/// [`PageError::Forbidden`] body before the session lookup and routing.
 pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
+    app_with(stream, upstream, proxy, Router::new())
+}
+
+/// [`app`] with extra `/api/*` routes behind the session middleware.
+///
+/// Handlers on `api` extract [`Session`] and the guarded [`Csrf`]. The
+/// shipped binary calls [`app`], which adds none.
+pub fn app_with(
+    stream: StreamService,
+    upstream: Upstream,
+    proxy: WebProxy,
+    api: Router<Upstream>,
+) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
         .into_axum_service();
+    let origin = proxy.origin().clone();
     Router::new()
         .route("/", get(health::root))
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/tokens", get(health::tokens))
-        .merge(session::routes(upstream.clone()))
+        .merge(session::routes(upstream.clone(), api))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
         .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
+        .layer(axum::middleware::from_fn_with_state(origin, csrf::guard))
         .layer(axum::middleware::from_fn(body_cap::cap))
 }

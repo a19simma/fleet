@@ -107,6 +107,7 @@ struct Inner {
     authority: Authority,
     forwarded_host: HeaderValue,
     forwarded_proto: HeaderValue,
+    origin: HeaderValue,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +135,8 @@ impl WebProxy {
             HeaderValue::from_str(&origin[Position::BeforeHost..Position::AfterPort])
                 .map_err(|_| InvalidWebUrl)?;
         let forwarded_proto = HeaderValue::from_str(origin.scheme()).map_err(|_| InvalidWebUrl)?;
+        let public = HeaderValue::from_str(&origin.origin().ascii_serialization())
+            .map_err(|_| InvalidWebUrl)?;
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let client = Client::builder(TokioExecutor::new()).build(connector);
@@ -143,8 +146,13 @@ impl WebProxy {
                 authority,
                 forwarded_host,
                 forwarded_proto,
+                origin: public,
             }),
         })
+    }
+
+    pub(crate) fn origin(&self) -> &HeaderValue {
+        &self.inner.origin
     }
 
     async fn forward(&self, req: Request) -> Response {

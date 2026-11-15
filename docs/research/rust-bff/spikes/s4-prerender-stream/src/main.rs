@@ -57,6 +57,13 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    type BoxError = Box<dyn std::error::Error>;
 
     #[test]
     fn refusal_is_the_display_text() {
@@ -70,6 +77,54 @@ mod tests {
     fn unknown_flag_refusal_is_the_usage_line() {
         let got = load(["--bogus".to_owned()].into_iter()).err();
         assert_eq!(got, Some(config::ConfigError::Usage.to_string()));
+    }
+
+    async fn post_with_origin(config: &Config, origin: &str) -> Result<StatusCode, BoxError> {
+        let app = s4_prerender_stream::app(
+            StreamService::new(Duration::from_secs(1))?,
+            Upstream::lazy(config.grpc_url().as_str())?,
+            WebProxy::new(config.origin(), config.web_url())?,
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/nope")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, s4_prerender_stream::JSON_CONTENT_TYPE)
+            .header(s4_prerender_stream::CSRF_TOKEN_HEADER, "tok")
+            .body(Body::empty())?;
+        let res = tokio::time::timeout(Duration::from_secs(10), app.oneshot(req)).await??;
+        Ok(res.status())
+    }
+
+    #[tokio::test]
+    async fn parsed_origin_is_what_the_csrf_guard_compares() -> Result<(), BoxError> {
+        let args = [
+            "--origin",
+            "https://FLEET.Example:443",
+            "--grpc-url",
+            "http://127.0.0.1:1",
+            "--web-url",
+            "http://127.0.0.1:1",
+        ]
+        .map(str::to_owned);
+        let config = load(args.into_iter())?;
+        assert_eq!(config.origin().as_str(), "https://fleet.example/");
+        assert_eq!(
+            post_with_origin(&config, "https://fleet.example").await?,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        for refused in [
+            "https://fleet.example/",
+            "https://FLEET.Example:443",
+            "https://fleet.example:443",
+        ] {
+            assert_eq!(
+                post_with_origin(&config, refused).await?,
+                StatusCode::FORBIDDEN,
+                "{refused}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
