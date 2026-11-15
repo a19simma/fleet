@@ -17,6 +17,7 @@ mod pages;
 mod proxy;
 mod session;
 mod stream;
+mod timing;
 
 pub use credentials::{
     CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
@@ -33,6 +34,8 @@ pub use job::{
     CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, MAX_JOB_QUERY,
     MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES, PAGE_LIMIT,
 };
+
+pub use timing::{MAX_TASK_ID, MAX_TIMING_QUERY};
 
 pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
@@ -170,8 +173,8 @@ async fn serve(uri: Uri) -> Response {
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback. `/api/session`, `/api/boxes` and `/api/jobs`
-/// answer JSON behind the session middleware; every other path under
+/// instead of the SPA fallback. `/api/session`, `/api/boxes`, `/api/jobs` and its
+/// detail and timing children answer JSON behind the session middleware; every other path under
 /// `/api/` is 404.
 ///
 /// Every other path is validated first (400 when hostile), then the

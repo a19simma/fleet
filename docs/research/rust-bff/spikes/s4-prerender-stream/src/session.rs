@@ -21,6 +21,7 @@ use crate::{
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
     job::{job, job_gate},
     pages::{boxes, filter_gate, jobs},
+    timing::{timing, timing_gate},
 };
 
 /// Name of the browser session cookie set by fleet-server.
@@ -231,7 +232,8 @@ async fn session_json(session: Session) -> Response {
 /// Every `/api/*` route, each behind the session middleware.
 ///
 /// `/api/jobs` parses its filters in [`filter_gate`] first, so a hostile
-/// query is 400 before the session lookup reaches fleet-server.
+/// query is 400 before the session lookup reaches fleet-server. The job
+/// detail and timing routes check their id and query the same way.
 pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
     let jobs = Router::new()
         .route("/api/jobs", get(jobs))
@@ -242,12 +244,17 @@ pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
         .route("/api/jobs/{id}", get(job))
         .route_layer(from_fn_with_state(upstream.clone(), require))
         .route_layer(from_fn(job_gate));
+    let breakdown = Router::new()
+        .route("/api/jobs/{id}/timing", get(timing))
+        .route_layer(from_fn_with_state(upstream.clone(), require))
+        .route_layer(from_fn(timing_gate));
     Router::new()
         .route("/api/session", get(session_json))
         .route("/api/boxes", get(boxes))
         .route_layer(from_fn_with_state(upstream, require))
         .merge(jobs)
         .merge(detail)
+        .merge(breakdown)
 }
 
 #[cfg(test)]

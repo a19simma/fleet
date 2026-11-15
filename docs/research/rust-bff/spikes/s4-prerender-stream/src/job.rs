@@ -60,7 +60,7 @@ pub(crate) struct JobQuery {
     raw: bool,
 }
 
-fn parse_id(raw: &str) -> Option<String> {
+pub(crate) fn parse_id(raw: &str) -> Option<String> {
     let shaped = raw.bytes().all(|b| b.is_ascii_digit()) && !raw.starts_with('0');
     (shaped && raw.parse::<i64>().is_ok()).then(|| raw.to_owned())
 }
