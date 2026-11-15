@@ -158,7 +158,7 @@ describe('AccountPage', () => {
 		expect(page.created).toEqual({ label: 'ci', secret: SECRET });
 		page.dismissToken();
 		expect(page.created).toBeUndefined();
-		expect(JSON.stringify(page.snapshot())).not.toContain(SECRET);
+		expect(JSON.stringify({ account: page.account, loadError: page.loadError, pending: page.pending, errors: page.errors, created: page.created, device: page.device })).not.toContain(SECRET);
 		for (const s of Object.values(stores)) expect(s).not.toHaveBeenCalled();
 		for (const l of logs) expect(l).not.toHaveBeenCalled();
 		expect(calls.map((c) => c.url).join(' ')).not.toContain(SECRET);

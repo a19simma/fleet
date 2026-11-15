@@ -56,8 +56,9 @@ async function* follow(fetchFn: typeof fetch, baseUrl: string, req: FollowReques
 /**
  * {@link FollowTransport} over Connect-ES with the binary codec, posting to `baseUrl`.
  *
- * HTTP 401, 403, 503 and 413 map by status; in-stream Connect errors map by code; anything else,
- * a network failure included, reads as `unavailable`.
+ * HTTP 401, 403, 503 and 413 map by status. Any other HTTP refusal maps by the code Connect-ES
+ * derives from its status, so a pre-stream 400 reads as `internal`. In-stream Connect errors map
+ * by code; anything else, a network failure included, reads as `unavailable`.
  */
 export function connectFollowTransport(fetchFn: typeof fetch, baseUrl: string): FollowTransport {
 	return (req, signal) => follow(fetchFn, baseUrl, req, signal);

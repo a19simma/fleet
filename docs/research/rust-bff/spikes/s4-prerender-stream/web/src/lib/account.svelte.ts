@@ -130,9 +130,4 @@ export class AccountPage {
 	dismissDevice(): void {
 		this.device = undefined;
 	}
-
-	/** Plain copy of every field, for tests that check nothing lingers. */
-	snapshot(): Record<string, unknown> {
-		return $state.snapshot({ account: this.account, loadError: this.loadError, pending: this.pending, errors: this.errors, created: this.created, device: this.device });
-	}
 }

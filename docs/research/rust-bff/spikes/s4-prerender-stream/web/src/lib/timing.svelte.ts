@@ -6,8 +6,9 @@ import { loadTiming, type Timing } from './timing.js';
  * State of the `/jobs/[id]/timing` page.
  *
  * A selected live command streams its log through a {@link Follower}; the streamed text replaces
- * the snapshot from the first chunk on. Every load and {@link TimingPage.dispose} stops the
- * follower before anything else.
+ * the snapshot from the first chunk on. The UTF-8 decoder flushes when the stream ends or is
+ * interrupted, so a trailing partial character shows as U+FFFD. Every load and
+ * {@link TimingPage.dispose} stops the follower before anything else.
  */
 export class TimingPage {
 	timing: Timing | undefined = $state();
@@ -81,6 +82,10 @@ export class TimingPage {
 			transport: this.#transport,
 			timer: this.#timer,
 			onState: (s) => {
+				if (s === 'ended' || s === 'interrupted') {
+					const tail = decoder.decode();
+					if (tail !== '') this.streamed = (this.streamed ?? '') + tail;
+				}
 				this.streamState = s;
 			},
 			onChunk: (c) => {

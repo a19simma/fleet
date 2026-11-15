@@ -2,7 +2,7 @@
 @component
 Shell timing of one job from `GET /api/jobs/{id}/timing` after mount.
 `?task=` selects a command; a running command's log streams over
-`LogService/Follow` in place of the snapshot. The follower stops on task
+`LogService/Follow` and replaces the snapshot from the first chunk on. The follower stops on task
 change and on unmount. Served by the `200.html` fallback.
 -->
 <script lang="ts">

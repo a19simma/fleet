@@ -23,7 +23,7 @@ export interface TokenRow {
 	readonly status: 'done' | 'inactive';
 }
 
-/** One passkey row, numbered in list order. */
+/** One passkey row; `name` is built client-side by `parsePasskey` as `Passkey <n>` in list order. */
 export interface PasskeyRow {
 	readonly id: string;
 	readonly name: string;

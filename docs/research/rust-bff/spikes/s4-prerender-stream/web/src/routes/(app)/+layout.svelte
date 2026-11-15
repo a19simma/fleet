@@ -13,6 +13,7 @@ notice says the data needs JavaScript.
 	import ErrorState from '#lib/console/components/ErrorState.svelte';
 	import NeedsJs from '#lib/console/components/NeedsJs.svelte';
 	import Sidebar from '#lib/console/components/Sidebar.svelte';
+	import { NEEDS_JS_PAGE } from '#lib/messages.js';
 	import { navGroups } from '#lib/nav.js';
 	import { SESSION_CONTEXT, loadSession, type SessionResult } from '#lib/session.js';
 
@@ -47,7 +48,7 @@ notice says the data needs JavaScript.
 	csrf={session?.csrf}
 	busy={result === undefined}
 >
-	<NeedsJs message="Fleet needs JavaScript in this browser to load this page." />
+	<NeedsJs message={NEEDS_JS_PAGE} />
 	{#if result?.kind === 'error'}
 		<ErrorState status={result.status} retryHref={page.url.pathname + page.url.search} />
 	{:else}

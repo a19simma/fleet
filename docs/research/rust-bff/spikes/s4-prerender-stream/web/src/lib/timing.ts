@@ -5,6 +5,8 @@ import { isJobId, type Stat } from './job.js';
 /** Longest task id the BFF accepts, in characters. */
 export const MAX_TASK_ID = 64;
 
+const TASK_ID = new RegExp(`^[A-Za-z0-9_.:-]{1,${String(MAX_TASK_ID)}}$`, 'u');
+
 /** Status of one shell command. */
 export type RowStatus = 'running' | 'done' | 'failed';
 
@@ -66,7 +68,7 @@ const ROW_STATUSES: ReadonlySet<string> = new Set(['running', 'done', 'failed'])
 
 /** True for 1 to {@link MAX_TASK_ID} characters of `[A-Za-z0-9_.:-]`. */
 export function isTaskId(id: string): boolean {
-	return /^[A-Za-z0-9_.:-]{1,64}$/u.test(id);
+	return TASK_ID.test(id);
 }
 
 /** The one valid `task` in `search`, else undefined. */

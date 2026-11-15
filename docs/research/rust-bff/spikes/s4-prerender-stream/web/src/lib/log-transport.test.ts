@@ -123,6 +123,11 @@ describe('connect follow transport', () => {
 		});
 	}
 
+	test('log_transport_http_400_is_internal', async () => {
+		const f = fakeFetch(() => new Response(JSON.stringify({ error: 'bad request' }), { status: 400, headers: { 'content-type': 'application/json' } }));
+		expect(await codeOf(connectFollowTransport(f.fn, 'http://fleet.test')(REQ, new AbortController().signal))).toBe('internal');
+	});
+
 	test('log_transport_http_table_is_exactly_four', () => {
 		expect([...HTTP_FOLLOW_CODES.entries()]).toEqual([
 			[401, 'unauthenticated'],

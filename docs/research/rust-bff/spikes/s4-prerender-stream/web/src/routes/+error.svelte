@@ -10,5 +10,5 @@ Error page for failures outside the signed-in shell.
 <svelte:head><title>Error · Fleet</title></svelte:head>
 
 <main id="app" tabindex="-1" class="p-4 lg:p-6">
-	<ErrorState status={page.status} retryHref={page.url.pathname} />
+	<ErrorState status={page.status} retryHref={page.url.pathname + page.url.search} />
 </main>

@@ -248,4 +248,32 @@ describe('TimingPage live log', () => {
 		expect(b.p.error).toBe(503);
 		expect(b.s.requests).toEqual([]);
 	});
+
+	test('timing_page_flushes_decoder_when_stream_ends', async () => {
+		const { p, s } = page(live);
+		await p.load('42', 'c:3');
+		const euro = enc('€');
+		s.push[0]?.({ kind: 'chunk', seq: 0, bytes: euro.slice(0, 1), status: ShellStatus.RUNNING });
+		await flush();
+		s.push[0]?.({ kind: 'chunk', seq: 1, bytes: euro.slice(1), status: ShellStatus.RUNNING });
+		await flush();
+		expect(p.log).toBe('€');
+		s.push[0]?.({ kind: 'chunk', seq: 2, bytes: euro.slice(0, 2), status: ShellStatus.DONE });
+		s.push[0]?.(null);
+		await flush();
+		expect(p.streamState).toBe('ended');
+		expect(p.log).toBe('€\uFFFD');
+	});
+
+	test('timing_page_flushes_decoder_when_stream_is_interrupted', async () => {
+		const { p, s } = page(live);
+		await p.load('42', 'c:3');
+		s.push[0]?.({ kind: 'chunk', seq: 0, bytes: new Uint8Array([0x61, 0xe2]), status: ShellStatus.RUNNING });
+		await flush();
+		expect(p.log).toBe('a');
+		s.push[0]?.(new FollowError('not_found'));
+		await flush();
+		expect(p.streamState).toBe('interrupted');
+		expect(p.log).toBe('a\uFFFD');
+	});
 });

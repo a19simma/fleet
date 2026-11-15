@@ -27,6 +27,20 @@ describe('shell routes', () => {
 		}
 	});
 
+	test('shell_error_pages_retry_keeps_query', () => {
+		for (const rel of ['+error.svelte', '(app)/+error.svelte', '(app)/+layout.svelte']) {
+			expect(read(rel), rel).toContain('retryHref={page.url.pathname + page.url.search}');
+		}
+	});
+
+	test('shell_needs_js_text_has_one_source', () => {
+		for (const [rel, name] of [['login/+page.svelte', 'NEEDS_JS_SIGN_IN'], ['(app)/+layout.svelte', 'NEEDS_JS_PAGE']]) {
+			const src = read(rel);
+			expect(src, rel).toContain(`<NeedsJs message={${name}} />`);
+			expect(src, rel).not.toMatch(/needs JavaScript in this browser/u);
+		}
+	});
+
 	test('shell_app_layout_uses_kit_sidebar_needsjs_and_session', () => {
 		const src = read('(app)/+layout.svelte');
 		for (const part of ['components/Sidebar.svelte', 'components/NeedsJs.svelte', 'loadSession(', 'signOutAction="/logout"', 'csrf={session?.csrf}', 'location.assign(r.href)']) {

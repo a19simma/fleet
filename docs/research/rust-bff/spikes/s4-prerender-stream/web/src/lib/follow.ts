@@ -16,7 +16,11 @@ export enum ShellStatus {
 	FAILED = 4
 }
 
-/** `idle` before start and after stop, `ended` on a terminal status, `interrupted` on a fatal error or spent retries. */
+/**
+ * `idle` before start and after stop; `streaming` from start while a stream is open or a reconnect
+ * is pending; `ended` on a terminal status; `interrupted` on a fatal error or spent retries. Only
+ * {@link Follower.stop} leaves `ended` or `interrupted`, back to `idle`.
+ */
 export type FollowState = 'idle' | 'streaming' | 'ended' | 'interrupted';
 
 /** Refusal codes a transport reports; Connect codes plus HTTP 413. */
@@ -71,7 +75,7 @@ export interface FollowOptions {
 	readonly timer: FollowTimer;
 	readonly onState: (state: FollowState) => void;
 	readonly onChunk: (chunk: FollowChunk) => void;
-	/** Called once on `unauthenticated`; the caller redirects to sign-in. */
+	/** Called on `unauthenticated`, at most once between start and stop; the caller redirects to sign-in. */
 	readonly onLogin: () => void;
 }
 
@@ -87,7 +91,7 @@ export const browserTimer: FollowTimer = {
 /**
  * Follows one command's shell log and resumes with `from_seq = last_seq + 1`.
  *
- * A clean end with a non-terminal status and an `unavailable` or network error reconnect after
+ * A clean end with a non-terminal status, or an `unavailable` or network error, reconnects after
  * exponential backoff. The attempt count resets only when a chunk arrives.
  */
 export class Follower {
