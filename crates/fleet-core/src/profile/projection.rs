@@ -10,6 +10,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use crate::layer::Composed;
 use crate::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
 use crate::profile::{Attribution, ContextFile, Profile, Settings, Skill, Subagent, SubagentError};
@@ -21,6 +22,10 @@ use crate::validate::{MAX_PATH_BYTES, ProfileInvalid};
 pub const CLAUDE_MD: &str = "CLAUDE.md";
 /// The directory that holds Profile context files.
 pub const CTX_DIR: &str = "fleet-ctx";
+/// The directory that holds context files in a Job bundle.
+pub const JOB_CTX_DIR: &str = ".claude/ctx";
+/// The instruction file for runners other than claude, written in a Job bundle.
+pub const AGENTS_MD: &str = "AGENTS.md";
 /// The directory that holds skill directories.
 pub const SKILLS_DIR: &str = "skills";
 /// The directory that holds subagent files.
@@ -32,15 +37,25 @@ pub const BLOCK_END: &str = "<!-- fleet-profile:end -->";
 
 const AGENT_SUFFIX: &str = ".md";
 const CTX_IMPORT: &str = "@fleet-ctx/";
+const JOB_CTX_IMPORT: &str = "@.claude/ctx/";
+const SKILL_FILE: &str = "SKILL.md";
 
 /// The Target an apply plan is built for (ADR-0079).
-///
-/// fleetd's per-Job `JobBundle` kind is not built here; fleetd keeps its own bundle code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TargetKind {
     /// The Claude Code user config directory, applied by `fleet profile use`.
     User,
+    /// A fresh per-Job bundle root on a box, written by fleetd.
+    ///
+    /// Context files land under [`JOB_CTX_DIR`], `CLAUDE.md` is the Composed text as given, and
+    /// [`AGENTS_MD`] is written for every runner other than [`RunnerKind::Claude`]. No
+    /// `settings.json` is planned: [`Plan::permissions`] carries the intent and fleetd applies
+    /// the Floor.
+    JobBundle {
+        /// The agent runner of the Job.
+        runner: RunnerKind,
+    },
 }
 
 /// The files and settings of a Target, read by the caller.
@@ -148,6 +163,8 @@ pub enum CaptureError {
     Path(LocalPathRefusal),
     /// The captured Profile fails [`Profile::validate`].
     Invalid(ProfileInvalid),
+    /// Capture reads only [`TargetKind::User`].
+    KindMismatch,
 }
 
 impl fmt::Display for CaptureError {
@@ -157,6 +174,7 @@ impl fmt::Display for CaptureError {
             Self::ManagedBlock => f.write_str("CLAUDE.md holds a malformed managed block"),
             Self::Path(refusal) => write!(f, "capture refused: {refusal}"),
             Self::Invalid(err) => write!(f, "capture refused: {err}"),
+            Self::KindMismatch => f.write_str("capture refused: the target kind is not captured"),
         }
     }
 }
@@ -177,6 +195,11 @@ pub enum PlanError {
     ImportNeedsTrust,
     /// `settings.json` or its `permissions` lists have the wrong JSON type.
     SettingsShape,
+    /// The input does not fit the Target kind: legacy items for [`TargetKind::User`], or no
+    /// Composed text or a non-empty manifest for [`TargetKind::JobBundle`].
+    KindMismatch,
+    /// The Composed text of a Job bundle does not end in one import line per context file.
+    ComposedImports,
 }
 
 impl fmt::Display for PlanError {
@@ -189,6 +212,10 @@ impl fmt::Display for PlanError {
                 f.write_str("apply refused: an import outside the target needs --trust")
             }
             Self::SettingsShape => f.write_str("apply refused: settings.json has the wrong shape"),
+            Self::KindMismatch => f.write_str("apply refused: the input does not fit the target"),
+            Self::ComposedImports => {
+                f.write_str("apply refused: the composed text lacks the context imports")
+            }
         }
     }
 }
@@ -243,6 +270,15 @@ pub enum Prior {
     BlockEdit,
 }
 
+/// The permission rules a Profile asks for, before any Floor applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionIntent {
+    /// `allow` rules: the Profile list, then `settings.permissions.allow`.
+    pub allow: Vec<String>,
+    /// `deny` rules: the Profile list, then `settings.permissions.deny`.
+    pub deny: Vec<String>,
+}
+
 /// One file the plan writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileWrite {
@@ -276,6 +312,8 @@ pub struct Plan {
     pub owned: Owned,
     /// `allow` rules held back for lack of [`Trust::Trusted`].
     pub withheld_allow: Vec<String>,
+    /// The permission intent of a [`TargetKind::JobBundle`] plan; `None` for a User plan.
+    pub permissions: Option<PermissionIntent>,
 }
 
 impl Plan {
@@ -318,8 +356,11 @@ pub struct PlanInput<'a> {
     /// The trust gate.
     pub trust: Trust,
     /// Composed instructions from [`crate::layer::compose`]; when given, their text is the
-    /// managed block and `CLAUDE.md` holds nothing else.
+    /// managed block and `CLAUDE.md` holds nothing else. Required for a Job bundle.
     pub composed: Option<&'a Composed>,
+    /// The legacy Catalog snapshot items a Job applies, already filtered to the effective set;
+    /// empty for [`TargetKind::User`].
+    pub legacy: &'a [CatalogItem],
 }
 
 /// Reads a Target snapshot into a Profile.
@@ -334,7 +375,9 @@ pub struct PlanInput<'a> {
 /// Returns [`CaptureError`] when `settings.json` is not an object, the managed block is
 /// malformed, two captured paths collide, or the Profile fails [`Profile::validate`].
 pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, CaptureError> {
-    let TargetKind::User = kind;
+    if kind != TargetKind::User {
+        return Err(CaptureError::KindMismatch);
+    }
     let mut profile = Profile::default();
     let mut dropped = Vec::new();
     let mut skills: BTreeMap<String, Vec<ContextFile>> = BTreeMap::new();
@@ -384,7 +427,7 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
     if let Some(settings) = &snapshot.settings {
         capture_settings(settings, &mut profile, &mut dropped)?;
     }
-    check_collisions(&profile_paths(&profile).map_err(CaptureError::Path)?)
+    check_collisions(&profile_paths(&profile, &[], false).map_err(CaptureError::Path)?)
         .map_err(CaptureError::Path)?;
     profile.validate().map_err(CaptureError::Invalid)?;
     Ok(Captured { profile, dropped })
@@ -392,10 +435,18 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 
 /// Builds the apply plan of a Profile for a Target.
 ///
-/// Every Profile-supplied path segment and every composed Target path passes
-/// [`LocalPath::new`] or [`SkillName::new`], then [`check_collisions`] runs over the full set.
-/// Every manifest path in [`PlanInput::owned`] passes [`LocalPath::new`] too. Target files are
-/// matched to Profile units with the path guard's case and NFC fold.
+/// Every Profile-supplied path segment and legacy item name passes [`LocalPath::new`] or
+/// [`SkillName::new`]; the fixed area prefixes do not. [`check_collisions`] then runs over the
+/// area keys of every written file (`CLAUDE.md`, `AGENTS.md`, `fleet-ctx/<path>`,
+/// `skills/<name>/<path>`, `agents/<name>.md`) and over the skill directories. Every manifest
+/// path in [`PlanInput::owned`] passes [`LocalPath::new`] too. Target files are matched to
+/// Profile units with the path guard's case and NFC fold.
+///
+/// For [`TargetKind::JobBundle`], `CLAUDE.md` holds the Composed text, which must end in one
+/// `@.claude/ctx/<path>` line per Profile context file and per legacy context item, in that
+/// order. Legacy skills land at `skills/<name>/SKILL.md`, subagents at `agents/<name>.md` and
+/// context items at `.claude/ctx/<name>.md`; tool items write nothing. Managed-block markers
+/// are not checked, since a bundle has no managed block.
 ///
 /// Without [`Trust::Trusted`], an `@<path>` token anywhere in the Profile `CLAUDE.md`, the
 /// Composed text or a context file refuses the plan when the path starts with `~` or fails
@@ -408,18 +459,21 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 /// # Errors
 ///
 /// Returns [`PlanError`] for a refused path, a marker line in Profile or Composed text, a
-/// malformed managed block in the Target, an outside import without trust, or a
-/// `settings.json` of the wrong shape.
+/// malformed managed block in the Target, an outside import without trust, a
+/// `settings.json` of the wrong shape, input that does not fit the kind, or Composed text
+/// without its import lines.
 pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
-    let TargetKind::User = input.kind;
+    let layout = Layout::of(input)?;
     let profile = input.profile;
-    check_collisions(&profile_paths(profile).map_err(PlanError::Path)?).map_err(PlanError::Path)?;
+    let keys = profile_paths(profile, input.legacy, layout.agents_md).map_err(PlanError::Path)?;
+    check_collisions(&keys).map_err(PlanError::Path)?;
+    check_collisions(&skill_units(profile, input.legacy)?).map_err(PlanError::Path)?;
     for path in input.owned.files.iter().chain(&input.owned.skill_dirs) {
         LocalPath::new(path).map_err(PlanError::Path)?;
     }
     let claude_md = profile.claude_md.as_deref().filter(|t| !t.is_empty());
     let composed = input.composed.map(|c| c.claude_md.as_str());
-    if claude_md.into_iter().chain(composed).any(has_marker) {
+    if layout.job.is_none() && claude_md.into_iter().chain(composed).any(has_marker) {
         return Err(PlanError::MarkerInText);
     }
     let mut imported = claude_md
@@ -431,43 +485,16 @@ pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     }
     let mut owned = Owned::default();
     let mut writes = Vec::new();
-    if let Some(write) = plan_claude_md(input, claude_md, &mut owned)? {
-        writes.push(write);
+    match layout.job {
+        Some(composed) => writes.extend(job_instructions(
+            input,
+            composed,
+            layout.agents_md,
+            &mut owned,
+        )?),
+        None => writes.extend(plan_claude_md(input, claude_md, &mut owned)?),
     }
-    for skill in &profile.skills {
-        let unit = format!("{SKILLS_DIR}/{}", skill.name);
-        let files: Vec<FileWrite> = skill
-            .files
-            .iter()
-            .map(|f| FileWrite {
-                path: format!("{unit}/{}", f.path),
-                bytes: f.text.as_bytes().to_vec(),
-            })
-            .collect();
-        let prior = skill_prior(input, &unit, &files);
-        owned.skill_dirs.insert(unit.clone());
-        writes.push(UnitWrite { unit, files, prior });
-    }
-    let agents = profile
-        .subagents
-        .iter()
-        .map(|s| (agent_path(s.name()), s.body()));
-    let contexts = profile
-        .context_files
-        .iter()
-        .map(|c| (format!("{CTX_DIR}/{}", c.path), c.text.as_str()));
-    for (path, text) in agents.chain(contexts) {
-        let prior = file_prior(input, &path, text.as_bytes());
-        owned.files.insert(path.clone());
-        writes.push(UnitWrite {
-            unit: path.clone(),
-            files: vec![FileWrite {
-                path,
-                bytes: text.as_bytes().to_vec(),
-            }],
-            prior,
-        });
-    }
+    unit_writes(input, layout.ctx_dir, &mut owned, &mut writes);
     let mut removes: Vec<String> = input
         .owned
         .files
@@ -485,6 +512,16 @@ pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     if input.owned.claude_md == Some(ClaudeMdOwnership::Whole) && owned.claude_md.is_none() {
         removes.push(CLAUDE_MD.to_owned());
     }
+    if layout.job.is_some() {
+        return Ok(Plan {
+            writes,
+            removes,
+            settings: None,
+            owned,
+            withheld_allow: Vec::new(),
+            permissions: Some(permission_intent(profile)),
+        });
+    }
     let (settings, withheld_allow) = plan_settings(input, &mut owned)?;
     Ok(Plan {
         writes,
@@ -492,7 +529,173 @@ pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         settings,
         owned,
         withheld_allow,
+        permissions: None,
     })
+}
+
+fn unit_writes(
+    input: &PlanInput<'_>,
+    ctx_dir: &str,
+    owned: &mut Owned,
+    writes: &mut Vec<UnitWrite>,
+) {
+    let profile = input.profile;
+    let inline_skills = profile.skills.iter().map(|skill| {
+        let files: Vec<(&str, &str)> = skill
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.text.as_str()))
+            .collect();
+        (skill.name.as_str(), files)
+    });
+    let legacy_skills = legacy_of(input.legacy, CatalogKind::Skill)
+        .map(|item| (item.name(), vec![(SKILL_FILE, item.body())]));
+    for (name, files) in inline_skills.chain(legacy_skills) {
+        let unit = format!("{SKILLS_DIR}/{name}");
+        let files: Vec<FileWrite> = files
+            .into_iter()
+            .map(|(path, text)| FileWrite {
+                path: format!("{unit}/{path}"),
+                bytes: text.as_bytes().to_vec(),
+            })
+            .collect();
+        let prior = skill_prior(input, &unit, &files);
+        owned.skill_dirs.insert(unit.clone());
+        writes.push(UnitWrite { unit, files, prior });
+    }
+    let agents = profile
+        .subagents
+        .iter()
+        .map(|s| (agent_path(s.name()), s.body()))
+        .chain(
+            legacy_of(input.legacy, CatalogKind::Subagent)
+                .map(|item| (agent_path(item.name()), item.body())),
+        );
+    let contexts = profile
+        .context_files
+        .iter()
+        .map(|c| (format!("{}/{}", ctx_dir, c.path), c.text.as_str()))
+        .chain(
+            legacy_of(input.legacy, CatalogKind::Context)
+                .map(|item| (format!("{}/{}.md", ctx_dir, item.name()), item.body())),
+        );
+    for (path, text) in agents.chain(contexts) {
+        let prior = file_prior(input, &path, text.as_bytes());
+        owned.files.insert(path.clone());
+        writes.push(UnitWrite {
+            unit: path.clone(),
+            files: vec![FileWrite {
+                path,
+                bytes: text.as_bytes().to_vec(),
+            }],
+            prior,
+        });
+    }
+}
+
+struct Layout<'a> {
+    ctx_dir: &'static str,
+    agents_md: bool,
+    job: Option<&'a Composed>,
+}
+
+impl<'a> Layout<'a> {
+    fn of(input: &PlanInput<'a>) -> Result<Self, PlanError> {
+        match input.kind {
+            TargetKind::User if input.legacy.is_empty() => Ok(Self {
+                ctx_dir: CTX_DIR,
+                agents_md: false,
+                job: None,
+            }),
+            TargetKind::JobBundle { runner } if *input.owned == Owned::default() => Ok(Self {
+                ctx_dir: JOB_CTX_DIR,
+                agents_md: runner != RunnerKind::Claude,
+                job: Some(input.composed.ok_or(PlanError::KindMismatch)?),
+            }),
+            _ => Err(PlanError::KindMismatch),
+        }
+    }
+}
+
+fn legacy_of(legacy: &[CatalogItem], kind: CatalogKind) -> impl Iterator<Item = &CatalogItem> {
+    legacy.iter().filter(move |item| item.kind() == kind)
+}
+
+fn permission_intent(profile: &Profile) -> PermissionIntent {
+    let mut intent = PermissionIntent {
+        allow: profile.allow.clone(),
+        deny: profile.deny.clone(),
+    };
+    if let Some(permissions) = profile
+        .settings
+        .as_ref()
+        .and_then(|s| s.permissions.as_ref())
+    {
+        intent.allow.extend(permissions.allow.iter().cloned());
+        intent.deny.extend(permissions.deny.iter().cloned());
+    }
+    intent
+}
+
+fn job_instructions(
+    input: &PlanInput<'_>,
+    composed: &Composed,
+    agents_md: bool,
+    owned: &mut Owned,
+) -> Result<Vec<UnitWrite>, PlanError> {
+    let legacy_ctx =
+        legacy_of(input.legacy, CatalogKind::Context).map(|i| format!("{}.md", i.name()));
+    let mut imports = String::new();
+    for path in input
+        .profile
+        .context_files
+        .iter()
+        .map(|c| c.path.clone())
+        .chain(legacy_ctx)
+    {
+        imports.push_str(JOB_CTX_IMPORT);
+        imports.push_str(&path);
+        imports.push('\n');
+    }
+    let text = composed.claude_md.as_str();
+    let head = text
+        .strip_suffix(imports.as_str())
+        .ok_or(PlanError::ComposedImports)?;
+    if !imports.is_empty() && !head.is_empty() && !head.ends_with('\n') {
+        return Err(PlanError::ComposedImports);
+    }
+    owned.claude_md = Some(ClaudeMdOwnership::Whole);
+    let mut writes = vec![claude_write(
+        text.to_owned(),
+        file_prior(input, CLAUDE_MD, text.as_bytes()),
+    )];
+    if agents_md {
+        let bytes = composed.agents_md.as_bytes().to_vec();
+        owned.files.insert(AGENTS_MD.to_owned());
+        writes.push(UnitWrite {
+            unit: AGENTS_MD.to_owned(),
+            prior: file_prior(input, AGENTS_MD, &bytes),
+            files: vec![FileWrite {
+                path: AGENTS_MD.to_owned(),
+                bytes,
+            }],
+        });
+    }
+    Ok(writes)
+}
+
+fn skill_units(profile: &Profile, legacy: &[CatalogItem]) -> Result<Vec<LocalPath>, PlanError> {
+    profile
+        .skills
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(legacy_of(legacy, CatalogKind::Skill).map(CatalogItem::name))
+        .map(|name| {
+            SkillName::new(name)?;
+            LocalPath::new(&format!("{SKILLS_DIR}/{name}"))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(PlanError::Path)
 }
 
 enum Area<'a> {
@@ -617,8 +820,24 @@ fn string_list(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-fn profile_paths(profile: &Profile) -> Result<Vec<LocalPath>, LocalPathRefusal> {
+fn profile_paths(
+    profile: &Profile,
+    legacy: &[CatalogItem],
+    agents_md: bool,
+) -> Result<Vec<LocalPath>, LocalPathRefusal> {
     let mut paths = vec![LocalPath::new(CLAUDE_MD)?];
+    if agents_md {
+        paths.push(LocalPath::new(AGENTS_MD)?);
+    }
+    for item in legacy {
+        let key = match item.kind() {
+            CatalogKind::Skill => format!("{SKILLS_DIR}/{}/{SKILL_FILE}", item.name()),
+            CatalogKind::Subagent => agent_path(item.name()),
+            CatalogKind::Context => format!("{CTX_DIR}/{}.md", item.name()),
+            CatalogKind::Tool => continue,
+        };
+        paths.push(LocalPath::new(&key)?);
+    }
     for context in &profile.context_files {
         LocalPath::new(&context.path)?;
         paths.push(LocalPath::new(&format!("{CTX_DIR}/{}", context.path))?);
