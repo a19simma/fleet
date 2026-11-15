@@ -12,6 +12,8 @@ use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, Servic
 
 use crate::proto::s4::v1::{StreamService as Handler, WatchRequest, WatchResponse};
 
+/// Default heartbeat interval in ms, well under the 300 s gateway idle cut.
+pub const HEARTBEAT_MS: u64 = 30_000;
 /// Smallest heartbeat interval a request can ask for.
 pub const MIN_HEARTBEAT: Duration = Duration::from_millis(10);
 /// Largest heartbeat interval a request can ask for.

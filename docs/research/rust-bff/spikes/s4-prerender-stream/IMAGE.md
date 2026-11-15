@@ -13,12 +13,18 @@ A `FROM scratch` image holding one static x86-64 musl binary. No shell, no envir
 
 ## Run
 
-`docker run --rm --read-only --user 65532:65532 -p 8080:8080 <tag> --port 8080`
+`docker run --rm --read-only --user 65532:65532 -p 8080:8080 <tag> --port 8080 --origin https://poc.example.test --grpc-url http://fleet.example.test:7071 --web-url http://fleet.example.test:7070`
+
+Arguments after the tag replace the image's default `--port 8080`, so pass `--port 8080` again. Without `--origin`, `--grpc-url` and `--web-url` the binary exits with an error.
 
 Flags:
 
 - `--port <n>`: listen port. The image passes `--port 8080`. Default 3000 outside the image.
-- `--heartbeat-ms <n>`: heartbeat interval for the stream. Default 30000.
+- `--origin <url>`: required. Public origin of the PoC, an absolute http or https URL with no path, query, fragment or userinfo.
+- `--grpc-url <url>`: required. fleet-server internal gRPC listener (7071, h2c), absolute http or https, no query, fragment or userinfo.
+- `--web-url <url>`: required. fleet-server web listener (7070), same rules as `--grpc-url`.
+
+Each flag may appear once. Unknown flags are refused. The stream heartbeat default is fixed at 30000 ms (`HEARTBEAT_MS`); a `Watch` request can override it with `heartbeat_ms`.
 
 The server binds `0.0.0.0` on the container port 8080. The image runs as user 65532:65532. The root filesystem stays read-only.
 

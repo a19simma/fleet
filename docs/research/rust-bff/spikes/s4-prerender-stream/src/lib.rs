@@ -11,7 +11,7 @@ use rust_embed::Embed;
 mod stream;
 
 pub use stream::{
-    InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
+    HEARTBEAT_MS, InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
     effective_duration, effective_heartbeat,
 };
 

@@ -71,13 +71,18 @@ const isCspMessage = (text) => /content security policy/i.test(text);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function spawnServer(heartbeatMs) {
+async function spawnServer() {
   assert.ok(fs.existsSync(BINARY), `release binary missing: ${BINARY}`);
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
   const child = spawn(
     BINARY,
-    ['--port', String(port), '--heartbeat-ms', String(heartbeatMs)],
+    [
+      '--port', String(port),
+      '--origin', origin,
+      '--grpc-url', 'http://fleet.example.test:7071',
+      '--web-url', 'http://fleet.example.test:7070',
+    ],
     { stdio: 'ignore' },
   );
   children.add(child);
@@ -106,25 +111,25 @@ async function spawnServer(heartbeatMs) {
   };
 }
 
-function encodeWatch(count) {
-  const payload = Buffer.from(JSON.stringify({ count }));
+function encodeWatch(count, heartbeatMs) {
+  const payload = Buffer.from(JSON.stringify({ count, heartbeatMs }));
   const frame = Buffer.alloc(5 + payload.length);
   frame.writeUInt32BE(payload.length, 1);
   payload.copy(frame, 5);
   return frame;
 }
 
-function watchRequest(origin, count, signal) {
+function watchRequest(origin, count, signal, heartbeatMs = 200) {
   return fetch(`${origin}/s4.v1.StreamService/Watch`, {
     method: 'POST',
     headers: { 'content-type': 'application/connect+json' },
-    body: encodeWatch(count),
+    body: encodeWatch(count, heartbeatMs),
     signal,
   });
 }
 
 before(async () => {
-  main = await spawnServer(200);
+  main = await spawnServer();
   browser = await chromium.launch();
   resources.push({ chromium: browser.version() });
   record('env', 'info', {
@@ -346,7 +351,7 @@ test('V6 browser receives Connect stream with heartbeats', async () => {
   await page.goto(`${main.origin}/`);
 
   const ticks = await page.evaluate(async () => {
-    const body = JSON.stringify({ count: 3 });
+    const body = JSON.stringify({ count: 3, heartbeatMs: 200 });
     const enc = new TextEncoder().encode(body);
     const frame = new Uint8Array(5 + enc.length);
     new DataView(frame.buffer).setUint32(1, enc.length);
@@ -383,7 +388,7 @@ test('V6 browser receives Connect stream with heartbeats', async () => {
   record('V6', 'verified', { heartbeatIntervalMs: 200, inBrowserKinds: ticks });
 });
 
-async function timedStream(origin, maxMs) {
+async function timedStream(origin, maxMs, heartbeatMs) {
   const ctl = new AbortController();
   const t0 = Date.now();
   const arrivals = [];
@@ -391,7 +396,7 @@ async function timedStream(origin, maxMs) {
   let cutAt = null;
   const limit = setTimeout(() => ctl.abort(), maxMs);
   try {
-    const res = await watchRequest(origin, 0, ctl.signal);
+    const res = await watchRequest(origin, 0, ctl.signal, heartbeatMs);
     const reader = res.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
@@ -415,21 +420,21 @@ async function timedStream(origin, maxMs) {
 }
 
 test('V7 stream idle timeout (PROXY-SIMULATED, Envoy unverified)', async () => {
-  const beating = await spawnServer(500);
-  const silent = await spawnServer(10_000);
+  const beating = await spawnServer();
+  const silent = await spawnServer();
   const proxyBeating = await startIdleProxy({ upstreamPort: beating.port, idleMs: PROXY_IDLE_MS });
   const proxySilent = await startIdleProxy({ upstreamPort: silent.port, idleMs: PROXY_IDLE_MS });
   try {
-    const direct = await timedStream(silent.origin, 5_000);
+    const direct = await timedStream(silent.origin, 5_000, 10_000);
     assert.equal(direct.outcome, 'alive-at-limit', 'control: silent stream is not cut without the proxy');
 
-    const survive = await timedStream(`http://127.0.0.1:${proxyBeating.port}`, 8_000);
+    const survive = await timedStream(`http://127.0.0.1:${proxyBeating.port}`, 8_000, 500);
     assert.equal(survive.outcome, 'alive-at-limit', 'heartbeat stream must survive');
     assert.ok(survive.arrivals.length >= 10, `heartbeat frames received: ${survive.arrivals.length}`);
     assert.ok(survive.arrivals.some((t) => t > PROXY_IDLE_MS + 1_000), 'bytes still flowing after the timeout');
     assert.equal(proxyBeating.state.cuts, 0);
 
-    const cut = await timedStream(`http://127.0.0.1:${proxySilent.port}`, 10_000);
+    const cut = await timedStream(`http://127.0.0.1:${proxySilent.port}`, 10_000, 10_000);
     assert.notEqual(cut.outcome, 'alive-at-limit', 'silent stream must be cut');
     assert.ok(cut.cutAt >= 2_500 && cut.cutAt <= 5_000, `cut at ${cut.cutAt} ms`);
     assert.equal(proxySilent.state.cuts, 1);
