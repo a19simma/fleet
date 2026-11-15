@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 
-use fleet_core::{ItemId, Profile, PromptText, Selection};
+use fleet_core::{Profile, PromptText};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::{
@@ -25,8 +25,6 @@ const LIST_PAGE: u32 = 200;
 const MAX_LIST_PAGES: usize = 5_000;
 const TOO_LARGE: &str = "profile JSON is larger than the allowed maximum";
 const TOO_MANY_PAGES: &str = "server returned too many profile list pages";
-const BAD_ITEM: &str =
-    "invalid item id: use 1 to 64 characters of a-z, 0-9, _ and -, starting with a letter or digit";
 const BAD_PROMPT: &str = "invalid prompt: at most 65536 bytes, no control characters but newline and tab, no CR, U+2028, U+2029 or bidirectional control";
 const BAD_STORED: &str = "server returned a profile this client cannot edit";
 const BAD_RESULT: &str = "the edited profile is not valid";
@@ -81,14 +79,6 @@ pub(crate) fn read_source(path: &str, stdin: &mut impl Read) -> Result<String, C
     }
 }
 
-/// Checks a catalog item id before any connection is opened. The message never repeats it.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] for an id outside `[a-z0-9][a-z0-9_-]{0,63}`.
-pub(crate) fn item_id(raw: &str) -> Result<ItemId, CliError> {
-    ItemId::new(raw).map_err(|_| CliError::Usage(BAD_ITEM.into()))
-}
-
 /// Reads an authored prompt from `path`, or from `stdin` when `path` is `-`, and checks it.
 ///
 /// The read stops one byte past `PromptText::MAX_BYTES`. Empty input gives `None`, which
@@ -120,37 +110,6 @@ fn parse_stored(content_json: &str) -> Result<Profile, CliError> {
         .map_err(|_| CliError::Usage(BAD_STORED.into()))
 }
 
-fn selection_with(profile: &Profile, id: &ItemId, off: bool) -> Result<Selection, CliError> {
-    let mut ids: Vec<&str> = profile
-        .selection
-        .ids()
-        .map(ItemId::as_str)
-        .filter(|kept| *kept != id.as_str())
-        .collect();
-    if off {
-        ids.push(id.as_str());
-    }
-    let entries: Vec<String> = ids
-        .iter()
-        .map(|id| format!("{{\"item_id\":\"{id}\",\"enabled\":false}}"))
-        .collect();
-    Selection::from_json(format!("[{}]", entries.join(",")).as_bytes())
-        .map_err(|_| CliError::Usage(BAD_RESULT.into()))
-}
-
-/// Returns `content_json` with `id` switched on (`on`) or off in its selection.
-///
-/// Switching off an id that is already off, or on an id that is not off, changes nothing.
-///
-/// # Errors
-/// Returns [`CliError::Usage`] when the stored content cannot be parsed or the result
-/// breaks a selection rule such as the entry cap.
-pub(crate) fn set_item(content_json: &str, id: &ItemId, on: bool) -> Result<String, CliError> {
-    let mut profile = parse_stored(content_json)?;
-    profile.selection = selection_with(&profile, id, !on)?;
-    canonical(&profile)
-}
-
 /// Returns `content_json` with its authored prompt replaced by `text`, or cleared for `None`.
 ///
 /// # Errors
@@ -165,13 +124,11 @@ fn canonical(profile: &Profile) -> Result<String, CliError> {
     String::from_utf8(profile.canonical_json()).map_err(|_| CliError::Usage(BAD_RESULT.into()))
 }
 
-/// `fleet profile item` and `prompt`: reads the latest version, applies `change` to its
-/// content and saves the result through `CreateProfile` with `edit` set, so the server checks the
-/// selection, keeps the version when the content hash is unchanged and refuses a profile the
-/// caller does not own instead of saving a copy under the caller's name. Prints the version.
-/// An edit equal to an older version makes that version the latest again.
-///
-/// Selection is keyed by item id only: the kind is not part of the stored entry.
+/// `fleet profile prompt`: reads the latest version, applies `change` to its content and saves
+/// the result through `CreateProfile` with `edit` set, so the server keeps the version when the
+/// content hash is unchanged and refuses a profile the caller does not own instead of saving a
+/// copy under the caller's name. Prints the version. An edit equal to an older version makes
+/// that version the latest again.
 ///
 /// Another save between the read and the write is overwritten: the last writer wins.
 ///
@@ -311,8 +268,8 @@ where
 
 /// `fleet profile show`: canonical content, version and hash of one profile version.
 ///
-/// Prints the version, hash and `used-by`, then the owner, visibility, selection (the disabled
-/// item ids joined by `,`, or `-`) and authored prompt (or `-`), then the canonical content. The
+/// Prints the version, hash and `used-by`, then the owner, visibility and authored prompt (or
+/// `-`), then the canonical content. The
 /// server has no per-version job count, so `used-by` prints `-`: the count is unknown, never
 /// zero.
 pub(crate) async fn show(
@@ -370,20 +327,6 @@ fn write_detail(
 ) -> std::io::Result<()> {
     writeln!(out, "owner: {}", scrub.ident(&reply.owner))?;
     writeln!(out, "visibility: {}", visibility_label(reply.visibility))?;
-    let items: Vec<String> = reply
-        .selection
-        .iter()
-        .map(|entry| scrub.ident(&entry.item_id))
-        .collect();
-    writeln!(
-        out,
-        "selection: {}",
-        if items.is_empty() {
-            "-".to_owned()
-        } else {
-            items.join(",")
-        }
-    )?;
     let prompt = scrub.ident(&reply.authored_prompt);
     writeln!(
         out,
@@ -1352,7 +1295,6 @@ pub mod local {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleet_proto::v1::SelectionEntry;
 
     #[test]
     fn a_bare_name_has_no_version() {
@@ -1448,49 +1390,29 @@ mod tests {
     }
 
     #[test]
-    fn detail_prints_owner_visibility_selection_and_prompt() {
+    fn detail_prints_owner_visibility_and_prompt() {
         let text = detail_text(|r| {
             r.owner = "alice".into();
             r.visibility = ProfileVisibility::Shared as i32;
-            r.selection = vec![
-                SelectionEntry {
-                    item_id: "skill:a".into(),
-                    enabled: false,
-                },
-                SelectionEntry {
-                    item_id: "tool:b".into(),
-                    enabled: false,
-                },
-            ];
             r.authored_prompt = "do it".into();
         });
-        assert_eq!(
-            text,
-            "owner: alice\nvisibility: shared\nselection: skill:a,tool:b\nprompt: do it\n"
-        );
+        assert_eq!(text, "owner: alice\nvisibility: shared\nprompt: do it\n");
     }
 
     #[test]
-    fn detail_marks_empty_selection_and_prompt_with_a_dash() {
+    fn detail_marks_an_empty_prompt_with_a_dash() {
         let text = detail_text(|r| r.visibility = ProfileVisibility::Private as i32);
-        assert_eq!(
-            text,
-            "owner: \nvisibility: private\nselection: -\nprompt: -\n"
-        );
+        assert_eq!(text, "owner: \nvisibility: private\nprompt: -\n");
     }
 
     #[test]
     fn detail_fields_are_scrubbed_of_the_token() {
         let text = detail_text(|r| {
             r.owner = laden();
-            r.selection = vec![SelectionEntry {
-                item_id: laden(),
-                enabled: false,
-            }];
             r.authored_prompt = laden();
         });
         assert!(!text.contains(TOKEN), "{text}");
-        assert_eq!(text.matches("v-[REDACTED]").count(), 3, "{text}");
+        assert_eq!(text.matches("v-[REDACTED]").count(), 2, "{text}");
     }
 
     #[test]
