@@ -660,3 +660,34 @@ fn refuse_apply_bundle() {
         "profile invalid: profile could not be laid over the bundle",
     );
 }
+
+#[test]
+fn delta_a_legacy_skill_that_case_folds_onto_an_inline_skill_is_refused() {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "Lint".to_owned(),
+            files: vec![file("ref.md", "R")],
+        }],
+        ..Profile::default()
+    };
+    refused(
+        load_profile(&profile, vec![wire(SKILL, "s1", "lint", "x", true)], true),
+        LoadError::Apply(ApplyError::Collision),
+        "profile invalid: profile paths collide when compared without case",
+    );
+}
+
+#[test]
+fn delta_a_legacy_item_with_a_windows_device_name_is_refused() {
+    for item in [
+        wire(SKILL, "s1", "con", "x", true),
+        wire(CONTEXT, "c1", "nul", "x", true),
+        wire(SUBAGENT, "a1", "aux", "x", true),
+    ] {
+        let got = load_profile(&Profile::default(), vec![item], true);
+        assert_eq!(
+            got.err().map(|err| err.reason()),
+            Some("profile invalid: a profile path or skill name is not allowed")
+        );
+    }
+}
