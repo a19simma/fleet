@@ -1,7 +1,7 @@
 import { Code, ConnectError, createClient } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-web';
 import { LogService } from '../gen/log_pb.js';
-import { FollowError, type FollowCode, type FollowFrame, type FollowRequest, type FollowTransport } from './follow.js';
+import { type FollowCode, type FollowFrame, type FollowRequest, type FollowTransport } from './follow.js';
 
 /** Pre-stream HTTP refusals of `LogService/Follow` and the code each maps to. */
 export const HTTP_FOLLOW_CODES: ReadonlyMap<number, FollowCode> = new Map([
@@ -20,11 +20,11 @@ const CONNECT_CODES: ReadonlyMap<Code, FollowCode> = new Map([
 	[Code.Internal, 'internal']
 ]);
 
-function toFollowError(e: unknown, httpStatus: number | undefined): FollowError {
+function refusalCode(e: unknown, httpStatus: number | undefined): FollowCode {
 	const byHttp = httpStatus === undefined ? undefined : HTTP_FOLLOW_CODES.get(httpStatus);
-	if (byHttp !== undefined) return new FollowError(byHttp);
+	if (byHttp !== undefined) return byHttp;
 	const byCode = e instanceof ConnectError ? CONNECT_CODES.get(e.code) : undefined;
-	return new FollowError(byCode ?? 'unavailable');
+	return byCode ?? 'unavailable';
 }
 
 async function* follow(fetchFn: typeof fetch, baseUrl: string, req: FollowRequest, signal: AbortSignal): AsyncGenerator<FollowFrame> {
@@ -49,7 +49,7 @@ async function* follow(fetchFn: typeof fetch, baseUrl: string, req: FollowReques
 			}
 		}
 	} catch (e) {
-		throw toFollowError(e, httpStatus);
+		yield { kind: 'refused', code: refusalCode(e, httpStatus) };
 	}
 }
 

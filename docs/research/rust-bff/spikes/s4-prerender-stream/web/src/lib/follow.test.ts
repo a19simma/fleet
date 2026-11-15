@@ -3,7 +3,6 @@ import {
 	FOLLOW_BACKOFF_BASE_MS,
 	FOLLOW_BACKOFF_MAX_MS,
 	FOLLOW_RETRY_CAP,
-	FollowError,
 	Follower,
 	ShellStatus,
 	type FollowCode,
@@ -55,7 +54,7 @@ function harness(scripts: Script[], fromSeq?: number) {
 		return (async function* () {
 			for (const f of s.frames) yield f;
 			if (s.error instanceof Error) throw s.error;
-			if (s.error !== undefined) throw new FollowError(s.error);
+			if (s.error !== undefined) yield { kind: 'refused', code: s.error } satisfies FollowFrame;
 		})();
 	};
 	const follower = new Follower({

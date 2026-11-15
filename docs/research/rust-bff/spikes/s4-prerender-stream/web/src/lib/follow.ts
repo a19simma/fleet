@@ -33,10 +33,11 @@ export type FollowCode =
 	| 'internal'
 	| 'payload_too_large';
 
-/** One decoded `FollowResponse`. */
+/** One decoded `FollowResponse`, or the terminal `refused` frame a transport yields for a server refusal. */
 export type FollowFrame =
 	| { readonly kind: 'chunk'; readonly seq: number; readonly bytes: Uint8Array; readonly status: ShellStatus }
-	| { readonly kind: 'heartbeat' };
+	| { readonly kind: 'heartbeat' }
+	| { readonly kind: 'refused'; readonly code: FollowCode };
 
 /** A chunk frame. */
 export type FollowChunk = Extract<FollowFrame, { kind: 'chunk' }>;
@@ -48,15 +49,10 @@ export interface FollowRequest {
 	readonly fromSeq: number;
 }
 
-/** Thrown by a transport for a pre-stream refusal or an in-stream error. */
-export class FollowError extends Error {
-	constructor(readonly code: FollowCode) {
-		super(code);
-		this.name = 'FollowError';
-	}
-}
-
-/** Opens one stream; ends cleanly on server end, throws {@link FollowError} on refusal. */
+/**
+ * Opens one stream; ends cleanly on server end and yields a final `refused` frame on a pre-stream
+ * refusal or an in-stream error. A throw reads as `unavailable`.
+ */
 export type FollowTransport = (req: FollowRequest, signal: AbortSignal) => AsyncIterable<FollowFrame>;
 
 /** Timer seam so tests drive retries by hand. */
@@ -156,6 +152,10 @@ export class Follower {
 		try {
 			for await (const frame of this.#opts.transport(req, abort.signal)) {
 				if (abort.signal.aborted) return;
+				if (frame.kind === 'refused') {
+					failure = frame.code;
+					break;
+				}
 				if (frame.kind === 'chunk' && frame.seq >= this.#nextSeq) {
 					this.#attempts = 0;
 					this.#nextSeq = frame.seq + 1;
@@ -163,8 +163,8 @@ export class Follower {
 					this.#opts.onChunk(frame);
 				}
 			}
-		} catch (e) {
-			failure = e instanceof FollowError ? e.code : 'unavailable';
+		} catch {
+			failure = 'unavailable';
 		}
 		if (abort.signal.aborted) return;
 		this.#abort = undefined;

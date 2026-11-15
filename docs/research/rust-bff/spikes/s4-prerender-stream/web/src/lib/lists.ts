@@ -1,4 +1,4 @@
-import { getJson, isCount, isOptString, isRecord } from './api.js';
+import { getJson, httpError, isCount, isOptString, isRecord, type HttpError } from './api.js';
 import { isStatus, type Status } from './console/index.js';
 
 /** One row of `GET /api/boxes`. */
@@ -185,14 +185,14 @@ export function parseJobs(v: unknown): Jobs | undefined {
 export type ListResult<T> =
 	| { readonly kind: 'ok'; readonly body: T }
 	| { readonly kind: 'signed-out'; readonly href: string }
-	| { readonly kind: 'error'; readonly status: 403 | 404 | 500 | 503 }
+	| HttpError
 	| { readonly kind: 'aborted' };
 
 async function load<T>(fetchFn: typeof fetch, apiPath: string, path: string, parse: (v: unknown) => T | undefined, signal?: AbortSignal): Promise<ListResult<T>> {
 	const r = await getJson(fetchFn, apiPath, path, signal);
 	if (r.kind !== 'ok') return r;
 	const body = parse(r.body);
-	return body === undefined ? { kind: 'error', status: 500 } : { kind: 'ok', body };
+	return body === undefined ? httpError(500) : { kind: 'ok', body };
 }
 
 /** Reads `GET /api/boxes` for the page at `path`. Errors follow `getJson`; a body off the shape reads as 500. */

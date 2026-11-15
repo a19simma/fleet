@@ -1,6 +1,6 @@
-import { getJson, isCount, isOptString, isRecord } from './api.js';
+import { getJson, httpError, isCount, isI64Id, isOptString, isRecord, type HttpError } from './api.js';
 import type { FollowState } from './follow.js';
-import { isJobId, type Stat } from './job.js';
+import type { Stat } from './job.js';
 
 /** Longest task id the BFF accepts, in characters. */
 export const MAX_TASK_ID = 64;
@@ -53,7 +53,7 @@ export interface TimingSummary {
 export type TimingResult =
 	| { readonly kind: 'ok'; readonly timing: Timing }
 	| { readonly kind: 'signed-out'; readonly href: string }
-	| { readonly kind: 'error'; readonly status: 403 | 404 | 500 | 503 }
+	| HttpError
 	| { readonly kind: 'aborted' };
 
 /** Words announced for each follow state, as fleet-ui `STREAM_LABELS`. */
@@ -143,10 +143,10 @@ export function parseTiming(v: unknown): Timing | undefined {
  * An id off the BFF shape is 404 with no request; an invalid `task` is dropped, never sent.
  */
 export async function loadTiming(fetchFn: typeof fetch, id: string, task: string | undefined, path: string, signal?: AbortSignal): Promise<TimingResult> {
-	if (!isJobId(id)) return { kind: 'error', status: 404 };
+	if (!isI64Id(id)) return httpError(404);
 	const sent = task !== undefined && isTaskId(task) ? task : undefined;
 	const r = await getJson(fetchFn, timingApiPath(id, sent), path, signal);
 	if (r.kind !== 'ok') return r;
 	const timing = parseTiming(r.body);
-	return timing === undefined ? { kind: 'error', status: 500 } : { kind: 'ok', timing };
+	return timing === undefined ? httpError(500) : { kind: 'ok', timing };
 }

@@ -1,7 +1,7 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { describe, expect, test } from 'vitest';
 import { FollowRequestSchema, FollowResponseSchema, ShellStatus as PbStatus } from '../gen/log_pb.js';
-import { FollowError, ShellStatus, type FollowCode, type FollowFrame } from './follow.js';
+import { ShellStatus, type FollowCode, type FollowFrame } from './follow.js';
 import { connectFollowTransport, HTTP_FOLLOW_CODES } from './log-transport.js';
 
 function envelope(flags: number, data: Uint8Array): Uint8Array {
@@ -56,12 +56,9 @@ async function collect(it: AsyncIterable<FollowFrame>): Promise<FollowFrame[]> {
 }
 
 async function codeOf(it: AsyncIterable<FollowFrame>): Promise<FollowCode | string> {
-	try {
-		await collect(it);
-	} catch (e) {
-		return e instanceof FollowError ? e.code : `not FollowError: ${String(e)}`;
-	}
-	return 'no error';
+	const frames = await collect(it);
+	const last = frames.at(-1);
+	return last?.kind === 'refused' ? last.code : 'no refusal';
 }
 
 const REQ = { jobId: '42', commandId: 'c:1', fromSeq: 7 };

@@ -1,4 +1,5 @@
-import { type Account, isAccountId, LABEL_BAD, loadAccount, parseCreated, parseDevice, parseLabel, postJson, type WriteResult } from './account.js';
+import { isI64Id } from './api.js';
+import { type Account, LABEL_BAD, loadAccount, parseCreated, parseDevice, parseLabel, postJson, type WriteResult } from './account.js';
 
 /** Which form on the account page an error belongs to. */
 export type FormName = 'create' | 'revoke' | 'passkey' | 'device';
@@ -120,14 +121,14 @@ export class AccountPage {
 
 	/** Revokes token `id`, then reloads. */
 	async revoke(id: string): Promise<void> {
-		if (!isAccountId(id)) return this.#fail('revoke', FALLBACK.revoke);
+		if (!isI64Id(id)) return this.#fail('revoke', FALLBACK.revoke);
 		const body = await this.#write('revoke', `revoke-${id}`, `/api/tokens/${id}/revoke`, {});
 		if (body !== undefined) await this.#reload();
 	}
 
 	/** Deletes passkey `id`, then reloads. */
 	async deletePasskey(id: string): Promise<void> {
-		if (!isAccountId(id)) return this.#fail('passkey', FALLBACK.passkey);
+		if (!isI64Id(id)) return this.#fail('passkey', FALLBACK.passkey);
 		const body = await this.#write('passkey', `pk-${id}`, `/api/passkeys/${id}/delete`, {});
 		if (body !== undefined) await this.#reload();
 	}

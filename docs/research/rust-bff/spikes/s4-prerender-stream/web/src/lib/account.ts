@@ -1,5 +1,5 @@
 import { isPlainText } from './console/index.js';
-import { loginHref } from './session.js';
+import { getJson, httpError, isRecord, send, type HttpError } from './api.js';
 
 /** The BFF endpoint the account page reads tokens and passkeys from. */
 export const ACCOUNT_PATH = '/api/account';
@@ -12,8 +12,6 @@ export const MAX_MESSAGE = 200;
 
 /** Shown when a label is empty, too long or holds a hostile character. */
 export const LABEL_BAD = 'Label is too long or empty';
-
-const MAX_I64 = 9_223_372_036_854_775_807n;
 
 /** One API token row. */
 export interface TokenRow {
@@ -41,7 +39,7 @@ export interface Account {
 export type AccountResult =
 	| { readonly kind: 'ok'; readonly account: Account }
 	| { readonly kind: 'signed-out'; readonly href: string }
-	| { readonly kind: 'error'; readonly status: 403 | 404 | 500 | 503 }
+	| HttpError
 	| { readonly kind: 'aborted' };
 
 /** Outcome of one account write. */
@@ -61,10 +59,6 @@ export function displayDate(iso: string): string {
 	if (Number.isNaN(ms)) return iso;
 	const text = new Date(ms).toISOString();
 	return `${text.slice(0, 10)} ${text.slice(11, 16)} UTC`;
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-	return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function parseToken(v: unknown): TokenRow | undefined {
@@ -97,41 +91,16 @@ export function parseLabel(raw: string): string | undefined {
 	return label;
 }
 
-/** True for a positive decimal i64 without leading zeros, the shape token and passkey ids take. */
-export function isAccountId(id: string): boolean {
-	return /^[1-9][0-9]{0,18}$/u.test(id) && BigInt(id) <= MAX_I64;
-}
-
 /**
  * Reads tokens and passkeys for the page at `path`.
  *
- * 401 becomes a sign-in redirect; 403, 404 and 503 keep their status; network failure reads as
- * 503; any other status or a body off the contract shape reads as 500.
+ * Errors follow {@link getJson}; a body off the contract shape reads as 500.
  */
 export async function loadAccount(fetchFn: typeof fetch, path: string, signal?: AbortSignal): Promise<AccountResult> {
-	let res: Response;
-	try {
-		res = await fetchFn(ACCOUNT_PATH, {
-			method: 'GET',
-			credentials: 'same-origin',
-			cache: 'no-store',
-			headers: { accept: 'application/json' },
-			signal
-		});
-	} catch {
-		return signal?.aborted === true ? { kind: 'aborted' } : { kind: 'error', status: 503 };
-	}
-	if (res.status === 401) return { kind: 'signed-out', href: loginHref(path) };
-	if (res.status === 403 || res.status === 404 || res.status === 503) return { kind: 'error', status: res.status };
-	if (res.status !== 200) return { kind: 'error', status: 500 };
-	let body: unknown;
-	try {
-		body = await res.json();
-	} catch {
-		return signal?.aborted === true ? { kind: 'aborted' } : { kind: 'error', status: 500 };
-	}
-	const account = parseAccount(body);
-	return account === undefined ? { kind: 'error', status: 500 } : { kind: 'ok', account };
+	const r = await getJson(fetchFn, ACCOUNT_PATH, path, signal);
+	if (r.kind !== 'ok') return r;
+	const account = parseAccount(r.body);
+	return account === undefined ? httpError(500) : { kind: 'ok', account };
 }
 
 function serverMessage(body: unknown): string | undefined {
@@ -148,19 +117,19 @@ function serverMessage(body: unknown): string | undefined {
  * A failure carries the server's `message` when it is plain text, else none.
  */
 export async function postJson(fetchFn: typeof fetch, apiPath: string, body: object, csrf: string, path: string): Promise<WriteResult> {
-	let res: Response;
-	try {
-		res = await fetchFn(apiPath, {
+	const sent = await send(
+		fetchFn,
+		apiPath,
+		{
 			method: 'POST',
-			credentials: 'same-origin',
-			cache: 'no-store',
 			headers: { accept: 'application/json', 'content-type': 'application/json', 'x-csrf-token': csrf },
 			body: JSON.stringify(body)
-		});
-	} catch {
-		return { kind: 'failed', message: undefined };
-	}
-	if (res.status === 401) return { kind: 'signed-out', href: loginHref(path) };
+		},
+		path
+	);
+	if (sent.kind === 'signed-out') return sent;
+	if (sent.kind !== 'reply') return { kind: 'failed', message: undefined };
+	const { res } = sent;
 	let reply: unknown;
 	try {
 		reply = await res.json();

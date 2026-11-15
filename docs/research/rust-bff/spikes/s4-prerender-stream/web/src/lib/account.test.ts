@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { ACCOUNT_PATH, LABEL_BAD, MAX_LABEL, displayDate, isAccountId, loadAccount, parseLabel, tokenLabel } from './account.js';
+import { isI64Id } from './api.js';
+import { ACCOUNT_PATH, LABEL_BAD, MAX_LABEL, displayDate, loadAccount, parseLabel, tokenLabel } from './account.js';
 import { AccountPage } from './account.svelte.js';
 
 type FetchFn = typeof fetch;
@@ -119,9 +120,9 @@ describe('parseLabel', () => {
 	});
 
 	test('account_id_shape', () => {
-		expect(isAccountId('1')).toBe(true);
-		expect(isAccountId('9223372036854775807')).toBe(true);
-		for (const bad of ['0', '01', '-1', '9223372036854775808', '1a', '', '1/../x']) expect(isAccountId(bad), bad).toBe(false);
+		expect(isI64Id('1')).toBe(true);
+		expect(isI64Id('9223372036854775807')).toBe(true);
+		for (const bad of ['0', '01', '-1', '9223372036854775808', '1a', '', '1/../x']) expect(isI64Id(bad), bad).toBe(false);
 	});
 });
 

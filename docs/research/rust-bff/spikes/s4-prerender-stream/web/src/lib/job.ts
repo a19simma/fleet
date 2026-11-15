@@ -1,6 +1,4 @@
-import { getJson, isCount, isOptString, isRecord } from './api.js';
-
-const MAX_I64 = 9_223_372_036_854_775_807n;
+import { getJson, httpError, isCount, isI64Id, isOptString, isRecord, type HttpError } from './api.js';
 
 /** One labelled figure in a stats list. */
 export interface Stat {
@@ -55,17 +53,12 @@ export interface JobDetail {
 export type JobResult =
 	| { readonly kind: 'ok'; readonly detail: JobDetail }
 	| { readonly kind: 'signed-out'; readonly href: string }
-	| { readonly kind: 'error'; readonly status: 403 | 404 | 500 | 503 }
+	| HttpError
 	| { readonly kind: 'aborted' };
-
-/** True for a positive decimal i64 without leading zeros, the shape the BFF accepts. */
-export function isJobId(id: string): boolean {
-	return /^[1-9][0-9]{0,18}$/u.test(id) && BigInt(id) <= MAX_I64;
-}
 
 /** The page title for job `id`; a malformed id or a 404 reads as not found, so the raw route param never reaches the title. */
 export function jobTitle(prefix: string, id: string, error: number | undefined): string {
-	return isJobId(id) && error !== 404 ? `${prefix} ${id} · Fleet` : 'Not found · Fleet';
+	return isI64Id(id) && error !== 404 ? `${prefix} ${id} · Fleet` : 'Not found · Fleet';
 }
 
 /** The BFF path for job `id`; carries `?raw=1` only for the raw view. */
@@ -160,9 +153,9 @@ export function parseJobDetail(v: unknown): JobDetail | undefined {
  * Errors follow {@link getJson}; a body off the contract shape reads as 500.
  */
 export async function loadJob(fetchFn: typeof fetch, id: string, raw: boolean, path: string, signal?: AbortSignal): Promise<JobResult> {
-	if (!isJobId(id)) return { kind: 'error', status: 404 };
+	if (!isI64Id(id)) return httpError(404);
 	const r = await getJson(fetchFn, jobApiPath(id, raw), path, signal);
 	if (r.kind !== 'ok') return r;
 	const detail = parseJobDetail(r.body);
-	return detail === undefined ? { kind: 'error', status: 500 } : { kind: 'ok', detail };
+	return detail === undefined ? httpError(500) : { kind: 'ok', detail };
 }

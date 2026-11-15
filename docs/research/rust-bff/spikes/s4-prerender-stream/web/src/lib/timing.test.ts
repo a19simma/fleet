@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { FollowError, ShellStatus, type FollowFrame, type FollowRequest, type FollowTimer } from './follow.js';
+import { ShellStatus, type FollowFrame, type FollowRequest, type FollowTimer } from './follow.js';
 import { isTaskId, loadTiming, STREAM_LABELS, taskFromSearch, timingApiPath, timingSummary } from './timing.js';
 import { TimingPage } from './timing.svelte.js';
 
@@ -237,7 +237,7 @@ describe('TimingPage live log', () => {
 	test('timing_page_interrupted_unauthenticated_goes_to_login', async () => {
 		const { p, s, went } = page(live);
 		await p.load('42', 'c:3');
-		s.push[0]?.(new FollowError('unauthenticated'));
+		s.push[0]?.({ kind: 'refused', code: 'unauthenticated' });
 		await flush();
 		expect(p.streamState).toBe('interrupted');
 		expect(went).toEqual(['/login?next=%2Fjobs%2F42%2Ftiming%3Ftask%3Dc%3A3']);
@@ -294,7 +294,7 @@ describe('TimingPage live log', () => {
 		s.push[0]?.({ kind: 'chunk', seq: 0, bytes: new Uint8Array([0x61, 0xe2]), status: ShellStatus.RUNNING });
 		await flush();
 		expect(p.log).toBe('a');
-		s.push[0]?.(new FollowError('not_found'));
+		s.push[0]?.({ kind: 'refused', code: 'not_found' });
 		await flush();
 		expect(p.streamState).toBe('interrupted');
 		expect(p.log).toBe('a\uFFFD');

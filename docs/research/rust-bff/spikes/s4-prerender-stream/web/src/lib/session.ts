@@ -1,3 +1,4 @@
+import { getJson, httpError, isRecord, type HttpError } from './api.js';
 import { localHref } from './console/index.js';
 
 /** The BFF endpoint the shell reads the signed-in user from. */
@@ -28,12 +29,8 @@ export interface Session {
 export type SessionResult =
 	| { readonly kind: 'signed-in'; readonly session: Session }
 	| { readonly kind: 'signed-out'; readonly href: string }
-	| { readonly kind: 'error'; readonly status: 500 | 503 }
+	| HttpError<500 | 503>
 	| { readonly kind: 'aborted' };
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-	return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
 
 function parseSession(v: unknown): Session | undefined {
 	if (!isRecord(v) || !isRecord(v.user)) return undefined;
@@ -82,27 +79,9 @@ export function loginHref(path: string): string {
  * status or a body off the {@link Session} shape reads as 500.
  */
 export async function loadSession(fetchFn: typeof fetch, path: string, signal?: AbortSignal): Promise<SessionResult> {
-	let res: Response;
-	try {
-		res = await fetchFn(SESSION_PATH, {
-			method: 'GET',
-			credentials: 'same-origin',
-			cache: 'no-store',
-			headers: { accept: 'application/json' },
-			signal
-		});
-	} catch {
-		return signal?.aborted === true ? { kind: 'aborted' } : { kind: 'error', status: 503 };
-	}
-	if (res.status === 401) return { kind: 'signed-out', href: loginHref(path) };
-	if (res.status === 503) return { kind: 'error', status: 503 };
-	if (res.status !== 200) return { kind: 'error', status: 500 };
-	let body: unknown;
-	try {
-		body = await res.json();
-	} catch {
-		return signal?.aborted === true ? { kind: 'aborted' } : { kind: 'error', status: 500 };
-	}
-	const session = parseSession(body);
-	return session === undefined ? { kind: 'error', status: 500 } : { kind: 'signed-in', session };
+	const r = await getJson(fetchFn, SESSION_PATH, path, signal);
+	if (r.kind === 'error') return httpError(r.status === 503 ? 503 : 500);
+	if (r.kind !== 'ok') return r;
+	const session = parseSession(r.body);
+	return session === undefined ? httpError(500) : { kind: 'signed-in', session };
 }

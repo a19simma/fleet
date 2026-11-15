@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
-import { isJobId, jobApiPath, jobTitle, loadJob, summaryStats } from './job.js';
+import { isI64Id } from './api.js';
+import { jobApiPath, jobTitle, loadJob, summaryStats } from './job.js';
 import { JobPage } from './job.svelte.js';
 
 const JOB = {
@@ -33,9 +34,9 @@ function fake(status: number, reply: unknown) {
 
 describe('job detail', () => {
 	test('job_id_shape', () => {
-		expect(isJobId('42')).toBe(true);
-		expect(isJobId('9223372036854775807')).toBe(true);
-		for (const bad of ['', '0', '042', '9223372036854775808', '1a', '-1', ' 1', '1/2', '%31']) expect(isJobId(bad), bad).toBe(false);
+		expect(isI64Id('42')).toBe(true);
+		expect(isI64Id('9223372036854775807')).toBe(true);
+		for (const bad of ['', '0', '042', '9223372036854775808', '1a', '-1', ' 1', '1/2', '%31']) expect(isI64Id(bad), bad).toBe(false);
 	});
 
 	test('job_title_hides_invalid_id_in_every_state', () => {
