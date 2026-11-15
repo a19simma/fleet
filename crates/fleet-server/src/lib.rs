@@ -8,6 +8,7 @@ pub mod cred;
 pub mod environments;
 pub mod hosts;
 pub mod jobs;
+pub mod layers;
 pub mod profiles;
 pub mod projection;
 pub mod reaper;
