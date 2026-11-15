@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     extract::{FromRequestParts, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
-    middleware::{Next, from_fn_with_state},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -19,6 +19,7 @@ use tonic::Code;
 use crate::{
     Credentials, Csrf, SessionId, Upstream,
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
+    pages::{boxes, filter_gate, jobs},
 };
 
 /// Name of the browser session cookie set by fleet-server.
@@ -92,7 +93,7 @@ impl IntoResponse for Refusal {
     }
 }
 
-fn no_store(mut res: Response) -> Response {
+pub(crate) fn no_store(mut res: Response) -> Response {
     res.headers_mut().insert(header::CACHE_CONTROL, NO_STORE);
     res
 }
@@ -227,10 +228,19 @@ async fn session_json(session: Session) -> Response {
 }
 
 /// Every `/api/*` route, each behind the session middleware.
+///
+/// `/api/jobs` parses its filters in [`filter_gate`] first, so a hostile
+/// query is 400 before the session lookup reaches fleet-server.
 pub(crate) fn routes(upstream: Upstream) -> Router<Upstream> {
+    let jobs = Router::new()
+        .route("/api/jobs", get(jobs))
+        .route_layer(from_fn_with_state(upstream.clone(), require))
+        .route_layer(from_fn(filter_gate));
     Router::new()
         .route("/api/session", get(session_json))
+        .route("/api/boxes", get(boxes))
         .route_layer(from_fn_with_state(upstream, require))
+        .merge(jobs)
 }
 
 #[cfg(test)]

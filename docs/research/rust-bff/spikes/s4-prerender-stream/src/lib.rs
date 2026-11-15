@@ -11,6 +11,8 @@ use rust_embed::Embed;
 
 mod credentials;
 mod health;
+mod page_error;
+mod pages;
 mod proxy;
 mod session;
 mod stream;
@@ -21,6 +23,12 @@ pub use credentials::{
 };
 
 pub use health::{READY_TIMEOUT, Upstream};
+
+pub use page_error::{
+    MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PageError,
+};
+
+pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
 pub use proxy::{
     BAD_REQUEST, InvalidWebUrl, MAX_PROXY_BODY, MAX_PROXY_PATH, UPSTREAM_DOWN, WebProxy,
@@ -156,8 +164,9 @@ async fn serve(uri: Uri) -> Response {
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback. `/api/session` answers the session JSON
-/// behind the session middleware; every other path under `/api/` is 404.
+/// instead of the SPA fallback. `/api/session`, `/api/boxes` and `/api/jobs`
+/// answer JSON behind the session middleware; every other path under
+/// `/api/` is 404.
 ///
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
