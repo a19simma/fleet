@@ -703,3 +703,757 @@ async fn prompt_of_an_unknown_profile_is_not_found(pool: PgPool) {
     assert!(result.unwrap_err().to_string().contains("NotFound"));
     assert_eq!(out, "");
 }
+
+mod local_verbs {
+    use std::path::{Path, PathBuf};
+
+    use clap::Parser;
+    use fleet_cli::profile::local::{
+        ACTIVE_REF, BASELINE_REF, CAP, HOSTILE_PATH, INVALID, LOCK_HELD, MANAGED_BLOCK, NAME_TAKEN,
+        NO_ACTIVE, NOT_DIR, RESERVED, SECRET, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF,
+        active_path,
+    };
+    use fleet_cli::profile_store::{RefEntry, RefName, Store, StoreRoot, resolve_store_root};
+    use fleet_cli::{Cli, CliError, run};
+    use fleet_core::Profile;
+
+    async fn fleet_with(
+        home: &Path,
+        store_var: Option<&Path>,
+        args: &[&str],
+    ) -> (Result<(), CliError>, String) {
+        let mut full = vec!["fleet"];
+        full.extend_from_slice(args);
+        let parsed = Cli::try_parse_from(full).unwrap();
+        let home = home.to_str().unwrap().to_owned();
+        let store_var = store_var.map(|p| p.to_str().unwrap().to_owned());
+        let mut out = Vec::new();
+        let result = run(
+            parsed,
+            move |name| match name {
+                "HOME" => Some(home.clone()),
+                "FLEET_PROFILE_STORE" => store_var.clone(),
+                _ => None,
+            },
+            &mut &b""[..],
+            &mut out,
+        )
+        .await;
+        (result, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn fleet(home: &Path, args: &[&str]) -> (Result<(), CliError>, String) {
+        fleet_with(home, None, args).await
+    }
+
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn arg(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn root(home: &Path) -> StoreRoot {
+        resolve_store_root(None, None, None, home, home).unwrap()
+    }
+
+    fn store(home: &Path) -> Store {
+        Store::open(&root(home)).unwrap()
+    }
+
+    fn names(home: &Path) -> Vec<String> {
+        store(home)
+            .read_refs()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect()
+    }
+
+    fn stored(home: &Path, name: &str) -> Profile {
+        let store = store(home);
+        let refs = store.read_refs().unwrap();
+        let entry = refs.get(&RefName::new(name).unwrap()).unwrap();
+        store.get(&entry.hash).unwrap()
+    }
+
+    fn target(home: &Path, claude_md: &str) -> PathBuf {
+        let dir = home.join("t");
+        put(&dir, "CLAUDE.md", claude_md.as_bytes());
+        dir
+    }
+
+    async fn capture(home: &Path, name: &str, dir: &Path) {
+        let (result, _) = fleet(home, &["profile", "capture", name, "--target", arg(dir)]).await;
+        result.unwrap();
+    }
+
+    fn activate(home: &Path, dir: &Path, name: &str) {
+        let hash = stored_hash(home, name);
+        point(home, dir, name, &hash);
+    }
+
+    fn stored_hash(home: &Path, name: &str) -> String {
+        let refs = store(home).read_refs().unwrap();
+        refs.get(&RefName::new(name).unwrap())
+            .unwrap()
+            .hash
+            .to_string()
+    }
+
+    fn point(home: &Path, dir: &Path, name: &str, hash: &str) {
+        let path = active_path(root(home).path(), &std::fs::canonicalize(dir).unwrap());
+        put(
+            path.parent().unwrap(),
+            "active",
+            format!(r#"{{"name":"{name}","hash":"{hash}"}}"#).as_bytes(),
+        );
+    }
+
+    fn add_ref(home: &Path, name: &str, origin: &str) {
+        let store = store(home);
+        let lock = store.lock().unwrap();
+        let hash = store
+            .put(&lock, &Profile::from_json(br#"{"claude_md":"b"}"#).unwrap())
+            .unwrap();
+        let mut refs = store.read_refs().unwrap();
+        refs.insert(
+            RefName::new(name).unwrap(),
+            RefEntry {
+                hash,
+                origin: origin.to_owned(),
+                provenance: String::new(),
+            },
+        );
+        store.write_refs(&lock, &refs).unwrap();
+    }
+
+    fn assert_refused(result: Result<(), CliError>, code: u8, message: &str) {
+        let err = result.unwrap_err();
+        assert_eq!(
+            (err.exit_code(), err.to_string()),
+            (code, message.to_owned())
+        );
+    }
+
+    async fn assert_capture_refused(home: &Path, dir: &Path, code: u8, message: &str) {
+        let (result, out) = fleet(home, &["profile", "capture", "x", "--target", arg(dir)]).await;
+        assert_refused(result, code, message);
+        assert_eq!(out, "");
+        assert_eq!(names(home), Vec::<String>::new());
+    }
+
+    fn relative_to_cwd(path: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel.push("..");
+        }
+        rel.push(path.strip_prefix("/").unwrap());
+        rel
+    }
+
+    #[tokio::test]
+    async fn capture_stores_a_ref_and_prints_dropped_items() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "hello\n");
+        put(&dir, "settings.json", br#"{"model":"m","hooks":{}}"#);
+        put(&dir, "agents/Review.md", b"review things");
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "capture", "mine", "--target", arg(&dir)],
+        )
+        .await;
+        result.unwrap();
+        let profile = stored(home.path(), "mine");
+        assert_eq!(profile.claude_md.as_deref(), Some("hello\n"));
+        assert!(out.contains("dropped agents/Review.md: the subagent name is not allowed\n"));
+        assert!(out.contains("dropped hooks: hooks are never captured\n"));
+        assert!(out.ends_with(&format!("captured mine {}\n", profile.hash())));
+    }
+
+    #[tokio::test]
+    async fn capture_dry_run_stores_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "hello\n");
+        let (result, out) = fleet(
+            home.path(),
+            &[
+                "profile",
+                "capture",
+                "mine",
+                "--target",
+                arg(&dir),
+                "--dry-run",
+            ],
+        )
+        .await;
+        result.unwrap();
+        assert!(out.starts_with("would capture mine "));
+        assert!(!root(home.path()).path().exists());
+    }
+
+    #[tokio::test]
+    async fn capture_honours_the_store_flag_and_the_store_variable() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "hello\n");
+        let flagged = home.path().join("flagged");
+        let varied = home.path().join("varied");
+        let args = [
+            "profile",
+            "capture",
+            "f",
+            "--target",
+            arg(&dir),
+            "--store",
+            arg(&flagged),
+        ];
+        let (result, _) = fleet_with(home.path(), Some(&varied), &args).await;
+        result.unwrap();
+        let args = ["profile", "capture", "v", "--target", arg(&dir)];
+        let (result, _) = fleet_with(home.path(), Some(&varied), &args).await;
+        result.unwrap();
+        assert!(flagged.join("refs.json").exists());
+        assert!(varied.join("refs.json").exists());
+        assert!(!root(home.path()).path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_relative_target_is_resolved_to_absolute() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "relative\n");
+        let rel = relative_to_cwd(&dir);
+        assert!(rel.is_relative());
+        let (result, _) = fleet(
+            home.path(),
+            &["profile", "capture", "r", "--target", arg(&rel)],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            stored(home.path(), "r").claude_md.as_deref(),
+            Some("relative\n")
+        );
+        activate(home.path(), &dir, "r");
+        let (result, out) = fleet(home.path(), &["profile", "local", "--target", arg(&rel)]).await;
+        result.unwrap();
+        assert!(out.starts_with("* r "), "{out}");
+    }
+
+    #[tokio::test]
+    async fn local_lists_refs_with_a_star_on_the_active_one() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        capture(home.path(), "b", &dir).await;
+        activate(home.path(), &dir, "b");
+        let (result, out) = fleet(home.path(), &["profile", "local", "--target", arg(&dir)]).await;
+        result.unwrap();
+        let hash = stored(home.path(), "a").hash().to_string();
+        let short = hash.get(..12).unwrap();
+        assert_eq!(
+            out,
+            format!("  a {short} local capture\n* b {short} local capture\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_marks_no_ref_when_the_pointer_hash_is_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        put(&dir, "CLAUDE.md", b"two\n");
+        capture(home.path(), "b", &dir).await;
+        point(home.path(), &dir, "a", &stored_hash(home.path(), "b"));
+        let (result, out) = fleet(home.path(), &["profile", "local", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.lines().all(|l| l.starts_with("  ")));
+        assert_eq!(out.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn rm_ignores_a_pointer_to_another_name_or_hash() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        put(&dir, "CLAUDE.md", b"two\n");
+        capture(home.path(), "b", &dir).await;
+        capture(home.path(), "c", &dir).await;
+        let old = stored_hash(home.path(), "a");
+        point(home.path(), &dir, "c", &old);
+        let (result, _) = fleet(home.path(), &["profile", "rm", "a"]).await;
+        result.unwrap();
+        point(home.path(), &dir, "b", &old);
+        let (result, _) = fleet(home.path(), &["profile", "rm", "b"]).await;
+        result.unwrap();
+        assert_eq!(names(home.path()), ["c"]);
+    }
+
+    #[tokio::test]
+    async fn local_json_marks_the_active_ref() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        activate(home.path(), &dir, "a");
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "local", "--target", arg(&dir), "--json"],
+        )
+        .await;
+        result.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value.pointer("/0/name"), Some(&serde_json::json!("a")));
+        assert_eq!(value.pointer("/0/active"), Some(&serde_json::json!(true)));
+    }
+
+    #[tokio::test]
+    async fn diff_compares_two_stored_refs() {
+        let home = tempfile::tempdir().unwrap();
+        capture(home.path(), "a", &target(home.path(), "one\n")).await;
+        capture(home.path(), "b", &target(home.path(), "two\n")).await;
+        let (result, out) = fleet(home.path(), &["profile", "diff", "a", "b"]).await;
+        result.unwrap();
+        assert_eq!(out, "--- a/CLAUDE.md\n+++ b/CLAUDE.md\n-one\n+two\n");
+    }
+
+    #[tokio::test]
+    async fn diff_compares_a_stored_ref_with_the_live_target() {
+        let home = tempfile::tempdir().unwrap();
+        capture(home.path(), "a", &target(home.path(), "one\n")).await;
+        let dir = target(home.path(), "two\n");
+        put(&dir, "fleet-ctx/n.md", b"note\n");
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "diff", "a", "--target", arg(&dir)],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "--- a/CLAUDE.md\n+++ live/CLAUDE.md\n-one\n+two\n\
+             --- /dev/null\n+++ live/fleet-ctx/n.md\n+note\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_without_names_compares_the_active_ref_with_the_live_target() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        activate(home.path(), &dir, "a");
+        put(&dir, "CLAUDE.md", b"two\n");
+        let (result, out) = fleet(home.path(), &["profile", "diff", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert_eq!(out, "--- a/CLAUDE.md\n+++ live/CLAUDE.md\n-one\n+two\n");
+    }
+
+    #[tokio::test]
+    async fn rm_removes_a_ref() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        capture(home.path(), "b", &dir).await;
+        let (result, out) = fleet(home.path(), &["profile", "rm", "a"]).await;
+        result.unwrap();
+        assert_eq!(out, "removed a\n");
+        assert_eq!(names(home.path()), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn rm_refuses_the_active_ref_without_force() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        activate(home.path(), &dir, "a");
+        let (result, _) = fleet(home.path(), &["profile", "rm", "a"]).await;
+        assert_refused(result, 4, ACTIVE_REF);
+        assert_eq!(names(home.path()), ["a"]);
+        let (result, _) = fleet(home.path(), &["profile", "rm", "a", "--force"]).await;
+        result.unwrap();
+        assert_eq!(names(home.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn rm_refuses_the_baseline_name_without_force() {
+        let home = tempfile::tempdir().unwrap();
+        add_ref(home.path(), "baseline", "local");
+        let (result, _) = fleet(home.path(), &["profile", "rm", "baseline"]).await;
+        assert_refused(result, 4, BASELINE_REF);
+        assert_eq!(names(home.path()), ["baseline"]);
+        let (result, _) = fleet(home.path(), &["profile", "rm", "baseline", "--force"]).await;
+        result.unwrap();
+        assert_eq!(names(home.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn rm_refuses_a_ref_of_baseline_origin_without_force() {
+        let home = tempfile::tempdir().unwrap();
+        add_ref(home.path(), "before", "baseline");
+        let (result, _) = fleet(home.path(), &["profile", "rm", "before"]).await;
+        assert_refused(result, 4, BASELINE_REF);
+        assert_eq!(names(home.path()), ["before"]);
+    }
+
+    #[tokio::test]
+    async fn rm_of_an_unknown_name_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let (result, _) = fleet(home.path(), &["profile", "rm", "nope"]).await;
+        assert_refused(result, 1, UNKNOWN_REF);
+    }
+
+    #[tokio::test]
+    async fn capture_of_an_existing_name_is_a_local_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        let before = stored(home.path(), "a").hash();
+        put(&dir, "CLAUDE.md", b"two\n");
+        let (result, _) = fleet(
+            home.path(),
+            &["profile", "capture", "a", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 4, NAME_TAKEN);
+        assert_eq!(stored(home.path(), "a").hash(), before);
+    }
+
+    #[tokio::test]
+    async fn capture_with_the_store_lock_held_is_a_local_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let store = store(home.path());
+        let lock = store.lock().unwrap();
+        let (result, _) = fleet(
+            home.path(),
+            &["profile", "capture", "a", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 4, LOCK_HELD);
+        drop(lock);
+        assert_eq!(names(home.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn capture_of_the_reserved_baseline_name_is_a_usage_error() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        for name in ["baseline", "Baseline", "BASELINE"] {
+            let (result, _) = fleet(
+                home.path(),
+                &["profile", "capture", name, "--target", arg(&dir)],
+            )
+            .await;
+            assert_refused(result, 2, RESERVED);
+        }
+        assert!(!root(home.path()).path().exists());
+    }
+
+    #[tokio::test]
+    async fn hostile_ref_names_are_refused_before_any_read() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let long = "a".repeat(65);
+        for name in [
+            "",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".x",
+            "-x",
+            "a b",
+            "a\nb",
+            "a\r\nb",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "caf\u{e9}",
+            "a:b",
+            "a\0b",
+            long.as_str(),
+        ] {
+            let args = ["profile", "capture", "--target", arg(&dir), "--", name];
+            let (result, out) = fleet(home.path(), &args).await;
+            assert_refused(result, 2, "profile store: invalid profile name");
+            assert_eq!(out, "");
+        }
+        assert!(!root(home.path()).path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_target_that_is_missing_or_not_a_directory_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        put(home.path(), "file", b"x");
+        for dir in ["missing", "file"] {
+            let path = home.path().join(dir);
+            let (result, _) = fleet(
+                home.path(),
+                &["profile", "capture", "a", "--target", arg(&path)],
+            )
+            .await;
+            assert_refused(result, 1, NOT_DIR);
+        }
+        let empty = Cli::try_parse_from(["fleet", "profile", "capture", "a", "--target", ""]);
+        assert!(empty.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_target_name_with_a_line_break_is_captured_and_never_printed() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("odd\nname");
+        put(&dir, "CLAUDE.md", b"one\n");
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "capture", "a", "--target", arg(&dir)],
+        )
+        .await;
+        result.unwrap();
+        assert!(!out.contains("odd"));
+        assert_eq!(stored(home.path(), "a").claude_md.as_deref(), Some("one\n"));
+    }
+
+    #[tokio::test]
+    async fn a_secret_caught_by_the_validator_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(
+            home.path(),
+            "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+        );
+        assert_capture_refused(home.path(), &dir, 5, SECRET).await;
+    }
+
+    #[tokio::test]
+    async fn a_secret_caught_only_by_the_redact_scan_is_refused_content() {
+        let token = format!("fbx_{}", "0".repeat(64));
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), &format!("token {token}\n"));
+        assert_capture_refused(home.path(), &dir, 5, SECRET).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_file_cap_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), &"a".repeat(fleet_core::MAX_FILE_BYTES + 1));
+        assert_capture_refused(home.path(), &dir, 5, CAP).await;
+    }
+
+    #[tokio::test]
+    async fn too_many_profile_files_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        for i in 0..=fleet_core::MAX_ENTRIES {
+            put(&dir, &format!("fleet-ctx/f{i}.md"), b"x");
+        }
+        assert_capture_refused(home.path(), &dir, 5, CAP).await;
+    }
+
+    #[tokio::test]
+    async fn too_many_target_entries_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        for i in 0..1100 {
+            put(&dir, &format!("fleet-ctx/b{i}.bin"), &[0xff]);
+        }
+        assert_capture_refused(home.path(), &dir, 5, CAP).await;
+    }
+
+    #[tokio::test]
+    async fn a_binary_file_over_the_file_cap_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(
+            &dir,
+            "fleet-ctx/big.bin",
+            &vec![0xff; fleet_core::MAX_FILE_BYTES + 1],
+        );
+        assert_capture_refused(home.path(), &dir, 5, CAP).await;
+    }
+
+    #[tokio::test]
+    async fn target_bytes_over_the_total_cap_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let chunk = vec![0xff; fleet_core::MAX_FILE_BYTES];
+        for i in 0..=(fleet_core::MAX_TOTAL_BYTES / fleet_core::MAX_FILE_BYTES) {
+            put(&dir, &format!("fleet-ctx/b{i}.bin"), &chunk);
+        }
+        assert_capture_refused(home.path(), &dir, 5, CAP).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_inside_the_target_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let elsewhere = home.path().join("elsewhere");
+        put(&elsewhere, "s/SKILL.md", b"skill");
+        std::os::unix::fs::symlink(&elsewhere, dir.join("skills")).unwrap();
+        assert_capture_refused(home.path(), &dir, 5, SYMLINK).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_inside_the_target_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        std::fs::create_dir(dir.join("fleet-ctx")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("fleet-ctx/pipe.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_capture_refused(home.path(), &dir, 5, SYMLINK).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_settings_file_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(home.path(), "real.json", b"{}");
+        std::os::unix::fs::symlink(home.path().join("real.json"), dir.join("settings.json"))
+            .unwrap();
+        assert_capture_refused(home.path(), &dir, 5, SYMLINK).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_root_that_is_a_symlink_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_capture_refused(home.path(), &link, 5, SYMLINK).await;
+    }
+
+    #[tokio::test]
+    async fn settings_with_a_repeated_top_level_key_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(&dir, "settings.json", br#"{"model":"a","model":"b"}"#);
+        assert_capture_refused(home.path(), &dir, 5, SETTINGS).await;
+    }
+
+    #[tokio::test]
+    async fn settings_with_a_repeated_nested_key_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(
+            &dir,
+            "settings.json",
+            br#"{"permissions":{"allow":[],"allow":["Read"]}}"#,
+        );
+        assert_capture_refused(home.path(), &dir, 5, SETTINGS).await;
+    }
+
+    #[tokio::test]
+    async fn settings_that_are_not_an_object_are_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(&dir, "settings.json", b"[]");
+        assert_capture_refused(home.path(), &dir, 5, SETTINGS).await;
+    }
+
+    #[tokio::test]
+    async fn a_malformed_managed_block_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "x\n<!-- fleet-profile:begin -->\n");
+        assert_capture_refused(home.path(), &dir, 5, MANAGED_BLOCK).await;
+    }
+
+    #[tokio::test]
+    async fn a_profile_failing_validation_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        put(
+            &dir,
+            "settings.json",
+            br#"{"permissions":{"allow":["mcp__x"]}}"#,
+        );
+        assert_capture_refused(home.path(), &dir, 5, INVALID).await;
+    }
+
+    #[tokio::test]
+    async fn a_context_path_over_the_cap_once_placed_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let max = fleet_core::MAX_COMPONENT_BYTES;
+        let rest = format!(
+            "{}/{}/{}/{}",
+            "a".repeat(max),
+            "b".repeat(max),
+            "c".repeat(max),
+            "d".repeat(fleet_core::MAX_PATH_BYTES - 3 * max - 3),
+        );
+        assert_eq!(rest.len(), fleet_core::MAX_PATH_BYTES);
+        put(&dir, &format!("fleet-ctx/{rest}"), b"deep\n");
+        assert_capture_refused(home.path(), &dir, 5, HOSTILE_PATH).await;
+    }
+
+    #[tokio::test]
+    async fn a_tampered_active_pointer_is_refused_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        point(home.path(), &dir, "a", "not-a-hash");
+        let (result, out) = fleet(home.path(), &["profile", "local", "--target", arg(&dir)]).await;
+        assert_refused(result, 5, TAMPERED);
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn diff_without_names_and_no_active_ref_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        let (result, out) = fleet(home.path(), &["profile", "diff", "--target", arg(&dir)]).await;
+        assert_refused(result, 1, NO_ACTIVE);
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn every_spelling_of_a_target_resolves_to_one_target_id() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        std::fs::create_dir(home.path().join("x")).unwrap();
+        capture(home.path(), "a", &dir).await;
+        activate(home.path(), &dir, "a");
+        let rel = relative_to_cwd(&dir);
+        let spellings = [
+            format!("{}/", arg(&dir)),
+            format!("{}/./t", arg(home.path())),
+            format!("{}/x/../t", arg(home.path())),
+            format!("{}//t", arg(home.path())),
+            arg(&rel).to_owned(),
+            format!("{}/", arg(&rel)),
+        ];
+        for spelling in &spellings {
+            let (result, out) =
+                fleet(home.path(), &["profile", "local", "--target", spelling]).await;
+            result.unwrap();
+            assert!(out.starts_with("* a "), "{spelling}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_target_name_is_captured_and_never_printed() {
+        let home = tempfile::tempdir().unwrap();
+        for (i, name) in ["caf\u{e9}", "a\u{2028}b", "a\u{85}b", "a\\b", " lead"]
+            .iter()
+            .enumerate()
+        {
+            let dir = home.path().join(name);
+            put(&dir, "CLAUDE.md", b"one\n");
+            let ref_name = format!("r{i}");
+            let (result, out) = fleet(
+                home.path(),
+                &["profile", "capture", &ref_name, "--target", arg(&dir)],
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(out.lines().count(), 1, "{out}");
+            assert!(out.starts_with(&format!("captured {ref_name} ")), "{out}");
+        }
+    }
+}
