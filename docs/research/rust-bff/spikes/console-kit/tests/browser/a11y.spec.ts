@@ -53,6 +53,44 @@ for (const name of PAGES) {
 	});
 }
 
+/** Components that render their own `h1`, so a page with several instances has several. */
+const OWN_H1 = new Set(['ErrorState', 'PageHeader']);
+
+for (const name of COMPONENTS) {
+	test(`${name} fixture passes axe page-has-heading-one`, async ({ page }) => {
+		await open(page, name);
+		const { violations } = await new AxeBuilder({ page }).withRules(['page-has-heading-one']).analyze();
+		expect(violations.map((v) => v.id)).toEqual([]);
+	});
+
+	test(`${name} fixture has exactly one h1 unless the component renders its own`, async ({ page }) => {
+		test.skip(OWN_H1.has(name), 'component renders an h1 per instance');
+		await open(page, name);
+		await expect(page.locator('h1')).toHaveCount(1);
+	});
+
+	test(`${name} fixture has no horizontal overflow at 390px`, async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await open(page, name);
+		const widths = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
+		expect(widths[0]).toBeLessThanOrEqual(widths[1] ?? 0);
+	});
+
+	test(`${name} fixture content is inset from the viewport edge`, async ({ page }) => {
+		test.skip(name === 'Sidebar', 'Sidebar owns the page layout and its own padding');
+		await open(page, name);
+		const left = await page.locator(`#root [data-fixture="${name}"]`).evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
+		expect(left).toBeGreaterThanOrEqual(16);
+	});
+}
+
+for (const name of ['Field', 'Select']) {
+	test(`${name} fixture is capped at the form width`, async ({ page }) => {
+		await open(page, name);
+		await expect(page.locator(`#root [data-fixture="${name}"]`)).toHaveClass(/max-w-content-form/);
+	});
+}
+
 test('Sidebar narrow layout has no axe landmark violations', async ({ page }) => {
 	await page.setViewportSize({ width: 500, height: 800 });
 	await open(page, 'Sidebar');
@@ -87,6 +125,34 @@ test('index uses the kit font and background', async ({ page }) => {
 	const index = await style(page);
 	expect(index.font).not.toMatch(/Times/);
 	expect(index).toEqual(kit);
+});
+
+test('CopyOnce fixture passes axe heading-order', async ({ page }) => {
+	await open(page, 'CopyOnce');
+	const { violations } = await new AxeBuilder({ page }).withRules(['heading-order']).analyze();
+	expect(violations.map((v) => v.id)).toEqual([]);
+});
+
+test('index passes axe target-size', async ({ page }) => {
+	await open(page, 'index');
+	const { violations } = await new AxeBuilder({ page }).withRules(['target-size']).analyze();
+	expect(violations.map((v) => v.id)).toEqual([]);
+});
+
+for (const [name, link] of [
+	['EmptyState', 'Create token'],
+	['ErrorState', 'Retry']
+] as const) {
+	test(`${name} ${link} link is at least 24px tall`, async ({ page }) => {
+		await open(page, name);
+		const box = await page.locator('#root').getByRole('link', { name: link }).boundingBox();
+		expect(box?.height ?? 0).toBeGreaterThanOrEqual(24);
+	});
+}
+
+test('ErrorState fixture shows Retry only once, for 503', async ({ page }) => {
+	await open(page, 'ErrorState');
+	await expect(page.locator('#root').getByRole('link', { name: 'Retry' })).toHaveCount(1);
 });
 
 test('NeedsJs fixture mounts within 5 s', async ({ page }) => {

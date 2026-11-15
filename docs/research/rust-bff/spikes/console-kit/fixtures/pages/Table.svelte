@@ -16,14 +16,15 @@
 	];
 </script>
 
-{#snippet row(r: Row)}
-	<tr><td>{r.name}</td><td>{r.jobs}</td></tr>
+{#snippet row(r: Row, cell: (key: string) => string)}
+	<tr><td class={cell('name')}>{r.name}</td><td class={cell('jobs')}>{r.jobs}</td></tr>
 {/snippet}
 {#snippet empty()}
 	<p>No rows.</p>
 {/snippet}
 
-<section data-fixture="Table">
+<section data-fixture="Table" class="flex flex-col gap-4 p-4">
+	<h1 class="sr-only">Table fixture</h1>
 	<Table id="boxes" caption="Boxes" {columns} {rows} {row} {empty} />
 	<Table id="none" caption="Empty" captionHidden compact {columns} rows={[]} {row} {empty} />
 </section>

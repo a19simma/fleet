@@ -1,7 +1,7 @@
 /** Fixed page messages per HTTP status. RPC text never reaches a page. */
 export const PAGE_MESSAGES = {
 	403: 'You do not have access to this page.',
-	404: 'Not found.',
+	404: 'This page does not exist or was moved.',
 	500: 'Something went wrong.',
 	503: 'Fleet server is unreachable. Try again.'
 } as const;

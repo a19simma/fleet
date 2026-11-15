@@ -17,6 +17,8 @@ renders the fixed Unknown fallback and is never echoed.
 </script>
 
 <span class="inline-flex items-center gap-1 whitespace-nowrap {info.tone}" data-status={info.key}>
-	<span aria-hidden="true" class={info.key === 'running' ? 'animate-status-pulse' : ''}>{info.glyph}</span>
+	<span aria-hidden="true" class="inline-block w-[1em] text-center {info.key === 'running' ? 'animate-status-pulse' : ''}"
+		>{info.glyph}</span
+	>
 	<span>{label ?? info.label}</span>
 </span>

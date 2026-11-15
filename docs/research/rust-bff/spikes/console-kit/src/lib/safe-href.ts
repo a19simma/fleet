@@ -1,9 +1,18 @@
 import { isPlainText } from './text.js';
 
+/** A same-origin link: `href` goes through {@link localHref}, `reload` forces a full page load. */
+export interface LocalLink {
+	readonly href: string;
+	readonly label: string;
+	readonly reload?: boolean;
+}
+
 /**
  * The href when it is a same-origin path (`/x`, not `//x` or `/\x`), else undefined.
  *
- * Refuses whitespace and any ADR-0063 hostile character, C1 controls and bidi overrides included.
+ * Refuses every character {@link isPlainText} refuses. Beyond that, refuses whitespace (`\s`) and the
+ * joiners U+200C to U+200F (ZWNJ, ZWJ, LRM, RLM), which isPlainText allows: the stricter caller list
+ * that ADR-0063 item 4 permits.
  */
 export function localHref(href: string): string | undefined {
 	if (!href.startsWith('/') || href.startsWith('//') || href.startsWith('/\\')) return undefined;

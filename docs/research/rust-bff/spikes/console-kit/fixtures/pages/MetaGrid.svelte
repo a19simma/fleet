@@ -4,7 +4,8 @@
 
 {#snippet link()}<a href="/jobs/1">job 1</a>{/snippet}
 
-<section data-fixture="MetaGrid">
+<section data-fixture="MetaGrid" class="flex flex-col gap-4 p-4">
+	<h1 class="sr-only">MetaGrid fixture</h1>
 	<MetaGrid
 		items={[
 			{ label: 'Image', value: 'fleet:latest' },

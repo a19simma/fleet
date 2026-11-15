@@ -42,7 +42,10 @@ A labelled text input with optional hint and error, both linked through
 </script>
 
 <div class="flex flex-col gap-1">
-	<label for={id} class="text-small font-medium">{label}</label>
+	<label for={id} class="text-small font-medium">
+		{label}
+		{#if required}<span class="font-normal text-muted">(required)</span>{/if}
+	</label>
 	<input
 		{id}
 		{name}
@@ -55,7 +58,8 @@ A labelled text input with optional hint and error, both linked through
 		{disabled}
 		aria-describedby={describedBy}
 		aria-invalid={error !== undefined ? 'true' : undefined}
-		class="h-8 rounded-field border bg-surface px-2 text-fg disabled:cursor-not-allowed disabled:opacity-60 {error !== undefined
+		class="h-8 rounded-field border bg-surface px-2 text-base text-fg md:text-body disabled:cursor-not-allowed disabled:opacity-60 {error !==
+		undefined
 			? 'border-error'
 			: 'border-neutral'}"
 	/>

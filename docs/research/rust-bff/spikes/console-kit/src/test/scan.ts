@@ -1,4 +1,32 @@
 /** Source and HTML scanners shared by the kit's guard tests. */
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** Absolute path of the kit's `src/lib`. */
+export const LIB = join(import.meta.dirname, '..', 'lib');
+
+/** Absolute path of the kit's component directory. */
+export const COMPONENT_DIR = join(LIB, 'components');
+
+/** Number of components the kit ships. */
+export const COMPONENT_COUNT = 15;
+
+/** Every non-test `.ts` and `.svelte` file under `dir`, recursively. */
+export function kitSources(dir: string): string[] {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+		const p = join(dir, e.name);
+		if (e.isDirectory()) return kitSources(p);
+		return /\.(ts|svelte)$/.test(e.name) && !e.name.endsWith('.test.ts') ? [p] : [];
+	});
+}
+
+/** Every component name in the component directory, sorted. */
+export function componentNames(): string[] {
+	return readdirSync(COMPONENT_DIR)
+		.filter((f) => f.endsWith('.svelte'))
+		.map((f) => f.slice(0, -'.svelte'.length))
+		.sort();
+}
 
 const TAG = /<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>/g;
 const ATTR = /\s([^\s"'=<>/]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g;

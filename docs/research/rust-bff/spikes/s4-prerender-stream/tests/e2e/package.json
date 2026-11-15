@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test --test-timeout=240000 run.test.mjs"
+    "test": "playwright test"
   },
-  "dependencies": {
-    "playwright": "1.65.1"
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
   }
 }

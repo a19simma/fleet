@@ -3,6 +3,8 @@
 
 @source '.';
 
+@custom-variant press (&:enabled:is(:hover, :active));
+
 @utility num {
 	text-align: right;
 	font-variant-numeric: tabular-nums;
@@ -14,9 +16,11 @@
 	--color-sunken: var(--color-sunken);
 	--color-line: var(--color-line);
 	--color-hover: var(--color-hover);
+	--color-nav-hover: var(--color-nav-hover);
 	--color-fg: var(--color-fg);
 	--color-muted: var(--color-muted);
 	--color-link: var(--color-link);
+	--color-link-strong: var(--color-link-strong);
 	--color-on-link: var(--color-on-link);
 	--color-success: var(--color-success);
 	--color-warning: var(--color-warning);

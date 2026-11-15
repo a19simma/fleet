@@ -2,18 +2,26 @@
  * Static server for the fixture build that sends a strict CSP header.
  *
  * Usage: `node fixtures/serve.mjs <nonce|hash> <port>`. Serves `dist-fixtures/`.
- * Nonce mode adds a fresh nonce per response to every script and modulepreload tag.
- * Hash mode allows `'self'` plus the sha256 of each inline script found in the build at startup.
- * Paths under `/__control/` serve pages that break the policy on purpose, as positive controls;
- * they model injected markup, so they never receive the nonce.
+ * The fixture build sets Vite `html.cspNonce` to `NONCE_PLACEHOLDER`, so Vite writes
+ * ` nonce="<placeholder>"` on every script, style, stylesheet, modulepreload and preload tag
+ * and on a `<meta property="csp-nonce">` tag. For each HTML response, nonce mode replaces every
+ * occurrence of that exact attribute text with a fresh nonce; nothing else in the page changes.
+ * Hash mode strips the attribute text, so the placeholder is never served, and allows `'self'`
+ * plus the sha256 of each inline script found in the build at startup.
+ * Control routes match the request pathname, ignoring the query. Paths under `/__control/` serve
+ * pages that break the policy on purpose, as positive controls; they model injected markup, so
+ * they never receive the nonce.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, sep } from 'node:path';
+import { NONCE_PLACEHOLDER } from './nonce.mjs';
 
 const ROOT = realpathSync(join(import.meta.dirname, '..', 'dist-fixtures'));
 const MAX_PATH = 256;
+const BASE = 'http://fixture.invalid';
+const PLACEHOLDER_ATTR = ` nonce="${NONCE_PLACEHOLDER}"`;
 
 const TYPES = /** @type {Record<string, string>} */ ({
 	'.html': 'text/html; charset=utf-8',
@@ -86,7 +94,7 @@ function resolveFile(url) {
 	if (url.length > MAX_PATH) return undefined;
 	let path;
 	try {
-		path = decodeURIComponent(new URL(url, 'http://fixture.invalid').pathname);
+		path = decodeURIComponent(new URL(url, BASE).pathname);
 	} catch {
 		return undefined;
 	}
@@ -118,7 +126,13 @@ export function start(mode, port) {
 			res.writeHead(405).end();
 			return;
 		}
-		const control = /^\/__control\/([a-z-]+)\.html$/.exec(url);
+		let pathname;
+		try {
+			pathname = new URL(url, BASE).pathname;
+		} catch {
+			pathname = '';
+		}
+		const control = /^\/__control\/([a-z-]+)\.html$/.exec(pathname);
 		let body;
 		let type;
 		let trusted = true;
@@ -135,13 +149,8 @@ export function start(mode, port) {
 			body = readFileSync(file);
 			type = TYPES[extname(file)] ?? 'application/octet-stream';
 		}
-		if (trusted && type === TYPES['.html'] && mode === 'nonce') {
-			body = Buffer.from(
-				body
-					.toString('utf8')
-					.replaceAll('<script', `<script nonce="${nonce}"`)
-					.replaceAll('<link rel="modulepreload"', `<link rel="modulepreload" nonce="${nonce}"`)
-			);
+		if (trusted && type === TYPES['.html']) {
+			body = Buffer.from(body.toString('utf8').replaceAll(PLACEHOLDER_ATTR, mode === 'nonce' ? ` nonce="${nonce}"` : ''));
 		}
 		res.writeHead(200, { 'Content-Type': type ?? 'application/octet-stream' });
 		res.end(req.method === 'HEAD' ? undefined : body);

@@ -1,11 +1,11 @@
 /**
  * Copies the console kit into a PoC and verifies copies by sha256 manifest.
  *
- * Usage: `node sync.mjs --manifest | --check-self | <target> | --check <target>`.
+ * Usage: `node sync.mjs --manifest | --check-self | <target> | --check <target>`; files land in `<target>/web/src/lib/console`.
  * Exit 0 on success, 1 on drift, missing or extra files, 2 on refusal or usage error.
  */
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const KIT = realpathSync(import.meta.dirname);
@@ -24,7 +24,9 @@ function lstatOrNone(p) {
 	try {
 		return lstatSync(p);
 	} catch (e) {
-		if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return undefined;
+		const code = /** @type {NodeJS.ErrnoException} */ (e).code;
+		if (code === 'ENOENT') return undefined;
+		if (code === 'ENOTDIR') throw new Refusal('refused: not a directory');
 		throw e;
 	}
 }
@@ -83,8 +85,20 @@ function serialise(m) {
  */
 function canonical(p) {
 	const parent = dirname(p);
-	if (lstatOrNone(p) || parent === p) return realpathSync(p);
-	return join(canonical(parent), relative(parent, p));
+	const st = lstatOrNone(p);
+	if (st || parent === p) {
+		try {
+			return realpathSync(p);
+		} catch (e) {
+			const code = /** @type {NodeJS.ErrnoException} */ (e).code;
+			if (code === 'ENOENT' && st?.isSymbolicLink()) throw new Refusal('refused: dangling symlink');
+			if (code === 'ENOTDIR') throw new Refusal('refused: not a directory');
+			throw e;
+		}
+	}
+	const base = canonical(parent);
+	if (lstatOrNone(base)?.isDirectory() === false) throw new Refusal('refused: not a directory');
+	return join(base, relative(parent, p));
 }
 
 /**
@@ -95,10 +109,14 @@ function destination(arg) {
 	const target = canonical(resolve(arg));
 	const rel = relative(KIT, target);
 	if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) throw new Refusal('refused: target inside kit');
+	const top = lstatOrNone(target);
+	if (top && !top.isDirectory()) throw new Refusal('refused: not a directory');
 	let p = target;
 	for (const part of DEST.split(sep)) {
 		p = join(p, part);
-		if (lstatOrNone(p)?.isSymbolicLink()) throw new Refusal(`refused: symlink ${relative(target, p).split(sep).join('/')}`);
+		const st = lstatOrNone(p);
+		if (st?.isSymbolicLink()) throw new Refusal(`refused: symlink ${relative(target, p).split(sep).join('/')}`);
+		if (st && !st.isDirectory()) throw new Refusal('refused: not a directory');
 	}
 	return p;
 }
@@ -106,7 +124,8 @@ function destination(arg) {
 /** @param {string} dest */
 function copy(dest) {
 	const manifest = buildManifest();
-	if (lstatOrNone(dest)) walk(dest, '');
+	const present = lstatOrNone(dest) ? walk(dest, '') : [];
+	for (const rel of present) if (rel !== MANIFEST_NAME && !Object.hasOwn(manifest.files, rel)) rmSync(join(dest, rel));
 	for (const rel of Object.keys(manifest.files)) {
 		const to = join(dest, rel);
 		mkdirSync(dirname(to), { recursive: true });
@@ -129,7 +148,7 @@ function compare(dir, files, present) {
 		if (!present.includes(rel)) problems.push(`missing: ${rel}`);
 		else if (sha256(join(dir, rel)) !== hash) problems.push(`drift: ${rel}`);
 	}
-	for (const rel of present) if (!(rel in files)) problems.push(`extra: ${rel}`);
+	for (const rel of present) if (!Object.hasOwn(files, rel)) problems.push(`extra: ${rel}`);
 	for (const line of problems) process.stderr.write(`${line}\n`);
 	return problems.length ? 1 : 0;
 }
@@ -159,7 +178,9 @@ function main(argv) {
 	if (rest.length === 0 && a === '--check-self' && b === undefined) return checkSelf();
 	if (rest.length === 0 && a === '--check' && b !== undefined && !b.startsWith('--')) return check(destination(b));
 	if (rest.length === 0 && a !== undefined && !a.startsWith('--') && b === undefined) return copy(destination(a));
-	process.stderr.write('usage: node sync.mjs --manifest | --check-self | <target> | --check <target>\n');
+	process.stderr.write(
+		'usage: node sync.mjs --manifest | --check-self | <target> | --check <target>; files land in <target>/web/src/lib/console\n'
+	);
 	return 2;
 }
 

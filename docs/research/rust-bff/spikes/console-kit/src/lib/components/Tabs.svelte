@@ -3,6 +3,8 @@
 A row of links with the current one marked `aria-current="page"`.
 -->
 <script lang="ts">
+	import { localHref } from '../safe-href.js';
+
 	interface Item {
 		readonly href: string;
 		readonly label: string;
@@ -15,11 +17,17 @@ A row of links with the current one marked `aria-current="page"`.
 	}
 
 	let { label, items }: Props = $props();
+	const safe = $derived(
+		items.flatMap((item) => {
+			const href = localHref(item.href);
+			return href === undefined ? [] : [{ ...item, href }];
+		})
+	);
 </script>
 
 <nav aria-label={label} class="mb-3 border-b border-line">
 	<ul class="flex gap-4">
-		{#each items as item (item.href)}
+		{#each safe as item, i (i)}
 			<li>
 				<a
 					href={item.href}

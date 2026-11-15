@@ -1,17 +1,6 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { bannedUses } from './scan.js';
-
-const LIB = join(import.meta.dirname, '..', 'lib');
-
-function kitSources(dir: string): string[] {
-	return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-		const p = join(dir, e.name);
-		if (e.isDirectory()) return kitSources(p);
-		return /\.(ts|svelte)$/.test(e.name) && !e.name.endsWith('.test.ts') ? [p] : [];
-	});
-}
+import { bannedUses, COMPONENT_COUNT, kitSources, LIB } from './scan.js';
 
 describe('import ban', () => {
 	it.each([
@@ -29,7 +18,7 @@ describe('import ban', () => {
 	});
 
 	it('finds kit sources', () => {
-		expect(kitSources(LIB).filter((p) => p.endsWith('.svelte')).length).toBe(15);
+		expect(kitSources(LIB).filter((p) => p.endsWith('.svelte')).length).toBe(COMPONENT_COUNT);
 	});
 
 	it.each(kitSources(LIB).map((p) => [p.slice(LIB.length + 1), p]))('%s has no banned use', (_name, path) => {

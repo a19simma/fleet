@@ -5,9 +5,11 @@
 	--color-sunken: #090c10;
 	--color-line: #1c232c;
 	--color-hover: #11161d;
+	--color-nav-hover: #161b22;
 	--color-fg: #c9d1d9;
 	--color-muted: #8b949e;
 	--color-link: #58a6ff;
+	--color-link-strong: #388bfd;
 	--color-on-link: #04111f;
 	--color-success: #3fb950;
 	--color-warning: #d29922;
@@ -47,9 +49,11 @@
 		--color-sunken: #f6f8fa;
 		--color-line: #88919b;
 		--color-hover: #f6f8fa;
+		--color-nav-hover: #eaeef2;
 		--color-fg: #1f2328;
 		--color-muted: #59636e;
 		--color-link: #0969da;
+		--color-link-strong: #0550ae;
 		--color-on-link: #ffffff;
 		--color-success: #1a7f37;
 		--color-warning: #9a6700;

@@ -123,3 +123,28 @@ test('meta grid labels and mono values are 12px on a 16px line', async ({ page }
 		expect(await style(dd, 'line-height')).toBe('16px');
 	}
 });
+
+test('notice glyph shares the first line with a long unbroken string at 390', async ({ page }, info) => {
+	await open(page, 'Notice', NARROW);
+	const notice = page.locator('#root [data-kind]').filter({ hasText: 'box_a1b2' });
+	await expect(notice).toHaveCount(1);
+	const glyph = notice.locator('span[aria-hidden="true"]');
+	const glyphTop = (await glyph.boundingBox())?.y;
+	const textTop = await notice.evaluate((el) => {
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		for (let n = walker.nextNode(); n !== null; n = walker.nextNode()) {
+			if (n.textContent?.includes('box_a1b2') === true) {
+				const r = document.createRange();
+				r.selectNodeContents(n);
+				return r.getClientRects()[0]?.top ?? null;
+			}
+		}
+		return null;
+	});
+	await page.screenshot({ path: info.outputPath('notice-390.png'), fullPage: true });
+	expect(glyphTop).toBeDefined();
+	expect(textTop).not.toBeNull();
+	expect(Math.abs((glyphTop ?? 0) - (textTop ?? 0))).toBeLessThanOrEqual(4);
+	expect(await notice.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

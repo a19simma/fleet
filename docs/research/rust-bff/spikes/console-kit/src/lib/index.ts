@@ -16,3 +16,4 @@ export type { JobStatus, Status, StatusInfo } from './status.js';
 export { absolute, ago, duration, relative } from './time.js';
 export { isPlainText } from './text.js';
 export { isHttpsUrl, localHref } from './safe-href.js';
+export type { LocalLink } from './safe-href.js';

@@ -20,6 +20,18 @@ describe('time', () => {
 		for (const [s, want] of table) expect(ago(s), String(s)).toBe(want);
 	});
 
+	it('rejects non-finite and out-of-range absolute times', () => {
+		for (const ms of [NaN, Infinity, -Infinity, 8.64e15 + 1, -8.64e15 - 1]) expect(absolute(ms), String(ms)).toBeUndefined();
+		expect(absolute(8.64e15)).toBe('+275760-09-13T00:00:00.000Z');
+	});
+
+	it('rejects bad input to relative', () => {
+		for (const ms of [NaN, Infinity, -Infinity, 8.64e15 + 1]) {
+			expect(relative(ms, 0), String(ms)).toBeUndefined();
+			expect(relative(0, ms), String(ms)).toBeUndefined();
+		}
+	});
+
 	it('measures relative to the given now', () => {
 		expect(relative(1_000, 61_000)).toBe('1m ago');
 	});

@@ -3,18 +3,16 @@
  *
  * @module
  */
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
+import { componentNames } from '../../src/test/scan.js';
 
 /** Absolute path of the console-kit root. */
 export const KIT = join(import.meta.dirname, '..', '..');
 
 /** Every component name in `src/lib/components`, sorted. */
-export const COMPONENTS: readonly string[] = readdirSync(join(KIT, 'src', 'lib', 'components'))
-	.filter((f) => f.endsWith('.svelte'))
-	.map((f) => f.slice(0, -'.svelte'.length))
-	.sort();
+export const COMPONENTS: readonly string[] = componentNames();
 
 /** Fixture source files for a component: its HTML page and its Svelte page. */
 export function fixtureFiles(name: string): readonly string[] {

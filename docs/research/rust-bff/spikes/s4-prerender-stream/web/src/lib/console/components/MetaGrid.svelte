@@ -20,7 +20,7 @@ empty value reads "none".
 	let { items }: Props = $props();
 </script>
 
-<dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
+<dl class="grid items-baseline grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
 	{#each items as item (item.label)}
 		<dt class="text-meta text-muted">{item.label}</dt>
 		<dd class="min-w-0 break-words {item.mono === true ? 'font-mono text-meta' : ''}">

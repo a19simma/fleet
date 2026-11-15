@@ -1,9 +1,12 @@
 <!--
 @component
-An inline message for form results. Warnings and errors are alerts.
+An inline message for form results. Warnings and errors are alerts. A glyph
+from the status vocabulary, hidden from assistive tech, and an sr-only kind
+word lead the message.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { statusInfo } from '../status.js';
 
 	type Kind = 'info' | 'success' | 'warning' | 'error';
 
@@ -14,18 +17,22 @@ An inline message for form results. Warnings and errors are alerts.
 
 	let { kind, children }: Props = $props();
 
-	const BORDER: Record<Kind, string> = {
-		info: 'border-s-info',
-		success: 'border-s-success',
-		warning: 'border-s-warning',
-		error: 'border-s-error'
+	const KIND: Record<Kind, { border: string; glyph: string; word: string; role: 'status' | 'alert' }> = {
+		info: { border: 'border-s-info', glyph: statusInfo('running').glyph, word: 'Info:', role: 'status' },
+		success: { border: 'border-s-success', glyph: statusInfo('done').glyph, word: 'Success:', role: 'status' },
+		warning: { border: 'border-s-warning', glyph: statusInfo('needs-me').glyph, word: 'Warning:', role: 'alert' },
+		error: { border: 'border-s-error', glyph: statusInfo('failed').glyph, word: 'Error:', role: 'alert' }
 	};
 </script>
 
 <div
-	class="my-3 rounded-field border border-s-[3px] border-line bg-sunken px-3 py-2 {BORDER[kind]}"
-	role={kind === 'info' || kind === 'success' ? 'status' : 'alert'}
+	class="flex items-baseline gap-2 rounded-field border border-s-[3px] border-neutral bg-sunken px-3 py-2 wrap-anywhere {KIND[kind].border}"
+	role={KIND[kind].role}
 	data-kind={kind}
 >
-	{@render children()}
+	<span class="shrink-0" aria-hidden="true">{KIND[kind].glyph}</span>
+	<span class="min-w-0">
+		<span class="sr-only">{KIND[kind].word}</span>
+		{@render children()}
+	</span>
 </div>

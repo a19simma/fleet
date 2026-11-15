@@ -161,6 +161,99 @@ describe('sync.mjs', () => {
 		expect(r.stderr).toBe('drift: manifest.json is stale, run node sync.mjs --manifest\n');
 	});
 
+	it('refuses a dangling symlink as target', () => {
+		const t = fresh();
+		const link = join(t, 'gone');
+		symlinkSync(join(t, 'missing'), link);
+		for (const args of [[link], ['--check', link]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: dangling symlink\n');
+		}
+	});
+
+	it('refuses a target below a dangling symlink', () => {
+		const t = fresh();
+		const link = join(t, 'gone');
+		symlinkSync(join(t, 'missing'), link);
+		for (const args of [[join(link, 'poc')], ['--check', join(link, 'poc')]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: dangling symlink\n');
+		}
+	});
+
+	it('refuses a dangling symlink inside the destination path', () => {
+		const t = fresh();
+		mkdirSync(join(t, 'web'));
+		symlinkSync(join(t, 'missing'), join(t, 'web', 'src'));
+		for (const args of [[t], ['--check', t]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: symlink web/src\n');
+		}
+	});
+
+	it('refuses a regular file as destination', () => {
+		const t = fresh();
+		mkdirSync(join(t, 'web', 'src', 'lib'), { recursive: true });
+		writeFileSync(join(t, DEST), 'x');
+		for (const args of [[t], ['--check', t]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: not a directory\n');
+		}
+	});
+
+	it('refuses a regular file as an intermediate component', () => {
+		const t = fresh();
+		mkdirSync(join(t, 'web'));
+		writeFileSync(join(t, 'web', 'src'), 'x');
+		for (const args of [[t], ['--check', t]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: not a directory\n');
+		}
+	});
+
+	it('refuses a regular file above the target', () => {
+		const t = fresh();
+		writeFileSync(join(t, 'f'), 'x');
+		for (const args of [[join(t, 'f', 'poc')], ['--check', join(t, 'f', 'poc')]]) {
+			const r = run(...args);
+			expect(r.code).toBe(2);
+			expect(r.err).toBe('refused: not a directory\n');
+		}
+	});
+
+	it('copy removes files not in the manifest', () => {
+		const t = fresh();
+		run(t);
+		writeFileSync(join(t, DEST, 'components', 'Old.svelte'), 'x');
+		writeFileSync(join(t, DEST, 'old.ts'), 'x');
+		const r = run(t);
+		expect(r.err).toBe('');
+		expect(r.code).toBe(0);
+		expect(existsSync(join(t, DEST, 'components', 'Old.svelte'))).toBe(false);
+		expect(existsSync(join(t, DEST, 'old.ts'))).toBe(false);
+		expect(run('--check', t).code).toBe(0);
+	});
+
+	it('--check reports prototype-named extras', () => {
+		const t = fresh();
+		run(t);
+		writeFileSync(join(t, DEST, 'constructor'), 'x');
+		writeFileSync(join(t, DEST, '__proto__'), 'x');
+		const r = run('--check', t);
+		expect(r.code).toBe(1);
+		expect(r.err).toBe('extra: __proto__\nextra: constructor\n');
+	});
+
+	it('usage names the destination directory', () => {
+		expect(run().err).toContain('<target>/web/src/lib/console');
+		expect(readFileSync(SYNC, 'utf8').split('\n')[3]).toContain('<target>/web/src/lib/console');
+	});
+
 	it('rejects unknown usage', () => {
 		const r = run();
 		expect(r.code).toBe(2);

@@ -6,17 +6,13 @@ path, the user label and the sign-out form action all come in as props.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-
-	interface NavLink {
-		readonly href: string;
-		readonly label: string;
-		readonly reload?: boolean;
-	}
+	import { localHref, type LocalLink } from '../safe-href.js';
+	import Button from './Button.svelte';
 
 	interface NavGroup {
 		readonly id: string;
 		readonly label: string;
-		readonly links: readonly NavLink[];
+		readonly links: readonly LocalLink[];
 	}
 
 	interface Props {
@@ -43,27 +39,49 @@ path, the user label and the sign-out form action all come in as props.
 		children
 	}: Props = $props();
 
-	function current(href: string): boolean {
-		return currentPath === href || currentPath.startsWith(`${href}/`);
+	function bare(path: string): string {
+		const cut = path.split(/[?#]/u, 1)[0] ?? '';
+		return cut.length > 1 && cut.endsWith('/') ? cut.slice(0, -1) : cut;
 	}
+
+	function current(href: string): boolean {
+		const here = bare(currentPath);
+		const target = bare(href);
+		return here === target || (target !== '/' && here.startsWith(`${target}/`));
+	}
+
+	function navClass(href: string): string {
+		const state = current(href) ? 'border-link bg-hover font-semibold' : 'border-transparent';
+		return `flex h-8 items-center border-s-2 px-2 text-fg hover:bg-nav-hover hover:no-underline ${state}`;
+	}
+
+	const home = $derived(localHref(homeHref));
+	const account = $derived(localHref(accountHref));
+	const safeGroups = $derived(
+		groups.map((group) => ({
+			...group,
+			links: group.links.flatMap((link) => {
+				const href = localHref(link.href);
+				return href === undefined ? [] : [{ ...link, href }];
+			})
+		}))
+	);
 </script>
 
 {#snippet nav(prefix: string, label: string)}
 	<nav aria-label={label} class="flex h-full flex-col gap-4 p-3">
-		<a href={homeHref} class="px-2 font-semibold text-fg">fleet</a>
-		{#each groups as group (group.id)}
+		{#if home !== undefined}<a href={home} class="px-2 font-semibold text-fg">fleet</a>{/if}
+		{#each safeGroups as group (group.id)}
 			<div>
 				<p id="{prefix}-{group.id}" class="px-2 pb-1 text-meta text-muted">{group.label}</p>
 				<ul aria-labelledby="{prefix}-{group.id}">
-					{#each group.links as link (link.href)}
+					{#each group.links as link, i (i)}
 						<li>
 							<a
 								href={link.href}
 								data-sveltekit-reload={link.reload === true ? '' : undefined}
 								aria-current={current(link.href) ? 'page' : undefined}
-								class="flex h-8 items-center border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current(link.href)
-									? 'border-link bg-hover'
-									: 'border-transparent'}">{link.label}</a
+								class={navClass(link.href)}>{link.label}</a
 							>
 						</li>
 					{/each}
@@ -71,18 +89,13 @@ path, the user label and the sign-out form action all come in as props.
 			</div>
 		{/each}
 		<div class="mt-auto flex flex-col gap-1 border-t border-line pt-3">
-			<a
-				href={accountHref}
-				data-sveltekit-reload
-				aria-current={current(accountHref) ? 'page' : undefined}
-				class="flex h-8 items-center border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current(accountHref)
-					? 'border-link bg-hover'
-					: 'border-transparent'}">Account</a
-			>
+			{#if account !== undefined}
+				<a href={account} data-sveltekit-reload aria-current={current(account) ? 'page' : undefined} class={navClass(account)}>Account</a>
+			{/if}
 			<p class="truncate px-2 text-small text-muted" title={userName}>{userName}</p>
 			<form method="post" action={signOutAction} class="px-2">
 				{#if csrf !== undefined}<input type="hidden" name="csrf" value={csrf} />{/if}
-				<button type="submit" class="h-7 rounded-field border border-line px-2 text-small hover:bg-hover">Sign out</button>
+				<Button variant="sidebar" size="sm">Sign out</Button>
 			</form>
 		</div>
 	</nav>

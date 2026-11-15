@@ -32,4 +32,4 @@ tonic-prost-build = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 sha2 = "0.10"
 base64 = "0.22"
-tokio = { version = "1.54.1", features = ["sync"] }
+tokio = { version = "1.54.1", features = ["sync", "io-std", "io-util"] }

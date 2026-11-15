@@ -30,6 +30,7 @@
 
 <div data-fixture="Sidebar">
 	<Sidebar {groups} currentPath="/boxes" userName="dev" signOutAction="/logout" csrf="fixture-csrf">
+		<h1 class="sr-only">Sidebar fixture</h1>
 		<p>Page content.</p>
 	</Sidebar>
 </div>
