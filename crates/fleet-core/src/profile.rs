@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub mod local_path;
+
 use crate::text::is_hostile_allowing_joiners;
 use crate::tools::ToolSpec;
 

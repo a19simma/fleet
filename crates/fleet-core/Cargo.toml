@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
+unicode-normalization = "0.1.25"
 zeroize.workspace = true
 
 [dev-dependencies]
