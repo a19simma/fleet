@@ -20,6 +20,7 @@ use fleet_proto::v1::fleet_hosts_server::{FleetHosts, FleetHostsServer};
 use fleet_proto::v1::fleet_ingest_server::{FleetIngest, FleetIngestServer};
 use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
 use fleet_proto::v1::fleet_judge_server::{FleetJudge, FleetJudgeServer};
+use fleet_proto::v1::fleet_layers_server::{FleetLayers, FleetLayersServer};
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::fleet_query_server::{FleetQuery, FleetQueryServer};
 use fleet_proto::v1::fleet_repos_server::{FleetRepos, FleetReposServer};
@@ -857,6 +858,64 @@ impl FleetBoxTokens for FleetService {
             .await
             .map_err(|err| box_token_error(&err))?;
         Ok(Response::new(RevokeBoxTokenReply {}))
+    }
+}
+
+fn layer_user<T>(request: &Request<T>) -> Result<i64, Status> {
+    caller_of(request)
+        .ok_or_else(|| Status::permission_denied(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN))
+}
+
+#[tonic::async_trait]
+impl FleetLayers for FleetService {
+    async fn get_platform_layer(
+        &self,
+        request: Request<fleet_proto::v1::GetPlatformLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::PlatformLayer>, Status> {
+        layer_user(&request)?;
+        crate::layers::get_platform_rpc(self.store.pool(), request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn list_platform_layer_versions(
+        &self,
+        request: Request<fleet_proto::v1::ListPlatformLayerVersionsRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListPlatformLayerVersionsReply>, Status> {
+        layer_user(&request)?;
+        crate::layers::list_platform_rpc(self.store.pool())
+            .await
+            .map(Response::new)
+    }
+
+    async fn set_platform_layer(
+        &self,
+        request: Request<fleet_proto::v1::SetPlatformLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::SetPlatformLayerReply>, Status> {
+        let actor = admin_of(&request)?;
+        crate::layers::set_platform_rpc(self.store.pool(), actor, request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn get_box_layer(
+        &self,
+        request: Request<fleet_proto::v1::GetBoxLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::BoxLayer>, Status> {
+        let user_id = layer_user(&request)?;
+        crate::layers::get_box_rpc(self.store.pool(), user_id, request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn set_box_layer(
+        &self,
+        request: Request<fleet_proto::v1::SetBoxLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::SetBoxLayerReply>, Status> {
+        let user_id = layer_user(&request)?;
+        crate::layers::set_box_rpc(self.store.pool(), user_id, request.get_ref())
+            .await
+            .map(Response::new)
     }
 }
 
@@ -2180,6 +2239,8 @@ fn routes(
         FleetEnvironmentsServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts = FleetHostsServer::new(service.clone());
     let box_tokens = FleetBoxTokensServer::new(service.clone());
+    let layers =
+        FleetLayersServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let capability_admin = FleetCapabilityAdminServer::new(service.clone());
     let profiles =
         FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
@@ -2198,6 +2259,7 @@ fn routes(
         .add_service(environments)
         .add_service(hosts)
         .add_service(box_tokens)
+        .add_service(layers)
         .add_service(capability_admin)
 }
 
