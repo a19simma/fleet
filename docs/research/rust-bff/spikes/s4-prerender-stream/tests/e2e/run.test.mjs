@@ -154,19 +154,21 @@ async function newPage(options = {}) {
 
 test('V1 JS-disabled context sees the prerendered shell', async () => {
   const raw = await (await fetch(`${main.origin}/`)).text();
-  assert.ok(raw.includes('Fleet shell'), 'precondition: prerendered HTML holds the header');
+  assert.ok(raw.includes('Prerendered home'), 'precondition: prerendered HTML holds the page');
 
   const off = await newPage({ javaScriptEnabled: false });
   await off.page.goto(`${main.origin}/`);
-  const header = await off.page.locator('#brand').innerText();
-  const links = await off.page.locator('nav a').allInnerTexts();
+  const groups = await off.page.locator('aside nav p[id^="wide-nav-"]').allInnerTexts();
+  const catalog = await off.page.locator('a[href="/catalog"]').count();
+  const notice = await off.page.getByText('Fleet needs JavaScript in this browser to load this page.').count();
   const home = await off.page.locator('#home').innerText();
   await off.context.close();
 
-  assert.equal(header, 'Fleet shell');
-  assert.deepEqual(links, ['Home']);
+  assert.deepEqual(groups, ['Run', 'Setup', 'Access']);
+  assert.equal(catalog, 0);
+  assert.equal(notice, 1);
   assert.equal(home, 'Prerendered home');
-  record('V1', 'verified', { header, links, home });
+  record('V1', 'verified', { groups, catalog, notice, home });
 });
 
 test('V2 hydration emits no console message of any type, no pageerror', async () => {
