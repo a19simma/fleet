@@ -13,9 +13,9 @@ The 4 `style-src-attr` mutants (last four rows) change `web/vite.config.js`, reb
 
 Both survivors were rerun after the new tests and are killed.
 
-Request-driven stream and `--port` mutants, not counted in the totals above, each run on its own. First design of `src/stream.rs`: 13 mutants, 11 killed, 2 survived (`deadline <= wake` to `<`, an exact tie no timed wire test hits; `sleep_until(deadline)` dropped before the stream ends). Fixes: a pure `plan_wait` seam with a tie unit test in `src/stream.rs`, and a lower bound on elapsed time in `duration_ends_the_stream_even_when_the_heartbeat_is_longer`. After that, 6 `plan_wait` mutants (the tie one included, run with `cargo test --lib`) and 3 more were all killed. `src/main.rs`: 4 mutants, 3 killed by the unit tests; `let port = DEFAULT_PORT;` survives them and is killed by the e2e driver (`server on <port> not ready`).
+Request-driven stream and `--port` mutants, not counted in the totals above, each run on its own. First design of `src/stream.rs`: 13 mutants, 11 killed, 2 survived (`deadline <= wake` to `<`, an exact tie no timed wire test hits; `sleep_until(deadline)` dropped before the stream ends). Fixes: a pure `plan_wait` seam with a tie unit test in `src/stream.rs`, and a lower bound on elapsed time in `duration_ends_the_stream_even_when_the_heartbeat_is_longer`. After that, 6 `plan_wait` mutants (the tie one included, run with `cargo test --lib`) and 3 more were all killed. `src/main.rs`: 4 mutants, 3 killed by the unit tests; `let port = DEFAULT_PORT;` survives them and is killed by the first-run e2e driver (`server on <port> not ready`), which T24 replaced with the Playwright suite.
 
-Out of scope: `src/ws.rs` was not mutated. The `ws` policy tests use one hostile-value table per header.
+Out of scope: the handshake module of the first run was not mutated; it has since been removed.
 
 | Mutant | Result | First killing test |
 | --- | --- | --- |
