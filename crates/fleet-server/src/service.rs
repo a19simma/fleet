@@ -2119,6 +2119,8 @@ pub async fn serve_with_credentials(
 /// Builds the web router from `config`: login off without `FLEET_WEB_ORIGIN`, otherwise the
 /// console pages and, when `environments` is set, the environment pages (ADR-0067).
 ///
+/// The `FLEET_WEB_EXTRA_ORIGINS` list goes to [`WebAuth::with_extra_origins`].
+///
 /// # Errors
 ///
 /// Returns the error from [`WebAuth::new`] when the origin or relying party id is invalid.
@@ -2135,11 +2137,12 @@ pub fn build_web(
         tracing::warn!("FLEET_WEB_ORIGIN is unset: web login is off");
         return Ok(Web::new());
     };
-    let auth = WebAuth::new(
+    let auth = WebAuth::with_extra_origins(
         pool.clone(),
         users.clone(),
         origin,
         config.web_rp_id.as_deref(),
+        &config.web_extra_origins,
     )?
     .with_bootstrap(
         password,

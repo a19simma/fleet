@@ -14,7 +14,8 @@ use topcoat::{
     Result,
     context::{Cx, app_context},
     router::{
-        BodyLimit, HeaderMap, HeaderValue, OriginPolicy, Router, RouterBuilderDiscoverExt,
+        Body, BodyLimit, HeaderMap, HeaderValue, IntoPath, Layer, LayerFuture, Next, OriginLayer,
+        OriginPolicy, Path, PathBuf, Router, RouterBuilderDiscoverExt,
         content::{Form, Json},
         error::{bad_request, forbidden, internal_server_error, not_found, see_other},
         header, page,
@@ -53,6 +54,19 @@ pub const HOME_MARKER: &str = "fleet";
 
 /// The largest request body any web route reads, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// URL path of the related-origins list browsers fetch for `WebAuthn` (ADR-0042).
+pub(super) const WELL_KNOWN_WEBAUTHN: &str = "/.well-known/webauthn";
+
+/// `Cache-Control` of a served [`WELL_KNOWN_WEBAUTHN`] list; every other web response is
+/// `no-store`.
+pub(super) const WELL_KNOWN_CACHE_CONTROL: &str = "public, max-age=300";
+
+/// Route prefixes whose posts also trust the extra origins: the passkey ceremonies and
+/// `/logout`. Every other route trusts the primary origin only.
+const EXTRA_ORIGIN_ROUTES: [&str; 2] = ["/passkey", "/logout"];
+
+const EXTRA_ORIGIN_EXEMPT: [&str; 2] = ["/passkey/{*rest}", "/logout"];
 
 const CSRF_HEADER: &str = "x-csrf-token";
 const SESSION_ID_LEN: usize = 64;
@@ -503,6 +517,15 @@ async fn add_finish(cx: &Cx, Json(body): Json<Value>) -> Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+#[route(GET "/.well-known/webauthn")]
+async fn well_known_webauthn(cx: &Cx) -> Result<Json<Value>> {
+    let auth = auth(cx)?;
+    if auth.extra_origins().is_empty() {
+        return Err(not_found().into());
+    }
+    Ok(Json(json!({ "origins": auth.extra_origins() })))
+}
+
 #[route(POST "/logout")]
 async fn logout(
     cx: &Cx,
@@ -529,18 +552,57 @@ pub struct Web {
     router: Arc<Router>,
 }
 
+/// Origin verification for one route prefix, trusting the primary and the extra origins.
+///
+/// Topcoat 0.11 holds one router-wide [`OriginPolicy`]; this layer runs the same
+/// [`OriginLayer`] check on the routes under `path` only.
+struct ScopedOrigins {
+    path: PathBuf,
+    check: OriginLayer,
+}
+
+impl Layer for ScopedOrigins {
+    fn path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        self.check.handle(cx, body, next)
+    }
+}
+
+/// Builds the router. Browser posts trust the primary origin of `auth` everywhere; the extra
+/// origins of `auth` are trusted only on [`EXTRA_ORIGIN_ROUTES`], which the router-wide
+/// policy exempts and a [`ScopedOrigins`] layer checks instead. Without `auth` no origin is
+/// trusted.
 fn builder(
     auth: Option<Arc<WebAuth>>,
     credentials: Option<Arc<Backend>>,
     console: Option<(Arc<Store>, Arc<Tokens>)>,
     environments: Option<EnvironmentService>,
     hosts: Option<Arc<HostService>>,
-    origins: &[String],
 ) -> Router {
+    let primary: Vec<String> = auth.iter().map(|auth| auth.origin().to_owned()).collect();
+    let extra: Vec<String> = auth
+        .iter()
+        .flat_map(|auth| auth.extra_origins().iter().cloned())
+        .collect();
     let (store, tokens) = console.unzip();
+    let [passkey_routes, logout_route] = EXTRA_ORIGIN_ROUTES.map(|path| ScopedOrigins {
+        path: path.into_path().into_owned(),
+        check: OriginLayer::new(
+            OriginPolicy::new().trust_origins(primary.iter().chain(&extra).cloned()),
+        ),
+    });
     Router::builder()
         .discover()
-        .origin_policy(OriginPolicy::new().trust_origins(origins.iter().cloned()))
+        .origin_policy(
+            OriginPolicy::new()
+                .trust_origins(primary)
+                .exempt_paths(EXTRA_ORIGIN_EXEMPT),
+        )
+        .layer(passkey_routes)
+        .layer(logout_route)
         .layer(BodyLimit::max(MAX_BODY_BYTES))
         .app_context(AuthSlot(auth))
         .app_context(CredentialSlot(credentials))
@@ -556,23 +618,17 @@ impl Web {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            router: Arc::new(builder(None, None, None, None, None, &[])),
+            router: Arc::new(builder(None, None, None, None, None)),
         }
     }
 
-    /// Builds the router with passkey login, trusting the origin of `auth` for browser posts.
+    /// Builds the router with passkey login. Browser posts trust the primary origin of `auth`
+    /// on every route and its extra origins only on the passkey routes and `/logout`;
+    /// `/.well-known/webauthn` lists the extra origins when there are any.
     #[must_use]
     pub fn with_auth(auth: WebAuth) -> Self {
-        let origins = [auth.origin().to_owned()];
         Self {
-            router: Arc::new(builder(
-                Some(Arc::new(auth)),
-                None,
-                None,
-                None,
-                None,
-                &origins,
-            )),
+            router: Arc::new(builder(Some(Arc::new(auth)), None, None, None, None)),
         }
     }
 
@@ -616,7 +672,6 @@ impl Web {
         hosts: Option<HostService>,
         store: Store,
     ) -> Self {
-        let origins = [auth.origin().to_owned()];
         let pool = auth.pool().clone();
         let backend = credentials.map(|service| {
             Arc::new(Backend {
@@ -634,7 +689,6 @@ impl Web {
                 Some((Arc::new(store), Arc::new(tokens))),
                 environments,
                 hosts.map(Arc::new),
-                &origins,
             )),
         }
     }

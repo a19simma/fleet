@@ -63,6 +63,10 @@ Submit and batch pins follow ADR-0067 decisions 10 and 11. `environments::resolv
 
 `GetJobCredentials` (`cred::store::release_for_job`, `job_host`) reads `git_hosts` live under `FOR SHARE`, so an approve or revoke in flight waits. A host with no row, a `github` row for any host but `github.com`, and a Forgejo host without `allow_private` whose registered repository for the Job owner has the epoch `verified_at` (a revoke) all fail with `PRECONDITION_HOST_NO_CREDENTIAL` before any credential is opened. A repository that does not parse, and is not a `file://` or absolute path with `with_file_repos` on, is refused the same way before any App mint, so it writes no `github_app_mint` row. A Forgejo host with no registered repository row is not detected as revoked: its PAT still releases with `allow_private` false and no approved addresses. The reply has one `hosts` entry: `github.com` repeats the forge credential, a Forgejo host carries only the `forgejo_pat`.
 
+## Web origins
+
+Topcoat 0.11 `OriginPolicy` is one router-wide list with no per-route trust. `pages.rs` `builder` trusts the primary origin router-wide, exempts `/passkey/{*rest}` and `/logout`, and checks those through `ScopedOrigins` layers that wrap an `OriginLayer` trusting primary plus `FLEET_WEB_EXTRA_ORIGINS`. `harden` forces `no-store` on every web response; `Dispatch` relaxes it only for a 200 on `/.well-known/webauthn`. `SoftPasskey` refuses to sign for an http or trailing-dot origin, so those variants are tested at the `Origin` check only.
+
 ## Server main
 
 `run_with` in `src/main.rs` sits near clippy's `too_many_lines` cap (100) and its future near the `large_futures` limit. A new listener added inline tripped both. Put each extra server in a helper that returns `Pin<Box<dyn Future<..> + Send>>` (see `internal_server`); without `+ Send` the `run` future stops being `Send`.

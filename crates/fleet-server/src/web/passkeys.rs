@@ -22,6 +22,7 @@ use webauthn_rs::prelude::{
 };
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::config::ExtraOrigins;
 use crate::cred::limiter::Limiter;
 use crate::cred::password::BootstrapPassword;
 use crate::cred::users::{LOCK_USER, UserError, Users, validate_username};
@@ -192,6 +193,7 @@ pub struct WebAuth {
     pool: PgPool,
     users: Users,
     origin: String,
+    extra_origins: Vec<String>,
     bootstrap: Bootstrap,
     pending: Mutex<HashMap<String, (Instant, Pending)>>,
 }
@@ -235,19 +237,50 @@ impl WebAuth {
         origin: &str,
         rp_id: Option<&str>,
     ) -> Result<Self, WebauthnError> {
+        Self::with_extra_origins(pool, users, origin, rp_id, &ExtraOrigins::default())
+    }
+
+    /// Builds the relying party like [`WebAuth::new`] and also accepts ceremonies whose client
+    /// data names one of `extra` (ADR-0042, related origins).
+    ///
+    /// Each extra origin goes to webauthn-rs `append_allowed_origin`; subdomain and any-port
+    /// matching stay off, so only the exact listed origins pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns the webauthn-rs error when the origin is not a URL with a host, or that host
+    /// is not within `rp_id`.
+    pub fn with_extra_origins(
+        pool: PgPool,
+        users: Users,
+        origin: &str,
+        rp_id: Option<&str>,
+        extra: &ExtraOrigins,
+    ) -> Result<Self, WebauthnError> {
         let origin = Url::parse(origin).map_err(|_| WebauthnError::Configuration)?;
         let rp_id = match rp_id {
             Some(id) => id,
             None => origin.host_str().ok_or(WebauthnError::Configuration)?,
         };
-        let webauthn = WebauthnBuilder::new(rp_id, &origin)?
+        let builder = WebauthnBuilder::new(rp_id, &origin)?
             .rp_name("fleet")
+            .allow_subdomains(false)
+            .allow_any_port(false);
+        let webauthn = extra
+            .urls()
+            .iter()
+            .fold(builder, WebauthnBuilder::append_allowed_origin)
             .build()?;
         Ok(Self {
             webauthn,
             pool,
             users,
             origin: origin.origin().ascii_serialization(),
+            extra_origins: extra
+                .urls()
+                .iter()
+                .map(|url| url.origin().ascii_serialization())
+                .collect(),
             bootstrap: Bootstrap {
                 password: BootstrapPassword::disarmed(),
                 limiter: Arc::new(Limiter::system()),
@@ -340,6 +373,12 @@ impl WebAuth {
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// The serialized extra origins trusted for passkey ceremonies and `/logout`, in list order.
+    #[must_use]
+    pub fn extra_origins(&self) -> &[String] {
+        &self.extra_origins
     }
 
     fn stash(&self, pending: Pending) -> String {
