@@ -49,6 +49,13 @@ impl std::error::Error for ConfigError {}
 
 use crate::web::MAX_TRUSTED_HOPS;
 
+mod web_origins;
+
+pub use web_origins::{
+    EXTRA_ORIGINS_VAR, ExtraOrigins, ExtraOriginsError, MAX_EXTRA_ORIGIN_LEN,
+    MAX_EXTRA_ORIGINS_VALUE_LEN,
+};
+
 /// Shortest accepted bearer token, in characters.
 pub const MIN_TOKEN_LEN: usize = 32;
 
@@ -576,6 +583,11 @@ pub struct Config {
     pub web_origin: Option<String>,
     /// `WebAuthn` relying party id, from `FLEET_WEB_RP_ID`. `None` means the host of the origin.
     pub web_rp_id: Option<String>,
+    /// Further origins a passkey ceremony may come from, from `FLEET_WEB_EXTRA_ORIGINS`: a
+    /// comma-separated list of canonical `https` origins, checked once here by
+    /// [`ExtraOrigins::parse`]. Unset or empty gives an empty list. A value that does not parse,
+    /// or a non-empty list without `FLEET_WEB_ORIGIN`, refuses start without echoing it.
+    pub web_extra_origins: ExtraOrigins,
     /// Bootstrap password for the first admin, from `FLEET_BOOTSTRAP_PASSWORD`. `None` when
     /// unset or empty. The server hashes it at startup and ignores it once a user exists.
     pub bootstrap_password: Option<Secret>,
@@ -1018,6 +1030,15 @@ impl Config {
                 reason: format!("must not be set together with {UPDATE_MANIFEST_VAR}"),
             });
         }
+        let web_origin = lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty());
+        let web_extra_origins = ExtraOrigins::parse(
+            &lookup(EXTRA_ORIGINS_VAR).unwrap_or_default(),
+            web_origin.as_deref(),
+        )
+        .map_err(|err| ConfigError::Invalid {
+            var: EXTRA_ORIGINS_VAR,
+            reason: err.to_string(),
+        })?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1040,7 +1061,8 @@ impl Config {
             update_manifest,
             update_repo,
             update_poll,
-            web_origin: lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty()),
+            web_origin,
+            web_extra_origins,
             web_rp_id: lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty()),
             bootstrap_password: lookup("FLEET_BOOTSTRAP_PASSWORD")
                 .filter(|v| !v.is_empty())
