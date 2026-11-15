@@ -10,6 +10,7 @@ use rust_embed::Embed;
 
 mod credentials;
 mod health;
+mod session;
 mod stream;
 
 pub use credentials::{
@@ -18,6 +19,8 @@ pub use credentials::{
 };
 
 pub use health::{READY_TIMEOUT, Upstream};
+
+pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
 
 pub use stream::{
     HEARTBEAT_MS, InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
@@ -147,7 +150,8 @@ async fn serve(uri: Uri) -> Response {
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback, as does everything under `/api/`.
+/// instead of the SPA fallback. `/api/session` answers the session JSON
+/// behind the session middleware; every other path under `/api/` is 404.
 pub fn app(stream: StreamService, upstream: Upstream) -> Router {
     let connect = connectrpc::Router::new()
         .add_service(std::sync::Arc::new(stream))
@@ -157,6 +161,7 @@ pub fn app(stream: StreamService, upstream: Upstream) -> Router {
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/tokens", get(health::tokens))
+        .merge(session::routes(upstream.clone()))
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
         .fallback(get(serve))

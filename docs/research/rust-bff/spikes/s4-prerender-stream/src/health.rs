@@ -20,7 +20,7 @@ use crate::{
 /// How long `/readyz` waits for the `GetSession` probe.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The shared upstream `fleet.v1` channel and the readiness probe deadline.
+/// The shared upstream `fleet.v1` channel and the per-call deadline.
 ///
 /// Built once at startup; handlers clone the [`Channel`], which multiplexes
 /// every call over one connection.
@@ -31,7 +31,7 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    /// Wrap `channel`, giving the readiness probe `ready_timeout`.
+    /// Wrap `channel`, giving the readiness probe and session lookups `ready_timeout`.
     pub const fn new(channel: Channel, ready_timeout: Duration) -> Self {
         Self {
             channel,
@@ -54,6 +54,10 @@ impl Upstream {
     /// A handle on the shared channel.
     pub fn channel(&self) -> Channel {
         self.channel.clone()
+    }
+
+    pub(crate) const fn call_timeout(&self) -> Duration {
+        self.ready_timeout
     }
 }
 

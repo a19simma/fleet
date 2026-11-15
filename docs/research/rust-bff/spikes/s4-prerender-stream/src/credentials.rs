@@ -97,6 +97,10 @@ impl Csrf {
     pub fn new(raw: &str) -> Result<Self, InvalidCredential> {
         validate(raw).map(Self)
     }
+
+    pub(crate) fn expose(&self) -> &str {
+        self.0.to_str().unwrap_or_default()
+    }
 }
 
 impl fmt::Debug for Csrf {
