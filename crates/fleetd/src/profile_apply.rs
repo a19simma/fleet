@@ -7,17 +7,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Cursor;
 use std::path::PathBuf;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
-use fleet_core::catalog::{CatalogEntry, CatalogError, CatalogItem, CatalogKind};
+use fleet_core::Profile;
+use fleet_core::ProfileInvalid;
+use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind};
 use fleet_core::model_allowlist::ModelAllowlist;
-use fleet_core::tools::ToolSpec;
-use fleet_core::{Profile, ProfileHash, ProfileInvalid};
-use fleet_proto::v1::{GetProfileBlobReply, ProfileRef};
-use fleet_proto::{
-    MAX_PROFILE_JSON_BYTES, ProfileConvertError, catalog_entry_from_wire, validate_blob_catalog,
+use fleet_core::profile::local_path::LocalPathRefusal;
+use fleet_core::profile::pull::{
+    Fetched, ProfilePin, ProfileSource, PullError, Pulled, SnapshotItem, SnapshotPolicy,
+    SourceError, pull,
 };
+use fleet_core::tools::ToolSpec;
+use fleet_proto::catalog_kind_from_wire;
+use fleet_proto::v1::{GetProfileBlobReply, ProfileRef};
 use serde_json::{Map, Value, json};
+use tonic::{Code, Status};
 
 use crate::agent_config::{Bundle, BundleError};
 use crate::floor::{self, BoxCeilings};
@@ -451,8 +459,9 @@ pub enum LoadError {
     /// The catalog snapshot holds an item the core rules refuse, other than a name or body.
     Catalog,
     /// The catalog snapshot holds more than
-    /// [`MAX_BLOB_CATALOG_ITEMS`](fleet_proto::MAX_BLOB_CATALOG_ITEMS) items or more than
-    /// [`MAX_BLOB_CATALOG_BYTES`](fleet_proto::MAX_BLOB_CATALOG_BYTES) content bytes.
+    /// [`MAX_BLOB_CATALOG_ITEMS`](fleet_core::profile::pull::MAX_BLOB_CATALOG_ITEMS) items or
+    /// more than [`MAX_BLOB_CATALOG_BYTES`](fleet_core::profile::pull::MAX_BLOB_CATALOG_BYTES)
+    /// content bytes.
     CatalogTooLarge,
     /// The catalog snapshot names one item id twice.
     CatalogDuplicate,
@@ -462,7 +471,8 @@ pub enum LoadError {
     CatalogName,
     /// An item body is empty or over-long.
     CatalogBody,
-    /// The blob is longer than [`MAX_PROFILE_JSON_BYTES`].
+    /// The blob is longer than
+    /// [`MAX_PROFILE_JSON_BYTES`](fleet_core::profile::pull::MAX_PROFILE_JSON_BYTES).
     TooLarge,
     /// A `tools` entry names a tool outside the registry, has a version that is not an exact
     /// pin, or is not a `{name, version}` pair.
@@ -569,49 +579,109 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Checks the catalog snapshot of a blob reply and returns its entries in wire order.
+impl LoadError {
+    /// Maps a refused [`pull`] to the load error whose reason fleetd reports.
+    ///
+    /// `content` is the blob the source read, empty when none arrived. A blob the pull calls
+    /// malformed is [`LoadError::ToolEntry`] when its `tools` list holds an entry outside the
+    /// registry. A path the strict guard refuses keeps the reason the validator or the overlay
+    /// gave it: a case or normalization collision is [`ApplyError::Collision`], a repeat is
+    /// [`ProfileInvalid::Duplicate`], a credential location is
+    /// [`ProfileInvalid::CredentialPath`] and any other refusal is [`ProfileInvalid::Path`].
+    #[must_use]
+    pub fn from_pull(err: PullError, content: &[u8]) -> Self {
+        match err {
+            PullError::NotFound
+            | PullError::PermissionDenied
+            | PullError::Unavailable
+            | PullError::Read => Self::Fetch,
+            PullError::TooLarge => Self::TooLarge,
+            PullError::RefHash => Self::RefHash,
+            PullError::Malformed if tool_entry_refused(content) => Self::ToolEntry,
+            PullError::Malformed => Self::Malformed,
+            PullError::NotCanonical => Self::NotCanonical,
+            PullError::HashMismatch => Self::HashMismatch,
+            PullError::PinMismatch => Self::Mismatch,
+            PullError::Invalid(invalid) => Self::Invalid(invalid),
+            PullError::Path(
+                LocalPathRefusal::CaseCollision | LocalPathRefusal::NormalizationCollision,
+            ) => Self::Apply(ApplyError::Collision),
+            PullError::Path(LocalPathRefusal::Duplicate) => {
+                Self::Invalid(ProfileInvalid::Duplicate)
+            }
+            PullError::Path(LocalPathRefusal::Credential) => {
+                Self::Invalid(ProfileInvalid::CredentialPath)
+            }
+            PullError::Path(_) => Self::Invalid(ProfileInvalid::Path),
+            PullError::CatalogTooLarge => Self::CatalogTooLarge,
+            PullError::CatalogDuplicate => Self::CatalogDuplicate,
+            PullError::CatalogDigest => Self::CatalogDigest,
+            PullError::CatalogName => Self::CatalogName,
+            PullError::CatalogBody => Self::CatalogBody,
+            _ => Self::Catalog,
+        }
+    }
+}
+
+/// The pin a Job's `ProfileRef` names.
+#[must_use]
+pub fn job_pin(reference: &ProfileRef) -> ProfilePin {
+    ProfilePin {
+        name: reference.name.clone(),
+        version: reference.version,
+        hash: reference.hash.clone(),
+    }
+}
+
+/// The [`SourceError`] of a failed `GetProfileBlob` call.
 ///
-/// The snapshot must fit `MAX_BLOB_CATALOG_ITEMS` items and `MAX_BLOB_CATALOG_BYTES` content
-/// bytes, checked before any item is read. Every item goes through the core rules, its digest
-/// must equal the digest of its fields, and no id may repeat.
+/// `NOT_FOUND` and `PERMISSION_DENIED` keep their meaning; every other code is
+/// [`SourceError::Unavailable`].
+#[must_use]
+pub fn source_error(status: &Status) -> SourceError {
+    match status.code() {
+        Code::NotFound => SourceError::NotFound,
+        Code::PermissionDenied => SourceError::PermissionDenied,
+        _ => SourceError::Unavailable,
+    }
+}
+
+/// Turns a `GetProfileBlob` reply into what a [`ProfileSource`] returns.
+///
+/// A wire kind the core does not know becomes a [`SnapshotItem`] without a kind, which the
+/// pull refuses as [`PullError::Catalog`].
 ///
 /// # Errors
 ///
-/// Returns [`LoadError::CatalogTooLarge`] over either cap, [`LoadError::CatalogName`] and
-/// [`LoadError::CatalogBody`] for a refused name or body, [`LoadError::CatalogDigest`] for a
-/// digest that does not match, [`LoadError::CatalogDuplicate`] for a repeated id and
-/// [`LoadError::Catalog`] for any other refused item.
-pub fn validated_catalog(
-    wire: &[fleet_proto::v1::CatalogItem],
-) -> Result<Vec<CatalogEntry>, LoadError> {
-    if !validate_blob_catalog(wire) {
-        return Err(LoadError::CatalogTooLarge);
-    }
-    let mut seen = BTreeSet::new();
-    let mut entries = Vec::with_capacity(wire.len());
-    for raw in wire {
-        let entry = catalog_entry_from_wire(raw).map_err(|err| match err {
-            ProfileConvertError::Catalog(CatalogError::InvalidName) => LoadError::CatalogName,
-            ProfileConvertError::Catalog(CatalogError::InvalidBody) => LoadError::CatalogBody,
-            _ => LoadError::Catalog,
-        })?;
-        if raw.digest.as_slice() != entry.item().digest().as_slice() {
-            return Err(LoadError::CatalogDigest);
-        }
-        if !seen.insert(entry.item().id().clone()) {
-            return Err(LoadError::CatalogDuplicate);
-        }
-        entries.push(entry);
-    }
-    Ok(entries)
+/// Returns [`SourceError::NotFound`] for a reply that names no Profile.
+pub fn fetched(reply: GetProfileBlobReply) -> Result<Fetched<Cursor<Vec<u8>>>, SourceError> {
+    let reference = reply.profile.ok_or(SourceError::NotFound)?;
+    let snapshot = reply
+        .catalog
+        .into_iter()
+        .map(|raw| SnapshotItem {
+            kind: catalog_kind_from_wire(raw.kind).ok(),
+            id: raw.id,
+            name: raw.name,
+            content: raw.content,
+            digest: raw.digest,
+            admin_enabled: raw.admin_enabled,
+        })
+        .collect();
+    Ok(Fetched {
+        pin: ProfilePin {
+            name: reference.name,
+            version: reference.version,
+            hash: reference.hash,
+        },
+        body: Cursor::new(reply.content),
+        snapshot,
+    })
 }
 
-fn effective_items(
-    profile: &Profile,
-    wire: &[fleet_proto::v1::CatalogItem],
-) -> Result<Vec<CatalogItem>, LoadError> {
+fn effective_items(profile: &Profile, snapshot: &[CatalogEntry]) -> Vec<CatalogItem> {
     let mut kept = Vec::new();
-    for entry in validated_catalog(wire)? {
+    for entry in snapshot {
         let item = entry.item();
         let off = profile.selection.ids().any(|id| id == item.id());
         if entry.enabled() && !off {
@@ -619,64 +689,35 @@ fn effective_items(
         }
     }
     kept.sort_by(|a, b| (a.kind(), a.name(), a.id()).cmp(&(b.kind(), b.name(), b.id())));
-    Ok(kept)
+    kept
 }
 
-/// Checks the blob `reply` against the Job's `expected` reference, then lays the Profile over
-/// `default` with [`apply_profile`].
+/// Lays a Profile the core [`pull`] verified over `default` with [`apply_effective`].
 ///
-/// The reply must name `expected` exactly. The blob must fit [`MAX_PROFILE_JSON_BYTES`], parse
-/// as a Profile, equal that Profile's canonical JSON and hash to the hash in `expected`. The
-/// shared validator runs next, so fleetd does not trust the server's check. Then `allowlist`
-/// re-checks the Profile model with [`floor::check_model`], before the overlay is built, so a
-/// refused model leaves no bundle, argv or prompt behind (ADR-0054).
-///
-/// The catalog snapshot in `reply` is the effective set frozen at submit and is applied as
-/// sent, with [`apply_effective`]. An item that is not admin-enabled or that the Profile
-/// selection switched off is left out again here, so a snapshot cannot carry one in. An item
-/// the core rules refuse, a digest that does not match, a repeated id or a snapshot over the
-/// caps is refused by [`validated_catalog`]. A tool item needs the tools stamp like a Profile
-/// tool.
+/// The legacy snapshot in `pulled` is the effective set frozen at submit and is applied as
+/// sent. An item that is not admin-enabled or that the Profile selection switched off is left
+/// out again here, so a snapshot cannot carry one in. A tool item needs the tools stamp like a
+/// Profile tool.
 ///
 /// `tools_granted` is the Job's `profile_tools_granted`. A Profile with tools and `false` is
-/// refused with [`LoadError::ToolsNotGranted`] after the validator and before the model check,
-/// the overlay or any install.
+/// refused with [`LoadError::ToolsNotGranted`] before the model check, the overlay or any
+/// install. Then `allowlist` re-checks the Profile model with [`floor::check_model`] before the
+/// overlay is built, so a refused model leaves no bundle, argv or prompt behind (ADR-0054).
 ///
 /// # Errors
 ///
-/// Returns the [`LoadError`] of the first check that fails, [`LoadError::ToolsNotGranted`] for
-/// unstamped tools and [`LoadError::ModelDenied`] for a model outside `allowlist`.
-pub fn load_stamped(
-    expected: &ProfileRef,
-    reply: &GetProfileBlobReply,
+/// Returns [`LoadError::ToolsNotGranted`] for unstamped tools, [`LoadError::ModelDenied`] for
+/// a model outside `allowlist` and [`LoadError::Apply`] when the overlay fails.
+pub fn apply_pulled(
+    pulled: &Pulled,
     default: &Bundle,
     ceilings: &BoxCeilings,
     allowlist: Option<&ModelAllowlist>,
     tools_granted: bool,
     job_prompt: &str,
 ) -> Result<Applied, LoadError> {
-    if reply.profile.as_ref() != Some(expected) {
-        return Err(LoadError::Mismatch);
-    }
-    let want = ProfileHash::from_hex(&expected.hash).map_err(|_| LoadError::RefHash)?;
-    if reply.content.len() > MAX_PROFILE_JSON_BYTES {
-        return Err(LoadError::TooLarge);
-    }
-    let profile = Profile::from_stored_json(&reply.content).map_err(|_| {
-        if tool_entry_refused(&reply.content) {
-            LoadError::ToolEntry
-        } else {
-            LoadError::Malformed
-        }
-    })?;
-    if profile.canonical_json() != reply.content {
-        return Err(LoadError::NotCanonical);
-    }
-    if profile.hash() != want {
-        return Err(LoadError::HashMismatch);
-    }
-    profile.validate().map_err(LoadError::Invalid)?;
-    let items = effective_items(&profile, &reply.catalog)?;
+    let profile = &pulled.profile;
+    let items = effective_items(profile, &pulled.snapshot);
     let has_tools =
         !profile.tools.is_empty() || items.iter().any(|item| item.kind() == CatalogKind::Tool);
     floor::check_tools_stamp(has_tools, tools_granted).map_err(|_| {
@@ -690,17 +731,184 @@ pub fn load_stamped(
         );
         LoadError::ModelDenied
     })?;
-    apply_effective(&profile, &items, default, ceilings, job_prompt).map_err(LoadError::Apply)
+    apply_effective(profile, &items, default, ceilings, job_prompt).map_err(LoadError::Apply)
+}
+
+struct Reply<'a>(&'a GetProfileBlobReply);
+
+impl ProfileSource for Reply<'_> {
+    type Body = Cursor<Vec<u8>>;
+
+    fn fetch(&self) -> impl Future<Output = Result<Fetched<Self::Body>, SourceError>> + Send {
+        std::future::ready(fetched(self.0.clone()))
+    }
+}
+
+fn settle<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(out) => Some(out),
+        Poll::Pending => None,
+    }
+}
+
+/// Verifies a blob `reply` the caller already holds against the Job's `expected` reference
+/// with the core [`pull`], then lays it over `default` with [`apply_pulled`].
+///
+/// The pull refuses a malformed pin hash, a blob over the cap, bytes that are not the
+/// canonical JSON of a Profile or that hash to another value, a reply that names another
+/// Profile than `expected`, a Profile the shared validator or the strict path guard refuses,
+/// and a legacy snapshot that fails its caps, ids or digests. [`LoadError::from_pull`] keeps
+/// the reason fleetd reported before the pull moved to the core.
+///
+/// # Errors
+///
+/// Returns the [`LoadError`] of the first check that fails.
+pub fn load_stamped(
+    expected: &ProfileRef,
+    reply: &GetProfileBlobReply,
+    default: &Bundle,
+    ceilings: &BoxCeilings,
+    allowlist: Option<&ModelAllowlist>,
+    tools_granted: bool,
+    job_prompt: &str,
+) -> Result<Applied, LoadError> {
+    let pin = job_pin(expected);
+    let pulled = settle(pull(&Reply(reply), Some(&pin), SnapshotPolicy::Verify))
+        .ok_or(LoadError::Fetch)?
+        .map_err(|err| LoadError::from_pull(err, &reply.content))?;
+    apply_pulled(
+        &pulled,
+        default,
+        ceilings,
+        allowlist,
+        tools_granted,
+        job_prompt,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
+    use fleet_core::profile::pull::{
+        MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, verify_snapshot,
+    };
     use fleet_core::{ContextFile, Selection, Skill};
-    use fleet_proto::{MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, catalog_kind_from_wire, v1};
+    use fleet_proto::v1;
 
     use super::*;
+
+    fn validated_catalog(wire: &[v1::CatalogItem]) -> Result<Vec<CatalogEntry>, LoadError> {
+        let reply = GetProfileBlobReply {
+            profile: Some(ProfileRef::default()),
+            content: Vec::new(),
+            catalog: wire.to_vec(),
+        };
+        let snapshot = fetched(reply)
+            .map_err(|err| LoadError::from_pull(err.into(), &[]))?
+            .snapshot;
+        verify_snapshot(&snapshot).map_err(|err| LoadError::from_pull(err, &[]))
+    }
+
+    macro_rules! maps {
+        ($($name:ident: $err:expr, $content:expr => $want:expr;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    assert_eq!(LoadError::from_pull($err, $content), $want);
+                }
+            )*
+        };
+    }
+
+    const TOOL_BLOB: &[u8] = br#"{"tools":[{"name":"emacs","version":"1"}]}"#;
+
+    maps! {
+        pull_not_found_is_fetch: PullError::NotFound, b"" => LoadError::Fetch;
+        pull_permission_denied_is_fetch: PullError::PermissionDenied, b"" => LoadError::Fetch;
+        pull_unavailable_is_fetch: PullError::Unavailable, b"" => LoadError::Fetch;
+        pull_read_is_fetch: PullError::Read, b"" => LoadError::Fetch;
+        pull_too_large_is_too_large: PullError::TooLarge, b"" => LoadError::TooLarge;
+        pull_ref_hash_is_ref_hash: PullError::RefHash, b"" => LoadError::RefHash;
+        pull_malformed_tool_entry_is_tool_entry:
+            PullError::Malformed, TOOL_BLOB => LoadError::ToolEntry;
+        pull_malformed_is_malformed: PullError::Malformed, b"not json" => LoadError::Malformed;
+        pull_not_canonical_is_not_canonical:
+            PullError::NotCanonical, b"" => LoadError::NotCanonical;
+        pull_hash_mismatch_is_hash_mismatch:
+            PullError::HashMismatch, b"" => LoadError::HashMismatch;
+        pull_pin_mismatch_is_mismatch: PullError::PinMismatch, b"" => LoadError::Mismatch;
+        pull_invalid_keeps_its_cause: PullError::Invalid(ProfileInvalid::MaxTurns), b""
+            => LoadError::Invalid(ProfileInvalid::MaxTurns);
+        pull_case_collision_is_apply_collision:
+            PullError::Path(LocalPathRefusal::CaseCollision), b""
+            => LoadError::Apply(ApplyError::Collision);
+        pull_normalization_collision_is_apply_collision:
+            PullError::Path(LocalPathRefusal::NormalizationCollision), b""
+            => LoadError::Apply(ApplyError::Collision);
+        pull_duplicate_path_is_invalid_duplicate:
+            PullError::Path(LocalPathRefusal::Duplicate), b""
+            => LoadError::Invalid(ProfileInvalid::Duplicate);
+        pull_credential_path_is_invalid_credential_path:
+            PullError::Path(LocalPathRefusal::Credential), b""
+            => LoadError::Invalid(ProfileInvalid::CredentialPath);
+        pull_leading_dot_path_is_invalid_path:
+            PullError::Path(LocalPathRefusal::LeadingDot), b""
+            => LoadError::Invalid(ProfileInvalid::Path);
+        pull_catalog_too_large_is_catalog_too_large:
+            PullError::CatalogTooLarge, b"" => LoadError::CatalogTooLarge;
+        pull_catalog_duplicate_is_catalog_duplicate:
+            PullError::CatalogDuplicate, b"" => LoadError::CatalogDuplicate;
+        pull_catalog_digest_is_catalog_digest:
+            PullError::CatalogDigest, b"" => LoadError::CatalogDigest;
+        pull_catalog_name_is_catalog_name: PullError::CatalogName, b"" => LoadError::CatalogName;
+        pull_catalog_body_is_catalog_body: PullError::CatalogBody, b"" => LoadError::CatalogBody;
+        pull_catalog_is_catalog: PullError::Catalog, b"" => LoadError::Catalog;
+        pull_snapshot_not_allowed_is_catalog:
+            PullError::SnapshotNotAllowed, b"" => LoadError::Catalog;
+    }
+
+    #[test]
+    fn grpc_codes_map_to_source_errors() {
+        for (code, want) in [
+            (Code::NotFound, SourceError::NotFound),
+            (Code::PermissionDenied, SourceError::PermissionDenied),
+            (Code::Unavailable, SourceError::Unavailable),
+            (Code::Unimplemented, SourceError::Unavailable),
+        ] {
+            assert_eq!(source_error(&Status::new(code, "x")), want, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_context_path_with_a_leading_dot_is_refused_at_the_pull() {
+        let profile = Profile {
+            context_files: vec![file(".github/x.md", "x")],
+            ..Profile::default()
+        };
+        let (reference, reply) = blob(&profile);
+        assert_eq!(
+            loaded(&reference, &reply),
+            Err(LoadError::Invalid(ProfileInvalid::Path))
+        );
+    }
+
+    #[test]
+    fn a_windows_device_name_only_the_strict_guard_refuses_fails_the_load() {
+        let profile = Profile {
+            context_files: vec![file("notes/CON.md", "x")],
+            ..Profile::default()
+        };
+        let (reference, reply) = blob(&profile);
+        assert_eq!(
+            loaded(&reference, &reply),
+            Err(LoadError::Invalid(ProfileInvalid::Path))
+        );
+    }
 
     fn stamped(
         reference: &ProfileRef,
@@ -1084,12 +1292,12 @@ mod tests {
     fn the_model_check_runs_before_the_overlay_is_built() {
         let profile = Profile {
             model: Some("claude-haiku-4-5".to_owned()),
-            context_files: vec![file("A.md", "x"), file("a.md", "y")],
             ..Profile::default()
         };
-        let (reference, reply) = blob(&profile);
+        let (reference, mut reply) = blob(&profile);
+        reply.catalog = vec![wire(SKILL, "a", "fetch", "x", true)];
         let open = loaded_with(&reference, &reply, None);
-        assert_eq!(open, Err(LoadError::Apply(ApplyError::Collision)));
+        assert_eq!(open, Err(LoadError::Apply(ApplyError::DefaultPath)));
         let list = allow(&["claude-opus-4-1"]);
         let shut = loaded_with(&reference, &reply, Some(&list));
         assert_eq!(shut, Err(LoadError::ModelDenied));
@@ -1158,7 +1366,7 @@ mod tests {
         }
         let mut bare = reply;
         bare.profile = None;
-        assert_eq!(loaded(&reference, &bare), Err(LoadError::Mismatch));
+        assert_eq!(loaded(&reference, &bare), Err(LoadError::Fetch));
     }
 
     #[test]
