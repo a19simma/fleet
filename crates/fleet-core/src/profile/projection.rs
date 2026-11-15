@@ -1,0 +1,941 @@
+//! Projection between a Claude Code config directory and a Profile (ADR-0076, ADR-0079).
+//!
+//! [`capture`] reads a [`TargetSnapshot`] into a Profile and a report of dropped items.
+//! [`apply_plan`] turns a Profile into owned file writes and one keyed `settings.json` merge.
+//! Both work on paths and bytes only; the caller reads and writes the file system.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::layer::Composed;
+use crate::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
+use crate::profile::{Attribution, ContextFile, Profile, Settings, Skill, Subagent, SubagentError};
+use crate::redact::Redactor;
+use crate::text::{Cap, sanitise_text};
+use crate::validate::{MAX_PATH_BYTES, ProfileInvalid};
+
+/// The instruction file at the Target root.
+pub const CLAUDE_MD: &str = "CLAUDE.md";
+/// The directory that holds Profile context files.
+pub const CTX_DIR: &str = "fleet-ctx";
+/// The directory that holds skill directories.
+pub const SKILLS_DIR: &str = "skills";
+/// The directory that holds subagent files.
+pub const AGENTS_DIR: &str = "agents";
+/// The line that opens the managed block in `CLAUDE.md`.
+pub const BLOCK_BEGIN: &str = "<!-- fleet-profile:begin -->";
+/// The line that closes the managed block in `CLAUDE.md`.
+pub const BLOCK_END: &str = "<!-- fleet-profile:end -->";
+
+const AGENT_SUFFIX: &str = ".md";
+const CTX_IMPORT: &str = "@fleet-ctx/";
+
+/// The Target an apply plan is built for (ADR-0079).
+///
+/// fleetd's per-Job `JobBundle` kind is not built here; fleetd keeps its own bundle code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TargetKind {
+    /// The Claude Code user config directory, applied by `fleet profile use`.
+    User,
+}
+
+/// The files and settings of a Target, read by the caller.
+///
+/// `files` maps a `/`-separated path relative to the Target root to its bytes. Only paths the
+/// Projection owns are read: `CLAUDE.md`, `skills/`, `agents/` and `fleet-ctx/`. `settings`
+/// is the parsed `settings.json`, absent when the file is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetSnapshot {
+    /// Target-relative path to file bytes.
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// The parsed `settings.json`.
+    pub settings: Option<Value>,
+}
+
+/// Whether `allow` rules and `@` imports outside the Target apply (ADR-0077).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// `--trust` was given.
+    Trusted,
+    /// `--trust` was not given: `deny` applies, `allow` is withheld.
+    Untrusted,
+}
+
+/// Why capture dropped an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DropReason {
+    /// The `hooks` settings key.
+    Hooks,
+    /// The `mcpServers` settings key.
+    McpServers,
+    /// The `env` settings key.
+    Env,
+    /// The `apiKeyHelper` settings key.
+    ApiKeyHelper,
+    /// A settings or permissions key outside the allowlist.
+    UnknownKey,
+    /// An allowlisted settings value has the wrong JSON type.
+    SettingsShape,
+    /// A context or skill file path is refused by the path guard.
+    Path(LocalPathRefusal),
+    /// A skill directory name is refused by the path guard.
+    SkillName(LocalPathRefusal),
+    /// A file sits directly in `skills/` outside a skill directory.
+    NotInSkill,
+    /// A subagent name breaks the catalog name rule `[a-z0-9_-]`.
+    SubagentName,
+    /// A subagent body is empty or too large.
+    SubagentBody,
+    /// A file in `agents/` is not `agents/<name>.md`.
+    NotSubagentFile,
+    /// A file is not UTF-8 text.
+    Binary,
+}
+
+impl DropReason {
+    /// The fixed message for this reason.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Hooks => "hooks are never captured",
+            Self::McpServers => "MCP servers are never captured",
+            Self::Env => "env is never captured",
+            Self::ApiKeyHelper => "the API key helper is never captured",
+            Self::UnknownKey => "the settings key is not part of a profile",
+            Self::SettingsShape => "the settings value has the wrong type",
+            Self::Path(refusal) | Self::SkillName(refusal) => refusal.message(),
+            Self::NotInSkill => "the file is not inside a skill directory",
+            Self::SubagentName => "the subagent name is not allowed",
+            Self::SubagentBody => "the subagent file is empty or too large",
+            Self::NotSubagentFile => "the file is not a subagent file",
+            Self::Binary => "the file is not UTF-8 text",
+        }
+    }
+}
+
+/// One item capture left out, with a sanitised name and the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    /// The path or settings key, sanitised to one line of at most [`MAX_PATH_BYTES`] bytes.
+    pub item: String,
+    /// Why it was dropped.
+    pub reason: DropReason,
+}
+
+/// A captured Profile and the items left out of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Captured {
+    /// The Profile, validated.
+    pub profile: Profile,
+    /// The dropped items, in Target order with settings keys last.
+    pub dropped: Vec<Dropped>,
+}
+
+/// Why capture was refused. Messages never echo Target content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaptureError {
+    /// `settings.json` is not a JSON object.
+    SettingsShape,
+    /// `CLAUDE.md` holds a marker line outside one well-formed managed block.
+    ManagedBlock,
+    /// Two captured paths would land on one file.
+    Path(LocalPathRefusal),
+    /// The captured Profile fails [`Profile::validate`].
+    Invalid(ProfileInvalid),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SettingsShape => f.write_str("settings.json is not a JSON object"),
+            Self::ManagedBlock => f.write_str("CLAUDE.md holds a malformed managed block"),
+            Self::Path(refusal) => write!(f, "capture refused: {refusal}"),
+            Self::Invalid(err) => write!(f, "capture refused: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+/// Why an apply plan was refused. Messages never echo Profile or Target content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanError {
+    /// A Profile-supplied path, name or composed path is refused by the path guard.
+    Path(LocalPathRefusal),
+    /// The Profile `claude_md` or the Composed text holds a managed-block marker line.
+    MarkerInText,
+    /// The Target `CLAUDE.md` holds a malformed managed block.
+    ManagedBlock,
+    /// The Profile `claude_md` imports a file outside the Target without [`Trust::Trusted`].
+    ImportNeedsTrust,
+    /// `settings.json` or its `permissions` lists have the wrong JSON type.
+    SettingsShape,
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(refusal) => write!(f, "apply refused: {refusal}"),
+            Self::MarkerInText => f.write_str("apply refused: profile text holds a marker line"),
+            Self::ManagedBlock => f.write_str("apply refused: CLAUDE.md holds a malformed block"),
+            Self::ImportNeedsTrust => {
+                f.write_str("apply refused: an import outside the target needs --trust")
+            }
+            Self::SettingsShape => f.write_str("apply refused: settings.json has the wrong shape"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// How a Target owns `CLAUDE.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaudeMdOwnership {
+    /// The whole file is owned.
+    Whole,
+    /// Only the managed block is owned.
+    Block,
+}
+
+/// The units an applied Profile owns in a Target; the caller keeps it in the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owned {
+    /// Owned whole files other than `CLAUDE.md`.
+    pub files: BTreeSet<String>,
+    /// Owned skill directories, as `skills/<name>`.
+    pub skill_dirs: BTreeSet<String>,
+    /// How `CLAUDE.md` is owned, if at all.
+    pub claude_md: Option<ClaudeMdOwnership>,
+    /// Whether the `model` settings key is owned.
+    pub model: bool,
+    /// Whether the `attribution` settings key is owned.
+    pub attribution: bool,
+    /// Owned `permissions.allow` entries.
+    pub allow: Vec<String>,
+    /// Owned `permissions.deny` entries.
+    pub deny: Vec<String>,
+}
+
+/// What the Target held at a unit before the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prior {
+    /// Nothing.
+    Absent,
+    /// A unit the previous apply owns.
+    Owned,
+    /// An unowned unit with the same bytes; the plan adopts it.
+    Identical,
+    /// An unowned file with other bytes; the caller refuses unless the Baseline holds it.
+    Conflict,
+    /// An unowned skill directory with other content; the plan overwrites it and the caller
+    /// captures the Baseline first (ADR-0076).
+    BaselineFirst,
+    /// An unowned `CLAUDE.md` in which only the managed block changes.
+    BlockEdit,
+}
+
+/// One file the plan writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileWrite {
+    /// Target-relative path.
+    pub path: String,
+    /// File bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// One owned unit the plan writes: a file, or a skill directory replaced whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitWrite {
+    /// The file path, or `skills/<name>` for a skill directory.
+    pub unit: String,
+    /// The files of the unit; one entry for a file unit.
+    pub files: Vec<FileWrite>,
+    /// What the Target held at the unit.
+    pub prior: Prior,
+}
+
+/// The apply plan for one Profile and one Target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Units to write, `CLAUDE.md` first, then skills, subagents and context files.
+    pub writes: Vec<UnitWrite>,
+    /// Previously owned units the Profile no longer holds; files and skill directories.
+    pub removes: Vec<String>,
+    /// The merged `settings.json`, absent when it does not change.
+    pub settings: Option<Value>,
+    /// The units owned after the plan applies.
+    pub owned: Owned,
+    /// `allow` rules held back for lack of [`Trust::Trusted`].
+    pub withheld_allow: Vec<String>,
+}
+
+impl Plan {
+    /// The snapshot the Target holds after this plan applies to `target`.
+    ///
+    /// Every removed or written unit first clears each Target path the path guard folds onto it.
+    #[must_use]
+    pub fn apply_to(&self, target: &TargetSnapshot) -> TargetSnapshot {
+        let mut files = target.files.clone();
+        for unit in self
+            .removes
+            .iter()
+            .chain(self.writes.iter().map(|w| &w.unit))
+        {
+            files.retain(|path, _| !within(path, unit));
+        }
+        for write in &self.writes {
+            for file in &write.files {
+                files.insert(file.path.clone(), file.bytes.clone());
+            }
+        }
+        TargetSnapshot {
+            files,
+            settings: self.settings.clone().or_else(|| target.settings.clone()),
+        }
+    }
+}
+
+/// Everything [`apply_plan`] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanInput<'a> {
+    /// The Target kind.
+    pub kind: TargetKind,
+    /// The verified Profile.
+    pub profile: &'a Profile,
+    /// The Target as it is now.
+    pub target: &'a TargetSnapshot,
+    /// The units the previous apply owns, from the manifest.
+    pub owned: &'a Owned,
+    /// The trust gate.
+    pub trust: Trust,
+    /// Composed instructions from [`crate::layer::compose`]; when given, their text is the
+    /// managed block and `CLAUDE.md` holds nothing else.
+    pub composed: Option<&'a Composed>,
+}
+
+/// Reads a Target snapshot into a Profile.
+///
+/// Reads `CLAUDE.md` outside the managed block, `skills/<name>/<path>`, `agents/<name>.md`,
+/// `fleet-ctx/<path>` and the `model`, `attribution` and `permissions.allow`/`deny` settings.
+/// Every other settings key, every refused path or name and every non-UTF-8 file is dropped and
+/// reported. Capture never emits `tools` and never reads a layer.
+///
+/// # Errors
+///
+/// Returns [`CaptureError`] when `settings.json` is not an object, the managed block is
+/// malformed, two captured paths collide, or the Profile fails [`Profile::validate`].
+pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, CaptureError> {
+    let TargetKind::User = kind;
+    let mut profile = Profile::default();
+    let mut dropped = Vec::new();
+    let mut skills: BTreeMap<String, Vec<ContextFile>> = BTreeMap::new();
+    for (path, bytes) in &snapshot.files {
+        let Some(area) = Area::of(path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            dropped.push(drop_item(path, DropReason::Binary));
+            continue;
+        };
+        match area {
+            Area::ClaudeMd => {
+                let split = split_block(text).ok_or(CaptureError::ManagedBlock)?;
+                let outside = format!("{}{}", split.before, split.after);
+                if !outside.is_empty() {
+                    profile.claude_md = Some(outside);
+                }
+            }
+            Area::Context(rest) => match LocalPath::new(rest) {
+                Ok(_) => profile.context_files.push(ContextFile {
+                    path: rest.to_owned(),
+                    text: text.to_owned(),
+                }),
+                Err(refusal) => dropped.push(drop_item(path, DropReason::Path(refusal))),
+            },
+            Area::Skill(rest) => match capture_skill_file(rest) {
+                Ok((name, file)) => skills
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(ContextFile {
+                        path: file.to_owned(),
+                        text: text.to_owned(),
+                    }),
+                Err(reason) => dropped.push(drop_item(path, reason)),
+            },
+            Area::Agent(rest) => match capture_subagent(rest, text) {
+                Ok(subagent) => profile.subagents.push(subagent),
+                Err(reason) => dropped.push(drop_item(path, reason)),
+            },
+        }
+    }
+    profile.skills = skills
+        .into_iter()
+        .map(|(name, files)| Skill { name, files })
+        .collect();
+    if let Some(settings) = &snapshot.settings {
+        capture_settings(settings, &mut profile, &mut dropped)?;
+    }
+    check_collisions(&profile_paths(&profile).map_err(CaptureError::Path)?)
+        .map_err(CaptureError::Path)?;
+    profile.validate().map_err(CaptureError::Invalid)?;
+    Ok(Captured { profile, dropped })
+}
+
+/// Builds the apply plan of a Profile for a Target.
+///
+/// Every Profile-supplied path segment and every composed Target path passes
+/// [`LocalPath::new`] or [`SkillName::new`], then [`check_collisions`] runs over the full set.
+/// Every manifest path in [`PlanInput::owned`] passes [`LocalPath::new`] too. Target files are
+/// matched to Profile units with the path guard's case and NFC fold.
+///
+/// Without [`Trust::Trusted`], an `@<path>` token anywhere in the Profile `CLAUDE.md`, the
+/// Composed text or a context file refuses the plan when the path starts with `~` or fails
+/// [`LocalPath::new`]. A token starts at `@` after the line start, whitespace or punctuation
+/// other than `.`, `_`, `%`, `+` and `-`; code spans and fences are scanned too.
+/// Permission entries are owned per entry: the user's entries stay, `deny` always applies and
+/// `allow` applies only with [`Trust::Trusted`]. `tools` and the batch-only fields are never
+/// written.
+///
+/// # Errors
+///
+/// Returns [`PlanError`] for a refused path, a marker line in Profile or Composed text, a
+/// malformed managed block in the Target, an outside import without trust, or a
+/// `settings.json` of the wrong shape.
+pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
+    let TargetKind::User = input.kind;
+    let profile = input.profile;
+    check_collisions(&profile_paths(profile).map_err(PlanError::Path)?).map_err(PlanError::Path)?;
+    for path in input.owned.files.iter().chain(&input.owned.skill_dirs) {
+        LocalPath::new(path).map_err(PlanError::Path)?;
+    }
+    let claude_md = profile.claude_md.as_deref().filter(|t| !t.is_empty());
+    let composed = input.composed.map(|c| c.claude_md.as_str());
+    if claude_md.into_iter().chain(composed).any(has_marker) {
+        return Err(PlanError::MarkerInText);
+    }
+    let mut imported = claude_md
+        .into_iter()
+        .chain(composed)
+        .chain(profile.context_files.iter().map(|c| c.text.as_str()));
+    if input.trust == Trust::Untrusted && imported.any(imports_outside) {
+        return Err(PlanError::ImportNeedsTrust);
+    }
+    let mut owned = Owned::default();
+    let mut writes = Vec::new();
+    if let Some(write) = plan_claude_md(input, claude_md, &mut owned)? {
+        writes.push(write);
+    }
+    for skill in &profile.skills {
+        let unit = format!("{SKILLS_DIR}/{}", skill.name);
+        let files: Vec<FileWrite> = skill
+            .files
+            .iter()
+            .map(|f| FileWrite {
+                path: format!("{unit}/{}", f.path),
+                bytes: f.text.as_bytes().to_vec(),
+            })
+            .collect();
+        let prior = skill_prior(input, &unit, &files);
+        owned.skill_dirs.insert(unit.clone());
+        writes.push(UnitWrite { unit, files, prior });
+    }
+    let agents = profile
+        .subagents
+        .iter()
+        .map(|s| (agent_path(s.name()), s.body()));
+    let contexts = profile
+        .context_files
+        .iter()
+        .map(|c| (format!("{CTX_DIR}/{}", c.path), c.text.as_str()));
+    for (path, text) in agents.chain(contexts) {
+        let prior = file_prior(input, &path, text.as_bytes());
+        owned.files.insert(path.clone());
+        writes.push(UnitWrite {
+            unit: path.clone(),
+            files: vec![FileWrite {
+                path,
+                bytes: text.as_bytes().to_vec(),
+            }],
+            prior,
+        });
+    }
+    let mut removes: Vec<String> = input
+        .owned
+        .files
+        .difference(&owned.files)
+        .chain(input.owned.skill_dirs.difference(&owned.skill_dirs))
+        .filter(|old| {
+            !owned
+                .files
+                .iter()
+                .chain(&owned.skill_dirs)
+                .any(|new| same_path(old, new))
+        })
+        .cloned()
+        .collect();
+    if input.owned.claude_md == Some(ClaudeMdOwnership::Whole) && owned.claude_md.is_none() {
+        removes.push(CLAUDE_MD.to_owned());
+    }
+    let (settings, withheld_allow) = plan_settings(input, &mut owned)?;
+    Ok(Plan {
+        writes,
+        removes,
+        settings,
+        owned,
+        withheld_allow,
+    })
+}
+
+enum Area<'a> {
+    ClaudeMd,
+    Context(&'a str),
+    Skill(&'a str),
+    Agent(&'a str),
+}
+
+impl<'a> Area<'a> {
+    fn of(path: &'a str) -> Option<Self> {
+        if path == CLAUDE_MD {
+            return Some(Self::ClaudeMd);
+        }
+        let (head, rest) = path.split_once('/')?;
+        match head {
+            CTX_DIR => Some(Self::Context(rest)),
+            SKILLS_DIR => Some(Self::Skill(rest)),
+            AGENTS_DIR => Some(Self::Agent(rest)),
+            _ => None,
+        }
+    }
+}
+
+fn drop_item(item: &str, reason: DropReason) -> Dropped {
+    Dropped {
+        item: sanitise_name(item),
+        reason,
+    }
+}
+
+fn sanitise_name(item: &str) -> String {
+    sanitise_text(
+        &Redactor::new(Vec::<String>::new()),
+        item,
+        Cap::Bytes(MAX_PATH_BYTES),
+    )
+    .text
+}
+
+fn capture_skill_file(rest: &str) -> Result<(&str, &str), DropReason> {
+    let (name, file) = rest.split_once('/').ok_or(DropReason::NotInSkill)?;
+    SkillName::new(name).map_err(DropReason::SkillName)?;
+    LocalPath::new(file).map_err(DropReason::Path)?;
+    Ok((name, file))
+}
+
+fn capture_subagent(rest: &str, text: &str) -> Result<Subagent, DropReason> {
+    let name = rest
+        .strip_suffix(AGENT_SUFFIX)
+        .filter(|name| !name.contains('/'))
+        .ok_or(DropReason::NotSubagentFile)?;
+    Subagent::new(name, text).map_err(|err| match err {
+        SubagentError::InvalidBody => DropReason::SubagentBody,
+        SubagentError::InvalidName => DropReason::SubagentName,
+    })
+}
+
+fn agent_path(name: &str) -> String {
+    format!("{AGENTS_DIR}/{name}{AGENT_SUFFIX}")
+}
+
+fn capture_settings(
+    settings: &Value,
+    profile: &mut Profile,
+    dropped: &mut Vec<Dropped>,
+) -> Result<(), CaptureError> {
+    let object = settings.as_object().ok_or(CaptureError::SettingsShape)?;
+    for (key, value) in object {
+        match key.as_str() {
+            "model" => match value.as_str() {
+                Some(model) => profile.model = Some(model.to_owned()),
+                None => dropped.push(drop_item(key, DropReason::SettingsShape)),
+            },
+            "attribution" => match serde_json::from_value::<Attribution>(value.clone()) {
+                Ok(attribution) => {
+                    profile.settings = Some(Settings {
+                        attribution: Some(attribution),
+                        ..Settings::default()
+                    });
+                }
+                Err(_) => dropped.push(drop_item(key, DropReason::SettingsShape)),
+            },
+            "permissions" => capture_permissions(value, profile, dropped),
+            "hooks" => dropped.push(drop_item(key, DropReason::Hooks)),
+            "mcpServers" => dropped.push(drop_item(key, DropReason::McpServers)),
+            "env" => dropped.push(drop_item(key, DropReason::Env)),
+            "apiKeyHelper" => dropped.push(drop_item(key, DropReason::ApiKeyHelper)),
+            _ => dropped.push(drop_item(key, DropReason::UnknownKey)),
+        }
+    }
+    Ok(())
+}
+
+fn capture_permissions(value: &Value, profile: &mut Profile, dropped: &mut Vec<Dropped>) {
+    let Some(object) = value.as_object() else {
+        dropped.push(drop_item("permissions", DropReason::SettingsShape));
+        return;
+    };
+    for (key, value) in object {
+        let item = format!("permissions.{key}");
+        let target = match key.as_str() {
+            "allow" => &mut profile.allow,
+            "deny" => &mut profile.deny,
+            _ => {
+                dropped.push(drop_item(&item, DropReason::UnknownKey));
+                continue;
+            }
+        };
+        match string_list(value) {
+            Some(rules) => *target = rules,
+            None => dropped.push(drop_item(&item, DropReason::SettingsShape)),
+        }
+    }
+}
+
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn profile_paths(profile: &Profile) -> Result<Vec<LocalPath>, LocalPathRefusal> {
+    let mut paths = vec![LocalPath::new(CLAUDE_MD)?];
+    for context in &profile.context_files {
+        LocalPath::new(&context.path)?;
+        paths.push(LocalPath::new(&format!("{CTX_DIR}/{}", context.path))?);
+    }
+    for skill in &profile.skills {
+        SkillName::new(&skill.name)?;
+        for file in &skill.files {
+            LocalPath::new(&file.path)?;
+            paths.push(LocalPath::new(&format!(
+                "{SKILLS_DIR}/{}/{}",
+                skill.name, file.path
+            ))?);
+        }
+    }
+    for subagent in &profile.subagents {
+        paths.push(LocalPath::new(&agent_path(subagent.name()))?);
+    }
+    Ok(paths)
+}
+
+fn is_marker(line: &str) -> bool {
+    let line = line.trim();
+    line == BLOCK_BEGIN || line == BLOCK_END
+}
+
+fn has_marker(text: &str) -> bool {
+    text.lines().any(is_marker)
+}
+
+fn imports_outside(text: &str) -> bool {
+    text.char_indices()
+        .filter(|&(at, c)| c == '@' && opens_import(text.get(..at).and_then(|h| h.chars().last())))
+        .filter_map(|(at, _)| text.get(at + 1..)?.split(char::is_whitespace).next())
+        .any(|path| !path.is_empty() && (path.starts_with('~') || LocalPath::new(path).is_err()))
+}
+
+fn opens_import(before: Option<char>) -> bool {
+    before.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '_' | '%' | '+' | '-'))
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (LocalPath::new(a), LocalPath::new(b)) {
+        (Ok(a), Ok(b)) => check_collisions(&[a, b]).is_err(),
+        _ => false,
+    }
+}
+
+fn within(path: &str, unit: &str) -> bool {
+    let depth = unit.split('/').count();
+    let head: Vec<&str> = path.split('/').take(depth).collect();
+    head.len() == depth && same_path(&head.join("/"), unit)
+}
+
+struct Split<'a> {
+    before: &'a str,
+    after: &'a str,
+}
+
+fn split_block(text: &str) -> Option<Split<'_>> {
+    let mut offset = 0;
+    let mut begin = None;
+    let mut end = None;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if !is_marker(line) {
+            continue;
+        }
+        match (line.trim() == BLOCK_BEGIN, begin, end) {
+            (true, None, None) => begin = Some(start),
+            (false, Some(_), None) => end = Some(offset),
+            _ => return None,
+        }
+    }
+    match (begin, end) {
+        (None, None) => Some(Split {
+            before: text,
+            after: "",
+        }),
+        (Some(begin), Some(end)) => {
+            let head = text.get(..begin)?;
+            let before = head.strip_suffix('\n').unwrap_or(head);
+            Some(Split {
+                before,
+                after: text.get(end..)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn render(prefix: &str, block: Option<&str>, after: &str) -> String {
+    let mut out = prefix.to_owned();
+    if let Some(body) = block {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(BLOCK_BEGIN);
+        out.push('\n');
+        out.push_str(body);
+        if !body.is_empty() && !body.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(BLOCK_END);
+        out.push('\n');
+    }
+    out.push_str(after);
+    out
+}
+
+fn plan_claude_md(
+    input: &PlanInput<'_>,
+    claude_md: Option<&str>,
+    owned: &mut Owned,
+) -> Result<Option<UnitWrite>, PlanError> {
+    let mut imports = String::new();
+    for context in &input.profile.context_files {
+        imports.push_str(CTX_IMPORT);
+        imports.push_str(&context.path);
+        imports.push('\n');
+    }
+    let block = input
+        .composed
+        .map(|c| c.claude_md.clone())
+        .or_else(|| (!imports.is_empty()).then_some(imports));
+    let current = input.target.files.get(CLAUDE_MD);
+    let was = input.owned.claude_md;
+    let (text, ownership) = if let Some(body) = input.composed.map(|_| block.as_deref()) {
+        (render("", body, ""), ClaudeMdOwnership::Whole)
+    } else if let Some(prefix) = claude_md {
+        (
+            render(prefix, block.as_deref(), ""),
+            ClaudeMdOwnership::Whole,
+        )
+    } else {
+        let base = match (was, current) {
+            (Some(ClaudeMdOwnership::Whole), _) | (_, None) => String::new(),
+            (_, Some(bytes)) => {
+                let text = std::str::from_utf8(bytes).map_err(|_| PlanError::ManagedBlock)?;
+                let split = split_block(text).ok_or(PlanError::ManagedBlock)?;
+                format!("{}{}", split.before, split.after)
+            }
+        };
+        if block.is_none() {
+            if was == Some(ClaudeMdOwnership::Block) && current.is_some() {
+                return Ok(Some(claude_write(base, Prior::BlockEdit)));
+            }
+            return Ok(None);
+        }
+        (
+            render(&base, block.as_deref(), ""),
+            ClaudeMdOwnership::Block,
+        )
+    };
+    owned.claude_md = Some(ownership);
+    let prior = match (ownership, was, current) {
+        (_, _, None) => Prior::Absent,
+        (_, Some(_), Some(_)) => Prior::Owned,
+        (ClaudeMdOwnership::Block, None, Some(_)) => Prior::BlockEdit,
+        (ClaudeMdOwnership::Whole, None, Some(bytes)) if bytes == text.as_bytes() => {
+            Prior::Identical
+        }
+        (ClaudeMdOwnership::Whole, None, Some(_)) => Prior::Conflict,
+    };
+    Ok(Some(claude_write(text, prior)))
+}
+
+fn claude_write(text: String, prior: Prior) -> UnitWrite {
+    UnitWrite {
+        unit: CLAUDE_MD.to_owned(),
+        files: vec![FileWrite {
+            path: CLAUDE_MD.to_owned(),
+            bytes: text.into_bytes(),
+        }],
+        prior,
+    }
+}
+
+fn file_prior(input: &PlanInput<'_>, path: &str, bytes: &[u8]) -> Prior {
+    let current: Vec<&[u8]> = input
+        .target
+        .files
+        .iter()
+        .filter(|(p, _)| same_path(p, path))
+        .map(|(_, b)| b.as_slice())
+        .collect();
+    if current.is_empty() {
+        Prior::Absent
+    } else if input.owned.files.iter().any(|o| same_path(o, path)) {
+        Prior::Owned
+    } else if current.iter().all(|c| *c == bytes) {
+        Prior::Identical
+    } else {
+        Prior::Conflict
+    }
+}
+
+fn skill_prior(input: &PlanInput<'_>, unit: &str, files: &[FileWrite]) -> Prior {
+    let existing: Vec<(&str, &[u8])> = input
+        .target
+        .files
+        .iter()
+        .filter(|(path, _)| within(path, unit))
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let identical = existing.len() == files.len()
+        && files.iter().all(|f| {
+            existing
+                .iter()
+                .any(|(path, bytes)| same_path(path, &f.path) && *bytes == f.bytes)
+        });
+    if existing.is_empty() {
+        Prior::Absent
+    } else if input.owned.skill_dirs.iter().any(|o| same_path(o, unit)) {
+        Prior::Owned
+    } else if identical {
+        Prior::Identical
+    } else {
+        Prior::BaselineFirst
+    }
+}
+
+fn plan_settings(
+    input: &PlanInput<'_>,
+    owned: &mut Owned,
+) -> Result<(Option<Value>, Vec<String>), PlanError> {
+    let profile = input.profile;
+    let before = input.target.settings.clone();
+    let mut root = match &before {
+        None => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return Err(PlanError::SettingsShape),
+    };
+    let model = profile
+        .model
+        .clone()
+        .or_else(|| profile.settings.as_ref().and_then(|s| s.model.clone()));
+    if let Some(model) = model {
+        root.insert("model".to_owned(), Value::String(model));
+        owned.model = true;
+    } else if input.owned.model {
+        root.remove("model");
+    }
+    let attribution = profile
+        .settings
+        .as_ref()
+        .and_then(|s| s.attribution.as_ref());
+    if let Some(attribution) = attribution {
+        let value = serde_json::to_value(attribution).map_err(|_| PlanError::SettingsShape)?;
+        root.insert("attribution".to_owned(), value);
+        owned.attribution = true;
+    } else if input.owned.attribution {
+        root.remove("attribution");
+    }
+    let permissions = profile
+        .settings
+        .as_ref()
+        .and_then(|s| s.permissions.as_ref());
+    let mut allow: Vec<String> = profile.allow.clone();
+    let mut deny: Vec<String> = profile.deny.clone();
+    if let Some(permissions) = permissions {
+        allow.extend(permissions.allow.iter().cloned());
+        deny.extend(permissions.deny.iter().cloned());
+    }
+    let withheld_allow = if input.trust == Trust::Trusted {
+        Vec::new()
+    } else {
+        std::mem::take(&mut allow)
+    };
+    let mut perms = match root.remove("permissions") {
+        None => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(PlanError::SettingsShape),
+    };
+    owned.allow = merge_rules(&mut perms, "allow", &input.owned.allow, &allow)?;
+    owned.deny = merge_rules(&mut perms, "deny", &input.owned.deny, &deny)?;
+    if !perms.is_empty() {
+        root.insert("permissions".to_owned(), Value::Object(perms));
+    }
+    let after = Value::Object(root);
+    let unchanged = before.as_ref().map_or_else(
+        || after.as_object().is_some_and(Map::is_empty),
+        |b| *b == after,
+    );
+    Ok(((!unchanged).then_some(after), withheld_allow))
+}
+
+fn merge_rules(
+    perms: &mut Map<String, Value>,
+    key: &str,
+    released: &[String],
+    wanted: &[String],
+) -> Result<Vec<String>, PlanError> {
+    let mut rules = match perms.remove(key) {
+        None => Vec::new(),
+        Some(value) => string_list(&value).ok_or(PlanError::SettingsShape)?,
+    };
+    for rule in released {
+        if let Some(index) = rules.iter().position(|r| r == rule) {
+            rules.remove(index);
+        }
+    }
+    let mut owned = Vec::new();
+    for rule in wanted {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+            owned.push(rule.clone());
+        }
+    }
+    if !rules.is_empty() {
+        perms.insert(
+            key.to_owned(),
+            Value::Array(rules.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(owned)
+}
