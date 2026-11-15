@@ -5,8 +5,8 @@
 //! required absolute http or https URLs. The stream heartbeat default is
 //! [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
 //! is built at startup and shared by every handler. Paths of the
-//! fleet-server web router are proxied to `--web-url`. The listener binds `0.0.0.0` so a container port
-//! mapping reaches it.
+//! fleet-server web router are proxied to `--web-url`. The listener binds
+//! `0.0.0.0` so a container port mapping reaches it.
 
 mod config;
 
@@ -128,8 +128,9 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_is_30_s_and_under_the_gateway_idle_cut() {
-        assert_eq!(HEARTBEAT_MS, 30_000);
-        assert!(Duration::from_millis(HEARTBEAT_MS) < Duration::from_secs(300));
+    fn default_heartbeat_is_accepted_and_under_the_gateway_idle_cut() {
+        let heartbeat = Duration::from_millis(HEARTBEAT_MS);
+        assert!(StreamService::new(heartbeat).is_ok());
+        assert!(heartbeat * 10 <= Duration::from_secs(300));
     }
 }

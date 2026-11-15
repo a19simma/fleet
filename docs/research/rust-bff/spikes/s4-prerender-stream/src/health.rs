@@ -17,7 +17,7 @@ use crate::{
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
 };
 
-/// How long `/readyz` waits for the `GetSession` probe.
+/// Per-call deadline of [`Upstream::lazy`]: the `/readyz` probe and every other upstream call.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The shared upstream `fleet.v1` channel and the per-call deadline.
@@ -27,16 +27,19 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub struct Upstream {
     channel: Channel,
-    ready_timeout: Duration,
+    call_timeout: Duration,
     max_pages: usize,
 }
 
 impl Upstream {
-    /// Wrap `channel`, giving the readiness probe and session lookups `ready_timeout`.
-    pub const fn new(channel: Channel, ready_timeout: Duration) -> Self {
+    /// Wrap `channel`, giving every upstream call `call_timeout`.
+    ///
+    /// The readiness probe, session lookups, page reads, account writes and
+    /// the log stream open all use it.
+    pub const fn new(channel: Channel, call_timeout: Duration) -> Self {
         Self {
             channel,
-            ready_timeout,
+            call_timeout,
             max_pages: MAX_PAGES,
         }
     }
@@ -65,7 +68,7 @@ impl Upstream {
     }
 
     pub(crate) const fn call_timeout(&self) -> Duration {
-        self.ready_timeout
+        self.call_timeout
     }
 
     pub(crate) const fn max_pages(&self) -> usize {
@@ -81,7 +84,7 @@ async fn probe(upstream: &Upstream) -> bool {
     let mut client =
         FleetSessionClient::with_interceptor(upstream.channel(), Credentials::Anonymous);
     match tokio::time::timeout(
-        upstream.ready_timeout,
+        upstream.call_timeout,
         client.get_session(GetSessionRequest {}),
     )
     .await

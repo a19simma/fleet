@@ -14,7 +14,9 @@ use s4_prerender_stream::fleet::v1::{
     BoxPageRow, BoxPageState, GetSessionReply, JobPageRow, JobState, ListBoxesPageReply,
     ListJobsPageReply, ListJobsPageRequest,
 };
-use s4_prerender_stream::{StreamService, Upstream, WebProxy};
+use s4_prerender_stream::{
+    JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY, StreamService, Upstream, WebProxy,
+};
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
@@ -282,7 +284,11 @@ async fn jobs_empty_reply_renders_empty_rows() -> TestResult {
 
 #[tokio::test]
 async fn jobs_cap_at_one_hundred_rows() -> TestResult {
-    for (sent, kept, capped) in [(99, 99, false), (100, 100, true), (101, 100, true)] {
+    for (sent, kept, capped) in [
+        (JOBS_CAP - 1, JOBS_CAP - 1, false),
+        (JOBS_CAP, JOBS_CAP, true),
+        (JOBS_CAP + 1, JOBS_CAP, true),
+    ] {
         let fake = signed_in_fake().await?;
         let jobs = (0..sent)
             .map(|i| job(&format!("j{i}"), JobState::Queued))
@@ -375,7 +381,7 @@ async fn archived_filter_takes_zero_or_one_and_is_not_a_filter() -> TestResult {
 
 #[tokio::test]
 async fn text_filters_pass_plain_values_and_skip_empty_ones() -> TestResult {
-    let at_cap = "r".repeat(200);
+    let at_cap = "r".repeat(MAX_FILTER_TEXT);
     for field in ["box", "repo"] {
         let cases = [
             (format!("{field}=org%2Fname"), Some("org/name")),
@@ -438,7 +444,7 @@ fn hostile_values() -> Vec<(&'static str, String)> {
         ("bidi override", "a%E2%80%AEb".to_owned()),
         ("non-ascii", "caf%C3%A9".to_owned()),
         ("invalid utf-8", "a%FFb".to_owned()),
-        ("over cap 201", "a".repeat(201)),
+        ("over cap", "a".repeat(MAX_FILTER_TEXT + 1)),
         ("leading space", "+running".to_owned()),
         ("trailing space", "running+".to_owned()),
         ("whitespace only", "+++".to_owned()),
@@ -524,7 +530,7 @@ fn hostile() -> Vec<Hostile> {
     rows.push(Hostile {
         field: "query",
         name: "over query cap",
-        query: "&".repeat(2049),
+        query: "&".repeat(MAX_JOBS_QUERY + 1),
     });
     rows
 }
@@ -551,7 +557,7 @@ async fn hostile_positive_controls_reach_upstream() -> TestResult {
         "repo=x",
         "since=24h",
         "archived=1",
-        &"&".repeat(2048),
+        &"&".repeat(MAX_JOBS_QUERY),
         "box=a+b",
     ];
     for query in controls {

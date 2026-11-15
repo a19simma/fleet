@@ -2,12 +2,29 @@
 //!
 //! Ports `ui/src/lib/server/proxy.ts` with an allowlist in place of its
 //! "everything not ported" rule. Every fallback path is validated before it is
-//! matched, on the request target hyper already parsed into a [`Uri`]: no
-//! absolute form, path plus query within [`MAX_PROXY_PATH`] bytes, each
-//! segment percent-decoded to visible ASCII without `/`, `\` or `%` and not
-//! `.` or `..`, and no empty segment but the last. The match is exact and
-//! case-sensitive per segment. A refused path is 400 [`BAD_REQUEST`] and
-//! reaches neither the proxy nor the shell.
+//! matched, on the request target hyper already parsed into a [`Uri`]: path
+//! plus query within [`MAX_PROXY_PATH`] bytes, each segment percent-decoded
+//! to visible ASCII without `/`, `\` or `%` and not `.` or `..`, and no empty
+//! segment but the last. The match is exact and case-sensitive per segment.
+//! An HTTP/1 request in absolute form is refused. An HTTP/2 request, which
+//! hyper always gives a scheme and usually an authority, passes when its
+//! scheme is `http` or `https` and its authority is absent or names the
+//! public origin: the host equal ignoring ASCII case, no userinfo, and the
+//! port equal to the origin's, a missing port read as the origin scheme's
+//! default. A refused request is 400 [`BAD_REQUEST`] and reaches neither the
+//! proxy nor the shell.
+//!
+//! A proxied request with `Transfer-Encoding` is 411, one with a
+//! `Content-Length` over [`MAX_PROXY_BODY`] is 413, and a malformed
+//! `Content-Length` is 400, all before any upstream request. A body with no
+//! `Content-Length`, which HTTP/2 allows, is read into memory first: past
+//! [`MAX_PROXY_BODY`] bytes it is 413, and a failed read is 400, both before
+//! any upstream request. The web router
+//! gets [`RESPONSE_HEAD_TIMEOUT`] to send its response head; past it, or when
+//! the connection fails, the reply is 503 [`UPSTREAM_DOWN`]. The body then
+//! streams through with no deadline. HTML replies are `no-store` and gain
+//! `frame-ancestors 'none'` when the router sent no CSP; other replies keep
+//! the router's `Cache-Control`. Every local reply is `no-store`.
 //!
 //! The client's `X-Forwarded-For` is replaced with the peer address, never
 //! appended to, as `proxy.ts` does, so fleet-server with one trusted hop
@@ -16,10 +33,10 @@
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    body::Body,
+    body::{Body, to_bytes},
     extract::{ConnectInfo, Request},
     http::{
-        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
         header::{self, ACCEPT_ENCODING, CONTENT_LENGTH, TRANSFER_ENCODING},
         uri::{Authority, PathAndQuery, Scheme},
     },
@@ -33,6 +50,8 @@ use hyper_util::{
 use percent_encoding::percent_decode_str;
 use url::{Position, Url};
 
+use crate::{NO_STORE, body_cap::is_length_limit};
+
 /// Longest request path plus query, in bytes, the server accepts on a fallback path.
 pub const MAX_PROXY_PATH: usize = 4096;
 
@@ -44,6 +63,9 @@ pub const BAD_REQUEST: &str = "Bad request";
 
 /// Fixed body of the 503 the proxy answers when the web router is unreachable.
 pub const UPSTREAM_DOWN: &str = "Fleet server is unreachable. Try again.";
+
+/// Longest wait for the web router's response head before the proxy answers 503 [`UPSTREAM_DOWN`].
+pub const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -99,11 +121,42 @@ impl std::error::Error for InvalidWebUrl {}
 #[derive(Clone, Debug)]
 pub struct WebProxy {
     inner: Arc<Inner>,
+    head_timeout: Duration,
+}
+
+/// Host and port of the public origin, the one authority an HTTP/2 request may name.
+#[derive(Clone, Debug)]
+pub(crate) struct OriginHost {
+    host: String,
+    port: u16,
+    default_port: u16,
+}
+
+impl OriginHost {
+    fn new(origin: &Url) -> Option<Self> {
+        let default_port = match origin.scheme() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        Some(Self {
+            host: origin.host_str()?.to_ascii_lowercase(),
+            port: origin.port_or_known_default()?,
+            default_port,
+        })
+    }
+
+    fn admits(&self, authority: &Authority) -> bool {
+        !authority.as_str().contains('@')
+            && authority.host().eq_ignore_ascii_case(&self.host)
+            && authority.port_u16().unwrap_or(self.default_port) == self.port
+    }
 }
 
 #[derive(Debug)]
 struct Inner {
     client: Client<HttpConnector, Body>,
+    origin_host: OriginHost,
     authority: Authority,
     forwarded_host: HeaderValue,
     forwarded_proto: HeaderValue,
@@ -124,11 +177,13 @@ impl WebProxy {
     ///
     /// # Errors
     ///
-    /// [`InvalidWebUrl`] when `web` is not `http` or either URL has no host.
+    /// [`InvalidWebUrl`] when `web` is not `http`, `origin` is not `http` or
+    /// `https`, or either URL has no host.
     pub fn new(origin: &Url, web: &Url) -> Result<Self, InvalidWebUrl> {
-        if web.scheme() != "http" || web.host().is_none() || origin.host().is_none() {
+        if web.scheme() != "http" || web.host().is_none() {
             return Err(InvalidWebUrl);
         }
+        let origin_host = OriginHost::new(origin).ok_or(InvalidWebUrl)?;
         let authority = Authority::try_from(&web[Position::BeforeHost..Position::AfterPort])
             .map_err(|_| InvalidWebUrl)?;
         let forwarded_host =
@@ -143,16 +198,29 @@ impl WebProxy {
         Ok(Self {
             inner: Arc::new(Inner {
                 client,
+                origin_host,
                 authority,
                 forwarded_host,
                 forwarded_proto,
                 origin: public,
             }),
+            head_timeout: RESPONSE_HEAD_TIMEOUT,
         })
+    }
+
+    /// Replace [`RESPONSE_HEAD_TIMEOUT`] with `timeout`, a test seam.
+    #[must_use]
+    pub const fn with_head_timeout(mut self, timeout: Duration) -> Self {
+        self.head_timeout = timeout;
+        self
     }
 
     pub(crate) fn origin(&self) -> &HeaderValue {
         &self.inner.origin
+    }
+
+    pub(crate) fn origin_host(&self) -> &OriginHost {
+        &self.inner.origin_host
     }
 
     async fn forward(&self, req: Request) -> Response {
@@ -167,13 +235,21 @@ impl WebProxy {
         if parts.headers.contains_key(TRANSFER_ENCODING) {
             return text(StatusCode::LENGTH_REQUIRED, "Length required");
         }
-        if let Some(length) = parts.headers.get(CONTENT_LENGTH) {
+        let body = if let Some(length) = parts.headers.get(CONTENT_LENGTH) {
             match length.to_str().ok().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) if n <= MAX_PROXY_BODY => {}
+                Some(n) if n <= MAX_PROXY_BODY => Body::new(Limited::new(body, MAX_PROXY_BODY)),
                 Some(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
                 None => return text(StatusCode::BAD_REQUEST, BAD_REQUEST),
             }
-        }
+        } else {
+            match to_bytes(body, MAX_PROXY_BODY).await {
+                Ok(bytes) => Body::from(bytes),
+                Err(err) if is_length_limit(&err) => {
+                    return text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                }
+                Err(_) => return text(StatusCode::BAD_REQUEST, BAD_REQUEST),
+            }
+        };
         let path = parts
             .uri
             .path_and_query()
@@ -200,18 +276,20 @@ impl WebProxy {
             HeaderName::from_static("x-forwarded-proto"),
             self.inner.forwarded_proto.clone(),
         );
-        let mut out = axum::http::Request::new(Body::new(Limited::new(body, MAX_PROXY_BODY)));
+        let mut out = axum::http::Request::new(body);
         *out.method_mut() = parts.method;
         *out.uri_mut() = uri;
         *out.headers_mut() = headers;
-        let Ok(res) = self.inner.client.request(out).await else {
+        let Ok(Ok(res)) =
+            tokio::time::timeout(self.head_timeout, self.inner.client.request(out)).await
+        else {
             return text(StatusCode::SERVICE_UNAVAILABLE, UPSTREAM_DOWN);
         };
         let (mut head, incoming) = res.into_parts();
         head.headers = strip(&head.headers, &[]);
         if is_html(&head.headers) {
             head.headers
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
             if !head.headers.contains_key(header::CONTENT_SECURITY_POLICY) {
                 head.headers.insert(
                     header::CONTENT_SECURITY_POLICY,
@@ -228,7 +306,7 @@ fn text(status: StatusCode, body: &'static str) -> Response {
         status,
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, NO_STORE),
         ],
         body,
     )
@@ -266,8 +344,18 @@ const fn visible(byte: u8) -> bool {
     byte.is_ascii_graphic() && !matches!(byte, b'/' | b'\\' | b'%')
 }
 
-fn classify(uri: &Uri) -> Option<Route> {
-    if uri.scheme().is_some() || uri.authority().is_some() {
+fn target_form_ok(version: Version, uri: &Uri, origin: &OriginHost) -> bool {
+    if version == Version::HTTP_2 {
+        return uri
+            .scheme()
+            .is_none_or(|s| *s == Scheme::HTTP || *s == Scheme::HTTPS)
+            && uri.authority().is_none_or(|a| origin.admits(a));
+    }
+    uri.scheme().is_none() && uri.authority().is_none()
+}
+
+fn classify(version: Version, uri: &Uri, origin: &OriginHost) -> Option<Route> {
+    if !target_form_ok(version, uri, origin) {
         return None;
     }
     let target = uri.path_and_query().map_or("/", PathAndQuery::as_str);
@@ -305,8 +393,8 @@ fn proxied(segments: &[&str]) -> bool {
     }
 }
 
-pub(crate) fn is_valid_target(uri: &Uri) -> bool {
-    classify(uri).is_some()
+pub(crate) fn is_valid_target(req: &Request, origin: &OriginHost) -> bool {
+    classify(req.version(), req.uri(), origin).is_some()
 }
 
 pub(crate) fn bad_request() -> Response {
@@ -315,7 +403,7 @@ pub(crate) fn bad_request() -> Response {
 
 /// Fallback for every path no route claims: validate, then proxy or serve the shell.
 pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
-    match classify(req.uri()) {
+    match classify(req.version(), req.uri(), proxy.origin_host()) {
         None => text(StatusCode::BAD_REQUEST, BAD_REQUEST),
         Some(Route::Proxy) => proxy.forward(req).await,
         Some(Route::Shell) if req.method() == Method::GET || req.method() == Method::HEAD => {
@@ -325,7 +413,7 @@ pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
             StatusCode::METHOD_NOT_ALLOWED,
             [
                 (header::ALLOW, "GET,HEAD"),
-                (header::CACHE_CONTROL, "no-store"),
+                (header::CACHE_CONTROL, NO_STORE),
             ],
         )
             .into_response(),

@@ -86,6 +86,8 @@ pub enum Reply {
     Status(Code),
     /// Wait this long, then answer [`Reply::Empty`]; a shorter tonic deadline drops the handler and the client sees `Cancelled`.
     Slow(Duration),
+    /// Wait this long, then fail with this code and a fixed message.
+    Late(Duration, Code),
 }
 
 impl Reply {
@@ -104,6 +106,10 @@ impl Reply {
             Self::Slow(wait) => {
                 tokio::time::sleep(wait).await;
                 Ok(R::default())
+            }
+            Self::Late(wait, code) => {
+                tokio::time::sleep(wait).await;
+                Err(Status::new(code, SCRIPTED))
             }
         }
     }

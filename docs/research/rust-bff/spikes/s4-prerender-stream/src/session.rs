@@ -84,20 +84,25 @@ pub enum Refusal {
 #[derive(Serialize)]
 struct ErrorBody {
     error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'static str>,
+}
+
+/// `status` with the JSON error body every local refusal shares, `no-store`.
+///
+/// The body is `{"error":error}`, plus `"message":message` when given.
+pub(crate) fn error_json(
+    status: StatusCode,
+    error: &'static str,
+    message: Option<&'static str>,
+) -> Response {
+    no_store((status, Json(ErrorBody { error, message })).into_response())
 }
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         match self {
-            Self::Unauthenticated => no_store(
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(ErrorBody {
-                        error: "unauthenticated",
-                    }),
-                )
-                    .into_response(),
-            ),
+            Self::Unauthenticated => error_json(StatusCode::UNAUTHORIZED, "unauthenticated", None),
             Self::Unavailable => PageError::Unavailable.into_response(),
         }
     }

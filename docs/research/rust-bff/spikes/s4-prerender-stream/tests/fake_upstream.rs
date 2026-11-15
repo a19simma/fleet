@@ -23,6 +23,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const WAIT: Duration = Duration::from_secs(5);
 const NOT_YET: Duration = Duration::from_millis(500);
+const SILENCE: Duration = Duration::from_millis(1500);
 
 async fn channel(fake: &Fake) -> Result<Channel, Box<dyn std::error::Error>> {
     Ok(Channel::from_shared(fake.uri())?.connect().await?)
@@ -143,6 +144,25 @@ async fn deadline_exceeded_is_scripted() -> TestResult {
 #[tokio::test]
 async fn internal_is_scripted() -> TestResult {
     scripted_code(Code::Internal).await
+}
+
+#[tokio::test]
+async fn out_of_range_is_scripted() -> TestResult {
+    scripted_code(Code::OutOfRange).await
+}
+
+#[tokio::test]
+async fn late_reply_fails_with_its_code_only_after_the_wait() -> TestResult {
+    let fake = Fake::start().await?;
+    fake.script(
+        "GetSession",
+        Reply::Late(NOT_YET * 2, Code::FailedPrecondition),
+    )?;
+    let started = Instant::now();
+    let got = get_session(&fake).await?;
+    assert!(started.elapsed() >= NOT_YET);
+    assert_eq!(got.err().map(|s| s.code()), Some(Code::FailedPrecondition));
+    Ok(())
 }
 
 #[tokio::test]
@@ -298,7 +318,7 @@ async fn stream_holds_silence_between_chunks() -> TestResult {
     let fake = Fake::start().await?;
     fake.script_stream(vec![
         Step::Chunk(chunk(0, "a", ShellStatus::Running)),
-        Step::Silence(Duration::from_millis(1500)),
+        Step::Silence(SILENCE),
         Step::Chunk(chunk(1, "b", ShellStatus::Running)),
         Step::End,
     ]);
@@ -308,7 +328,7 @@ async fn stream_holds_silence_between_chunks() -> TestResult {
     let early = timeout(NOT_YET, log.message()).await;
     assert!(early.is_err(), "second chunk waits out the silence");
     assert_eq!(timeout(WAIT, log.message()).await??.map(|c| c.seq), Some(1));
-    assert!(started.elapsed() >= NOT_YET);
+    assert!(started.elapsed() >= SILENCE / 2);
     Ok(())
 }
 
@@ -324,6 +344,8 @@ async fn stream_errors_mid_stream_then_ends() -> TestResult {
     assert!(timeout(WAIT, log.message()).await??.is_some());
     let err = timeout(WAIT, log.message()).await?.err().map(|s| s.code());
     assert_eq!(err, Some(Code::Unavailable));
+    let after = timeout(WAIT, log.message()).await?;
+    assert!(!matches!(after, Ok(Some(_))), "no chunk after the error");
     Ok(())
 }
 

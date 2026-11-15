@@ -4,34 +4,28 @@
 //! Every request on a guarded path is read into memory up to
 //! [`MAX_API_BODY`] bytes before routing. A declared `Content-Length` over
 //! the cap, or a body that grows past it with no length, is 413 before any
-//! handler, session lookup or stream runs. Proxied paths keep
+//! handler, session lookup or stream runs. A body that fails mid-read for
+//! any other reason is 400 `{"error":"bad request"}`. Proxied paths keep
 //! [`crate::MAX_PROXY_BODY`].
 
 use axum::{
-    Json,
     body::{Body, to_bytes},
     extract::Request,
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use http_body_util::LengthLimitError;
-use serde::Serialize;
 
-use crate::session::no_store;
+use crate::session::error_json;
 
 /// Largest request body in bytes on `/api/*` and the stream routes; one byte more is 413.
 pub const MAX_API_BODY: usize = 4096;
 
 const GUARDED: [&str; 3] = ["/api/", "/s4.v1.StreamService/", "/poc.v1.LogService/"];
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
-}
-
 fn reply(status: StatusCode, error: &'static str) -> Response {
-    no_store((status, Json(ErrorBody { error })).into_response())
+    error_json(status, error, None)
 }
 
 fn declared_over(headers: &HeaderMap) -> bool {
@@ -42,7 +36,7 @@ fn declared_over(headers: &HeaderMap) -> bool {
         .is_some_and(|n| n > MAX_API_BODY as u64)
 }
 
-fn is_length_limit(err: &axum::Error) -> bool {
+pub(crate) fn is_length_limit(err: &axum::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = source {
         if err.is::<LengthLimitError>() {

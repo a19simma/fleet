@@ -1,94 +1,30 @@
 //! F15 `GET /api/jobs/{id}/timing`: shell timing breakdown and task selection, against the fake upstream.
 
+#[path = "fake/app.rs"]
+mod app;
 #[expect(dead_code, reason = "this binary uses only part of the shared fake")]
 mod fake;
 
 use std::time::Duration;
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, Request, StatusCode, header},
-};
+use app::{Answer, Error, signed_in_fake};
+use axum::http::StatusCode;
 use fake::{Call, Fake, Reply};
 use s4_prerender_stream::fleet::v1::{
-    GetJobTimingReply, GetJobTimingRequest, GetSessionReply, ShellCommand, TimingSummary,
+    GetJobTimingReply, GetJobTimingRequest, ShellCommand, TimingSummary,
 };
-use s4_prerender_stream::{
-    MAX_TASK_ID, MAX_TIMING_QUERY, MESSAGE_NOT_FOUND, StreamService, Upstream, WebProxy,
-};
+use s4_prerender_stream::{MAX_TASK_ID, MAX_TIMING_QUERY, MESSAGE_NOT_FOUND};
 use serde_json::{Value, json};
-use tonic::{Code, transport::Channel};
-use tower::ServiceExt;
+use tonic::Code;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
-const COOKIE: &str = "__Host-fleet_session=sid-abc123";
 const TIMING: &str = "/api/jobs/42/timing";
 
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Answer {
-    fn json(&self) -> Result<Value, serde_json::Error> {
-        serde_json::from_slice(&self.body)
-    }
-
-    fn cache(&self) -> Option<&str> {
-        self.headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-    }
-}
-
-fn idle_proxy() -> Result<WebProxy, Error> {
-    let origin = url::Url::parse("https://fleet.example")?;
-    let web = url::Url::parse("http://127.0.0.1:1")?;
-    Ok(WebProxy::new(&origin, &web)?)
-}
-
-async fn signed_in_fake() -> Result<Fake, Error> {
-    let fake = Fake::start().await?;
-    fake.script(
-        "GetSession",
-        Reply::ok(&GetSessionReply {
-            user_id: 7,
-            username: "simon".to_owned(),
-            is_admin: false,
-            csrf: "csrf-tok".to_owned(),
-        }),
-    )?;
-    Ok(fake)
-}
-
 async fn send(path: &str, fake: &Fake) -> Result<Answer, Error> {
-    let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
-    let req = Request::builder()
-        .uri(path)
-        .header(header::COOKIE, COOKIE)
-        .body(Body::empty())?;
-    let res = tokio::time::timeout(
-        OUTER,
-        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
-    )
-    .await??;
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await?
-        .to_vec();
-    Ok(Answer {
-        status,
-        headers,
-        body,
-    })
+    app::get(fake, path, CALL_TIMEOUT, OUTER).await
 }
 
 fn calls_of(fake: &Fake, method: &str) -> Vec<Call> {

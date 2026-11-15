@@ -24,10 +24,10 @@ use crate::{
         fleet_boxes_client::FleetBoxesClient, fleet_jobs_client::FleetJobsClient,
     },
     page_error::call,
-    session::no_store,
+    session::{error_json, no_store},
 };
 
-/// fleet-server returns at most this many jobs; `/api/jobs` keeps at most this many rows.
+/// `/api/jobs` keeps at most this many rows and sets `capped` once it holds this many.
 pub const JOBS_CAP: usize = 100;
 /// Longest `box` or `repo` filter value, in bytes of printable ASCII.
 pub const MAX_FILTER_TEXT: usize = 200;
@@ -279,22 +279,9 @@ fn parse_filters(query: Option<&str>) -> Result<JobFilters, BadFilter> {
     })
 }
 
-#[derive(Serialize)]
-struct BadRequest {
-    error: &'static str,
-}
-
 /// 400 `{"error":"bad request"}` with `no-store`, for a refused page request.
 pub(crate) fn bad_request() -> Response {
-    no_store(
-        (
-            StatusCode::BAD_REQUEST,
-            Json(BadRequest {
-                error: "bad request",
-            }),
-        )
-            .into_response(),
-    )
+    error_json(StatusCode::BAD_REQUEST, "bad request", None)
 }
 
 /// Parse the `/api/jobs` filters ahead of the session middleware.
