@@ -10,7 +10,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use fake::{Fake, Reply};
-use s4_prerender_stream::{LogLimits, READY_TIMEOUT, Upstream};
+use s4_prerender_stream::{CALL_TIMEOUT, LogLimits, READY_TIMEOUT, Upstream};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
@@ -60,7 +60,7 @@ fn unused() -> Result<Upstream, Box<dyn std::error::Error>> {
 
 fn to(fake: &Fake, ready_timeout: Duration) -> Result<Upstream, Box<dyn std::error::Error>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    Ok(Upstream::new(channel, ready_timeout))
+    Ok(Upstream::new(channel, CALL_TIMEOUT).with_ready_timeout(ready_timeout))
 }
 
 async fn readyz(
@@ -169,4 +169,23 @@ async fn readyz_503_when_upstream_refuses_connection() -> TestResult {
 #[test]
 fn ready_timeout_is_two_seconds() {
     assert_eq!(READY_TIMEOUT, Duration::from_secs(2));
+}
+
+#[test]
+fn call_timeout_is_ten_seconds() {
+    assert_eq!(CALL_TIMEOUT, Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn readyz_uses_the_ready_timeout_not_the_call_timeout() -> TestResult {
+    let fake = Fake::start().await?;
+    let ready = SLOW / 100;
+    fake.script("GetSession", Reply::Slow(ready * 10))
+        .map_err(|_| "GetSession is a fake method")?;
+    let channel = Channel::from_shared(fake.uri())?.connect_lazy();
+    let upstream = Upstream::new(channel, SLOW).with_ready_timeout(ready);
+    let answer = get("/readyz", upstream).await?;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body, "not ready");
+    Ok(())
 }

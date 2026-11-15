@@ -17,8 +17,11 @@ use crate::{
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
 };
 
-/// Per-call deadline of [`Upstream::lazy`]: the `/readyz` probe and every other upstream call.
+/// Deadline of the `/readyz` probe, and of nothing else.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Per-call deadline of [`Upstream::lazy`] for every data call: session lookups, page reads, account writes and the log stream open.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The shared upstream `fleet.v1` channel and the per-call deadline.
 ///
@@ -28,18 +31,21 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Upstream {
     channel: Channel,
     call_timeout: Duration,
+    ready_timeout: Duration,
     max_pages: usize,
 }
 
 impl Upstream {
-    /// Wrap `channel`, giving every upstream call `call_timeout`.
+    /// Wrap `channel`, giving every data call `call_timeout`.
     ///
-    /// The readiness probe, session lookups, page reads, account writes and
-    /// the log stream open all use it.
+    /// Session lookups, page reads, account writes and the log stream open
+    /// use it. The `/readyz` probe keeps [`READY_TIMEOUT`]; replace that
+    /// with [`Upstream::with_ready_timeout`].
     pub const fn new(channel: Channel, call_timeout: Duration) -> Self {
         Self {
             channel,
             call_timeout,
+            ready_timeout: READY_TIMEOUT,
             max_pages: MAX_PAGES,
         }
     }
@@ -50,7 +56,16 @@ impl Upstream {
         Self { max_pages, ..self }
     }
 
-    /// Lazily connecting channel to `url` with [`READY_TIMEOUT`].
+    /// Give the `/readyz` probe `ready_timeout` instead of [`READY_TIMEOUT`].
+    #[must_use]
+    pub fn with_ready_timeout(self, ready_timeout: Duration) -> Self {
+        Self {
+            ready_timeout,
+            ..self
+        }
+    }
+
+    /// Lazily connecting channel to `url` with [`CALL_TIMEOUT`] for data calls and [`READY_TIMEOUT`] for `/readyz`.
     ///
     /// No connection is attempted until the first call.
     ///
@@ -59,7 +74,7 @@ impl Upstream {
     /// Returns the transport error when `url` is not a valid URI.
     pub fn lazy(url: &str) -> Result<Self, tonic::transport::Error> {
         let channel = Endpoint::from_shared(url.to_owned())?.connect_lazy();
-        Ok(Self::new(channel, READY_TIMEOUT))
+        Ok(Self::new(channel, CALL_TIMEOUT))
     }
 
     /// A handle on the shared channel.
@@ -84,7 +99,7 @@ async fn probe(upstream: &Upstream) -> bool {
     let mut client =
         FleetSessionClient::with_interceptor(upstream.channel(), Credentials::Anonymous);
     match tokio::time::timeout(
-        upstream.call_timeout,
+        upstream.ready_timeout,
         client.get_session(GetSessionRequest {}),
     )
     .await
@@ -113,4 +128,19 @@ pub(crate) async fn root() -> Redirect {
 
 pub(crate) async fn tokens() -> Redirect {
     Redirect::to("/account#tokens")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lazy_gives_data_calls_the_call_timeout_and_readyz_the_ready_timeout()
+    -> Result<(), tonic::transport::Error> {
+        let upstream = Upstream::lazy("http://127.0.0.1:1")?;
+        assert_eq!(upstream.call_timeout(), CALL_TIMEOUT);
+        assert_eq!(upstream.ready_timeout, READY_TIMEOUT);
+        assert!(CALL_TIMEOUT > READY_TIMEOUT);
+        Ok(())
+    }
 }

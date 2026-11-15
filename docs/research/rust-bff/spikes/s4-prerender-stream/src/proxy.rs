@@ -16,13 +16,18 @@
 //!
 //! A proxied request with `Transfer-Encoding` is 411, one with a
 //! `Content-Length` over [`MAX_PROXY_BODY`] is 413, and a malformed
-//! `Content-Length` is 400, all before any upstream request. A body with no
-//! `Content-Length`, which HTTP/2 allows, is read into memory first: past
-//! [`MAX_PROXY_BODY`] bytes it is 413, and a failed read is 400, both before
-//! any upstream request. The web router
-//! gets [`RESPONSE_HEAD_TIMEOUT`] to send its response head; past it, or when
+//! `Content-Length` is 400, all before any upstream request. Every body,
+//! with a `Content-Length` or without one as HTTP/2 allows, is then read
+//! into memory before the upstream request starts: past [`MAX_PROXY_BODY`]
+//! bytes it is 413, not read whole within [`BODY_READ_TIMEOUT`] it is 408
+//! [`MESSAGE_BODY_TIMEOUT`], and a failed read is 400. A slow upload so
+//! never eats into the head deadline. The web router gets
+//! [`RESPONSE_HEAD_TIMEOUT`] to send its response head; past it, or when
 //! the connection fails, the reply is 503 [`UPSTREAM_DOWN`]. The body then
-//! streams through with no deadline. HTML replies are `no-store` and gain
+//! streams through, and ends in an error once [`RESPONSE_IDLE_TIMEOUT`]
+//! passes with no frame; it has no total deadline. The live log `Follow`
+//! stream is served by s4 itself, not proxied, so its 30 s heartbeat does
+//! not bear on this value. HTML replies are `no-store` and gain
 //! `frame-ancestors 'none'` when the router sent no CSP; other replies keep
 //! the router's `Cache-Control`. Every local reply is `no-store`.
 //!
@@ -33,7 +38,7 @@
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    body::{Body, to_bytes},
+    body::Body,
     extract::{ConnectInfo, Request},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
@@ -42,7 +47,6 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use http_body_util::Limited;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -50,7 +54,10 @@ use hyper_util::{
 use percent_encoding::percent_decode_str;
 use url::{Position, Url};
 
-use crate::{NO_STORE, body_cap::is_length_limit};
+use crate::{
+    NO_STORE,
+    body_cap::{BODY_READ_TIMEOUT, MESSAGE_BODY_TIMEOUT, ReadError, read_capped},
+};
 
 /// Longest request path plus query, in bytes, the server accepts on a fallback path.
 pub const MAX_PROXY_PATH: usize = 4096;
@@ -66,6 +73,11 @@ pub const UPSTREAM_DOWN: &str = "Fleet server is unreachable. Try again.";
 
 /// Longest wait for the web router's response head before the proxy answers 503 [`UPSTREAM_DOWN`].
 pub const RESPONSE_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest gap between two frames of a proxied response body before the proxy ends it.
+///
+/// Replace it with [`WebProxy::with_idle_timeout`].
+pub const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -122,6 +134,8 @@ impl std::error::Error for InvalidWebUrl {}
 pub struct WebProxy {
     inner: Arc<Inner>,
     head_timeout: Duration,
+    idle_timeout: Duration,
+    body_read_timeout: Duration,
 }
 
 /// Host and port of the public origin, the one authority an HTTP/2 request may name.
@@ -205,6 +219,8 @@ impl WebProxy {
                 origin: public,
             }),
             head_timeout: RESPONSE_HEAD_TIMEOUT,
+            idle_timeout: RESPONSE_IDLE_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
         })
     }
 
@@ -213,6 +229,24 @@ impl WebProxy {
     pub const fn with_head_timeout(mut self, timeout: Duration) -> Self {
         self.head_timeout = timeout;
         self
+    }
+
+    /// Replace [`RESPONSE_IDLE_TIMEOUT`] with `timeout`, a test seam.
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Replace [`BODY_READ_TIMEOUT`] with `timeout` on every route, a test seam.
+    #[must_use]
+    pub const fn with_body_read_timeout(mut self, timeout: Duration) -> Self {
+        self.body_read_timeout = timeout;
+        self
+    }
+
+    pub(crate) const fn body_read_timeout(&self) -> Duration {
+        self.body_read_timeout
     }
 
     pub(crate) fn origin(&self) -> &HeaderValue {
@@ -235,20 +269,22 @@ impl WebProxy {
         if parts.headers.contains_key(TRANSFER_ENCODING) {
             return text(StatusCode::LENGTH_REQUIRED, "Length required");
         }
-        let body = if let Some(length) = parts.headers.get(CONTENT_LENGTH) {
+        if let Some(length) = parts.headers.get(CONTENT_LENGTH) {
             match length.to_str().ok().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) if n <= MAX_PROXY_BODY => Body::new(Limited::new(body, MAX_PROXY_BODY)),
+                Some(n) if n <= MAX_PROXY_BODY => {}
                 Some(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
                 None => return text(StatusCode::BAD_REQUEST, BAD_REQUEST),
             }
-        } else {
-            match to_bytes(body, MAX_PROXY_BODY).await {
-                Ok(bytes) => Body::from(bytes),
-                Err(err) if is_length_limit(&err) => {
-                    return text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                }
-                Err(_) => return text(StatusCode::BAD_REQUEST, BAD_REQUEST),
+        }
+        let body = match read_capped(body, MAX_PROXY_BODY, self.body_read_timeout).await {
+            Ok(bytes) => Body::from(bytes),
+            Err(ReadError::TooLarge) => {
+                return text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
             }
+            Err(ReadError::TimedOut) => {
+                return text(StatusCode::REQUEST_TIMEOUT, MESSAGE_BODY_TIMEOUT);
+            }
+            Err(ReadError::Failed) => return text(StatusCode::BAD_REQUEST, BAD_REQUEST),
         };
         let path = parts
             .uri
@@ -297,8 +333,36 @@ impl WebProxy {
                 );
             }
         }
-        Response::from_parts(head, Body::new(incoming))
+        Response::from_parts(head, idle_bounded(Body::new(incoming), self.idle_timeout))
     }
+}
+
+/// The proxied response body went [`RESPONSE_IDLE_TIMEOUT`] with no frame.
+#[derive(Debug)]
+struct IdleTimeout;
+
+impl fmt::Display for IdleTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("proxied response body idle past its deadline")
+    }
+}
+
+impl std::error::Error for IdleTimeout {}
+
+/// `body` as a stream that yields one error and ends once `idle` passes with no frame.
+fn idle_bounded(body: Body, idle: Duration) -> Body {
+    let frames = body.into_data_stream();
+    Body::from_stream(futures::stream::unfold(
+        Some(frames),
+        move |state| async move {
+            let mut frames = state?;
+            match tokio::time::timeout(idle, futures::StreamExt::next(&mut frames)).await {
+                Ok(Some(item)) => Some((item, Some(frames))),
+                Ok(None) => None,
+                Err(_) => Some((Err(axum::Error::new(IdleTimeout)), None)),
+            }
+        },
+    ))
 }
 
 fn text(status: StatusCode, body: &'static str) -> Response {

@@ -34,11 +34,11 @@ pub use account_write::{
     MESSAGE_ONLY_PASSKEY, MESSAGE_REVOKE_TOKEN,
 };
 
-pub use body_cap::MAX_API_BODY;
+pub use body_cap::{BODY_READ_TIMEOUT, MAX_API_BODY, MESSAGE_BODY_TIMEOUT};
 
 pub use csrf::{CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE};
 
-pub use health::{READY_TIMEOUT, Upstream};
+pub use health::{CALL_TIMEOUT, READY_TIMEOUT, Upstream};
 
 pub use page_error::{
     MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PageError,
@@ -62,7 +62,7 @@ pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
 pub use proxy::{
     BAD_REQUEST, InvalidWebUrl, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT,
-    UPSTREAM_DOWN, WebProxy,
+    RESPONSE_IDLE_TIMEOUT, UPSTREAM_DOWN, WebProxy,
 };
 
 pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
@@ -253,7 +253,9 @@ async fn serve(uri: Uri) -> Response {
 /// fleet-server web router paths go through `proxy` with any method and the
 /// rest get the shell on `GET` or `HEAD` (405 otherwise). A body over
 /// [`MAX_API_BODY`] bytes on `/api/*` or the log stream route is 413 before any
-/// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. The proxy needs the
+/// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. On every route a
+/// body not read whole within [`BODY_READ_TIMEOUT`] is 408
+/// [`MESSAGE_BODY_TIMEOUT`]. The proxy needs the
 /// peer address: serve with `into_make_service_with_connect_info::<SocketAddr>()`.
 ///
 /// Inside the body cap, every `/api/*` request with a method other than
@@ -273,6 +275,7 @@ async fn serve(uri: Uri) -> Response {
 /// and under the per-session cap (503) come first, and the stream ends
 /// cleanly after the lifetime; see the `log` module.
 pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
+    let body_read_timeout = proxy.body_read_timeout();
     let origin = proxy.origin().clone();
     let origin_host = proxy.origin_host().clone();
     let follow = connectrpc::Router::new()
@@ -304,5 +307,8 @@ pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
         ))
         .layer(axum::Extension(account_write::PublicOrigin(origin)))
         .layer(axum::Extension(origin_host))
-        .layer(axum::middleware::from_fn(body_cap::cap))
+        .layer(axum::middleware::from_fn_with_state(
+            body_read_timeout,
+            body_cap::cap,
+        ))
 }

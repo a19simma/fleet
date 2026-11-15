@@ -75,7 +75,7 @@ async fn send(
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = LogLimits::default();
+    let limits = LogLimits::default();
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -94,7 +94,7 @@ async fn send(
         ))));
     let res = tokio::time::timeout(
         OUTER,
-        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
+        s4_prerender_stream::app(limits, upstream, idle_proxy()?).oneshot(req),
     )
     .await??;
     let status = res.status();
@@ -149,7 +149,7 @@ async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResul
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = LogLimits::default();
+    let limits = LogLimits::default();
     let req = Request::builder()
         .uri("/api/session")
         .header(header::COOKIE, COOKIE)
@@ -159,7 +159,7 @@ async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResul
         >()))?;
     let res = tokio::time::timeout(
         OUTER,
-        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
+        s4_prerender_stream::app(limits, upstream, idle_proxy()?).oneshot(req),
     )
     .await??;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -172,7 +172,7 @@ async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> Test
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = LogLimits::default();
+    let limits = LogLimits::default();
     let chunks = vec![
         Ok(Bytes::from_static(b"ab")),
         Err(std::io::Error::other("reset")),
@@ -183,7 +183,7 @@ async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> Test
         .body(Body::from_stream(futures::stream::iter(chunks)))?;
     let res = tokio::time::timeout(
         OUTER,
-        s4_prerender_stream::app(stream, upstream, idle_proxy()?).oneshot(req),
+        s4_prerender_stream::app(limits, upstream, idle_proxy()?).oneshot(req),
     )
     .await??;
     let status = res.status();
