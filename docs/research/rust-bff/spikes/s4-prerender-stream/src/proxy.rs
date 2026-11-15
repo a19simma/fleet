@@ -226,7 +226,10 @@ impl WebProxy {
 fn text(status: StatusCode, body: &'static str) -> Response {
     (
         status,
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         body,
     )
         .into_response()
@@ -320,7 +323,10 @@ pub(crate) async fn dispatch(proxy: WebProxy, req: Request) -> Response {
         }
         Some(Route::Shell) => (
             StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET,HEAD")],
+            [
+                (header::ALLOW, "GET,HEAD"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
         )
             .into_response(),
     }

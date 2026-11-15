@@ -84,6 +84,7 @@ pub mod fleet {
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";
+const NO_STORE: &str = "no-store";
 const IMMUTABLE_PREFIX: &str = "_app/immutable/";
 const API_PREFIX: &str = "api/";
 const INDEX: &str = "index.html";
@@ -187,16 +188,24 @@ pub fn csp_for(html: &str) -> String {
     out
 }
 
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE))],
+    )
+        .into_response()
+}
+
 async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with(API_PREFIX) || REMOVED.contains(&path.trim_end_matches('/')) {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found();
     }
     let Resolution::File(name) = resolve(path, |p| Build::get(p).is_some()) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found();
     };
     let Some(file) = Build::get(&name) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found();
     };
     let cache = if name.starts_with(IMMUTABLE_PREFIX) {
         IMMUTABLE
@@ -247,6 +256,12 @@ async fn serve(uri: Uri) -> Response {
 /// equal to the proxy's public origin, `Content-Type: application/json` and
 /// an `x-csrf-token` ([`CSRF_TOKEN_HEADER`]), else 403 with the
 /// [`PageError::Forbidden`] body before the session lookup and routing.
+///
+/// F24 `Cache-Control`: built pages, the `200.html` fallback and other built
+/// files are `no-cache`, `/_app/immutable/*` is
+/// `public, max-age=31536000, immutable`, and `/login`, `/api/*` and every
+/// local error reply are `no-store`. Proxied replies keep the upstream
+/// `Cache-Control`, present or absent, except HTML, which is `no-store`.
 ///
 /// `/poc.v1.LogService/Follow` is the F16 live log with the stream's
 /// [`LogLimits`]: one exact `Origin` (403), a session cookie (401) and a free
