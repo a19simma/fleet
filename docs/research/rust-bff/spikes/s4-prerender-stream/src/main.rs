@@ -8,15 +8,36 @@
 
 mod config;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, process::ExitCode, time::Duration};
 
 use s4_prerender_stream::{HEARTBEAT_MS, StreamService};
 
 use crate::config::Config;
 
+/// Parses the flags, mapping a refusal to its Display text.
+fn load(args: impl Iterator<Item = String>) -> Result<Config, String> {
+    Config::parse(args).map_err(|error| error.to_string())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::parse(std::env::args().skip(1))?;
+async fn main() -> ExitCode {
+    let config = match load(std::env::args().skip(1)) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match serve(config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let service = StreamService::new(Duration::from_millis(HEARTBEAT_MS))?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
@@ -27,6 +48,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_is_the_display_text() {
+        assert_eq!(
+            load(std::iter::empty()).err().as_deref(),
+            Some("--origin is required")
+        );
+    }
+
+    #[test]
+    fn unknown_flag_refusal_is_the_usage_line() {
+        let got = load(["--bogus".to_owned()].into_iter()).err();
+        assert_eq!(got, Some(config::ConfigError::Usage.to_string()));
+    }
 
     #[test]
     fn heartbeat_is_30_s_and_under_the_gateway_idle_cut() {
