@@ -197,10 +197,14 @@ async fn html_csp_header_mirrors_meta_and_forbids_framing() {
         let start = body.find(marker).expect("meta csp") + marker.len();
         let meta = &body[start..start + body[start..].find('"').expect("quote")];
         assert!(csp.starts_with(meta), "{path}: {csp} vs {meta}");
-        assert!(csp.contains("frame-ancestors 'none'"), "{path}: {csp}");
         assert!(csp.contains("script-src 'self' 'sha256-"), "{path}: {csp}");
         assert!(csp.contains("default-src 'self'"), "{path}: {csp}");
         assert!(csp.contains("connect-src 'self'"), "{path}: {csp}");
+        assert_eq!(
+            named(&csp, "frame-ancestors"),
+            ["frame-ancestors 'none'"],
+            "{path}: {csp}"
+        );
     }
 }
 
@@ -245,27 +249,122 @@ async fn unknown_api_path_is_404_not_fallback() {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
+const META_HTML: &str =
+    "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; x\">";
+
+fn directives(policy: &str) -> Vec<String> {
+    policy
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn csp_for_extracts_meta_policy() {
-    let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; x\">";
-    assert_eq!(
-        csp_for(html),
-        "default-src 'self'; x; frame-ancestors 'none'"
-    );
+    assert!(csp_for(META_HTML).starts_with("default-src 'self'; x; "));
 }
 
 #[test]
 fn csp_for_without_meta_is_locked_down() {
-    assert_eq!(
-        csp_for("<html></html>"),
-        "default-src 'self'; frame-ancestors 'none'"
-    );
+    assert!(csp_for("<html></html>").starts_with("default-src 'self'; "));
 }
 
 #[test]
 fn csp_for_unterminated_meta_is_locked_down() {
     let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src";
-    assert_eq!(csp_for(html), "default-src 'self'; frame-ancestors 'none'");
+    let csp = csp_for(html);
+    assert!(csp.starts_with("default-src 'self'; "), "{csp}");
+    assert!(!csp.contains("default-src;"), "{csp}");
+}
+
+#[test]
+fn csp_for_adds_object_src_none() {
+    assert!(directives(&csp_for(META_HTML)).contains(&"object-src 'none'".to_owned()));
+}
+
+#[test]
+fn csp_for_adds_base_uri_none() {
+    assert!(directives(&csp_for(META_HTML)).contains(&"base-uri 'none'".to_owned()));
+}
+
+#[test]
+fn csp_for_adds_form_action_self() {
+    assert!(directives(&csp_for(META_HTML)).contains(&"form-action 'self'".to_owned()));
+}
+
+#[test]
+fn csp_for_adds_img_src_self() {
+    assert!(directives(&csp_for(META_HTML)).contains(&"img-src 'self'".to_owned()));
+}
+
+#[test]
+fn csp_for_adds_frame_ancestors_none() {
+    assert!(directives(&csp_for(META_HTML)).contains(&"frame-ancestors 'none'".to_owned()));
+}
+
+fn named(policy: &str, name: &str) -> Vec<String> {
+    directives(policy)
+        .into_iter()
+        .filter(|d| {
+            d.split_ascii_whitespace()
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect()
+}
+
+#[test]
+fn csp_for_overrides_meta_frame_ancestors() {
+    let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; FRAME-ANCESTORS *\">";
+    let csp = csp_for(html);
+    assert_eq!(
+        named(&csp, "frame-ancestors"),
+        ["frame-ancestors 'none'"],
+        "{csp}"
+    );
+}
+
+#[test]
+fn csp_for_strips_meta_report_uri() {
+    let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; Report-Uri /r\">";
+    let csp = csp_for(html);
+    assert!(named(&csp, "report-uri").is_empty(), "{csp}");
+    assert!(csp.starts_with("default-src 'self'; "), "{csp}");
+}
+
+#[test]
+fn csp_for_strips_meta_sandbox() {
+    let html = "<meta http-equiv=\"content-security-policy\" content=\"SANDBOX allow-scripts; default-src 'self'\">";
+    let csp = csp_for(html);
+    assert!(named(&csp, "sandbox").is_empty(), "{csp}");
+    assert!(csp.contains("default-src 'self'"), "{csp}");
+}
+
+#[test]
+fn csp_for_keeps_meta_directive_without_duplicate() {
+    let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; IMG-SRC 'self' data:\">";
+    let csp = csp_for(html);
+    let img: Vec<String> = directives(&csp)
+        .into_iter()
+        .filter(|d| d.to_ascii_lowercase().starts_with("img-src"))
+        .collect();
+    assert_eq!(img, ["IMG-SRC 'self' data:"], "{csp}");
+}
+
+#[test]
+fn csp_for_keeps_announcer_hash_only_in_style_src_attr() {
+    let html = format!(
+        "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self'; {ANNOUNCER_STYLE_DIRECTIVE}\">"
+    );
+    let csp = csp_for(&html);
+    let attr: Vec<String> = directives(&csp)
+        .into_iter()
+        .filter(|d| d.starts_with("style-src-attr"))
+        .collect();
+    assert_eq!(attr, [ANNOUNCER_STYLE_DIRECTIVE], "{csp}");
+    assert!(!csp.contains("unsafe-inline"), "{csp}");
 }
 
 #[tokio::test]
