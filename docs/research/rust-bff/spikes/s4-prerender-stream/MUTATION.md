@@ -63,3 +63,36 @@ Out of scope: `src/ws.rs` was not mutated. The `ws` policy tests use one hostile
 | csp:style-src-attr adds unsafe-inline | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
 | csp:style-src-attr hash truncated | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
 | csp:style-src-attr unsafe-hashes dropped | killed | html_csp_permits_announcer_style_hash_without_unsafe_inline |
+
+## Proxy path guards (`src/proxy.rs`)
+
+Each mutant deletes or weakens one guard in `classify`, `visible` or `proxied` on a scratch copy of the spike, runs `cargo test --test proxy --no-fail-fast`, then restores the copy. The tracked file was never edited. 11 mutants, 11 killed. The hostile and raw tables collect every failing row before they assert, so the rows listed are every row that went red, not only the first.
+
+| Guard | Mutation | Rows red | Red test |
+| --- | --- | --- | --- |
+| absolute form | delete the `scheme`/`authority` check | absolute form, absolute form to upstream | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| length cap | delete `target.len() > MAX_PROXY_PATH` | path 4097 bytes, query 4097 bytes | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| leading slash | `strip_prefix('/')?` to `.unwrap_or(uri.path())` | asterisk form (`OPTIONS *` answers 405) | raw_bytes_in_the_target_never_reach_upstream |
+| empty segment | delete `return None` for an empty non-last segment | // leading, empty segment | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| visible: ASCII graphic | delete `is_ascii_graphic()` | CR, LF, CRLF, NEL, U+2028, U+2029, NUL, %00 alone, non-ASCII, space; raw NEL, raw U+2028, raw U+2029, raw non-ASCII | hostile_paths_get_400_with_fixed_text_and_no_upstream_request, raw_bytes_in_the_target_never_reach_upstream |
+| visible: no `/` | drop `b'/'` from the refused bytes | %2f, %2F | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| visible: no `\` | drop `b'\\'` from the refused bytes | %5c, %5C; raw backslash, raw backslash dots | hostile_paths_get_400_with_fixed_text_and_no_upstream_request, raw_bytes_in_the_target_never_reach_upstream |
+| visible: no `%` | drop `b'%'` from the refused bytes | lone %, bad escape, %252e%252e, %252f | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| dot segment | delete `decoded == b"."` | . | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| dot-dot segment | delete `decoded == b".."` | .., ../ before root, %2e%2e, %2E%2e, .%2e, %2e%2e in enroll, %2e%2e in passkey | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
+| case-sensitive root | `PAGE_ROOTS.contains` to `eq_ignore_ascii_case` | /WORK and the other case variants | case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied, near_misses_of_the_allowlist_are_not_proxied |
+
+Every row has a positive control: a near-identical path that the same request forwards, and the fake upstream records it.
+
+Case variants of allowlisted prefixes are not 400. The match is exact and case-sensitive, so `/WORK` or `/passkey/LOGIN/start` is a valid path that falls to the shell (200 or 404) and is never proxied. The test asserts not 400, not the upstream body, and zero upstream requests.
+
+Guarded by hyper, not by our code. These raw bytes never reach `classify`, so no mutant of `src/proxy.rs` can turn them red. The row asserts hyper's refusal (a 400 with an empty body, or a closed or reset connection; which one a client sees is a race) and zero upstream requests:
+
+| Row | Outcome |
+| --- | --- |
+| raw CR | hyper refuses |
+| raw LF | hyper refuses |
+| raw CRLF | hyper refuses |
+| raw NUL | hyper refuses |
+
+Raw NEL, U+2028, U+2029, non-ASCII and backslash pass hyper's parser and reach `classify`, which answers 400 `Bad request`. Those rows are in the guarded table above.

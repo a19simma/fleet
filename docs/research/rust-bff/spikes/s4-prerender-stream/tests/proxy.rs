@@ -102,97 +102,255 @@ async fn get(
     send(addr, req.as_bytes()).await
 }
 
-fn hostile() -> Vec<String> {
-    let mut list: Vec<String> = [
-        "/work/../api/session",
-        "/work/./x",
-        "/x/../work",
-        "/work/%2e%2e/api",
-        "/work/%2E%2e/api",
-        "/work/.%2e/api",
-        "/enroll/%2e%2e",
-        "/passkey/login/%2e%2e/setup/start",
-        "/work/a%2fb",
-        "/work/a%2Fb",
-        "/work/%252e%252e/api",
-        "/work/%252fx",
-        "/work/a%5cb",
-        "/work/a%5Cb",
-        "//evil.example/work",
-        "/work//x",
-        "/work/%0d%0aSet-Cookie:%20x=1",
-        "/work/%0a",
-        "/work/%00",
-        "/work/%c2%85",
-        "/work/%e2%80%a8",
-        "/work/%e2%80%a9",
-        "/work/%20",
-        "/work/%",
-        "/work/%zz",
-        "/work/%c3%a9",
-        "http://evil.example/work",
-        "http://127.0.0.1:1/work",
+struct Probe {
+    row: &'static str,
+    hostile: String,
+    control: String,
+}
+
+fn probe(row: &'static str, hostile: &str, control: &str) -> Probe {
+    Probe {
+        row,
+        hostile: hostile.to_owned(),
+        control: control.to_owned(),
+    }
+}
+
+fn hostile() -> Vec<Probe> {
+    let over = format!("/work/{}", "a".repeat(MAX_PROXY_PATH + 1 - "/work/".len()));
+    let at = format!("/work/{}", "a".repeat(MAX_PROXY_PATH - "/work/".len()));
+    let over_query = format!("/work?{}", "a".repeat(MAX_PROXY_PATH + 1 - "/work?".len()));
+    let at_query = format!("/work?{}", "a".repeat(MAX_PROXY_PATH - "/work?".len()));
+    vec![
+        probe("CR", "/work/a%0db", "/work/ab"),
+        probe("LF", "/work/a%0ab", "/work/ab"),
+        probe(
+            "CRLF",
+            "/work/%0d%0aSet-Cookie:%20x=1",
+            "/work/Set-Cookie:x=1",
+        ),
+        probe("NEL", "/work/a%c2%85b", "/work/ab"),
+        probe("U+2028", "/work/a%e2%80%a8b", "/work/ab"),
+        probe("U+2029", "/work/a%e2%80%a9b", "/work/ab"),
+        probe("%2f", "/work/a%2fb", "/work/a%41b"),
+        probe("%2F", "/work/a%2Fb", "/work/a%41b"),
+        probe("%5c", "/work/a%5cb", "/work/a%41b"),
+        probe("%5C", "/work/a%5Cb", "/work/a%41b"),
+        probe("// leading", "//evil.example/work", "/work/evil.example"),
+        probe("empty segment", "/work//x", "/work/x"),
+        probe("NUL", "/work/a%00b", "/work/ab"),
+        probe("%00 alone", "/work/%00", "/work/0"),
+        probe("non-ASCII", "/work/%c3%a9", "/work/e"),
+        probe("space", "/work/a%20b", "/work/ab"),
+        probe("lone %", "/work/%", "/work/x"),
+        probe("bad escape", "/work/%zz", "/work/zz"),
+        probe("%252e%252e", "/work/%252e%252e/api", "/work/252e252e/api"),
+        probe("%252f", "/work/%252fx", "/work/252fx"),
+        probe("..", "/work/../api/session", "/work/x/api/session"),
+        probe("../ before root", "/x/../work", "/work/x/work"),
+        probe("%2e%2e", "/work/%2e%2e/api", "/work/%2e%2ex/api"),
+        probe("%2E%2e", "/work/%2E%2e/api", "/work/%2E%2ex/api"),
+        probe(".%2e", "/work/.%2e/api", "/work/.%2ex/api"),
+        probe("%2e%2e in enroll", "/enroll/%2e%2e", "/enroll/%2e%2ex"),
+        probe(
+            "%2e%2e in passkey",
+            "/passkey/login/%2e%2e/setup/start",
+            "/passkey/setup/start",
+        ),
+        probe(".", "/work/./x", "/work/.x"),
+        probe("absolute form", "http://evil.example/work", "/work"),
+        probe(
+            "absolute form to upstream",
+            "http://127.0.0.1:1/work",
+            "/work",
+        ),
+        probe("path 4097 bytes", &over, &at),
+        probe("query 4097 bytes", &over_query, &at_query),
     ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
-    list.push(format!("/work/{}", "a".repeat(MAX_PROXY_PATH)));
-    list.push(format!("/work?{}", "a".repeat(MAX_PROXY_PATH)));
-    list
 }
 
 #[tokio::test]
 async fn hostile_paths_get_400_with_fixed_text_and_no_upstream_request() -> TestResult {
     let fake = FakeWeb::start().await?;
     let bff = bff(&fake.url()).await?;
-    for target in hostile() {
-        let res = get(bff.addr, &target, "").await?;
-        let shown: String = target.chars().take(60).collect();
-        assert_eq!(res.status, 400, "{shown}");
-        assert_eq!(res.body, BAD_REQUEST, "{shown}");
-    }
-    assert!(fake.seen().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn raw_backslash_cr_lf_and_non_ascii_never_reach_upstream() -> TestResult {
-    let fake = FakeWeb::start().await?;
-    let bff = bff(&fake.url()).await?;
-    let raws: [&[u8]; 6] = [
-        b"GET /work\\..\\api HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-        b"GET /work/a\\b HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-        b"GET /work\r/x HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-        b"GET /work\n/x HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-        b"GET /work/\xc3\xa9 HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-        b"GET /work/\xe2\x80\xa8 HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
-    ];
-    for raw in raws {
-        match send(bff.addr, raw).await {
-            Ok(res) => assert!(matches!(res.status, 0 | 400), "{}", res.status),
-            Err(e) => assert!(
-                e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset),
-                "{e}"
-            ),
+    let mut failed = Vec::new();
+    for p in hostile() {
+        let before = fake.seen().len();
+        let res = get(bff.addr, &p.hostile, "").await?;
+        if res.status != 400 || res.body != BAD_REQUEST || fake.seen().len() != before {
+            failed.push(p.row);
+            continue;
         }
+        let res = get(bff.addr, &p.control, "").await?;
+        assert_eq!(res.status, 200, "control {}", p.row);
+        assert_eq!(res.body, "ok", "control {}", p.row);
+        let seen = fake.seen();
+        assert_eq!(seen.len(), before + 1, "control {}", p.row);
+        assert_eq!(
+            seen.last().map(|s| s.target.as_str()),
+            Some(p.control.as_str()),
+            "control {}",
+            p.row
+        );
     }
-    assert!(fake.seen().is_empty());
+    assert!(failed.is_empty(), "{failed:?}");
+    Ok(())
+}
+
+#[test]
+fn length_rows_sit_one_byte_either_side_of_the_cap() {
+    let rows = hostile();
+    for name in ["path 4097 bytes", "query 4097 bytes"] {
+        let p = rows.iter().find(|p| p.row == name);
+        assert_eq!(
+            p.map(|p| p.hostile.len()),
+            Some(MAX_PROXY_PATH + 1),
+            "{name}"
+        );
+        assert_eq!(p.map(|p| p.control.len()), Some(MAX_PROXY_PATH), "{name}");
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Ours,
+    Hyper,
+    Other(u16),
+}
+
+async fn outcome(addr: SocketAddr, raw: &[u8]) -> Result<Outcome, Box<dyn std::error::Error>> {
+    match send(addr, raw).await {
+        Ok(res) if res.status == 400 && res.body == BAD_REQUEST => Ok(Outcome::Ours),
+        Ok(res) if res.status == 0 || (res.status == 400 && res.body.is_empty()) => {
+            Ok(Outcome::Hyper)
+        }
+        Ok(res) => Ok(Outcome::Other(res.status)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionReset) =>
+        {
+            Ok(Outcome::Hyper)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+type RawRow = (
+    &'static str,
+    &'static str,
+    &'static [u8],
+    Outcome,
+    &'static [u8],
+);
+
+fn raw_request(method: &str, target: &[u8]) -> Vec<u8> {
+    let mut out = format!("{method} ").into_bytes();
+    out.extend_from_slice(target);
+    out.extend_from_slice(b" HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n");
+    out
+}
+
+#[tokio::test]
+async fn raw_bytes_in_the_target_never_reach_upstream() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let rows: [RawRow; 11] = [
+        ("raw CR", "GET", b"/work\r/x", Outcome::Hyper, b"/work/x"),
+        ("raw LF", "GET", b"/work\n/x", Outcome::Hyper, b"/work/x"),
+        (
+            "raw CRLF",
+            "GET",
+            b"/work\r\n/x",
+            Outcome::Hyper,
+            b"/work/x",
+        ),
+        ("raw NUL", "GET", b"/work/a\0b", Outcome::Hyper, b"/work/ab"),
+        (
+            "raw NEL",
+            "GET",
+            b"/work/a\xc2\x85b",
+            Outcome::Ours,
+            b"/work/ab",
+        ),
+        (
+            "raw U+2028",
+            "GET",
+            b"/work/\xe2\x80\xa8",
+            Outcome::Ours,
+            b"/work/x",
+        ),
+        (
+            "raw U+2029",
+            "GET",
+            b"/work/\xe2\x80\xa9",
+            Outcome::Ours,
+            b"/work/x",
+        ),
+        (
+            "raw non-ASCII",
+            "GET",
+            b"/work/\xc3\xa9",
+            Outcome::Ours,
+            b"/work/e",
+        ),
+        (
+            "raw backslash",
+            "GET",
+            b"/work/a\\b",
+            Outcome::Ours,
+            b"/work/ab",
+        ),
+        (
+            "raw backslash dots",
+            "GET",
+            b"/work\\..\\api",
+            Outcome::Ours,
+            b"/work/api",
+        ),
+        ("asterisk form", "OPTIONS", b"*", Outcome::Ours, b"/work"),
+    ];
+    let mut failed = Vec::new();
+    for (row, method, target, expected, control) in rows {
+        let before = fake.seen().len();
+        let got = outcome(bff.addr, &raw_request(method, target)).await?;
+        if got != expected || fake.seen().len() != before {
+            failed.push((row, got));
+            continue;
+        }
+        let res = send(bff.addr, &raw_request(method, control)).await?;
+        assert_eq!(res.status, 200, "control {row}");
+        assert_eq!(fake.seen().len(), before + 1, "control {row}");
+    }
+    assert!(failed.is_empty(), "{failed:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn path_one_byte_under_the_cap_is_forwarded() -> TestResult {
+async fn case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied() -> TestResult {
     let fake = FakeWeb::start().await?;
     let bff = bff(&fake.url()).await?;
-    let prefix = "/work/";
-    let ok = format!("{prefix}{}", "a".repeat(MAX_PROXY_PATH - prefix.len()));
-    assert_eq!(ok.len(), MAX_PROXY_PATH);
-    let res = get(bff.addr, &ok, "").await?;
-    assert_eq!(res.status, 200);
-    let seen = fake.seen();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].target, ok);
+    for (variant, control) in [
+        ("/WORK", "/work"),
+        ("/Work/acme", "/work/acme"),
+        ("/Pitfalls", "/pitfalls"),
+        ("/BOX-TOKENS", "/box-tokens"),
+        ("/passkey/LOGIN/start", "/passkey/login/start"),
+        ("/Passkey/login/start", "/passkey/login/start"),
+        ("/passkey/login/START", "/passkey/login/start"),
+        ("/static/PASSKEY.js", "/static/passkey.js"),
+        ("/Static/passkey.js", "/static/passkey.js"),
+        ("/Logout", "/logout"),
+        ("/ENROLL/ABCD", "/enroll/ABCD"),
+    ] {
+        let before = fake.seen().len();
+        let res = get(bff.addr, variant, "").await?;
+        assert_ne!(res.status, 400, "{variant}");
+        assert_ne!(res.body, "ok", "{variant}");
+        assert_eq!(fake.seen().len(), before, "{variant}");
+        let res = get(bff.addr, control, "").await?;
+        assert_eq!(res.body, "ok", "control {control}");
+        assert_eq!(fake.seen().len(), before + 1, "control {control}");
+    }
     Ok(())
 }
 
