@@ -1184,6 +1184,101 @@ pub mod local {
         Ok(())
     }
 
+    /// `fleet profile gc`: under the store lock, delete every object that no ref names and no
+    /// file under `targets/` mentions, or with `dry_run` only list them.
+    ///
+    /// Any 64-digit lowercase hex run in a Target state file (active pointer, Applied manifest,
+    /// journal, aside copies) keeps the object of that hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Conflict`] for a held lock, and [`CliError::Content`] for invalid
+    /// refs, a symlink or special file under `targets/`, or a state file or tree past its cap.
+    pub fn gc(
+        store: Option<&Path>,
+        dry_run: bool,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let lock = opened.lock().map_err(store_error)?;
+        let mut keep: BTreeSet<String> = opened
+            .read_refs()
+            .map_err(store_error)?
+            .iter()
+            .map(|(_, entry)| entry.hash.to_string())
+            .collect();
+        let mut seen = 0;
+        state_hashes(&root.path().join(TARGETS_DIR), 0, &mut seen, &mut keep)?;
+        for hash in opened.objects().map_err(store_error)? {
+            if keep.contains(&hash.to_string()) {
+                continue;
+            }
+            if dry_run {
+                writeln!(out, "would remove {hash}")?;
+            } else {
+                opened.remove_object(&lock, &hash).map_err(store_error)?;
+                writeln!(out, "removed {hash}")?;
+            }
+        }
+        Ok(())
+    }
+
+    const MAX_STATE_ENTRIES: usize = 65_536;
+    const MAX_STATE_DEPTH: usize = 8;
+    const HASH_HEX: usize = 64;
+
+    fn state_hashes(
+        dir: &Path,
+        depth: usize,
+        seen: &mut usize,
+        keep: &mut BTreeSet<String>,
+    ) -> Result<(), CliError> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            *seen += 1;
+            if *seen > MAX_STATE_ENTRIES || depth >= MAX_STATE_DEPTH {
+                return Err(CliError::Content(CAP));
+            }
+            let path = entry?.path();
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_dir() {
+                state_hashes(&path, depth + 1, seen, keep)?;
+            } else if kind.is_file() {
+                hex_runs(&read_state(&path)?, keep);
+            } else {
+                return Err(CliError::Content(TAMPERED));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(path: &Path) -> Result<Vec<u8>, CliError> {
+        let cap = u64::try_from(MAX_PROFILE_JSON_BYTES).map_err(|_| CliError::Content(CAP))?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(cap + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_PROFILE_JSON_BYTES {
+            return Err(CliError::Content(CAP));
+        }
+        Ok(bytes)
+    }
+
+    fn hex_runs(bytes: &[u8], keep: &mut BTreeSet<String>) {
+        for run in bytes.split(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if run.len() == HASH_HEX {
+                keep.insert(String::from_utf8_lossy(run).into_owned());
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;

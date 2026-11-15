@@ -1097,6 +1097,119 @@ mod local_verbs {
         assert_eq!(names(home.path()), ["before"]);
     }
 
+    fn orphan(home: &Path, text: &str) -> String {
+        let store = store(home);
+        let lock = store.lock().unwrap();
+        let body = format!(r#"{{"claude_md":"{text}"}}"#);
+        store
+            .put(&lock, &Profile::from_json(body.as_bytes()).unwrap())
+            .unwrap()
+            .to_string()
+    }
+
+    fn object_exists(home: &Path, hash: &str) -> bool {
+        root(home)
+            .path()
+            .join("objects")
+            .join(format!("{hash}.json"))
+            .exists()
+    }
+
+    #[tokio::test]
+    async fn gc_removes_an_orphan_and_keeps_a_referenced_object() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        let kept = stored_hash(home.path(), "a");
+        let gone = orphan(home.path(), "o");
+        let (result, out) = fleet(home.path(), &["profile", "gc"]).await;
+        result.unwrap();
+        assert_eq!(out, format!("removed {gone}\n"));
+        assert!(!object_exists(home.path(), &gone));
+        assert!(object_exists(home.path(), &kept));
+        assert_eq!(names(home.path()), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_the_baseline() {
+        let home = tempfile::tempdir().unwrap();
+        add_ref(home.path(), "before", "baseline");
+        let kept = stored_hash(home.path(), "before");
+        let (result, out) = fleet(home.path(), &["profile", "gc"]).await;
+        result.unwrap();
+        assert_eq!(out, "");
+        assert!(object_exists(home.path(), &kept));
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_objects_named_by_target_state() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        let active = orphan(home.path(), "p");
+        let journal = orphan(home.path(), "j");
+        let aside = orphan(home.path(), "s");
+        let gone = orphan(home.path(), "o");
+        point(home.path(), &dir, "a", &active);
+        let state = active_path(
+            root(home.path()).path(),
+            &std::fs::canonicalize(&dir).unwrap(),
+        );
+        let state = state.parent().unwrap();
+        put(
+            state,
+            "journal.json",
+            format!(r#"{{"from":null,"to":"{journal}"}}"#).as_bytes(),
+        );
+        put(
+            state,
+            "aside/0a/manifest.json",
+            format!(r#"{{"hash":"{aside}"}}"#).as_bytes(),
+        );
+        let (result, out) = fleet(home.path(), &["profile", "gc"]).await;
+        result.unwrap();
+        assert_eq!(out, format!("removed {gone}\n"));
+        for hash in [&active, &journal, &aside] {
+            assert!(object_exists(home.path(), hash));
+        }
+        assert!(!object_exists(home.path(), &gone));
+    }
+
+    #[tokio::test]
+    async fn gc_dry_run_lists_and_removes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let gone = orphan(home.path(), "o");
+        let (result, out) = fleet(home.path(), &["profile", "gc", "--dry-run"]).await;
+        result.unwrap();
+        assert_eq!(out, format!("would remove {gone}\n"));
+        assert!(object_exists(home.path(), &gone));
+    }
+
+    #[tokio::test]
+    async fn gc_refuses_while_the_lock_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let gone = orphan(home.path(), "o");
+        let held = store(home.path());
+        let _lock = held.lock().unwrap();
+        let (result, out) = fleet(home.path(), &["profile", "gc"]).await;
+        assert_refused(result, 4, LOCK_HELD);
+        assert_eq!(out, "");
+        assert!(object_exists(home.path(), &gone));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_refuses_a_symlink_in_target_state() {
+        let home = tempfile::tempdir().unwrap();
+        let gone = orphan(home.path(), "o");
+        let state = root(home.path()).path().join("targets").join("x");
+        std::fs::create_dir_all(&state).unwrap();
+        std::os::unix::fs::symlink(home.path(), state.join("active")).unwrap();
+        let (result, out) = fleet(home.path(), &["profile", "gc"]).await;
+        assert_refused(result, 5, TAMPERED);
+        assert_eq!(out, "");
+        assert!(object_exists(home.path(), &gone));
+    }
+
     #[tokio::test]
     async fn rm_of_an_unknown_name_is_refused() {
         let home = tempfile::tempdir().unwrap();
