@@ -1,4 +1,5 @@
-//! Journaled apply engine: fault injection per step, recover, manifest and pointer.
+//! Journaled apply engine: fault injection per step, recover, manifest and pointer, Drift
+//! and Baseline.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use fleet_cli::CliError;
 use fleet_cli::profile::local::target_id;
 use fleet_cli::profile_apply::{
-    Entry, Fs, JOURNAL_INVALID, RealFs, Recovered, manifest, recover, switch,
+    DRIFT, Entry, Fs, JOURNAL_INVALID, RealFs, Recovered, UNOWNED, manifest, recover, switch,
 };
 use fleet_cli::profile_store::{RefEntry, RefName, Refs, Store, StoreLock, resolve_store_root};
 use fleet_core::profile::projection::Trust;
@@ -469,5 +470,202 @@ fn a_journal_naming_a_path_outside_the_target_is_refused_and_kept() -> TestResul
     assert_eq!(done, Recovered::RolledBack);
     assert!(!path.exists());
     assert!(!world.target.join("stray.md").exists());
+    Ok(())
+}
+
+struct Fresh {
+    _dir: tempfile::TempDir,
+    store: Store,
+    lock: StoreLock,
+    target: PathBuf,
+}
+
+impl Fresh {
+    fn new(profiles: &[(&str, Profile)]) -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(dir.path())?;
+        let target = base.join("target");
+        std::fs::create_dir(&target)?;
+        let root = resolve_store_root(
+            Some(&base.join("store")),
+            None,
+            None,
+            Path::new("/home/u"),
+            Path::new("/work"),
+        )?;
+        let store = Store::open(&root)?;
+        let lock = store.lock()?;
+        let fresh = Self {
+            _dir: dir,
+            store,
+            lock,
+            target,
+        };
+        for (name, profile) in profiles {
+            fresh.add(name, profile)?;
+        }
+        Ok(fresh)
+    }
+
+    fn add(&self, name: &str, profile: &Profile) -> TestResult {
+        let hash = self.store.put(&self.lock, profile)?;
+        let mut refs = self.store.read_refs()?;
+        refs.insert(
+            RefName::new(name)?,
+            RefEntry {
+                hash,
+                origin: "local".to_owned(),
+                provenance: "capture".to_owned(),
+            },
+        );
+        self.store.write_refs(&self.lock, &refs)?;
+        Ok(())
+    }
+
+    fn put(&self, path: &str, bytes: &[u8]) -> TestResult {
+        let path = self.target.join(path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    fn switch(&self, name: &str, trust: Trust) -> Result<(), CliError> {
+        let name = RefName::new(name).map_err(|_| CliError::Refused("bad name"))?;
+        switch(&RealFs, &self.store, &self.lock, &self.target, &name, trust).map(|_| ())
+    }
+
+    fn refs_bytes(&self) -> TestResult<Vec<u8>> {
+        Ok(std::fs::read(self.store.root().join("refs.json"))?)
+    }
+
+    fn baseline(&self) -> TestResult<(RefEntry, Profile)> {
+        let refs = self.store.read_refs()?;
+        let entry = refs
+            .get(&RefName::new("baseline")?)
+            .ok_or("no baseline ref")?
+            .clone();
+        let profile = self.store.get(&entry.hash)?;
+        Ok((entry, profile))
+    }
+}
+
+fn refused_with(result: Result<(), CliError>, want: &str) -> TestResult {
+    match result {
+        Err(CliError::Conflict(reason)) if reason == want => Ok(()),
+        other => Err(format!("want Conflict({want}), got {other:?}").into()),
+    }
+}
+
+#[test]
+fn an_edited_owned_file_is_drift_and_the_switch_writes_nothing() -> TestResult {
+    let world = World::new()?;
+    std::fs::write(world.target.join("fleet-ctx/notes.md"), b"edited by hand\n")?;
+    let before = world.state()?;
+    let store_before = world.store_files()?;
+    refused_with(world.switch(&RealFs, "new"), DRIFT)?;
+    assert_eq!(world.state()?, before);
+    assert_eq!(world.store_files()?, store_before);
+    Ok(())
+}
+
+#[test]
+fn a_claude_code_rewrite_of_settings_adding_an_allow_entry_is_not_drift() -> TestResult {
+    let owner = Profile {
+        model: Some("opus".to_owned()),
+        allow: vec!["Bash(cargo test)".to_owned()],
+        ..Profile::default()
+    };
+    let fresh = Fresh::new(&[("owner", owner), ("other", old_profile())])?;
+    fresh.put("settings.json", USER_SETTINGS)?;
+    fresh.switch("owner", Trust::Trusted)?;
+    let path = fresh.target.join("settings.json");
+    let mut live: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let allow = live["permissions"]["allow"]
+        .as_array_mut()
+        .ok_or("no allow list")?;
+    allow.push(serde_json::json!("WebFetch(domain:docs.rs)"));
+    let tmp = fresh.target.join("settings.json.tmp.12345.67890");
+    std::fs::write(&tmp, serde_json::to_vec(&live)?)?;
+    std::fs::rename(&tmp, &path)?;
+    fresh.switch("other", Trust::Untrusted)?;
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(
+        after["permissions"]["allow"],
+        serde_json::json!(["Bash(ls)", "WebFetch(domain:docs.rs)"])
+    );
+    assert!(after.get("model").is_none());
+    Ok(())
+}
+
+#[test]
+fn an_unowned_file_with_other_bytes_refuses_and_writes_nothing() -> TestResult {
+    let fresh = Fresh::new(&[("new", new_profile())])?;
+    fresh.put("fleet-ctx/notes.md", b"my own notes\n")?;
+    let before = tree(&fresh.target)?;
+    let refs_before = fresh.refs_bytes()?;
+    refused_with(fresh.switch("new", Trust::Untrusted), UNOWNED)?;
+    assert_eq!(tree(&fresh.target)?, before);
+    assert_eq!(fresh.refs_bytes()?, refs_before);
+    assert!(manifest(&RealFs, &fresh.store, &fresh.target)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn an_unowned_file_with_identical_bytes_is_adopted() -> TestResult {
+    let fresh = Fresh::new(&[("new", new_profile())])?;
+    fresh.put("fleet-ctx/notes.md", b"new notes\n")?;
+    fresh.switch("new", Trust::Untrusted)?;
+    let applied = manifest(&RealFs, &fresh.store, &fresh.target)?.ok_or("no manifest")?;
+    assert!(applied.owned.files.contains("fleet-ctx/notes.md"));
+    assert_eq!(
+        applied.files.get("fleet-ctx/notes.md"),
+        Some(&hex(b"new notes\n"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_baseline_captures_exactly_the_colliding_paths() -> TestResult {
+    let fresh = Fresh::new(&[("new", new_profile())])?;
+    fresh.put("fleet-ctx/notes.md", b"new notes\n")?;
+    fresh.put("fleet-ctx/other.md", b"unrelated\n")?;
+    fresh.put("skills/beta/SKILL.md", b"my beta\n")?;
+    fresh.put("skills/mine/SKILL.md", b"mine\n")?;
+    fresh.put(
+        "settings.json",
+        b"{\"model\": \"haiku\", \"theme\": \"dark\"}\n",
+    )?;
+    fresh.switch("new", Trust::Untrusted)?;
+    let (entry, profile) = fresh.baseline()?;
+    assert_eq!(entry.origin, "baseline");
+    assert_eq!(entry.provenance, target_id(&fresh.target));
+    let want = Profile {
+        skills: vec![skill("beta", "my beta\n")],
+        context_files: vec![ContextFile {
+            path: "notes.md".to_owned(),
+            text: "new notes\n".to_owned(),
+        }],
+        model: Some("haiku".to_owned()),
+        ..Profile::default()
+    };
+    assert_eq!(profile, want);
+    Ok(())
+}
+
+#[test]
+fn an_unowned_skill_dir_is_overwritten_and_the_baseline_restores_it_byte_equal() -> TestResult {
+    let fresh = Fresh::new(&[("new", new_profile())])?;
+    fresh.put("skills/beta/SKILL.md", b"my beta\n")?;
+    fresh.put("skills/beta/ref/deep.md", b"deep notes\n")?;
+    let mine = tree(&fresh.target.join("skills/beta"))?;
+    fresh.switch("new", Trust::Untrusted)?;
+    assert_eq!(
+        tree(&fresh.target.join("skills/beta"))?,
+        BTreeMap::from([("SKILL.md".to_owned(), b"beta skill\n".to_vec())])
+    );
+    fresh.switch("baseline", Trust::Untrusted)?;
+    assert_eq!(tree(&fresh.target.join("skills/beta"))?, mine);
     Ok(())
 }
