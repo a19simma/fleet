@@ -78,7 +78,10 @@ describe('shell routes', () => {
 			'title="No passkeys"',
 			'You cannot delete your only passkey.',
 			'expires in {ctl.device.minutes} minutes',
-			'maxlength={MAX_LABEL}'
+			'maxlength={MAX_LABEL}',
+			'{#if ctl.reloadFailed}<Notice kind="warning">',
+			"pending={ctl.pending.has('create')}",
+			"pending={ctl.pending.has('device')}"
 		]) {
 			expect(src).toContain(part);
 		}

@@ -40,6 +40,8 @@ export class TimingPage {
 	/** Reads the timing of job `id` with `task` selected and follows the task when it is live. */
 	async load(id: string, task: string | undefined): Promise<void> {
 		this.#stop();
+		this.error = undefined;
+		this.timing = undefined;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const r = await loadTiming(this.#fetch, id, task, this.#path(), abort.signal);

@@ -74,6 +74,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 	{#if ctl.loadError !== undefined}
 		<ErrorState status={ctl.loadError} retryHref="/account" />
 	{:else if ctl.account !== undefined}
+		{#if ctl.reloadFailed}<Notice kind="warning">Could not refresh the account. The lists below may be out of date.</Notice>{/if}
 		<section id="tokens" aria-labelledby="tokens-h" class="mb-8">
 			<h2 id="tokens-h" class="mb-2 text-body font-semibold">API tokens</h2>
 			{#if ctl.created !== undefined}
@@ -91,7 +92,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 						<td>
 							{#if t.status !== 'inactive'}
 								<form onsubmit={onSubmit(() => ctl.revoke(t.id))}>
-									<Button variant="danger" size="sm" disabled={!ready} pending={ctl.pending === `revoke-${t.id}`} pendingLabel="Revoking"
+									<Button variant="danger" size="sm" disabled={!ready} pending={ctl.pending.has(`revoke-${t.id}`)} pendingLabel="Revoking"
 										>Revoke<span class="sr-only"> token {t.label}</span></Button
 									>
 								</form>
@@ -113,7 +114,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 					required
 					{...ctl.errors.create !== undefined ? { error: ctl.errors.create } : {}}
 				/>
-				<div><Button variant="primary" disabled={!ready} pending={ctl.pending === 'create'} pendingLabel="Creating">Create token</Button></div>
+				<div><Button variant="primary" disabled={!ready} pending={ctl.pending.has('create')} pendingLabel="Creating">Create token</Button></div>
 			</form>
 		</section>
 
@@ -132,7 +133,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 									variant="danger"
 									size="sm"
 									disabled={onlyPasskey || !ready}
-									pending={ctl.pending === `pk-${p.id}`}
+									pending={ctl.pending.has(`pk-${p.id}`)}
 									pendingLabel="Deleting"
 									{...onlyPasskey ? { describedby: 'only-passkey' } : {}}>Delete<span class="sr-only"> {p.name}</span></Button
 								>
@@ -157,7 +158,7 @@ a device address show once in CopyOnce and are dropped on dismiss.
 			{/if}
 			{#if ctl.errors.device !== undefined}<Notice kind="error">{ctl.errors.device}</Notice>{/if}
 			<form onsubmit={onSubmit(() => ctl.deviceCode())}>
-				<Button disabled={!ready} pending={ctl.pending === 'device'} pendingLabel="Creating">Create a code for a new device</Button>
+				<Button disabled={!ready} pending={ctl.pending.has('device')} pendingLabel="Creating">Create a code for a new device</Button>
 			</form>
 		</section>
 	{:else}

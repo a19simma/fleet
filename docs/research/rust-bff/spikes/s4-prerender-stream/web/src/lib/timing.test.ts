@@ -253,6 +253,25 @@ describe('TimingPage live log', () => {
 		expect(b.s.requests).toEqual([]);
 	});
 
+	test('timing_page_load_clears_error_and_timing_at_start', async () => {
+		const replies = [new Response('{}', { status: 503 }), new Response(JSON.stringify(body()), { status: 200 })];
+		const fn = ((_: RequestInfo | URL, init?: RequestInit) => {
+			const r = replies.shift();
+			return r === undefined ? new Promise<Response>((_res, rej) => init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')))) : Promise.resolve(r);
+		}) as typeof fetch;
+		const s = streams();
+		const p = new TimingPage(fn, s.transport, new FakeTimer(), () => {}, () => '/jobs/42/timing');
+		await p.load('42', undefined);
+		expect(p.error).toBe(503);
+		void p.load('43', undefined);
+		expect(p.error).toBeUndefined();
+		await flush();
+		expect(p.timing?.jobId).toBe('42');
+		void p.load('44', undefined);
+		expect(p.timing).toBeUndefined();
+		p.dispose();
+	});
+
 	test('timing_page_flushes_decoder_when_stream_ends', async () => {
 		const { p, s } = page(live);
 		await p.load('42', 'c:3');

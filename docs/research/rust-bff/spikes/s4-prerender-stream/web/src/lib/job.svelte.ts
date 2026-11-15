@@ -17,6 +17,8 @@ export class JobPage {
 
 	/** Reads job `id`, raw or pretty; a 401 goes to sign-in. */
 	async load(id: string, raw: boolean, signal?: AbortSignal): Promise<void> {
+		this.error = undefined;
+		this.detail = undefined;
 		const r = await loadJob(this.#fetch, id, raw, this.#path(), signal);
 		if (r.kind === 'aborted') return;
 		if (r.kind === 'signed-out') this.#navigate(r.href);

@@ -131,6 +131,25 @@ describe('job detail', () => {
 		expect(q.detail).toBeUndefined();
 	});
 
+	test('job_page_load_clears_error_and_detail_at_start', async () => {
+		const replies = [new Response('{}', { status: 404 }), new Response(JSON.stringify(body()), { status: 200 })];
+		const fn = ((_: RequestInfo | URL, init?: RequestInit) => {
+			const r = replies.shift();
+			return r === undefined ? new Promise<Response>((_res, rej) => init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')))) : Promise.resolve(r);
+		}) as typeof fetch;
+		const p = new JobPage(fn, () => {}, () => '/jobs/42');
+		await p.load('42', false);
+		expect(p.error).toBe(404);
+		await p.load('43', false);
+		expect(p.detail?.job.id).toBe('42');
+		const abort = new AbortController();
+		const next = p.load('44', true, abort.signal);
+		expect(p.error).toBeUndefined();
+		expect(p.detail).toBeUndefined();
+		abort.abort();
+		await next;
+	});
+
 	test('job_page_load_sets_detail', async () => {
 		const p = new JobPage(fake(200, body()).fn, () => {}, () => '/jobs/42');
 		await p.load('42', false);

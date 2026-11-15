@@ -156,7 +156,7 @@ export class Follower {
 		try {
 			for await (const frame of this.#opts.transport(req, abort.signal)) {
 				if (abort.signal.aborted) return;
-				if (frame.kind === 'chunk') {
+				if (frame.kind === 'chunk' && frame.seq >= this.#nextSeq) {
 					this.#attempts = 0;
 					this.#nextSeq = frame.seq + 1;
 					this.#lastStatus = frame.status;
