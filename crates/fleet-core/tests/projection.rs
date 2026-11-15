@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use fleet_core::profile::local_path::LocalPathRefusal;
+use fleet_core::catalog::{CatalogItem, CatalogKind, RunnerKind};
+use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal};
 use fleet_core::profile::projection::{
-    BLOCK_BEGIN, BLOCK_END, Captured, ClaudeMdOwnership, DropReason, Dropped, Owned, Plan,
-    PlanError, PlanInput, Prior, TargetKind, TargetSnapshot, Trust, apply_plan, capture,
+    BLOCK_BEGIN, BLOCK_END, CaptureError, Captured, ClaudeMdOwnership, DropReason, Dropped, Owned,
+    PermissionIntent, Plan, PlanError, PlanInput, Prior, TargetKind, TargetSnapshot, Trust,
+    apply_plan, capture,
 };
 use fleet_core::text::is_hostile;
 use fleet_core::tools::ToolSpec;
@@ -42,6 +44,7 @@ fn plan_with(
         owned,
         trust,
         composed,
+        legacy: &[],
     })
 }
 
@@ -877,7 +880,7 @@ fn capture_refuses_a_malformed_managed_block() {
     ] {
         assert_eq!(
             capture(TargetKind::User, &snapshot(&[("CLAUDE.md", &text)], None)),
-            Err(fleet_core::profile::projection::CaptureError::ManagedBlock)
+            Err(CaptureError::ManagedBlock)
         );
     }
 }
@@ -1119,4 +1122,481 @@ fn a_tampered_manifest_path_refuses_the_plan() -> TestResult {
     let plan = plan_with(&Profile::default(), &target, &valid, Trust::Trusted, None)?;
     assert_eq!(plan.removes, vec!["fleet-ctx/old.md".to_owned()]);
     Ok(())
+}
+
+fn job(
+    profile: &Profile,
+    runner: RunnerKind,
+    composed: Option<&Composed>,
+    legacy: &[CatalogItem],
+) -> Result<Plan, PlanError> {
+    apply_plan(&PlanInput {
+        kind: TargetKind::JobBundle { runner },
+        profile,
+        target: &TargetSnapshot::default(),
+        owned: &Owned::default(),
+        trust: Trust::Trusted,
+        composed,
+        legacy,
+    })
+}
+
+fn job_composed(profile: &Profile, legacy: &[CatalogItem]) -> Result<Composed, Box<dyn Error>> {
+    let legacy_ctx: Vec<String> = legacy
+        .iter()
+        .filter(|i| i.kind() == CatalogKind::Context)
+        .map(|i| format!("{}.md", i.name()))
+        .collect();
+    let imports: Vec<&str> = profile
+        .context_files
+        .iter()
+        .map(|c| c.path.as_str())
+        .chain(legacy_ctx.iter().map(String::as_str))
+        .collect();
+    Ok(compose(
+        None,
+        PlatformLayer::On,
+        profile.claude_md.as_deref().unwrap_or(""),
+        None,
+        &imports,
+    )?)
+}
+
+fn written(plan: &Plan) -> BTreeMap<String, String> {
+    plan.writes
+        .iter()
+        .flat_map(|w| w.files.iter())
+        .map(|f| {
+            (
+                f.path.clone(),
+                String::from_utf8_lossy(&f.bytes).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn owned_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+        .collect()
+}
+
+fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn golden_v1_full() -> Profile {
+    Profile {
+        claude_md: Some("be brief".to_owned()),
+        context_files: vec![file("a/x.md", "X"), file("y.md", "Y")],
+        prompt_prefix: Some("PRE ".to_owned()),
+        prompt_template: Some("do: {prompt}!".to_owned()),
+        skills: vec![Skill {
+            name: "lint".to_owned(),
+            files: vec![file("SKILL.md", "S"), file("ref/r.md", "R")],
+        }],
+        allow: strs(&["Read", "Bash(git push*)"]),
+        deny: strs(&["Bash(rm *)"]),
+        model: Some("opus".to_owned()),
+        max_turns: Some(900),
+        max_budget_usd: Some(250),
+        settings: Some(Settings {
+            permissions: Some(SettingsPermissions {
+                allow: strs(&["Grep"]),
+                deny: strs(&["WebFetch"]),
+            }),
+            model: Some("opus".to_owned()),
+            attribution: Some(Attribution {
+                commit: Some("by fleet".to_owned()),
+                pr: None,
+            }),
+        }),
+        ..Profile::default()
+    }
+}
+
+fn golden_legacy_effective() -> Result<Vec<CatalogItem>, Box<dyn Error>> {
+    Ok(vec![
+        CatalogItem::new(
+            CatalogKind::Skill,
+            "s1",
+            "fmt",
+            "---\nname: fmt\n---\nformat it",
+        )?,
+        CatalogItem::new(
+            CatalogKind::Subagent,
+            "a1",
+            "review",
+            "---\nname: review\n---\nrev",
+        )?,
+        CatalogItem::new(CatalogKind::Context, "c1", "rules", "CTX")?,
+        CatalogItem::new(CatalogKind::Tool, "t1", "jq", "1.7.1")?,
+    ])
+}
+
+#[test]
+fn job_bundle_matches_the_c1_golden_v1_layout() -> TestResult {
+    let profile = golden_v1_full();
+    let composed = job_composed(&profile, &[])?;
+    let plan = job(&profile, RunnerKind::Claude, Some(&composed), &[])?;
+    assert_eq!(
+        written(&plan),
+        owned_map(&[
+            (
+                "CLAUDE.md",
+                "be brief\n@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n"
+            ),
+            (".claude/ctx/a/x.md", "X"),
+            (".claude/ctx/y.md", "Y"),
+            ("skills/lint/SKILL.md", "S"),
+            ("skills/lint/ref/r.md", "R"),
+        ])
+    );
+    assert_eq!(plan.settings, None);
+    assert_eq!(plan.withheld_allow, Vec::<String>::new());
+    assert_eq!(
+        plan.permissions,
+        Some(PermissionIntent {
+            allow: strs(&["Read", "Bash(git push*)", "Grep"]),
+            deny: strs(&["Bash(rm *)", "WebFetch"]),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_lays_legacy_snapshot_items_at_the_c1_golden_v3_paths() -> TestResult {
+    let profile = golden_v1_full();
+    let legacy = golden_legacy_effective()?;
+    let composed = job_composed(&profile, &legacy)?;
+    let plan = job(&profile, RunnerKind::Claude, Some(&composed), &legacy)?;
+    assert_eq!(
+        written(&plan),
+        owned_map(&[
+            (
+                "CLAUDE.md",
+                "be brief\n@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n@.claude/ctx/rules.md\n"
+            ),
+            (".claude/ctx/a/x.md", "X"),
+            (".claude/ctx/y.md", "Y"),
+            (".claude/ctx/rules.md", "CTX"),
+            ("skills/lint/SKILL.md", "S"),
+            ("skills/lint/ref/r.md", "R"),
+            ("skills/fmt/SKILL.md", "---\nname: fmt\n---\nformat it"),
+            ("agents/review.md", "---\nname: review\n---\nrev"),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_writes_inline_subagents_at_agents_name_md() -> TestResult {
+    let profile = Profile {
+        subagents: vec![Subagent::new("planner", "plan things\n")?],
+        ..Profile::default()
+    };
+    let composed = job_composed(&profile, &[])?;
+    let plan = job(&profile, RunnerKind::Claude, Some(&composed), &[])?;
+    assert_eq!(
+        written(&plan),
+        owned_map(&[("CLAUDE.md", ""), ("agents/planner.md", "plan things\n")])
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_writes_agents_md_for_runners_other_than_claude() -> TestResult {
+    let profile = golden_v1_full();
+    let composed = job_composed(&profile, &[])?;
+    for runner in [RunnerKind::Codex, RunnerKind::Kimi] {
+        let files = written(&job(&profile, runner, Some(&composed), &[])?);
+        assert_eq!(files.get("AGENTS.md"), Some(&composed.agents_md));
+        assert_eq!(files.get("CLAUDE.md"), Some(&composed.claude_md));
+    }
+    let claude = written(&job(&profile, RunnerKind::Claude, Some(&composed), &[])?);
+    assert_eq!(claude.get("AGENTS.md"), None);
+    Ok(())
+}
+
+#[test]
+fn job_bundle_without_composed_text_is_refused() {
+    assert_eq!(
+        job(&golden_v1_full(), RunnerKind::Claude, None, &[]),
+        Err(PlanError::KindMismatch)
+    );
+}
+
+#[test]
+fn job_bundle_with_a_prior_manifest_is_refused() -> TestResult {
+    let profile = Profile::default();
+    let composed = job_composed(&profile, &[])?;
+    let owned = Owned {
+        files: BTreeSet::from(["agents/old.md".to_owned()]),
+        ..Owned::default()
+    };
+    let got = apply_plan(&PlanInput {
+        kind: TargetKind::JobBundle {
+            runner: RunnerKind::Claude,
+        },
+        profile: &profile,
+        target: &TargetSnapshot::default(),
+        owned: &owned,
+        trust: Trust::Trusted,
+        composed: Some(&composed),
+        legacy: &[],
+    });
+    assert_eq!(got, Err(PlanError::KindMismatch));
+    Ok(())
+}
+
+#[test]
+fn user_target_refuses_legacy_snapshot_items() -> TestResult {
+    let legacy = golden_legacy_effective()?;
+    let got = apply_plan(&PlanInput {
+        kind: TargetKind::User,
+        profile: &Profile::default(),
+        target: &TargetSnapshot::default(),
+        owned: &Owned::default(),
+        trust: Trust::Trusted,
+        composed: None,
+        legacy: &legacy,
+    });
+    assert_eq!(got, Err(PlanError::KindMismatch));
+    Ok(())
+}
+
+#[test]
+fn job_bundle_refuses_composed_text_without_the_context_imports() -> TestResult {
+    let profile = golden_v1_full();
+    let missing = compose(None, PlatformLayer::On, "be brief", None, &["a/x.md"])?;
+    assert_eq!(
+        job(&profile, RunnerKind::Claude, Some(&missing), &[]),
+        Err(PlanError::ComposedImports)
+    );
+    let glued = Composed {
+        claude_md: "be brief@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n".to_owned(),
+        agents_md: String::new(),
+    };
+    assert_eq!(
+        job(&profile, RunnerKind::Claude, Some(&glued), &[]),
+        Err(PlanError::ComposedImports)
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_fixed_prefix_skips_the_path_guard() -> TestResult {
+    assert_eq!(
+        LocalPath::new(".claude/ctx/a/x.md").err(),
+        Some(LocalPathRefusal::LeadingDot)
+    );
+    let profile = Profile {
+        context_files: vec![file("a/x.md", "X")],
+        ..Profile::default()
+    };
+    let composed = job_composed(&profile, &[])?;
+    let plan = job(&profile, RunnerKind::Claude, Some(&composed), &[])?;
+    assert!(written(&plan).contains_key(".claude/ctx/a/x.md"));
+    Ok(())
+}
+
+fn empty_composed() -> Composed {
+    Composed {
+        claude_md: String::new(),
+        agents_md: String::new(),
+    }
+}
+
+fn job_ctx(path: &str) -> Result<Plan, PlanError> {
+    let profile = Profile {
+        context_files: vec![file(path, "t")],
+        ..Profile::default()
+    };
+    let composed = Composed {
+        claude_md: format!("@.claude/ctx/{path}\n"),
+        agents_md: String::new(),
+    };
+    job(&profile, RunnerKind::Claude, Some(&composed), &[])
+}
+
+fn job_skill(name: &str, path: &str) -> Result<Plan, PlanError> {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: name.to_owned(),
+            files: vec![file(path, "t")],
+        }],
+        ..Profile::default()
+    };
+    let composed = empty_composed();
+    job(&profile, RunnerKind::Claude, Some(&composed), &[])
+}
+
+#[test]
+fn job_bundle_hostile_profile_segments_are_refused_by_the_path_guard() {
+    let long = "a".repeat(5000);
+    let table: &[(&str, &str, LocalPathRefusal)] = &[
+        ("ctx empty", "", LocalPathRefusal::Empty),
+        ("ctx over-long", &long, LocalPathRefusal::TooLong),
+        ("ctx absolute", "/etc/x.md", LocalPathRefusal::Absolute),
+        ("ctx drive", "C:/x.md", LocalPathRefusal::Absolute),
+        ("ctx backslash", "a\\x.md", LocalPathRefusal::Backslash),
+        ("ctx traversal", "../x.md", LocalPathRefusal::Traversal),
+        ("ctx dot", "a/./x.md", LocalPathRefusal::DotComponent),
+        (
+            "ctx empty label",
+            "a//x.md",
+            LocalPathRefusal::EmptyComponent,
+        ),
+        (
+            "ctx dot-leading",
+            ".github/x.md",
+            LocalPathRefusal::LeadingDot,
+        ),
+        ("ctx CR", "a\rx.md", LocalPathRefusal::Hostile),
+        ("ctx CRLF", "a\r\nx.md", LocalPathRefusal::Hostile),
+        ("ctx NEL", "a\u{85}x.md", LocalPathRefusal::Hostile),
+        ("ctx U+2028", "a\u{2028}x.md", LocalPathRefusal::Hostile),
+        (
+            "ctx drive-like stream",
+            "a:b.md",
+            LocalPathRefusal::Absolute,
+        ),
+        ("ctx stream", "ab:c.md", LocalPathRefusal::StreamSeparator),
+        (
+            "ctx trailing dot",
+            "x.",
+            LocalPathRefusal::TrailingDotOrSpace,
+        ),
+        (
+            "ctx trailing space",
+            "x.md ",
+            LocalPathRefusal::TrailingDotOrSpace,
+        ),
+        ("ctx reserved", "CON", LocalPathRefusal::WindowsReserved),
+        (
+            "ctx reserved ext",
+            "nul.md",
+            LocalPathRefusal::WindowsReserved,
+        ),
+    ];
+    for (row, path, want) in table {
+        assert_eq!(job_ctx(path), Err(PlanError::Path(*want)), "{row}");
+    }
+    let skills: &[(&str, &str, &str, LocalPathRefusal)] = &[
+        (
+            "skill name traversal",
+            "..",
+            "SKILL.md",
+            LocalPathRefusal::SkillName,
+        ),
+        (
+            "skill name slash",
+            "a/b",
+            "SKILL.md",
+            LocalPathRefusal::SkillName,
+        ),
+        (
+            "skill name dot",
+            ".hidden",
+            "SKILL.md",
+            LocalPathRefusal::SkillName,
+        ),
+        (
+            "skill file traversal",
+            "lint",
+            "../x.md",
+            LocalPathRefusal::Traversal,
+        ),
+        (
+            "skill file dot",
+            "lint",
+            ".env",
+            LocalPathRefusal::LeadingDot,
+        ),
+        (
+            "skill file backslash",
+            "lint",
+            "a\\b.md",
+            LocalPathRefusal::Backslash,
+        ),
+    ];
+    for (row, name, path, want) in skills {
+        assert_eq!(job_skill(name, path), Err(PlanError::Path(*want)), "{row}");
+    }
+}
+
+#[test]
+fn job_bundle_refuses_profile_paths_that_fold_onto_one_file() {
+    let profile = Profile {
+        context_files: vec![file("A.md", "1"), file("a.md", "2")],
+        ..Profile::default()
+    };
+    let composed = Composed {
+        claude_md: "@.claude/ctx/A.md\n@.claude/ctx/a.md\n".to_owned(),
+        agents_md: String::new(),
+    };
+    assert_eq!(
+        job(&profile, RunnerKind::Claude, Some(&composed), &[]),
+        Err(PlanError::Path(LocalPathRefusal::CaseCollision))
+    );
+    let nfc = Profile {
+        context_files: vec![file("caf\u{e9}.md", "1"), file("cafe\u{301}.md", "2")],
+        ..Profile::default()
+    };
+    let composed = Composed {
+        claude_md: "@.claude/ctx/caf\u{e9}.md\n@.claude/ctx/cafe\u{301}.md\n".to_owned(),
+        agents_md: String::new(),
+    };
+    assert_eq!(
+        job(&nfc, RunnerKind::Claude, Some(&composed), &[]),
+        Err(PlanError::Path(LocalPathRefusal::NormalizationCollision))
+    );
+}
+
+#[test]
+fn job_bundle_refuses_a_legacy_skill_on_an_inline_skill_directory() -> TestResult {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "Fmt".to_owned(),
+            files: vec![file("ref.md", "r")],
+        }],
+        ..Profile::default()
+    };
+    let legacy = vec![CatalogItem::new(CatalogKind::Skill, "s1", "fmt", "body")?];
+    assert_eq!(
+        job(
+            &profile,
+            RunnerKind::Claude,
+            Some(&empty_composed()),
+            &legacy
+        ),
+        Err(PlanError::Path(LocalPathRefusal::CaseCollision))
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_keeps_marker_lines_in_composed_text() -> TestResult {
+    let profile = Profile {
+        claude_md: Some(format!("{BLOCK_BEGIN}\nx\n{BLOCK_END}\n")),
+        ..Profile::default()
+    };
+    let composed = job_composed(&profile, &[])?;
+    let plan = job(&profile, RunnerKind::Claude, Some(&composed), &[])?;
+    assert_eq!(written(&plan).get("CLAUDE.md"), Some(&composed.claude_md));
+    Ok(())
+}
+
+#[test]
+fn capture_refuses_a_job_bundle_target() {
+    assert_eq!(
+        capture(
+            TargetKind::JobBundle {
+                runner: RunnerKind::Claude
+            },
+            &TargetSnapshot::default()
+        ),
+        Err(CaptureError::KindMismatch)
+    );
 }
