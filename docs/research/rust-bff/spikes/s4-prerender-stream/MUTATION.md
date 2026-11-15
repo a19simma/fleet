@@ -15,7 +15,7 @@ Both survivors were rerun after the new tests and are killed.
 
 Request-driven stream and `--port` mutants, not counted in the totals above, each run on its own. First design of `src/stream.rs`: 13 mutants, 11 killed, 2 survived (`deadline <= wake` to `<`, an exact tie no timed wire test hits; `sleep_until(deadline)` dropped before the stream ends). Fixes: a pure `plan_wait` seam with a tie unit test in `src/stream.rs`, and a lower bound on elapsed time in `duration_ends_the_stream_even_when_the_heartbeat_is_longer`. After that, 6 `plan_wait` mutants (the tie one included, run with `cargo test --lib`) and 3 more were all killed. `src/main.rs`: 4 mutants, 3 killed by the unit tests; `let port = DEFAULT_PORT;` survives them and is killed by the first-run e2e driver (`server on <port> not ready`), which T24 replaced with the Playwright suite.
 
-Out of scope: the handshake module of the first run was not mutated; it has since been removed.
+Out of scope: the handshake module of the first run was not mutated; it has since been removed. The `me:` and `app:me route` rows below mutated the JSON user route of the first run, which is also removed.
 
 | Mutant | Result | First killing test |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Out of scope: the handshake module of the first run was not mutated; it has sinc
 
 ## Proxy path guards (`src/proxy.rs`)
 
-Each mutant deletes or weakens one guard in `classify`, `visible` or `proxied` on a scratch copy of the spike, runs `cargo test --test proxy --no-fail-fast`, then restores the copy. The tracked file was never edited. 11 mutants, 11 killed. The hostile and raw tables collect every failing row before they assert, so the rows listed are every row that went red, not only the first.
+Each mutant deletes or weakens one guard in `classify`, `visible` or `proxied` on a scratch copy of the spike, runs `cargo test --test proxy --no-fail-fast`, then restores the copy. The tracked file was never edited. The T8 worker recorded 11 mutants, 11 killed. Unverified: the scratch-copy run left no artifact and the gate did not re-run it. The hostile and raw tables collect every failing row before they assert, so the rows listed are every row that went red, not only the first.
 
 | Guard | Mutation | Rows red | Red test |
 | --- | --- | --- | --- |
@@ -80,7 +80,7 @@ Each mutant deletes or weakens one guard in `classify`, `visible` or `proxied` o
 | visible: no `%` | drop `b'%'` from the refused bytes | lone %, bad escape, %252e%252e, %252f | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
 | dot segment | delete `decoded == b"."` | . | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
 | dot-dot segment | delete `decoded == b".."` | .., ../ before root, %2e%2e, %2E%2e, .%2e, %2e%2e in enroll, %2e%2e in passkey | hostile_paths_get_400_with_fixed_text_and_no_upstream_request |
-| case-sensitive root | `PAGE_ROOTS.contains` to `eq_ignore_ascii_case` | /WORK and the other case variants | case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied, near_misses_of_the_allowlist_are_not_proxied |
+| case-sensitive root | `PAGE_ROOTS.contains` to `eq_ignore_ascii_case` | /WORK, /Work/acme, /Pitfalls, /BOX-TOKENS (page roots only. Inferred from the match arm, no artifact: the passkey, static, logout and enroll variants match other arms) | case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied |
 
 Every row has a positive control: a near-identical path that the same request forwards, and the fake upstream records it.
 

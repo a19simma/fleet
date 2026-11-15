@@ -15,11 +15,11 @@ A `FROM scratch` image holding one static x86-64 musl binary. No shell, no envir
 
 `docker run --rm --read-only --user 65532:65532 -p 8080:8080 <tag> --port 8080 --origin https://poc.example.test --grpc-url http://fleet.example.test:7071 --web-url http://fleet.example.test:7070`
 
-Arguments after the tag replace the image's default `--port 8080`, so pass `--port 8080` again. Without `--origin`, `--grpc-url` and `--web-url` the binary exits with an error.
+The image sets no default arguments, so pass all four flags after the tag. Without `--origin`, `--grpc-url` and `--web-url` the binary exits with an error.
 
 Flags:
 
-- `--port <n>`: listen port. The image passes `--port 8080`. Default 3000 outside the image.
+- `--port <n>`: listen port, default 3000. Pass `--port 8080` to match the exposed port.
 - `--origin <url>`: required. Public origin of the PoC, an absolute http or https URL with no path, query, fragment or userinfo.
 - `--grpc-url <url>`: required. fleet-server internal gRPC listener (7071, h2c), absolute http or https, no query, fragment or userinfo.
 - `--web-url <url>`: required. fleet-server web listener (7070), same rules as `--grpc-url`.
@@ -41,4 +41,11 @@ Served by the binary (`src/lib.rs`, `src/session.rs`):
 - `POST /s4.v1.StreamService/Watch`: Connect demo stream. Request fields `heartbeat_ms` and `duration_ms` set the heartbeat interval and the stream length.
 - Embedded build files: built pages and `200.html` `no-cache`, `/_app/immutable/*` immutable.
 
-Proxied to `--web-url`: the ten unported nav roots and paths under them, `/passkey/{login,setup,enroll}/{start,finish}`, `/static/passkey.js`, `/logout` and `/enroll/<code>`. Any other extension-less path gets `200.html`. Request bodies cap at 4 KiB on `/api/*` and the stream services, 64 KiB on proxied paths.
+Proxied to `--web-url`: the ten unported nav roots and paths under them, `/passkey/{login,setup,enroll}/{start,finish}`, `/static/passkey.js`, `/logout` and `/enroll/<code>`. Any other extension-less path gets `200.html`. Request bodies cap at 4 KiB on `/api/*` and the stream services (`MAX_API_BODY`, `src/body_cap.rs`), 64 KiB on proxied paths (`MAX_PROXY_BODY`, `src/proxy.rs`).
+
+Proxy admission (`src/proxy.rs`):
+
+- HTTP/1 in absolute form is 400. HTTP/2 (h2c) is accepted when the request authority is absent or equals the `--origin` host and port, with scheme `http` or `https`.
+- `Transfer-Encoding` is 411. A `Content-Length` over 64 KiB is 413. A body with no length, which HTTP/2 allows, is buffered up to 64 KiB; over that it is 413, and a failed read is 400.
+- The upstream gets `RESPONSE_HEAD_TIMEOUT` (30 s) to send its response head.
+- `/passkey/add/{start,finish}` is off the allowlist (F9 scope); s4 does not port the Add passkey button.
