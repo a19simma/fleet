@@ -15,7 +15,7 @@ pub use stream::{
     effective_duration, effective_heartbeat,
 };
 
-/// Generated Connect and message types for `s4.v1`.
+/// Generated Connect and message types for `s4.v1` and `poc.v1`.
 pub mod proto {
     connectrpc::include_generated!();
 }
