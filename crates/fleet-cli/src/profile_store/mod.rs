@@ -77,6 +77,9 @@ fn io(e: &std::io::Error) -> StoreError {
 
 const REF_NAME_MAX: usize = 64;
 
+/// The most entries [`Store::objects`] reads from `objects/`.
+pub const MAX_OBJECTS: usize = 65_536;
+
 /// A local profile name: 1 to 64 of `A-Z a-z 0-9 . _ -`, not starting with `.` or `-`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RefName(String);
@@ -363,6 +366,57 @@ impl Store {
             }
         }
         Ok(refs)
+    }
+
+    /// Every hash with a regular file at `objects/<hash>.json`, in hash order. Other entries
+    /// are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::TooLarge`] past [`MAX_OBJECTS`] entries, else [`StoreError::Io`].
+    pub fn objects(&self) -> Result<Vec<ProfileHash>, StoreError> {
+        let entries = std::fs::read_dir(self.root.join("objects")).map_err(|e| io(&e))?;
+        let mut out = Vec::new();
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_OBJECTS {
+                return Err(StoreError::TooLarge);
+            }
+            let entry = entry.map_err(|e| io(&e))?;
+            let name = entry.file_name();
+            let Some(hash) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|h| ProfileHash::from_hex(h).ok())
+            else {
+                continue;
+            };
+            if entry.file_type().map_err(|e| io(&e))?.is_file() {
+                out.push(hash);
+            }
+        }
+        out.sort_by_key(ToString::to_string);
+        Ok(out)
+    }
+
+    /// Deletes `objects/<hash>.json`; an absent object is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotRegularFile`] when the entry is not a regular file, else
+    /// [`StoreError::Io`].
+    pub fn remove_object(&self, _lock: &StoreLock, hash: &ProfileHash) -> Result<(), StoreError> {
+        let path = self.object_path(hash);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Err(StoreError::NotRegularFile),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(&e)),
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io(&e)),
+        }
     }
 
     /// Replaces `refs.json` via a temporary file and rename.

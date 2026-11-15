@@ -402,6 +402,15 @@ pub enum ProfileAction {
         #[arg(long)]
         force: bool,
     },
+    /// Delete store objects no local profile, active pointer or switch journal refers to.
+    Gc {
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// List the objects gc would delete and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// A column `fleet stats` groups its rows by.
@@ -1253,6 +1262,9 @@ async fn run_profile(
         ),
         ProfileAction::Rm { name, store, force } => {
             profile::local::rm(&name, store.as_deref(), force, local, out)
+        }
+        ProfileAction::Gc { store, dry_run } => {
+            profile::local::gc(store.as_deref(), dry_run, local, out)
         }
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
