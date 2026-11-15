@@ -12,7 +12,7 @@ use axum::{
 use fake::{Fake, Reply};
 use s4_prerender_stream::fleet::v1::GetSessionReply;
 use s4_prerender_stream::{
-    MAX_CREDENTIAL_LEN, MESSAGE_UNAVAILABLE, READY_TIMEOUT, StreamService, Upstream,
+    LogLimits, MAX_CREDENTIAL_LEN, MESSAGE_UNAVAILABLE, READY_TIMEOUT, Upstream,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -58,7 +58,7 @@ async fn send(
     cookies: &[&[u8]],
     upstream: Upstream,
 ) -> Result<Answer, Box<dyn std::error::Error>> {
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let mut req = Request::builder().uri(path);
     for cookie in cookies {
         req = req.header(header::COOKIE, header::HeaderValue::from_bytes(cookie)?);

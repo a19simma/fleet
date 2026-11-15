@@ -10,8 +10,8 @@ use std::{
 
 use fake_web::{Answer, FakeWeb};
 use s4_prerender_stream::{
-    BAD_REQUEST, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT, StreamService,
-    UPSTREAM_DOWN, Upstream, WebProxy,
+    BAD_REQUEST, LogLimits, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT, UPSTREAM_DOWN,
+    Upstream, WebProxy,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -41,7 +41,7 @@ async fn bff(web: &str) -> Result<Bff, Box<dyn std::error::Error>> {
 }
 
 async fn serve(proxy: WebProxy) -> Result<Bff, Box<dyn std::error::Error>> {
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let upstream = Upstream::lazy("http://127.0.0.1:1")?;
     let app = s4_prerender_stream::app(stream, upstream, proxy);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;

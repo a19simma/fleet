@@ -66,7 +66,7 @@ fn validate(raw: &str) -> Result<AsciiMetadataValue, InvalidCredential> {
 }
 
 /// A validated browser session id.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(AsciiMetadataValue);
 
 impl SessionId {

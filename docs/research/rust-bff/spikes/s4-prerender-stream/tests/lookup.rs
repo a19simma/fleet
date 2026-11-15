@@ -5,9 +5,8 @@ use axum::{
     http::{Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use s4_prerender_stream::{Resolution, StreamService, Upstream, csp_for, resolve};
+use s4_prerender_stream::{LogLimits, Resolution, Upstream, csp_for, resolve};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 use tower::ServiceExt;
 
 fn idle_proxy() -> s4_prerender_stream::WebProxy {
@@ -21,7 +20,7 @@ async fn get(path: &str) -> Response<Body> {
         .uri(path)
         .body(Body::empty())
         .expect("valid request");
-    let stream = StreamService::new(Duration::from_secs(1)).expect("interval");
+    let stream = LogLimits::default();
     let upstream = Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
     s4_prerender_stream::app(stream, upstream, idle_proxy())
         .oneshot(req)

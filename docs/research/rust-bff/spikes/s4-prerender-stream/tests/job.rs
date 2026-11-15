@@ -15,9 +15,9 @@ use s4_prerender_stream::fleet::v1::{
     ReadTranscriptRequest, TranscriptChunk,
 };
 use s4_prerender_stream::{
-    CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, MAX_JOB_QUERY,
-    MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES, MESSAGE_NOT_FOUND,
-    MESSAGE_UNAVAILABLE, PAGE_LIMIT, StreamService, Upstream, WebProxy,
+    CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, LogLimits,
+    MAX_JOB_QUERY, MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES,
+    MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PAGE_LIMIT, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -72,7 +72,7 @@ async fn signed_in_fake() -> Result<Fake, Error> {
 async fn send_with(path: &str, fake: &Fake, max_pages: usize) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT).with_max_pages(max_pages);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let req = Request::builder()
         .uri(path)
         .header(header::COOKIE, COOKIE)

@@ -10,7 +10,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use fake::{Fake, Reply};
-use s4_prerender_stream::{READY_TIMEOUT, StreamService, Upstream};
+use s4_prerender_stream::{LogLimits, READY_TIMEOUT, Upstream};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
@@ -33,7 +33,7 @@ fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Err
 }
 
 async fn get(path: &str, upstream: Upstream) -> Result<Answer, Box<dyn std::error::Error>> {
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let req = Request::builder().uri(path).body(Body::empty())?;
     let res = tokio::time::timeout(
         OUTER,

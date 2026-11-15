@@ -1,4 +1,4 @@
-//! F16 `poc.v1.LogService/Follow` bridged to the fake `StreamShellLog`: heartbeats, chunks, refusals, cap and cancel.
+//! F16 `poc.v1.LogService/Follow` bridged to the fake `StreamShellLog`: heartbeats, chunks, refusals, caps, lifetime and cancel.
 
 #[expect(dead_code, reason = "this binary uses only part of the shared fake")]
 mod fake;
@@ -7,7 +7,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
 };
 use connectrpc::{
     ErrorCode,
@@ -15,8 +15,8 @@ use connectrpc::{
 };
 use fake::{Call, Fake, Reply, SCRIPTED, Step};
 use s4_prerender_stream::{
-    MAX_LOG_STREAMS, MESSAGE_BAD_FOLLOW, MESSAGE_FORBIDDEN, SESSION_HEADER, StreamService,
-    Upstream, WebProxy,
+    LogLimits, MAX_LOG_LIFETIME, MAX_LOG_STREAMS, MAX_SESSION_LOG_STREAMS, MESSAGE_BAD_FOLLOW,
+    MESSAGE_FORBIDDEN, MESSAGE_SESSION_STREAMS, SESSION_HEADER, Upstream, WebProxy,
     fleet::v1::{ShellStatus as UpShellStatus, StreamShellLogChunk, StreamShellLogRequest},
     proto::poc::v1::{
         FollowRequest, FollowResponse, LogServiceClient, ShellStatus, follow_response,
@@ -73,8 +73,18 @@ async fn start_with(
     cap: usize,
     call_timeout: Duration,
 ) -> Result<Live, Error> {
-    let stream = StreamService::new(heartbeat)?.with_max_log_streams(cap);
-    let app = s4_prerender_stream::app(stream, upstream(fake, call_timeout)?, idle_proxy()?);
+    let limits = LogLimits::default()
+        .with_heartbeat(heartbeat)?
+        .with_max_streams(cap);
+    start_limits(fake, limits, call_timeout).await
+}
+
+async fn start_limits(
+    fake: &Fake,
+    limits: LogLimits,
+    call_timeout: Duration,
+) -> Result<Live, Error> {
+    let app = s4_prerender_stream::app(limits, upstream(fake, call_timeout)?, idle_proxy()?);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -88,9 +98,13 @@ async fn start_with(
 }
 
 fn client(live: &Live) -> Result<Client, Error> {
+    client_as(live, COOKIE)
+}
+
+fn client_as(live: &Live, cookie: &'static str) -> Result<Client, Error> {
     let config = ClientConfig::new(format!("http://{}", live.addr).parse()?)
         .with_default_header(header::ORIGIN, ORIGIN)
-        .with_default_header(header::COOKIE, COOKIE);
+        .with_default_header(header::COOKIE, cookie);
     Ok(LogServiceClient::new(HttpClient::plaintext(), config))
 }
 
@@ -434,7 +448,7 @@ async fn origin_and_cookie_are_checked_before_any_upstream_call() -> TestResult 
     ];
     for (n, (origins, cookie, want)) in refused.into_iter().enumerate() {
         let app = s4_prerender_stream::app(
-            StreamService::new(Duration::from_secs(1))?,
+            LogLimits::default(),
             upstream(&fake, CALL_TIMEOUT)?,
             idle_proxy()?,
         );
@@ -544,11 +558,138 @@ fn stream_cap_is_16() {
     assert_eq!(MAX_LOG_STREAMS, 16);
 }
 
+#[test]
+fn default_limits_are_the_named_constants() {
+    assert_eq!(MAX_SESSION_LOG_STREAMS, 4);
+    assert_eq!(MAX_LOG_LIFETIME, Duration::from_secs(3600));
+    let limits = LogLimits::default();
+    assert_eq!(limits.heartbeat(), Duration::from_secs(30));
+    assert_eq!(limits.max_streams(), MAX_LOG_STREAMS);
+    assert_eq!(limits.max_per_session(), MAX_SESSION_LOG_STREAMS);
+    assert_eq!(limits.lifetime(), MAX_LOG_LIFETIME);
+    assert!(LogLimits::default().with_heartbeat(Duration::ZERO).is_err());
+}
+
+async fn raw_refusal(addr: SocketAddr) -> Result<String, Error> {
+    let body = [0u8, 0, 0, 0, 2, b'{', b'}'];
+    let head = format!(
+        "POST {FOLLOW} HTTP/1.1\r\nHost: {addr}\r\nOrigin: {ORIGIN}\r\nCookie: {COOKIE}\r\nContent-Type: application/connect+json\r\nConnect-Protocol-Version: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut sock = TcpStream::connect(addr).await?;
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(&body).await?;
+    let mut buf = Vec::new();
+    timeout(OUTER, sock.read_to_end(&mut buf)).await??;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[tokio::test]
+async fn session_cap_refuses_the_fifth_stream_but_not_another_session() -> TestResult {
+    let fake = Fake::start().await?;
+    fake.script_stream(vec![]);
+    let live = start(&fake, Duration::from_secs(3600), MAX_LOG_STREAMS).await?;
+    let mine = client(&live)?;
+    let mut open = Vec::new();
+    for n in 0..MAX_SESSION_LOG_STREAMS {
+        let opened = timeout(OUTER, mine.follow(follow_request(0))).await?;
+        open.push(opened.map_err(|e| format!("stream {n} under the session cap refused: {e:?}"))?);
+    }
+    let want = MAX_SESSION_LOG_STREAMS;
+    assert_eq!(shell_log_calls(&fake, want).await.len(), want);
+    let refusal = raw_refusal(live.addr).await?;
+    assert!(
+        refusal.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(MESSAGE_SESSION_STREAMS), "{refusal}");
+    assert!(!refusal.contains("sid-abc123"), "cookie echoed");
+    assert_eq!(
+        shell_log_calls(&fake, want + 1).await.len(),
+        want,
+        "no call over the session cap"
+    );
+    let theirs = client_as(&live, "__Host-fleet_session=sid-other")?;
+    let other = timeout(OUTER, theirs.follow(follow_request(0))).await?;
+    assert!(other.is_ok(), "another session still gets a slot");
+    open.pop();
+    let mut freed = false;
+    let deadline = Instant::now() + OUTER;
+    while Instant::now() < deadline {
+        if raw_status(live.addr, Some(ORIGIN)).await? == "HTTP/1.1 200 OK" {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "a dropped stream frees its session slot");
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifetime_ends_a_heartbeat_only_stream_cleanly() -> TestResult {
+    let fake = Fake::start().await?;
+    fake.script_stream(vec![]);
+    let limits = LogLimits::default()
+        .with_heartbeat(Duration::from_millis(100))?
+        .with_lifetime(Duration::from_millis(450));
+    let live = start_limits(&fake, limits, CALL_TIMEOUT).await?;
+    let started = Instant::now();
+    let follow = client(&live)?;
+    let mut stream = timeout(OUTER, follow.follow(follow_request(0))).await??;
+    let beats = timeout(OUTER, async {
+        let mut beats = 0;
+        while let Some(msg) = stream.message().await? {
+            if !matches!(frame(&msg.to_owned_message()), Some(Frame::Heartbeat)) {
+                return Err::<usize, Error>("not a heartbeat".into());
+            }
+            beats += 1;
+        }
+        Ok(beats)
+    })
+    .await
+    .map_err(|_| "stream outlived its lifetime")??;
+    let took = started.elapsed();
+    assert!(beats >= 2, "heartbeats before the end: {beats}");
+    assert!(
+        took >= Duration::from_millis(400),
+        "ended too early: {took:?}"
+    );
+    let mut cancels = fake.cancellations();
+    timeout(OUTER, cancels.wait_for(|n| *n >= 1))
+        .await
+        .map_err(|_| "upstream call outlived the stream lifetime")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_watch_path_is_404() -> TestResult {
+    let fake = Fake::start().await?;
+    for method in [Method::POST, Method::GET] {
+        let app = s4_prerender_stream::app(
+            LogLimits::default(),
+            upstream(&fake, CALL_TIMEOUT)?,
+            idle_proxy()?,
+        );
+        let req = Request::builder()
+            .method(method.clone())
+            .uri("/s4.v1.StreamService/Watch")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, COOKIE)
+            .header(header::CONTENT_TYPE, "application/connect+json")
+            .body(Body::from(r#"{"count":1}"#))?;
+        let res = timeout(OUTER, app.oneshot(req)).await??;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method}");
+    }
+    assert!(fake.calls().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn follow_body_over_4_kib_is_413() -> TestResult {
     let fake = Fake::start().await?;
     let app = s4_prerender_stream::app(
-        StreamService::new(Duration::from_secs(1))?,
+        LogLimits::default(),
         upstream(&fake, CALL_TIMEOUT)?,
         idle_proxy()?,
     );

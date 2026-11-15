@@ -1,15 +1,9 @@
-//! The 4 KiB request body cap on `/api/*` and the Connect stream route.
+//! The 4 KiB request body cap on `/api/*`; the `Follow` route cap lives in `tests/log.rs`.
 
 #[expect(dead_code, reason = "this binary uses only part of the shared fake")]
 mod fake;
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
@@ -17,7 +11,7 @@ use axum::{
 };
 use fake::{Fake, Reply};
 use s4_prerender_stream::fleet::v1::GetSessionReply;
-use s4_prerender_stream::{MAX_API_BODY, MAX_PROXY_BODY, StreamService, Upstream, WebProxy};
+use s4_prerender_stream::{LogLimits, MAX_API_BODY, MAX_PROXY_BODY, Upstream, WebProxy};
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
@@ -26,8 +20,6 @@ type Error = Box<dyn std::error::Error>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const COOKIE: &str = "__Host-fleet_session=sid-abc123";
-const WATCH: &str = "/s4.v1.StreamService/Watch";
-const ENVELOPE_HEADER: usize = 5;
 
 enum Length {
     Declared,
@@ -36,8 +28,6 @@ enum Length {
 
 struct App {
     fake: Fake,
-    active: Arc<AtomicUsize>,
-    body: Vec<u8>,
 }
 
 fn idle_proxy() -> Result<WebProxy, Error> {
@@ -85,8 +75,7 @@ async fn send(
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = StreamService::new(Duration::from_secs(1))?;
-    let active = stream.active_streams();
+    let stream = LogLimits::default();
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -109,35 +98,12 @@ async fn send(
     )
     .await??;
     let status = res.status();
-    let body = tokio::time::timeout(OUTER, axum::body::to_bytes(res.into_body(), usize::MAX))
-        .await??
-        .to_vec();
-    Ok((status, App { fake, active, body }))
+    tokio::time::timeout(OUTER, axum::body::to_bytes(res.into_body(), usize::MAX)).await??;
+    Ok((status, App { fake }))
 }
 
 async fn api(bytes: Vec<u8>, length: &Length) -> Result<(StatusCode, App), Error> {
     send(Method::GET, "/api/session", None, bytes, length).await
-}
-
-fn watch_envelope(total: usize) -> Vec<u8> {
-    let json_len = total - ENVELOPE_HEADER;
-    let mut json = br#"{"count":1,"durationMs":50}"#.to_vec();
-    json.resize(json_len, b' ');
-    let mut out = vec![0u8];
-    out.extend_from_slice(&u32::try_from(json_len).unwrap_or(u32::MAX).to_be_bytes());
-    out.extend_from_slice(&json);
-    out
-}
-
-async fn watch(total: usize, length: &Length) -> Result<(StatusCode, App), Error> {
-    send(
-        Method::POST,
-        WATCH,
-        Some("application/connect+json"),
-        watch_envelope(total),
-        length,
-    )
-    .await
 }
 
 #[tokio::test]
@@ -183,7 +149,7 @@ async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResul
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let req = Request::builder()
         .uri("/api/session")
         .header(header::COOKIE, COOKIE)
@@ -206,7 +172,7 @@ async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> Test
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let chunks = vec![
         Ok(Bytes::from_static(b"ab")),
         Err(std::io::Error::other("reset")),
@@ -241,29 +207,6 @@ async fn unknown_api_path_over_cap_is_413() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    Ok(())
-}
-
-#[tokio::test]
-async fn stream_request_at_cap_opens_the_stream() -> TestResult {
-    for length in [Length::Declared, Length::Chunked] {
-        let (status, app) = watch(MAX_API_BODY, &length).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&app.body).contains("tick"));
-        assert_eq!(app.active.load(Ordering::SeqCst), 0);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn stream_request_over_cap_is_413_and_opens_nothing() -> TestResult {
-    for length in [Length::Declared, Length::Chunked] {
-        let (status, app) = watch(MAX_API_BODY + 1, &length).await?;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(!String::from_utf8_lossy(&app.body).contains("tick"));
-        assert_eq!(app.active.load(Ordering::SeqCst), 0);
-        assert_eq!(app.fake.calls().len(), 0);
-    }
     Ok(())
 }
 

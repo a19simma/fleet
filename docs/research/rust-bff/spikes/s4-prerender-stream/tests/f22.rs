@@ -12,8 +12,8 @@ use axum::{
 use fake::{Fake, Reply, SCRIPTED};
 use s4_prerender_stream::fleet::v1::GetSessionReply;
 use s4_prerender_stream::{
-    MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PageError,
-    StreamService, Upstream, WebProxy,
+    LogLimits, MESSAGE_FORBIDDEN, MESSAGE_INTERNAL, MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE,
+    PageError, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -82,7 +82,7 @@ fn idle_proxy() -> Result<WebProxy, Error> {
 async fn send(path: &str, fake: &Fake) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let req = Request::builder()
         .uri(path)
         .header(header::COOKIE, COOKIE)

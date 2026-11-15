@@ -1,18 +1,20 @@
-//! Binary entry point: serves the embedded shell and the Connect stream.
+//! Binary entry point: serves the embedded shell and the Connect log stream.
 //!
 //! No environment variables are read. Flags: `--port <n>` (default 3000),
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
-//! required absolute http or https URLs. The stream heartbeat default is
-//! [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
+//! required absolute http or https URLs. The log stream runs under
+//! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
 //! is built at startup and shared by every handler. Paths of the
 //! fleet-server web router are proxied to `--web-url`. The listener binds
 //! `0.0.0.0` so a container port mapping reaches it.
 
 mod config;
 
-use std::{net::SocketAddr, process::ExitCode, time::Duration};
+use std::{net::SocketAddr, process::ExitCode};
 
-use s4_prerender_stream::{HEARTBEAT_MS, StreamService, Upstream, WebProxy};
+#[cfg(doc)]
+use s4_prerender_stream::HEARTBEAT_MS;
+use s4_prerender_stream::{LogLimits, Upstream, WebProxy};
 
 use crate::config::Config;
 
@@ -40,12 +42,11 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    let service = StreamService::new(Duration::from_millis(HEARTBEAT_MS))?;
     let upstream = Upstream::lazy(config.grpc_url().as_str())?;
     let proxy = WebProxy::new(config.origin(), config.web_url())?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
-    let app = s4_prerender_stream::app(service, upstream, proxy);
+    let app = s4_prerender_stream::app(LogLimits::default(), upstream, proxy);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -61,6 +62,7 @@ mod tests {
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
+    use std::time::Duration;
     use tower::ServiceExt;
 
     type BoxError = Box<dyn std::error::Error>;
@@ -81,7 +83,7 @@ mod tests {
 
     async fn post_with_origin(config: &Config, origin: &str) -> Result<StatusCode, BoxError> {
         let app = s4_prerender_stream::app(
-            StreamService::new(Duration::from_secs(1))?,
+            LogLimits::default(),
             Upstream::lazy(config.grpc_url().as_str())?,
             WebProxy::new(config.origin(), config.web_url())?,
         );
@@ -128,9 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn default_heartbeat_is_accepted_and_under_the_gateway_idle_cut() {
-        let heartbeat = Duration::from_millis(HEARTBEAT_MS);
-        assert!(StreamService::new(heartbeat).is_ok());
+    fn default_heartbeat_is_under_the_gateway_idle_cut() {
+        let heartbeat = LogLimits::default().heartbeat();
+        assert_eq!(
+            heartbeat,
+            Duration::from_millis(s4_prerender_stream::HEARTBEAT_MS)
+        );
         assert!(heartbeat * 10 <= Duration::from_secs(300));
     }
 }

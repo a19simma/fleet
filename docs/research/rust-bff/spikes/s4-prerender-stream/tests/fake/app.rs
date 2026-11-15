@@ -9,7 +9,7 @@ use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode, header},
 };
-use s4_prerender_stream::{StreamService, Upstream, WebProxy, fleet::v1::GetSessionReply};
+use s4_prerender_stream::{LogLimits, Upstream, WebProxy, fleet::v1::GetSessionReply};
 use serde_json::Value;
 use tonic::transport::Channel;
 use tower::ServiceExt;
@@ -77,7 +77,7 @@ pub async fn get(
 ) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, call_timeout);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let req = Request::builder()
         .uri(path)
         .header(header::COOKIE, COOKIE)

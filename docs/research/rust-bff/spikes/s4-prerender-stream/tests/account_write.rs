@@ -15,9 +15,9 @@ use s4_prerender_stream::fleet::v1::{
     DeletePasskeyRequest, GetSessionReply, RevokeApiTokenReply, RevokeApiTokenRequest,
 };
 use s4_prerender_stream::{
-    CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE, MAX_LABEL, MESSAGE_CREATE_TOKEN, MESSAGE_DELETE_PASSKEY,
-    MESSAGE_DEVICE_CODE, MESSAGE_FORBIDDEN, MESSAGE_LABEL, MESSAGE_ONLY_PASSKEY,
-    MESSAGE_REVOKE_TOKEN, StreamService, Upstream, WebProxy,
+    CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE, LogLimits, MAX_LABEL, MESSAGE_CREATE_TOKEN,
+    MESSAGE_DELETE_PASSKEY, MESSAGE_DEVICE_CODE, MESSAGE_FORBIDDEN, MESSAGE_LABEL,
+    MESSAGE_ONLY_PASSKEY, MESSAGE_REVOKE_TOKEN, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -150,7 +150,7 @@ async fn post_with(
 ) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let mut req = Request::builder().method(Method::POST).uri(path);
     if cookie {
         req = req.header(header::COOKIE, COOKIE);
@@ -610,7 +610,7 @@ async fn get_on_a_write_route_is_not_served() -> TestResult {
         let fake = signed_in().await?;
         let channel = Channel::from_shared(fake.uri())?.connect_lazy();
         let upstream = Upstream::new(channel, CALL_TIMEOUT);
-        let stream = StreamService::new(Duration::from_secs(1))?;
+        let stream = LogLimits::default();
         let req = Request::builder()
             .uri(route.path())
             .header(header::COOKIE, COOKIE)

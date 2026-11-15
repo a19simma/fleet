@@ -22,7 +22,6 @@ mod page_error;
 mod pages;
 mod proxy;
 mod session;
-mod stream;
 mod timing;
 
 pub use credentials::{
@@ -54,7 +53,10 @@ pub use timing::{MAX_TASK_ID, MAX_TIMING_QUERY};
 
 pub use login::{MESSAGE_NEEDS_JS, SIGNED_IN_HOME};
 
-pub use log::{LogLimits, MAX_LOG_STREAMS, MESSAGE_BAD_FOLLOW};
+pub use log::{
+    HEARTBEAT_MS, InvalidHeartbeat, LogLimits, MAX_LOG_LIFETIME, MAX_LOG_STREAMS,
+    MAX_SESSION_LOG_STREAMS, MESSAGE_BAD_FOLLOW, MESSAGE_SESSION_STREAMS,
+};
 
 pub use pages::{JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY};
 
@@ -65,12 +67,7 @@ pub use proxy::{
 
 pub use session::{Refusal, SESSION_COOKIE, Session, session_cookie};
 
-pub use stream::{
-    HEARTBEAT_MS, InvalidHeartbeat, MAX_DURATION, MAX_HEARTBEAT, MIN_HEARTBEAT, StreamService,
-    effective_duration, effective_heartbeat,
-};
-
-/// Generated Connect and message types for `s4.v1` and `poc.v1`.
+/// Generated Connect and message types for `poc.v1`.
 pub mod proto {
     connectrpc::include_generated!();
 }
@@ -102,6 +99,7 @@ const FRAME_ANCESTORS: &str = "frame-ancestors 'none'";
 const META_MARKER: &str = "http-equiv=\"content-security-policy\" content=\"";
 const DEFAULT_POLICY: &str = "default-src 'self'";
 const REMOVED: [&str; 3] = ["ws", "me", "stream"];
+const RETIRED_WATCH: &str = "/s4.v1.StreamService/{*method}";
 
 /// Files built by SvelteKit, embedded at compile time.
 #[derive(Embed)]
@@ -197,6 +195,10 @@ fn not_found() -> Response {
         .into_response()
 }
 
+async fn retired() -> Response {
+    not_found()
+}
+
 async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with(API_PREFIX) || REMOVED.contains(&path.trim_end_matches('/')) {
@@ -229,14 +231,15 @@ async fn serve(uri: Uri) -> Response {
     res
 }
 
-/// Build the router around a stream service and the shared upstream.
+/// Build the router around the `Follow` limits and the shared upstream.
 ///
 /// `/` redirects 303 to `/jobs` and `/tokens` to `/account#tokens` ahead of
 /// the SPA fallback. `/healthz` answers `ok`; `/readyz` answers 200 `ready`
 /// when an anonymous `GetSession` gets any reply but `Unavailable` or
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
-/// instead of the SPA fallback. `GET /login` validates the target like any
+/// instead of the SPA fallback, and every method on the retired
+/// `/s4.v1.StreamService/*` demo stream is 404. `GET /login` validates the target like any
 /// shell path, then answers 303 to [`SIGNED_IN_HOME`] when fleet-server
 /// confirms the session cookie and the prerendered sign-in page otherwise,
 /// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`].
@@ -249,7 +252,7 @@ async fn serve(uri: Uri) -> Response {
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
 /// rest get the shell on `GET` or `HEAD` (405 otherwise). A body over
-/// [`MAX_API_BODY`] bytes on `/api/*` or the stream routes is 413 before any
+/// [`MAX_API_BODY`] bytes on `/api/*` or the log stream route is 413 before any
 /// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. The proxy needs the
 /// peer address: serve with `into_make_service_with_connect_info::<SocketAddr>()`.
 ///
@@ -265,14 +268,11 @@ async fn serve(uri: Uri) -> Response {
 /// local error reply are `no-store`. Proxied replies keep the upstream
 /// `Cache-Control`, present or absent, except HTML, which is `no-store`.
 ///
-/// `/poc.v1.LogService/Follow` is the F16 live log with the stream's
-/// [`LogLimits`]: one exact `Origin` (403), a session cookie (401) and a free
-/// slot under the cap (503) come first; see the `log` module.
-pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
-    let limits = stream.log_limits();
-    let connect = connectrpc::Router::new()
-        .add_service(std::sync::Arc::new(stream))
-        .into_axum_service();
+/// `/poc.v1.LogService/Follow` is the F16 live log under `limits`: one exact
+/// `Origin` (403), a session cookie (401), a free slot under the global cap
+/// and under the per-session cap (503) come first, and the stream ends
+/// cleanly after the lifetime; see the `log` module.
+pub fn app(limits: LogLimits, upstream: Upstream, proxy: WebProxy) -> Router {
     let origin = proxy.origin().clone();
     let origin_host = proxy.origin_host().clone();
     let follow = connectrpc::Router::new()
@@ -295,7 +295,7 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
         .route("/login", get(login::page).post(login::needs_js))
         .merge(session::routes(upstream.clone()))
         .with_state(upstream)
-        .route_service("/s4.v1.StreamService/{method}", connect)
+        .route(RETIRED_WATCH, axum::routing::any(retired))
         .merge(follow)
         .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
         .layer(axum::middleware::from_fn_with_state(

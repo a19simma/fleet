@@ -22,7 +22,7 @@ use axum::{
 use fake::{Fake, Reply};
 use fake_web::FakeWeb;
 use s4_prerender_stream::fleet::v1::GetSessionReply;
-use s4_prerender_stream::{MAX_PROXY_BODY, StreamService, Upstream, WebProxy};
+use s4_prerender_stream::{LogLimits, MAX_PROXY_BODY, Upstream, WebProxy};
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
@@ -87,7 +87,7 @@ fn immutable_asset() -> Result<String, Error> {
 async fn send(row: &Row, fake: &Fake, web: &str) -> Result<(StatusCode, Option<String>), Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let proxy = WebProxy::new(
         &url::Url::parse("https://fleet.example")?,
         &url::Url::parse(web)?,

@@ -12,8 +12,8 @@ use axum::{
 use fake::{Fake, Reply};
 use s4_prerender_stream::fleet::v1::{GetSessionReply, RevokeApiTokenReply, RevokeApiTokenRequest};
 use s4_prerender_stream::{
-    CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE, MAX_CREDENTIAL_LEN, MESSAGE_FORBIDDEN,
-    MESSAGE_REVOKE_TOKEN, StreamService, Upstream, WebProxy,
+    CSRF_TOKEN_HEADER, JSON_CONTENT_TYPE, LogLimits, MAX_CREDENTIAL_LEN, MESSAGE_FORBIDDEN,
+    MESSAGE_REVOKE_TOKEN, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -104,7 +104,7 @@ async fn signed_in() -> Result<Fake, Error> {
 async fn send(fake: &Fake, method: Method, path: &str, case: &Case) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, Duration::from_secs(5));
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let mut req = Request::builder()
         .method(method)
         .uri(path)

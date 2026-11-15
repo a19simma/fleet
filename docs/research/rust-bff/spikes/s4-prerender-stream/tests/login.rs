@@ -14,7 +14,7 @@ use s4_prerender_stream::fleet::v1::{
     BoxPageRow, BoxPageState, GetSessionReply, JobPageRow, JobState, ListBoxesPageReply,
     ListJobsPageReply,
 };
-use s4_prerender_stream::{MESSAGE_NEEDS_JS, SIGNED_IN_HOME, StreamService, Upstream, WebProxy};
+use s4_prerender_stream::{LogLimits, MESSAGE_NEEDS_JS, SIGNED_IN_HOME, Upstream, WebProxy};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
@@ -98,7 +98,7 @@ async fn send(
 ) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let mut req = Request::builder().method(method).uri(path);
     if let Some(cookie) = cookie {
         req = req.header(header::COOKIE, cookie);

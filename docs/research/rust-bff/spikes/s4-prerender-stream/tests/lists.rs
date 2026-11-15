@@ -15,7 +15,7 @@ use s4_prerender_stream::fleet::v1::{
     ListJobsPageReply, ListJobsPageRequest,
 };
 use s4_prerender_stream::{
-    JOBS_CAP, MAX_FILTER_TEXT, MAX_JOBS_QUERY, StreamService, Upstream, WebProxy,
+    JOBS_CAP, LogLimits, MAX_FILTER_TEXT, MAX_JOBS_QUERY, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
@@ -71,7 +71,7 @@ async fn signed_in_fake() -> Result<Fake, Error> {
 async fn send(path: &str, cookie: Option<&str>, fake: &Fake) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     let upstream = Upstream::new(channel, CALL_TIMEOUT);
-    let stream = StreamService::new(Duration::from_secs(1))?;
+    let stream = LogLimits::default();
     let mut req = Request::builder().uri(path);
     if let Some(cookie) = cookie {
         req = req.header(header::COOKIE, cookie);
