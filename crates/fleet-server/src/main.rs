@@ -9,10 +9,13 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use fleet_server::auth::BearerAuth;
+use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
     Config, CredentialsState, Forge, RepoHosts, UpdateRepo, exposed_binds, is_loopback,
 };
-use fleet_server::cred::admin::{AdminError, SETUP_CODE_TTL_HOURS, parse_args, run as run_admin};
+use fleet_server::cred::admin::{
+    AdminError, SETUP_CODE_TTL_HOURS, is_catalog_convert_dry_run, parse_args, run as run_admin,
+};
 use fleet_server::cred::app_mint::AppClient;
 use fleet_server::cred::forge_verify::{ForgejoVerifier, PgHostDirectory};
 use fleet_server::cred::github::HttpsGithub;
@@ -247,6 +250,21 @@ fn warn_repo_hosts_ignored(config: &Config) {
     }
 }
 
+/// Converts Catalog Selections into inline Profile versions once, after the schema migration.
+///
+/// The log line carries counts only, never a Profile or item name.
+async fn convert_catalog(pool: &sqlx::PgPool) -> Result<Report, BoxError> {
+    let report = convert(pool, Mode::Apply).await?;
+    tracing::info!(
+        converted = report.converted(),
+        unchanged = report.unchanged(),
+        skipped = report.skipped(),
+        tools_dropped = report.tools_dropped(),
+        "catalog conversion finished"
+    );
+    Ok(report)
+}
+
 async fn run() -> Result<(), BoxError> {
     run_with(Config::from_env()?).await
 }
@@ -258,6 +276,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
     store.migrate().await?;
+    convert_catalog(&pool).await?;
 
     let (credential_service, environment_service) =
         credential_service(&config, &pool, github_app).await?;
@@ -356,15 +375,32 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     Ok(())
 }
 
-async fn admin(args: &[String]) -> Result<(), AdminError> {
-    let cmd = parse_args(args)?;
+async fn admin_pool() -> Result<sqlx::PgPool, AdminError> {
     let url = std::env::var("FLEET_DATABASE_URL").map_err(|_| AdminError::MissingDatabaseUrl)?;
     let options = PgConnectOptions::from_str(&url)?;
-    let pool = PgPoolOptions::new()
+    Ok(PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect_with(options)
-        .await?;
+        .await?)
+}
+
+async fn catalog_convert_dry_run() -> Result<(), AdminError> {
+    let pool = admin_pool().await?;
+    let report = convert(&pool, Mode::DryRun)
+        .await
+        .map_err(|_| AdminError::Conversion)?;
+    std::io::stdout()
+        .write_all(report.to_string().as_bytes())
+        .map_err(|_| AdminError::Output)
+}
+
+async fn admin(args: &[String]) -> Result<(), AdminError> {
+    if is_catalog_convert_dry_run(args) {
+        return catalog_convert_dry_run().await;
+    }
+    let cmd = parse_args(args)?;
+    let pool = admin_pool().await?;
     let operator = std::env::var("USER")
         .ok()
         .filter(|name| !name.is_empty())
@@ -430,6 +466,58 @@ mod tests {
             _ => None,
         })
         .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn startup_conversion_converts_each_profile_once(pool: sqlx::PgPool) {
+        Store::new(pool.clone()).migrate().await.unwrap();
+        let profile = fleet_core::Profile::default();
+        let (hash, canonical) = (profile.hash(), profile.canonical_json());
+        sqlx::query(
+            "WITH u AS (INSERT INTO users (username) VALUES ('alice') RETURNING id), \
+             b AS (INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3)), \
+             p AS (INSERT INTO profile (owner_user_id, name) SELECT id, 'p' FROM u RETURNING id) \
+             INSERT INTO profile_version (profile_id, version, hash) SELECT id, 1, $1 FROM p",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(canonical.as_slice())
+        .bind(i32::try_from(canonical.len()).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
+             VALUES ('s', 'skill', 's', 'body', decode(repeat('00', 32), 'hex'), true)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let first = convert_catalog(&pool).await.unwrap();
+        assert_eq!(first.converted(), 1);
+        let second = convert_catalog(&pool).await.unwrap();
+        assert_eq!(second.profiles, Vec::new());
+    }
+
+    #[test]
+    fn only_catalog_convert_dry_run_selects_the_dry_run() {
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert!(is_catalog_convert_dry_run(&args(&[
+            "catalog-convert",
+            "--dry-run"
+        ])));
+        for refused in [
+            &["catalog-convert"][..],
+            &["catalog-convert", "--apply"],
+            &["catalog-convert", "--dry-run", "x"],
+            &["--dry-run", "catalog-convert"],
+            &["Catalog-Convert", "--dry-run"],
+        ] {
+            assert!(!is_catalog_convert_dry_run(&args(refused)), "{refused:?}");
+        }
+        assert!(matches!(
+            parse_args(&args(&["catalog-convert", "--dry-run"])),
+            Err(AdminError::Usage)
+        ));
     }
 
     #[derive(Clone, Default)]

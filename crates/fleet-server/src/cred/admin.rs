@@ -1,5 +1,5 @@
 //! The `fleet-server admin` subcommand: user create, passkey reset, admin grant and admin revoke
-//! by direct database access.
+//! by direct database access, plus the Catalog conversion dry run.
 //!
 //! No web route or RPC does this (ADR-0042, ADR-0056). Every action runs in one transaction
 //! that also writes an `admin_audit` row. A setup code is stored as its SHA-256 and printed
@@ -66,6 +66,8 @@ pub enum AdminError {
     MissingDatabaseUrl,
     /// Standard output could not be written, so the setup code was not delivered.
     Output,
+    /// The Catalog conversion dry run failed.
+    Conversion,
     /// A user store error.
     User(UserError),
 }
@@ -83,7 +85,7 @@ impl AdminError {
             Self::User(UserError::InvalidUsername | UserError::ReservedUsername) => 5,
             Self::MissingDatabaseUrl => 6,
             Self::LastAdmin => 7,
-            Self::Output | Self::User(_) => 1,
+            Self::Output | Self::Conversion | Self::User(_) => 1,
         }
     }
 }
@@ -92,12 +94,13 @@ impl fmt::Display for AdminError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => f.write_str(
-                "usage: fleet-server admin create-user <username> | reset-passkeys <username> | grant-admin <username> | revoke-admin <username>",
+                "usage: fleet-server admin create-user <username> | reset-passkeys <username> | grant-admin <username> | revoke-admin <username> | catalog-convert --dry-run",
             ),
             Self::NoSuchUser => f.write_str("no such user"),
             Self::LastAdmin => f.write_str("refusing to revoke the last admin"),
             Self::MissingDatabaseUrl => f.write_str("FLEET_DATABASE_URL is not set"),
             Self::Output => f.write_str("cannot write to standard output"),
+            Self::Conversion => f.write_str("catalog conversion failed: is the database migrated?"),
             Self::User(UserError::Db(_)) => {
                 f.write_str("database error: is the database migrated?")
             }
@@ -160,6 +163,14 @@ pub fn parse_args(args: &[String]) -> Result<AdminCommand, AdminError> {
         [cmd, name] if cmd == "revoke-admin" => Ok(AdminCommand::RevokeAdmin(name.clone())),
         _ => Err(AdminError::Usage),
     }
+}
+
+/// Whether the arguments after `admin` are exactly `catalog-convert --dry-run`.
+///
+/// The dry run reports what the startup Catalog conversion would write, skip and drop, and
+/// writes nothing (ADR-0078). No other form of `catalog-convert` exists.
+pub fn is_catalog_convert_dry_run(args: &[String]) -> bool {
+    matches!(args, [cmd, flag] if cmd == "catalog-convert" && flag == "--dry-run")
 }
 
 /// Runs `cmd` in one transaction and records `operator` in the audit row.
