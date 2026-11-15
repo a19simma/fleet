@@ -915,6 +915,7 @@ dependencies = [
  "sha2 0.10.9",
  "toml",
  "unicode-general-category",
+ "unicode-normalization",
  "zeroize",
 ]
 

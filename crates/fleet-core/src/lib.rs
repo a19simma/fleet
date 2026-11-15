@@ -17,7 +17,8 @@ pub mod host;
 mod id;
 pub mod model_allowlist;
 mod normalize;
-mod profile;
+/// Profile content, its hash, and the local-write path guard in [`profile::local_path`].
+pub mod profile;
 mod redact;
 pub mod repo;
 pub mod stamp;
