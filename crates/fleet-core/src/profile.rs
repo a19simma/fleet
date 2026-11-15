@@ -22,6 +22,10 @@ pub const PROFILE_HASH_DOMAIN_V2: &[u8] = b"fleet-profile-v2\0";
 /// Domain-separation prefix for a [`Profile`] that sets `selection` or `authored_prompt` (ADR-0053).
 pub const PROFILE_HASH_DOMAIN_V3: &[u8] = b"fleet-profile-v3\0";
 
+/// Domain-separation prefix for a [`Profile`] that sets `subagents` or turns the Platform layer
+/// off (ADR-0078, ADR-0080).
+pub const PROFILE_HASH_DOMAIN_V4: &[u8] = b"fleet-profile-v4\0";
+
 /// Failures from parsing a [`Profile`] or a [`ProfileHash`].
 ///
 /// Messages are fixed and never echo input text.
@@ -37,6 +41,8 @@ pub enum ProfileError {
     /// The input carries a top-level `environment` key in any ASCII case. A Profile never names
     /// an Environment (ADR-0067 decision 10).
     EnvironmentNotAllowed,
+    /// A new Profile version carries a non-empty `selection` (ADR-0078).
+    SelectionNotAllowed,
 }
 
 impl fmt::Display for ProfileError {
@@ -46,11 +52,111 @@ impl fmt::Display for ProfileError {
             Self::InvalidHash => f.write_str("profile hash is not 64 lowercase hex characters"),
             Self::ToolsNotAllowed => f.write_str("profile tools are accepted only from TOML input"),
             Self::EnvironmentNotAllowed => f.write_str("a profile cannot name an environment"),
+            Self::SelectionNotAllowed => {
+                f.write_str("a new profile version cannot carry a selection")
+            }
         }
     }
 }
 
 impl std::error::Error for ProfileError {}
+
+/// Failures from building a [`Subagent`]. Messages never echo input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubagentError {
+    /// The name breaks the catalog name rule of [`crate::catalog::validate_name`].
+    InvalidName,
+    /// The body is empty or longer than [`crate::catalog::MAX_BODY_BYTES`] bytes.
+    InvalidBody,
+}
+
+impl fmt::Display for SubagentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidName => "subagent name is invalid",
+            Self::InvalidBody => "subagent body is empty or too large",
+        })
+    }
+}
+
+impl std::error::Error for SubagentError {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSubagent {
+    name: String,
+    body: String,
+}
+
+/// An inline subagent of a Profile: a name and the body of its agent file (ADR-0078).
+///
+/// Built only through [`Subagent::new`], so a held subagent always has a valid name and body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSubagent")]
+pub struct Subagent {
+    name: String,
+    body: String,
+}
+
+impl Subagent {
+    /// Builds a subagent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubagentError::InvalidName`] for a name outside the catalog name rule and
+    /// [`SubagentError::InvalidBody`] for an empty body or one over
+    /// [`crate::catalog::MAX_BODY_BYTES`] bytes.
+    pub fn new(name: &str, body: &str) -> Result<Self, SubagentError> {
+        crate::catalog::validate_name(name).map_err(|_| SubagentError::InvalidName)?;
+        if body.is_empty() || body.len() > crate::catalog::MAX_BODY_BYTES {
+            return Err(SubagentError::InvalidBody);
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            body: body.to_owned(),
+        })
+    }
+
+    /// The subagent name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The agent file body.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+impl TryFrom<RawSubagent> for Subagent {
+    type Error = SubagentError;
+
+    fn try_from(raw: RawSubagent) -> Result<Self, Self::Error> {
+        Self::new(&raw.name, &raw.body)
+    }
+}
+
+/// Whether a Job of this Profile gets the Platform layer (ADR-0080).
+///
+/// `on` is the default and is omitted from the canonical form. `off` is allowed and
+/// discouraged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlatformLayer {
+    /// The Platform layer applies.
+    #[default]
+    On,
+    /// The Platform layer is turned off.
+    Off,
+}
+
+impl PlatformLayer {
+    /// Whether the layer is on, the default.
+    pub const fn is_on(&self) -> bool {
+        matches!(self, Self::On)
+    }
+}
 
 /// A file with a relative path and inline text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +334,12 @@ pub struct Profile {
     /// User-authored prompt text (ADR-0053).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_prompt: Option<PromptText>,
+    /// Inline subagents (ADR-0078). Names are unique, checked by [`Profile::validate`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Subagent>,
+    /// The Platform layer opt-out (ADR-0080).
+    #[serde(default, skip_serializing_if = "PlatformLayer::is_on")]
+    pub platform_layer: PlatformLayer,
 }
 
 /// The sha256 identity of a [`Profile`]; displays as 64 lowercase hex characters.
@@ -407,15 +519,31 @@ impl Profile {
         out.into_bytes()
     }
 
+    /// Checks that this Profile may be saved as a new version (ADR-0078).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProfileError::SelectionNotAllowed`] when `selection` is non-empty.
+    pub fn check_new_version(&self) -> Result<(), ProfileError> {
+        if self.selection.is_empty() {
+            Ok(())
+        } else {
+            Err(ProfileError::SelectionNotAllowed)
+        }
+    }
+
     /// The Profile hash: `sha256(PROFILE_HASH_DOMAIN + canonical bytes)`, or with
     /// [`PROFILE_HASH_DOMAIN_V2`] when `tools` is non-empty, or with
-    /// [`PROFILE_HASH_DOMAIN_V3`] when `selection` or `authored_prompt` is set (v3 wins over
-    /// v2). Tools hash in sorted order. Owner and visibility are not Profile fields and never
+    /// [`PROFILE_HASH_DOMAIN_V3`] when `selection` or `authored_prompt` is set, or with
+    /// [`PROFILE_HASH_DOMAIN_V4`] when `subagents` is non-empty or `platform_layer` is `off`
+    /// (v4 wins over v3, v3 over v2). Tools hash in sorted order. Owner and visibility are not Profile fields and never
     /// enter the hash.
     pub fn hash(&self) -> ProfileHash {
         let mut hasher = Sha256::new();
         hasher.update(
-            if !self.selection.is_empty() || self.authored_prompt.is_some() {
+            if !self.subagents.is_empty() || !self.platform_layer.is_on() {
+                PROFILE_HASH_DOMAIN_V4
+            } else if !self.selection.is_empty() || self.authored_prompt.is_some() {
                 PROFILE_HASH_DOMAIN_V3
             } else if self.tools.is_empty() {
                 PROFILE_HASH_DOMAIN
