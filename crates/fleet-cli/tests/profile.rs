@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
 use fleet_core::Profile;
+use fleet_core::catalog::{CatalogItem, CatalogKind};
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
@@ -320,6 +321,7 @@ async fn share_of_an_unknown_name_fails_and_prints_nothing(pool: PgPool) {
 struct Admin {
     addr: SocketAddr,
     token: String,
+    pool: PgPool,
 }
 
 async fn serve_admin(pool: PgPool) -> Admin {
@@ -334,6 +336,7 @@ async fn serve_admin(pool: PgPool) -> Admin {
     Admin {
         addr,
         token: String::from_utf8(token.token.expose().to_vec()).unwrap(),
+        pool,
     }
 }
 
@@ -359,16 +362,18 @@ async fn run_as(admin: &Admin, args: &[&str], stdin: &[u8]) -> (Result<(), CliEr
     (result, String::from_utf8_lossy(&out).into_owned())
 }
 
-async fn add_item(admin: &Admin, kind: &str, id: &str, enable: bool) {
-    let upsert = ["catalog", "upsert", kind, id, id, "--file", "-"];
-    let body: &[u8] = if kind == "tool" { b"22.1.0" } else { b"body" };
-    run_as(admin, &upsert, body).await.0.unwrap();
-    if enable {
-        run_as(admin, &["catalog", "enable", id], b"")
-            .await
-            .0
-            .unwrap();
-    }
+async fn add_item(admin: &Admin, kind: CatalogKind, id: &str) {
+    let item = CatalogItem::new(kind, id, id, "body").unwrap();
+    sqlx::query(
+        "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
+         VALUES ($1, $2, $1, 'body', $3, true)",
+    )
+    .bind(id)
+    .bind(kind.as_str())
+    .bind(item.digest().as_slice())
+    .execute(&admin.pool)
+    .await
+    .unwrap();
 }
 
 async fn show_as(admin: &Admin, target: &str) -> String {
@@ -414,7 +419,7 @@ async fn pin_legacy_selection(pool: &PgPool, name: &str, json: &str) {
 #[sqlx::test]
 async fn item_off_is_refused_with_the_selection_message_and_writes_nothing(pool: PgPool) {
     let admin = serve_admin(pool).await;
-    add_item(&admin, "skill", "tdd", true).await;
+    add_item(&admin, CatalogKind::Skill, "tdd").await;
     run_as(
         &admin,
         &["profile", "create", "alpha", "--file", "-"],
@@ -437,8 +442,8 @@ async fn item_off_is_refused_with_the_selection_message_and_writes_nothing(pool:
 #[sqlx::test]
 async fn item_on_keeping_a_legacy_selection_is_refused_and_writes_nothing(pool: PgPool) {
     let admin = serve_admin(pool.clone()).await;
-    add_item(&admin, "skill", "tdd", true).await;
-    add_item(&admin, "context", "style", true).await;
+    add_item(&admin, CatalogKind::Skill, "tdd").await;
+    add_item(&admin, CatalogKind::Context, "style").await;
     run_as(
         &admin,
         &["profile", "create", "alpha", "--file", "-"],
@@ -462,7 +467,7 @@ async fn item_on_keeping_a_legacy_selection_is_refused_and_writes_nothing(pool: 
 #[sqlx::test]
 async fn item_on_of_an_item_already_on_writes_no_version(pool: PgPool) {
     let admin = serve_admin(pool).await;
-    add_item(&admin, "skill", "tdd", true).await;
+    add_item(&admin, CatalogKind::Skill, "tdd").await;
     run_as(
         &admin,
         &["profile", "create", "alpha", "--file", "-"],

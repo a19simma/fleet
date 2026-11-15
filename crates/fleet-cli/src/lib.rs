@@ -199,12 +199,6 @@ pub enum Command {
         #[command(subcommand)]
         action: BatchAction,
     },
-    /// List the global catalog and, as an admin, add and switch items.
-    Catalog {
-        /// The catalog action.
-        #[command(subcommand)]
-        action: catalog::CatalogAction,
-    },
     /// Manage the capabilities of users.
     #[command(name = "user")]
     UserCap {
@@ -1560,9 +1554,6 @@ async fn dispatch(
             json,
         } => {
             run_timing(&job, commands, follow, json, env, timeouts, out).await?;
-        }
-        Command::Catalog { action } => {
-            Box::pin(catalog::run(action, env, timeouts, stdin, out)).await?;
         }
         Command::UserCap { area } => {
             Box::pin(catalog::run_user(area, env, timeouts, out)).await?;

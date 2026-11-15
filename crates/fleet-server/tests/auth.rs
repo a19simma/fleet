@@ -9,8 +9,6 @@ mod tests {
 
     use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
     use fleet_proto::v1::fleet_capability_admin_client::FleetCapabilityAdminClient;
-    use fleet_proto::v1::fleet_catalog_admin_client::FleetCatalogAdminClient;
-    use fleet_proto::v1::fleet_catalog_client::FleetCatalogClient;
     use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
     use fleet_proto::v1::fleet_ingest_client::FleetIngestClient;
     use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
@@ -248,16 +246,6 @@ mod tests {
                     .await
                     .map(|_| ())
             }
-            "catalog" => FleetCatalogClient::with_interceptor(chan, move |r| header.apply(r))
-                .list_catalog(fleet_proto::v1::ListCatalogRequest::default())
-                .await
-                .map(|_| ()),
-            "catalog_admin" => {
-                FleetCatalogAdminClient::with_interceptor(chan, move |r| header.apply(r))
-                    .upsert_catalog_item(fleet_proto::v1::UpsertCatalogItemRequest::default())
-                    .await
-                    .map(|_| ())
-            }
             "capability_admin" => {
                 FleetCapabilityAdminClient::with_interceptor(chan, move |r| header.apply(r))
                     .grant_capability(fleet_proto::v1::GrantCapabilityRequest::default())
@@ -290,8 +278,6 @@ mod tests {
             ("report_timing", true, false),
             ("get_job_timing", false, true),
             ("share_profile", false, true),
-            ("catalog", false, false),
-            ("catalog_admin", false, false),
             ("capability_admin", false, false),
         ] {
             for (name, token, ok) in [("box", TOKEN, box_ok), ("client", CLIENT, client_ok)] {
@@ -322,9 +308,7 @@ mod tests {
                     assert!(scoped(code), "{name} on {service}: {code:?}");
                 } else {
                     assert_eq!(code, Code::PermissionDenied, "{name} on {service}");
-                    let reason = if service.ends_with("_admin")
-                        || (service == "catalog" && name == "client")
-                    {
+                    let reason = if service.ends_with("_admin") {
                         ADMIN_REQUIRED
                     } else {
                         "bearer token not valid for this service"

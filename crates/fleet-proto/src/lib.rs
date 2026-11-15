@@ -150,30 +150,6 @@ pub fn user_id_from_wire(raw: u64) -> Option<i64> {
 /// carries the same number, and a test pins the two equal.
 pub const MAX_CATALOG_CONTENT_BYTES: usize = fleet_core::catalog::MAX_BODY_BYTES;
 
-/// Whether `content` is a legal catalog item content length: 1 to [`MAX_CATALOG_CONTENT_BYTES`]
-/// bytes.
-pub fn validate_catalog_content(content: &str) -> bool {
-    (1..=MAX_CATALOG_CONTENT_BYTES).contains(&content.len())
-}
-
-/// Page size a catalog list uses when the request asks for 0.
-pub const DEFAULT_CATALOG_PAGE: u32 = 50;
-
-/// Largest catalog list page. The server cuts a larger `page_size` to this.
-pub const MAX_CATALOG_PAGE: u32 = 200;
-
-/// Longest catalog list cursor in bytes: the longest item id.
-pub const MAX_CATALOG_CURSOR_BYTES: usize = fleet_core::ItemId::MAX_LEN;
-
-/// Whether `after_id` is a legal catalog list cursor: empty, or at most
-/// [`MAX_CATALOG_CURSOR_BYTES`] bytes of ASCII lowercase letters, digits, `_` and `-`.
-pub fn validate_catalog_cursor(after_id: &str) -> bool {
-    after_id.len() <= MAX_CATALOG_CURSOR_BYTES
-        && after_id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-}
-
 /// Most catalog items a `GetProfileBlobReply` snapshot carries.
 pub const MAX_BLOB_CATALOG_ITEMS: usize = 256;
 

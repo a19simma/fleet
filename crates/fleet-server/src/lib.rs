@@ -2,7 +2,6 @@
 
 pub mod auth;
 pub mod batches;
-pub mod catalog;
 pub mod catalog_convert;
 pub mod config;
 pub mod cred;

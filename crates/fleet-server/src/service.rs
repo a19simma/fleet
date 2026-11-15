@@ -13,8 +13,6 @@ use fleet_proto::v1::fleet_box_tokens_server::{FleetBoxTokens, FleetBoxTokensSer
 use fleet_proto::v1::fleet_capability_admin_server::{
     FleetCapabilityAdmin, FleetCapabilityAdminServer,
 };
-use fleet_proto::v1::fleet_catalog_admin_server::{FleetCatalogAdmin, FleetCatalogAdminServer};
-use fleet_proto::v1::fleet_catalog_server::{FleetCatalog, FleetCatalogServer};
 use fleet_proto::v1::fleet_credentials_server::{FleetCredentials, FleetCredentialsServer};
 use fleet_proto::v1::fleet_edit_server::{FleetEdit, FleetEditServer};
 use fleet_proto::v1::fleet_environments_server::{FleetEnvironments, FleetEnvironmentsServer};
@@ -30,31 +28,30 @@ use fleet_proto::v1::fleet_work_server::{FleetWork, FleetWorkServer};
 use fleet_proto::v1::fleet_worker_server::{FleetWorker, FleetWorkerServer};
 use fleet_proto::v1::{
     AddHostRequest, AddRepoRequest, AddWorkDepRequest, AddWorkItemRequest, AddWorkNoteRequest,
-    ApproveHostPrivateRequest, CancelJobRequest, CancelWorkRequest, CatalogItem, ClaimJobReply,
-    ClaimJobRequest, ClaimWorkRequest, CreateProfileRequest, CreateWorkProjectRequest,
-    CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetBatchReply, GetBatchRequest,
+    ApproveHostPrivateRequest, CancelJobRequest, CancelWorkRequest, ClaimJobReply, ClaimJobRequest,
+    ClaimWorkRequest, CreateProfileRequest, CreateWorkProjectRequest, CredentialInfo,
+    DeleteCredentialReply, DeleteCredentialRequest, GetBatchReply, GetBatchRequest,
     GetJobCredentialsReply, GetJobCredentialsRequest, GetJobEnvironmentReply,
     GetJobEnvironmentRequest, GetJobRequest, GetJobTimingReply, GetJobTimingRequest,
     GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
     GetProfileRequest, GetStatsReply, GetStatsRequest, GetWorkItemReply, GetWorkItemRequest,
     GrantCapabilityRequest, HeartbeatReply, HeartbeatRequest, HostInfo, Job, ListCapabilitiesReply,
-    ListCapabilitiesRequest, ListCatalogReply, ListCatalogRequest, ListCredentialsReply,
-    ListCredentialsRequest, ListFleetReply, ListFleetRequest, ListHostRequestsReply,
-    ListHostRequestsRequest, ListHostsReply, ListHostsRequest, ListJobsReply, ListJobsRequest,
-    ListProfilesReply, ListProfilesRequest, ListReposReply, ListReposRequest, ListWorkDefersReply,
-    ListWorkDefersRequest, ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply,
-    ListWorkProjectsRequest, NextWorkReply, NextWorkRequest, Profile, ProfileVersion,
-    PushEventsReply, PushEventsRequest, PutCredentialRequest, QueuedEvent, ReadJobEventsReply,
-    ReadJobEventsRequest, ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest,
-    Rejection, RemoveHostReply, RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest,
-    RemoveWorkDepRequest, RenewLeaseRequest, RepoInfo, ReportAttemptRequest, ReportJobReply,
-    ReportJobRequest, ReportShellLogReply, ReportShellLogRequest, ReportTimingReply,
-    ReportTimingRequest, ResolveWorkDeferRequest, RevokeCapabilityReply, RevokeCapabilityRequest,
-    RevokeHostPrivateRequest, SetCatalogItemEnabledRequest, SetWorkSlicesRequest,
+    ListCapabilitiesRequest, ListCredentialsReply, ListCredentialsRequest, ListFleetReply,
+    ListFleetRequest, ListHostRequestsReply, ListHostRequestsRequest, ListHostsReply,
+    ListHostsRequest, ListJobsReply, ListJobsRequest, ListProfilesReply, ListProfilesRequest,
+    ListReposReply, ListReposRequest, ListWorkDefersReply, ListWorkDefersRequest,
+    ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply, ListWorkProjectsRequest,
+    NextWorkReply, NextWorkRequest, Profile, ProfileVersion, PushEventsReply, PushEventsRequest,
+    PutCredentialRequest, QueuedEvent, ReadJobEventsReply, ReadJobEventsRequest,
+    ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest, Rejection, RemoveHostReply,
+    RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest, RemoveWorkDepRequest, RenewLeaseRequest,
+    RepoInfo, ReportAttemptRequest, ReportJobReply, ReportJobRequest, ReportShellLogReply,
+    ReportShellLogRequest, ReportTimingReply, ReportTimingRequest, ResolveWorkDeferRequest,
+    RevokeCapabilityReply, RevokeCapabilityRequest, RevokeHostPrivateRequest, SetWorkSlicesRequest,
     ShareProfileRequest, StreamShellLogChunk, StreamShellLogRequest, SubmitBatchReply,
     SubmitBatchRequest, SubmitJobRequest, SubmitJudgeRequest, UnblockWorkRequest,
-    UnshareProfileRequest, UpsertCatalogItemRequest, UserCapability, VerifyCredentialReply,
-    VerifyCredentialRequest, WorkAttempt, WorkDefer, WorkEvent, WorkItem, WorkProject,
+    UnshareProfileRequest, UserCapability, VerifyCredentialReply, VerifyCredentialRequest,
+    WorkAttempt, WorkDefer, WorkEvent, WorkItem, WorkProject,
 };
 use fleet_proto::v1::{
     BoxTokenInfo, IssueBoxTokenReply, IssueBoxTokenRequest, ListBoxTokensReply,
@@ -90,7 +87,6 @@ use tonic_prost::prost::Message;
 use tower::layer::util::{Identity, Stack};
 
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
-use crate::catalog;
 use crate::config::Config;
 use crate::cred::capability::{self, Capabilities};
 use crate::cred::limiter::Limiter;
@@ -1764,42 +1760,6 @@ impl FleetProfiles for FleetService {
 }
 
 #[tonic::async_trait]
-impl FleetCatalog for FleetService {
-    async fn list_catalog(
-        &self,
-        request: Request<ListCatalogRequest>,
-    ) -> Result<Response<ListCatalogReply>, Status> {
-        admin_of(&request)?;
-        catalog::list_catalog(self.store.pool(), request.get_ref())
-            .await
-            .map(Response::new)
-    }
-}
-
-#[tonic::async_trait]
-impl FleetCatalogAdmin for FleetService {
-    async fn upsert_catalog_item(
-        &self,
-        request: Request<UpsertCatalogItemRequest>,
-    ) -> Result<Response<CatalogItem>, Status> {
-        let actor = admin_of(&request)?;
-        catalog::upsert_item(self.store.pool(), actor, request.get_ref())
-            .await
-            .map(Response::new)
-    }
-
-    async fn set_catalog_item_enabled(
-        &self,
-        request: Request<SetCatalogItemEnabledRequest>,
-    ) -> Result<Response<CatalogItem>, Status> {
-        let actor = admin_of(&request)?;
-        catalog::set_enabled(self.store.pool(), actor, request.get_ref())
-            .await
-            .map(Response::new)
-    }
-}
-
-#[tonic::async_trait]
 impl FleetCapabilityAdmin for FleetService {
     async fn grant_capability(
         &self,
@@ -2220,9 +2180,6 @@ fn routes(
         FleetEnvironmentsServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts = FleetHostsServer::new(service.clone());
     let box_tokens = FleetBoxTokensServer::new(service.clone());
-    let catalog = FleetCatalogServer::new(service.clone());
-    let catalog_admin = FleetCatalogAdminServer::new(service.clone())
-        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
     let capability_admin = FleetCapabilityAdminServer::new(service.clone());
     let profiles =
         FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
@@ -2241,8 +2198,6 @@ fn routes(
         .add_service(environments)
         .add_service(hosts)
         .add_service(box_tokens)
-        .add_service(catalog)
-        .add_service(catalog_admin)
         .add_service(capability_admin)
 }
 

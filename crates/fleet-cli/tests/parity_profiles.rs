@@ -1,4 +1,4 @@
-//! Parity of profiles, catalog and capabilities between the `fleet` CLI (gRPC) and the web
+//! Parity of profiles and capabilities between the `fleet` CLI (gRPC) and the web
 //! console, both served by one in-process server on Postgres.
 //!
 //! `ROWS` is the operation table: one row per operation and scenario, each with exactly one
@@ -54,9 +54,6 @@ const BASE_JSON: &str = r#"{"claude_md":"secret-marker"}"#;
 const OFF_JSON: &str =
     r#"{"claude_md":"secret-marker","selection":[{"item_id":"sk-a","enabled":false}]}"#;
 const PROMPT: &str = "be brief";
-const NEW_ITEM: &str = "new-one";
-const NEW_BODY: &str = "fresh body";
-const CHANGED_BODY: &str = "changed body";
 const SEED_BODY: &str = "body";
 
 const REQUIRED_OPERATIONS: &[&str] = &[
@@ -67,9 +64,6 @@ const REQUIRED_OPERATIONS: &[&str] = &[
     "item-on",
     "item-off",
     "set-prompt",
-    "catalog-list",
-    "admin-upsert",
-    "admin-disable",
     "grant",
     "revoke",
 ];
@@ -143,7 +137,6 @@ struct Row {
     class: Class,
 }
 
-const D_UPSERT_EXISTING: &str = "the CLI upsert replaces the content of an existing id; the web add form refuses an existing id";
 const D_UNKNOWN_ITEM: &str = "the CLI can name any item id and the server refuses the selection; the web form only offers catalog rows, so an unknown id cannot be sent";
 const D_DISABLED_ITEM: &str = "the CLI can name an admin-disabled item and the server refuses the selection; the web form renders it without a toggle so it cannot be switched";
 const D_HOSTILE_PROMPT: &str =
@@ -264,50 +257,6 @@ const ROWS: &[Row] = &[
         ),
     },
     Row {
-        name: "catalog-list/admin",
-        op: "catalog-list",
-        class: Class::Same,
-    },
-    Row {
-        name: "catalog-list/non-admin",
-        op: "catalog-list",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/admin",
-        op: "admin-upsert",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/non-admin",
-        op: "admin-upsert",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/existing-id",
-        op: "admin-upsert",
-        class: Class::Differs(
-            D_UPSERT_EXISTING,
-            Shape::Done,
-            Shape::Refused(Refusal::Invalid),
-        ),
-    },
-    Row {
-        name: "admin-disable/admin",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-disable/non-admin",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-disable/unknown-item",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
         name: "grant/admin",
         op: "grant",
         class: Class::Same,
@@ -358,7 +307,6 @@ const ROWS: &[Row] = &[
 ];
 
 const REASON_NOT_OWNER: &str = "only the owner can change this profile";
-const REASON_ADMIN_REQUIRED: &str = "admin required";
 const REASON_NO_SUCH_USER: &str = "no such user";
 
 /// The exact refusal the CLI must give on a row closed by the stricter policy.
@@ -367,7 +315,6 @@ fn pinned(name: &str) -> Option<(Refusal, &'static str)> {
         "item-off/non-owner-shared" | "set-prompt/non-owner-shared" => {
             Some((Refusal::Forbidden, REASON_NOT_OWNER))
         }
-        "catalog-list/non-admin" => Some((Refusal::Forbidden, REASON_ADMIN_REQUIRED)),
         "revoke/unknown-user" => Some((Refusal::NotFound, REASON_NO_SUCH_USER)),
         _ => None,
     }
@@ -662,14 +609,6 @@ impl Rig {
             .unwrap()
     }
 
-    async fn item_row(&self, id: &str) -> Option<(String, bool)> {
-        sqlx::query_as("SELECT content, admin_enabled FROM catalog_items WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .unwrap()
-    }
-
     async fn holds(&self, user: i64) -> bool {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM user_capabilities WHERE user_id = $1 AND capability = $2)",
@@ -729,13 +668,6 @@ fn web_outcome(reply: &Reply, observed: Vec<String>) -> Outcome {
         }
         other => Outcome::Unexpected(format!("{other}: {}", reply.body)),
     }
-}
-
-fn between<'a>(text: &'a str, open: &str, close: char) -> Vec<&'a str> {
-    text.split(open)
-        .skip(1)
-        .filter_map(|rest| rest.split(close).next())
-        .collect()
 }
 
 fn web_profile_names(page: &str) -> Vec<String> {
@@ -1019,103 +951,6 @@ async fn effect(
     }
 }
 
-async fn catalog_list_row(rig: &Rig, surface: Surface, as_admin: bool) -> Outcome {
-    rig.catalog().await;
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    match surface {
-        Surface::Cli => {
-            let (result, out) = rig.cli(who, &["catalog", "list"], b"").await;
-            let ids = cli_first_column(&out);
-            if as_admin {
-                assert_eq!(ids, [ON, SECOND, GONE], "every item");
-            } else {
-                assert!(ids.is_empty(), "{ids:?}");
-            }
-            cli_outcome(&result, ids)
-        }
-        Surface::Web => {
-            let reply = rig.get(who, "/catalog").await;
-            let mut ids: Vec<String> = between(&reply.body, "href=\"/catalog/", '"')
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
-            ids.sort();
-            ids.dedup();
-            if as_admin {
-                assert_eq!(ids, [ON, SECOND, GONE], "every item");
-            } else {
-                assert!(ids.is_empty(), "{ids:?}");
-            }
-            web_outcome(&reply, ids)
-        }
-    }
-}
-
-async fn upsert_row(rig: &Rig, surface: Surface, as_admin: bool, existing: bool) -> Outcome {
-    let id = named(if existing { "sk-up" } else { NEW_ITEM }, surface);
-    let id = id.as_str();
-    if existing {
-        rig.item(id, true).await;
-    }
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    let body = if existing { CHANGED_BODY } else { NEW_BODY };
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = rig
-                .cli(
-                    who,
-                    &["catalog", "upsert", "skill", id, id, "--file", "-"],
-                    body.as_bytes(),
-                )
-                .await;
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web => {
-            let fields = format!(
-                "kind=skill&id={}&name={}&content={}",
-                enc(id),
-                enc(id),
-                enc(body)
-            );
-            web_outcome(&rig.post(who, "/catalog", &fields).await, Vec::new())
-        }
-    };
-    let stored = rig.item_row(id).await;
-    match (&outcome, existing) {
-        (Outcome::Done(_), _) => assert_eq!(stored.unwrap().0, body, "{surface}"),
-        (_, true) => assert_eq!(stored.unwrap().0, SEED_BODY, "{surface}"),
-        (_, false) => assert_eq!(stored, None, "{surface}"),
-    }
-    outcome
-}
-
-async fn disable_row(rig: &Rig, surface: Surface, as_admin: bool, known: bool) -> Outcome {
-    let id = named("sk", surface);
-    rig.item(&id, true).await;
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    let target = if known { id.as_str() } else { "no-such" };
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = rig.cli(who, &["catalog", "disable", target], b"").await;
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web => {
-            let reply = rig
-                .post(who, &format!("/catalog/{target}/disable"), "")
-                .await;
-            web_outcome(&reply, Vec::new())
-        }
-    };
-    let enabled = matches!(outcome, Outcome::Refused(..));
-    assert_eq!(
-        rig.item_row(&id).await.unwrap().1,
-        enabled,
-        "{surface} {outcome:?}"
-    );
-    assert_eq!(rig.item_row("no-such").await, None, "{surface}");
-    outcome
-}
-
 enum Subject {
     Known,
     Unknown,
@@ -1267,14 +1102,6 @@ rows! {
     prompt_owner: "set-prompt/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::Prompt(PROMPT))).await;
     prompt_foreign_shared: "set-prompt/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::Prompt(PROMPT))).await;
     prompt_hostile: "set-prompt/hostile" => async |r, s| edit_row(r, s, EditCase { mode: Mode::Hostile, ..edit(true, false, BASE_JSON, Edit::Prompt(PROMPT)) }).await;
-    catalog_admin: "catalog-list/admin" => async |r, s| catalog_list_row(r, s, true).await;
-    catalog_other: "catalog-list/non-admin" => async |r, s| catalog_list_row(r, s, false).await;
-    upsert_admin: "admin-upsert/admin" => async |r, s| upsert_row(r, s, true, false).await;
-    upsert_other: "admin-upsert/non-admin" => async |r, s| upsert_row(r, s, false, false).await;
-    upsert_existing: "admin-upsert/existing-id" => async |r, s| upsert_row(r, s, true, true).await;
-    disable_admin: "admin-disable/admin" => async |r, s| disable_row(r, s, true, true).await;
-    disable_other: "admin-disable/non-admin" => async |r, s| disable_row(r, s, false, true).await;
-    disable_unknown: "admin-disable/unknown-item" => async |r, s| disable_row(r, s, true, false).await;
     grant_admin: "grant/admin" => async |r, s| capability_row(r, s, true, true, Subject::Known).await;
     grant_other: "grant/non-admin" => async |r, s| capability_row(r, s, true, false, Subject::Known).await;
     grant_unknown_user: "grant/unknown-user" => async |r, s| capability_row(r, s, true, true, Subject::Unknown).await;

@@ -3,23 +3,23 @@
 //! Two static tokens plus per-user API tokens, scoped by gRPC path. The box token covers
 //! `FleetIngest` and `FleetWorker`. The client scope covers `FleetQuery`, `FleetJobs`,
 //! `FleetJudge`, `FleetProfiles`, `FleetBatches`, `FleetCredentials`, `FleetRepos`,
-//! `FleetCatalog`, `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`, `FleetHosts` and
+//! `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`, `FleetHosts` and
 //! `FleetBoxTokens`. Any other path is denied. `FleetBoxTokens` refuses the shared client token
 //! with [`BOX_TOKENS_NEED_USER_TOKEN`]. A per-Box `fbx_` token reaches only the box scope and
 //! rides the request as a [`BoxCaller`] (ADR-0069).
 //! `FleetEdit.DecideEdit` is the one client-scope path the shared client token cannot reach: it
 //! passes only for a per-user API token, because the client token acts as the bootstrap user and
-//! names no person (ADR-0066). `FleetCatalog` passes the scope, then its handler requires an admin user.
+//! names no person (ADR-0066).
 //! `FleetRepos` passes the scope, then its handler requires a user caller: the box token never
 //! reaches it. `FleetEnvironments` is stricter: the shared client token is refused on every method
 //! with [`fleet_proto::ERR_ENV_NEEDS_USER_TOKEN`], because Environments belong to a person (ADR-0067).
 //! `FleetWork` and `FleetRetro` are the same: its handlers scope every read and write to the caller.
 //!
-//! The two admin services, `FleetCatalogAdmin` and `FleetCapabilityAdmin`, sit outside both
-//! static scopes. A request reaches one of their five RPCs only with a per-user API token whose
+//! The admin service `FleetCapabilityAdmin` sits outside both static scopes. A request reaches
+//! one of its three RPCs only with a per-user API token whose
 //! user has `users.is_admin` set. The box token, `FLEET_CLIENT_TOKEN` (the `bootstrap` user,
 //! never admin) and a non-admin API token get `PERMISSION_DENIED` with the fixed reason
-//! [`ADMIN_REQUIRED`], and so does any admin-service path that names none of the five RPCs. A
+//! [`ADMIN_REQUIRED`], and so does any admin-service path that names none of the three RPCs. A
 //! bad or revoked token is `UNAUTHENTICATED` before the path is looked at.
 //!
 //! With a [`Users`] store the layer resolves the caller: one joined query maps an API token to
@@ -55,7 +55,6 @@ const PROFILES: &str = "/fleet.v1.FleetProfiles/";
 const BATCHES: &str = "/fleet.v1.FleetBatches/";
 const CREDENTIALS: &str = "/fleet.v1.FleetCredentials/";
 const REPOS: &str = "/fleet.v1.FleetRepos/";
-const CATALOG: &str = "/fleet.v1.FleetCatalog/";
 const WORK: &str = "/fleet.v1.FleetWork/";
 const RETRO: &str = "/fleet.v1.FleetRetro/";
 const EDIT: &str = "/fleet.v1.FleetEdit/";
@@ -79,15 +78,12 @@ pub const IMPORT_USER_TOKEN_REQUIRED: &str = "a per-user API token is required t
 
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to decide an edit.
 pub const USER_TOKEN_REQUIRED: &str = "a per-user API token is required to decide an edit";
-const CATALOG_ADMIN: &str = "/fleet.v1.FleetCatalogAdmin/";
 
 /// The fixed `PERMISSION_DENIED` reason for every refusal of an admin RPC.
 pub const ADMIN_REQUIRED: &str = "admin required";
 
-/// The five admin RPC paths. An admin-service path outside this list is denied to everyone.
-pub const ADMIN_RPCS: [&str; 5] = [
-    "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
-    "/fleet.v1.FleetCatalogAdmin/SetCatalogItemEnabled",
+/// The three admin RPC paths. An admin-service path outside this list is denied to everyone.
+pub const ADMIN_RPCS: [&str; 3] = [
     "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
     "/fleet.v1.FleetCapabilityAdmin/RevokeCapability",
     "/fleet.v1.FleetCapabilityAdmin/ListCapabilities",
@@ -102,9 +98,7 @@ pub const HOST_ADMIN_RPCS: [&str; 4] = [
 ];
 
 fn is_admin_path(path: &str) -> bool {
-    path.starts_with(CATALOG_ADMIN)
-        || path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH)
-        || HOST_ADMIN_RPCS.contains(&path)
+    path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH) || HOST_ADMIN_RPCS.contains(&path)
 }
 
 fn out_of_scope(path: &str) -> Status {
@@ -259,8 +253,8 @@ impl BearerAuth {
 
     /// Allow-lists paths per scope: the box token takes `FleetIngest` and `FleetWorker`,
     /// the client token takes `FleetQuery`, `FleetJobs`, `FleetJudge`, `FleetProfiles`,
-    /// `FleetBatches`, `FleetCredentials`, `FleetRepos`, `FleetCatalog`, `FleetWork`,
-    /// `FleetRetro`, `FleetEdit` and `FleetEnvironments`. Every other path is denied.
+    /// `FleetBatches`, `FleetCredentials`, `FleetRepos`, `FleetWork`, `FleetRetro`,
+    /// `FleetEdit`, `FleetEnvironments`, `FleetHosts` and `FleetBoxTokens`. Every other path is denied.
     fn allows(scope: Scope, path: &str) -> bool {
         match scope {
             Scope::Box => path.starts_with(INGEST) || path.starts_with(WORKER),
@@ -272,7 +266,6 @@ impl BearerAuth {
                     || path.starts_with(BATCHES)
                     || path.starts_with(CREDENTIALS)
                     || path.starts_with(REPOS)
-                    || path.starts_with(CATALOG)
                     || path.starts_with(WORK)
                     || path.starts_with(RETRO)
                     || path.starts_with(EDIT)

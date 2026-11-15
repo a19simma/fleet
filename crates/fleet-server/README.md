@@ -11,18 +11,16 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | `FleetQuery` | `ListFleet` | client |
 | `FleetJobs` | `SubmitJob`, `GetJob`, `ListJobs`, `CancelJob`, `ReadTranscript`, `ReadJobEvents`, `GetStats`, `GetJobTiming`, `StreamShellLog` | client |
 | `FleetProfiles` | `CreateProfile`, `GetProfile`, `ListProfiles`, `ShareProfile`, `UnshareProfile` | client |
-| `FleetCatalog` | `ListCatalog` | client scope, admin user only |
 | `FleetRepos` | `AddRepo`, `ListRepos`, `RemoveRepo` (ADR-0059): verify before insert, per-User rows, at most 100 repositories per User, 10 checks per User per 60 s, 8 concurrent checks | client scope, interactive user only |
 | `FleetHosts` | `AddHost`, `ListHosts`, `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate`, `ListHostRequests` (ADR-0068): vet, identify and insert in one transaction, at most 20 hosts per User and 500 in total, the per-User check limiter, one `host_audit` row per add and remove. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` are admin only, and `RemoveHost` refuses a host with credentials or repositories. `GetJobCredentials` (`FleetWorker`) reads the Job repository host from `git_hosts` live under `FOR SHARE`; a Job on a host with no row, a `github` row off `github.com`, a Forgejo host without `allow_private` whose registered repository has the epoch `verified_at` that a revoke writes, or a repository that does not parse, is refused with `PRECONDITION_HOST_NO_CREDENTIAL` before any credential is opened or App token minted. The reply holds one `hosts` entry: `github.com` repeats the forge credential, a Forgejo host carries only its `forgejo_pat` | client scope, any user adds and lists |
 | `FleetJudge`, `FleetBatches`, `FleetCredentials` | see `crates/fleet-proto/proto/fleet/v1/fleet.proto` | client |
-| `FleetCatalogAdmin` | `UpsertCatalogItem`, `SetCatalogItemEnabled` | admin user API token |
 | `FleetCapabilityAdmin` | `GrantCapability`, `RevokeCapability`, `ListCapabilities` | admin user API token |
 
-`GET /healthz` answers on the health listener. The box and client tokens are the two static bearer tokens. A per-user API token carries a user, and the two admin services accept only a token whose user has `users.is_admin` set (ADR-0056). Every other request goes to the web UI.
+`GET /healthz` answers on the health listener. The box and client tokens are the two static bearer tokens. A per-user API token carries a user, and the admin service accepts only a token whose user has `users.is_admin` set (ADR-0056). Every other request goes to the web UI.
 
 ## Modules
 
-- `catalog`: the global Catalog of skill, subagent, tool and context items (ADR-0053). An admin creates and enables items through `FleetCatalogAdmin` or the `/catalog` pages. A Profile switches items off and the effective set is resolved at submit.
+- `catalog_convert`: the one-shot startup conversion of Catalog Selections into inline Profile versions (ADR-0078). It reads the `catalog_items` table directly; no RPC or page writes that table any more.
 - `cred::capability`: per-user capability grants. `profile:tools` (ADR-0054) lets a user save a Profile with tools. `forge:github_app` (ADR-0058) gates the `github_app` credential kind at put, release and verify through `cred::store::required_capability`, which maps the `github_app` kind. Migrations 0034 and 0039 widen the table CHECK to three names, adding `env:scripts` (ADR-0067), and the admin capability page lists, grants and revokes each one.
 - `cred::https`, `cred::pinned`: the shared https client plumbing and the SSRF-safe forge connector (ADR-0059). The connector:
   - resolves a host once and vets every address with `is_vetted`;
