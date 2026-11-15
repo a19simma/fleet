@@ -1,19 +1,20 @@
 <!--
 @component
 Signed-in shell: the kit sidebar with the Run, Setup and Access groups, filled
-from `GET /api/session` after mount. Signed out goes to `/login?next=`; a
+from `GET /api/session` after mount. Pages read the session through
+`SESSION_CONTEXT`. Signed out goes to `/login?next=`; a
 failed session read shows the fixed error copy. Before hydration a NeedsJs
 notice says the data needs JavaScript.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { onMount } from 'svelte';
+	import { onMount, setContext } from 'svelte';
 	import { page } from '$app/state';
 	import ErrorState from '#lib/console/components/ErrorState.svelte';
 	import NeedsJs from '#lib/console/components/NeedsJs.svelte';
 	import Sidebar from '#lib/console/components/Sidebar.svelte';
 	import { navGroups } from '#lib/nav.js';
-	import { loadSession, type SessionResult } from '#lib/session.js';
+	import { SESSION_CONTEXT, loadSession, type SessionResult } from '#lib/session.js';
 
 	interface Props {
 		children: Snippet;
@@ -24,6 +25,8 @@ notice says the data needs JavaScript.
 
 	const session = $derived(result?.kind === 'signed-in' ? result.session : undefined);
 	const groups = $derived(navGroups(session?.user.isAdmin === true));
+
+	setContext(SESSION_CONTEXT, () => session);
 
 	onMount(() => {
 		const ctl = new AbortController();
