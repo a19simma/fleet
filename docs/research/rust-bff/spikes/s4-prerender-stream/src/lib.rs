@@ -9,6 +9,7 @@ use axum::{
 };
 use rust_embed::Embed;
 
+mod account;
 mod credentials;
 mod health;
 mod job;
