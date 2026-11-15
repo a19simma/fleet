@@ -11,7 +11,7 @@ export default defineConfig({
     sveltekit({
       adapter: adapter({ pages: out, assets: out, fallback: '200.html' }),
       prerender: { crawl: false },
-      csp: { mode: 'hash', directives: { 'script-src': ['self'], 'default-src': ['self'], 'connect-src': ['self'], 'style-src-attr': ['unsafe-hashes', 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='] } }
+      csp: { mode: 'hash', directives: { 'script-src': ['self'], 'default-src': ['self'], 'connect-src': ['self'], 'object-src': ['none'], 'base-uri': ['none'], 'form-action': ['self'], 'img-src': ['self'], 'style-src-attr': ['unsafe-hashes', 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='] } }
     })
   ]
 });
