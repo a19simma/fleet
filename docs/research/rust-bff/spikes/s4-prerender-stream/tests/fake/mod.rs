@@ -71,7 +71,8 @@ pub const METHODS: [&str; 19] = [
 
 const SESSION_HEADER: &str = "x-fleet-session";
 const CSRF_HEADER: &str = "x-fleet-csrf";
-const SCRIPTED: &str = "scripted by fake";
+/// Message on every scripted error status; a reply must never carry it.
+pub const SCRIPTED: &str = "UPSTREAM-LEAK-7f3a scripted by fake";
 const UNDECODABLE: &str = "scripted reply does not decode";
 
 /// How one RPC answers.

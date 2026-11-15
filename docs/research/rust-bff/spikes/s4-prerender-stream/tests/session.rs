@@ -11,7 +11,9 @@ use axum::{
 };
 use fake::{Fake, Reply};
 use s4_prerender_stream::fleet::v1::GetSessionReply;
-use s4_prerender_stream::{MAX_CREDENTIAL_LEN, READY_TIMEOUT, StreamService, Upstream};
+use s4_prerender_stream::{
+    MAX_CREDENTIAL_LEN, MESSAGE_UNAVAILABLE, READY_TIMEOUT, StreamService, Upstream,
+};
 use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
@@ -216,36 +218,38 @@ async fn legal_cookie_at_cap_reaches_upstream() -> TestResult {
 
 #[tokio::test]
 async fn upstream_codes_map_to_fixed_replies() -> TestResult {
+    let signed_out = json!({"error": "unauthenticated"});
+    let unavailable = json!({"error": "unavailable", "message": MESSAGE_UNAVAILABLE});
     let cases = [
-        (
-            Code::Unauthenticated,
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-        ),
+        (Code::Unauthenticated, StatusCode::UNAUTHORIZED, &signed_out),
         (
             Code::PermissionDenied,
             StatusCode::UNAUTHORIZED,
-            "unauthenticated",
+            &signed_out,
         ),
-        (Code::NotFound, StatusCode::UNAUTHORIZED, "unauthenticated"),
+        (Code::NotFound, StatusCode::UNAUTHORIZED, &signed_out),
         (
             Code::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
+            &unavailable,
         ),
-        (Code::Internal, StatusCode::BAD_GATEWAY, "upstream error"),
+        (
+            Code::Internal,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &unavailable,
+        ),
         (
             Code::InvalidArgument,
-            StatusCode::BAD_GATEWAY,
-            "upstream error",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &unavailable,
         ),
     ];
-    for (code, status, error) in cases {
+    for (code, status, body) in cases {
         let fake = Fake::start().await?;
         fake.script("GetSession", Reply::Status(code))?;
         let res = send("/api/session", &[&session_cookie(SID)], to(&fake)?).await?;
         assert_eq!(res.status, status, "{code:?}");
-        assert_eq!(res.json()?, json!({"error": error}), "{code:?}");
+        assert_eq!(&res.json()?, body, "{code:?}");
         assert_eq!(res.cache(), Some("no-store"), "{code:?}");
         assert_eq!(fake.calls().len(), 1, "{code:?}");
     }
@@ -257,7 +261,10 @@ async fn unreachable_upstream_is_503() -> TestResult {
     let upstream = Upstream::lazy("http://127.0.0.1:1")?;
     let res = send("/api/session", &[&session_cookie(SID)], upstream).await?;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(res.json()?, json!({"error": "unavailable"}));
+    assert_eq!(
+        res.json()?,
+        json!({"error": "unavailable", "message": MESSAGE_UNAVAILABLE})
+    );
     Ok(())
 }
 
@@ -269,17 +276,23 @@ async fn slow_upstream_is_503() -> TestResult {
     let upstream = Upstream::new(channel, Duration::from_millis(200));
     let res = send("/api/session", &[&session_cookie(SID)], upstream).await?;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(res.json()?, json!({"error": "unavailable"}));
+    assert_eq!(
+        res.json()?,
+        json!({"error": "unavailable", "message": MESSAGE_UNAVAILABLE})
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn empty_upstream_csrf_is_a_generic_error() -> TestResult {
+async fn empty_upstream_csrf_is_unavailable() -> TestResult {
     let fake = Fake::start().await?;
     fake.script("GetSession", Reply::Empty)?;
     let res = send("/api/session", &[&session_cookie(SID)], to(&fake)?).await?;
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.json()?, json!({"error": "upstream error"}));
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        res.json()?,
+        json!({"error": "unavailable", "message": MESSAGE_UNAVAILABLE})
+    );
     Ok(())
 }
 

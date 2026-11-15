@@ -10,6 +10,7 @@ use axum::{
 use rust_embed::Embed;
 
 mod account;
+mod body_cap;
 mod credentials;
 mod health;
 mod job;
@@ -24,6 +25,8 @@ pub use credentials::{
     CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
     SessionId,
 };
+
+pub use body_cap::MAX_API_BODY;
 
 pub use health::{READY_TIMEOUT, Upstream};
 
@@ -180,7 +183,9 @@ async fn serve(uri: Uri) -> Response {
 ///
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
-/// rest get the shell on `GET` or `HEAD` (405 otherwise). The proxy needs the
+/// rest get the shell on `GET` or `HEAD` (405 otherwise). A body over
+/// [`MAX_API_BODY`] bytes on `/api/*` or the stream routes is 413 before any
+/// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. The proxy needs the
 /// peer address: serve with `into_make_service_with_connect_info::<SocketAddr>()`.
 pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router {
     let connect = connectrpc::Router::new()
@@ -195,4 +200,5 @@ pub fn app(stream: StreamService, upstream: Upstream, proxy: WebProxy) -> Router
         .with_state(upstream)
         .route_service("/s4.v1.StreamService/{method}", connect)
         .fallback(move |req: Request| proxy::dispatch(proxy.clone(), req))
+        .layer(axum::middleware::from_fn(body_cap::cap))
 }

@@ -4,6 +4,8 @@
 //! validates it into a [`SessionId`], and resolves it with
 //! `FleetSession.GetSession`. Handlers receive the result as a [`Session`].
 //! Replies on refusal are fixed JSON bodies that never echo the cookie.
+//! Like fleet-ui `getSession`, Unauthenticated, PermissionDenied and NotFound
+//! mean signed out (401); every other failure is 503 with the F22 body.
 
 use axum::{
     Json, Router,
@@ -17,7 +19,7 @@ use serde::Serialize;
 use tonic::Code;
 
 use crate::{
-    Credentials, Csrf, SessionId, Upstream,
+    Credentials, Csrf, PageError, SessionId, Upstream,
     account::account,
     fleet::v1::{GetSessionRequest, fleet_session_client::FleetSessionClient},
     job::{job, job_gate},
@@ -74,10 +76,8 @@ impl Session {
 pub enum Refusal {
     /// No valid session: no cookie, a malformed one, or fleet-server refused it.
     Unauthenticated,
-    /// fleet-server did not answer in time.
+    /// fleet-server did not answer in time, answered any other code, or sent an unusable reply.
     Unavailable,
-    /// fleet-server answered with any other error or an unusable reply.
-    Upstream,
 }
 
 #[derive(Serialize)]
@@ -87,12 +87,18 @@ struct ErrorBody {
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        let (status, error) = match self {
-            Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
-            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-            Self::Upstream => (StatusCode::BAD_GATEWAY, "upstream error"),
-        };
-        no_store((status, Json(ErrorBody { error })).into_response())
+        match self {
+            Self::Unauthenticated => no_store(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorBody {
+                        error: "unauthenticated",
+                    }),
+                )
+                    .into_response(),
+            ),
+            Self::Unavailable => PageError::Unavailable.into_response(),
+        }
     }
 }
 
@@ -155,8 +161,7 @@ fn from_headers(headers: &HeaderMap) -> Result<SessionId, Refusal> {
 const fn refusal_for(code: Code) -> Refusal {
     match code {
         Code::Unauthenticated | Code::PermissionDenied | Code::NotFound => Refusal::Unauthenticated,
-        Code::Unavailable | Code::DeadlineExceeded => Refusal::Unavailable,
-        _ => Refusal::Upstream,
+        _ => Refusal::Unavailable,
     }
 }
 
@@ -171,7 +176,7 @@ async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, Refusal>
     .map_err(|_| Refusal::Unavailable)?
     .map_err(|status| refusal_for(status.code()))?
     .into_inner();
-    let csrf = Csrf::new(&reply.csrf).map_err(|_| Refusal::Upstream)?;
+    let csrf = Csrf::new(&reply.csrf).map_err(|_| Refusal::Unavailable)?;
     Ok(Session {
         id,
         username: reply.username,
