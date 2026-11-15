@@ -1,6 +1,6 @@
 # Users and auth
 
-Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069 and ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
+Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069 and ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`), and by the 2026-11-15 amendment below (extra trusted passkey origins, built and wired). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
 
 Credentials and the web UI make Fleet multi-user. The shared client token cannot say whose a Job or a credential is. This ADR adds users, browser login, per-user API tokens and Job ownership.
 
@@ -72,6 +72,7 @@ Boxes and sessions have no user owner. `ListFleet` therefore returns every box t
 
 - That Topcoat's origin policy and cookie helpers meet the `__Host-` and CSRF rules without extra code.
 - Passkey behaviour behind a TLS-terminating ingress: the webauthn-rs origin and relying party id must match the public host.
+- Related origin requests in Firefox (see the 2026-11-15 amendment).
 
 ## Amendment to ADR-0013 and ADR-0014 (auth)
 
@@ -119,3 +120,41 @@ A User issues per-Box tokens, and `reset-passkeys` revokes them with the User's 
 `FleetBoxTokens` joins the Client scope and stays out of the Box scope. `IssueBoxToken`, `ListBoxTokens` and `RevokeBoxToken` accept a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token with a fixed reason. All three are owner scoped, and a foreign or unknown token id gives the same `NOT_FOUND`.
 
 A per-Box token reaches only the Box scope. Every Box-scope RPC refuses a request that names a Box other than the bound one with `PERMISSION_DENIED`. `ClaimJob` claims only the token user's jobs, and `GetJobCredentials` and `GetJobEnvironment` release only for a job that user owns.
+
+## Amendment (2026-11-15): extra trusted origins for passkey ceremonies
+
+Status: built and wired. A deployment can let passkeys registered for the primary relying party sign in from further hosts, for the PoC hosts that compare UI stacks. The rpId does not change.
+
+### Decision
+
+- **Related origins.** fleet-server reads `FLEET_WEB_EXTRA_ORIGINS`, an optional comma-separated list of `https` origins, and trusts each entry for passkey ceremonies beside `FLEET_WEB_ORIGIN`. `FLEET_WEB_RP_ID` stays as it is, so every existing passkey keeps working on the primary host and on each listed host.
+- **Explicit list, checked at startup, fail closed.** `ExtraOrigins::parse` (`crates/fleet-server/src/config/web_origins.rs:122`, called from `crates/fleet-server/src/config.rs:1034`) refuses the whole value and the server does not start when any entry is wrong. The refusal classes (`ExtraOriginsError`, `web_origins.rs:31`): a wildcard; a path, a lone `/` included; a query or fragment; userinfo; a backslash; a scheme other than `https`; a non-canonical form (uppercase, a default port such as `:443`, percent-encoding); an IP literal or other non-domain host; a trailing dot; an empty label or an empty entry; whitespace, control or non-ASCII characters; a duplicate entry, or an entry equal to `FLEET_WEB_ORIGIN`; an entry over 256 bytes (`MAX_EXTRA_ORIGIN_LEN`, `web_origins.rs:11`); a value over 4096 bytes (`MAX_EXTRA_ORIGINS_VALUE_LEN`, `web_origins.rs:14`); and a list set while `FLEET_WEB_ORIGIN` is unset. Unset or empty gives an empty list. The error text is fixed and never echoes an entry.
+- **No wildcard, no subdomains, no other port.** `WebAuth::with_extra_origins` (`crates/fleet-server/src/web/passkeys.rs:253`) builds webauthn-rs with `allow_subdomains(false)` and `allow_any_port(false)` (`passkeys.rs:267-268`) and folds each entry into `append_allowed_origin` (`passkeys.rs:272`). webauthn-rs then accepts a `clientDataJSON` origin only when it equals the primary or a listed entry.
+- **Trust scoped to `/passkey/*` and `/logout`.** Topcoat 0.11 holds one router-wide `OriginPolicy` and has no per-route trust. The router policy trusts only the primary origin and exempts `/passkey/{*rest}` and `/logout` (`crates/fleet-server/src/web/pages.rs:69`, `pages.rs:598-602`). A `ScopedOrigins` layer on the `/passkey` and `/logout` prefixes (`pages.rs:67`, `pages.rs:559-574`, `pages.rs:591-596`) runs the same Origin check and trusts the primary plus the extras. Every other POST route still answers 403 to an extra origin.
+- **`GET /.well-known/webauthn`.** With a non-empty list the route (`pages.rs:520-527`) answers 200 `application/json` `{"origins":[...]}` with the extra origins and `cache-control: public, max-age=300` (`pages.rs:63`). With an empty list it answers 404. The primary origin is left out of the list: a browser runs related-origins validation only when the rpId is not a registrable domain suffix of the page's own domain, so the primary host never consults the file.
+- **Deployment.** `infra/deployment.yaml:68-69` sets placeholders (`https://poc.example.com,https://poc-kit.example.com`), and the operator repo patches the real PoC hosts, as it does for `FLEET_WEB_ORIGIN` (ADR-0025, `infra/README.md:37`).
+
+### Security impact
+
+- A script running on a listed origin can start a login ceremony for the relying party's passkeys and receive a real session for that host. An XSS on a listed origin therefore means account takeover, admins included, for anyone who signs in there. The list is the trust boundary: list only hosts held to the primary host's standard.
+- Only the passkey routes and `/logout` trust the extra origins. Forms elsewhere on fleet-server refuse them with 403.
+- The session cookie is `__Host-` and host-only (no `Domain`, `SameSite=Strict`), so a session minted on a listed host never authenticates on the primary host, and the reverse holds too.
+- Tests cover an unlisted origin: it gets 403 and no session on the HTTP layer, and webauthn-rs refuses it as a `clientDataJSON` origin (`crates/fleet-server/tests/web_extra_origins.rs:258`, `web_extra_origins.rs:288`).
+
+### Browser support
+
+- Without related origin requests, a sibling-host rpId throws `SecurityError`. The spec runs the related origins validation procedure only "If pkOptions.rpId is not a registrable domain suffix of and is not equal to effectiveDomain, and if the client supports related origin requests" ([WebAuthn, getAssertion](https://w3c.github.io/webauthn/#sctn-getAssertion), official docs).
+- Chrome and Edge 128 and Safari 18 support related origin requests ([web.dev](https://web.dev/articles/webauthn-related-origin-requests), official docs).
+- Firefox is unverified. A blog and [Mozilla bug 2010193](https://bugzilla.mozilla.org/show_bug.cgi?id=2010193) (maintainer) point to Firefox 152 with a consent prompt; nobody has checked it.
+- The spec sets a label limit of at least 5 ([WebAuthn 5.11](https://w3c.github.io/webauthn/#sctn-related-origins), official docs). The PoC hosts share one registrable label, so the limit does not bite.
+
+### Considered and rejected
+
+- **B. Widen the rpId to the parent domain.** One env change, but webauthn-rs compares `rp_id_hash` exactly and returns `InvalidRPIDHash` for every passkey registered under the old rpId ([core.rs v0.5.2](https://github.com/kanidm/webauthn-rs/blob/v0.5.2/webauthn-rs-core/src/core.rs), source code; 0.5.5 not diffed, unverified). Every user would re-enrol, and every host under the parent domain, any homelab app with an XSS included, could run ceremonies for Fleet.
+- **C. One relying party per host.** Several `Webauthn` instances keyed by request origin and one passkey per user per host. Clean isolation, a larger change and more passkeys to manage. It stays the fallback if a browser the PoCs need lacks related origin requests.
+- **D. No login on the PoC hosts.** The PoCs compare UI stacks on equal terms with the real internal listener, which needs a browser session.
+- `allow_subdomains` covers subdomains of the configured origin host, not sibling hosts ([docs.rs webauthn-rs 0.5.5](https://docs.rs/webauthn-rs/0.5.5/webauthn_rs/struct.WebauthnBuilder.html), official docs), so it does not serve this case and stays off.
+
+### Removal
+
+When the PoC comparison ends, the operator removes `FLEET_WEB_EXTRA_ORIGINS` from its patch and the placeholder entry from `infra/deployment.yaml`, and redeploys. The well-known route then answers 404, the extra origins lose trust on the next start, and sessions minted on the PoC hosts stay valid on those hosts only until they expire or an admin ends them. Inferred, not part of the design: deleting the `web_sessions` rows created through a PoC host ends them at once; the server records no origin per session, so this needs a sign-out on that host or a `reset-passkeys` for the user.
