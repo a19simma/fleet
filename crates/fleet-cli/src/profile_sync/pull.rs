@@ -350,13 +350,15 @@ pub(crate) async fn fetch(
     Ok(())
 }
 
-/// Stores the pulled object and its ref under the store lock. With `refresh`, the ref moves
+/// Stores the pulled object and its ref under the store lock, after it finishes every
+/// interrupted switch (ADR-0075). With `refresh`, the ref moves
 /// through [`Store::refresh_pulled_ref`]; without it, an existing ref of another entry refuses
 /// the name.
 fn store(prepared: &Item<'_>, pulled: &Pulled, origin: &PulledOrigin) -> Result<bool, CliError> {
     let store = prepared.store;
     let name = prepared.local.clone();
     let lock = store.lock().map_err(local::store_error)?;
+    local::recover_first(store, &lock, None)?;
     if prepared.refresh {
         return match store
             .refresh_pulled_ref(

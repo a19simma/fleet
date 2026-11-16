@@ -2052,3 +2052,183 @@ async fn pull_all_refuses_a_pulled_ref_from_another_owner() {
     );
     assert_eq!(ref_hash(&home, "alpha"), Some(kept));
 }
+
+mod recovery {
+    use std::path::{Path, PathBuf};
+
+    use fleet_cli::profile::local::active_path;
+    use fleet_cli::profile_apply::{Entry, Fs, RealFs, switch};
+    use fleet_cli::profile_store::{RefName, Store, StoreRoot, resolve_store_root};
+    use fleet_core::profile::projection::Trust;
+
+    use super::{ALPHA, Fake, Get, Home, Reply, Served, canonical, serve};
+
+    const MAX_CRASH_STEPS: usize = 200;
+
+    struct CrashFs {
+        real: RealFs,
+        calls: std::cell::Cell<usize>,
+        crash_at: usize,
+    }
+
+    impl CrashFs {
+        fn step(&self) -> std::io::Result<()> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n >= self.crash_at {
+                return Err(std::io::Error::other("injected crash"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Fs for CrashFs {
+        fn entry(&self, path: &Path) -> std::io::Result<Entry> {
+            self.real.entry(path)
+        }
+        fn list(&self, path: &Path, cap: usize) -> std::io::Result<Vec<String>> {
+            self.real.list(path, cap)
+        }
+        fn read(&self, path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+            self.real.read(path, cap)
+        }
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.real.canonicalize(path)
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.create_dir_all(path)
+        }
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.step()?;
+            self.real.write(path, bytes)
+        }
+        fn copy_mode(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.copy_mode(from, to)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.rename(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.remove_dir_all(path)
+        }
+        fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.sync_dir(path)
+        }
+    }
+
+    fn root(home: &Home) -> StoreRoot {
+        resolve_store_root(
+            Some(&home.store_path()),
+            None,
+            None,
+            home.dir.path(),
+            home.dir.path(),
+        )
+        .unwrap()
+    }
+
+    fn opened(home: &Home) -> Store {
+        Store::open(&root(home)).unwrap()
+    }
+
+    fn journal_of(home: &Home, dir: &Path) -> PathBuf {
+        let target = std::fs::canonicalize(dir).unwrap();
+        active_path(root(home).path(), &target).with_file_name("journal.json")
+    }
+
+    fn claude_md(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap()
+    }
+
+    async fn local(home: &Home, args: &[&str]) {
+        let addr = serve(Fake::new(Reply::Created(true))).await;
+        let (result, _) = home.cli(addr, args).await;
+        result.unwrap();
+    }
+
+    async fn source(home: &Home, name: &str, text: &str) {
+        let dir = home.dir.path().join(format!("src-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), text).unwrap();
+        local(home, &["capture", name, "--target", dir.to_str().unwrap()]).await;
+    }
+
+    async fn applied_one(home: &Home) -> PathBuf {
+        source(home, "one", "one\n").await;
+        source(home, "two", "two\n").await;
+        let dir = home.dir.path().join("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        local(home, &["use", "one", "--target", dir.to_str().unwrap()]).await;
+        dir
+    }
+
+    async fn half_switched() -> Option<(Home, PathBuf)> {
+        for crash_at in 0..MAX_CRASH_STEPS {
+            let home = Home::new();
+            let dir = applied_one(&home).await;
+            let target = std::fs::canonicalize(&dir).unwrap();
+            let store = opened(&home);
+            let lock = store.lock().unwrap();
+            let fs = CrashFs {
+                real: RealFs,
+                calls: std::cell::Cell::new(0),
+                crash_at,
+            };
+            let two = RefName::new("two").unwrap();
+            let result = switch(&fs, &store, &lock, &target, &two, Trust::Untrusted);
+            let staged = std::fs::read_to_string(journal_of(&home, &dir))
+                .is_ok_and(|text| text.contains("staged"));
+            let moved = std::fs::read_to_string(dir.join("CLAUDE.md")).ok() != Some("one\n".into());
+            if result.is_err() && staged && moved {
+                drop(lock);
+                return Some((home, dir));
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn pull_recovers_a_half_switched_target_first() {
+        let (home, dir) = half_switched().await.unwrap();
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let addr = serve(fake.clone()).await;
+        let (result, out) = home.cli(addr, &["pull", "alpha"]).await;
+        result.unwrap();
+        assert!(!journal_of(&home, &dir).exists());
+        assert_eq!(claude_md(&dir), "one\n");
+        assert!(out.ends_with("stored: yes\n"));
+        assert_eq!(fake.gets().len(), 1);
+        assert!(
+            opened(&home)
+                .read_refs()
+                .unwrap()
+                .get(&RefName::new("alpha").unwrap())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_recovers_a_half_switched_target_first() {
+        let (home, dir) = half_switched().await.unwrap();
+        home.put("alpha", ALPHA, "local");
+        let fake = Fake::new(Reply::Created(true));
+        let addr = serve(fake.clone()).await;
+        let (result, out) = home.cli(addr, &["push", "alpha"]).await;
+        result.unwrap();
+        assert!(!journal_of(&home, &dir).exists());
+        assert_eq!(claude_md(&dir), "one\n");
+        assert!(out.ends_with("created: yes\n"));
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].content_json, canonical(ALPHA));
+    }
+}
