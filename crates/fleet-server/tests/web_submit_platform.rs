@@ -247,12 +247,9 @@ async fn a_hostile_platform_value_is_refused_without_echo(pool: PgPool) {
         let page = h
             .submit(&alice, Some(&csrf), &key, &[("platform_off", value)])
             .await;
-        assert_eq!(
-            (page.status, page.location.as_str()),
-            (303, "/submit?notice=platform"),
-            "{value:?}"
-        );
-        assert!(!page.body.contains("<script>"));
+        assert_eq!(page.status, 200, "{value:?}");
+        assert!(page.body.contains("id=\"notice\""), "{value:?}");
+        assert!(!page.body.contains("<script>alert"));
     }
     assert_eq!(h.jobs().await, 0);
     let notice = h
@@ -260,6 +257,43 @@ async fn a_hostile_platform_value_is_refused_without_echo(pool: PgPool) {
         .await;
     assert!(notice.body.contains("id=\"notice\""));
     assert!(!notice.body.contains("<script>alert"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_bad_platform_value_keeps_the_entered_form(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let csrf = alice.csrf.clone();
+    let page = h
+        .submit(
+            &alice,
+            Some(&csrf),
+            "k-keep",
+            &[("platform_off", "on"), ("open_pr", "1")],
+        )
+        .await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("The Platform layer field was not understood."),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains(">add hello</textarea>"), "{}", page.body);
+    assert!(
+        page.body.contains(&format!("value=\"{REPO}\"")),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("name=\"open_pr\" value=\"1\" checked"));
+    assert!(
+        !page
+            .body
+            .contains("name=\"platform_off\" value=\"1\" checked")
+    );
+    assert!(!page.body.contains("value=\"k-keep\""));
+    assert_eq!(h.jobs().await, 0);
     h.finish().await;
 }
 
