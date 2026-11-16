@@ -30,6 +30,7 @@ service FleetProfiles {
   rpc ListProfiles(ListProfilesRequest) returns (ListProfilesReply);
   rpc ShareProfile(ShareProfileRequest) returns (Profile);
   rpc UnshareProfile(UnshareProfileRequest) returns (Profile);
+  rpc ListInlineContent(ListInlineContentRequest) returns (ListInlineContentReply);
 }
 
 // Per-user capability grants (ADR-0054). Admin scope only: no bearer token scope reaches this
@@ -1172,6 +1173,59 @@ message ProfileSummary {
 
 message ListProfilesReply {
   repeated ProfileSummary profiles = 1;
+}
+
+// Admin review of inline content (ADR-0078). limit counts Profiles per page: 0 means the
+// server default and a larger value is cut to the server cap. page_token is empty for the
+// first page and otherwise the next_page_token of the previous reply. Bodies come back only
+// when include_bodies is set.
+message ListInlineContentRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+  bool include_bodies = 3;
+}
+
+enum InlineContentKind {
+  INLINE_CONTENT_KIND_UNSPECIFIED = 0;
+  INLINE_CONTENT_KIND_SKILL = 1;
+  INLINE_CONTENT_KIND_CONTEXT = 2;
+  INLINE_CONTENT_KIND_SUBAGENT = 3;
+  INLINE_CONTENT_KIND_TOOL = 4;
+}
+
+// size is the body length in bytes. body is set only when the request asked for bodies and
+// the reply had room for them.
+message InlineContentFile {
+  string path = 1;
+  uint64 size = 2;
+  optional string body = 3;
+}
+
+// name is the skill name, context file path, subagent name or tool name. A tool has no
+// files and carries its pinned version.
+message InlineContentItem {
+  InlineContentKind kind = 1;
+  string name = 2;
+  repeated InlineContentFile files = 3;
+  string version = 4;
+}
+
+// One latest Profile version with inline content. owner is the owner's display name.
+// bodies_withheld is set when bodies were asked for and this Profile's bodies alone exceed
+// the per-reply body cap.
+message InlineProfileContent {
+  string owner = 1;
+  string profile = 2;
+  uint32 version = 3;
+  string hash = 4;
+  repeated InlineContentItem items = 5;
+  bool bodies_withheld = 6;
+}
+
+// An empty next_page_token means the listing is complete.
+message ListInlineContentReply {
+  repeated InlineProfileContent profiles = 1;
+  string next_page_token = 2;
 }
 
 // Who besides the owner may see a Profile (ADR-0052). A new Profile is PRIVATE.
