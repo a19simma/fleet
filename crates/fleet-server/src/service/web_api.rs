@@ -18,7 +18,7 @@ use fleet_proto::v1::{
 use tonic::{Request, Response, Status};
 
 use super::{FleetService, jobs_error, require_user};
-use crate::auth::{BrowserSession, SESSION_REQUIRED};
+use crate::auth::{BrowserSession, SESSION_INVALID, SESSION_REQUIRED};
 use crate::cred::users::{ApiTokenLabel, NEW_DEVICE_CODE_TTL_MINUTES, UserError, Users};
 use crate::store::boxes_page;
 use crate::store::jobs_page::JobsPageFilters;
@@ -38,6 +38,7 @@ fn account_error(err: &UserError) -> Status {
         UserError::PasskeyNotFound => Status::not_found(err.to_string()),
         UserError::LastPasskey => Status::failed_precondition(err.to_string()),
         UserError::TooManyApiTokens => Status::resource_exhausted(err.to_string()),
+        UserError::NoSuchUser => Status::unauthenticated(SESSION_INVALID),
         other => {
             tracing::error!(%other, "account storage failed");
             Status::unavailable("storage unavailable")
