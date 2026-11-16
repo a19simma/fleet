@@ -1,5 +1,6 @@
 //! The profile pages over HTTP: session and CSRF gates, owner-only share buttons, read-only
-//! views for others, inline subagents, no selection editor, escaping and refusals that leave
+//! views for others, inline subagents, the owner's Platform layer toggle and its warning, no
+//! selection editor, escaping and refusals that leave
 //! the profile unchanged. The tests need a Postgres superuser URL in `DATABASE_URL` for
 //! `#[sqlx::test]` and live in their own binary because each one binds a socket.
 
@@ -473,5 +474,112 @@ async fn a_profile_without_subagents_shows_no_subagent_section(pool: PgPool) {
     assert_eq!(page.status, 200);
     assert!(page.body.contains("id=\"content\""));
     assert!(!page.body.contains("id=\"subagents\""));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_owner_turns_the_platform_layer_off_and_on(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", r#"{"model":"m1"}"#, false).await;
+    let path = format!("/profiles/{id}/platform");
+    let off = format!("csrf={}&platform_off=1", alice.csrf);
+    let reply = h.post(&alice, &path, &off).await;
+    assert_eq!(
+        (reply.status, reply.location()),
+        (303, format!("/profiles/{id}"))
+    );
+    let (version, json) = h.latest(id).await;
+    assert_eq!(version, 2);
+    assert_eq!(json["platform_layer"], "off", "{json}");
+    assert_eq!(json["model"], "m1", "{json}");
+    let page = h.get(&alice, &format!("/profiles/{id}")).await;
+    assert!(page.body.contains("checked"), "{}", page.body);
+    let reply = h.post_csrf(&alice, &path).await;
+    assert_eq!(reply.status, 303);
+    let (_, json) = h.latest(id).await;
+    assert!(json.get("platform_layer").is_none(), "{json}");
+    assert_eq!(json["model"], "m1", "{json}");
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_owner_page_shows_the_platform_toggle_with_a_warning(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let bob = h.session("bob", 'b').await;
+    let id = h.profile(&alice, "mine", "{}", true).await;
+    let page = h.get(&alice, &format!("/profiles/{id}")).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("id=\"platform-off\""), "{}", page.body);
+    assert!(page.body.contains("name=\"platform_off\""));
+    assert!(page.body.contains("id=\"platform-warning\""));
+    assert!(page.body.contains(&format!("/profiles/{id}/platform")));
+    assert!(!page.body.contains("checked"));
+    let reader = h.get(&bob, &format!("/profiles/{id}")).await;
+    assert_eq!(reader.status, 200);
+    assert!(!reader.body.contains("id=\"platform-off\""));
+    assert!(!reader.body.contains(&format!("/profiles/{id}/platform")));
+    assert!(!reader.body.contains("id=\"platform-warning\""));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_hostile_platform_value_is_refused_without_echo(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", "{}", false).await;
+    let path = format!("/profiles/{id}/platform");
+    for value in [
+        "%3Cscript%3Ealert(1)%3C%2Fscript%3E%0D%0A",
+        "",
+        "0",
+        "on",
+        "off",
+        "true",
+        "1%20",
+    ] {
+        let body = format!("csrf={}&platform_off={value}", alice.csrf);
+        let reply = h.post(&alice, &path, &body).await;
+        assert_eq!(reply.status, 400, "{value}");
+        assert!(!reply.body.contains("script"), "{value}");
+        let (version, json) = h.latest(id).await;
+        assert_eq!(version, 1, "{value}");
+        assert!(json.get("platform_layer").is_none(), "{value}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_platform_post_needs_the_csrf_token_and_the_owner(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let bob = h.session("bob", 'b').await;
+    let open = h.profile(&alice, "open", "{}", true).await;
+    let closed = h.profile(&alice, "closed", "{}", false).await;
+    for body in [
+        "platform_off=1",
+        "csrf=&platform_off=1",
+        "csrf=wrong&platform_off=1",
+    ] {
+        let reply = h
+            .post(&alice, &format!("/profiles/{open}/platform"), body)
+            .await;
+        assert_eq!(reply.status, 403, "{body}");
+    }
+    let forged = format!("csrf={}&platform_off=1", bob.csrf);
+    let reply = h
+        .post(&bob, &format!("/profiles/{open}/platform"), &forged)
+        .await;
+    assert_eq!(reply.status, 403);
+    let reply = h
+        .post(&bob, &format!("/profiles/{closed}/platform"), &forged)
+        .await;
+    assert_eq!(reply.status, 404);
+    for id in [open, closed] {
+        let (version, json) = h.latest(id).await;
+        assert_eq!(version, 1);
+        assert!(json.get("platform_layer").is_none(), "{json}");
+    }
     h.finish().await;
 }

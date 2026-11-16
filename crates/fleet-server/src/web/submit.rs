@@ -6,6 +6,10 @@
 //! grant again under a row lock, and the POST maps a refusal to a fixed notice. The idempotency
 //! key is minted when the form renders and travels as a hidden field, so a double post stores
 //! one job. Outcomes travel as fixed notice codes in the query string.
+//!
+//! A checkbox beside a warning turns the Platform layer off for the job (ADR-0080). A missing
+//! field keeps it on; any value other than the checkbox's own is refused with a fixed notice and
+//! stores no job.
 
 use std::collections::HashMap;
 
@@ -32,6 +36,7 @@ use super::jobs::store;
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
+use super::profiles::{PLATFORM_OFF_FIELD, platform_off_field};
 use crate::cred::capability::{Capabilities, ENV_SCRIPTS};
 use crate::store::StoreError;
 
@@ -53,6 +58,7 @@ fn notice_text(code: &str) -> Option<&'static str> {
         "env_empty" => "That environment has no version yet.",
         "env_scripts" => "That environment runs scripts and needs the env:scripts capability.",
         "conflict" => "That submission conflicts with an earlier one.",
+        "platform" => "The Platform layer field was not understood.",
         "failed" => "The request failed.",
         _ => return None,
     })
@@ -195,6 +201,13 @@ async fn submit_page(cx: &Cx) -> Result<impl View> {
                         <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1">
                         "Open a pull request"
                     </label>
+                    <fieldset class="fieldset">
+                        <label class="label flex items-center gap-2" for="job-platform-off">
+                            <input class="checkbox checkbox-sm" id="job-platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" aria-describedby="job-platform-warning">
+                            "Turn the Platform layer off for this job"
+                        </label>
+                        <p id="job-platform-warning" class="label text-warning">"Not recommended: with the Platform layer off, the job misses the instructions the admin sets for every job."</p>
+                    </fieldset>
                     <div><button class="btn btn-sm btn-primary" type="submit">"Submit"</button></div>
                 </form>
             )
@@ -209,6 +222,9 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
     if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {
         return Err(forbidden().into());
     }
+    let Some(platform_off) = platform_off_field(&form) else {
+        return Ok(see_other("/submit?notice=platform"));
+    };
     let request = SubmitJobRequest {
         idempotency_key: form.remove("key").unwrap_or_default(),
         prompt: form.remove("prompt").unwrap_or_default(),
@@ -218,7 +234,7 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
         agent: String::new(),
         profile: String::new(),
         environment: form.remove("environment").unwrap_or_default(),
-        platform_off: false,
+        platform_off,
     };
     match store.submit_job_for(Some(session.user_id), &request).await {
         Ok(job) => Ok(see_other(format!("/jobs/{}", job.job_id))),

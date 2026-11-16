@@ -8,19 +8,20 @@
 //! escapes it.
 //!
 //! The detail page lists the profile's inline subagents (ADR-0078), name and body, for the
-//! owner and for readers of a shared profile. The web console edits no profile content: there
-//! is no selection editor and no prompt editor.
+//! owner and for readers of a shared profile. The web console edits one profile field: the
+//! owner's Platform layer toggle (ADR-0080), shown beside a warning and saved as a new version
+//! through [`profiles::update_owned`]. There is no selection editor and no prompt editor.
 
 use std::collections::HashMap;
 
-use fleet_core::Profile;
+use fleet_core::{PlatformLayer, Profile};
 use sqlx::{PgPool, Row as _};
 use topcoat::{
     Result,
     context::{Cx, app_context},
     router::{
         content::Form,
-        error::{SeeOther, forbidden, not_found, see_other},
+        error::{SeeOther, bad_request, forbidden, not_found, see_other},
         page, path_param, route,
     },
     view::{View, view},
@@ -30,7 +31,7 @@ use super::jobs::ConsoleSlot;
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
-use crate::profiles::{self, ProfileFault};
+use crate::profiles::{self, ProfileContent, ProfileFault};
 use crate::store::StoreError;
 
 const LIST_LIMIT: i64 = 200;
@@ -48,6 +49,24 @@ const DETAIL: &str = "SELECT p.id, p.name, u.username, p.owner_user_id = $1 AS m
      WHERE p.id = $2 AND (p.owner_user_id = $1 OR p.visibility = 'shared')";
 
 path_param!(profile_id);
+
+/// The form field that turns the Platform layer off, on the profile page and the submit form.
+pub(super) const PLATFORM_OFF_FIELD: &str = "platform_off";
+
+const ERR_PLATFORM_FIELD: &str = "the platform layer field is invalid";
+const ERR_NOT_EDITABLE: &str = "this profile cannot be edited here";
+
+/// Reads the Platform opt-out checkbox of `form`.
+///
+/// A missing field keeps the layer on. Only the checkbox value `1` turns it off. Any other
+/// value returns `None`, and the caller refuses the post without echoing it.
+pub(super) fn platform_off_field(form: &HashMap<String, String>) -> Option<bool> {
+    match form.get(PLATFORM_OFF_FIELD).map(String::as_str) {
+        None => Some(false),
+        Some("1") => Some(true),
+        Some(_) => None,
+    }
+}
 
 struct Entry {
     id: i64,
@@ -82,6 +101,10 @@ fn entry(row: &sqlx::postgres::PgRow, with_content: bool) -> Result<Entry, sqlx:
 struct Agent {
     name: String,
     body: String,
+}
+
+fn platform_is_off(content: &str) -> bool {
+    Profile::from_json(content.as_bytes()).is_ok_and(|profile| !profile.platform_layer.is_on())
 }
 
 fn subagents(content: &str) -> Vec<Agent> {
@@ -207,6 +230,8 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
     let found = load(pool, session.user_id, id).await?;
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     let agents = subagents(&found.content);
+    let platform_off = platform_is_off(&found.content);
+    let platform_action = format!("/profiles/{}/platform", found.id);
     let share_action = format!("/profiles/{}/share", found.id);
     let unshare_action = format!("/profiles/{}/unshare", found.id);
     Ok(view! {
@@ -234,6 +259,19 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
                             <button id="share" class="btn btn-primary btn-xs" type="submit">"Share"</button>
                         </form>
                     }
+                    <form method="post" action=(platform_action.as_str()) class="mb-3 max-w-xl text-xs">
+                        <input type="hidden" name="csrf" value=(csrf.as_str())>
+                        <label class="label flex items-center gap-2" for="platform-off">
+                            if platform_off {
+                                <input class="checkbox checkbox-sm" id="platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" checked="" aria-describedby="platform-warning">
+                            } else {
+                                <input class="checkbox checkbox-sm" id="platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" aria-describedby="platform-warning">
+                            }
+                            "Turn the Platform layer off for jobs of this profile"
+                        </label>
+                        <p id="platform-warning" class="text-warning">"Not recommended: with the Platform layer off, jobs of this profile miss the instructions the admin sets for every job."</p>
+                        <button id="platform-save" class="btn btn-outline btn-xs mt-1" type="submit">"Save"</button>
+                    </form>
                 } else {
                     <p id="read-only" class="mb-3 text-xs text-base-content/60">"Read-only: shared by its owner."</p>
                 }
@@ -278,6 +316,54 @@ async fn change(cx: &Cx, form: &HashMap<String, String>, share: bool) -> Result<
         Ok(_) => Ok(see_other(format!("/profiles/{}", found.id))),
         Err(StoreError::NotFound) => Err(not_found().into()),
         Err(StoreError::InvalidProfile(ProfileFault::NotOwner)) => Err(forbidden().into()),
+        Err(err) => Err(internal(&err)),
+    }
+}
+
+#[route(POST "/profiles/{profile_id}/platform")]
+async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
+    let auth = auth(cx)?;
+    let pool = pool(cx)?;
+    let session = signed_in(cx, auth).await?;
+    if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {
+        return Err(forbidden().into());
+    }
+    let off = platform_off_field(&form)
+        .ok_or_else(|| topcoat::Error::from(bad_request(ERR_PLATFORM_FIELD)))?;
+    let id = path_param::<ProfileId>(cx)
+        .parse::<i64>()
+        .map_err(|_| topcoat::Error::from(not_found()))?;
+    let found = load(pool, session.user_id, id).await?;
+    if !found.mine {
+        return Err(forbidden().into());
+    }
+    let mut profile = Profile::from_json(found.content.as_bytes())
+        .map_err(|_| topcoat::Error::from(bad_request(ERR_NOT_EDITABLE)))?;
+    profile.platform_layer = if off {
+        PlatformLayer::Off
+    } else {
+        PlatformLayer::On
+    };
+    let text = String::from_utf8(profile.canonical_json()).map_err(|err| internal(&err))?;
+    let store = app_context::<ConsoleSlot>(cx).0.as_deref();
+    let allowlist = store.and_then(crate::store::Store::model_allowlist);
+    match profiles::update_owned(
+        pool,
+        Some(session.user_id),
+        allowlist,
+        found.id,
+        ProfileContent::Json(&text),
+    )
+    .await
+    {
+        Ok(_) => Ok(see_other(format!("/profiles/{}", found.id))),
+        Err(StoreError::NotFound) => Err(not_found().into()),
+        Err(
+            StoreError::InvalidProfile(ProfileFault::NotOwner)
+            | StoreError::ToolsNotGranted
+            | StoreError::ModelDenied(_),
+        ) => Err(forbidden().into()),
+        Err(StoreError::InvalidProfile(_)) => Err(bad_request(ERR_NOT_EDITABLE).into()),
         Err(err) => Err(internal(&err)),
     }
 }
