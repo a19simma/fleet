@@ -112,6 +112,19 @@ impl RefName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The default local name of the Platform layer.
+    #[must_use]
+    pub fn platform() -> Self {
+        Self(LayerKind::Platform.as_str().to_owned())
+    }
+}
+
+impl From<&fleet_core::BoxName> for RefName {
+    /// A Box name is `box-` and digits, always a valid local name.
+    fn from(name: &fleet_core::BoxName) -> Self {
+        Self(name.as_str().to_owned())
+    }
 }
 
 /// The outcome of [`Store::add_ref`].

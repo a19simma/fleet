@@ -492,6 +492,63 @@ async fn pull_platform_under_another_name_and_again_stores_nothing_new() {
 }
 
 #[tokio::test]
+async fn pull_dry_run_verifies_and_reports_but_leaves_the_store_unchanged() {
+    let home = Home::new();
+    let addr = serve(Fake::new(Reply::Ok)).await;
+    home.store();
+    let before = home.snapshot();
+    let (result, out) = home
+        .cli(
+            addr,
+            &["layer", "pull", "box", BOX, "--version", "3", "--dry-run"],
+        )
+        .await;
+    result.unwrap();
+    let hash = hash_of(BOX_TEXT);
+    assert_eq!(
+        out,
+        format!(
+            "local: {BOX}\nkind: box\nversion: 3\nmode: replace\nhash: {hash}\nwould store: yes\n"
+        )
+    );
+    assert_eq!(home.snapshot(), before);
+    home.cli(addr, &["layer", "pull", "box", BOX, "--version", "3"])
+        .await
+        .0
+        .unwrap();
+    let stored = home.snapshot();
+    let (result, out) = home
+        .cli(
+            addr,
+            &["layer", "pull", "box", BOX, "--version", "3", "--dry-run"],
+        )
+        .await;
+    result.unwrap();
+    assert!(out.ends_with("would store: no\n"), "{out}");
+    assert_eq!(home.snapshot(), stored);
+}
+
+#[tokio::test]
+async fn pull_dry_run_onto_a_taken_name_is_a_conflict_and_writes_nothing() {
+    let home = Home::new();
+    let addr = serve(Fake::new(Reply::Ok)).await;
+    home.cli(addr, &["layer", "pull", "platform", "--as", "x"])
+        .await
+        .0
+        .unwrap();
+    let before = home.snapshot();
+    let (result, out) = home
+        .cli(
+            addr,
+            &["layer", "pull", "box", BOX, "--as", "x", "--dry-run"],
+        )
+        .await;
+    assert_eq!(refusal(result), (4, NAME_TAKEN.to_owned()));
+    assert_eq!(out, "");
+    assert_eq!(home.snapshot(), before);
+}
+
+#[tokio::test]
 async fn pull_onto_a_name_holding_another_layer_is_a_conflict() {
     let home = Home::new();
     let addr = serve(Fake::new(Reply::Ok)).await;
@@ -1051,7 +1108,30 @@ mod with_layer {
         assert!(out.ends_with('\n'), "{out}");
         assert!(out.contains("would use p "), "{out}");
         assert!(out.contains("with layers: platform, box"), "{out}");
+        assert!(out.contains(&applied_layers(home.path())), "{out}");
         assert_eq!(snap(home.path()), before);
+    }
+
+    fn applied_layers(home: &Path) -> String {
+        let refs = store(home).read_layer_refs().unwrap();
+        let platform = refs.get(&RefName::new("platform").unwrap()).unwrap();
+        let boxed = refs.get(&RefName::new(box_name()).unwrap()).unwrap();
+        format!(
+            "layer: platform\nversion: 1\nhash: {}\n\n{PLATFORM}\
+             layer: box\nversion: 1\nmode: append\nhash: {}\n\n{BOX_TEXT}",
+            platform.hash, boxed.hash
+        )
+    }
+
+    #[tokio::test]
+    async fn use_with_layer_prints_each_layer_version_hash_and_text() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        let (result, out) = use_p(home.path(), &dir, &["--with-layer", box_name()]).await;
+        result.unwrap();
+        assert!(out.contains("using p "), "{out}");
+        assert!(out.contains(&applied_layers(home.path())), "{out}");
     }
 
     #[tokio::test]

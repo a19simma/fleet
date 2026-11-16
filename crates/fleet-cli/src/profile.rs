@@ -135,8 +135,8 @@ fn canonical(profile: &Profile) -> Result<String, CliError> {
 /// A profile that sets `tools` cannot be saved as JSON, so the server refuses it.
 ///
 /// # Errors
-/// `CliError::Rpc` for `PERMISSION_DENIED` (a shared profile owned by another user) and
-/// `NOT_FOUND` (an unknown name or someone else's private profile).
+/// `CliError::Rpc` when the server refused the change: `PERMISSION_DENIED` for a shared profile
+/// owned by another user and `NOT_FOUND` for an unknown name or someone else's private profile.
 pub(crate) async fn edit(
     client: &mut ProfilesClient,
     scrub: &Scrub,
@@ -409,7 +409,8 @@ pub mod local {
     /// Exit 5: a captured path or file name is refused or two paths collide.
     pub const HOSTILE_PATH: &str =
         "refused: a captured path is not allowed or collides with another";
-    /// Exit 5: the Target root or an entry in it is a symlink or not a regular file.
+    /// Exit 4 when the Target root is a symlink, exit 5 when an entry in it is a symlink or not a
+    /// regular file.
     pub const SYMLINK: &str = "refused: the target holds a symbolic link or a special file";
     /// Exit 5: `settings.json` is not JSON, not an object, or repeats a key.
     pub const SETTINGS: &str = "refused: settings.json is not a JSON object without repeated keys";
@@ -482,7 +483,8 @@ pub mod local {
     impl LocalEnv {
         /// Reads `HOME`, `FLEET_PROFILE_STORE` and `XDG_DATA_HOME` through `lookup`.
         ///
-        /// The working directory comes from the process and resolves a relative `--target` or `--store`.
+        /// The working directory comes from the process and resolves a relative `--target` or
+        /// `--store`.
         pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
             Self {
                 home: lookup("HOME"),
@@ -538,7 +540,7 @@ pub mod local {
             let meta =
                 std::fs::symlink_metadata(&joined).map_err(|_| CliError::Refused(NOT_DIR))?;
             if meta.file_type().is_symlink() {
-                return Err(CliError::Content(SYMLINK));
+                return Err(CliError::Conflict(SYMLINK));
             }
             if !meta.is_dir() {
                 return Err(CliError::Refused(NOT_DIR));
@@ -1421,13 +1423,17 @@ pub mod local {
         } else {
             Trust::Untrusted
         };
-        let layers = job
+        let pulled = job
             .with_layer
             .as_ref()
             .map(|ask| {
                 crate::layer::pulled(job.store, profile.platform_layer, ask.box_ref.as_ref())
             })
             .transpose()?;
+        let (layers, shown) = match pulled {
+            Some(pulled) => (Some(pulled.layers), pulled.report),
+            None => (None, String::new()),
+        };
         let options = SwitchOptions {
             mode: job.mode.clone(),
             layers,
@@ -1453,6 +1459,7 @@ pub mod local {
                 let _ = writeln!(report, "would capture a baseline");
             }
             layer_line(&mut report, options.layers.as_ref());
+            report.push_str(&shown);
             let _ = writeln!(report, "would use {label} {}", preview.hash);
             out.write_all(report.as_bytes())?;
             return Ok(());
@@ -1465,6 +1472,7 @@ pub mod local {
             let _ = writeln!(report, "captured {} {hash}", new.as_str());
         }
         layer_line(&mut report, options.layers.as_ref());
+        report.push_str(&shown);
         let _ = writeln!(report, "using {label} {}", applied.hash);
         out.write_all(report.as_bytes())?;
         Ok(())

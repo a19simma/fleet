@@ -94,7 +94,7 @@ pub struct Cli {
 /// Agent names `--agent` accepts.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "kimi"];
 
-/// The line `fleet submit --no-platform-layer` prints to stderr.
+/// The line `fleet submit --no-platform-layer` prints to stderr once the server accepted the Job.
 pub const PLATFORM_OFF_WARNING: &str = "fleet: warning: the Platform layer is off for this Job. \
 It runs without the shared Platform instructions, and the Job records platform=off.";
 
@@ -1644,9 +1644,6 @@ async fn dispatch(
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;
             let mut client = session.jobs;
-            if no_platform_layer {
-                let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
-            }
             let job = client
                 .submit_job(SubmitJobRequest {
                     idempotency_key: idempotency_key.unwrap_or_else(batch::fresh_key),
@@ -1661,6 +1658,9 @@ async fn dispatch(
                 })
                 .await?
                 .into_inner();
+            if no_platform_layer {
+                let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
+            }
             writeln!(out, "{}", scrub.ident(&job.job_id))?;
         }
         Command::Jobs { state, limit } => {

@@ -22,6 +22,7 @@ const WAIT: Duration = Duration::from_secs(60);
 #[derive(Default, Clone)]
 struct Recorder {
     sent: Arc<Mutex<Vec<SubmitJobRequest>>>,
+    refuse: bool,
 }
 
 #[tonic::async_trait]
@@ -34,6 +35,9 @@ impl FleetJobs for Recorder {
             .lock()
             .map_err(|_| Status::internal("poisoned"))?
             .push(request.into_inner());
+        if self.refuse {
+            return Err(Status::invalid_argument("refused"));
+        }
         Ok(Response::new(Job {
             job_id: "job-1".into(),
             ..Job::default()
@@ -93,7 +97,10 @@ impl FleetJobs for Recorder {
 }
 
 async fn serve() -> Result<(String, Recorder), Box<dyn std::error::Error>> {
-    let recorder = Recorder::default();
+    serve_with(Recorder::default()).await
+}
+
+async fn serve_with(recorder: Recorder) -> Result<(String, Recorder), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(
@@ -165,6 +172,22 @@ async fn the_warning_goes_to_stderr_exactly_and_stdout_is_unchanged() -> TestRes
         format!("{PLATFORM_OFF_WARNING}\n")
     );
     assert_eq!(String::from_utf8(out.stdout)?, "job-1\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_submit_prints_no_platform_warning() -> TestResult {
+    let (url, recorder) = serve_with(Recorder {
+        refuse: true,
+        ..Recorder::default()
+    })
+    .await?;
+    let out = fleet(&url, &["--no-platform-layer"]).await?;
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sent(&recorder)?.len(), 1);
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(!stderr.contains(PLATFORM_OFF_WARNING), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout)?, "");
     Ok(())
 }
 

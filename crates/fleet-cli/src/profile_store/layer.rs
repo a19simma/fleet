@@ -288,8 +288,9 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`StoreError::InvalidRefs`] for bad JSON, a duplicate key, an unknown field, a bad
-    /// name, kind, mode, version or hash, [`StoreError::MissingObject`] for a hash with no object
-    /// and [`StoreError::TooLarge`] past the cap.
+    /// name, kind, mode, version or hash, [`StoreError::MissingObject`] for a hash with no object,
+    /// [`StoreError::NotRegularFile`] for an object that is a symlink or not a regular file and
+    /// [`StoreError::TooLarge`] past the cap.
     pub fn read_layer_refs(&self) -> Result<LayerRefs, StoreError> {
         let file = match open_no_follow(&self.root.join(LAYER_REFS)) {
             Ok(file) => file,

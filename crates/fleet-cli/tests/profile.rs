@@ -1365,12 +1365,12 @@ mod local_verbs {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_target_root_that_is_a_symlink_is_refused_content() {
+    async fn a_target_root_that_is_a_symlink_is_a_local_conflict() {
         let home = tempfile::tempdir().unwrap();
         let dir = target(home.path(), "one\n");
         let link = home.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert_capture_refused(home.path(), &link, 5, SYMLINK).await;
+        assert_capture_refused(home.path(), &link, 4, SYMLINK).await;
     }
 
     #[tokio::test]

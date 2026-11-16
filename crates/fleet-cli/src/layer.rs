@@ -28,6 +28,15 @@ use crate::profile_store::{LayerDigest, LayerKind, LayerRefEntry, LayerRefs, Ref
 use crate::profile_sync::UNAUTHENTICATED;
 use crate::{Bearer, CliError, Scrub};
 
+/// The layers `profile use --with-layer` composes and the report that shows them.
+#[derive(Debug)]
+pub struct Pulled {
+    /// The layers to compose.
+    pub layers: Layers,
+    /// Per layer: kind, version, mode, hash, a blank line and the scrubbed text.
+    pub report: String,
+}
+
 /// The client for the layer RPCs.
 pub type LayersClient = FleetLayersClient<InterceptedService<Channel, Bearer>>;
 
@@ -121,6 +130,9 @@ pub struct PullArgs {
     /// Store root; beats `FLEET_PROFILE_STORE`.
     #[arg(long)]
     pub store: Option<PathBuf>,
+    /// Fetch and verify the layer and report what would be stored; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug)]
@@ -171,7 +183,7 @@ pub fn request(which: &Which) -> Result<Request, CliError> {
 pub fn use_box_name(raw: &str) -> Result<RefName, CliError> {
     let name: BoxName =
         fleet_proto::validate_box(raw).map_err(|_| CliError::Usage(INVALID_BOX.into()))?;
-    local::parse_ref(name.as_str())
+    Ok(RefName::from(&name))
 }
 
 fn pulled_entry<'a>(
@@ -186,9 +198,9 @@ fn pulled_entry<'a>(
 
 /// Reads the layers `profile use --with-layer` composes from the local store.
 ///
-/// It never connects to the server. The Platform layer comes from the local name `platform` and is read
-/// only when `toggle` is on; the Box layer comes from the local name `box_ref`. Each object is
-/// re-hashed on read.
+/// It never connects to the server. The Platform layer comes from the local name `platform` and
+/// is read only when `toggle` is on; the Box layer comes from the local name `box_ref`. Each
+/// object is re-hashed on read. The report shows each layer's version, hash and scrubbed text.
 ///
 /// # Errors
 ///
@@ -198,14 +210,15 @@ pub fn pulled(
     store: &Store,
     toggle: PlatformLayer,
     box_ref: Option<&RefName>,
-) -> Result<Layers, CliError> {
+) -> Result<Pulled, CliError> {
     let refs = store.read_layer_refs().map_err(local::store_error)?;
+    let mut report = String::new();
     let platform = if toggle.is_on() {
-        let name = local::parse_ref(LayerKind::Platform.as_str())?;
-        let entry = pulled_entry(&refs, &name, LayerKind::Platform)?;
+        let entry = pulled_entry(&refs, &RefName::platform(), LayerKind::Platform)?;
         let text = store
             .get_layer(LayerKind::Platform, &entry.hash)
             .map_err(local::store_error)?;
+        describe(&mut report, entry, &text);
         Some(PlatformLayerText::new(text).map_err(|_| CliError::Content(local::CAP))?)
     } else {
         None
@@ -217,14 +230,32 @@ pub fn pulled(
             let text = store
                 .get_layer(LayerKind::Box, &entry.hash)
                 .map_err(local::store_error)?;
+            describe(&mut report, entry, &text);
             Some(BoxLayer::new(mode, text).map_err(|_| CliError::Content(local::CAP))?)
         }
         None => None,
     };
-    Ok(Layers {
-        platform,
-        box_layer,
+    Ok(Pulled {
+        layers: Layers {
+            platform,
+            box_layer,
+        },
+        report,
     })
+}
+
+fn describe(report: &mut String, entry: &LayerRefEntry, text: &str) {
+    let _ = writeln!(report, "layer: {}", entry.kind.as_str());
+    let _ = writeln!(report, "version: {}", entry.version);
+    if let Some(mode) = entry.mode {
+        let _ = writeln!(report, "mode: {}", mode.as_str());
+    }
+    let _ = writeln!(report, "hash: {}", entry.hash);
+    report.push('\n');
+    report.push_str(&Scrub::default().text(text));
+    if !report.ends_with('\n') {
+        report.push('\n');
+    }
 }
 
 fn refusal(code: Code) -> CliError {
@@ -352,28 +383,27 @@ pub struct Prepared {
     request: Request,
     local: RefName,
     store: Store,
+    dry_run: bool,
 }
 
-/// Checks the request and the local name, opens the store and reads `layer-refs.json`. Nothing
-/// is sent.
+/// Checks the request and the local name and opens the store. Nothing is sent.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Usage`] for a bad request or local name and [`CliError::Content`] for a
-/// `layer-refs.json` that fails verification.
+/// Returns [`CliError::Usage`] for a bad request, local name or store root.
 pub fn prepare(args: &PullArgs, env: &LocalEnv) -> Result<Prepared, CliError> {
     let request = request(&args.which)?;
-    let default = match &request.target {
-        Target::Platform => LayerKind::Platform.as_str(),
-        Target::Box(name) => name.as_str(),
+    let local = match (args.as_name.as_deref(), &request.target) {
+        (Some(raw), _) => local::parse_ref(raw)?,
+        (None, Target::Platform) => RefName::platform(),
+        (None, Target::Box(name)) => RefName::from(name),
     };
-    let local = local::parse_ref(args.as_name.as_deref().unwrap_or(default))?;
     let store = local::open_store(args.store.as_deref(), env)?;
-    store.read_layer_refs().map_err(local::store_error)?;
     Ok(Prepared {
         request,
         local,
         store,
+        dry_run: args.dry_run,
     })
 }
 
@@ -389,7 +419,11 @@ fn provenance(server_url: &str, request: &Request, version: u32) -> String {
 
 fn store(prepared: &Prepared, layer: &Fetched, entry: LayerRefEntry) -> Result<bool, CliError> {
     let store = &prepared.store;
-    let lock = store.lock().map_err(local::store_error)?;
+    let lock = if prepared.dry_run {
+        None
+    } else {
+        Some(store.lock().map_err(local::store_error)?)
+    };
     let mut refs = store.read_layer_refs().map_err(local::store_error)?;
     if let Some(existing) = refs.get(&prepared.local) {
         if *existing != entry {
@@ -400,6 +434,9 @@ fn store(prepared: &Prepared, layer: &Fetched, entry: LayerRefEntry) -> Result<b
             .map_err(local::store_error)?;
         return Ok(false);
     }
+    let Some(lock) = lock else {
+        return Ok(true);
+    };
     let written = store
         .put_layer(&lock, layer.kind, &layer.text)
         .map_err(local::store_error)?;
@@ -418,7 +455,8 @@ fn store(prepared: &Prepared, layer: &Fetched, entry: LayerRefEntry) -> Result<b
 
 /// `fleet layer pull`: fetches and verifies one layer version, writes the raw text as a layer
 /// object under its hash, reads it back re-hashed, and records the layer ref. The same ref again
-/// stores nothing; another layer under the name is a conflict. Prints the result.
+/// stores nothing; another layer under the name is a conflict. Prints the result. A dry run
+/// takes no lock, writes nothing and prints whether the pull would store.
 pub(crate) async fn pull(
     client: &mut LayersClient,
     server_url: &str,
@@ -437,7 +475,12 @@ pub(crate) async fn pull(
     let mut text = String::new();
     let _ = writeln!(text, "local: {}", prepared.local.as_str());
     header(&mut text, &layer);
-    let _ = writeln!(text, "stored: {}", if stored { "yes" } else { "no" });
+    let label = if prepared.dry_run {
+        "would store"
+    } else {
+        "stored"
+    };
+    let _ = writeln!(text, "{label}: {}", if stored { "yes" } else { "no" });
     out.write_all(text.as_bytes())?;
     Ok(())
 }
