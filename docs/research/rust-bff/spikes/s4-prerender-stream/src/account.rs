@@ -68,8 +68,8 @@ struct AccountBody {
 }
 
 pub(crate) async fn account(session: Session, State(upstream): State<Upstream>) -> Response {
-    let mut tokens = FleetAccountClient::with_interceptor(upstream.channel(), session.read());
-    let mut passkeys = FleetAccountClient::with_interceptor(upstream.channel(), session.read());
+    let mut tokens = FleetAccountClient::new(upstream.intercepted(session.read()));
+    let mut passkeys = FleetAccountClient::new(upstream.intercepted(session.read()));
     let limit = upstream.call_timeout();
     let joined = tokio::try_join!(
         call(limit, tokens.list_api_tokens(ListApiTokensRequest {})),

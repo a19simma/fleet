@@ -1,6 +1,6 @@
 # s4 deploy image
 
-A `FROM scratch` image holding one static x86-64 musl binary. No shell, no environment variables, no writes: run it with a read-only root filesystem.
+A `FROM scratch` image holding one static x86-64 musl binary. No shell, no environment variables, no writes: run it with a read-only root filesystem. It reads one file, the client token named by `--client-token-file`.
 
 ## Build
 
@@ -13,9 +13,9 @@ A `FROM scratch` image holding one static x86-64 musl binary. No shell, no envir
 
 ## Run
 
-`docker run --rm --read-only --user 65532:65532 -p 8080:8080 <tag> --port 8080 --origin https://poc.example.test --grpc-url http://fleet.example.test:7071 --web-url http://fleet.example.test:7070`
+`docker run --rm --read-only --user 65532:65532 -p 8080:8080 -v <token-dir>:/var/run/fleet-client:ro <tag> --port 8080 --origin https://poc.example.test --grpc-url http://fleet.example.test:7071 --web-url http://fleet.example.test:7070 --client-token-file /var/run/fleet-client/token`
 
-The image sets no default arguments, so pass all four flags after the tag. Without `--origin`, `--grpc-url` and `--web-url` the binary exits with an error.
+The image sets no default arguments, so pass all five flags after the tag. Without `--origin`, `--grpc-url`, `--web-url` or `--client-token-file` the binary exits with an error.
 
 Flags:
 
@@ -23,6 +23,18 @@ Flags:
 - `--origin <url>`: required. Public origin of the PoC, an absolute http or https URL with no path, query, fragment or userinfo.
 - `--grpc-url <url>`: required. fleet-server internal gRPC listener (7071, h2c), absolute plain http with no path, query, fragment or userinfo.
 - `--web-url <url>`: required. fleet-server web listener (7070), same rules as `--grpc-url`.
+- `--client-token-file <path>`: required. The projected service account token (audience `fleet-server`) that every call to `--grpc-url` sends in `x-fleet-client` (ADR-0082). A relative path resolves against the working directory at startup.
+
+## Client token
+
+fleet-server's internal listener refuses a call without a valid token in `x-fleet-client` with `UNAUTHENTICATED`, before it reads the session.
+
+- Startup reads the file once and exits with an error naming the flag when the file is missing, unreadable, empty, over 8 KiB (`MAX_CLIENT_TOKEN_LEN`), or holds a byte outside visible ASCII. A trailing newline counts as such a byte: the file is used as it is, with no trimming. A projected token file has no trailing newline.
+- The file is reread every 30 s (`CLIENT_TOKEN_REFRESH`). A failed or refused reread keeps the last good token and prints a fixed warning to stderr. Each upstream call reads the cached token when it starts, so a rotated token reaches the next call.
+- Every upstream call carries the token, the `/readyz` probe included. With no token loaded, a call is refused before it is sent and `/readyz` answers 503.
+- The token never appears in a log line, an error message or `Debug` output.
+
+`deploy/fleet-poc.yaml` holds the ServiceAccount, Deployment and Service in namespace `fleet-server`, so the token subject is `system:serviceaccount:fleet-server:fleet-poc` and the server allowlist must name that subject. The ServiceAccount and the pod set `automountServiceAccountToken: false`. A projected volume with a `serviceAccountToken` source (audience `fleet-server`, `expirationSeconds: 600`, path `token`) is mounted as the whole directory `/var/run/fleet-client`, with no `subPath`: the kubelet updates a projected volume by swapping the directory, and a `subPath` mount never sees the swap. `FLEET_CLIENT_TOKEN_FILE=/var/run/fleet-client/token` is passed as `--client-token-file $(FLEET_CLIENT_TOKEN_FILE)`. Replace the image tag and `--origin` before applying.
 
 Each flag may appear once. Unknown flags are refused. The `Follow` log stream sends a heartbeat after 30000 ms of silence (`HEARTBEAT_MS`). No flag changes it: `--heartbeat-ms` is refused as an unknown flag.
 

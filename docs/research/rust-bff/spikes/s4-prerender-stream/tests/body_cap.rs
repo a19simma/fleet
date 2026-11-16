@@ -74,7 +74,11 @@ async fn send(
 ) -> Result<(StatusCode, App), Error> {
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, Duration::from_secs(5));
+    let upstream = Upstream::new(
+        channel,
+        Duration::from_secs(5),
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let limits = LogLimits::default();
     let mut req = Request::builder()
         .method(method)
@@ -148,7 +152,11 @@ async fn api_cap_counts_bytes_not_characters() -> TestResult {
 async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResult {
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, Duration::from_secs(5));
+    let upstream = Upstream::new(
+        channel,
+        Duration::from_secs(5),
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let limits = LogLimits::default();
     let req = Request::builder()
         .uri("/api/session")
@@ -171,7 +179,11 @@ async fn declared_length_over_cap_is_413_without_reading_the_body() -> TestResul
 async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> TestResult {
     let fake = signed_in().await?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, Duration::from_secs(5));
+    let upstream = Upstream::new(
+        channel,
+        Duration::from_secs(5),
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let limits = LogLimits::default();
     let chunks = vec![
         Ok(Bytes::from_static(b"ab")),

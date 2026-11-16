@@ -303,7 +303,7 @@ async fn pump(
     req: StreamShellLogRequest,
     tx: mpsc::Sender<Item>,
 ) {
-    let mut client = FleetJobsClient::with_interceptor(upstream.channel(), Credentials::Read(id));
+    let mut client = FleetJobsClient::new(upstream.intercepted(Credentials::Read(id)));
     let opened = tokio::time::timeout(upstream.call_timeout(), client.stream_shell_log(req)).await;
     let mut chunks = match opened {
         Ok(Ok(reply)) => reply.into_inner(),

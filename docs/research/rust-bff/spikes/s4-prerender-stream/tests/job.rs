@@ -71,7 +71,12 @@ async fn signed_in_fake() -> Result<Fake, Error> {
 
 async fn send_with(path: &str, fake: &Fake, max_pages: usize) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, CALL_TIMEOUT).with_max_pages(max_pages);
+    let upstream = Upstream::new(
+        channel,
+        CALL_TIMEOUT,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    )
+    .with_max_pages(max_pages);
     let stream = LogLimits::default();
     let req = Request::builder()
         .uri(path)

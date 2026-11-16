@@ -3,7 +3,11 @@
 //! No environment variables are read. Flags: `--port <n>` (default 3000),
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
 //! required absolute URLs: `--origin` http or https, `--grpc-url` and
-//! `--web-url` plain http with no path. HSTS is sent only
+//! `--web-url` plain http with no path. `--client-token-file <path>` is
+//! required: the projected service account token sent in `x-fleet-client` on
+//! every upstream call. Startup fails when it is unreadable, empty or not
+//! visible ASCII; it is reread every [`CLIENT_TOKEN_REFRESH`] and a failed
+//! reread keeps the last token and prints a fixed warning. HSTS is sent only
 //! under an https `--origin`. The log stream runs under
 //! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One
 //! lazily connecting upstream channel to `--grpc-url` is built at startup and shared by every handler. Paths of the
@@ -18,9 +22,11 @@ use std::{net::SocketAddr, process::ExitCode};
 
 #[cfg(doc)]
 use s4_prerender_stream::HEARTBEAT_MS;
-use s4_prerender_stream::{LogLimits, Upstream, WebProxy};
+use s4_prerender_stream::{
+    CLIENT_TOKEN_REFRESH, ClientToken, ClientTokenError, LogLimits, Refresh, Upstream, WebProxy,
+};
 
-use crate::config::Config;
+use crate::config::{CLIENT_TOKEN_FILE, Config};
 
 /// Parses the flags, mapping a refusal to its Display text.
 fn load(args: impl Iterator<Item = String>) -> Result<Config, String> {
@@ -45,8 +51,28 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Loads the client token or refuses with fixed text naming the flag, never the file contents.
+fn client_token(config: &Config) -> Result<ClientToken, String> {
+    ClientToken::load(config.client_token_file())
+        .map_err(|error| format!("{CLIENT_TOKEN_FILE}: {error}"))
+}
+
+fn warn_reread(error: ClientTokenError) {
+    eprintln!("warning: {CLIENT_TOKEN_FILE} reread failed, keeping the last token: {error}");
+}
+
+fn refresh(config: &Config, client: &ClientToken) -> Refresh {
+    client.spawn_refresh(
+        config.client_token_file().to_owned(),
+        CLIENT_TOKEN_REFRESH,
+        warn_reread,
+    )
+}
+
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
-    let upstream = Upstream::lazy(config.grpc_url().as_str())?;
+    let client = client_token(&config)?;
+    let _refresh = refresh(&config, &client);
+    let upstream = Upstream::lazy(config.grpc_url().as_str(), client)?;
     let proxy = WebProxy::new(config.origin(), config.web_url())?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], config.port()))).await?;
@@ -84,7 +110,10 @@ mod tests {
     async fn post_with_origin(config: &Config, origin: &str) -> Result<StatusCode, BoxError> {
         let app = s4_prerender_stream::app(
             LogLimits::default(),
-            Upstream::lazy(config.grpc_url().as_str())?,
+            Upstream::lazy(
+                config.grpc_url().as_str(),
+                ClientToken::fixed("test-client")?,
+            )?,
             WebProxy::new(config.origin(), config.web_url())?,
         );
         let req = Request::builder()
@@ -107,6 +136,8 @@ mod tests {
             "http://127.0.0.1:1",
             "--web-url",
             "http://127.0.0.1:1",
+            "--client-token-file",
+            "/nonexistent/token",
         ]
         .map(str::to_owned);
         let config = load(args.into_iter())?;
@@ -126,6 +157,66 @@ mod tests {
                 "{refused}"
             );
         }
+        Ok(())
+    }
+
+    fn config_with_token_file(path: &std::path::Path) -> Result<Config, String> {
+        let args = [
+            "--origin",
+            "https://fleet.example",
+            "--grpc-url",
+            "http://127.0.0.1:1",
+            "--web-url",
+            "http://127.0.0.1:1",
+            "--client-token-file",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([path.display().to_string()]);
+        load(args)
+    }
+
+    fn scratch() -> Result<std::path::PathBuf, BoxError> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("s4-main-token-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn startup_refuses_a_missing_unreadable_or_empty_token_file() -> Result<(), BoxError> {
+        let dir = scratch()?;
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "")?;
+        let newline = dir.join("newline");
+        std::fs::write(&newline, "tok-SECRET-marker\n")?;
+        for (path, want) in [
+            (
+                dir.join("missing"),
+                "--client-token-file: client token file is unreadable",
+            ),
+            (
+                dir.clone(),
+                "--client-token-file: client token file is unreadable",
+            ),
+            (empty, "--client-token-file: client token file is empty"),
+            (
+                newline,
+                "--client-token-file: client token file holds a byte outside visible ASCII",
+            ),
+        ] {
+            let config = config_with_token_file(&path)?;
+            let got = client_token(&config).err();
+            assert_eq!(got.as_deref(), Some(want), "{}", path.display());
+        }
+        let good = dir.join("good");
+        std::fs::write(&good, "tok-SECRET-marker")?;
+        let config = config_with_token_file(&good)?;
+        assert!(client_token(&config)?.holds("tok-SECRET-marker"));
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

@@ -149,7 +149,11 @@ async fn post_with(
     cookie: bool,
 ) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, CALL_TIMEOUT);
+    let upstream = Upstream::new(
+        channel,
+        CALL_TIMEOUT,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let stream = LogLimits::default();
     let mut req = Request::builder().method(Method::POST).uri(path);
     if cookie {
@@ -613,7 +617,11 @@ async fn get_on_a_write_route_is_not_served() -> TestResult {
     for route in Route::ALL {
         let fake = signed_in().await?;
         let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-        let upstream = Upstream::new(channel, CALL_TIMEOUT);
+        let upstream = Upstream::new(
+            channel,
+            CALL_TIMEOUT,
+            s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+        );
         let stream = LogLimits::default();
         let req = Request::builder()
             .uri(route.path())

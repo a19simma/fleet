@@ -160,8 +160,7 @@ pub(crate) async fn create_token(
     let Some(label) = label(&parsed.label) else {
         return bad_request(MESSAGE_LABEL);
     };
-    let mut client =
-        FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
+    let mut client = FleetAccountClient::new(upstream.intercepted(session.mutation(sent)));
     let request = CreateApiTokenRequest {
         label: label.to_owned(),
     };
@@ -195,8 +194,7 @@ pub(crate) async fn revoke_token(
     let Some(id) = segment(&uri, "/api/tokens/", "/revoke").and_then(RecordId::parse) else {
         return bad_request(MESSAGE_REVOKE_TOKEN);
     };
-    let mut client =
-        FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
+    let mut client = FleetAccountClient::new(upstream.intercepted(session.mutation(sent)));
     let request = RevokeApiTokenRequest { id: id.get() };
     match call_code(upstream.call_timeout(), client.revoke_api_token(request)).await {
         Ok(_) => no_store(Json(Revoked { revoked: true }).into_response()),
@@ -218,8 +216,7 @@ pub(crate) async fn delete_passkey(
     let Some(id) = segment(&uri, "/api/passkeys/", "/delete").and_then(RecordId::parse) else {
         return bad_request(MESSAGE_DELETE_PASSKEY);
     };
-    let mut client =
-        FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
+    let mut client = FleetAccountClient::new(upstream.intercepted(session.mutation(sent)));
     let request = DeletePasskeyRequest { id: id.get() };
     match call_code(upstream.call_timeout(), client.delete_passkey(request)).await {
         Ok(_) => no_store(Json(Deleted { deleted: true }).into_response()),
@@ -265,8 +262,7 @@ pub(crate) async fn device_code(
     State(upstream): State<Upstream>,
     Extension(PublicOrigin(origin)): Extension<PublicOrigin>,
 ) -> Response {
-    let mut client =
-        FleetAccountClient::with_interceptor(upstream.channel(), session.mutation(sent));
+    let mut client = FleetAccountClient::new(upstream.intercepted(session.mutation(sent)));
     let reply = match call_code(
         upstream.call_timeout(),
         client.create_device_code(CreateDeviceCodeRequest {}),

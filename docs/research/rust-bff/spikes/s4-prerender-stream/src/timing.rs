@@ -182,7 +182,7 @@ pub(crate) async fn timing(
     session: Session,
     State(upstream): State<Upstream>,
 ) -> Response {
-    let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
+    let mut client = FleetJobsClient::new(upstream.intercepted(session.read()));
     let request = GetJobTimingRequest {
         job_id: query.id.to_string(),
     };

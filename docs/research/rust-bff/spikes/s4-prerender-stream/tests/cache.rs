@@ -90,7 +90,11 @@ fn immutable_asset() -> Result<String, Error> {
 
 async fn send(row: &Row, fake: &Fake, web: &str) -> Result<(StatusCode, Option<String>), Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, CALL_TIMEOUT);
+    let upstream = Upstream::new(
+        channel,
+        CALL_TIMEOUT,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let stream = LogLimits::default();
     let proxy = WebProxy::new(
         &url::Url::parse("https://fleet.example")?,

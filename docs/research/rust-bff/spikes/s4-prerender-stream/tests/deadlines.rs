@@ -59,7 +59,11 @@ fn proxy_to(web: &str) -> Result<WebProxy, Error> {
 
 fn app(fake: &Fake, proxy: WebProxy) -> Result<Router, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, Duration::from_secs(5));
+    let upstream = Upstream::new(
+        channel,
+        Duration::from_secs(5),
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     Ok(s4_prerender_stream::app(
         LogLimits::default(),
         upstream,

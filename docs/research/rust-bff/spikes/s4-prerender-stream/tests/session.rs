@@ -50,7 +50,11 @@ fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Err
 
 fn to(fake: &Fake) -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    Ok(Upstream::new(channel, READY_TIMEOUT))
+    Ok(Upstream::new(
+        channel,
+        READY_TIMEOUT,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    ))
 }
 
 async fn send(
@@ -258,7 +262,10 @@ async fn upstream_codes_map_to_fixed_replies() -> TestResult {
 
 #[tokio::test]
 async fn unreachable_upstream_is_503() -> TestResult {
-    let upstream = Upstream::lazy("http://127.0.0.1:1")?;
+    let upstream = Upstream::lazy(
+        "http://127.0.0.1:1",
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    )?;
     let res = send("/api/session", &[&session_cookie(SID)], upstream).await?;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -273,7 +280,11 @@ async fn slow_upstream_is_503() -> TestResult {
     let fake = Fake::start().await?;
     fake.script("GetSession", Reply::Slow(Duration::from_secs(5)))?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, Duration::from_millis(200));
+    let upstream = Upstream::new(
+        channel,
+        Duration::from_millis(200),
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let res = send("/api/session", &[&session_cookie(SID)], upstream).await?;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(

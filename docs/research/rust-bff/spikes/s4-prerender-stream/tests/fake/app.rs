@@ -80,7 +80,11 @@ pub async fn get(
     outer: Duration,
 ) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, call_timeout);
+    let upstream = Upstream::new(
+        channel,
+        call_timeout,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let stream = LogLimits::default();
     let req = Request::builder()
         .uri(path)

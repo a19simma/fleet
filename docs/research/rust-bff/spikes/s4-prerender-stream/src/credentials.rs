@@ -5,9 +5,12 @@
 //! read sends `x-fleet-session`, a mutation sends `x-fleet-session` and
 //! `x-fleet-csrf`. Values are validated once at construction, marked
 //! sensitive for tonic and `http`, and never appear in `Debug` output or
-//! error messages.
+//! error messages. [`CallCredentials`] adds the workload identity token in
+//! `x-fleet-client` to every call.
 
 use std::fmt;
+
+use crate::client_token::{CLIENT_HEADER, ClientToken};
 
 use tonic::{
     Request, Status,
@@ -123,7 +126,7 @@ impl fmt::Debug for Csrf {
 ///
 /// A read carries only the session. A mutation also carries the CSRF token
 /// the browser sent, so fleet-server verifies it on every non-read RPC.
-/// Use the value as a tonic [`Interceptor`] via `with_interceptor`.
+/// Forward it through [`CallCredentials`], which adds the client token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Credentials {
     /// No session: neither header is sent.
@@ -134,13 +137,42 @@ pub enum Credentials {
     Mutation(SessionId, Csrf),
 }
 
-impl Interceptor for Credentials {
+/// Fixed message of the refusal when no client token has been loaded.
+pub const MESSAGE_NO_CLIENT_TOKEN: &str = "client token not loaded";
+
+/// The tonic [`Interceptor`] of every upstream call: the client token plus [`Credentials`].
+///
+/// Each call reads the token cached in [`ClientToken`] at that moment, so a
+/// reread reaches the next call. With no token loaded the call is refused
+/// with `Unavailable` and [`MESSAGE_NO_CLIENT_TOKEN`] before it is sent.
+#[derive(Clone, Debug)]
+pub struct CallCredentials {
+    client: ClientToken,
+    credentials: Credentials,
+}
+
+impl CallCredentials {
+    /// Send `credentials` with the token cached in `client`.
+    pub const fn new(client: ClientToken, credentials: Credentials) -> Self {
+        Self {
+            client,
+            credentials,
+        }
+    }
+}
+
+impl Interceptor for CallCredentials {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        let client = self
+            .client
+            .current()
+            .ok_or_else(|| Status::unavailable(MESSAGE_NO_CLIENT_TOKEN))?;
         let metadata = request.metadata_mut();
-        if let Self::Read(session) | Self::Mutation(session, _) = self {
+        metadata.insert(CLIENT_HEADER, client);
+        if let Credentials::Read(session) | Credentials::Mutation(session, _) = &self.credentials {
             metadata.insert(SESSION_HEADER, session.0.clone());
         }
-        if let Self::Mutation(_, csrf) = self {
+        if let Credentials::Mutation(_, csrf) = &self.credentials {
             metadata.insert(CSRF_HEADER, csrf.value.clone());
         }
         Ok(request)
@@ -150,9 +182,11 @@ impl Interceptor for Credentials {
 #[cfg(test)]
 mod tests {
     use super::{
-        CSRF_HEADER, Credentials, Csrf, Interceptor, InvalidCredential, MAX_CREDENTIAL_LEN,
-        MetadataValue, Request, SESSION_HEADER, SessionId,
+        CLIENT_HEADER, CSRF_HEADER, CallCredentials, ClientToken, Credentials, Csrf, Interceptor,
+        InvalidCredential, MAX_CREDENTIAL_LEN, MESSAGE_NO_CLIENT_TOKEN, MetadataValue, Request,
+        SESSION_HEADER, SessionId,
     };
+    use tonic::Code;
 
     fn hostile() -> Vec<(&'static str, String, InvalidCredential)> {
         vec![
@@ -207,16 +241,29 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_values_are_marked_sensitive() -> Result<(), InvalidCredential> {
-        let mut creds = Credentials::Mutation(SessionId::new("sid")?, Csrf::new("tok")?);
+    fn forwarded_values_are_marked_sensitive() -> Result<(), Box<dyn std::error::Error>> {
+        let mut creds = CallCredentials::new(
+            ClientToken::fixed("client")?,
+            Credentials::Mutation(SessionId::new("sid")?, Csrf::new("tok")?),
+        );
         let Ok(req) = creds.call(Request::new(())) else {
             panic!("interceptor refused");
         };
-        for key in [SESSION_HEADER, CSRF_HEADER] {
+        for key in [CLIENT_HEADER, SESSION_HEADER, CSRF_HEADER] {
             let value = req.metadata().get(key);
             assert!(value.is_some_and(MetadataValue::is_sensitive), "{key}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_call_without_a_loaded_client_token_is_refused_before_sending() {
+        let mut creds = CallCredentials::new(ClientToken::unloaded(), Credentials::Anonymous);
+        let Err(status) = creds.call(Request::new(())) else {
+            panic!("interceptor sent a call with no client token");
+        };
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), MESSAGE_NO_CLIENT_TOKEN);
     }
 
     #[test]

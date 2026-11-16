@@ -15,6 +15,7 @@ mod account;
 mod account_write;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod body_cap;
+mod client_token;
 mod credentials;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod csrf;
@@ -44,9 +45,13 @@ mod timing;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod transcript;
 
+pub use client_token::{
+    CLIENT_HEADER, CLIENT_TOKEN_REFRESH, ClientToken, ClientTokenError, MAX_CLIENT_TOKEN_LEN,
+    Refresh,
+};
 pub use credentials::{
-    CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
-    SessionId,
+    CSRF_HEADER, CallCredentials, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN,
+    MESSAGE_NO_CLIENT_TOKEN, SESSION_HEADER, SessionId,
 };
 
 pub use account_write::{

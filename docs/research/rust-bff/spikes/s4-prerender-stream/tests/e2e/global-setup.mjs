@@ -38,4 +38,5 @@ export default async function globalSetup() {
   process.env.S4_E2E_RUN = runDir;
   process.env.S4_E2E_SID = `e2e-sid-${randomBytes(12).toString('hex')}`;
   process.env.S4_E2E_CSRF = `e2e-csrf-${randomBytes(12).toString('hex')}`;
+  process.env.S4_E2E_CLIENT = `e2e-client-${randomBytes(12).toString('hex')}`;
 }

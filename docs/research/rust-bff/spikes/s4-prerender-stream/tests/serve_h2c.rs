@@ -22,7 +22,10 @@ async fn h2c_prior_knowledge_reaches_the_shipped_serve_path() -> TestResult {
     )?;
     let app = s4_prerender_stream::app(
         LogLimits::default(),
-        Upstream::lazy("http://127.0.0.1:1")?,
+        Upstream::lazy(
+            "http://127.0.0.1:1",
+            s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+        )?,
         proxy,
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;

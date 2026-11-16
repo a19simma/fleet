@@ -160,8 +160,7 @@ const fn refusal_for(code: Code) -> PageError {
 }
 
 async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, PageError> {
-    let mut client =
-        FleetSessionClient::with_interceptor(upstream.channel(), Credentials::Read(id.clone()));
+    let mut client = FleetSessionClient::new(upstream.intercepted(Credentials::Read(id.clone())));
     let reply = tokio::time::timeout(
         upstream.call_timeout(),
         client.get_session(GetSessionRequest {}),

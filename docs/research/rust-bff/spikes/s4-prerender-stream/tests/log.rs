@@ -60,7 +60,11 @@ fn idle_proxy() -> Result<WebProxy, Error> {
 
 fn upstream(fake: &Fake, call_timeout: Duration) -> Result<Upstream, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    Ok(Upstream::new(channel, call_timeout))
+    Ok(Upstream::new(
+        channel,
+        call_timeout,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    ))
 }
 
 async fn start(fake: &Fake, heartbeat: Duration, cap: usize) -> Result<Live, Error> {

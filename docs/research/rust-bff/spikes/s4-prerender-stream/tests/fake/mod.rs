@@ -5,7 +5,7 @@
 //! next [`Reply`] queued for its method name by [`Fake::script_queue`], else
 //! the [`Reply`] scripted for it, [`Reply::Empty`] when unscripted.
 //! `StreamShellLog` plays the [`Step`] list from [`Fake::script_stream`]. Every
-//! call is recorded as a [`Call`] with its session and CSRF metadata, and a
+//! call is recorded as a [`Call`] with its client, session and CSRF metadata, and a
 //! handler dropped before it finished counts as a cancellation.
 //!
 //! The e2e example includes this file with `#[path]`, so it never enters the
@@ -74,6 +74,7 @@ pub const METHODS: [&str; 19] = [
 ];
 
 const SESSION_HEADER: &str = "x-fleet-session";
+const CLIENT_HEADER: &str = "x-fleet-client";
 const CSRF_HEADER: &str = "x-fleet-csrf";
 /// Message on every scripted error status; a reply must never carry it.
 pub const SCRIPTED: &str = "UPSTREAM-LEAK-7f3a scripted by fake";
@@ -137,6 +138,8 @@ pub enum Step {
 pub struct Call {
     /// Method name as listed in [`METHODS`].
     pub method: &'static str,
+    /// Every `x-fleet-client` value sent, in order.
+    pub client: Vec<String>,
     /// Every `x-fleet-session` value sent, in order.
     pub session: Vec<String>,
     /// Every `x-fleet-csrf` value sent, in order.
@@ -209,6 +212,7 @@ impl Handler {
     fn record<Q: Message>(&self, method: &'static str, request: &Request<Q>) -> Reply {
         let call = Call {
             method,
+            client: values(request, CLIENT_HEADER),
             session: values(request, SESSION_HEADER),
             csrf: values(request, CSRF_HEADER),
             request: request.get_ref().encode_to_vec(),

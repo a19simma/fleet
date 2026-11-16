@@ -129,7 +129,7 @@ struct BoxesBody {
 }
 
 pub(crate) async fn boxes(session: Session, State(upstream): State<Upstream>) -> Response {
-    let mut client = FleetBoxesClient::with_interceptor(upstream.channel(), session.read());
+    let mut client = FleetBoxesClient::new(upstream.intercepted(session.read()));
     let reply = match call(
         upstream.call_timeout(),
         client.list_boxes_page(ListBoxesPageRequest {}),
@@ -325,7 +325,7 @@ pub(crate) async fn jobs(
     State(upstream): State<Upstream>,
 ) -> Response {
     let now_ms = now_ms();
-    let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
+    let mut client = FleetJobsClient::new(upstream.intercepted(session.read()));
     let reply = match call(
         upstream.call_timeout(),
         client.list_jobs_page(filters.request(now_ms)),

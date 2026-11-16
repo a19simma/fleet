@@ -70,7 +70,11 @@ async fn signed_in_fake() -> Result<Fake, Error> {
 
 async fn send(path: &str, cookie: Option<&str>, fake: &Fake) -> Result<Answer, Error> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, CALL_TIMEOUT);
+    let upstream = Upstream::new(
+        channel,
+        CALL_TIMEOUT,
+        s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+    );
     let stream = LogLimits::default();
     let mut req = Request::builder().uri(path);
     if let Some(cookie) = cookie {

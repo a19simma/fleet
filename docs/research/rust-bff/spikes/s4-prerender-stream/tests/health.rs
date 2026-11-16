@@ -10,7 +10,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use fake::{Fake, Reply};
-use s4_prerender_stream::{CALL_TIMEOUT, LogLimits, READY_TIMEOUT, Upstream};
+use s4_prerender_stream::{CALL_TIMEOUT, ClientToken, LogLimits, READY_TIMEOUT, Upstream};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
@@ -58,7 +58,10 @@ async fn get(
 }
 
 fn unused() -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(Upstream::lazy("http://127.0.0.1:1")?)
+    Ok(Upstream::lazy(
+        "http://127.0.0.1:1",
+        ClientToken::fixed("test-client-token")?,
+    )?)
 }
 
 fn to(
@@ -66,7 +69,12 @@ fn to(
     ready_timeout: Duration,
 ) -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    Ok(Upstream::new(channel, CALL_TIMEOUT).with_ready_timeout(ready_timeout))
+    Ok(Upstream::new(
+        channel,
+        CALL_TIMEOUT,
+        ClientToken::fixed("test-client-token")?,
+    )
+    .with_ready_timeout(ready_timeout))
 }
 
 async fn readyz(
@@ -82,6 +90,10 @@ async fn readyz(
         return Err("readyz must make exactly one call".into());
     };
     assert_eq!(call.method, "GetSession");
+    assert!(
+        call.client == ["test-client-token"],
+        "probe must carry the client token"
+    );
     assert!(call.session.is_empty(), "probe must be anonymous");
     assert!(call.csrf.is_empty(), "probe must be anonymous");
     Ok(answer)
@@ -126,6 +138,31 @@ async fn readyz_ready_when_upstream_answers_any_other_code() -> TestResult {
         assert_eq!(answer.status, StatusCode::OK, "{name}");
         assert_eq!(answer.body, "ready", "{name}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn readyz_probe_carries_the_client_token() -> TestResult {
+    let fake = Fake::start().await?;
+    let answer = get("/readyz", to(&fake, READY_TIMEOUT)?).await?;
+    assert_eq!(answer.status, StatusCode::OK);
+    let clients: Vec<Vec<String>> = fake.calls().into_iter().map(|c| c.client).collect();
+    assert!(
+        clients == [vec!["test-client-token".to_owned()]],
+        "probe client header differs"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn readyz_503_while_no_client_token_was_ever_loaded() -> TestResult {
+    let fake = Fake::start().await?;
+    let channel = Channel::from_shared(fake.uri())?.connect_lazy();
+    let upstream = Upstream::new(channel, CALL_TIMEOUT, ClientToken::unloaded());
+    let answer = get("/readyz", upstream).await?;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body, "not ready");
+    assert!(fake.calls().is_empty(), "no call without a client token");
     Ok(())
 }
 
@@ -191,7 +228,8 @@ async fn readyz_uses_the_ready_timeout_not_the_call_timeout() -> TestResult {
     fake.script("GetSession", Reply::Slow(ready * 10))
         .map_err(|_| "GetSession is a fake method")?;
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
-    let upstream = Upstream::new(channel, SLOW).with_ready_timeout(ready);
+    let upstream = Upstream::new(channel, SLOW, ClientToken::fixed("test-client-token")?)
+        .with_ready_timeout(ready);
     let answer = get("/readyz", upstream).await?;
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer.body, "not ready");

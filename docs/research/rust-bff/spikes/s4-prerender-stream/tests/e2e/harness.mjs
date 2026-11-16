@@ -26,6 +26,7 @@ export const MAX_PAGES = rustConst('src/job.rs', 'MAX_PAGES');
 
 export const SID = process.env.S4_E2E_SID ?? '';
 export const CSRF = process.env.S4_E2E_CSRF ?? '';
+export const CLIENT = process.env.S4_E2E_CLIENT ?? '';
 
 /** gRPC codes the fake scripts. */
 export const CODE = {
@@ -151,6 +152,8 @@ export async function startFake(runDir, tag, file = path.join(DEBUG_DIR, 'exampl
 
 async function launchS4(runDir, tag, fakePorts, port, file) {
   const origin = `http://127.0.0.1:${port}`;
+  const tokenFile = path.join(runDir, `s4-${tag}-client-token`);
+  fs.writeFileSync(tokenFile, CLIENT, { mode: 0o600 });
   const proc = launch(
     file,
     [
@@ -158,6 +161,7 @@ async function launchS4(runDir, tag, fakePorts, port, file) {
       '--origin', origin,
       '--grpc-url', `http://127.0.0.1:${fakePorts.grpc}`,
       '--web-url', `http://127.0.0.1:${fakePorts.web}`,
+      '--client-token-file', tokenFile,
     ],
     path.join(runDir, `s4-${tag}`),
   );
@@ -398,8 +402,11 @@ export async function mark(control) {
   return (await control.calls()).length;
 }
 
-/** Calls made after `from`, optionally only of `method`. */
+/** Calls made after `from`, optionally only of `method`. Throws unless every call carried exactly the client token. */
 export async function callsSince(control, from, method) {
   const all = (await control.calls()).slice(from);
+  if (!all.every((c) => c.client.length === 1 && c.client[0] === CLIENT)) {
+    throw new Error('an upstream call lacked the client token');
+  }
   return method === undefined ? all : all.filter((c) => c.method === method);
 }

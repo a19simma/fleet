@@ -1,6 +1,6 @@
 //! Command-line configuration, validated once into [`Config`].
 
-use std::fmt;
+use std::{fmt, path::PathBuf};
 
 use url::Url;
 
@@ -9,10 +9,10 @@ const PORT: &str = "--port";
 const ORIGIN: &str = "--origin";
 const GRPC_URL: &str = "--grpc-url";
 const WEB_URL: &str = "--web-url";
+pub(crate) const CLIENT_TOKEN_FILE: &str = "--client-token-file";
 
 /// Usage line printed for an unknown flag.
-pub(crate) const USAGE: &str =
-    "usage: s4-prerender-stream [--port <n>] --origin <url> --grpc-url <url> --web-url <url>";
+pub(crate) const USAGE: &str = "usage: s4-prerender-stream [--port <n>] --origin <url> --grpc-url <url> --web-url <url> --client-token-file <path>";
 
 /// Validated server configuration. Built only by [`Config::parse`].
 #[derive(Debug)]
@@ -21,6 +21,7 @@ pub(crate) struct Config {
     origin: Url,
     grpc_url: Url,
     web_url: Url,
+    client_token_file: PathBuf,
 }
 
 /// Why the flags were refused. Messages never repeat a flag value.
@@ -63,18 +64,22 @@ impl std::error::Error for ConfigError {}
 
 impl Config {
     /// Parses flags (program name already skipped). Every flag but `--port` is required.
+    ///
+    /// A relative `--client-token-file` is made absolute against the working directory here, once.
     pub(crate) fn parse(args: impl Iterator<Item = String>) -> Result<Self, ConfigError> {
         let mut args = args;
         let mut port = None;
         let mut origin = None;
         let mut grpc_url = None;
         let mut web_url = None;
+        let mut client_token_file = None;
         while let Some(flag) = args.next() {
             let (name, slot) = match flag.as_str() {
                 PORT => (PORT, &mut port),
                 ORIGIN => (ORIGIN, &mut origin),
                 GRPC_URL => (GRPC_URL, &mut grpc_url),
                 WEB_URL => (WEB_URL, &mut web_url),
+                CLIENT_TOKEN_FILE => (CLIENT_TOKEN_FILE, &mut client_token_file),
                 _ => return Err(ConfigError::Usage),
             };
             let value = args.next().ok_or(ConfigError::MissingValue(name))?;
@@ -95,6 +100,7 @@ impl Config {
             origin,
             grpc_url: upstream_url(GRPC_URL, grpc_url)?,
             web_url: upstream_url(WEB_URL, web_url)?,
+            client_token_file: file_path(CLIENT_TOKEN_FILE, client_token_file)?,
         })
     }
 
@@ -117,6 +123,16 @@ impl Config {
     pub(crate) const fn web_url(&self) -> &Url {
         &self.web_url
     }
+
+    /// Absolute path of the projected service account token file.
+    pub(crate) fn client_token_file(&self) -> &std::path::Path {
+        &self.client_token_file
+    }
+}
+
+fn file_path(flag: &'static str, raw: Option<String>) -> Result<PathBuf, ConfigError> {
+    let raw = raw.ok_or(ConfigError::Required(flag))?;
+    std::path::absolute(raw).map_err(|_| ConfigError::MissingValue(flag))
 }
 
 /// An [`http_url`] with scheme `http`: the tonic channel has no TLS feature
@@ -162,6 +178,7 @@ mod tests {
     const GOOD_ORIGIN: &str = "https://poc.example.test";
     const GOOD_GRPC: &str = "http://fleet.example.test:7071";
     const GOOD_WEB: &str = "http://fleet.example.test:7070";
+    const GOOD_TOKEN_FILE: &str = "/var/run/fleet-client/token";
 
     fn parse(list: &[&str]) -> Result<Config, ConfigError> {
         Config::parse(list.iter().map(|s| (*s).to_owned()))
@@ -173,6 +190,7 @@ mod tests {
             (ORIGIN, GOOD_ORIGIN),
             (GRPC_URL, GOOD_GRPC),
             (WEB_URL, GOOD_WEB),
+            (CLIENT_TOKEN_FILE, GOOD_TOKEN_FILE),
         ] {
             out.push(name.to_owned());
             out.push(if name == flag { value } else { good }.to_owned());
@@ -197,6 +215,26 @@ mod tests {
             "http://fleet.example.test:7071/"
         );
         assert_eq!(config.web_url().as_str(), "http://fleet.example.test:7070/");
+        assert_eq!(
+            config.client_token_file(),
+            std::path::Path::new(GOOD_TOKEN_FILE)
+        );
+    }
+
+    #[test]
+    fn relative_client_token_file_is_made_absolute_once() {
+        let config = Config::parse(with(CLIENT_TOKEN_FILE, "run/token").into_iter()).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(config.client_token_file().is_absolute());
+        assert_eq!(config.client_token_file(), cwd.join("run/token"));
+    }
+
+    #[test]
+    fn empty_client_token_file_is_refused() {
+        assert_eq!(
+            refusal(CLIENT_TOKEN_FILE, ""),
+            "--client-token-file needs a value"
+        );
     }
 
     #[test]
@@ -417,6 +455,7 @@ mod tests {
             (ORIGIN, "--origin is required"),
             (GRPC_URL, "--grpc-url is required"),
             (WEB_URL, "--web-url is required"),
+            (CLIENT_TOKEN_FILE, "--client-token-file is required"),
         ] {
             let full = with(ORIGIN, GOOD_ORIGIN);
             let list = full
@@ -439,6 +478,11 @@ mod tests {
             (ORIGIN, GOOD_ORIGIN, "--origin given more than once"),
             (GRPC_URL, GOOD_GRPC, "--grpc-url given more than once"),
             (WEB_URL, GOOD_WEB, "--web-url given more than once"),
+            (
+                CLIENT_TOKEN_FILE,
+                GOOD_TOKEN_FILE,
+                "--client-token-file given more than once",
+            ),
             (PORT, "8080", "--port given more than once"),
         ] {
             let mut list = with(ORIGIN, GOOD_ORIGIN);
@@ -466,6 +510,7 @@ mod tests {
             (ORIGIN, "--origin needs a value"),
             (GRPC_URL, "--grpc-url needs a value"),
             (WEB_URL, "--web-url needs a value"),
+            (CLIENT_TOKEN_FILE, "--client-token-file needs a value"),
             (PORT, "--port needs a value"),
         ] {
             let mut list = with(ORIGIN, GOOD_ORIGIN);

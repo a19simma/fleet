@@ -23,7 +23,11 @@ async fn get(path: &str) -> Response<Body> {
         .body(Body::empty())
         .expect("valid request");
     let stream = LogLimits::default();
-    let upstream = Upstream::lazy("http://127.0.0.1:1").expect("valid uri");
+    let upstream = Upstream::lazy(
+        "http://127.0.0.1:1",
+        s4_prerender_stream::ClientToken::fixed("test-client-token").expect("valid token"),
+    )
+    .expect("valid uri");
     s4_prerender_stream::app(stream, upstream, idle_proxy())
         .oneshot(req)
         .await

@@ -42,7 +42,10 @@ async fn bff(origin: &str, web: &str) -> Result<Bff, Error> {
     let proxy = WebProxy::new(&Url::parse(origin)?, &Url::parse(web)?)?;
     let app = s4_prerender_stream::app(
         LogLimits::default(),
-        Upstream::lazy("http://127.0.0.1:1")?,
+        Upstream::lazy(
+            "http://127.0.0.1:1",
+            s4_prerender_stream::ClientToken::fixed("test-client-token")?,
+        )?,
         proxy,
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;

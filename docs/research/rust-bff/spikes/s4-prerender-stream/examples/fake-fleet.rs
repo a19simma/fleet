@@ -17,7 +17,7 @@
 //! - `POST /stream` `{"steps":[..]}` scripts `StreamShellLog`; a step is
 //!   `{"chunk":{"commandId","seq","text","status"}}`, `{"silenceMs":n}`,
 //!   `{"end":true}` or `{"error":<grpc code>}`.
-//! - `GET /calls` lists recorded RPCs as `{"method","session","csrf"}`.
+//! - `GET /calls` lists recorded RPCs as `{"method","client","session","csrf"}`.
 //! - `GET /web` lists requests the web fake saw as `{"method","target","headers"}`.
 
 #[path = "../tests/fake/mod.rs"]
@@ -321,7 +321,14 @@ async fn calls(State(c): State<Control>) -> Json<Value> {
         c.fake
             .calls()
             .into_iter()
-            .map(|call| json!({"method": call.method, "session": call.session, "csrf": call.csrf}))
+            .map(|call| {
+                json!({
+                    "method": call.method,
+                    "client": call.client,
+                    "session": call.session,
+                    "csrf": call.csrf,
+                })
+            })
             .collect(),
     ))
 }

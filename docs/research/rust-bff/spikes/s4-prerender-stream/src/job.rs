@@ -196,7 +196,7 @@ pub(crate) async fn job(
     State(upstream): State<Upstream>,
 ) -> Response {
     let limit = upstream.call_timeout();
-    let mut client = FleetJobsClient::with_interceptor(upstream.channel(), session.read());
+    let mut client = FleetJobsClient::new(upstream.intercepted(session.read()));
     let job = match call(
         limit,
         client.get_job(GetJobRequest {
