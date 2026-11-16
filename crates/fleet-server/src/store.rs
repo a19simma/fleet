@@ -273,8 +273,7 @@ const SELECT_JOB_PINS: &str = "\
 SELECT profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
 platform_layer_version, platform_layer_hash, platform_off, \
 box_layer_version, box_layer_hash, box_layer_mismatch \
-FROM jobs WHERE job_id = $1 \
-AND (user_id = $2 OR EXISTS (SELECT 1 FROM users WHERE id = $2 AND is_admin))";
+FROM jobs WHERE job_id = $1 AND user_id = $2";
 
 const LIST_JOBS: &str = concat!(
     "SELECT ",
@@ -1647,13 +1646,13 @@ impl Store {
 
     /// Reads the Profile, Platform layer and Box layer pins of a Job for `user_id`.
     ///
-    /// The query returns the row only when `user_id` owns the Job or its stored `users.is_admin`
-    /// is true, so the admin flag comes from the database, never from the request.
+    /// The query returns the row only when `user_id` owns the Job. An admin who does not own the
+    /// Job gets the same answer as any other user.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] for an invalid id, an unknown Job and another user's
-    /// Job alike, [`StoreError::OutOfRange`] for a stored pin that does not fit the reply, and
+    /// Job alike, admin or not, [`StoreError::OutOfRange`] for a stored pin that does not fit the reply, and
     /// [`StoreError::Database`] when the query fails.
     pub async fn get_job_pins_for(
         &self,

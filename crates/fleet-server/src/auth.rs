@@ -11,8 +11,11 @@
 //! passes only for a per-user API token, because the client token acts as the bootstrap user and
 //! names no person (ADR-0066).
 //! `FleetRepos` passes the scope, then its handler requires a user caller: the box token never
-//! reaches it. `FleetEnvironments` is stricter: the shared client token is refused on every method
-//! with [`fleet_proto::ERR_ENV_NEEDS_USER_TOKEN`], because Environments belong to a person (ADR-0067).
+//! reaches it. `FleetEnvironments` is stricter: the shared client token is refused on every
+//! method with [`fleet_proto::ERR_ENV_NEEDS_USER_TOKEN`], because Environments belong to a
+//! person (ADR-0067). `FleetJobs.GetJobPins` refuses the shared client token with
+//! [`fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN`] before it is mapped to the bootstrap user, so
+//! only a Job owner reads its pins (ADR-0079, ADR-0081).
 //! `FleetWork` and `FleetRetro` are the same: its handlers scope every read and write to the caller.
 //!
 //! The admin service `FleetCapabilityAdmin` sits outside both static scopes. A request reaches
@@ -62,6 +65,9 @@ const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const HOSTS: &str = "/fleet.v1.FleetHosts/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
 const LAYERS: &str = fleet_proto::LAYERS_PATH;
+
+/// The Job pins read, which needs a signed-in user: the shared client token names no owner.
+pub const JOB_PINS: &str = "/fleet.v1.FleetJobs/GetJobPins";
 
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage
 /// per-Box tokens.
@@ -258,10 +264,12 @@ impl BearerAuth {
         }
     }
 
-    /// Allow-lists paths per scope: the box token takes `FleetIngest` and `FleetWorker`,
-    /// the client token takes `FleetQuery`, `FleetJobs`, `FleetJudge`, `FleetProfiles`,
-    /// `FleetBatches`, `FleetCredentials`, `FleetRepos`, `FleetWork`, `FleetRetro`,
-    /// `FleetEdit`, `FleetEnvironments`, `FleetHosts` and `FleetBoxTokens`. Every other path is denied.
+    /// Allow-lists paths per scope.
+    ///
+    /// The box token takes `FleetIngest` and `FleetWorker`. The client token takes `FleetQuery`,
+    /// `FleetJobs`, `FleetJudge`, `FleetProfiles`, `FleetBatches`, `FleetCredentials`,
+    /// `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`, `FleetHosts`,
+    /// `FleetBoxTokens` and `FleetLayers`. Every other path is denied.
     fn allows(scope: Scope, path: &str) -> bool {
         match scope {
             Scope::Box => path.starts_with(INGEST) || path.starts_with(WORKER),
@@ -298,22 +306,8 @@ impl BearerAuth {
         if is_admin_path(path) {
             return Err(Status::permission_denied(ADMIN_REQUIRED));
         }
-        if path == DECIDE_EDIT && Self::allows(scope, path) {
-            Err(Status::permission_denied(USER_TOKEN_REQUIRED))
-        } else if path == IMPORT_WORK && Self::allows(scope, path) {
-            Err(Status::permission_denied(IMPORT_USER_TOKEN_REQUIRED))
-        } else if path.starts_with(ENVIRONMENTS) && Self::allows(scope, path) {
-            Err(Status::permission_denied(
-                fleet_proto::ERR_ENV_NEEDS_USER_TOKEN,
-            ))
-        } else if path.starts_with(BOX_TOKENS) && Self::allows(scope, path) {
-            Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN))
-        } else if path.starts_with(LAYERS) && Self::allows(scope, path) {
-            Err(Status::permission_denied(
-                fleet_proto::ERR_LAYERS_NEED_USER_TOKEN,
-            ))
-        } else if Self::allows(scope, path) {
-            Ok(())
+        if Self::allows(scope, path) {
+            user_token_reason(path).map_or(Ok(()), |reason| Err(Status::permission_denied(reason)))
         } else {
             Err(Status::permission_denied(
                 "bearer token not valid for this service",
@@ -420,24 +414,10 @@ impl BearerAuth {
         if !Self::allows(scope, path) {
             return Err(out_of_scope(path));
         }
-        if path == DECIDE_EDIT && caller.is_none() {
-            return Err(Status::permission_denied(USER_TOKEN_REQUIRED));
-        }
-        if path == IMPORT_WORK && caller.is_none() {
-            return Err(Status::permission_denied(IMPORT_USER_TOKEN_REQUIRED));
-        }
-        if path.starts_with(ENVIRONMENTS) && caller.is_none() {
-            return Err(Status::permission_denied(
-                fleet_proto::ERR_ENV_NEEDS_USER_TOKEN,
-            ));
-        }
-        if path.starts_with(BOX_TOKENS) && caller.is_none() {
-            return Err(Status::permission_denied(BOX_TOKENS_NEED_USER_TOKEN));
-        }
-        if path.starts_with(LAYERS) && caller.is_none() {
-            return Err(Status::permission_denied(
-                fleet_proto::ERR_LAYERS_NEED_USER_TOKEN,
-            ));
+        if caller.is_none()
+            && let Some(reason) = user_token_reason(path)
+        {
+            return Err(Status::permission_denied(reason));
         }
         if let (Scope::Client, None, Some(users)) = (scope, caller, self.users.as_ref()) {
             let user_id = users.bootstrap_user().await.map_err(unavailable)?;
@@ -450,6 +430,27 @@ impl BearerAuth {
             });
         }
         Ok(Resolved { caller, box_caller })
+    }
+}
+
+/// The fixed refusal for a client-scope `path` that a token naming no person may not call.
+///
+/// Returns `None` for every path the shared client token reaches as the bootstrap user.
+fn user_token_reason(path: &str) -> Option<&'static str> {
+    if path == DECIDE_EDIT {
+        Some(USER_TOKEN_REQUIRED)
+    } else if path == IMPORT_WORK {
+        Some(IMPORT_USER_TOKEN_REQUIRED)
+    } else if path == JOB_PINS {
+        Some(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN)
+    } else if path.starts_with(ENVIRONMENTS) {
+        Some(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
+    } else if path.starts_with(BOX_TOKENS) {
+        Some(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(LAYERS) {
+        Some(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
+    } else {
+        None
     }
 }
 
