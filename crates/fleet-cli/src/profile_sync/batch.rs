@@ -235,6 +235,7 @@ pub(crate) async fn pull(
         store: &prepared.store,
         pin: Some(&pin),
         provenance: &provenance,
+        refresh: false,
     };
     let mut pulled = Vec::new();
     pull::fetch(profiles, server_url, &item, dry_run, &mut pulled).await?;

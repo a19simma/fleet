@@ -21,7 +21,7 @@ use super::UNAUTHENTICATED;
 use crate::CliError;
 use crate::profile::ProfilesClient;
 use crate::profile::local::{self, LocalEnv, NAME_TAKEN, RESERVED};
-use crate::profile_store::{AddRef, RefEntry, RefName, Store};
+use crate::profile_store::{AddRef, PulledOrigin, RefEntry, RefName, RefreshRef, Store};
 
 /// Exit 1: `GetProfile` answered `NOT_FOUND`: the name or version is absent, or the Profile is
 /// another User's private one.
@@ -46,6 +46,8 @@ pub const HASH_MISMATCH: &str =
     "refused: the pulled profile does not match the hash the server reported";
 /// Exit 5: the reply bytes are not the canonical JSON of the Profile they encode.
 pub const NOT_CANONICAL: &str = "refused: the pulled profile bytes are not canonical";
+/// Exit 5: a refresh served a version at or below the stored one, a rollback or a replay.
+pub const STALE: &str = "refused: the server version is not newer than the stored pulled ref";
 /// Exit 5: the reply bytes are not a Profile: bad JSON, a repeated key or an unknown field.
 pub const MALFORMED: &str = "refused: the pulled profile is not valid profile JSON";
 /// Exit 5: the shared validator refused the Profile.
@@ -243,13 +245,12 @@ fn pull_refusal(err: PullError, code: Option<Code>) -> CliError {
     }
 }
 
-fn origin(server_url: &str, owner: &str, pulled: &Pulled) -> String {
-    format!(
-        "server={} owner={} name={} version={}",
+fn origin(server_url: &str, owner: &str, pulled: &Pulled) -> PulledOrigin {
+    PulledOrigin::new(
         local::one_line(server_url),
         local::one_line(owner),
         local::one_line(&pulled.pin.name),
-        pulled.pin.version
+        pulled.pin.version,
     )
 }
 
@@ -264,6 +265,9 @@ pub(crate) struct Item<'a> {
     pub(crate) pin: Option<&'a ProfilePin>,
     /// Provenance recorded on the ref.
     pub(crate) provenance: &'a str,
+    /// Move an existing pulled ref of the same server, owner and name to a newer version instead
+    /// of refusing the name.
+    pub(crate) refresh: bool,
 }
 
 /// `fleet profile pull`: pulls the one Profile `prepared` names with [`fetch`].
@@ -281,14 +285,15 @@ pub(crate) async fn pull(
         store: &prepared.store,
         pin: None,
         provenance: PROVENANCE,
+        refresh: false,
     };
     fetch(client, server_url, &item, dry_run, out).await
 }
 
 /// Fetches the Profile with `GetProfile`, runs the shared pull with no snapshot allowed and
-/// the item pin as the expected one, checks the reply names the requested Profile and version, and stores the object under its
-/// Profile hash and the ref under the local name. Prints the result; with `dry_run` stores
-/// nothing.
+/// the item pin as the expected one, checks the reply names the requested Profile and version,
+/// and stores the object under its Profile hash and the ref under the local name. Prints the
+/// result; with `dry_run` stores nothing.
 pub(crate) async fn fetch(
     client: ProfilesClient,
     server_url: &str,
@@ -331,12 +336,11 @@ pub(crate) async fn fetch(
         out.write_all(text.as_bytes())?;
         return Ok(());
     }
-    let entry = RefEntry {
-        hash: pulled.hash,
-        origin: origin(server_url, &source.owner(), &pulled),
-        provenance: prepared.provenance.into(),
-    };
-    let stored = store(prepared.store, prepared.local.clone(), &pulled, entry)?;
+    let stored = store(
+        prepared,
+        &pulled,
+        &origin(server_url, &source.owner(), &pulled),
+    )?;
     let _ = writeln!(text, "local: {label}");
     let _ = writeln!(text, "name: {}", local::one_line(&pulled.pin.name));
     let _ = writeln!(text, "version: {}", pulled.pin.version);
@@ -346,8 +350,36 @@ pub(crate) async fn fetch(
     Ok(())
 }
 
-fn store(store: &Store, name: RefName, pulled: &Pulled, entry: RefEntry) -> Result<bool, CliError> {
+/// Stores the pulled object and its ref under the store lock. With `refresh`, the ref moves
+/// through [`Store::refresh_pulled_ref`]; without it, an existing ref of another entry refuses
+/// the name.
+fn store(prepared: &Item<'_>, pulled: &Pulled, origin: &PulledOrigin) -> Result<bool, CliError> {
+    let store = prepared.store;
+    let name = prepared.local.clone();
     let lock = store.lock().map_err(local::store_error)?;
+    if prepared.refresh {
+        return match store
+            .refresh_pulled_ref(
+                &lock,
+                name,
+                &pulled.profile,
+                pulled.hash,
+                origin,
+                prepared.provenance,
+            )
+            .map_err(local::store_error)?
+        {
+            RefreshRef::Refreshed => Ok(true),
+            RefreshRef::Same => Ok(false),
+            RefreshRef::NameTaken => Err(CliError::Conflict(NAME_TAKEN)),
+            RefreshRef::Stale => Err(CliError::Content(STALE)),
+        };
+    }
+    let entry = RefEntry {
+        hash: pulled.hash,
+        origin: origin.to_string(),
+        provenance: prepared.provenance.into(),
+    };
     match store
         .add_ref(&lock, name, &pulled.profile, entry)
         .map_err(local::store_error)?
