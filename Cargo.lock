@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "clap",
  "fleet-core",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "icu_casemap",
  "idna",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-forge"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "fleet-core",
  "serde_json",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "fleet-core",
  "prost",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "axum",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",
