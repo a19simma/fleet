@@ -14,6 +14,7 @@ use fleet_proto::v1::{
     SubmitJudgeRequest, TranscriptChunk,
 };
 use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES};
+use fleet_proto::{layer_pins_from_wire, layer_pins_to_wire};
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -25,6 +26,7 @@ use crate::jobs::{
     MAX_TRANSCRIPT_ROWS, MIN_CHUNK_COST_BYTES, NewJob, validate_ci, validate_job_id,
     validate_judge, validate_submit, validate_terminal, validate_verdict,
 };
+use crate::layers;
 use crate::profiles::{self, ProfileContent, ProfileFault, Viewer};
 use crate::projection::{Projection, State, project};
 use crate::stats;
@@ -89,6 +91,7 @@ macro_rules! job_columns {
         "job_id, idempotency_key, prompt, repo, base_ref, open_pr, state, box, attempt, \
 progress, phase, branch, pr_url, error, exit_code, cancel_requested, batch_id, \
 kind, user_id, agent, profile_tools_granted, (environment_id IS NOT NULL) AS has_environment, target_job_id, parent_job_id, ci_retry_attempt, ci_retry, ci_state, ci_url, profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
+platform_layer_version, platform_layer_hash, platform_off, box_layer_version, box_layer_hash, \
 (EXTRACT(EPOCH FROM lease_expires_at) * 1000)::bigint AS lease_ms, \
 (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_ms, \
 (EXTRACT(EPOCH FROM claimed_at) * 1000)::bigint AS claimed_ms, \
@@ -297,24 +300,23 @@ RETURNING ",
 
 const SELECT_PROFILE_BLOB: &str = "SELECT content FROM profile_blob WHERE hash = $1";
 
-const LOCK_CLAIM_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
-WHERE user_id = $1 AND box_name = $2 AND revoked_at IS NULL AND expires_at > now() \
-LIMIT 1 FOR SHARE";
-
 const LOCK_LATEST_BOX_LAYER: &str = "SELECT version, hash FROM box_layer_versions \
 WHERE user_id = $1 AND box_name = $2 ORDER BY version DESC LIMIT 1 FOR SHARE";
 
 const PIN_BOX_LAYER: &str = "UPDATE jobs SET box_layer_version = $3, box_layer_hash = $4 \
 WHERE job_id = $1 AND user_id = $2 AND (batch_id IS NULL OR EXISTS ( \
-SELECT 1 FROM batch b WHERE b.batch_id = jobs.batch_id AND b.with_box_layer)) RETURNING batch_id";
+SELECT 1 FROM batch b WHERE b.batch_id = jobs.batch_id AND b.with_box_layer))";
 
-const LOCK_CLAIM_BATCH: &str = "SELECT batch_id FROM batch WHERE batch_id = $1 FOR UPDATE";
+const LOCK_CLAIM_BATCH: &str = "SELECT b.batch_id FROM batch b JOIN jobs j ON j.batch_id = b.batch_id \
+WHERE j.job_id = $1 AND b.with_box_layer FOR UPDATE OF b";
 
-const MARK_BOX_LAYER_MISMATCH: &str = "UPDATE jobs j SET box_layer_mismatch = true \
-WHERE j.job_id = $1 AND j.box_layer_hash IS NOT NULL AND EXISTS ( \
-SELECT 1 FROM (SELECT e.box_layer_hash FROM jobs e WHERE e.batch_id = j.batch_id \
-AND e.job_id <> j.job_id AND e.claimed_at IS NOT NULL ORDER BY e.claimed_at, e.job_id LIMIT 1) first \
-WHERE first.box_layer_hash IS DISTINCT FROM j.box_layer_hash)";
+const SET_BATCH_BOX_LAYER_REF: &str = "UPDATE batch b SET box_layer_ref_set = true, \
+box_layer_ref_hash = j.box_layer_hash FROM jobs j \
+WHERE b.batch_id = $1 AND j.job_id = $2 AND NOT b.box_layer_ref_set";
+
+const MARK_BOX_LAYER_MISMATCH: &str = "UPDATE jobs j SET box_layer_mismatch = true FROM batch b \
+WHERE j.job_id = $2 AND b.batch_id = $1 AND j.box_layer_hash IS NOT NULL \
+AND b.box_layer_ref_hash IS DISTINCT FROM j.box_layer_hash";
 
 /// Reads whether the stored Profile blob `hash` turns the Platform layer off, for a replayed
 /// submit whose stored `platform_off` differs from the request.
@@ -338,7 +340,7 @@ async fn pin_box_layer(
     owner: i64,
     box_name: &BoxName,
 ) -> Result<(), StoreError> {
-    let token: Option<i64> = sqlx::query_scalar(LOCK_CLAIM_BOX_TOKEN)
+    let token: Option<i64> = sqlx::query_scalar(layers::LOCK_BOX_TOKEN)
         .bind(owner)
         .bind(box_name.as_str())
         .fetch_optional(&mut *conn)
@@ -354,23 +356,37 @@ async fn pin_box_layer(
     let Some((version, hash)) = latest else {
         return Ok(());
     };
-    let pinned: Option<Option<String>> = sqlx::query_scalar(PIN_BOX_LAYER)
+    sqlx::query(PIN_BOX_LAYER)
         .bind(job_id)
         .bind(owner)
         .bind(version)
         .bind(hash)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn mark_batch_box_layer(
+    conn: &mut sqlx::PgConnection,
+    job_id: &str,
+) -> Result<(), StoreError> {
+    let batch_id: Option<String> = sqlx::query_scalar(LOCK_CLAIM_BATCH)
+        .bind(job_id)
         .fetch_optional(&mut *conn)
         .await?;
-    if let Some(Some(batch_id)) = pinned {
-        sqlx::query(LOCK_CLAIM_BATCH)
-            .bind(&batch_id)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query(MARK_BOX_LAYER_MISMATCH)
-            .bind(job_id)
-            .execute(&mut *conn)
-            .await?;
-    }
+    let Some(batch_id) = batch_id else {
+        return Ok(());
+    };
+    sqlx::query(SET_BATCH_BOX_LAYER_REF)
+        .bind(&batch_id)
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(MARK_BOX_LAYER_MISMATCH)
+        .bind(&batch_id)
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -768,6 +784,21 @@ fn layer_pin(
     }
 }
 
+fn job_layer_pins(row: &PgRow) -> Result<fleet_proto::v1::JobLayerPins, StoreError> {
+    Ok(fleet_proto::v1::JobLayerPins {
+        platform: layer_pin(row, "platform_layer_version", "platform_layer_hash")?,
+        platform_off: row.try_get("platform_off")?,
+        box_layer: layer_pin(row, "box_layer_version", "box_layer_hash")?,
+    })
+}
+
+fn checked_layer_pins(job: &mut Job) -> Result<(), StoreError> {
+    let wire = job.layer_pins.take().unwrap_or_default();
+    let pins = layer_pins_from_wire(&wire).map_err(|_| StoreError::OutOfRange("job layer pin"))?;
+    job.layer_pins = Some(layer_pins_to_wire(&pins));
+    Ok(())
+}
+
 fn profile_ref(row: &PgRow) -> Result<Option<ProfileRef>, StoreError> {
     let Some(name) = row.try_get::<Option<String>, _>("profile_name")? else {
         return Ok(None);
@@ -812,7 +843,7 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
         phase: row.try_get("phase")?,
         summary: None,
         profile: profile_ref(row)?,
-        layer_pins: None,
+        layer_pins: Some(job_layer_pins(row)?),
         batch_id: row.try_get("batch_id")?,
         kind: job_kind(&row.try_get::<String, _>("kind")?)?.into(),
         target_job_id: row.try_get("target_job_id")?,
@@ -1523,9 +1554,13 @@ impl Store {
     /// `box_name` on a Job outside a Batch or in a Batch submitted with `with_box_layer`
     /// (ADR-0080). It reads the user's unrevoked, unexpired token row for that name and the
     /// newest layer row `FOR SHARE`; with no such token or no layer the Job pins no Box layer.
-    /// A pinned Batch Job then locks its batch row `FOR UPDATE` and sets `box_layer_mismatch`
-    /// when its Box hash differs from that of the earliest other claim in the Batch, a claim
-    /// that pinned no Box layer included.
+    /// A claim of a Job in a Batch submitted with `with_box_layer`, by either token kind, then
+    /// locks the batch row `FOR UPDATE`. The first such claim to take that lock stores its Box
+    /// hash, or none, as the Batch reference. A Job that pinned a Box layer gets
+    /// `box_layer_mismatch` when its hash differs from the stored reference, so the flags follow
+    /// the lock order alone and never the `claimed_at` order. The returned Job carries the
+    /// stored layer pins in `layer_pins`, checked through [`fleet_proto::LayerPins`]: a stored
+    /// pin that fails the check rolls the claim back with [`StoreError::OutOfRange`].
     ///
     /// # Errors
     ///
@@ -1542,12 +1577,24 @@ impl Store {
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await?;
-        let job = row.as_ref().map(job_from_row).transpose()?;
-        if let (Some(job), Some(owner)) = (&job, owner) {
-            pin_box_layer(&mut tx, &job.job_id, owner, box_name).await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let job_id: String = row.try_get("job_id")?;
+        if let Some(owner) = owner {
+            pin_box_layer(&mut tx, &job_id, owner, box_name).await?;
         }
+        mark_batch_box_layer(&mut tx, &job_id).await?;
+        let row = sqlx::query(SELECT_JOB_BY_ID)
+            .bind(&job_id)
+            .bind(None::<i64>)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut job = job_from_row(&row)?;
+        checked_layer_pins(&mut job)?;
         tx.commit().await?;
-        Ok(job)
+        Ok(Some(job))
     }
 
     /// Whether `user_id` owns the job `job_id`.
