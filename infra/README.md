@@ -104,7 +104,7 @@ The ADR-0048 server switch for Profile `tools` is removed. The server stops star
 
 ## Catalog conversion
 
-The server converts Catalog Selections into inline Profile content at startup, after the schema migrations and before it serves (ADR-0078). `crates/fleet-server/src/main.rs` calls `convert(pool, Mode::Apply)` on every start. A Profile converts once: a second start finds nothing left to convert. The log line `catalog conversion finished` carries counts only (`converted`, `unchanged`, `skipped`, `tools_dropped`), never a Profile or item name. A conversion error stops startup.
+The server converts Catalog Selections into inline Profile content at startup, after the schema migrations and before it serves (ADR-0078). `crates/fleet-server/src/main.rs` calls `convert(pool, Mode::Apply)` on every start. One `catalog_conversion_run` row ends the conversion: once it exists, a later start converts nothing, so a Profile saved after the first run keeps its content. A Catalog row that fails to decode is skipped and counted, and an ungranted tool is dropped and counted in `tools_dropped`. The log line `catalog conversion finished` carries counts only (`converted`, `unchanged`, `skipped`, `tools_dropped`), never a Profile or item name. A conversion error stops startup.
 
 Migrations for this release:
 
@@ -113,8 +113,9 @@ Migrations for this release:
 | 0051 | instruction layer tables: Platform layer and Box layer versions (ADR-0080) |
 | 0052 | `catalog_conversion` (one row per Profile: `converted`, `unchanged` or `skipped` with a reason) and `catalog_conversion_run` (counts per run) |
 | 0053 | `batch.with_box_layer`, off by default |
+| 0054 | `batch.box_layer_ref_set` and `batch.box_layer_ref_hash`, the Box layer reference of a Batch (ADR-0080) |
 
-Migration 0054, which drops `catalog_items`, has not shipped. Every skipped Profile needs resolving before it lands: its owner saves a fixed version, or an admin records the skip as accepted.
+Migration 0055, which drops `catalog_items`, has not shipped. Every skipped Profile needs resolving before it lands: its owner saves a fixed version, or an admin records the skip as accepted.
 
 Preview the conversion without writing. The pod already has `FLEET_DATABASE_URL`. Inferred, not part of the design: the exec target `deploy/fleet-server` and the binary on the image `PATH`.
 

@@ -602,29 +602,8 @@ The ADR-0048 server switch for Profile `tools` is removed and stops startup if t
 
 ### Catalog conversion
 
-The server converts Catalog Selections into inline Profile content at startup, after the schema migrations and before it serves (ADR-0078). `crates/fleet-server/src/main.rs` calls `convert(pool, Mode::Apply)` on every start. A Profile converts once: a second start finds nothing left to convert. The log line `catalog conversion finished` carries counts only (`converted`, `unchanged`, `skipped`, `tools_dropped`), never a Profile or item name. A conversion error stops startup.
+The startup conversion, its migrations, the dry run and the admin review commands are in [infra/README.md](../infra/README.md#catalog-conversion).
 
-Migrations for this release:
+### Upgrade order for instruction layers
 
-| Migration | Change |
-| --- | --- |
-| 0051 | instruction layer tables: Platform layer and Box layer versions (ADR-0080) |
-| 0052 | `catalog_conversion` (one row per Profile: `converted`, `unchanged` or `skipped` with a reason) and `catalog_conversion_run` (counts per run) |
-| 0053 | `batch.with_box_layer`, off by default |
-
-Migration 0054, which drops `catalog_items`, has not shipped. Every skipped Profile needs resolving before it lands: its owner saves a fixed version, or an admin records the skip as accepted.
-
-Preview the conversion without writing, with `FLEET_DATABASE_URL` set to the server database:
-
-```sh
-fleet-server admin catalog-convert --dry-run
-```
-
-It prints the report to stdout. Any other argument list runs the other admin commands. Review the converted content as an admin with the CLI:
-
-```sh
-fleet admin inline list
-fleet admin inline show <owner> <profile> [--kind skill|context|subagent|tool] [--name <item>]
-```
-
-`list` prints one line per inline item of every Profile, without bodies. `show` prints the bodies of one Profile; `--name` needs `--kind`. Both exit 1 when the caller is not an admin and 5 when a reply breaks a size, page or shape check.
+Deploy the server before fleetd. A fleetd with layer support treats a server without `GetJobLayers` (`UNIMPLEMENTED`) as no layers only for a Job that carries no Layer pins; a Job with pins fails with `pinned instruction layer is missing` (ADR-0080).

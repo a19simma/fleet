@@ -7,9 +7,9 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | Service | RPCs | Token |
 |---|---|---|
 | `FleetIngest` | `PushEvents`, `Heartbeat` | box |
-| `FleetWorker` | `ClaimJob`, `ReportJob`, `GetProfileBlob`, `GetJobLayers`, `GetJobTranscript`, `GetJobCredentials`, `ReportTiming`, `ReportShellLog` | box |
+| `FleetWorker` | `ClaimJob`, `ReportJob`, `GetProfileBlob`, `GetJobLayers`, `GetJobTranscript`, `GetJobCredentials`, `GetJobEnvironment`, `ReportTiming`, `ReportShellLog` | box |
 | `FleetQuery` | `ListFleet` | client |
-| `FleetJobs` | `SubmitJob`, `GetJob`, `ListJobs`, `CancelJob`, `ReadTranscript`, `ReadJobEvents`, `GetStats`, `GetJobTiming`, `StreamShellLog`, `GetJobPins` | client |
+| `FleetJobs` | `SubmitJob`, `GetJob`, `ListJobs`, `CancelJob`, `ReadTranscript`, `ReadJobEvents`, `GetStats`, `GetJobTiming`, `StreamShellLog`, `GetJobPins` (Job owner only, per-user API token) | client |
 | `FleetProfiles` | `CreateProfile`, `GetProfile`, `ListProfiles`, `ShareProfile`, `UnshareProfile`, `ListInlineContent` (admin user API token only, ADR-0078) | client |
 | `FleetLayers` | `GetPlatformLayer`, `ListPlatformLayerVersions`, `SetPlatformLayer` (admin only), `GetBoxLayer`, `SetBoxLayer` (ADR-0080, ADR-0081) | client scope, per-user API token only |
 | `FleetRepos` | `AddRepo`, `ListRepos`, `RemoveRepo` (ADR-0059): verify before insert, per-User rows, at most 100 repositories per User, 10 checks per User per 60 s, 8 concurrent checks | client scope, interactive user only |

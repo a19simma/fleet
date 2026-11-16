@@ -26,13 +26,15 @@ The composed text is Platform, then Profile, then Box. The user decided this ord
 
 - `append`: the Box layer text follows the Profile text.
 - `replace`: the Box layer text takes the place of the Profile text. Architect recommendation, taken under the 2026-11-15 decision: `replace` acts on the Profile text only, so the Platform layer stays.
-- The `@.claude/ctx/<path>` import lines fleetd appends for context files stay last, after every layer. Architect recommendation, taken under the 2026-11-15 decision.
+- The `@.claude/ctx/<path>` import lines fleetd appends for context files stay last in `CLAUDE.md`, after every layer. Architect recommendation, taken under the 2026-11-15 decision. `AGENTS.md` carries the context text inline in their place (Other runners).
 
 The result is the **Composed instructions** of the Job. Today `profile_apply.rs` replaces the bundle `CLAUDE.md` with the Profile `claude_md` when present and appends one import line per context file; layers wrap that step.
 
 ### Platform opt-out
 
-A User may turn the Platform layer off per Profile and per Job. The user allowed this and discouraged it: the CLI and the web UI show a warning, and the Job records `platform=off`. A Job with the layer off pins no Platform version.
+A User may turn the Platform layer off per Profile and per Job. The user allowed this and discouraged it: the CLI and the web UI show a warning, and the Job records `platform=off`. A Job with the layer off pins no Platform version. The CLI prints the warning only after the submit succeeds.
+
+Built: every Job insert (submit, Batch, CI retry, judge) takes the Platform pin in the same statement, so no insert path skips it. A CI retry Job copies the pin and `platform=off` of the Job it retries. A judge Job pins no Platform layer and records `platform=off`. A replayed `SubmitJob` whose `platform=off` differs from the stored Job is refused. The web Profile toggle saves only while the Profile's latest version equals the version the page loaded, and answers 409 otherwise.
 
 ### Layer pins
 
@@ -42,19 +44,21 @@ A **Layer pin** is the version and hash of one layer recorded on a Job, next to 
 - The Box pin is taken at claim, because the Box is known only then.
 - A claim made with the shared static Box token (ADR-0069) pins no Box layer, because it names no owning User.
 
-`FleetJobs.GetJobPins` (ADR-0079) returns the Layer pins to the Job owner. fleetd composes from the pinned versions only, so a layer edit after the pin does not change a running or queued Job.
+`FleetJobs.GetJobPins` (ADR-0079) returns the Layer pins to the Job owner only. fleetd composes from the pinned versions only, so a layer edit after the pin does not change a running or queued Job.
+
+Built: the claim puts the stored pins on the Job (`Job.layer_pins`). fleetd checks each layer of the `GetJobLayers` reply against them: a version or hash mismatch, a missing pinned layer and a reply layer with no pin each fail the Job with a fixed reason. A server without `GetJobLayers` (`UNIMPLEMENTED`) counts as no layers only for a Job with no pins. fleetd refuses a judge Job that carries a Profile. Deploy the server before fleetd.
 
 ### Batches
 
-Architect recommendation, taken under the 2026-11-15 decision: Batch Jobs (ADR-0034) skip the Box layer, so every Job of a Batch compares Profiles under the same instructions. A Batch submitted with `--with-box-layer` applies it; each Job then records its own Box hash, and a mismatch flag is set on a Job whose Box hash differs from the first Box hash pinned in its Batch.
+Architect recommendation, taken under the 2026-11-15 decision: Batch Jobs (ADR-0034) skip the Box layer, so every Job of a Batch compares Profiles under the same instructions. A Batch submitted with `--with-box-layer` applies it; each Job then records its own Box hash, and a mismatch flag is set on a Job whose Box hash differs from the Batch reference. Built: the first claim of a Batch Job to take the Batch lock sets the reference on the Batch row (migration 0054), and a claim that pins no Box layer sets an empty reference. The flags do not depend on claim order.
 
 ### Other runners
 
-Architect recommendation, taken under the 2026-11-15 decision: fleetd writes `AGENTS.md` for runners other than claude from the same Composed instructions. Built: fleetd writes it into the per-job `CODEX_HOME` and `KIMI_CODE_HOME` (`crates/fleetd/src/agent/codex.rs`, `crates/fleetd/src/agent/kimi.rs`).
+Architect recommendation, taken under the 2026-11-15 decision: fleetd writes `AGENTS.md` for runners other than claude from the same Composed instructions. Built: fleetd writes it into the per-attempt `CODEX_HOME` and `KIMI_CODE_HOME` (`<jobs root>/.codex/<job id>.<attempt>` and `.kimi/<job id>.<attempt>`, `crates/fleetd/src/agent/codex.rs`, `crates/fleetd/src/agent/kimi.rs`), so a retry reads a fresh file. Codex and Kimi Code do not expand `@` import lines, so `AGENTS.md` carries the context text inline and holds no `@` line.
 
 ### Laptop
 
-`fleet layer show` and `fleet layer pull` read the Platform layer and the caller's Box layers for inspection. The user decided that `fleet profile use` applies layers only with `--with-layer [<box>]`; the default applies the Profile alone, so a laptop config is not contaminated by Box guidance.
+`fleet layer show` and `fleet layer pull` read the Platform layer and the caller's Box layers for inspection. The user decided that `fleet profile use` applies layers only with `--with-layer [<box>]`; the default applies the Profile alone, so a laptop config is not contaminated by Box guidance. Built: `--with-layer` reads only layers stored by `fleet layer pull`: the Platform layer under the local name `platform`, a Box layer under its Box name. The use report and the dry run print each applied layer's version, hash and text.
 
 ### Floor
 
@@ -68,7 +72,7 @@ Architect recommendation, taken under the 2026-11-15 decision: migration 0051 ho
 
 - A Job's instructions are reproducible from its Profile pin and its Layer pins.
 - An admin edit to the Platform layer reaches every new Job of every User that has not turned it off.
-- A Box layer in `replace` mode can remove a Profile's guidance on that Box. Inferred, not part of the design: the Profile owner and the Box layer owner are the same User, because a Box layer is keyed by the claiming User (ADR-0081).
+- A Box layer in `replace` mode can remove a Profile's guidance on that Box. A per-Box token claims only its owner's Jobs (ADR-0069) and the Box layer is keyed by that owner (ADR-0081), so the Job owner and the Box layer owner are the same User. The Profile owner can differ: a Job that runs another User's shared Profile gets the Job owner's Box layer.
 - Inferred, not part of the design: composing at fleetd changes the bundle `CLAUDE.md` bytes, so tests that assert the applied `CLAUDE.md` gain layer cases.
 
 ## Considered and rejected
