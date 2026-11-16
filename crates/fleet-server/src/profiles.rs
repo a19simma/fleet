@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
-use fleet_core::{Profile, ProfileError, ProfileHash, ProfileInvalid, Visibility};
+use fleet_core::{PlatformLayer, Profile, ProfileError, ProfileHash, ProfileInvalid, Visibility};
 use fleet_proto::v1::{
     GetProfileBlobReply, ListProfilesReply, Profile as WireProfile, ProfileRef, ProfileSummary,
     ProfileVersion, ProfileVisibility,
@@ -62,6 +62,9 @@ pub const ERR_PROFILE_SUBMIT_UNOWNED: &str = "profile submit needs a user token"
 
 /// The fixed message for a save that carries a non-empty selection, on every save path.
 pub const ERR_PROFILE_SELECTION: &str = "a new profile version cannot carry a selection";
+
+/// The fixed message for a read-modify-write whose expected version is no longer the latest.
+pub const ERR_PROFILE_STALE_VERSION: &str = "the profile changed since it was read";
 
 /// The refusal text for a save, submit or blob serve of a profile with `tools`, or a save that
 /// by a user without `profile:tools`.
@@ -178,6 +181,9 @@ const LOCK_PROFILE_ID: &str = "SELECT pg_advisory_xact_lock($1)";
 const SELECT_VERSION_BY_HASH: &str =
     "SELECT version FROM profile_version WHERE profile_id = $1 AND hash = $2";
 const MOVE_LATEST: &str = "UPDATE profile SET latest_version = $2 WHERE id = $1";
+const SELECT_LATEST_CONTENT: &str = "SELECT v.version, b.content FROM profile p \
+     JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
+     JOIN profile_blob b ON b.hash = v.hash WHERE p.id = $1";
 const INSERT_VERSION: &str = "INSERT INTO profile_version (profile_id, version, hash) \
      SELECT $1, COALESCE(MAX(version), 0) + 1, $2 FROM profile_version WHERE profile_id = $1 \
      RETURNING version";
@@ -238,6 +244,8 @@ pub enum ProfileFault {
     Selection,
     /// A context-file path, skill name or skill file path fails the local-write guard.
     LocalPath(LocalPathRefusal),
+    /// The latest version is not the one the caller read before its change.
+    StaleVersion,
 }
 
 impl fmt::Display for ProfileFault {
@@ -253,6 +261,7 @@ impl fmt::Display for ProfileFault {
             Self::HasVersions => f.write_str("profile has versions and cannot be deleted"),
             Self::Selection => f.write_str(ERR_PROFILE_SELECTION),
             Self::LocalPath(refusal) => f.write_str(refusal.message()),
+            Self::StaleVersion => f.write_str(ERR_PROFILE_STALE_VERSION),
         }
     }
 }
@@ -711,13 +720,70 @@ pub async fn update_owned(
     let profile = parse_body(content)?;
     let mut tx = pool.begin().await?;
     let locked = lock_for_owner(&mut tx, caller, profile_id).await?;
+    let stored = save_locked(&mut tx, caller, allowlist, profile_id, profile).await?;
+    tx.commit().await?;
+    version_reply(locked.name, stored)
+}
+
+/// Sets the Platform layer of the profile `profile_id` to `layer` as a new version, but only
+/// when its latest version is still `expected`.
+///
+/// The profile row is locked `FOR UPDATE` and its owner compared with `caller` before the
+/// latest version is read, so a push that lands between the caller's read and this call is
+/// detected and never overwritten. The latest content is path-guarded and validated again and
+/// then saved through the same checks as [`update_owned`].
+///
+/// # Errors
+///
+/// [`ProfileFault::Unowned`] for a `None` caller, [`StoreError::NotFound`] and
+/// [`ProfileFault::NotOwner`] as in [`update_owned`], [`ProfileFault::StaleVersion`] when the
+/// latest version is not `expected` or the profile has none, a parse or path fault of the
+/// stored content, the model, selection and tools refusals of [`update_owned`], and a database
+/// error. Every refusal writes nothing.
+pub async fn set_platform_layer_owned(
+    pool: &PgPool,
+    caller: Option<i64>,
+    allowlist: Option<&ModelAllowlist>,
+    profile_id: i64,
+    expected: u32,
+    layer: PlatformLayer,
+) -> Result<ProfileVersion, StoreError> {
+    let caller = caller.ok_or(ProfileFault::Unowned)?;
+    let mut tx = pool.begin().await?;
+    let locked = lock_for_owner(&mut tx, caller, profile_id).await?;
+    let row = sqlx::query(SELECT_LATEST_CONTENT)
+        .bind(profile_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ProfileFault::StaleVersion)?;
+    let latest = row.try_get::<i32, _>("version")?;
+    if u32::try_from(latest).ok() != Some(expected) {
+        return Err(ProfileFault::StaleVersion.into());
+    }
+    let content = row.try_get::<Vec<u8>, _>("content")?;
+    let mut profile = Profile::from_json(&content).map_err(ProfileFault::Malformed)?;
+    profile.platform_layer = layer;
+    guard_paths(&profile).map_err(ProfileFault::LocalPath)?;
+    profile.validate().map_err(ProfileFault::Invalid)?;
+    let stored = save_locked(&mut tx, caller, allowlist, profile_id, profile).await?;
+    tx.commit().await?;
+    version_reply(locked.name, stored)
+}
+
+async fn save_locked(
+    tx: &mut PgConnection,
+    caller: i64,
+    allowlist: Option<&ModelAllowlist>,
+    profile_id: i64,
+    profile: Profile,
+) -> Result<Stored, StoreError> {
     require_model(allowlist, profile.model.as_deref())?;
     refuse_selection(&profile)?;
     let body = body_of(profile);
     let size = i32::try_from(body.canonical.len())
         .map_err(|_| StoreError::OutOfRange("profile content"))?;
     if body.has_tools {
-        require_tools_grant(&mut tx, caller).await?;
+        require_tools_grant(&mut *tx, caller).await?;
     }
     sqlx::query(INSERT_BLOB)
         .bind(body.hash.as_bytes().as_slice())
@@ -725,9 +791,7 @@ pub async fn update_owned(
         .bind(size)
         .execute(&mut *tx)
         .await?;
-    let stored = push_version(&mut tx, profile_id, body).await?;
-    tx.commit().await?;
-    version_reply(locked.name, stored)
+    push_version(tx, profile_id, body).await
 }
 
 /// Removes the profile `profile_id`, which only its owner may do.
