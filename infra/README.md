@@ -146,7 +146,7 @@ The Argo CD Image Updater with the `argocd` write-back method overrides the kust
 
 A push to `main` here deploys code into the `fleet-server` namespace. A Deployment can read the namespace Secret and connect to the database. Protect `main`: require review and passing checks, and restrict who can push.
 
-Pod Security `restricted`, the quota and the network policy sit in the operator's repo to limit what a bad Deployment can do. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
+Pod Security `restricted`, the quota and the network policy sit in the operator's repo to limit what a bad Deployment can do. The Deployment rolls with `maxSurge: 0`: the quota leaves no room for a second fleet-server pod beside the running one, so an upgrade stops the old pod before the new one starts and the server is down for the length of one pod start. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
 
 ## Local check
 
