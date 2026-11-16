@@ -1,7 +1,7 @@
-//! `FleetJobs.GetJobPins`: the owner or an admin reads the Profile, Platform layer and Box
-//! layer pins of a Job; every other caller gets one fixed refusal. The tests call the handler
-//! with a [`Caller`] extension and drive [`BearerAuth::resolve`] for the token classes. They
-//! need a Postgres superuser URL in `DATABASE_URL`.
+//! `FleetJobs.GetJobPins`: only the owner reads the Profile, Platform layer and Box layer pins
+//! of a Job; every other caller, an admin included, gets one fixed refusal. The tests call the
+//! handler with a [`Caller`] extension and drive [`BearerAuth::resolve`] and the auth layer for
+//! the token classes. They need a Postgres superuser URL in `DATABASE_URL`.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -15,7 +15,15 @@ use fleet_server::cred::users::{BoxTokenLabel, BoxTokenTtl, Users};
 use fleet_server::service::FleetService;
 use fleet_server::store::Store;
 use sqlx::PgPool;
+use std::convert::Infallible;
+use std::future::{Ready, ready};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use tonic::body::Body;
+use tonic::codegen::http;
 use tonic::{Code, Request, Status};
+use tower::{Layer, Service, ServiceExt};
 
 const BOX: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT: &str = "client-token-0123456789abcdef012345";
@@ -136,25 +144,20 @@ async fn the_owner_reads_a_job_with_no_pins(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn an_admin_reads_another_users_job(pool: PgPool) {
+async fn an_admin_who_does_not_own_the_job_gets_not_found(pool: PgPool) {
     let w = world(pool).await;
     set(
         &w,
         "UPDATE jobs SET platform_layer_version = 2, platform_layer_hash = repeat('a', 64) WHERE job_id = $1",
     )
     .await;
+    let owner = pins(&w, Some(plain(w.alice)), &w.job).await.unwrap();
+    assert_eq!(owner.platform.unwrap().version, 2);
     let admin = Some(Caller {
         user_id: w.admin,
         is_admin: true,
     });
-    let got = pins(&w, admin, &w.job).await.unwrap();
-    assert_eq!(
-        got.platform,
-        Some(LayerPin {
-            version: 2,
-            hash: HASH_A.to_owned(),
-        })
-    );
+    assert_hidden(pins(&w, admin, &w.job).await);
 }
 
 #[sqlx::test]
@@ -226,17 +229,78 @@ async fn a_box_token_is_refused(pool: PgPool) {
     assert_eq!(status.message(), ERR_JOB_PINS_NEED_USER_TOKEN);
 }
 
+#[derive(Clone, Default)]
+struct Counting(Arc<AtomicUsize>);
+
+impl Service<http::Request<Body>> for Counting {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = Ready<Result<Self::Response, Infallible>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: http::Request<Body>) -> Self::Future {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        ready(Ok(http::Response::new(Body::empty())))
+    }
+}
+
+async fn bootstrap_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM users WHERE username = 'bootstrap'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn through_layer(users: &Users, path: &str, token: &str) -> (usize, http::Response<Body>) {
+    let inner = Counting::default();
+    let service = auth(users).layer(inner.clone());
+    let request = http::Request::builder()
+        .uri(format!("http://fleet{path}"))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = service.oneshot(request).await.unwrap();
+    (inner.0.load(Ordering::SeqCst), response)
+}
+
 #[sqlx::test]
-async fn the_static_client_token_reads_as_bootstrap_and_gets_not_found(pool: PgPool) {
+async fn the_static_client_token_is_refused_before_the_bootstrap_mapping(pool: PgPool) {
     let w = world(pool).await;
     let users = Users::new(w.pool.clone());
-    let resolved = auth(&users)
+    assert_eq!(bootstrap_rows(&w.pool).await, 0);
+    let err = auth(&users)
         .resolve(PATH, Some(&bearer(CLIENT)))
         .await
-        .unwrap();
-    let caller = resolved.caller.unwrap();
-    assert!(!caller.is_admin);
-    assert_hidden(pins(&w, Some(caller), &w.job).await);
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(err.message(), ERR_JOB_PINS_NEED_USER_TOKEN);
+    let (calls, response) = through_layer(&users, PATH, CLIENT).await;
+    assert_eq!(calls, 0);
+    let status = Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert_eq!(status.message(), ERR_JOB_PINS_NEED_USER_TOKEN);
+    assert_eq!(bootstrap_rows(&w.pool).await, 0);
+    let (calls, _) = through_layer(&users, "/fleet.v1.FleetJobs/ListJobs", CLIENT).await;
+    assert_eq!(calls, 1);
+    assert_eq!(bootstrap_rows(&w.pool).await, 1);
+}
+
+#[test]
+fn the_static_client_token_is_refused_without_a_user_store() {
+    let auth = BearerAuth::new(
+        &Token::new(BOX.to_owned()).unwrap(),
+        Some(&Token::new(CLIENT.to_owned()).unwrap()),
+    );
+    let err = auth.check(PATH, Some(&bearer(CLIENT))).unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(err.message(), ERR_JOB_PINS_NEED_USER_TOKEN);
+    assert!(
+        auth.check("/fleet.v1.FleetJobs/ListJobs", Some(&bearer(CLIENT)))
+            .is_ok()
+    );
 }
 
 #[sqlx::test]
