@@ -439,10 +439,15 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
     }
 
     async fn run_judge(&self, job: &Job, shutdown: Shutdown) -> Result<(), RunError> {
+        if let Err(stop) = self.load_profile(job, shutdown.clone()).await {
+            self.agent.clear_profile(job);
+            return Err(stop);
+        }
         let dir = match self.load_judge(job, shutdown.clone()).await {
             Ok(dir) => dir,
             Err(stop) => {
                 self.agent.clear_judge(job);
+                self.agent.clear_profile(job);
                 return Err(stop);
             }
         };
@@ -459,6 +464,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
             Err(stop) => Err(stop),
         };
         self.agent.clear_judge(job);
+        self.agent.clear_profile(job);
         result
     }
 
@@ -1225,6 +1231,13 @@ mod tests {
     struct Reporter0;
 
     impl Reporter for Reporter0 {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -1234,6 +1247,13 @@ mod tests {
     }
 
     impl Reporter for Recorder {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,
@@ -1710,6 +1730,13 @@ mod tests {
     struct Stale(mpsc::UnboundedSender<ReportJobRequest>);
 
     impl Reporter for Stale {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,
@@ -1874,6 +1901,13 @@ mod tests {
     }
 
     impl Reporter for Blob {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,
@@ -3258,6 +3292,13 @@ mod tests {
             struct Cancelling;
 
             impl Reporter for Cancelling {
+                fn job_layers(
+                    &self,
+                    _request: fleet_proto::v1::GetJobLayersRequest,
+                ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+                {
+                    std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+                }
                 fn report(
                     &self,
                     _: ReportJobRequest,
@@ -3272,6 +3313,13 @@ mod tests {
             struct Panicking;
 
             impl Reporter for Panicking {
+                fn job_layers(
+                    &self,
+                    _request: fleet_proto::v1::GetJobLayersRequest,
+                ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+                {
+                    std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+                }
                 fn report(
                     &self,
                     _: ReportJobRequest,
@@ -3479,6 +3527,13 @@ mod token_wiring_tests {
     struct Quiet;
 
     impl Reporter for Quiet {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _: ReportJobRequest,
@@ -3509,7 +3564,7 @@ mod token_wiring_tests {
             &self,
             _: Request<fleet_proto::v1::GetJobLayersRequest>,
         ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
-            Err(Status::unimplemented("unused"))
+            Ok(Response::new(fleet_proto::v1::GetJobLayersReply::default()))
         }
 
         async fn get_job_transcript(
@@ -3830,6 +3885,13 @@ mod token_wiring_tests {
     );
 
     impl Reporter for Watching {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _: ReportJobRequest,
@@ -4088,6 +4150,13 @@ mod token_wiring_tests {
     struct Capturing(Arc<std::sync::Mutex<Vec<ReportJobRequest>>>);
 
     impl Reporter for Capturing {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,

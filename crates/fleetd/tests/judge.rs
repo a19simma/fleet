@@ -36,6 +36,12 @@ struct Fake {
 }
 
 impl Reporter for Fake {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         request: ReportJobRequest,

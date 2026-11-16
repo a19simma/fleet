@@ -56,8 +56,9 @@ use std::time::Duration;
 use fleet_core::Redactor;
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
-    GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
-    Job, JobCi, JobKind, JobState, JobVerdict, ReportJobReply, ReportJobRequest, TranscriptChunk,
+    GetJobLayersReply, GetJobLayersRequest, GetJobTranscriptReply, GetJobTranscriptRequest,
+    GetProfileBlobReply, GetProfileBlobRequest, Job, JobCi, JobKind, JobState, JobVerdict,
+    ReportJobReply, ReportJobRequest, TranscriptChunk,
 };
 use fleet_proto::{
     MAX_CHUNKS_PER_REPORT, MAX_MODEL_BYTES, MAX_TRANSCRIPT_BYTES, MAX_VERDICT_REASON_BYTES,
@@ -78,6 +79,7 @@ use crate::fetch_service::FeedBook;
 use crate::floor::{BoxCeilings, PERMISSION_MODE};
 use crate::group::GroupGuard;
 use crate::jobsock::{PerJob, ServiceName};
+use crate::layers::{self, Instructions, LayerRefusal};
 use crate::now_ms;
 use crate::phase::{Clock, Phases, SystemClock, elapsed_ms};
 use crate::poller::{RunError, Shutdown};
@@ -86,6 +88,7 @@ use crate::profile_apply::{self, Applied, LoadError};
 use crate::publish::{GH_CONFIG_DIR, HOME_DIR, JobPublish, Published};
 use crate::telemetry::Terminal as Ending;
 use crate::toolhook::HookHub;
+use fleet_core::catalog::RunnerKind;
 use fleet_core::host::HostKind;
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceError, pull};
@@ -339,6 +342,21 @@ pub trait Reporter: Send + Sync {
         _request: GetProfileBlobRequest,
     ) -> impl Future<Output = Result<GetProfileBlobReply, Status>> + Send {
         std::future::ready(Err(Status::unimplemented("profile blobs are not served")))
+    }
+
+    /// Fetches the instruction layers the job in `request` pins over `GetJobLayers`.
+    ///
+    /// The default refuses, so a reporter that cannot reach the server never yields layers and
+    /// every Job fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the gRPC status when the call fails.
+    fn job_layers(
+        &self,
+        _request: GetJobLayersRequest,
+    ) -> impl Future<Output = Result<GetJobLayersReply, Status>> + Send {
+        std::future::ready(Err(Status::unimplemented("job layers are not served")))
     }
 
     /// Fetches the stored transcript a judge job grades over `GetJobTranscript`.
@@ -831,6 +849,7 @@ pub struct AgentRunner<R> {
     carries: Mutex<HashMap<String, Carry>>,
     phases: Mutex<HashMap<String, Phases>>,
     profiles: Mutex<HashMap<String, Arc<Applied>>>,
+    layered: Mutex<HashMap<String, Arc<Bundle>>>,
     notes: Mutex<HashMap<String, Vec<pb::JobEvent>>>,
     tool_paths: Mutex<HashMap<String, String>>,
     tool_preflight: Option<ToolPreflight>,
@@ -912,6 +931,7 @@ impl<R: Reporter> AgentRunner<R> {
             carries: Mutex::new(HashMap::new()),
             phases: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
+            layered: Mutex::new(HashMap::new()),
             notes: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
             tool_preflight: None,
@@ -1026,9 +1046,63 @@ impl<R: Reporter> AgentRunner<R> {
             .cloned()
     }
 
-    /// Fetches the Profile blob of `job` as box `box_name`, checks it against the job's
-    /// `ProfileRef`, applies the Floor and the box ceilings and keeps the result for
-    /// [`AgentRunner::run`]. A job without a Profile keeps the box bundle and gets `Ok`.
+    /// The runner kind whose instruction files `job` gets. A judge job runs under claude.
+    fn runner_kind(job: &Job) -> RunnerKind {
+        if Self::is_codex(job) {
+            RunnerKind::Codex
+        } else if Self::is_kimi(job) {
+            RunnerKind::Kimi
+        } else {
+            RunnerKind::Claude
+        }
+    }
+
+    /// Calls `f` with the bundle `job` runs with: the Profile bundle, else the layered box
+    /// bundle [`AgentRunner::load_profile`] kept, else the box bundle.
+    fn with_bundle<T>(&self, job: &Job, f: impl FnOnce(&Bundle) -> T) -> T {
+        if let Some(applied) = self.profile_for(job) {
+            return f(&applied.bundle);
+        }
+        let layered = self
+            .layered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&Self::carry_key(job))
+            .cloned();
+        match layered {
+            Some(bundle) => f(&bundle),
+            None => f(&self.config.bundle),
+        }
+    }
+
+    /// The [`Bundle::sha256`] of the bundle `job` runs with.
+    pub(crate) fn bundle_sha(&self, job: &Job) -> String {
+        self.with_bundle(job, Bundle::sha256)
+    }
+
+    async fn load_layers(&self, job: &Job, box_name: &str) -> Result<Instructions, LayerRefusal> {
+        let request = GetJobLayersRequest {
+            job_id: job.job_id.clone(),
+            attempt: job.attempt,
+            r#box: box_name.to_owned(),
+        };
+        let reply = self.reporter.job_layers(request).await.map_err(|status| {
+            tracing::warn!(code = ?status.code(), "job layers fetch failed");
+            layers::status_refusal(&status)
+        })?;
+        Ok(Instructions {
+            layers: layers::verify(&reply)?,
+            runner: Self::runner_kind(job),
+        })
+    }
+
+    /// Fetches the instruction layers of `job` and its Profile blob as box `box_name`, checks
+    /// them against the job's pins, applies the Floor and the box ceilings and keeps the
+    /// result for [`AgentRunner::run`].
+    ///
+    /// Every job fetches its layers, a judge job included. A job without a Profile, and every
+    /// judge job, keeps the box bundle with its `CLAUDE.md` composed with the layers, and an
+    /// `AGENTS.md` of the same text under a runner other than claude.
     ///
     /// The ceilings are [`RunConfig::max_turns`] and [`RunConfig::max_budget_usd`]. Call
     /// [`AgentRunner::clear_profile`] when the job ends.
@@ -1038,7 +1112,21 @@ impl<R: Reporter> AgentRunner<R> {
     /// Returns the [`LoadError`] of a failed fetch or check. The caller must end the job with
     /// [`LoadError::reason`] and must not run the agent: nothing falls back to the box bundle.
     pub async fn load_profile(&self, job: &Job, box_name: &str) -> Result<(), LoadError> {
-        let Some(reference) = job.profile.as_ref() else {
+        let instructions = self
+            .load_layers(job, box_name)
+            .await
+            .map_err(LoadError::Layers)?;
+        let Some(reference) = job
+            .profile
+            .as_ref()
+            .filter(|_| job.kind() != JobKind::Judge)
+        else {
+            let bundle = layers::layered_default(&self.config.bundle, &instructions)
+                .map_err(LoadError::Layers)?;
+            self.layered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(Self::carry_key(job), Arc::new(bundle));
             return Ok(());
         };
         let request = GetProfileBlobRequest {
@@ -1064,6 +1152,7 @@ impl<R: Reporter> AgentRunner<R> {
             self.config.model_allowlist.as_ref(),
             job.profile_tools_granted,
             &job.prompt,
+            &instructions,
         )?;
         if !applied.dropped_allows.is_empty() {
             tracing::info!(
@@ -1262,9 +1351,13 @@ impl<R: Reporter> AgentRunner<R> {
         self.profile_for(job).is_some()
     }
 
-    /// Forgets the Profile [`AgentRunner::load_profile`] kept for `job`.
+    /// Forgets the Profile and the layered bundle [`AgentRunner::load_profile`] kept for `job`.
     pub fn clear_profile(&self, job: &Job) {
         self.profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&Self::carry_key(job));
+        self.layered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&Self::carry_key(job));
@@ -1528,17 +1621,10 @@ impl<R: Reporter> AgentRunner<R> {
             return Ok(stream.fail(None, refusal).await);
         }
         let root = self.jobs_root(cwd);
-        let applied = self.profile_for(job);
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
-        let job_dir = match JobDir::create_shared(
-            root,
-            &job.job_id,
-            bundle,
-            self.config.job_gid,
-            Some(cwd),
-        ) {
+        let created = self.with_bundle(job, |bundle| {
+            JobDir::create_shared(root, &job.job_id, bundle, self.config.job_gid, Some(cwd))
+        });
+        let job_dir = match created {
             Ok(dir) => dir,
             Err(err) => {
                 tracing::warn!(kind = ?err.kind(), "agent config dir could not be created");
@@ -2284,9 +2370,6 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
         let mut env: BTreeMap<OsString, OsString> = self
             .config
             .base_env
@@ -2315,7 +2398,7 @@ impl<R: Reporter> AgentRunner<R> {
             env,
             cwd: cwd.to_path_buf(),
             stamp: VersionStamp {
-                bundle_sha: bundle.sha256(),
+                bundle_sha: self.bundle_sha(job),
                 ..VersionStamp::default()
             },
             otel: !judge,
@@ -3060,6 +3143,13 @@ mod tests {
     }
 
     impl Reporter for Replies {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -3334,6 +3424,13 @@ mod tests {
     struct Served(GetProfileBlobReply);
 
     impl Reporter for Served {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -3756,6 +3853,13 @@ mod tests {
     }
 
     impl Reporter for Recording {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,
@@ -4218,6 +4322,13 @@ mod tests {
     struct LeaseLost;
 
     impl Reporter for LeaseLost {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,

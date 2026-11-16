@@ -198,6 +198,12 @@ impl Peer for Agent {
 struct Recorder(mpsc::UnboundedSender<ReportJobRequest>);
 
 impl Reporter for Recorder {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         request: ReportJobRequest,
@@ -245,7 +251,7 @@ impl FleetWorker for Worker {
         &self,
         _: Request<fleet_proto::v1::GetJobLayersRequest>,
     ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
-        Err(Status::unimplemented("unused"))
+        Ok(Response::new(fleet_proto::v1::GetJobLayersReply::default()))
     }
 
     async fn get_job_transcript(

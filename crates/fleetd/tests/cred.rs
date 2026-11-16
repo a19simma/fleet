@@ -94,7 +94,7 @@ impl FleetWorker for Stub {
         &self,
         _: Request<fleet_proto::v1::GetJobLayersRequest>,
     ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
-        Err(Status::unimplemented("unused"))
+        Ok(Response::new(fleet_proto::v1::GetJobLayersReply::default()))
     }
 
     async fn get_job_transcript(
@@ -738,6 +738,12 @@ async fn a_second_fetch_replaces_the_first_and_forget_is_idempotent() -> TestRes
 struct Silent;
 
 impl Reporter for Silent {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         _: ReportJobRequest,
@@ -877,6 +883,12 @@ struct Scripted {
 }
 
 impl Reporter for Scripted {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         request: ReportJobRequest,

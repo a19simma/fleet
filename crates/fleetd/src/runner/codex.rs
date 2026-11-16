@@ -22,19 +22,20 @@ impl<R: Reporter> AgentRunner<R> {
             && crate::agent::resolve(&job.agent).is_some_and(|runner| runner.name() == codex::NAME)
     }
 
-    /// The per-job `CODEX_HOME` of `job_id`, built under the jobs root on the first call and
-    /// kept until [`AgentRunner::end_job`].
-    pub(crate) fn codex_home(&self, job_id: &str, cwd: &Path) -> io::Result<PathBuf> {
+    /// The per-job `CODEX_HOME` of `job`, built under the jobs root on the first call with the
+    /// `AGENTS.md` of the job's bundle and kept until [`AgentRunner::end_job`].
+    pub(crate) fn codex_home(&self, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
+        let agents_md = self.with_bundle(job, |bundle| bundle.agents_md().map(<[u8]>::to_vec));
         let mut homes = self
             .codex_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(home) = homes.get(job_id) {
+        if let Some(home) = homes.get(&job.job_id) {
             return Ok(home.path().to_path_buf());
         }
-        let home = CodexHome::create(self.jobs_root(cwd), job_id)?;
+        let home = CodexHome::create_with(self.jobs_root(cwd), &job.job_id, agents_md.as_deref())?;
         let path = home.path().to_path_buf();
-        homes.insert(job_id.to_owned(), home);
+        homes.insert(job.job_id.clone(), home);
         drop(homes);
         Ok(path)
     }
@@ -72,7 +73,7 @@ impl<R: Reporter> AgentRunner<R> {
             &CodexJob { prompt, cwd, model },
         );
         let codex_home = self
-            .codex_home(&job.job_id, cwd)
+            .codex_home(job, cwd)
             .unwrap_or_else(|_| self.jobs_root(cwd).join(".codex").join(&job.job_id));
         let key = self.codex_api_key(&job.job_id);
         let mut env = codex::env(
@@ -86,15 +87,12 @@ impl<R: Reporter> AgentRunner<R> {
             env.remove(&OsString::from(codex::API_KEY_ENV));
         }
         env.extend(self.git_env(&job.job_id));
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
         AgentSpec {
             argv,
             env,
             cwd: cwd.to_path_buf(),
             stamp: VersionStamp {
-                bundle_sha: bundle.sha256(),
+                bundle_sha: self.bundle_sha(job),
                 ..VersionStamp::default()
             },
             otel: false,

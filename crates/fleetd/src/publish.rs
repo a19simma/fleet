@@ -1130,6 +1130,14 @@ mod tests {
     struct Quiet;
 
     impl Reporter for Quiet {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<
+            Output = Result<fleet_proto::v1::GetJobLayersReply, tonic::Status>,
+        > + Send {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,

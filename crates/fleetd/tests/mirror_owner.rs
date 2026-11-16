@@ -19,6 +19,12 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Silent;
 
 impl Reporter for Silent {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         _: ReportJobRequest,
