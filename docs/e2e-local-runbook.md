@@ -82,3 +82,12 @@ Inferred, not part of the design: the provoking inputs in step 6. The codes come
 ## Run record
 
 - 2026-11-08, server and box on 0.3.8: `fleet submit --repo https://github.com/a19simma/radiant --base main --no-pr --idempotency-key e2e-0.3.8-20261108-1` returned job `01M6YBHJ2JV7PW3R3XD7YVDXHJ`. It ended `SUCCEEDED` in 2 turns. `fleet status` named the branch `swarm/01M6YBHJ2JV7PW3R3XD7YVDXHJ`, but the job made no commits, so none was pushed. The transcript ended with `fleet: no_changes` and no pull request. The pull request path was not exercised. The repo holds only `.gitignore`, `LICENSE`, `README.md` and `SPEC.md`.
+- 2026-11-16, server on 0.5.0, the dev box on a fleetd release older than 0.5.0 (the CLI does not show the box version):
+  - `cargo build -p fleet-cli` succeeded. `fleet list` showed 10 boxes `LIVE`.
+  - Profile round trip with `--store` and `Target` in a fresh scratch directory: `capture`, `push --as e2e-<ts>`, `pull`, `use --trust`, `current` and `restore` each exited 0, and the hash stayed the same. Profile `e2e-<ts>` v1, owned by the `claude` service user, remains on the dev server as residue.
+  - `fleet layer show platform` reported no layer set on the dev server.
+  - Job `01M7HXRB7HCKBGS3WCWY7BZV81` failed: the `claude` user has no GitHub credential. The GitHub repo test moves to follow-up e6g.
+  - Jobs `01M7HXV01324G80ZZMA2WNY1TE` and `01M7JD23S4EJMREE13AX58EA5W` failed in about 1 s with the agent not executable, permission denied. The job unit runs as `fleet-job` with `ProtectHome=yes`, and `config.toml` lacked `claude_bin`. Commit `e274c572` fixed this on the hosts and in `install.sh`.
+  - Job `01M7JDCFHT9F3CH9Q14M1ZJF4D` on a Forgejo repo succeeded: exit 0, 2 turns, claude 2.1.308, no changes.
+  - Deferred to e6b: a box on 0.5.0, and the composed `CLAUDE.md` applied in the job logs.
+  - Gap: job logs and `fleet status` do not name the box that claimed the job.
