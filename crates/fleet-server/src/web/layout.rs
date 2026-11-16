@@ -25,11 +25,12 @@ pub(super) enum Nav {
     Repos,
     Work,
     Pitfalls,
+    Layers,
     Account,
     Admin,
 }
 
-const NAV_ITEMS: [(Nav, &str, &str); 11] = [
+const NAV_ITEMS: [(Nav, &str, &str); 12] = [
     (Nav::Jobs, "/jobs", "Jobs"),
     (Nav::Profiles, "/profiles", "Profiles"),
     (Nav::Tokens, "/tokens", "Tokens"),
@@ -40,6 +41,7 @@ const NAV_ITEMS: [(Nav, &str, &str); 11] = [
     (Nav::Repos, "/repos", "Repositories"),
     (Nav::Work, "/work", "Work"),
     (Nav::Pitfalls, "/pitfalls", "Pitfalls"),
+    (Nav::Layers, "/layers/platform", "Platform layer"),
     (Nav::Account, "/account", "Account"),
 ];
 

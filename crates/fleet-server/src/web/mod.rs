@@ -6,7 +6,8 @@
 //! [`CatchPanic`], then stamps the security headers. [`WebAuth`] holds passkey login and
 //! sessions (ADR 0042). The work tracker pages live in `work` (ADR 0064) and the retro, pitfall
 //! and suggested-edit pages in `review` (ADR 0065, ADR 0066). The environment pages live in `env`
-//! and the job submit form in `submit` (ADR 0067).
+//! and the job submit form in `submit` (ADR 0067). The Platform layer page lives in `layers`
+//! (ADR 0080, ADR 0081).
 
 mod box_tokens;
 mod capabilities;
@@ -17,6 +18,7 @@ mod dispatch;
 mod env;
 mod hosts;
 mod jobs;
+mod layers;
 mod layout;
 mod pages;
 mod panic;
@@ -34,7 +36,8 @@ pub use clientip::{MAX_FORWARDED_BYTES, MAX_TRUSTED_HOPS, UNKNOWN, client_ip};
 pub use dispatch::{Dispatch, GRPC_PREFIX, harden};
 pub use jobs::MAX_RENDER_BYTES;
 pub use pages::{
-    HOME_MARKER, MAX_BODY_BYTES, NAV_FOCUS_JS, PASSKEY_JS, SCRIPT_PATH, STYLE_CSS, STYLE_PATH, Web,
+    HOME_MARKER, LAYER_FORM_FIELDS_BYTES, MAX_BODY_BYTES, MAX_LAYER_FORM_BYTES, NAV_FOCUS_JS,
+    PASSKEY_JS, SCRIPT_PATH, STYLE_CSS, STYLE_PATH, Web,
 };
 pub use panic::CatchPanic;
 pub use passkeys::{
