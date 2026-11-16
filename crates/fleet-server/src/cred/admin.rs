@@ -165,11 +165,29 @@ pub fn parse_args(args: &[String]) -> Result<AdminCommand, AdminError> {
     }
 }
 
-/// Whether the arguments after `admin` are exactly `catalog-convert --dry-run`.
+/// A parsed `admin` invocation: a user command or the Catalog conversion dry run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminInvocation {
+    /// A user command for [`run`].
+    User(AdminCommand),
+    /// `catalog-convert --dry-run`: report what the startup Catalog conversion would write,
+    /// skip and drop, and write nothing (ADR-0078). No other form of `catalog-convert` exists.
+    CatalogConvertDryRun,
+}
+
+/// Parses the arguments after `admin`, the Catalog conversion dry run included.
 ///
-/// The dry run reports what the startup Catalog conversion would write, skip and drop, and
-/// writes nothing (ADR-0078). No other form of `catalog-convert` exists.
-pub fn is_catalog_convert_dry_run(args: &[String]) -> bool {
+/// # Errors
+///
+/// Returns [`AdminError::Usage`] for an unknown command or a wrong argument count.
+pub fn parse(args: &[String]) -> Result<AdminInvocation, AdminError> {
+    if is_catalog_convert_dry_run(args) {
+        return Ok(AdminInvocation::CatalogConvertDryRun);
+    }
+    parse_args(args).map(AdminInvocation::User)
+}
+
+fn is_catalog_convert_dry_run(args: &[String]) -> bool {
     matches!(args, [cmd, flag] if cmd == "catalog-convert" && flag == "--dry-run")
 }
 

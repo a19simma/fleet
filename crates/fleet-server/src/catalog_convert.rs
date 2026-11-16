@@ -3,8 +3,9 @@
 //! The Selection is an opt-out list, so every admin-enabled Catalog item reaches every Profile
 //! that did not switch it off. [`convert`] copies those items into the inline home of their kind
 //! in the latest version of each Profile stream and writes one new version without a Selection.
-//! A marker row in `catalog_conversion` (migration 0052) per Profile makes a second run write
-//! nothing.
+//! A marker row in `catalog_conversion` (migration 0052) per Profile records each outcome, and
+//! one `catalog_conversion_run` row ends the conversion: once it exists, no later run converts
+//! anything, so a Profile saved after the run keeps its content.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,6 +14,7 @@ use fleet_core::catalog::{CatalogItem, CatalogKind, MAX_CATALOG};
 use fleet_core::tools::ToolSpec;
 use fleet_core::{ContextFile, Profile, Selection, Skill, Subagent};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
+use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
 use crate::cred::capability::PROFILE_TOOLS;
@@ -25,6 +27,7 @@ const SKILL_FILE: &str = "SKILL.md";
 /// The two-key space does not overlap the one-key space the per-Profile version lock uses.
 pub const LOCK_CONVERSION: &str = "SELECT pg_advisory_xact_lock(7801, 52)";
 const READ_ONLY: &str = "SET TRANSACTION READ ONLY";
+const RUN_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM catalog_conversion_run)";
 const PENDING_FOR_UPDATE: &str = "SELECT p.id, p.owner_user_id, p.name, p.latest_version, \
      b.content FROM profile p \
      JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
@@ -72,24 +75,20 @@ pub enum Mode {
 /// Why a Profile was left on its old latest version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SkipReason {
-    /// A copied item has the name of an inline skill, context file, subagent or tool.
+    /// A copied item has the name of an inline item of the same kind.
+    ///
+    /// Skill and subagent names and context file paths compare ASCII case-insensitively; tool
+    /// names compare case-sensitively.
     NameClash,
     /// The converted Profile fails the local-write path guard (ADR-0077).
     PathGuard,
     /// The stored or converted Profile fails parsing, validation or the size cap.
     Invalid,
-    /// The Profile already carries `tools` and the owner no longer holds `profile:tools`.
-    ToolsNotGranted,
 }
 
 impl SkipReason {
     /// Every reason, in report order.
-    pub const ALL: [Self; 4] = [
-        Self::NameClash,
-        Self::PathGuard,
-        Self::Invalid,
-        Self::ToolsNotGranted,
-    ];
+    pub const ALL: [Self; 3] = [Self::NameClash, Self::PathGuard, Self::Invalid];
 
     /// The value stored in `catalog_conversion.reason`.
     pub const fn as_str(self) -> &'static str {
@@ -97,7 +96,6 @@ impl SkipReason {
             Self::NameClash => "name_clash",
             Self::PathGuard => "path_guard",
             Self::Invalid => "invalid",
-            Self::ToolsNotGranted => "tools_not_granted",
         }
     }
 }
@@ -130,7 +128,8 @@ pub struct ProfileOutcome {
     pub profile_id: i64,
     /// What happened.
     pub outcome: Outcome,
-    /// Tool items left out because the owner lacks `profile:tools`.
+    /// Tools left out because the owner lacks `profile:tools`: Catalog tool items and tools
+    /// already inline in the Profile.
     pub tools_dropped: u32,
 }
 
@@ -139,6 +138,8 @@ pub struct ProfileOutcome {
 pub struct Report {
     /// Every Profile the run looked at, ordered by id.
     pub profiles: Vec<ProfileOutcome>,
+    /// Enabled Catalog rows that do not build a valid item, left out of every Profile.
+    pub catalog_rows_skipped: u32,
 }
 
 impl Report {
@@ -177,6 +178,7 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "catalog rows skipped: {}", self.catalog_rows_skipped)?;
         writeln!(f, "profiles converted: {}", self.converted())?;
         writeln!(f, "profiles unchanged: {}", self.unchanged())?;
         writeln!(f, "profiles skipped: {}", self.skipped())?;
@@ -203,8 +205,8 @@ pub enum ConvertError {
     Db(sqlx::Error),
     /// More than [`MAX_CATALOG`] enabled Catalog items.
     CatalogTooLarge,
-    /// A stored Catalog row does not build a valid item.
-    CatalogRow,
+    /// A converted Profile is too large to store.
+    ProfileTooLarge,
 }
 
 impl fmt::Display for ConvertError {
@@ -212,7 +214,7 @@ impl fmt::Display for ConvertError {
         f.write_str(match self {
             Self::Db(_) => "catalog conversion: database error",
             Self::CatalogTooLarge => "catalog conversion: too many enabled catalog items",
-            Self::CatalogRow => "catalog conversion: a stored catalog item is not valid",
+            Self::ProfileTooLarge => "catalog conversion: a converted profile is too large",
         })
     }
 }
@@ -221,7 +223,7 @@ impl std::error::Error for ConvertError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Db(err) => Some(err),
-            Self::CatalogTooLarge | Self::CatalogRow => None,
+            Self::CatalogTooLarge | Self::ProfileTooLarge => None,
         }
     }
 }
@@ -232,36 +234,49 @@ impl From<sqlx::Error> for ConvertError {
     }
 }
 
-/// Converts every Profile stream that has no `catalog_conversion` marker yet.
+/// Converts every Profile stream that has no `catalog_conversion` marker yet, unless a
+/// conversion run already finished.
+///
+/// Returns `None` without reading any Profile when a `catalog_conversion_run` row exists, so a
+/// server restart never converts a Profile saved after the first run.
 ///
 /// [`Mode::Apply`] runs in one transaction under a fixed transaction-scoped advisory lock, so two
-/// server starts at once convert once: the second waits, then finds every marker. Profile rows
-/// are locked `FOR UPDATE` and enabled Catalog rows `FOR SHARE`. For each latest version, every
-/// enabled item not in its Selection is copied: a skill to `skills` with one `SKILL.md`, a
-/// context item to `context_files` at `<name>.md`, a subagent to `subagents`, and a tool to
-/// `tools` only when the owner holds `profile:tools` (else it is dropped and counted). The
-/// Selection is cleared. The result runs through the save checks of
-/// [`validate_create`] and [`Profile::validate`]. A clash with an inline name or a failed
-/// check skips the Profile, which keeps its old latest version. A version is written only when
-/// the content changes. Each Profile gets one marker row and the run one row with its counts
-/// when it looked at any Profile, so a second run writes nothing.
+/// server starts at once convert once: the second waits, then finds the run row. Profile rows
+/// are locked `FOR UPDATE` and enabled Catalog rows `FOR SHARE`. An enabled row that does not
+/// build a valid item is left out and counted in [`Report::catalog_rows_skipped`]. For each
+/// latest version, every enabled item not in its Selection is copied: a skill to `skills` with
+/// one `SKILL.md`, a context item to `context_files` at `<name>.md`, a subagent to `subagents`,
+/// and a tool to `tools` only when the owner holds `profile:tools`. Without that grant every
+/// tool, copied or already inline, is dropped and counted, and the rest converts (ADR-0078). The
+/// Selection is cleared. The result runs through the save checks of [`validate_create`] and
+/// [`Profile::validate`]. A clash with an inline name or a failed check skips the Profile, which
+/// keeps its old latest version. A version is written only when the content changes. Each
+/// Profile gets one marker row and the run one row with its counts.
 ///
 /// [`Mode::DryRun`] reads in a read-only transaction without locks and writes nothing.
 ///
 /// # Errors
 ///
-/// [`ConvertError`] on a database failure or a Catalog that cannot be read; nothing is
-/// committed then.
-pub async fn convert(pool: &PgPool, mode: Mode) -> Result<Report, ConvertError> {
+/// [`ConvertError`] on a database failure, more than [`MAX_CATALOG`] enabled Catalog items or a
+/// converted Profile too large to store; nothing is committed then.
+pub async fn convert(pool: &PgPool, mode: Mode) -> Result<Option<Report>, ConvertError> {
     let mut tx = pool.begin().await?;
     let apply = mode == Mode::Apply;
     let lock = if apply { LOCK_CONVERSION } else { READ_ONLY };
     sqlx::query(lock).execute(&mut *tx).await?;
-    let catalog = enabled_items(&mut tx, apply).await?;
+    let ran: bool = sqlx::query_scalar(RUN_EXISTS).fetch_one(&mut *tx).await?;
+    if ran {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let (catalog, catalog_rows_skipped) = enabled_items(&mut tx, apply).await?;
     let pending = sqlx::query(if apply { PENDING_FOR_UPDATE } else { PENDING })
         .fetch_all(&mut *tx)
         .await?;
-    let mut report = Report::default();
+    let mut report = Report {
+        profiles: Vec::new(),
+        catalog_rows_skipped,
+    };
     for row in pending {
         let profile_id: i64 = row.try_get("id")?;
         let owner: i64 = row.try_get("owner_user_id")?;
@@ -302,7 +317,7 @@ pub async fn convert(pool: &PgPool, mode: Mode) -> Result<Report, ConvertError> 
             tools_dropped,
         });
     }
-    if apply && !report.profiles.is_empty() {
+    if apply {
         let int = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
         sqlx::query(INSERT_RUN)
             .bind(int(report.converted()))
@@ -317,13 +332,13 @@ pub async fn convert(pool: &PgPool, mode: Mode) -> Result<Report, ConvertError> 
     } else {
         tx.rollback().await?;
     }
-    Ok(report)
+    Ok(Some(report))
 }
 
 async fn enabled_items(
     tx: &mut PgConnection,
     apply: bool,
-) -> Result<Vec<CatalogItem>, ConvertError> {
+) -> Result<(Vec<CatalogItem>, u32), ConvertError> {
     let cap = i64::try_from(MAX_CATALOG)
         .unwrap_or(i64::MAX)
         .saturating_add(1);
@@ -334,24 +349,32 @@ async fn enabled_items(
     if rows.len() > MAX_CATALOG {
         return Err(ConvertError::CatalogTooLarge);
     }
-    rows.iter()
-        .map(|row| {
-            let kind = match row.try_get::<&str, _>("kind")? {
-                "skill" => CatalogKind::Skill,
-                "subagent" => CatalogKind::Subagent,
-                "tool" => CatalogKind::Tool,
-                "context" => CatalogKind::Context,
-                _ => return Err(ConvertError::CatalogRow),
-            };
-            CatalogItem::new(
-                kind,
-                row.try_get("id")?,
-                row.try_get("name")?,
-                row.try_get("content")?,
-            )
-            .map_err(|_| ConvertError::CatalogRow)
-        })
-        .collect()
+    let mut items = Vec::with_capacity(rows.len());
+    let mut skipped = 0_u32;
+    for row in &rows {
+        match catalog_item(row) {
+            Some(item) => items.push(item),
+            None => skipped = skipped.saturating_add(1),
+        }
+    }
+    Ok((items, skipped))
+}
+
+fn catalog_item(row: &PgRow) -> Option<CatalogItem> {
+    let kind = match row.try_get::<&str, _>("kind").ok()? {
+        "skill" => CatalogKind::Skill,
+        "subagent" => CatalogKind::Subagent,
+        "tool" => CatalogKind::Tool,
+        "context" => CatalogKind::Context,
+        _ => return None,
+    };
+    CatalogItem::new(
+        kind,
+        row.try_get("id").ok()?,
+        row.try_get("name").ok()?,
+        row.try_get("content").ok()?,
+    )
+    .ok()
 }
 
 async fn tools_granted(
@@ -393,7 +416,7 @@ fn plan(
     if next.canonical_json() == old.canonical_json() && next.hash() == old.hash() {
         return Ok(Planned::Same { tools_dropped });
     }
-    check(name, &next, granted)?;
+    check(name, &next)?;
     Ok(Planned::Next {
         profile: Box::new(next),
         tools_dropped,
@@ -413,6 +436,10 @@ fn inline(
     let mut next = old.clone();
     next.selection = Selection::default();
     let mut tools_dropped = 0_u32;
+    if !granted {
+        tools_dropped = u32::try_from(next.tools.len()).unwrap_or(u32::MAX);
+        next.tools.clear();
+    }
     for item in catalog.iter().filter(|i| !off.contains(i.id().as_str())) {
         let name = item.name();
         match item.kind() {
@@ -473,7 +500,7 @@ fn inline(
     Ok((next, tools_dropped))
 }
 
-fn check(name: &str, next: &Profile, granted: bool) -> Result<(), SkipReason> {
+fn check(name: &str, next: &Profile) -> Result<(), SkipReason> {
     if next.canonical_json().len() > MAX_PROFILE_JSON_BYTES {
         return Err(SkipReason::Invalid);
     }
@@ -485,11 +512,7 @@ fn check(name: &str, next: &Profile, granted: bool) -> Result<(), SkipReason> {
         Err(ProfileFault::LocalPath(_)) => return Err(SkipReason::PathGuard),
         Err(_) => return Err(SkipReason::Invalid),
     }
-    next.validate().map_err(|_| SkipReason::Invalid)?;
-    if !next.tools.is_empty() && !granted {
-        return Err(SkipReason::ToolsNotGranted);
-    }
-    Ok(())
+    next.validate().map_err(|_| SkipReason::Invalid)
 }
 
 async fn write_version(
@@ -499,7 +522,7 @@ async fn write_version(
 ) -> Result<i32, ConvertError> {
     let canonical = profile.canonical_json();
     let hash = profile.hash();
-    let size = i32::try_from(canonical.len()).map_err(|_| ConvertError::CatalogRow)?;
+    let size = i32::try_from(canonical.len()).map_err(|_| ConvertError::ProfileTooLarge)?;
     sqlx::query(INSERT_BLOB)
         .bind(hash.as_bytes().as_slice())
         .bind(canonical.as_slice())

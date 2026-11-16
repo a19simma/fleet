@@ -14,7 +14,7 @@ use fleet_server::config::{
     Config, CredentialsState, Forge, RepoHosts, UpdateRepo, exposed_binds, is_loopback,
 };
 use fleet_server::cred::admin::{
-    AdminError, SETUP_CODE_TTL_HOURS, is_catalog_convert_dry_run, parse_args, run as run_admin,
+    AdminError, AdminInvocation, SETUP_CODE_TTL_HOURS, parse, run as run_admin,
 };
 use fleet_server::cred::app_mint::AppClient;
 use fleet_server::cred::forge_verify::{ForgejoVerifier, PgHostDirectory};
@@ -252,17 +252,23 @@ fn warn_repo_hosts_ignored(config: &Config) {
 
 /// Converts Catalog Selections into inline Profile versions once, after the schema migration.
 ///
-/// The log line carries counts only, never a Profile or item name.
-async fn convert_catalog(pool: &sqlx::PgPool) -> Result<Report, BoxError> {
-    let report = convert(pool, Mode::Apply).await?;
+/// Returns `None` and converts nothing once a conversion run has finished, so a restart leaves
+/// Profiles saved after that run alone. The log line carries counts only, never a Profile or
+/// item name.
+async fn convert_catalog(pool: &sqlx::PgPool) -> Result<Option<Report>, BoxError> {
+    let Some(report) = convert(pool, Mode::Apply).await? else {
+        tracing::info!("catalog conversion already ran");
+        return Ok(None);
+    };
     tracing::info!(
+        catalog_rows_skipped = report.catalog_rows_skipped,
         converted = report.converted(),
         unchanged = report.unchanged(),
         skipped = report.skipped(),
         tools_dropped = report.tools_dropped(),
         "catalog conversion finished"
     );
-    Ok(report)
+    Ok(Some(report))
 }
 
 async fn run() -> Result<(), BoxError> {
@@ -390,16 +396,20 @@ async fn catalog_convert_dry_run() -> Result<(), AdminError> {
     let report = convert(&pool, Mode::DryRun)
         .await
         .map_err(|_| AdminError::Conversion)?;
+    let text = report.map_or_else(
+        || "catalog conversion already ran\n".to_owned(),
+        |r| r.to_string(),
+    );
     std::io::stdout()
-        .write_all(report.to_string().as_bytes())
+        .write_all(text.as_bytes())
         .map_err(|_| AdminError::Output)
 }
 
 async fn admin(args: &[String]) -> Result<(), AdminError> {
-    if is_catalog_convert_dry_run(args) {
-        return catalog_convert_dry_run().await;
-    }
-    let cmd = parse_args(args)?;
+    let cmd = match parse(args)? {
+        AdminInvocation::CatalogConvertDryRun => return catalog_convert_dry_run().await,
+        AdminInvocation::User(cmd) => cmd,
+    };
     let pool = admin_pool().await?;
     let operator = std::env::var("USER")
         .ok()
@@ -492,19 +502,18 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let first = convert_catalog(&pool).await.unwrap();
+        let first = convert_catalog(&pool).await.unwrap().unwrap();
         assert_eq!(first.converted(), 1);
-        let second = convert_catalog(&pool).await.unwrap();
-        assert_eq!(second.profiles, Vec::new());
+        assert_eq!(convert_catalog(&pool).await.unwrap(), None);
     }
 
     #[test]
     fn only_catalog_convert_dry_run_selects_the_dry_run() {
         let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-        assert!(is_catalog_convert_dry_run(&args(&[
-            "catalog-convert",
-            "--dry-run"
-        ])));
+        assert_eq!(
+            parse(&args(&["catalog-convert", "--dry-run"])).unwrap(),
+            AdminInvocation::CatalogConvertDryRun
+        );
         for refused in [
             &["catalog-convert"][..],
             &["catalog-convert", "--apply"],
@@ -512,10 +521,13 @@ mod tests {
             &["--dry-run", "catalog-convert"],
             &["Catalog-Convert", "--dry-run"],
         ] {
-            assert!(!is_catalog_convert_dry_run(&args(refused)), "{refused:?}");
+            assert!(
+                matches!(parse(&args(refused)), Err(AdminError::Usage)),
+                "{refused:?}"
+            );
         }
         assert!(matches!(
-            parse_args(&args(&["catalog-convert", "--dry-run"])),
+            fleet_server::cred::admin::parse_args(&args(&["catalog-convert", "--dry-run"])),
             Err(AdminError::Usage)
         ));
     }
