@@ -369,7 +369,8 @@ pub mod local {
     use crate::CliError;
     use crate::profile_apply::{self, DriftMode, RealFs, Recovered, SwitchOptions};
     use crate::profile_store::{
-        RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot, resolve_store_root,
+        AddRef, RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot,
+        resolve_store_root,
     };
 
     /// Exit 4: another fleet process holds the store lock.
@@ -918,21 +919,19 @@ pub mod local {
         }
         let store = Store::open(&root).map_err(store_error)?;
         let lock = store.lock().map_err(store_error)?;
-        let mut refs = store.read_refs().map_err(store_error)?;
-        if refs.get(&name).is_some() {
-            return Err(CliError::Conflict(NAME_TAKEN));
-        }
-        store.put(&lock, &captured.profile).map_err(store_error)?;
         let label = name.as_str().to_owned();
-        refs.insert(
-            name,
-            RefEntry {
-                hash,
-                origin: "local".into(),
-                provenance: "capture".into(),
-            },
-        );
-        store.write_refs(&lock, &refs).map_err(store_error)?;
+        let entry = RefEntry {
+            hash,
+            origin: "local".into(),
+            provenance: "capture".into(),
+        };
+        match store
+            .add_ref(&lock, name, &captured.profile, entry)
+            .map_err(store_error)?
+        {
+            AddRef::New => {}
+            AddRef::Same | AddRef::NameTaken => return Err(CliError::Conflict(NAME_TAKEN)),
+        }
         let _ = writeln!(report, "captured {label} {hash}");
         out.write_all(report.as_bytes())?;
         Ok(())

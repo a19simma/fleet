@@ -1149,6 +1149,21 @@ mod local_verbs {
     }
 
     #[tokio::test]
+    async fn capture_of_unchanged_content_onto_its_own_name_is_a_local_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        let before = stored(home.path(), "a").hash();
+        let (result, _) = fleet(
+            home.path(),
+            &["profile", "capture", "a", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 4, NAME_TAKEN);
+        assert_eq!(stored(home.path(), "a").hash(), before);
+    }
+
+    #[tokio::test]
     async fn capture_with_the_store_lock_held_is_a_local_conflict() {
         let home = tempfile::tempdir().unwrap();
         let dir = target(home.path(), "one\n");

@@ -20,8 +20,8 @@ use tonic::Code;
 use super::UNAUTHENTICATED;
 use crate::CliError;
 use crate::profile::ProfilesClient;
-use crate::profile::local::{self, LocalEnv, NAME_TAKEN, RESERVED, TAMPERED};
-use crate::profile_store::{RefEntry, RefName, Store};
+use crate::profile::local::{self, LocalEnv, NAME_TAKEN, RESERVED};
+use crate::profile_store::{AddRef, RefEntry, RefName, Store};
 
 /// Exit 1: `GetProfile` answered `NOT_FOUND`: the name or version is absent, or the Profile is
 /// another User's private one.
@@ -348,20 +348,12 @@ pub(crate) async fn fetch(
 
 fn store(store: &Store, name: RefName, pulled: &Pulled, entry: RefEntry) -> Result<bool, CliError> {
     let lock = store.lock().map_err(local::store_error)?;
-    let mut refs = store.read_refs().map_err(local::store_error)?;
-    if let Some(existing) = refs.get(&name) {
-        if *existing == entry {
-            return Ok(false);
-        }
-        return Err(CliError::Conflict(NAME_TAKEN));
+    match store
+        .add_ref(&lock, name, &pulled.profile, entry)
+        .map_err(local::store_error)?
+    {
+        AddRef::New => Ok(true),
+        AddRef::Same => Ok(false),
+        AddRef::NameTaken => Err(CliError::Conflict(NAME_TAKEN)),
     }
-    let hash = store
-        .put(&lock, &pulled.profile)
-        .map_err(local::store_error)?;
-    if hash != pulled.hash {
-        return Err(CliError::Content(TAMPERED));
-    }
-    refs.insert(name, entry);
-    store.write_refs(&lock, &refs).map_err(local::store_error)?;
-    Ok(true)
 }

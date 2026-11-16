@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use super::BASELINE;
 use crate::CliError;
 use crate::profile::local::{scan_secrets, target_id};
-use crate::profile_store::{RefEntry, RefName, Refs, Store, StoreLock};
+use crate::profile_store::{AddRef, RefEntry, RefName, Refs, Store, StoreLock};
 
 const ORIGIN: &str = "baseline";
 const NAME: &str = "baseline";
@@ -75,7 +75,8 @@ fn name_for(refs: &Refs, id: &str) -> Result<RefName, CliError> {
 /// # Errors
 ///
 /// Returns [`CliError::Conflict`] with [`BASELINE`] when a colliding unit cannot be held
-/// without loss or no Baseline name is free, [`CliError::Content`] when a captured text looks
+/// without loss, no Baseline name is free or the free name holds an earlier Baseline of other
+/// content, [`CliError::Content`] when a captured text looks
 /// like a secret, and a store error otherwise.
 pub(super) fn capture(
     store: &Store,
@@ -90,17 +91,19 @@ pub(super) fn capture(
         return Err(CliError::Conflict(BASELINE));
     }
     scan_secrets(&captured.profile)?;
-    let hash = store.put(lock, &captured.profile).map_err(CliError::from)?;
     let id = target_id(target);
-    let mut refs = store.read_refs().map_err(CliError::from)?;
+    let refs = store.read_refs().map_err(CliError::from)?;
     let name = name_for(&refs, &id)?;
-    refs.insert(
-        name,
-        RefEntry {
-            hash,
-            origin: ORIGIN.to_owned(),
-            provenance: id,
-        },
-    );
-    store.write_refs(lock, &refs).map_err(CliError::from)
+    let entry = RefEntry {
+        hash: captured.profile.hash(),
+        origin: ORIGIN.to_owned(),
+        provenance: id,
+    };
+    match store
+        .add_ref(lock, name, &captured.profile, entry)
+        .map_err(CliError::from)?
+    {
+        AddRef::New | AddRef::Same => Ok(()),
+        AddRef::NameTaken => Err(CliError::Conflict(BASELINE)),
+    }
 }

@@ -44,7 +44,7 @@ use crate::profile::local::{
     CAP, HOSTILE_PATH, MANAGED_BLOCK, NAME_TAKEN, SETTINGS, SYMLINK, UNKNOWN_REF, capture_refusal,
     scan_secrets, target_id,
 };
-use crate::profile_store::{RefEntry, RefName, Store, StoreLock};
+use crate::profile_store::{AddRef, RefEntry, RefName, Store, StoreLock};
 
 /// Exit 4: the journal is malformed or names a path the guard refuses; it is kept.
 pub const JOURNAL_INVALID: &str =
@@ -509,20 +509,18 @@ fn store_capture(
     name: &RefName,
     profile: &Profile,
 ) -> Result<(), CliError> {
-    let mut refs = store.read_refs().map_err(CliError::from)?;
-    if refs.get(name).is_some() {
-        return Err(CliError::Conflict(NAME_TAKEN));
+    let entry = RefEntry {
+        hash: profile.hash(),
+        origin: CAPTURE_ORIGIN.to_owned(),
+        provenance: CAPTURE_PROVENANCE.to_owned(),
+    };
+    match store
+        .add_ref(lock, name.clone(), profile, entry)
+        .map_err(CliError::from)?
+    {
+        AddRef::New => Ok(()),
+        AddRef::Same | AddRef::NameTaken => Err(CliError::Conflict(NAME_TAKEN)),
     }
-    let hash = store.put(lock, profile).map_err(CliError::from)?;
-    refs.insert(
-        name.clone(),
-        RefEntry {
-            hash,
-            origin: CAPTURE_ORIGIN.to_owned(),
-            provenance: CAPTURE_PROVENANCE.to_owned(),
-        },
-    );
-    store.write_refs(lock, &refs).map_err(CliError::from)
 }
 
 /// Plans the switch of `target` to `name` with the checks of [`switch_with`] and writes

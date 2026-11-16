@@ -7,11 +7,12 @@ use fleet_core::profile::projection::{self, TargetKind, Trust};
 use fleet_core::{ContextFile, Profile, Skill};
 
 use super::{
-    DRIFT, DriftMode, PENDING, RealFs, drifted_paths, preview, read_target, switch, switch_with,
+    BASELINE, DRIFT, DriftMode, PENDING, RealFs, drifted_paths, preview, read_target, switch,
+    switch_with,
 };
 use crate::CliError;
-use crate::profile::local::{NAME_TAKEN, SECRET};
-use crate::profile_store::{RefEntry, RefName, Store, StoreLock, resolve_store_root};
+use crate::profile::local::{NAME_TAKEN, SECRET, target_id};
+use crate::profile_store::{AddRef, RefEntry, RefName, Store, StoreLock, resolve_store_root};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -50,18 +51,13 @@ fn profile(text: &str) -> Profile {
 }
 
 fn add(w: &World, lock: &StoreLock, name: &str, p: &Profile) -> TestResult<RefName> {
-    let hash = w.store.put(lock, p)?;
-    let mut refs = w.store.read_refs()?;
     let name = RefName::new(name)?;
-    refs.insert(
-        name.clone(),
-        RefEntry {
-            hash,
-            origin: "local".to_owned(),
-            provenance: String::new(),
-        },
-    );
-    w.store.write_refs(lock, &refs)?;
+    let entry = RefEntry {
+        hash: p.hash(),
+        origin: "local".to_owned(),
+        provenance: String::new(),
+    };
+    assert_eq!(w.store.add_ref(lock, name.clone(), p, entry)?, AddRef::New);
     Ok(name)
 }
 
@@ -297,11 +293,7 @@ fn preview_refuses_a_pending_journal() -> TestResult {
     let w = world()?;
     let (lock, one) = applied(&w)?;
     drop(lock);
-    let state = w
-        .store
-        .root()
-        .join("targets")
-        .join(crate::profile::local::target_id(&w.target));
+    let state = w.store.root().join("targets").join(target_id(&w.target));
     std::fs::write(state.join("journal.json"), "{}")?;
     let result = preview(
         &RealFs,
@@ -329,5 +321,30 @@ fn a_baseline_with_a_secret_is_refused_before_any_write() -> TestResult {
     let result = switch(&RealFs, &w.store, &lock, &w.target, &one, Trust::Untrusted);
     assert!(matches!(result, Err(CliError::Content(m)) if m == SECRET));
     assert_eq!((tree(&w.target)?, tree(w.store.root())?), before);
+    Ok(())
+}
+
+#[test]
+fn an_earlier_baseline_of_other_content_is_kept_and_the_switch_refused() -> TestResult {
+    let w = world()?;
+    let lock = w.store.lock()?;
+    let one = add(&w, &lock, "one", &profile("one\n"))?;
+    let earlier = profile("earlier\n");
+    w.store.add_ref(
+        &lock,
+        RefName::new("baseline")?,
+        &earlier,
+        RefEntry {
+            hash: earlier.hash(),
+            origin: "baseline".to_owned(),
+            provenance: target_id(&w.target),
+        },
+    )?;
+    std::fs::create_dir_all(w.target.join("skills/alpha"))?;
+    std::fs::write(w.target.join("skills/alpha/SKILL.md"), "local alpha\n")?;
+    let before = (tree(&w.target)?, w.store.read_refs()?);
+    let result = switch(&RealFs, &w.store, &lock, &w.target, &one, Trust::Untrusted);
+    assert_eq!(conflict(&result), Some(BASELINE));
+    assert_eq!((tree(&w.target)?, w.store.read_refs()?), before);
     Ok(())
 }

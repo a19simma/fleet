@@ -7,6 +7,8 @@
 mod layer;
 mod lock;
 mod root;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -110,6 +112,17 @@ impl RefName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The outcome of [`Store::add_ref`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRef {
+    /// The object was written, read back and the ref recorded.
+    New,
+    /// The name already holds an identical entry; nothing was written.
+    Same,
+    /// The name holds a different entry; nothing was written.
+    NameTaken,
 }
 
 /// One ref: the object it names and where it came from.
@@ -433,6 +446,53 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io(&e)),
         }
+    }
+
+    /// Records `entry` under `name` for `profile`, under the held store lock.
+    ///
+    /// An absent name gets the object written, read back re-hashed, then the ref. A name that
+    /// already holds `entry` is [`AddRef::Same`]; any other entry is [`AddRef::NameTaken`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Tampered`] when `entry.hash` is not the hash of `profile` or the
+    /// readback does not match it, with no ref written, and any read or write error.
+    pub fn add_ref(
+        &self,
+        lock: &StoreLock,
+        name: RefName,
+        profile: &Profile,
+        entry: RefEntry,
+    ) -> Result<AddRef, StoreError> {
+        self.add_ref_with(lock, name, profile, entry, &|hash| self.get(hash))
+    }
+
+    fn add_ref_with(
+        &self,
+        lock: &StoreLock,
+        name: RefName,
+        profile: &Profile,
+        entry: RefEntry,
+        read_back: &dyn Fn(&ProfileHash) -> Result<Profile, StoreError>,
+    ) -> Result<AddRef, StoreError> {
+        let mut refs = self.read_refs()?;
+        if let Some(existing) = refs.get(&name) {
+            return Ok(if *existing == entry {
+                AddRef::Same
+            } else {
+                AddRef::NameTaken
+            });
+        }
+        if profile.hash() != entry.hash {
+            return Err(StoreError::Tampered);
+        }
+        let written = self.put(lock, profile)?;
+        if written != entry.hash || read_back(&written)?.hash() != entry.hash {
+            return Err(StoreError::Tampered);
+        }
+        refs.insert(name, entry);
+        self.write_refs(lock, &refs)?;
+        Ok(AddRef::New)
     }
 
     /// Replaces `refs.json` via a temporary file and rename.
