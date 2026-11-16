@@ -555,3 +555,123 @@ async fn the_cap_admits_the_limit_and_refuses_one_byte_more(pool: PgPool) {
     }
     assert_eq!(rows(&rig).await, (1, 1));
 }
+
+async fn seed_box_versions(rig: &Rig, user_id: i64, box_name: &str, count: i64) {
+    sqlx::query(
+        "INSERT INTO box_layer_versions (user_id, box_name, version, mode, text, hash) \
+         SELECT $1, $2, g, 'append', 'seed ' || g, \
+         encode(sha256(convert_to('seed ' || g, 'UTF8')), 'hex') \
+         FROM generate_series(1, $3) g",
+    )
+    .bind(user_id)
+    .bind(box_name)
+    .bind(count)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn a_box_layer_set_past_a_shrunk_cap_is_refused_and_writes_nothing(pool: PgPool) {
+    use fleet_server::layers::{self, BoxLayerMode as Mode, LayerError};
+    let rig = rig(pool).await;
+    let (alice, _) = user(&rig, "alice", false).await;
+    let b = name(7);
+    box_token(&rig, alice, &b).await;
+    let named = validate_box(&b).unwrap();
+    for text in ["one", "two"] {
+        let set = layers::set_box(&rig.pool, alice, &named, Mode::Append, text, 2)
+            .await
+            .unwrap();
+        assert!(set.created, "{text}");
+    }
+    let before = rows(&rig).await;
+    let err = layers::set_box(&rig.pool, alice, &named, Mode::Append, "three", 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LayerError::TooManyVersions), "{err:?}");
+    assert_eq!(err.to_string(), layers::ERR_BOX_LAYER_VERSIONS);
+    assert_eq!(rows(&rig).await, before);
+    assert_eq!(before.1, 2);
+    let unchanged = layers::set_box(&rig.pool, alice, &named, Mode::Append, "two", 2)
+        .await
+        .unwrap();
+    assert!(!unchanged.created);
+    assert_eq!(rows(&rig).await, before);
+}
+
+#[sqlx::test]
+async fn set_box_layer_past_the_version_cap_is_resource_exhausted(pool: PgPool) {
+    use fleet_server::layers::{ERR_BOX_LAYER_VERSIONS, MAX_BOX_LAYER_VERSIONS};
+    let rig = rig(pool).await;
+    let (alice, token) = user(&rig, "alice", false).await;
+    let b = name(7);
+    box_token(&rig, alice, &b).await;
+    seed_box_versions(&rig, alice, &b, MAX_BOX_LAYER_VERSIONS - 1).await;
+    let path = Rpc::SetBox.path();
+    let request = send(
+        &rig,
+        &path,
+        Some(&token),
+        set_box(&b, BoxLayerMode::Append, "last"),
+    )
+    .await
+    .unwrap();
+    let reply = rig.svc.set_box_layer(request).await.unwrap().into_inner();
+    assert!(reply.created);
+    let before = rows(&rig).await;
+    assert_eq!(before.1, MAX_BOX_LAYER_VERSIONS);
+    let request = send(
+        &rig,
+        &path,
+        Some(&token),
+        set_box(&b, BoxLayerMode::Append, "echo-me-not"),
+    )
+    .await
+    .unwrap();
+    let result = rig.svc.set_box_layer(request).await.map(|_| ());
+    refused(result, Code::ResourceExhausted, ERR_BOX_LAYER_VERSIONS);
+    assert_eq!(rows(&rig).await, before);
+}
+
+#[sqlx::test]
+async fn set_box_takes_the_token_row_for_update(pool: PgPool) {
+    use fleet_server::layers::{self, BoxLayerMode as Mode, MAX_BOX_LAYER_VERSIONS};
+    use std::time::Duration;
+    let rig = rig(pool).await;
+    let (alice, _) = user(&rig, "alice", false).await;
+    let b = name(7);
+    let (token_id, _) = box_token(&rig, alice, &b).await;
+    let named = validate_box(&b).unwrap();
+    let mut share = rig.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM box_tokens WHERE id = $1 FOR SHARE")
+        .bind(token_id)
+        .execute(&mut *share)
+        .await
+        .unwrap();
+    let pool = rig.pool.clone();
+    let mut set = tokio::spawn(async move {
+        layers::set_box(
+            &pool,
+            alice,
+            &named,
+            Mode::Append,
+            "locked",
+            MAX_BOX_LAYER_VERSIONS,
+        )
+        .await
+        .map(|set| set.created)
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut set)
+            .await
+            .is_err()
+    );
+    share.rollback().await.unwrap();
+    let created = tokio::time::timeout(Duration::from_secs(5), set)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created);
+}

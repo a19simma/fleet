@@ -666,23 +666,17 @@ async fn job_layers(
     let box_layer = match (box_version, box_hash, user_id) {
         (None, None, _) => None,
         (Some(version), Some(hash), Some(user_id)) => {
-            let layer = crate::layers::box_version(pool, user_id, box_name, version)
+            let name = box_name
+                .parse::<fleet_core::BoxName>()
+                .map_err(|_| job_layers_not_found())?;
+            let layer = crate::layers::box_version(pool, user_id, &name, version)
                 .await
                 .map_err(|err| job_layers_unavailable(&err))?
                 .ok_or_else(job_layer_pin_mismatch)?;
             if !pinned_text_matches(layer.version, &layer.hash, &layer.text, (version, &hash)) {
                 return Err(job_layer_pin_mismatch());
             }
-            let mode = match layer.mode {
-                crate::layers::BoxLayerMode::Append => fleet_proto::v1::BoxLayerMode::Append,
-                crate::layers::BoxLayerMode::Replace => fleet_proto::v1::BoxLayerMode::Replace,
-            };
-            Some(fleet_proto::v1::BoxLayer {
-                version: layer.version,
-                mode: mode.into(),
-                text: layer.text,
-                hash: layer.hash,
-            })
+            Some(crate::layers::box_reply(layer))
         }
         _ => return Err(job_layer_pin_mismatch()),
     };

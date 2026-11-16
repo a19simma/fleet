@@ -454,3 +454,31 @@ async fn another_admin_post_route_keeps_the_router_body_limit(pool: PgPool) {
     assert_eq!(reply.status, 413);
     h.finish().await;
 }
+
+#[sqlx::test]
+async fn an_unedited_save_of_text_starting_with_a_newline_stores_nothing(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    let text = "\nline one\nline two";
+    layers::set_platform(&h.pool, root.user_id, text)
+        .await
+        .unwrap();
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    assert_eq!(page.status, 200);
+    let start = page.body.find("id=\"platform-layer-edit\"").unwrap();
+    let rest = &page.body[start..];
+    let rest = &rest[rest.find('>').unwrap() + 1..];
+    let raw = &rest[..rest.find("</textarea>").unwrap()];
+    let submitted = raw.strip_prefix('\n').unwrap_or(raw);
+    assert_eq!(submitted, text);
+    let reply = h
+        .send(
+            "POST",
+            Some(&root.cookie),
+            Some(&edit_body(&root.csrf, submitted)),
+        )
+        .await;
+    assert_eq!((reply.status, reply.location.as_str()), (303, PATH));
+    assert_eq!(h.versions().await.len(), 1);
+    h.finish().await;
+}

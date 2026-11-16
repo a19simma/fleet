@@ -2,9 +2,13 @@
 //!
 //! Each layer version has a number above zero and the lowercase hex `sha256` of its text. A new
 //! version takes the next number for its key in one statement; a concurrent insert that loses the
-//! primary key race retries with a fresh number, up to [`MAX_INSERT_ATTEMPTS`] times.
+//! primary key race retries with a fresh number, up to [`MAX_INSERT_ATTEMPTS`] times. One
+//! `(user_id, box_name)` keeps at most [`MAX_BOX_LAYER_VERSIONS`] Box layer versions.
 
 use std::fmt::{self, Write as _};
+use std::str::FromStr;
+
+use fleet_core::BoxName;
 
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -15,6 +19,22 @@ pub use fleet_proto::MAX_LAYER_TEXT_BYTES;
 
 /// Attempts an insert makes before it gives up on a version number race.
 pub const MAX_INSERT_ATTEMPTS: usize = 16;
+
+/// Most Box layer versions one `(user_id, box_name)` keeps. [`set_box`] refuses a new version
+/// past it with [`LayerError::TooManyVersions`].
+pub const MAX_BOX_LAYER_VERSIONS: i64 = 500;
+
+/// Fixed refusal for a Box layer set past [`MAX_BOX_LAYER_VERSIONS`].
+pub const ERR_BOX_LAYER_VERSIONS: &str = "the box layer has too many versions";
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assert above the cast proves the value fits"
+)]
+const LISTED: u16 = {
+    assert!(fleet_proto::MAX_LAYER_VERSIONS_LISTED <= u16::MAX as usize);
+    fleet_proto::MAX_LAYER_VERSIONS_LISTED as u16
+};
 
 const UNIQUE_VIOLATION: &str = "23505";
 
@@ -36,6 +56,13 @@ const LOCK_ADMIN: &str = "SELECT is_admin FROM users WHERE id = $1 FOR SHARE";
 pub(crate) const LOCK_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
     WHERE user_id = $1 AND box_name = $2 AND revoked_at IS NULL AND expires_at > now() \
     LIMIT 1 FOR SHARE";
+
+const LOCK_BOX_TOKEN_FOR_WRITE: &str = "SELECT id FROM box_tokens \
+    WHERE user_id = $1 AND box_name = $2 AND revoked_at IS NULL AND expires_at > now() \
+    LIMIT 1 FOR UPDATE";
+
+const COUNT_BOX: &str =
+    "SELECT count(*) FROM box_layer_versions WHERE user_id = $1 AND box_name = $2";
 
 const INSERT_BOX: &str = "INSERT INTO box_layer_versions (user_id, box_name, version, mode, text, hash) \
     SELECT $1, $2, COALESCE(max(version), 0) + 1, $3, $4, $5 FROM box_layer_versions \
@@ -66,12 +93,49 @@ impl BoxLayerMode {
             Self::Replace => "replace",
         }
     }
+}
 
-    fn parse(stored: &str) -> Result<Self, LayerError> {
-        match stored {
+/// A mode outside `append` and `replace`, as text or as a wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidBoxLayerMode;
+
+impl fmt::Display for InvalidBoxLayerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(fleet_proto::ERR_BOX_LAYER_MODE)
+    }
+}
+
+impl std::error::Error for InvalidBoxLayerMode {}
+
+impl FromStr for BoxLayerMode {
+    type Err = InvalidBoxLayerMode;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
             "append" => Ok(Self::Append),
             "replace" => Ok(Self::Replace),
-            _ => Err(LayerError::Corrupt),
+            _ => Err(InvalidBoxLayerMode),
+        }
+    }
+}
+
+impl TryFrom<i32> for BoxLayerMode {
+    type Error = InvalidBoxLayerMode;
+
+    fn try_from(wire: i32) -> Result<Self, Self::Error> {
+        match fleet_proto::v1::BoxLayerMode::try_from(wire) {
+            Ok(fleet_proto::v1::BoxLayerMode::Append) => Ok(Self::Append),
+            Ok(fleet_proto::v1::BoxLayerMode::Replace) => Ok(Self::Replace),
+            Ok(fleet_proto::v1::BoxLayerMode::Unspecified) | Err(_) => Err(InvalidBoxLayerMode),
+        }
+    }
+}
+
+impl From<BoxLayerMode> for fleet_proto::v1::BoxLayerMode {
+    fn from(mode: BoxLayerMode) -> Self {
+        match mode {
+            BoxLayerMode::Append => Self::Append,
+            BoxLayerMode::Replace => Self::Replace,
         }
     }
 }
@@ -113,6 +177,8 @@ pub enum LayerError {
     NotAdmin,
     /// The user holds no active per-Box token for the Box name. Nothing is stored.
     NotOwner,
+    /// The Box layer already holds the most versions it may keep. Nothing is stored.
+    TooManyVersions,
     /// Postgres or the pool failed, or a CHECK refused the row.
     Database(sqlx::Error),
 }
@@ -125,6 +191,7 @@ impl fmt::Display for LayerError {
             Self::Corrupt => f.write_str("a stored layer row is corrupt"),
             Self::NotAdmin => f.write_str("the acting user is not an admin"),
             Self::NotOwner => f.write_str("the user does not own the box name"),
+            Self::TooManyVersions => f.write_str(ERR_BOX_LAYER_VERSIONS),
             Self::Database(_) => f.write_str("the layer store failed"),
         }
     }
@@ -134,9 +201,12 @@ impl std::error::Error for LayerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(err) => Some(err),
-            Self::TooLarge | Self::Contended | Self::Corrupt | Self::NotAdmin | Self::NotOwner => {
-                None
-            }
+            Self::TooLarge
+            | Self::Contended
+            | Self::Corrupt
+            | Self::NotAdmin
+            | Self::NotOwner
+            | Self::TooManyVersions => None,
         }
     }
 }
@@ -246,7 +316,7 @@ fn box_row(
 ) -> Result<BoxLayerVersion, LayerError> {
     Ok(BoxLayerVersion {
         version,
-        mode: BoxLayerMode::parse(&mode)?,
+        mode: mode.parse().map_err(|_| LayerError::Corrupt)?,
         text,
         hash,
     })
@@ -296,11 +366,11 @@ pub async fn insert_box(
 pub async fn latest_box(
     pool: &PgPool,
     user_id: i64,
-    box_name: &str,
+    box_name: &BoxName,
 ) -> Result<Option<BoxLayerVersion>, LayerError> {
     sqlx::query_as::<_, (i32, String, String, String)>(LATEST_BOX)
         .bind(user_id)
-        .bind(box_name)
+        .bind(box_name.as_str())
         .fetch_optional(pool)
         .await?
         .map(box_row)
@@ -315,12 +385,12 @@ pub async fn latest_box(
 pub async fn box_version(
     pool: &PgPool,
     user_id: i64,
-    box_name: &str,
+    box_name: &BoxName,
     version: i32,
 ) -> Result<Option<BoxLayerVersion>, LayerError> {
     sqlx::query_as::<_, (i32, String, String, String)>(BOX_BY_VERSION)
         .bind(user_id)
-        .bind(box_name)
+        .bind(box_name.as_str())
         .bind(version)
         .fetch_optional(pool)
         .await?
@@ -355,11 +425,10 @@ pub struct Set<T> {
 /// [`LayerError::Database`] when the read fails.
 pub async fn list_platform(
     pool: &PgPool,
-    limit: usize,
+    limit: u16,
 ) -> Result<Vec<PlatformLayerInfo>, LayerError> {
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = sqlx::query_as::<_, (i32, String, String)>(LIST_PLATFORM)
-        .bind(limit)
+        .bind(i64::from(limit))
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -377,19 +446,20 @@ pub async fn list_platform(
 /// # Errors
 ///
 /// [`LayerError::Database`] when the read fails.
-pub async fn owns_box(pool: &PgPool, user_id: i64, box_name: &str) -> Result<bool, LayerError> {
+pub async fn owns_box(pool: &PgPool, user_id: i64, box_name: &BoxName) -> Result<bool, LayerError> {
     let mut conn = pool.acquire().await?;
-    holds_box_token(&mut conn, user_id, box_name).await
+    holds_box_token(&mut conn, LOCK_BOX_TOKEN, user_id, box_name).await
 }
 
 async fn holds_box_token(
     conn: &mut PgConnection,
+    lock: &'static str,
     user_id: i64,
-    box_name: &str,
+    box_name: &BoxName,
 ) -> Result<bool, LayerError> {
-    Ok(sqlx::query_scalar::<_, i64>(LOCK_BOX_TOKEN)
+    Ok(sqlx::query_scalar::<_, i64>(lock)
         .bind(user_id)
-        .bind(box_name)
+        .bind(box_name.as_str())
         .fetch_optional(conn)
         .await?
         .is_some())
@@ -466,33 +536,36 @@ pub async fn set_platform(
     Err(LayerError::Contended)
 }
 
-/// Sets the Box layer of `(user_id, box_name)`.
+/// Sets the Box layer of `(user_id, box_name)`, keeping at most `max_versions` versions.
 ///
-/// One transaction takes `FOR SHARE` on the user's active per-Box token row for `box_name` and
-/// refuses when there is none (ADR-0081). When the newest version holds the same hash and mode,
-/// it is returned and nothing is stored.
+/// One transaction takes `FOR UPDATE` on the user's active per-Box token row for `box_name` and
+/// refuses when there is none (ADR-0081). The lock serialises sets on one Box name, so the
+/// version count read after it holds until the insert. When the newest version holds the same
+/// hash and mode, it is returned and nothing is stored. Callers pass
+/// [`MAX_BOX_LAYER_VERSIONS`]; a test passes a smaller cap.
 ///
 /// # Errors
 ///
-/// [`LayerError::TooLarge`], [`LayerError::NotOwner`], [`LayerError::Contended`],
-/// [`LayerError::Corrupt`] or [`LayerError::Database`].
+/// [`LayerError::TooLarge`], [`LayerError::NotOwner`], [`LayerError::TooManyVersions`],
+/// [`LayerError::Contended`], [`LayerError::Corrupt`] or [`LayerError::Database`].
 pub async fn set_box(
     pool: &PgPool,
     user_id: i64,
-    box_name: &str,
+    box_name: &BoxName,
     mode: BoxLayerMode,
     text: &str,
+    max_versions: i64,
 ) -> Result<Set<BoxLayerVersion>, LayerError> {
     check_size(text)?;
     let hash = layer_hash(text);
     for _ in 0..MAX_INSERT_ATTEMPTS {
         let mut tx = pool.begin().await?;
-        if !holds_box_token(&mut tx, user_id, box_name).await? {
+        if !holds_box_token(&mut tx, LOCK_BOX_TOKEN_FOR_WRITE, user_id, box_name).await? {
             return Err(LayerError::NotOwner);
         }
         let latest = sqlx::query_as::<_, (i32, String, String, String)>(LATEST_BOX)
             .bind(user_id)
-            .bind(box_name)
+            .bind(box_name.as_str())
             .fetch_optional(&mut *tx)
             .await?
             .map(box_row)
@@ -506,9 +579,17 @@ pub async fn set_box(
                 created: false,
             });
         }
+        let stored = sqlx::query_scalar::<_, i64>(COUNT_BOX)
+            .bind(user_id)
+            .bind(box_name.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        if stored >= max_versions {
+            return Err(LayerError::TooManyVersions);
+        }
         let row = sqlx::query_as::<_, (i32, String, String, String)>(INSERT_BOX)
             .bind(user_id)
-            .bind(box_name)
+            .bind(box_name.as_str())
             .bind(mode.as_str())
             .bind(text)
             .bind(&hash)
@@ -535,6 +616,7 @@ fn layer_status(err: &LayerError) -> tonic::Status {
         LayerError::TooLarge => tonic::Status::invalid_argument(fleet_proto::ERR_LAYER_TOO_LARGE),
         LayerError::NotAdmin => tonic::Status::permission_denied(crate::auth::ADMIN_REQUIRED),
         LayerError::NotOwner => tonic::Status::not_found(fleet_proto::ERR_BOX_LAYER_NOT_FOUND),
+        LayerError::TooManyVersions => tonic::Status::resource_exhausted(ERR_BOX_LAYER_VERSIONS),
         LayerError::Contended => tonic::Status::aborted("the layer version is contended"),
         LayerError::Corrupt | LayerError::Database(_) => {
             tracing::error!(error = %err, "layer storage failed");
@@ -551,14 +633,12 @@ fn platform_reply(layer: PlatformLayerVersion) -> fleet_proto::v1::PlatformLayer
     }
 }
 
-fn box_reply(layer: BoxLayerVersion) -> fleet_proto::v1::BoxLayer {
-    let mode = match layer.mode {
-        BoxLayerMode::Append => fleet_proto::v1::BoxLayerMode::Append,
-        BoxLayerMode::Replace => fleet_proto::v1::BoxLayerMode::Replace,
-    };
+/// The wire form of a stored Box layer version.
+#[must_use]
+pub fn box_reply(layer: BoxLayerVersion) -> fleet_proto::v1::BoxLayer {
     fleet_proto::v1::BoxLayer {
         version: layer.version,
-        mode: mode.into(),
+        mode: fleet_proto::v1::BoxLayerMode::from(layer.mode).into(),
         text: layer.text,
         hash: layer.hash,
     }
@@ -568,7 +648,7 @@ fn box_not_found() -> tonic::Status {
     tonic::Status::not_found(fleet_proto::ERR_BOX_LAYER_NOT_FOUND)
 }
 
-fn box_name_of(raw: &str) -> Result<fleet_core::BoxName, tonic::Status> {
+fn box_name_of(raw: &str) -> Result<BoxName, tonic::Status> {
     fleet_proto::validate_box(raw).map_err(|_| box_not_found())
 }
 
@@ -600,7 +680,7 @@ pub async fn get_platform_rpc(
 pub async fn list_platform_rpc(
     pool: &PgPool,
 ) -> Result<fleet_proto::v1::ListPlatformLayerVersionsReply, tonic::Status> {
-    let rows = list_platform(pool, fleet_proto::MAX_LAYER_VERSIONS_LISTED)
+    let rows = list_platform(pool, LISTED)
         .await
         .map_err(|err| layer_status(&err))?;
     Ok(fleet_proto::v1::ListPlatformLayerVersionsReply {
@@ -647,15 +727,15 @@ pub async fn get_box_rpc(
     request: &fleet_proto::v1::GetBoxLayerRequest,
 ) -> Result<fleet_proto::v1::BoxLayer, tonic::Status> {
     let name = box_name_of(&request.r#box)?;
-    if !owns_box(pool, user_id, name.as_str())
+    if !owns_box(pool, user_id, &name)
         .await
         .map_err(|err| layer_status(&err))?
     {
         return Err(box_not_found());
     }
     let found = match request.version {
-        Some(version) => box_version(pool, user_id, name.as_str(), version).await,
-        None => latest_box(pool, user_id, name.as_str()).await,
+        Some(version) => box_version(pool, user_id, &name, version).await,
+        None => latest_box(pool, user_id, &name).await,
     }
     .map_err(|err| layer_status(&err))?;
     found.map(box_reply).ok_or_else(box_not_found)
@@ -666,6 +746,7 @@ pub async fn get_box_rpc(
 /// # Errors
 ///
 /// `NOT_FOUND` as [`get_box_rpc`], `INVALID_ARGUMENT` for an unset mode or text over the cap,
+/// `RESOURCE_EXHAUSTED` with [`ERR_BOX_LAYER_VERSIONS`] past [`MAX_BOX_LAYER_VERSIONS`],
 /// `UNAVAILABLE` when the store fails.
 pub async fn set_box_rpc(
     pool: &PgPool,
@@ -673,18 +754,18 @@ pub async fn set_box_rpc(
     request: &fleet_proto::v1::SetBoxLayerRequest,
 ) -> Result<fleet_proto::v1::SetBoxLayerReply, tonic::Status> {
     let name = box_name_of(&request.r#box)?;
-    let mode = match fleet_proto::v1::BoxLayerMode::try_from(request.mode) {
-        Ok(fleet_proto::v1::BoxLayerMode::Append) => BoxLayerMode::Append,
-        Ok(fleet_proto::v1::BoxLayerMode::Replace) => BoxLayerMode::Replace,
-        Ok(fleet_proto::v1::BoxLayerMode::Unspecified) | Err(_) => {
-            return Err(tonic::Status::invalid_argument(
-                fleet_proto::ERR_BOX_LAYER_MODE,
-            ));
-        }
-    };
-    let set = set_box(pool, user_id, name.as_str(), mode, &request.text)
-        .await
-        .map_err(|err| layer_status(&err))?;
+    let mode = BoxLayerMode::try_from(request.mode)
+        .map_err(|_| tonic::Status::invalid_argument(fleet_proto::ERR_BOX_LAYER_MODE))?;
+    let set = set_box(
+        pool,
+        user_id,
+        &name,
+        mode,
+        &request.text,
+        MAX_BOX_LAYER_VERSIONS,
+    )
+    .await
+    .map_err(|err| layer_status(&err))?;
     Ok(fleet_proto::v1::SetBoxLayerReply {
         layer: Some(box_reply(set.layer)),
         created: set.created,
