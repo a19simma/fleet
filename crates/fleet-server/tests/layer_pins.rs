@@ -8,8 +8,8 @@ use fleet_core::BoxName;
 use fleet_proto::v1::fleet_jobs_server::FleetJobs;
 use fleet_proto::v1::fleet_worker_server::FleetWorker;
 use fleet_proto::v1::{
-    BoxLayerMode as WireMode, ClaimJobRequest, GetJobLayersRequest, SubmitBatchRequest,
-    SubmitJobRequest,
+    BoxLayerMode as WireMode, ClaimJobRequest, GetJobLayersRequest, JobLayerPins, LayerPin,
+    SubmitBatchRequest, SubmitJobRequest,
 };
 use fleet_server::auth::{BoxCaller, Caller};
 use fleet_server::layers::{self, BoxLayerMode};
@@ -703,4 +703,269 @@ async fn submit_then_claim_then_get_job_layers_returns_the_pinned_texts(pool: Pg
             pinned_box.hash
         )
     );
+}
+
+#[sqlx::test]
+async fn a_claimed_job_carries_its_stored_layer_pins(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let id = token(&pool, alice, HOLDER, "alice").await;
+    let pinned_platform = platform(&pool, "platform one").await;
+    let pinned_box = box_layer(&pool, alice, HOLDER, "box one").await;
+    let svc = FleetService::new(store);
+    svc.submit_job(as_user(alice, request("carried", "")))
+        .await
+        .unwrap();
+    let claimed = svc
+        .claim_job(as_box(
+            id,
+            alice,
+            ClaimJobRequest {
+                r#box: HOLDER.to_owned(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .job
+        .unwrap();
+    assert_eq!(
+        claimed.layer_pins,
+        Some(JobLayerPins {
+            platform: Some(LayerPin {
+                version: pinned_platform.version.try_into().unwrap(),
+                hash: pinned_platform.hash,
+            }),
+            platform_off: false,
+            box_layer: Some(LayerPin {
+                version: pinned_box.version.try_into().unwrap(),
+                hash: pinned_box.hash,
+            }),
+        })
+    );
+}
+
+#[sqlx::test]
+async fn a_claimed_job_with_the_platform_layer_off_carries_platform_off(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "quiet", OFF).await;
+    platform(&pool, "platform one").await;
+    store
+        .submit_job_for(Some(alice), &request("quiet", "quiet"))
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claimed.layer_pins,
+        Some(JobLayerPins {
+            platform: None,
+            platform_off: true,
+            box_layer: None,
+        })
+    );
+}
+
+async fn wait_for_lock_wait(pool: &PgPool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND datname = current_database() AND query LIKE '%FROM box_tokens%')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held claim never waited on the token lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn claim_other(store: &Store, owner: i64) -> fleet_proto::v1::Job {
+    store
+        .claim_job_for(&BoxName::new(OTHER).unwrap(), Some(owner))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn flags_for_claim_order(pool: &PgPool, holder_starts_first: bool) -> Vec<(bool, bool)> {
+    let store = store(pool).await;
+    let alice = user(pool, "alice").await;
+    for name in ["one", "two", "three"] {
+        profile(pool, alice, name, ON).await;
+    }
+    token(pool, alice, HOLDER, "alice").await;
+    token(pool, alice, OTHER, "alice other").await;
+    let held = box_layer(pool, alice, HOLDER, "box held").await;
+    box_layer(pool, alice, OTHER, "box other").await;
+    store
+        .submit_batch_for(Some(alice), &boxed_batch("order", &["one", "two", "three"]))
+        .await
+        .unwrap();
+    let mut claimed = Vec::new();
+    if holder_starts_first {
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM box_tokens WHERE box_name = $1 FOR UPDATE")
+            .bind(HOLDER)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let blocked = store.clone();
+        let task = tokio::spawn(async move {
+            blocked
+                .claim_job_for(&holder(), Some(alice))
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        wait_for_lock_wait(pool).await;
+        claimed.push(claim_other(&store, alice).await);
+        gate.commit().await.unwrap();
+        claimed.push(
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    } else {
+        claimed.push(claim_other(&store, alice).await);
+        claimed.push(
+            store
+                .claim_job_for(&holder(), Some(alice))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    claimed.push(claim_other(&store, alice).await);
+    let mut flags = Vec::new();
+    for job in &claimed {
+        let hash = pins(pool, &job.job_id).await.4;
+        flags.push((
+            hash == Some(held.hash.clone()),
+            mismatch(pool, &job.job_id).await,
+        ));
+    }
+    flags
+}
+
+#[sqlx::test]
+async fn batch_mismatch_flags_follow_the_lock_order_when_claims_start_in_order(pool: PgPool) {
+    assert_eq!(
+        flags_for_claim_order(&pool, false).await,
+        vec![(false, false), (true, true), (false, false)]
+    );
+}
+
+#[sqlx::test]
+async fn batch_mismatch_flags_follow_the_lock_order_when_claims_start_out_of_order(pool: PgPool) {
+    assert_eq!(
+        flags_for_claim_order(&pool, true).await,
+        vec![(false, false), (true, true), (false, false)]
+    );
+}
+
+#[sqlx::test]
+async fn the_first_claim_stores_the_batch_reference(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    profile(&pool, alice, "other", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    let first = box_layer(&pool, alice, HOLDER, "box one").await;
+    let reply = store
+        .submit_batch_for(Some(alice), &boxed_batch("ref", &["steady", "other"]))
+        .await
+        .unwrap();
+    let read = || async {
+        sqlx::query_as::<_, (bool, Option<String>)>(
+            "SELECT box_layer_ref_set, box_layer_ref_hash FROM batch WHERE batch_id = $1",
+        )
+        .bind(&reply.batch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(read().await, (false, None));
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    box_layer(&pool, alice, HOLDER, "box two").await;
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read().await, (true, Some(first.hash)));
+}
+
+#[sqlx::test]
+async fn a_box_pin_after_a_first_static_claim_is_a_mismatch(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    profile(&pool, alice, "other", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    box_layer(&pool, alice, HOLDER, "box one").await;
+    let reply = store
+        .submit_batch_for(
+            Some(alice),
+            &boxed_batch("static-first", &["steady", "other"]),
+        )
+        .await
+        .unwrap();
+    store.claim_job_for(&holder(), None).await.unwrap().unwrap();
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!mismatch(&pool, &reply.job_ids[0]).await);
+    assert!(mismatch(&pool, &reply.job_ids[1]).await);
+}
+
+#[sqlx::test]
+async fn a_claim_with_a_malformed_stored_pin_is_refused_and_rolled_back(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    platform(&pool, "platform one").await;
+    let submitted = store
+        .submit_job_for(Some(alice), &request("malformed", ""))
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT jobs_platform_layer_hash_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE jobs SET platform_layer_hash = upper(platform_layer_hash) WHERE job_id = $1",
+    )
+    .bind(&submitted.job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = store.claim_job_for(&holder(), Some(alice)).await;
+    assert!(matches!(
+        refused,
+        Err(fleet_server::store::StoreError::OutOfRange("job layer pin"))
+    ));
+    let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = $1")
+        .bind(&submitted.job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "QUEUED");
 }

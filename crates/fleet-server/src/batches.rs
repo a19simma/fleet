@@ -356,8 +356,8 @@ async fn replay_pins_equal(
 /// # Errors
 ///
 /// [`StoreError::InvalidBatch`], [`StoreError::InvalidProfile`] or [`StoreError::InvalidJob`] for
-/// a bad request, [`StoreError::KeyConflict`] when the key exists with other parameters, owner, agent
-/// profile list or Environment, every error of `pin_profiles` including
+/// a bad request, [`StoreError::KeyConflict`] when the key exists with other parameters, owner,
+/// agent, profile list or Environment, every error of `pin_profiles` including
 /// [`StoreError::ToolsNotGranted`], the Environment refusals of single submit, and a database
 /// error.
 pub(crate) async fn submit(

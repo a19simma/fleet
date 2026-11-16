@@ -33,7 +33,7 @@ const LIST_PLATFORM: &str = "SELECT version, hash, created_at::text FROM platfor
 
 const LOCK_ADMIN: &str = "SELECT is_admin FROM users WHERE id = $1 FOR SHARE";
 
-const LOCK_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
+pub(crate) const LOCK_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
     WHERE user_id = $1 AND box_name = $2 AND revoked_at IS NULL AND expires_at > now() \
     LIMIT 1 FOR SHARE";
 
