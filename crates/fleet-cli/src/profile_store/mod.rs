@@ -1,8 +1,10 @@
 //! Local Profile store: content-addressed objects, named refs and a single-writer lock.
 //!
 //! Layout under the root: `lock`, `objects/<hash>.json` (canonical Profile bytes, read-only,
-//! re-hashed on every read) and `refs.json` (name to hash, origin and provenance).
+//! re-hashed on every read) and `refs.json` (name to hash, origin and provenance). Layer
+//! objects and `layer-refs.json` live apart, in [`layer`].
 
+mod layer;
 mod lock;
 mod root;
 
@@ -17,6 +19,7 @@ use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use layer::{LayerDigest, LayerKind, LayerRefEntry, LayerRefs};
 pub use lock::StoreLock;
 pub use root::{STORE_VAR, StoreRoot, resolve_store_root};
 
@@ -211,13 +214,13 @@ pub struct Store {
     root: PathBuf,
 }
 
-fn read_capped(file: std::fs::File) -> Result<Vec<u8>, StoreError> {
-    let cap = u64::try_from(MAX_PROFILE_JSON_BYTES).map_err(|_| StoreError::TooLarge)?;
+fn read_capped(file: std::fs::File, max: usize) -> Result<Vec<u8>, StoreError> {
+    let cap = u64::try_from(max).map_err(|_| StoreError::TooLarge)?;
     let mut bytes = Vec::new();
     file.take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io(&e))?;
-    if bytes.len() > MAX_PROFILE_JSON_BYTES {
+    if bytes.len() > max {
         return Err(StoreError::TooLarge);
     }
     Ok(bytes)
@@ -334,7 +337,7 @@ impl Store {
         if !file.metadata().map_err(|e| io(&e))?.is_file() {
             return Err(StoreError::NotRegularFile);
         }
-        let bytes = read_capped(file)?;
+        let bytes = read_capped(file, MAX_PROFILE_JSON_BYTES)?;
         let profile = Profile::from_stored_json(&bytes).map_err(|_| StoreError::Tampered)?;
         if profile.canonical_json() != bytes || profile.hash() != *hash {
             return Err(StoreError::Tampered);
@@ -356,7 +359,7 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Refs::default()),
             Err(_) => return Err(StoreError::InvalidRefs),
         };
-        let bytes = read_capped(file)?;
+        let bytes = read_capped(file, MAX_PROFILE_JSON_BYTES)?;
         let refs: Refs = serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRefs)?;
         for (_, entry) in refs.iter() {
             match std::fs::symlink_metadata(self.object_path(&entry.hash)) {

@@ -813,6 +813,13 @@ pub mod local {
         Ok((opened, refs))
     }
 
+    /// Resolves and opens the store without reading `refs.json`.
+    pub(crate) fn open_store(store: Option<&Path>, env: &LocalEnv) -> Result<Store, CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        Store::open(&root).map_err(store_error)
+    }
+
     /// Parses a ref name, refusing an invalid one as a usage error.
     pub(crate) fn parse_ref(raw: &str) -> Result<RefName, CliError> {
         ref_name(raw)

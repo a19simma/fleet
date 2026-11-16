@@ -8,6 +8,7 @@ pub mod credential;
 pub mod edit;
 pub mod env;
 pub mod host;
+pub mod layer;
 pub mod list;
 pub mod logs;
 pub mod patch;
@@ -39,6 +40,7 @@ use fleet_proto::v1::fleet_edit_client::FleetEditClient;
 use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
 use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
+use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::fleet_query_client::FleetQueryClient;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -212,6 +214,12 @@ pub enum Command {
         /// The profile action.
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Show and pull the Platform layer and your Box layers.
+    Layer {
+        /// The layer action.
+        #[command(subcommand)]
+        action: layer::LayerAction,
     },
     /// Store, list, delete and verify credentials. Secrets are read from stdin.
     Credential {
@@ -754,6 +762,7 @@ struct Session {
     retro: retro::RetroClient,
     edit: edit::EditClient,
     environments: env::EnvironmentsClient,
+    layers: layer::LayersClient,
     scrub: Scrub,
 }
 
@@ -940,6 +949,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(MAX_DECODE_BYTES),
         edit: FleetEditClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
+        layers: FleetLayersClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })
@@ -1273,6 +1284,31 @@ async fn run_pull(
     let prepared = profile_sync::pull::prepare(args, local)?;
     let session = session(env, timeouts).await?;
     profile_sync::pull::pull(session.profiles, &server, prepared, args.dry_run, out).await
+}
+
+async fn run_layer(
+    action: layer::LayerAction,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match action {
+        layer::LayerAction::Show(args) => {
+            let request = layer::request(&args.which)?;
+            let mut session = session(env, timeouts).await?;
+            layer::show(&mut session.layers, &session.scrub, &request, out).await
+        }
+        layer::LayerAction::Pull(args) => {
+            let prepared = layer::prepare(&args, local)?;
+            let server = env
+                .as_ref()
+                .map(|r| r.config.server.clone())
+                .unwrap_or_default();
+            let mut session = session(env, timeouts).await?;
+            layer::pull(&mut session.layers, &server, prepared, out).await
+        }
+    }
 }
 
 async fn run_profile(
@@ -1621,6 +1657,7 @@ async fn dispatch(
         Command::Profile { action } => {
             Box::pin(run_profile(action, env, local, timeouts, stdin, out)).await?;
         }
+        Command::Layer { action } => run_layer(action, env, local, timeouts, out).await?,
         Command::Credential { action } => run_credential(action, env, timeouts, stdin, out).await?,
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
