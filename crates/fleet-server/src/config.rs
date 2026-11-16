@@ -9,6 +9,7 @@ use std::time::Duration;
 use fleet_core::credential::{BotIdentity, BotIdentityError};
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES};
+use url::Url;
 
 use crate::cred::app_jwt::{AppKey, AppKeyError};
 use crate::cred::app_policy::{AppPolicy, PolicyError as AppPolicyError};
@@ -50,6 +51,11 @@ impl std::error::Error for ConfigError {}
 use crate::web::MAX_TRUSTED_HOPS;
 
 mod web_origins;
+
+/// Why start was refused when `FLEET_WEB_RP_ID` is not the host of `FLEET_WEB_ORIGIN` while
+/// `FLEET_WEB_EXTRA_ORIGINS` is set.
+pub const RP_ID_NOT_ORIGIN_HOST: &str =
+    "must equal the host of FLEET_WEB_ORIGIN when FLEET_WEB_EXTRA_ORIGINS is set";
 
 pub use web_origins::{
     EXTRA_ORIGINS_VAR, ExtraOrigins, ExtraOriginsError, MAX_EXTRA_ORIGIN_LEN,
@@ -582,6 +588,8 @@ pub struct Config {
     /// `https://fleet.example.com`). `None` when unset or empty, which turns web login off.
     pub web_origin: Option<String>,
     /// `WebAuthn` relying party id, from `FLEET_WEB_RP_ID`. `None` means the host of the origin.
+    /// With a non-empty [`Self::web_extra_origins`] a set value must equal that host exactly, or
+    /// start is refused with [`RP_ID_NOT_ORIGIN_HOST`].
     pub web_rp_id: Option<String>,
     /// Further origins a passkey ceremony may come from, from `FLEET_WEB_EXTRA_ORIGINS`: a
     /// comma-separated list of canonical `https` origins, checked once here by
@@ -930,6 +938,31 @@ fn ci_retries(lookup: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigErr
     })
 }
 
+/// Refuses a set `FLEET_WEB_RP_ID` that differs from the host of `FLEET_WEB_ORIGIN` while extra
+/// origins are listed. Browsers fetch the related origins from `https://<rp id>/.well-known/webauthn`,
+/// and the server answers that path only on the primary origin. The comparison is exact against
+/// the host as [`Url`] serializes it, so an upper-case or trailing-dot variant is refused.
+fn rp_id_serves_extra_origins(
+    extras: &ExtraOrigins,
+    origin: Option<&str>,
+    rp_id: Option<&str>,
+) -> Result<(), ConfigError> {
+    let Some(rp_id) = rp_id else {
+        return Ok(());
+    };
+    if extras.is_empty() {
+        return Ok(());
+    }
+    let host = origin.and_then(|o| Url::parse(o).ok()?.host_str().map(str::to_owned));
+    if host.as_deref() == Some(rp_id) {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid {
+        var: "FLEET_WEB_RP_ID",
+        reason: RP_ID_NOT_ORIGIN_HOST.to_owned(),
+    })
+}
+
 fn retention(lookup: &impl Fn(&str) -> Option<String>) -> Result<Policy, ConfigError> {
     let events = whole(
         lookup,
@@ -1039,6 +1072,12 @@ impl Config {
             var: EXTRA_ORIGINS_VAR,
             reason: err.to_string(),
         })?;
+        let web_rp_id = lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty());
+        rp_id_serves_extra_origins(
+            &web_extra_origins,
+            web_origin.as_deref(),
+            web_rp_id.as_deref(),
+        )?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1063,7 +1102,7 @@ impl Config {
             update_poll,
             web_origin,
             web_extra_origins,
-            web_rp_id: lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty()),
+            web_rp_id,
             bootstrap_password: lookup("FLEET_BOOTSTRAP_PASSWORD")
                 .filter(|v| !v.is_empty())
                 .map(Secret::new),
@@ -1692,6 +1731,65 @@ mod tests {
         let mut vars = base();
         vars.extend_from_slice(extra);
         Config::from_lookup(lookup(&vars))
+    }
+
+    const PRIMARY: &str = "https://fleet.example.com";
+    const EXTRA: &str = "https://poc.example.org";
+
+    fn with_rp_id(
+        extras: Option<&'static str>,
+        rp_id: Option<&'static str>,
+    ) -> Result<Config, ConfigError> {
+        let mut vars = vec![("FLEET_WEB_ORIGIN", PRIMARY)];
+        vars.extend(extras.map(|e| ("FLEET_WEB_EXTRA_ORIGINS", e)));
+        vars.extend(rp_id.map(|r| ("FLEET_WEB_RP_ID", r)));
+        with(&vars)
+    }
+
+    fn assert_rp_id_refused(result: Result<Config, ConfigError>) {
+        assert_eq!(
+            result.err(),
+            Some(ConfigError::Invalid {
+                var: "FLEET_WEB_RP_ID",
+                reason: RP_ID_NOT_ORIGIN_HOST.to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn extra_origins_with_rp_id_unset_start() {
+        assert!(with_rp_id(Some(EXTRA), None).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_rp_id_equal_to_the_primary_host_start() {
+        assert!(with_rp_id(Some(EXTRA), Some("fleet.example.com")).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_a_parent_domain_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("example.com")));
+    }
+
+    #[test]
+    fn extra_origins_with_an_unrelated_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("other.example.net")));
+    }
+
+    #[test]
+    fn a_differing_rp_id_without_extra_origins_starts() {
+        assert!(with_rp_id(None, Some("example.com")).is_ok());
+        assert!(with_rp_id(Some(""), Some("example.com")).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_an_upper_case_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("FLEET.example.com")));
+    }
+
+    #[test]
+    fn extra_origins_with_a_trailing_dot_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("fleet.example.com.")));
     }
 
     const BOT_NAME: &str = "fleet-bot[bot]";
