@@ -6,9 +6,10 @@
 //! writes `settings.json`, the Applied manifest and the active pointer, marks the journal
 //! committed and deletes the aside and stage directories. [`recover`] rolls a staged journal
 //! back and a committed one forward. [`DriftMode`] says whether Drift refuses the switch, is
-//! captured into a new Local ref first, or is discarded. Every path the engine moves or deletes in the Target comes
-//! from the plan or the journal through [`LocalPath`]. Drift and the Baseline are checked and
-//! captured before the journal.
+//! captured into a new Local ref, or is discarded. Every path the engine moves or deletes in
+//! the Target comes from the plan or the journal through [`LocalPath`]. Drift and the Baseline
+//! are captured before the journal, which lists their refs. The switch adds those refs at its
+//! commit point and a rollback drops them, so a failed switch leaves no ref behind.
 
 mod baseline;
 mod drift;
@@ -37,14 +38,14 @@ use sha2::{Digest, Sha256};
 
 pub use fs::{Entry, Fs, RealFs};
 pub use record::Manifest;
-use record::{Journal, Phase, Txn, Unit, active_json, parse_strict};
+use record::{Journal, JournalRef, Phase, Txn, Unit, active_json, parse_strict};
 
 use crate::CliError;
 use crate::profile::local::{
     CAP, HOSTILE_PATH, MANAGED_BLOCK, NAME_TAKEN, SETTINGS, SYMLINK, UNKNOWN_REF, capture_refusal,
     scan_secrets, target_id,
 };
-use crate::profile_store::{AddRef, RefEntry, RefName, Store, StoreLock};
+use crate::profile_store::{AddRef, RefEntry, RefName, Refs, Store, StoreLock};
 
 /// Exit 4: the journal is malformed or names a path the guard refuses; it is kept.
 pub const JOURNAL_INVALID: &str =
@@ -89,6 +90,16 @@ pub struct Applied {
     pub hash: ProfileHash,
     /// `allow` rules held back for lack of `--trust`.
     pub withheld_allow: Vec<String>,
+    /// The hash stored under the [`DriftMode::Capture`] name, when there was Drift to capture.
+    pub captured: Option<ProfileHash>,
+}
+
+/// A ref the switch journals and adds at its commit point.
+struct Pending {
+    name: RefName,
+    entry: RefEntry,
+    profile: Profile,
+    taken: &'static str,
 }
 
 /// What a switch does when the Target has Drift.
@@ -467,13 +478,13 @@ fn prepare(
         return Err(CliError::Conflict(DRIFT));
     }
     let captured = match mode {
-        DriftMode::Capture(new) => {
+        DriftMode::Capture(new) if !drift.is_empty() => {
             if refs.get(new).is_some() {
                 return Err(CliError::Conflict(NAME_TAKEN));
             }
             Some(capture_drift(&snapshot)?)
         }
-        DriftMode::Refuse | DriftMode::Discard => None,
+        DriftMode::Capture(_) | DriftMode::Refuse | DriftMode::Discard => None,
     };
     let composed = options
         .layers
@@ -503,24 +514,52 @@ fn prepare(
     })
 }
 
-fn store_capture(
-    store: &Store,
-    lock: &StoreLock,
-    name: &RefName,
-    profile: &Profile,
-) -> Result<(), CliError> {
-    let entry = RefEntry {
-        hash: profile.hash(),
-        origin: CAPTURE_ORIGIN.to_owned(),
-        provenance: CAPTURE_PROVENANCE.to_owned(),
-    };
+fn drift_ref(name: &RefName, profile: Profile) -> Pending {
+    Pending {
+        name: name.clone(),
+        entry: RefEntry {
+            hash: profile.hash(),
+            origin: CAPTURE_ORIGIN.to_owned(),
+            provenance: CAPTURE_PROVENANCE.to_owned(),
+        },
+        profile,
+        taken: NAME_TAKEN,
+    }
+}
+
+fn commit_ref(store: &Store, lock: &StoreLock, pending: &Pending) -> Result<(), CliError> {
     match store
-        .add_ref(lock, name.clone(), profile, entry)
+        .add_ref(
+            lock,
+            pending.name.clone(),
+            &pending.profile,
+            pending.entry.clone(),
+        )
         .map_err(CliError::from)?
     {
-        AddRef::New => Ok(()),
-        AddRef::Same | AddRef::NameTaken => Err(CliError::Conflict(NAME_TAKEN)),
+        AddRef::New | AddRef::Same => Ok(()),
+        AddRef::NameTaken => Err(CliError::Conflict(pending.taken)),
     }
+}
+
+fn drop_refs(store: &Store, lock: &StoreLock, written: &[JournalRef]) -> Result<(), CliError> {
+    if written.is_empty() {
+        return Ok(());
+    }
+    let refs = store.read_refs().map_err(CliError::from)?;
+    let mut kept = Refs::default();
+    let mut dropped = false;
+    for (name, entry) in refs.iter() {
+        if written.iter().any(|w| w.name == *name && w.entry == *entry) {
+            dropped = true;
+        } else {
+            kept.insert(name.clone(), entry.clone());
+        }
+    }
+    if dropped {
+        store.write_refs(lock, &kept).map_err(CliError::from)?;
+    }
+    Ok(())
 }
 
 /// Plans the switch of `target` to `name` with the checks of [`switch_with`] and writes
@@ -593,11 +632,12 @@ pub fn switch(
 /// Applies the Local ref `name` to `target`, finishing an interrupted switch first.
 ///
 /// `target` is the canonical Target path. Drift against the Applied manifest is handled as
-/// `mode` says: refused, captured under a new Local ref first, or overwritten. With
-/// [`DriftMode::Capture`] the capture runs the secret scan, and the new ref is stored under the
-/// same lock before the journal is written. The switch refuses an unowned file with other bytes. Before the first switch on a Target it
-/// captures the Baseline, which holds every unowned unit the switch adopts or overwrites; an
-/// unowned skill directory with other content is then overwritten. On a failure the
+/// `mode` says: refused, captured under a new Local ref, or overwritten. [`DriftMode::Capture`]
+/// captures only when there is Drift, and runs the secret scan. The switch refuses an unowned
+/// file with other bytes. Before the first switch on a Target it captures the Baseline, which
+/// holds every unowned unit the switch adopts or overwrites; an unowned skill directory with
+/// other content is then overwritten. The journal lists the capture and Baseline refs, the
+/// switch adds them just before its commit point, and a rollback drops them. On a failure the
 /// engine rolls the switch back before it returns; when that fails too, the journal stays and
 /// [`recover`] finishes the job. Once the switch commits it reports success, and a cleanup
 /// that fails after that point is left to [`recover`].
@@ -626,7 +666,8 @@ pub fn switch_with(
 
 /// [`switch_with`] with layers composed into `CLAUDE.md`.
 ///
-/// When `options.layers` is set, `CLAUDE.md` holds the text composed by [`fleet_core::compose`] in the order Platform, Profile, Box, then one
+/// When `options.layers` is set, `CLAUDE.md` holds the text composed by
+/// [`fleet_core::compose`] in the order Platform, Profile, Box, then one
 /// `@fleet-ctx/<path>` line per context file, all inside the managed block. The Platform layer
 /// is skipped when the Profile turns it off, and a Box layer in replace mode takes the place of
 /// the Profile text. Ownership matches [`switch_with`]: with Profile `CLAUDE.md` text the file
@@ -658,14 +699,26 @@ pub fn switch_layered(
         captured,
         ..
     } = prepare(fs, store, &paths, name, trust, options)?;
-    if let (DriftMode::Capture(new), Some(profile)) = (mode, &captured) {
-        store_capture(store, lock, new, profile)?;
+    let mut pending = Vec::new();
+    if let (DriftMode::Capture(new), Some(profile)) = (mode, captured) {
+        pending.push(drift_ref(new, profile));
     }
-    if previous.is_none() {
-        baseline::capture(store, lock, target, &plan, &snapshot)?;
+    let captured = pending.first().map(|p| p.entry.hash);
+    if previous.is_none()
+        && let Some(base) = baseline::capture(store, target, &plan, &snapshot)?
+    {
+        pending.push(base);
     }
     let journal = Journal {
         txn: new_txn()?,
+        target: Some(target.to_path_buf()),
+        refs: pending
+            .iter()
+            .map(|p| JournalRef {
+                name: p.name.clone(),
+                entry: p.entry.clone(),
+            })
+            .collect(),
         name: name.clone(),
         from: previous.map(|m| m.hash),
         to: hash,
@@ -678,13 +731,14 @@ pub fn switch_layered(
         manifest_old: fs.entry(&paths.manifest())? != Entry::Absent,
         active_old: fs.entry(&paths.active())? != Entry::Absent,
     };
-    let result = run(fs, &paths, &plan, journal);
+    let result = run(fs, store, lock, &paths, &plan, journal, &pending);
     if result.is_err() {
-        let _ = finish(fs, &paths);
+        let _ = finish(fs, store, lock, &paths);
     }
     result.map(|()| Applied {
         hash,
         withheld_allow: plan.withheld_allow,
+        captured,
     })
 }
 
@@ -709,9 +763,12 @@ fn copy_aside(fs: &impl Fs, from: &Path, to: &Path) -> Result<(), CliError> {
 
 fn run(
     fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
     paths: &Paths,
     plan: &projection::Plan,
     mut journal: Journal,
+    pending: &[Pending],
 ) -> Result<(), CliError> {
     let txn = journal.txn.clone();
     fs.create_dir_all(&paths.state)?;
@@ -775,6 +832,9 @@ fn run(
         &paths.active(),
         &active_json(&journal.name, &journal.to),
     )?;
+    for each in pending {
+        commit_ref(store, lock, each)?;
+    }
 
     journal.phase = Phase::Committed;
     write_atomic(fs, &paths.journal(), &journal.to_json())?;
@@ -827,7 +887,13 @@ fn restore_record(fs: &impl Fs, live: &Path, copy: &Path, old: bool) -> Result<(
     Ok(())
 }
 
-fn roll_back(fs: &impl Fs, paths: &Paths, journal: &Journal) -> Result<(), CliError> {
+fn roll_back(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    paths: &Paths,
+    journal: &Journal,
+) -> Result<(), CliError> {
     let txn = &journal.txn;
     let kept = paths.target_aside(txn).join(UNITS_DIR);
     let discard = paths.target_aside(txn).join(DISCARD_DIR);
@@ -870,33 +936,55 @@ fn roll_back(fs: &impl Fs, paths: &Paths, journal: &Journal) -> Result<(), CliEr
         &paths.active(),
         &aside.join(ACTIVE_FILE),
         journal.active_old,
-    )
+    )?;
+    drop_refs(store, lock, &journal.refs)
 }
 
-fn finish(fs: &impl Fs, paths: &Paths) -> Result<Recovered, CliError> {
-    for record in [paths.journal(), paths.manifest(), paths.active()] {
-        remove_file_if_present(fs, &tmp_of(&record))?;
-    }
-    let path = paths.journal();
-    let bytes = match fs.entry(&path)? {
-        Entry::Absent => return Ok(Recovered::Nothing),
-        Entry::File => read_file(fs, &path, MAX_PROFILE_JSON_BYTES)
+fn read_journal(fs: &impl Fs, path: &Path) -> Result<Option<Journal>, CliError> {
+    let bytes = match fs.entry(path)? {
+        Entry::Absent => return Ok(None),
+        Entry::File => read_file(fs, path, MAX_PROFILE_JSON_BYTES)
             .map_err(|_| CliError::Conflict(JOURNAL_INVALID))?,
         _ => return Err(CliError::Conflict(JOURNAL_INVALID)),
     };
-    let journal = Journal::parse(&bytes).ok_or(CliError::Conflict(JOURNAL_INVALID))?;
-    let done = match journal.phase {
-        Phase::Committed => Recovered::RolledForward,
-        Phase::Staged => {
-            roll_back(fs, paths, &journal)?;
-            Recovered::RolledBack
-        }
+    Journal::parse(&bytes)
+        .map(Some)
+        .ok_or(CliError::Conflict(JOURNAL_INVALID))
+}
+
+const fn outcome(journal: Option<&Journal>) -> Recovered {
+    match journal {
+        None => Recovered::Nothing,
+        Some(Journal {
+            phase: Phase::Committed,
+            ..
+        }) => Recovered::RolledForward,
+        Some(_) => Recovered::RolledBack,
+    }
+}
+
+fn finish(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    paths: &Paths,
+) -> Result<Recovered, CliError> {
+    for record in [paths.journal(), paths.manifest(), paths.active()] {
+        remove_file_if_present(fs, &tmp_of(&record))?;
+    }
+    let Some(journal) = read_journal(fs, &paths.journal())? else {
+        return Ok(Recovered::Nothing);
     };
+    let done = outcome(Some(&journal));
+    if journal.phase == Phase::Staged {
+        roll_back(fs, store, lock, paths, &journal)?;
+    }
     cleanup(fs, paths, &journal.txn)?;
     Ok(done)
 }
 
-/// Finishes or rolls back an interrupted switch on `target` from its journal.
+/// Finishes or rolls back an interrupted switch on `target` from its journal. A rollback
+/// drops the capture and Baseline refs the journal lists when they still hold its entries.
 ///
 /// # Errors
 ///
@@ -905,8 +993,55 @@ fn finish(fs: &impl Fs, paths: &Paths) -> Result<Recovered, CliError> {
 pub fn recover(
     fs: &impl Fs,
     store: &Store,
-    _lock: &StoreLock,
+    lock: &StoreLock,
     target: &Path,
 ) -> Result<Recovered, CliError> {
-    finish(fs, &Paths::new(store, target))
+    finish(fs, store, lock, &Paths::new(store, target))
+}
+
+/// What [`recover`] would do on `target`, writing nothing.
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] with [`JOURNAL_INVALID`] for a malformed journal.
+pub fn pending(fs: &impl Fs, store: &Store, target: &Path) -> Result<Recovered, CliError> {
+    let journal = read_journal(fs, &Paths::new(store, target).journal())?;
+    Ok(outcome(journal.as_ref()))
+}
+
+/// Runs [`recover`] on every Target under the store whose journal names its Target path.
+///
+/// A journal without a Target path, written before the path was recorded, is left to
+/// `fleet profile recover --target`. Returns how many journals were finished.
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] with [`JOURNAL_INVALID`] for a malformed journal or one whose
+/// Target path does not match its state directory, [`CliError::Content`] with `CAP` past the
+/// walk cap of Targets, and the errors of [`recover`].
+pub fn recover_all(fs: &impl Fs, store: &Store, lock: &StoreLock) -> Result<usize, CliError> {
+    let dir = store.root().join(TARGETS_DIR);
+    if fs.entry(&dir)? != Entry::Dir {
+        return Ok(0);
+    }
+    let ids = fs.list(&dir, MAX_WALK_ENTRIES)?;
+    if ids.len() > MAX_WALK_ENTRIES {
+        return Err(CliError::Content(CAP));
+    }
+    let mut done = 0;
+    for id in ids {
+        let Some(journal) = read_journal(fs, &dir.join(&id).join(JOURNAL_FILE))? else {
+            continue;
+        };
+        let Some(target) = journal.target else {
+            continue;
+        };
+        if !target.is_absolute() || target_id(&target) != id {
+            return Err(CliError::Conflict(JOURNAL_INVALID));
+        }
+        if recover(fs, store, lock, &target)? != Recovered::Nothing {
+            done += 1;
+        }
+    }
+    Ok(done)
 }

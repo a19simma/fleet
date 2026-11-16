@@ -442,11 +442,11 @@ The commands below are built in the `fleet` CLI. ADRs 0075 to 0081 hold the desi
 | Command | What it does |
 |---|---|
 | `fleet profile capture <name>` | Capture `~/.claude`, or `--target`, into a new local profile. `--dry-run` prints dropped items and the hash only |
-| `fleet profile local`, `diff`, `rm` | List, compare and remove local profiles. `rm` needs `--force` for the active profile or a Baseline |
-| `fleet profile use <name>` | Apply a local profile by a journaled switch. Refuses on Drift unless `--capture-drift <name>` or `--discard-drift`; another origin or allow rules need `--trust`. `--with-layer [<box>]` composes the pulled Platform layer, and the pulled Box layer when named, into `CLAUDE.md`; off by default |
+| `fleet profile local`, `diff`, `rm` | List, compare and remove local profiles. `rm` needs `--force` for the active profile or a Baseline; `rm --dry-run` changes nothing |
+| `fleet profile use <name>` | Apply a local profile by a journaled switch. Refuses on Drift unless `--capture-drift <name>`, which captures only when there is Drift, or `--discard-drift`; another origin or allow rules need `--trust`. `--with-layer [<box>]` composes the pulled Platform layer, and the pulled Box layer when named, into `CLAUDE.md`; off by default |
 | `fleet profile current` | Print the active local profile, its hash, origin, provenance and drifted paths |
 | `fleet profile restore` | Apply the Baseline captured before the first `use` |
-| `fleet profile recover` | Finish or roll back an interrupted switch |
+| `fleet profile recover` | Finish or roll back an interrupted switch. `capture`, `rm`, `gc` and `use` run it first. `--dry-run` prints what it would do |
 | `fleet profile push <name>`, `push --all` | Upload a local profile. `--all` skips Baselines and refs with pull or Batch provenance. `--as` names the server profile |
 | `fleet profile pull <name>[@<version>]`, `pull --all`, `pull --from-batch <batch>` | Download, verify and store a server version under a local name. `--from-batch` needs `--job` or `--profile`. Applies nothing |
 | `fleet profile gc` | Delete store objects no ref, active pointer or journal names |

@@ -1073,7 +1073,10 @@ mod local_verbs {
         put(
             state,
             "journal.json",
-            format!(r#"{{"from":null,"to":"{journal}"}}"#).as_bytes(),
+            format!(
+                r#"{{"txn":"0a","name":"a","from":null,"to":"{journal}","phase":"staged","units":[],"settings_old":null,"manifest_old":false,"active_old":false}}"#
+            )
+            .as_bytes(),
         );
         put(
             state,
@@ -1995,6 +1998,115 @@ mod local_verbs {
             }
         }
         None
+    }
+
+    async fn half_switched() -> Option<(tempfile::TempDir, PathBuf)> {
+        for crash_at in 0..MAX_CRASH_STEPS {
+            let home = tempfile::tempdir().unwrap();
+            let dir = applied_one(home.path()).await;
+            let target = std::fs::canonicalize(&dir).unwrap();
+            let opened = store(home.path());
+            let lock = opened.lock().unwrap();
+            let fs = CrashFs {
+                real: RealFs,
+                calls: std::cell::Cell::new(0),
+                crash_at,
+            };
+            let two = RefName::new("two").unwrap();
+            let result = switch(&fs, &opened, &lock, &target, &two, Trust::Untrusted);
+            let staged = std::fs::read_to_string(journal_of(home.path(), &dir))
+                .is_ok_and(|text| text.contains("staged"));
+            let moved = std::fs::read_to_string(dir.join("CLAUDE.md")).ok() != Some("one\n".into());
+            if result.is_err() && staged && moved {
+                drop(lock);
+                return Some((home, dir));
+            }
+        }
+        None
+    }
+
+    fn journal_of(home: &Path, dir: &Path) -> PathBuf {
+        let target = std::fs::canonicalize(dir).unwrap();
+        active_path(root(home).path(), &target).with_file_name("journal.json")
+    }
+
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.push((path.clone(), Vec::new()));
+                    stack.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn capture_recovers_a_half_switched_target_first() {
+        let (home, dir) = half_switched().await.unwrap();
+        let (result, _) = fleet(
+            home.path(),
+            &["profile", "capture", "kept", "--target", arg(&dir)],
+        )
+        .await;
+        result.unwrap();
+        assert!(!journal_of(home.path(), &dir).exists());
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+        assert_eq!(
+            stored(home.path(), "kept").claude_md.as_deref(),
+            Some("one\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn rm_recovers_a_half_switched_target_first() {
+        let (home, dir) = half_switched().await.unwrap();
+        let (result, out) = fleet(home.path(), &["profile", "rm", "two"]).await;
+        result.unwrap();
+        assert_eq!(out, "removed two\n");
+        assert!(!journal_of(home.path(), &dir).exists());
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+    }
+
+    #[tokio::test]
+    async fn gc_recovers_a_half_switched_target_first() {
+        let (home, dir) = half_switched().await.unwrap();
+        let (result, _) = fleet(home.path(), &["profile", "gc"]).await;
+        result.unwrap();
+        assert!(!journal_of(home.path(), &dir).exists());
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+    }
+
+    #[tokio::test]
+    async fn rm_dry_run_leaves_the_store_unchanged() {
+        let (home, dir) = half_switched().await.unwrap();
+        let before = (snapshot(&dir), snapshot(root(home.path()).path()));
+        let (result, out) = fleet(home.path(), &["profile", "rm", "two", "--dry-run"]).await;
+        result.unwrap();
+        assert_eq!(out, "would remove two\n");
+        assert_eq!((snapshot(&dir), snapshot(root(home.path()).path())), before);
+    }
+
+    #[tokio::test]
+    async fn recover_dry_run_leaves_the_store_unchanged() {
+        let (home, dir) = half_switched().await.unwrap();
+        let before = (snapshot(&dir), snapshot(root(home.path()).path()));
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "recover", "--dry-run", "--target", arg(&dir)],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(out, "would recover: roll back\n");
+        assert_eq!((snapshot(&dir), snapshot(root(home.path()).path())), before);
     }
 
     async fn recover_out(home: &Path, dir: &Path) -> String {

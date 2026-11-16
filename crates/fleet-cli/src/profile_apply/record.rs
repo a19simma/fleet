@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use fleet_core::ProfileHash;
 use fleet_core::profile::local_path::LocalPath;
@@ -10,7 +11,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::profile_store::RefName;
+use crate::profile_store::{RefEntry, RefName};
 
 const TXN_MAX: usize = 32;
 const SHA256_HEX: usize = 64;
@@ -129,10 +130,19 @@ pub(super) struct Unit {
     pub(super) new: bool,
 }
 
+/// A ref the switch adds at its commit point and drops when it rolls back.
+#[derive(Debug, Clone)]
+pub(super) struct JournalRef {
+    pub(super) name: RefName,
+    pub(super) entry: RefEntry,
+}
+
 /// The write-ahead record of one switch.
 #[derive(Debug, Clone)]
 pub(super) struct Journal {
     pub(super) txn: Txn,
+    pub(super) target: Option<PathBuf>,
+    pub(super) refs: Vec<JournalRef>,
     pub(super) name: RefName,
     pub(super) from: Option<ProfileHash>,
     pub(super) to: ProfileHash,
@@ -153,8 +163,21 @@ struct WireUnit {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WireRef {
+    name: String,
+    hash: String,
+    origin: String,
+    provenance: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireJournal {
     txn: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    refs: Vec<WireRef>,
     name: String,
     from: Option<String>,
     to: String,
@@ -169,6 +192,21 @@ impl Journal {
     pub(super) fn to_json(&self) -> Vec<u8> {
         let wire = WireJournal {
             txn: self.txn.0.clone(),
+            target: self
+                .target
+                .as_ref()
+                .and_then(|t| t.to_str())
+                .map(ToOwned::to_owned),
+            refs: self
+                .refs
+                .iter()
+                .map(|r| WireRef {
+                    name: r.name.as_str().to_owned(),
+                    hash: r.entry.hash.to_string(),
+                    origin: r.entry.origin.clone(),
+                    provenance: r.entry.provenance.clone(),
+                })
+                .collect(),
             name: self.name.as_str().to_owned(),
             from: self.from.as_ref().map(ToString::to_string),
             to: self.to.to_string(),
@@ -203,8 +241,24 @@ impl Journal {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
+        let refs = wire
+            .refs
+            .into_iter()
+            .map(|r| {
+                Some(JournalRef {
+                    name: RefName::new(&r.name).ok()?,
+                    entry: RefEntry {
+                        hash: ProfileHash::from_hex(&r.hash).ok()?,
+                        origin: r.origin,
+                        provenance: r.provenance,
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(Self {
             txn: Txn::new(wire.txn)?,
+            target: wire.target.map(PathBuf::from),
+            refs,
             name: RefName::new(&wire.name).ok()?,
             from: match wire.from {
                 Some(h) => Some(ProfileHash::from_hex(&h).ok()?),

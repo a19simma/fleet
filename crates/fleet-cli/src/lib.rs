@@ -406,6 +406,9 @@ pub enum ProfileAction {
         /// Remove even the active profile or a baseline.
         #[arg(long)]
         force: bool,
+        /// Print what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Upload a local profile, or every one but baselines and pulls, with the canonical JSON
     /// stored. Re-runs the secret check first; a refusal of a named profile sends nothing.
@@ -436,6 +439,9 @@ pub enum ProfileAction {
         /// Store root; beats `FLEET_PROFILE_STORE`.
         #[arg(long)]
         store: Option<PathBuf>,
+        /// Print what recovery would do and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Delete store objects no local profile, active pointer or switch journal refers to.
     Gc {
@@ -1352,6 +1358,7 @@ async fn run_admin(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one dispatch arm per profile verb")]
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
@@ -1395,9 +1402,12 @@ async fn run_profile(
             local,
             out,
         ),
-        ProfileAction::Rm { name, store, force } => {
-            profile::local::rm(&name, store.as_deref(), force, local, out)
-        }
+        ProfileAction::Rm {
+            name,
+            store,
+            force,
+            dry_run,
+        } => profile::local::rm(&name, store.as_deref(), force, dry_run, local, out),
         ProfileAction::Gc { store, dry_run } => {
             profile::local::gc(store.as_deref(), dry_run, local, out)
         }
@@ -1406,9 +1416,11 @@ async fn run_profile(
         ProfileAction::Current { target, store } => {
             profile::local::current(target.as_deref(), store.as_deref(), local, out)
         }
-        ProfileAction::Recover { target, store } => {
-            profile::local::recover(target.as_deref(), store.as_deref(), local, out)
-        }
+        ProfileAction::Recover {
+            target,
+            store,
+            dry_run,
+        } => profile::local::recover(target.as_deref(), store.as_deref(), dry_run, local, out),
         ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
         ProfileAction::Pull(args) => run_pull(&args, env, local, timeouts, out).await,
         ProfileAction::Create { name, file } => {

@@ -369,9 +369,27 @@ pub mod local {
     use crate::CliError;
     use crate::profile_apply::{self, DriftMode, RealFs, Recovered, SwitchOptions};
     use crate::profile_store::{
-        AddRef, RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot,
+        AddRef, RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreLock, StoreRoot,
         resolve_store_root,
     };
+
+    /// Finishes every interrupted switch before a store write verb: the one on `target` first,
+    /// then every journal that names its Target (ADR-0075).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`profile_apply::recover`] and [`profile_apply::recover_all`].
+    pub(crate) fn recover_first(
+        store: &Store,
+        lock: &StoreLock,
+        target: Option<&Path>,
+    ) -> Result<(), CliError> {
+        if let Some(target) = target {
+            profile_apply::recover(&RealFs, store, lock, target)?;
+        }
+        profile_apply::recover_all(&RealFs, store, lock)?;
+        Ok(())
+    }
 
     /// Exit 4: another fleet process holds the store lock.
     pub const LOCK_HELD: &str = "the local profile store is locked by another fleet process";
@@ -901,6 +919,20 @@ pub mod local {
         let paths = Paths::new(env)?;
         let root = paths.store_root(env, args.store.as_deref())?;
         let target = paths.target(args.target.as_deref())?;
+        let lock = if args.dry_run {
+            if root.path().exists() {
+                let store = Store::open(&root).map_err(store_error)?;
+                if profile_apply::pending(&RealFs, &store, &target)? != Recovered::Nothing {
+                    return Err(CliError::Conflict(profile_apply::PENDING));
+                }
+            }
+            None
+        } else {
+            let store = Store::open(&root).map_err(store_error)?;
+            let lock = store.lock().map_err(store_error)?;
+            recover_first(&store, &lock, Some(&target))?;
+            Some((store, lock))
+        };
         let captured = capture_live(&target)?;
         let hash = captured.profile.hash();
         let mut report = String::new();
@@ -912,13 +944,11 @@ pub mod local {
                 dropped.reason.message()
             );
         }
-        if args.dry_run {
+        let Some((store, lock)) = lock else {
             let _ = writeln!(report, "would capture {} {hash}", name.as_str());
             out.write_all(report.as_bytes())?;
             return Ok(());
-        }
-        let store = Store::open(&root).map_err(store_error)?;
-        let lock = store.lock().map_err(store_error)?;
+        };
         let label = name.as_str().to_owned();
         let entry = RefEntry {
             hash,
@@ -1168,14 +1198,18 @@ pub mod local {
 
     /// `fleet profile rm`: remove a ref. The active ref and a Baseline need `force`.
     ///
+    /// Interrupted switches are finished first. With `dry_run` it takes no lock, runs no
+    /// recovery and only prints what it would remove.
+    ///
     /// # Errors
     ///
-    /// Returns [`CliError::Conflict`] for the active ref or a Baseline without `force` or a
-    /// held lock, and [`CliError::Refused`] for an unknown name.
+    /// Returns [`CliError::Conflict`] for the active ref or a Baseline without `force`, a held
+    /// lock or an invalid journal, and [`CliError::Refused`] for an unknown name.
     pub fn rm(
         name: &str,
         store: Option<&Path>,
         force: bool,
+        dry_run: bool,
         env: &LocalEnv,
         out: &mut impl Write,
     ) -> Result<(), CliError> {
@@ -1183,7 +1217,13 @@ pub mod local {
         let paths = Paths::new(env)?;
         let root = paths.store_root(env, store)?;
         let opened = Store::open(&root).map_err(store_error)?;
-        let lock = opened.lock().map_err(store_error)?;
+        let lock = if dry_run {
+            None
+        } else {
+            let lock = opened.lock().map_err(store_error)?;
+            recover_first(&opened, &lock, None)?;
+            Some(lock)
+        };
         let refs = opened.read_refs_for_repair().map_err(store_error)?;
         let entry = refs.get(&name).ok_or(CliError::Refused(UNKNOWN_REF))?;
         if !force {
@@ -1194,6 +1234,10 @@ pub mod local {
                 return Err(CliError::Conflict(ACTIVE_REF));
             }
         }
+        let Some(lock) = lock else {
+            writeln!(out, "would remove {}", name.as_str())?;
+            return Ok(());
+        };
         let mut kept = Refs::default();
         for (n, e) in refs.iter().filter(|(n, _)| **n != name) {
             kept.insert(n.clone(), e.clone());
@@ -1205,6 +1249,8 @@ pub mod local {
 
     /// `fleet profile gc`: under the store lock, delete every object that no ref names and no
     /// file under `targets/` mentions, or with `dry_run` only list them.
+    ///
+    /// Without `dry_run` it finishes interrupted switches first.
     ///
     /// Any 64-digit lowercase hex run in a Target state file (active pointer, Applied manifest,
     /// journal, aside copies) keeps the object of that hash.
@@ -1223,6 +1269,9 @@ pub mod local {
         let root = paths.store_root(env, store)?;
         let opened = Store::open(&root).map_err(store_error)?;
         let lock = opened.lock().map_err(store_error)?;
+        if !dry_run {
+            recover_first(&opened, &lock, None)?;
+        }
         let mut keep: BTreeSet<String> = opened
             .read_refs()
             .map_err(store_error)?
@@ -1397,7 +1446,7 @@ pub mod local {
             )
             .inspect_err(|e| drift_refused(job, e, out))?;
             write_drift(&mut report, "drift", &preview.drift);
-            if let DriftMode::Capture(new) = &job.mode {
+            if let (DriftMode::Capture(new), false) = (&job.mode, preview.drift.is_empty()) {
                 let _ = writeln!(report, "would capture {}", new.as_str());
             }
             if preview.first {
@@ -1412,11 +1461,8 @@ pub mod local {
             &RealFs, job.store, &lock, job.target, job.name, trust, &options,
         )
         .inspect_err(|e| drift_refused(job, e, out))?;
-        if let DriftMode::Capture(new) = &job.mode {
-            let refs = job.store.read_refs().map_err(store_error)?;
-            if let Some(entry) = refs.get(new) {
-                let _ = writeln!(report, "captured {} {}", new.as_str(), entry.hash);
-            }
+        if let (DriftMode::Capture(new), Some(hash)) = (&job.mode, applied.captured) {
+            let _ = writeln!(report, "captured {} {hash}", new.as_str());
         }
         layer_line(&mut report, options.layers.as_ref());
         let _ = writeln!(report, "using {label} {}", applied.hash);
@@ -1564,7 +1610,8 @@ pub mod local {
     }
 
     /// `fleet profile recover`: under the store lock, finish or roll back an interrupted
-    /// switch on the Target and print what happened.
+    /// switch on the Target and print what happened. With `dry_run` it takes no lock, writes
+    /// nothing and prints what it would do.
     ///
     /// # Errors
     ///
@@ -1572,6 +1619,7 @@ pub mod local {
     pub fn recover(
         target: Option<&Path>,
         store: Option<&Path>,
+        dry_run: bool,
         env: &LocalEnv,
         out: &mut impl Write,
     ) -> Result<(), CliError> {
@@ -1579,6 +1627,15 @@ pub mod local {
         let root = paths.store_root(env, store)?;
         let target = paths.target(target)?;
         let opened = Store::open(&root).map_err(store_error)?;
+        if dry_run {
+            let word = match profile_apply::pending(&RealFs, &opened, &target)? {
+                Recovered::Nothing => "nothing",
+                Recovered::RolledBack => "roll back",
+                Recovered::RolledForward => "roll forward",
+            };
+            writeln!(out, "would recover: {word}")?;
+            return Ok(());
+        }
         let lock = opened.lock().map_err(store_error)?;
         let done = profile_apply::recover(&RealFs, &opened, &lock, &target)?;
         let word = match done {
