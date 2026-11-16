@@ -13,7 +13,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fleet_core::{
-    BoxLayer, BoxLayerMode, BoxName, LayerHash, MAX_LAYER_TEXT_BYTES, PlatformLayerText,
+    BoxLayer, BoxLayerMode, BoxName, LayerHash, MAX_LAYER_TEXT_BYTES, PlatformLayer,
+    PlatformLayerText,
 };
 use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::{BoxLayerMode as WireMode, GetBoxLayerRequest, GetPlatformLayerRequest};
@@ -22,7 +23,8 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 
 use crate::profile::local::{self, LocalEnv};
-use crate::profile_store::{LayerDigest, LayerKind, LayerRefEntry, RefName, Store};
+use crate::profile_apply::Layers;
+use crate::profile_store::{LayerDigest, LayerKind, LayerRefEntry, LayerRefs, RefName, Store};
 use crate::profile_sync::UNAUTHENTICATED;
 use crate::{Bearer, CliError, Scrub};
 
@@ -63,6 +65,10 @@ pub const NEEDS_BOX_NAME: &str = "a box layer needs the box name";
 pub const PLATFORM_HAS_NO_NAME: &str = "the platform layer takes no name";
 /// Usage: the Box name is not `box-` and digits.
 pub const INVALID_BOX: &str = "the box name must be box- followed by digits";
+/// `profile use --with-layer` names a layer that is not pulled into the store, or a local name
+/// that holds the other kind.
+pub const LAYER_NOT_PULLED: &str =
+    "refused: the layer is not pulled into the local store: run fleet layer pull first";
 
 /// The layer subcommands.
 #[derive(Debug, clap::Subcommand)]
@@ -155,6 +161,70 @@ pub fn request(which: &Which) -> Result<Request, CliError> {
         })
         .transpose()?;
     Ok(Request { target, version })
+}
+
+/// Checks the Box name of `profile use --with-layer <box>` and returns its local layer name.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] with [`INVALID_BOX`] for a name that is not `box-` and digits.
+pub fn use_box_name(raw: &str) -> Result<RefName, CliError> {
+    let name: BoxName =
+        fleet_proto::validate_box(raw).map_err(|_| CliError::Usage(INVALID_BOX.into()))?;
+    local::parse_ref(name.as_str())
+}
+
+fn pulled_entry<'a>(
+    refs: &'a LayerRefs,
+    name: &RefName,
+    kind: LayerKind,
+) -> Result<&'a LayerRefEntry, CliError> {
+    refs.get(name)
+        .filter(|entry| entry.kind == kind)
+        .ok_or(CliError::Refused(LAYER_NOT_PULLED))
+}
+
+/// Reads the layers `profile use --with-layer` composes from the local store.
+///
+/// It never connects to the server. The Platform layer comes from the local name `platform` and is read
+/// only when `toggle` is on; the Box layer comes from the local name `box_ref`. Each object is
+/// re-hashed on read.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with [`LAYER_NOT_PULLED`] for a missing entry or an entry of
+/// the other kind, and [`CliError::Content`] for a tampered or oversized object or ref file.
+pub fn pulled(
+    store: &Store,
+    toggle: PlatformLayer,
+    box_ref: Option<&RefName>,
+) -> Result<Layers, CliError> {
+    let refs = store.read_layer_refs().map_err(local::store_error)?;
+    let platform = if toggle.is_on() {
+        let name = local::parse_ref(LayerKind::Platform.as_str())?;
+        let entry = pulled_entry(&refs, &name, LayerKind::Platform)?;
+        let text = store
+            .get_layer(LayerKind::Platform, &entry.hash)
+            .map_err(local::store_error)?;
+        Some(PlatformLayerText::new(text).map_err(|_| CliError::Content(local::CAP))?)
+    } else {
+        None
+    };
+    let box_layer = match box_ref {
+        Some(name) => {
+            let entry = pulled_entry(&refs, name, LayerKind::Box)?;
+            let mode = entry.mode.ok_or(CliError::Refused(LAYER_NOT_PULLED))?;
+            let text = store
+                .get_layer(LayerKind::Box, &entry.hash)
+                .map_err(local::store_error)?;
+            Some(BoxLayer::new(mode, text).map_err(|_| CliError::Content(local::CAP))?)
+        }
+        None => None,
+    };
+    Ok(Layers {
+        platform,
+        box_layer,
+    })
 }
 
 fn refusal(code: Code) -> CliError {

@@ -665,3 +665,426 @@ async fn layers_are_invisible_to_profile_refs_local_gc_and_push_all() {
     assert_eq!(home.snapshot(), before);
     assert_eq!(store.read_layer_refs().unwrap().iter().count(), 2);
 }
+
+mod with_layer {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use clap::Parser;
+    use fleet_cli::layer::{INVALID_BOX, LAYER_NOT_PULLED};
+    use fleet_cli::profile::local::TAMPERED;
+    use fleet_cli::profile_store::{
+        LayerKind, LayerRefEntry, RefEntry, RefName, Store, resolve_store_root,
+    };
+    use fleet_cli::{Cli, CliError, run};
+    use fleet_core::{BoxLayerMode, ContextFile, PlatformLayer, Profile};
+
+    const PLATFORM: &str = "platform rules\n";
+    const PROFILE: &str = "profile text\n";
+    const BOX_TEXT: &str = "box rules\n";
+    const BEGIN: &str = "<!-- fleet-profile:begin -->\n";
+    const END: &str = "<!-- fleet-profile:end -->\n";
+
+    fn box_name() -> &'static str {
+        concat!("box-", "1")
+    }
+
+    async fn fleet(home: &Path, args: &[&str]) -> (Result<(), CliError>, String) {
+        let mut full = vec!["fleet"];
+        full.extend_from_slice(args);
+        let parsed = Cli::try_parse_from(full).unwrap();
+        let home = home.to_str().unwrap().to_owned();
+        let mut out = Vec::new();
+        let result = run(
+            parsed,
+            move |name| (name == "HOME").then(|| home.clone()),
+            &mut &b""[..],
+            &mut out,
+        )
+        .await;
+        (result, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn store(home: &Path) -> Store {
+        Store::open(&resolve_store_root(None, None, None, home, home).unwrap()).unwrap()
+    }
+
+    fn seed_profile(home: &Path, profile: &Profile) {
+        let store = store(home);
+        let lock = store.lock().unwrap();
+        let hash = store.put(&lock, profile).unwrap();
+        let mut refs = store.read_refs().unwrap();
+        refs.insert(
+            RefName::new("p").unwrap(),
+            RefEntry {
+                hash,
+                origin: "local".to_owned(),
+                provenance: "capture".to_owned(),
+            },
+        );
+        store.write_refs(&lock, &refs).unwrap();
+    }
+
+    fn profile() -> Profile {
+        Profile {
+            claude_md: Some(PROFILE.to_owned()),
+            ..Profile::default()
+        }
+    }
+
+    fn seed_layer(
+        home: &Path,
+        name: &str,
+        kind: LayerKind,
+        mode: Option<BoxLayerMode>,
+        text: &str,
+    ) {
+        let store = store(home);
+        let lock = store.lock().unwrap();
+        let hash = store.put_layer(&lock, kind, text).unwrap();
+        let mut refs = store.read_layer_refs().unwrap();
+        refs.insert(
+            RefName::new(name).unwrap(),
+            LayerRefEntry {
+                kind,
+                version: 1,
+                mode,
+                hash,
+                provenance: "server=x version=1".to_owned(),
+            },
+        );
+        store.write_layer_refs(&lock, &refs).unwrap();
+    }
+
+    fn seed_all(home: &Path, profile: &Profile, mode: BoxLayerMode) {
+        seed_profile(home, profile);
+        seed_layer(home, "platform", LayerKind::Platform, None, PLATFORM);
+        seed_layer(home, box_name(), LayerKind::Box, Some(mode), BOX_TEXT);
+    }
+
+    fn live(home: &Path) -> PathBuf {
+        let dir = home.join("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn arg(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    fn claude_md(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap()
+    }
+
+    fn block(body: &str) -> String {
+        format!("{BEGIN}{body}{END}")
+    }
+
+    fn snap(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path.clone());
+                    out.insert(path, Vec::new());
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    async fn use_p(home: &Path, dir: &Path, extra: &[&str]) -> (Result<(), CliError>, String) {
+        let mut args = vec!["profile", "use", "p", "--target", arg(dir)];
+        args.extend_from_slice(extra);
+        fleet(home, &args).await
+    }
+
+    fn assert_refused(result: Result<(), CliError>, code: u8, message: &str) {
+        let err = result.unwrap_err();
+        assert_eq!(
+            (err.exit_code(), err.to_string()),
+            (code, message.to_owned())
+        );
+    }
+
+    fn ctx_profile() -> Profile {
+        Profile {
+            context_files: vec![ContextFile {
+                path: "notes.md".to_owned(),
+                text: "notes\n".to_owned(),
+            }],
+            ..Profile::default()
+        }
+    }
+
+    const ABOVE: &str = "above text\n";
+    const BELOW: &str = "below text\n";
+
+    async fn block_owned_target(home: &Path) -> PathBuf {
+        seed_all(home, &ctx_profile(), BoxLayerMode::Append);
+        let dir = live(home);
+        std::fs::write(
+            dir.join("CLAUDE.md"),
+            format!("{ABOVE}\n{}{BELOW}", block("old\n")),
+        )
+        .unwrap();
+        use_p(home, &dir, &[]).await.0.unwrap();
+        assert_eq!(
+            claude_md(&dir),
+            format!("{ABOVE}\n{}{BELOW}", block("@fleet-ctx/notes.md\n"))
+        );
+        dir
+    }
+
+    #[tokio::test]
+    async fn with_layer_on_a_block_owned_target_keeps_user_text_around_the_block() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = block_owned_target(home.path()).await;
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        assert_eq!(
+            claude_md(&dir),
+            format!(
+                "{ABOVE}\n{}{BELOW}",
+                block(&format!("{PLATFORM}{BOX_TEXT}@fleet-ctx/notes.md\n"))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_use_after_with_layer_drops_layers_and_keeps_user_text() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = block_owned_target(home.path()).await;
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        use_p(home.path(), &dir, &[]).await.0.unwrap();
+        assert_eq!(
+            claude_md(&dir),
+            format!("{ABOVE}\n{}{BELOW}", block("@fleet-ctx/notes.md\n"))
+        );
+    }
+
+    #[tokio::test]
+    async fn default_use_writes_profile_text_only() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &[]).await.0.unwrap();
+        assert_eq!(claude_md(&dir), PROFILE);
+    }
+
+    #[tokio::test]
+    async fn with_layer_alone_composes_platform_then_profile() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer"]).await.0.unwrap();
+        assert_eq!(claude_md(&dir), block(&format!("{PLATFORM}{PROFILE}")));
+    }
+
+    #[tokio::test]
+    async fn with_layer_and_an_append_box_composes_platform_profile_box_then_imports() {
+        let home = tempfile::tempdir().unwrap();
+        let mut with_ctx = profile();
+        with_ctx.context_files.push(ContextFile {
+            path: "notes.md".to_owned(),
+            text: "notes\n".to_owned(),
+        });
+        seed_all(home.path(), &with_ctx, BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        assert_eq!(
+            claude_md(&dir),
+            block(&format!(
+                "{PLATFORM}{PROFILE}{BOX_TEXT}@fleet-ctx/notes.md\n"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn with_layer_and_a_replace_box_drops_the_profile_text_and_keeps_platform() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Replace);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        assert_eq!(claude_md(&dir), block(&format!("{PLATFORM}{BOX_TEXT}")));
+    }
+
+    #[tokio::test]
+    async fn a_platform_off_profile_never_writes_platform_text() {
+        let home = tempfile::tempdir().unwrap();
+        let off = Profile {
+            platform_layer: PlatformLayer::Off,
+            ..profile()
+        };
+        seed_all(home.path(), &off, BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        assert_eq!(claude_md(&dir), block(&format!("{PROFILE}{BOX_TEXT}")));
+    }
+
+    #[tokio::test]
+    async fn a_platform_off_profile_needs_no_pulled_platform_layer() {
+        let home = tempfile::tempdir().unwrap();
+        let off = Profile {
+            platform_layer: PlatformLayer::Off,
+            ..profile()
+        };
+        seed_profile(home.path(), &off);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer"]).await.0.unwrap();
+        assert_eq!(claude_md(&dir), block(PROFILE));
+    }
+
+    #[tokio::test]
+    async fn an_unpulled_platform_layer_is_refused_and_nothing_is_written() {
+        let home = tempfile::tempdir().unwrap();
+        seed_profile(home.path(), &profile());
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = use_p(home.path(), &dir, &["--with-layer"]).await;
+        assert_refused(result, 1, LAYER_NOT_PULLED);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn an_unpulled_box_layer_is_refused_and_nothing_is_written() {
+        let home = tempfile::tempdir().unwrap();
+        seed_profile(home.path(), &profile());
+        seed_layer(home.path(), "platform", LayerKind::Platform, None, PLATFORM);
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = use_p(home.path(), &dir, &["--with-layer", box_name()]).await;
+        assert_refused(result, 1, LAYER_NOT_PULLED);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_platform_entry_of_the_box_kind_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        seed_profile(home.path(), &profile());
+        seed_layer(
+            home.path(),
+            "platform",
+            LayerKind::Box,
+            Some(BoxLayerMode::Append),
+            PLATFORM,
+        );
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, _) = use_p(home.path(), &dir, &["--with-layer"]).await;
+        assert_refused(result, 1, LAYER_NOT_PULLED);
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_tampered_layer_object_is_refused_and_nothing_is_written() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let refs = store(home.path()).read_layer_refs().unwrap();
+        let entry = refs.get(&RefName::new(box_name()).unwrap()).unwrap();
+        let object = resolve_store_root(None, None, None, home.path(), home.path())
+            .unwrap()
+            .path()
+            .join("layers/box")
+            .join(format!("{}.md", entry.hash.as_str()));
+        let mut perms = std::fs::metadata(&object).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "test tampers on purpose"
+        )]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&object, perms).unwrap();
+        std::fs::write(&object, "box rules, edited\n").unwrap();
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = use_p(home.path(), &dir, &["--with-layer", box_name()]).await;
+        assert_refused(result, 5, TAMPERED);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_box_name_is_a_usage_error_without_echo() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = use_p(home.path(), &dir, &["--with-layer", "../evil"]).await;
+        assert_refused(result, 2, INVALID_BOX);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_layer_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = use_p(
+            home.path(),
+            &dir,
+            &["--with-layer", box_name(), "--dry-run"],
+        )
+        .await;
+        result.unwrap();
+        assert!(out.ends_with('\n'), "{out}");
+        assert!(out.contains("would use p "), "{out}");
+        assert!(out.contains("with layers: platform, box"), "{out}");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn current_after_a_layered_use_reports_no_drift_until_an_edit() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.ends_with("drift: none\n"), "{out}");
+        use_p(home.path(), &dir, &["--with-layer", box_name()])
+            .await
+            .0
+            .unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "edited\n").unwrap();
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.ends_with("drift: CLAUDE.md\n"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_layered_use_then_a_plain_use_returns_to_profile_text_only() {
+        let home = tempfile::tempdir().unwrap();
+        seed_all(home.path(), &profile(), BoxLayerMode::Append);
+        let dir = live(home.path());
+        use_p(home.path(), &dir, &["--with-layer"]).await.0.unwrap();
+        use_p(home.path(), &dir, &[]).await.0.unwrap();
+        assert_eq!(claude_md(&dir), PROFILE);
+    }
+}

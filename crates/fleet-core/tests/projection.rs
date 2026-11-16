@@ -491,7 +491,7 @@ fn managed_block_is_replaced_in_place() -> TestResult {
     let after = two.apply_to(&applied);
     assert_eq!(
         text_of(&after, "CLAUDE.md")?,
-        format!("user text\nmore user text\n\n{BLOCK_BEGIN}\n@fleet-ctx/b.md\n{BLOCK_END}\n")
+        format!("user text\n\n{BLOCK_BEGIN}\n@fleet-ctx/b.md\n{BLOCK_END}\nmore user text\n")
     );
     assert_eq!(two.removes, vec!["fleet-ctx/a.md".to_owned()]);
     assert!(!after.files.contains_key("fleet-ctx/a.md"));
@@ -513,6 +513,29 @@ fn managed_block_is_removed_when_no_context_remains() -> TestResult {
     let after = two.apply_to(&applied);
     assert_eq!(text_of(&after, "CLAUDE.md")?, "user text\n");
     assert_eq!(two.owned.claude_md, None);
+    Ok(())
+}
+
+#[test]
+fn composed_text_without_profile_text_fills_the_block_and_keeps_user_text() -> TestResult {
+    let user = format!("above\n\n{BLOCK_BEGIN}\nold\n{BLOCK_END}\nbelow\n");
+    let target = snapshot(&[("CLAUDE.md", user.as_str())], None);
+    let profile = ctx_profile(&["a.md"]);
+    let one = plan(&profile, &target, Trust::Untrusted)?;
+    let applied = one.apply_to(&target);
+    let composed = compose(None, PlatformLayer::On, "layered text\n", None, &[])?;
+    let two = plan_with(
+        &profile,
+        &applied,
+        &one.owned,
+        Trust::Untrusted,
+        Some(&composed),
+    )?;
+    assert_eq!(
+        text_of(&two.apply_to(&applied), "CLAUDE.md")?,
+        format!("above\n\n{BLOCK_BEGIN}\nlayered text\n{BLOCK_END}\nbelow\n")
+    );
+    assert_eq!(two.owned.claude_md, Some(ClaudeMdOwnership::Block));
     Ok(())
 }
 

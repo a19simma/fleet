@@ -27,7 +27,10 @@ use fleet_core::profile::projection::{
     self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, Owned, PlanError, PlanInput, Prior, SKILLS_DIR,
     TargetKind, TargetSnapshot, Trust,
 };
-use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Profile, ProfileHash};
+use fleet_core::{
+    BoxLayer, Composed, MAX_FILE_BYTES, MAX_INSTRUCTION_BYTES, MAX_TOTAL_BYTES, PlatformLayerText,
+    Profile, ProfileHash, compose,
+};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -97,6 +100,25 @@ pub enum DriftMode {
     Capture(RefName),
     /// Switch anyway: the Profile overwrites the drifted owned files and keys.
     Discard,
+}
+
+/// The instruction layers `fleet profile use --with-layer` composes, read and re-hashed from
+/// the local store (ADR-0080).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layers {
+    /// The Platform layer; skipped when the Profile turns it off.
+    pub platform: Option<PlatformLayerText>,
+    /// The Box layer, in its mode.
+    pub box_layer: Option<BoxLayer>,
+}
+
+/// How [`switch_layered`] and [`preview_layered`] treat Drift and layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchOptions {
+    /// What to do on Drift.
+    pub mode: DriftMode,
+    /// The layers to compose into `CLAUDE.md`; `None` applies the Profile text only.
+    pub layers: Option<Layers>,
 }
 
 /// What a dry run of a switch found. Nothing was written.
@@ -407,14 +429,42 @@ fn capture_drift(snapshot: &TargetSnapshot) -> Result<Profile, CliError> {
     Ok(captured.profile)
 }
 
+fn compose_user(profile: &Profile, layers: &Layers) -> Result<Composed, CliError> {
+    let mut composed = compose(
+        layers.platform.as_ref(),
+        profile.platform_layer,
+        profile.claude_md.as_deref().unwrap_or_default(),
+        layers.box_layer.as_ref(),
+        &[],
+    )
+    .map_err(|_| CliError::Content(CAP))?;
+    let text = &mut composed.claude_md;
+    if !profile.context_files.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for context in &profile.context_files {
+        text.push('@');
+        text.push_str(CTX_DIR);
+        text.push('/');
+        text.push_str(&context.path);
+        text.push('\n');
+    }
+    if text.len() > MAX_INSTRUCTION_BYTES {
+        return Err(CliError::Content(CAP));
+    }
+    composed.agents_md.clone_from(&composed.claude_md);
+    Ok(composed)
+}
+
 fn prepare(
     fs: &impl Fs,
     store: &Store,
     paths: &Paths,
     name: &RefName,
     trust: Trust,
-    mode: &DriftMode,
+    options: &SwitchOptions,
 ) -> Result<Prepared, CliError> {
+    let mode = &options.mode;
     let refs = store.read_refs().map_err(store_error)?;
     let hash = refs.get(name).ok_or(CliError::Refused(UNKNOWN_REF))?.hash;
     let profile = store.get(&hash).map_err(store_error)?;
@@ -442,13 +492,18 @@ fn prepare(
         }
         DriftMode::Refuse | DriftMode::Discard => None,
     };
+    let composed = options
+        .layers
+        .as_ref()
+        .map(|layers| compose_user(&profile, layers))
+        .transpose()?;
     let plan = projection::apply_plan(&PlanInput {
         kind: TargetKind::User,
         profile: &profile,
         target: &snapshot,
         owned: &owned,
         trust,
-        composed: None,
+        composed: composed.as_ref(),
         legacy: &[],
     })
     .map_err(plan_error)?;
@@ -502,11 +557,33 @@ pub fn preview(
     trust: Trust,
     mode: &DriftMode,
 ) -> Result<Preview, CliError> {
+    let options = SwitchOptions {
+        mode: mode.clone(),
+        layers: None,
+    };
+    preview_layered(fs, store, target, name, trust, &options)
+}
+
+/// [`preview`] with layers: plans the switch of `target` to `name` composing
+/// `options.layers` into `CLAUDE.md`, and writes nothing.
+///
+/// # Errors
+///
+/// Returns the errors of [`preview`], and [`CliError::Content`] with `CAP` when the
+/// composed text is over [`MAX_INSTRUCTION_BYTES`].
+pub fn preview_layered(
+    fs: &impl Fs,
+    store: &Store,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+    options: &SwitchOptions,
+) -> Result<Preview, CliError> {
     let paths = Paths::new(store, target);
     if fs.entry(&paths.journal())? != Entry::Absent {
         return Err(CliError::Conflict(PENDING));
     }
-    let prepared = prepare(fs, store, &paths, name, trust, mode)?;
+    let prepared = prepare(fs, store, &paths, name, trust, options)?;
     Ok(Preview {
         hash: prepared.hash,
         drift: prepared.drift,
@@ -559,6 +636,37 @@ pub fn switch_with(
     trust: Trust,
     mode: &DriftMode,
 ) -> Result<Applied, CliError> {
+    let options = SwitchOptions {
+        mode: mode.clone(),
+        layers: None,
+    };
+    switch_layered(fs, store, lock, target, name, trust, &options)
+}
+
+/// [`switch_with`] with layers composed into `CLAUDE.md`.
+///
+/// When `options.layers` is set, `CLAUDE.md` holds the text composed by [`fleet_core::compose`] in the order Platform, Profile, Box, then one
+/// `@fleet-ctx/<path>` line per context file, all inside the managed block. The Platform layer
+/// is skipped when the Profile turns it off, and a Box layer in replace mode takes the place of
+/// the Profile text. Ownership matches [`switch_with`]: with Profile `CLAUDE.md` text the file
+/// is owned whole and holds only the block; without it the file stays Block-owned and user
+/// text above and below the block is kept byte for byte. The manifest records the composed
+/// bytes, so Drift, the journal and [`recover`] cover them.
+///
+/// # Errors
+///
+/// Returns the errors of [`switch_with`], and [`CliError::Content`] with `CAP` when the
+/// composed text is over [`MAX_INSTRUCTION_BYTES`].
+pub fn switch_layered(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+    options: &SwitchOptions,
+) -> Result<Applied, CliError> {
+    let mode = &options.mode;
     recover(fs, store, lock, target)?;
     let paths = Paths::new(store, target);
     let Prepared {
@@ -568,7 +676,7 @@ pub fn switch_with(
         plan,
         captured,
         ..
-    } = prepare(fs, store, &paths, name, trust, mode)?;
+    } = prepare(fs, store, &paths, name, trust, options)?;
     if let (DriftMode::Capture(new), Some(profile)) = (mode, &captured) {
         store_capture(store, lock, new, profile)?;
     }

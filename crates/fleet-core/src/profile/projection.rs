@@ -356,7 +356,9 @@ pub struct PlanInput<'a> {
     /// The trust gate.
     pub trust: Trust,
     /// Composed instructions from [`crate::layer::compose`]; when given, their text is the
-    /// managed block and `CLAUDE.md` holds nothing else. Required for a Job bundle.
+    /// managed block. For a User Target, `CLAUDE.md` is owned whole when the Profile has
+    /// `CLAUDE.md` text and holds only the block, else the block sits between the user text
+    /// as in a plain apply. Required for a Job bundle.
     pub composed: Option<&'a Composed>,
     /// The legacy Catalog snapshot items a Job applies, already filtered to the effective set;
     /// empty for [`TargetKind::User`].
@@ -968,32 +970,35 @@ fn plan_claude_md(
         .or_else(|| (!imports.is_empty()).then_some(imports));
     let current = input.target.files.get(CLAUDE_MD);
     let was = input.owned.claude_md;
-    let (text, ownership) = if let Some(body) = input.composed.map(|_| block.as_deref()) {
-        (render("", body, ""), ClaudeMdOwnership::Whole)
-    } else if let Some(prefix) = claude_md {
-        (
+    let (text, ownership) = match (claude_md, input.composed) {
+        (Some(_), Some(_)) => (render("", block.as_deref(), ""), ClaudeMdOwnership::Whole),
+        (Some(prefix), None) => (
             render(prefix, block.as_deref(), ""),
             ClaudeMdOwnership::Whole,
-        )
-    } else {
-        let base = match (was, current) {
-            (Some(ClaudeMdOwnership::Whole), _) | (_, None) => String::new(),
-            (_, Some(bytes)) => {
-                let text = std::str::from_utf8(bytes).map_err(|_| PlanError::ManagedBlock)?;
-                let split = split_block(text).ok_or(PlanError::ManagedBlock)?;
-                format!("{}{}", split.before, split.after)
+        ),
+        (None, _) => {
+            let (before, after) = match (was, current) {
+                (Some(ClaudeMdOwnership::Whole), _) | (_, None) => ("", ""),
+                (_, Some(bytes)) => {
+                    let text = std::str::from_utf8(bytes).map_err(|_| PlanError::ManagedBlock)?;
+                    let split = split_block(text).ok_or(PlanError::ManagedBlock)?;
+                    (split.before, split.after)
+                }
+            };
+            if block.is_none() {
+                if was == Some(ClaudeMdOwnership::Block) && current.is_some() {
+                    return Ok(Some(claude_write(
+                        format!("{before}{after}"),
+                        Prior::BlockEdit,
+                    )));
+                }
+                return Ok(None);
             }
-        };
-        if block.is_none() {
-            if was == Some(ClaudeMdOwnership::Block) && current.is_some() {
-                return Ok(Some(claude_write(base, Prior::BlockEdit)));
-            }
-            return Ok(None);
+            (
+                render(before, block.as_deref(), after),
+                ClaudeMdOwnership::Block,
+            )
         }
-        (
-            render(&base, block.as_deref(), ""),
-            ClaudeMdOwnership::Block,
-        )
     };
     owned.claude_md = Some(ownership);
     let prior = match (ownership, was, current) {

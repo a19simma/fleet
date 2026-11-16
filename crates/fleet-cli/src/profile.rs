@@ -367,7 +367,7 @@ pub mod local {
     use sha2::{Digest, Sha256};
 
     use crate::CliError;
-    use crate::profile_apply::{self, DriftMode, RealFs, Recovered};
+    use crate::profile_apply::{self, DriftMode, RealFs, Recovered, SwitchOptions};
     use crate::profile_store::{
         RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot, resolve_store_root,
     };
@@ -1244,6 +1244,10 @@ pub mod local {
         /// Apply a profile from another origin, its allow rules and imports outside the target.
         #[arg(long)]
         pub trust: bool,
+        /// Compose the pulled Platform layer, and the pulled Box layer of BOX when named, into
+        /// CLAUDE.md. Off by default; layers come from `fleet layer pull`.
+        #[arg(long, value_name = "BOX", num_args = 0..=1)]
+        pub with_layer: Option<Option<String>>,
     }
 
     /// Arguments of `fleet profile restore`.
@@ -1270,6 +1274,28 @@ pub mod local {
         mode: DriftMode,
         trust: bool,
         dry_run: bool,
+        with_layer: Option<WithLayer>,
+    }
+
+    struct WithLayer {
+        box_ref: Option<RefName>,
+    }
+
+    fn layer_line(report: &mut String, layers: Option<&profile_apply::Layers>) {
+        let Some(layers) = layers else {
+            return;
+        };
+        let mut names = Vec::new();
+        if layers.platform.is_some() {
+            names.push("platform");
+        }
+        if layers.box_layer.is_some() {
+            names.push("box");
+        }
+        if names.is_empty() {
+            names.push("none");
+        }
+        let _ = writeln!(report, "with layers: {}", names.join(", "));
     }
 
     fn has_allow(profile: &Profile) -> bool {
@@ -1308,6 +1334,17 @@ pub mod local {
         } else {
             Trust::Untrusted
         };
+        let layers = job
+            .with_layer
+            .as_ref()
+            .map(|ask| {
+                crate::layer::pulled(job.store, profile.platform_layer, ask.box_ref.as_ref())
+            })
+            .transpose()?;
+        let options = SwitchOptions {
+            mode: job.mode.clone(),
+            layers,
+        };
         let label = job.name.as_str();
         let mut report = String::new();
         if foreign {
@@ -1317,9 +1354,10 @@ pub mod local {
             ));
         }
         let Some(lock) = lock else {
-            let preview =
-                profile_apply::preview(&RealFs, job.store, job.target, job.name, trust, &job.mode)
-                    .inspect_err(|e| drift_refused(job, e, out))?;
+            let preview = profile_apply::preview_layered(
+                &RealFs, job.store, job.target, job.name, trust, &options,
+            )
+            .inspect_err(|e| drift_refused(job, e, out))?;
             write_drift(&mut report, "drift", &preview.drift);
             if let DriftMode::Capture(new) = &job.mode {
                 let _ = writeln!(report, "would capture {}", new.as_str());
@@ -1327,12 +1365,13 @@ pub mod local {
             if preview.first {
                 let _ = writeln!(report, "would capture a baseline");
             }
+            layer_line(&mut report, options.layers.as_ref());
             let _ = writeln!(report, "would use {label} {}", preview.hash);
             out.write_all(report.as_bytes())?;
             return Ok(());
         };
-        let applied = profile_apply::switch_with(
-            &RealFs, job.store, &lock, job.target, job.name, trust, &job.mode,
+        let applied = profile_apply::switch_layered(
+            &RealFs, job.store, &lock, job.target, job.name, trust, &options,
         )
         .inspect_err(|e| drift_refused(job, e, out))?;
         if let DriftMode::Capture(new) = &job.mode {
@@ -1341,6 +1380,7 @@ pub mod local {
                 let _ = writeln!(report, "captured {} {}", new.as_str(), entry.hash);
             }
         }
+        layer_line(&mut report, options.layers.as_ref());
         let _ = writeln!(report, "using {label} {}", applied.hash);
         out.write_all(report.as_bytes())?;
         Ok(())
@@ -1382,6 +1422,12 @@ pub mod local {
             (None, true) => DriftMode::Discard,
             (None, false) => DriftMode::Refuse,
         };
+        let with_layer = match &args.with_layer {
+            None => None,
+            Some(raw) => Some(WithLayer {
+                box_ref: raw.as_deref().map(crate::layer::use_box_name).transpose()?,
+            }),
+        };
         let paths = Paths::new(env)?;
         let root = paths.store_root(env, args.store.as_deref())?;
         let target = paths.target(args.target.as_deref())?;
@@ -1394,6 +1440,7 @@ pub mod local {
                 mode,
                 trust: args.trust,
                 dry_run: args.dry_run,
+                with_layer,
             },
             out,
         )
@@ -1429,6 +1476,7 @@ pub mod local {
                 mode: DriftMode::Refuse,
                 trust: args.trust,
                 dry_run: args.dry_run,
+                with_layer: None,
             },
             out,
         )
