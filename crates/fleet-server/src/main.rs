@@ -11,9 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use fleet_server::auth::BearerAuth;
-use fleet_server::config::{
-    Config, CredentialsState, Forge, RepoHosts, UpdateRepo, exposed_binds, is_loopback,
-};
+use fleet_server::config::{Config, CredentialsState, Forge, RepoHosts, UpdateRepo, exposed_binds};
 use fleet_server::cred::admin::{AdminError, SETUP_CODE_TTL_HOURS, parse_args, run as run_admin};
 use fleet_server::cred::app_mint::AppClient;
 use fleet_server::cred::forge_verify::{ForgejoVerifier, PgHostDirectory};
@@ -363,20 +361,12 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
 
 /// Logs a warning for each listener bound off the loopback interface.
 fn warn_exposed(config: &Config) {
-    if !is_loopback(&config.listen) {
-        tracing::warn!(
-            listen = %config.listen,
-            "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway"
-        );
-    }
-    if let Some((var, addr)) = exposed_binds(&config.listen, &config.health_listen)
-        .into_iter()
-        .find(|(var, _)| *var == "FLEET_HEALTH_LISTEN")
-    {
-        tracing::warn!(
-            listen = %addr,
-            "{var} is not a loopback address; the health listener is reachable off the host"
-        );
+    for bind in exposed_binds(
+        &config.listen,
+        &config.health_listen,
+        config.internal_listen,
+    ) {
+        tracing::warn!(listen = %bind.addr, "{}", bind.warning);
     }
 }
 

@@ -720,12 +720,46 @@ impl CredentialsState {
     }
 }
 
-/// Lists the listeners bound to a non-loopback address, as `(variable, address)`.
-pub fn exposed_binds(listen: &SocketAddr, health: &SocketAddr) -> Vec<(&'static str, SocketAddr)> {
-    [("FLEET_LISTEN", *listen), ("FLEET_HEALTH_LISTEN", *health)]
-        .into_iter()
-        .filter(|(_, addr)| !is_loopback(addr))
-        .collect()
+/// A listener bound to a non-loopback address, with the operator warning for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExposedBind {
+    /// The environment variable that set the address.
+    pub var: &'static str,
+    /// The bound address, taken from server config.
+    pub addr: SocketAddr,
+    /// The fixed warning text to log.
+    pub warning: &'static str,
+}
+
+/// Lists the listeners bound to a non-loopback address.
+///
+/// `internal` is the optional `FLEET_INTERNAL_LISTEN` address; `None` means the listener is off.
+pub fn exposed_binds(
+    listen: &SocketAddr,
+    health: &SocketAddr,
+    internal: Option<SocketAddr>,
+) -> Vec<ExposedBind> {
+    [
+        Some(ExposedBind {
+            var: "FLEET_LISTEN",
+            addr: *listen,
+            warning: "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway",
+        }),
+        Some(ExposedBind {
+            var: "FLEET_HEALTH_LISTEN",
+            addr: *health,
+            warning: "FLEET_HEALTH_LISTEN is not a loopback address; the health listener is reachable off the host",
+        }),
+        internal.map(|addr| ExposedBind {
+            var: "FLEET_INTERNAL_LISTEN",
+            addr,
+            warning: "FLEET_INTERNAL_LISTEN is not a loopback address and the internal listener is plaintext h2c that accepts browser sessions; keep it on a private network",
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|bind| !is_loopback(&bind.addr))
+    .collect()
 }
 
 /// Whether `addr` binds only the loopback interface, so nothing off the host can reach it.
@@ -1565,15 +1599,31 @@ mod tests {
     fn exposed_binds_names_each_non_loopback_listener() {
         let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let open: SocketAddr = "0.0.0.0:2".parse().unwrap();
-        assert_eq!(exposed_binds(&local, &local), vec![]);
+        let vars =
+            |binds: Vec<ExposedBind>| binds.iter().map(|b| (b.var, b.addr)).collect::<Vec<_>>();
+        assert_eq!(vars(exposed_binds(&local, &local, None)), vec![]);
         assert_eq!(
-            exposed_binds(&local, &open),
+            vars(exposed_binds(&local, &open, None)),
             vec![("FLEET_HEALTH_LISTEN", open)]
         );
         assert_eq!(
-            exposed_binds(&open, &open),
+            vars(exposed_binds(&open, &open, None)),
             vec![("FLEET_LISTEN", open), ("FLEET_HEALTH_LISTEN", open)]
         );
+    }
+
+    #[test]
+    fn exposed_binds_warns_on_an_off_loopback_internal_listener() {
+        let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let open: SocketAddr = "0.0.0.0:3".parse().unwrap();
+        let binds = exposed_binds(&local, &local, Some(open));
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].var, "FLEET_INTERNAL_LISTEN");
+        assert_eq!(binds[0].addr, open);
+        assert!(binds[0].warning.contains("FLEET_INTERNAL_LISTEN"));
+        assert!(binds[0].warning.contains("plaintext h2c"));
+        assert_eq!(exposed_binds(&local, &local, Some(local)), vec![]);
+        assert_eq!(exposed_binds(&local, &local, None), vec![]);
     }
 
     #[test]
