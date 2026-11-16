@@ -628,6 +628,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetWorker", "ClaimJob:box-only"),
     ("FleetWorker", "ReportJob:box-only"),
     ("FleetWorker", "GetProfileBlob:box-only"),
+    ("FleetWorker", "GetJobLayers:box-only"),
     ("FleetWorker", "GetJobTranscript:box-only"),
     ("FleetWorker", "GetJobCredentials:box-only"),
     ("FleetWorker", "GetJobEnvironment:box-only"),

@@ -587,6 +587,110 @@ fn worker_error(err: &StoreError) -> Status {
     }
 }
 
+const SELECT_LEASED_LAYER_PINS: &str = "SELECT user_id, platform_layer_version, \
+     platform_layer_hash, box_layer_version, box_layer_hash FROM jobs \
+     WHERE job_id = $1 AND attempt = $2 AND box = $3 AND state = 'RUNNING' \
+     AND lease_expires_at > now() AND ($4::bigint IS NULL OR user_id = $4)";
+
+type LayerPins = (
+    Option<i64>,
+    Option<i32>,
+    Option<String>,
+    Option<i32>,
+    Option<String>,
+);
+
+fn job_layers_not_found() -> Status {
+    Status::not_found(fleet_proto::ERR_JOB_LAYERS_NOT_FOUND)
+}
+
+fn job_layer_pin_mismatch() -> Status {
+    Status::failed_precondition(fleet_proto::ERR_JOB_LAYER_PIN_MISMATCH)
+}
+
+fn job_layers_unavailable(err: &dyn std::fmt::Display) -> Status {
+    tracing::error!(%err, "job layer read failed");
+    Status::unavailable("storage unavailable")
+}
+
+fn pinned_text_matches(version: i32, hash: &str, text: &str, pin: (i32, &str)) -> bool {
+    version == pin.0 && hash == pin.1 && crate::layers::layer_hash(text) == pin.1
+}
+
+/// Reads the Platform and Box layer versions pinned on the Job `request` names, authorised
+/// against its lease the way `GetProfileBlob` is.
+///
+/// The Job must be `RUNNING` at the attempt on `box_name` with an unexpired lease and, for a
+/// per-Box token, owned by the token's User. Any miss, including an invalid or unknown id,
+/// answers `NOT_FOUND` with [`fleet_proto::ERR_JOB_LAYERS_NOT_FOUND`]. A pinned version whose
+/// stored row is missing or hashes differently from the pin answers `FAILED_PRECONDITION`
+/// with [`fleet_proto::ERR_JOB_LAYER_PIN_MISMATCH`]. A layer the Job does not pin, as with the
+/// Platform layer off, is left unset.
+async fn job_layers(
+    pool: &sqlx::PgPool,
+    request: &fleet_proto::v1::GetJobLayersRequest,
+    box_name: &str,
+    owner: Option<i64>,
+) -> Result<fleet_proto::v1::GetJobLayersReply, Status> {
+    validate_job_id(&request.job_id).map_err(|_| job_layers_not_found())?;
+    let attempt = i32::try_from(request.attempt).map_err(|_| job_layers_not_found())?;
+    let (user_id, platform_version, platform_hash, box_version, box_hash) =
+        sqlx::query_as::<_, LayerPins>(SELECT_LEASED_LAYER_PINS)
+            .bind(&request.job_id)
+            .bind(attempt)
+            .bind(box_name)
+            .bind(owner)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| job_layers_unavailable(&err))?
+            .ok_or_else(job_layers_not_found)?;
+    let platform = match (platform_version, platform_hash) {
+        (None, None) => None,
+        (Some(version), Some(hash)) => {
+            let layer = crate::layers::platform_version(pool, version)
+                .await
+                .map_err(|err| job_layers_unavailable(&err))?
+                .ok_or_else(job_layer_pin_mismatch)?;
+            if !pinned_text_matches(layer.version, &layer.hash, &layer.text, (version, &hash)) {
+                return Err(job_layer_pin_mismatch());
+            }
+            Some(fleet_proto::v1::PlatformLayer {
+                version: layer.version,
+                text: layer.text,
+                hash: layer.hash,
+            })
+        }
+        _ => return Err(job_layer_pin_mismatch()),
+    };
+    let box_layer = match (box_version, box_hash, user_id) {
+        (None, None, _) => None,
+        (Some(version), Some(hash), Some(user_id)) => {
+            let layer = crate::layers::box_version(pool, user_id, box_name, version)
+                .await
+                .map_err(|err| job_layers_unavailable(&err))?
+                .ok_or_else(job_layer_pin_mismatch)?;
+            if !pinned_text_matches(layer.version, &layer.hash, &layer.text, (version, &hash)) {
+                return Err(job_layer_pin_mismatch());
+            }
+            let mode = match layer.mode {
+                crate::layers::BoxLayerMode::Append => fleet_proto::v1::BoxLayerMode::Append,
+                crate::layers::BoxLayerMode::Replace => fleet_proto::v1::BoxLayerMode::Replace,
+            };
+            Some(fleet_proto::v1::BoxLayer {
+                version: layer.version,
+                mode: mode.into(),
+                text: layer.text,
+                hash: layer.hash,
+            })
+        }
+        _ => return Err(job_layer_pin_mismatch()),
+    };
+    Ok(fleet_proto::v1::GetJobLayersReply {
+        platform,
+        box_layer,
+    })
+}
+
 #[tonic::async_trait]
 impl FleetWorker for FleetService {
     async fn claim_job(
@@ -630,6 +734,20 @@ impl FleetWorker for FleetService {
             .await
             .map_err(|err| worker_error(&err))?;
         Ok(Response::new(reply))
+    }
+
+    async fn get_job_layers(
+        &self,
+        request: Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+        bound_box(&request, &request.get_ref().r#box)?;
+        let owner = bound_user(&request);
+        let request = request.into_inner();
+        let name = validate_box(&request.r#box)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        job_layers(self.store.pool(), &request, name.as_str(), owner)
+            .await
+            .map(Response::new)
     }
 
     async fn get_job_transcript(

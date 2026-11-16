@@ -264,6 +264,7 @@ service FleetWorker {
   rpc ClaimJob(ClaimJobRequest) returns (ClaimJobReply);
   rpc ReportJob(ReportJobRequest) returns (ReportJobReply);
   rpc GetProfileBlob(GetProfileBlobRequest) returns (GetProfileBlobReply);
+  rpc GetJobLayers(GetJobLayersRequest) returns (GetJobLayersReply);
   rpc GetJobTranscript(GetJobTranscriptRequest) returns (GetJobTranscriptReply);
   rpc GetJobCredentials(GetJobCredentialsRequest) returns (GetJobCredentialsReply);
   rpc GetJobEnvironment(GetJobEnvironmentRequest) returns (GetJobEnvironmentReply);
@@ -647,6 +648,19 @@ message GetProfileBlobReply {
   ProfileRef profile = 1;
   bytes content = 2;
   repeated CatalogItem catalog = 3;
+}
+
+message GetJobLayersRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+// The layer versions pinned on the leased Job (ADR-0080, ADR-0081). A layer is unset when the
+// Job pins none, as for a Job with the Platform layer off. Each hash equals the Job pin.
+message GetJobLayersReply {
+  PlatformLayer platform = 1;
+  BoxLayer box_layer = 2;
 }
 
 message SubmitJobRequest {
