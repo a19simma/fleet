@@ -25,17 +25,19 @@ use fleet_proto::v1::{
     ListBoxesPageRequest, ListEnvironmentsRequest, ListJobsPageRequest, ListPasskeysRequest,
     RevokeApiTokenRequest, SubmitJobRequest,
 };
+use fleet_server::auth::client_identity::{ClientIdentity, VerifyClient, VerifyFuture};
 use fleet_server::auth::{
     BearerAuth, CSRF_HEADER, CSRF_INVALID, CSRF_REQUIRED, SESSION_HEADER, SESSION_INVALID,
     SESSION_NOT_ON_LISTENER, SESSION_REQUIRED,
 };
-use fleet_server::config::Token;
+use fleet_server::config::{ClientSubject, Token};
 use fleet_server::cred::UserError;
 use fleet_server::cred::seal::FileSealer;
 use fleet_server::cred::users::{MAX_LIVE_API_TOKENS, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::service::{UpdateRelay, internal_router, router};
 use fleet_server::store::Store;
+use hyper::header::HeaderMap;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
 use tonic::transport::server::TcpIncoming;
@@ -48,6 +50,17 @@ const CSRF: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const ALICE_COOKIE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BOB_COOKIE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const UNKNOWN_ID: i64 = 999_999;
+
+struct Trusted;
+
+impl VerifyClient for Trusted {
+    fn verify_headers<'a>(&'a self, _: &'a HeaderMap) -> VerifyFuture<'a> {
+        Box::pin(std::future::ready(Ok(ClientSubject::parse(
+            "system:serviceaccount:fleet:fleet-poc",
+        )
+        .unwrap())))
+    }
+}
 
 struct Rig {
     addr: SocketAddr,
@@ -126,6 +139,7 @@ async fn start(pool: PgPool) -> Rig {
     tokio::spawn(
         internal_router(
             &store,
+            &ClientIdentity::new(Trusted),
             &auth,
             None,
             Some(environments),

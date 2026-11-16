@@ -24,7 +24,11 @@
 //!
 //! A browser session is the third credential (ADR-0072), accepted only on the internal listener
 //! built with [`BearerAuth::with_session_arm`]. See [`session`].
+//!
+//! The internal listener checks the caller's workload identity in [`client_identity`] before
+//! this layer runs (ADR-0073).
 
+pub mod client_identity;
 pub mod client_verifier;
 mod session;
 

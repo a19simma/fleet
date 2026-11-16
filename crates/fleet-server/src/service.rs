@@ -89,6 +89,7 @@ use tonic::{Request, Response, Status};
 use tonic_prost::prost::Message;
 use tower::layer::util::{Identity, Stack};
 
+use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 use crate::catalog;
 
@@ -2016,33 +2017,39 @@ pub fn router_with_environments(
     ))
 }
 
-/// Builds the gRPC router of the internal listener: the services of [`router`] behind `auth`
-/// with the browser session arm on (ADR-0042).
+/// Builds the gRPC router of the internal listener: the services of [`router`] behind `client`,
+/// then `auth` with the browser session arm on (ADR-0042, ADR-0073).
 ///
-/// [`serve_internal`] serves this router. Its callers are the proof-of-concept frontends
-/// and fleet-ui, which is not deployed. The listener does not authenticate its callers; a
-/// request authenticates with a bearer token or a browser session.
+/// [`serve_internal`] serves this router. Its callers are the proof-of-concept frontends and
+/// fleet-ui. `client` is the outer layer: a request without a verified `x-fleet-client` token
+/// gets `UNAUTHENTICATED` before its bearer token or session is looked up. A verified request
+/// then authenticates with a bearer token or a browser session.
 pub fn internal_router(
     store: &Store,
+    client: &ClientIdentity,
     auth: &BearerAuth,
     credentials: Option<CredentialService>,
     environments: Option<EnvironmentService>,
     update: UpdateRelay,
-) -> Router<Stack<BearerAuth, Identity>> {
+) -> Router<Stack<BearerAuth, Stack<ClientIdentity, Identity>>> {
     let auth = auth.clone().with_session_arm();
     server()
+        .layer(client.clone())
         .layer(auth.clone())
         .add_routes(routes(store, &auth, credentials, environments, update))
 }
 
-/// Serves [`internal_router`] until `shutdown` resolves: the gRPC services with the browser
-/// session arm on and no web pages. The routes match [`serve_with_environments`].
+/// Serves [`internal_router`] until `shutdown` resolves: the gRPC services behind the client
+/// identity check, with the browser session arm on and no web pages. The routes match
+/// [`serve_with_environments`].
 ///
 /// # Errors
 ///
 /// Returns the transport error that stopped the server.
+#[expect(clippy::too_many_arguments, reason = "one argument per listener part")]
 pub async fn serve_internal(
     store: &Store,
+    client: &ClientIdentity,
     auth: &BearerAuth,
     credentials: Option<CredentialService>,
     environments: Option<EnvironmentService>,
@@ -2050,7 +2057,7 @@ pub async fn serve_internal(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    internal_router(store, auth, credentials, environments, update)
+    internal_router(store, client, auth, credentials, environments, update)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
 }

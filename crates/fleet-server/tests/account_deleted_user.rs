@@ -16,11 +16,13 @@ use std::time::Duration;
 
 use fleet_proto::v1::fleet_account_client::FleetAccountClient;
 use fleet_proto::v1::{CreateApiTokenReply, CreateApiTokenRequest, DeletePasskeyRequest};
+use fleet_server::auth::client_identity::{ClientIdentity, VerifyClient, VerifyFuture};
 use fleet_server::auth::{BearerAuth, CSRF_HEADER, SESSION_HEADER, SESSION_INVALID};
-use fleet_server::config::Token;
+use fleet_server::config::{ClientSubject, Token};
 use fleet_server::cred::users::Users;
 use fleet_server::service::{UpdateRelay, internal_router};
 use fleet_server::store::Store;
+use hyper::header::HeaderMap;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
 use tonic::transport::server::TcpIncoming;
@@ -67,6 +69,17 @@ impl Errors {
     }
 }
 
+struct Trusted;
+
+impl VerifyClient for Trusted {
+    fn verify_headers<'a>(&'a self, _: &'a HeaderMap) -> VerifyFuture<'a> {
+        Box::pin(std::future::ready(Ok(ClientSubject::parse(
+            "system:serviceaccount:fleet:fleet-poc",
+        )
+        .unwrap())))
+    }
+}
+
 struct Rig {
     addr: SocketAddr,
     pool: PgPool,
@@ -83,8 +96,15 @@ async fn start(pool: PgPool) -> Rig {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
     tokio::spawn(
-        internal_router(&store, &auth, None, None, UpdateRelay::default())
-            .serve_with_incoming(incoming),
+        internal_router(
+            &store,
+            &ClientIdentity::new(Trusted),
+            &auth,
+            None,
+            None,
+            UpdateRelay::default(),
+        )
+        .serve_with_incoming(incoming),
     );
     Rig { addr, pool }
 }
