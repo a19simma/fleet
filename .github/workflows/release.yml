@@ -380,7 +380,7 @@ jobs:
           if [ -n "$SIGNING_PASSWORD" ]; then
             printf '%s\n' "$SIGNING_PASSWORD" | minisign -S -H -s "$key" -m manifest.json
           else
-            minisign -S -H -W -s "$key" -m manifest.json
+            minisign -S -H -s "$key" -m manifest.json </dev/null
           fi
           test "$(sed -n 2p manifest.json.minisig | base64 -d | head -c 2)" = "ED"
       - name: Verify
