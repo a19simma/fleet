@@ -18,7 +18,7 @@ While `FLEET_SERVER_URL` is set it sends a heartbeat to the server every 30 s wi
 
 ## Install
 
-Releases are on GitHub. The release holds two tools in separate archives (`fleetd-<target>.tar.gz` and `fleet-cli-<target>.tar.gz`), so a single `github:` entry cannot pick both. Declare each one in `mise.toml` with an `asset_pattern`:
+Releases up to v0.5.0 are on GitHub. From v0.5.1 releases publish only on Forgejo (ADR-0082), and the `github:` entries below do not reach them; ADR-0082 picks no replacement mise source. Boxes install through `deploy/box/install.sh` (deploy/README.md). A GitHub release holds two tools in separate archives (`fleetd-<target>.tar.gz` and `fleet-cli-<target>.tar.gz`), so a single `github:` entry cannot pick both. Declare each one in `mise.toml` with an `asset_pattern`:
 
 ```toml
 [tool_alias]

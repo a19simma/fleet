@@ -26,7 +26,7 @@ Defaults accepted with the cut:
 - The hook gap is accepted, because the recovery poll covers it (ADR-0012).
 - The ADR status flip is held. ADRs 0011 to 0017 stay Proposed.
 
-Public repo: the fleet repo ships publicly with GitHub releases, and Boxes install the binaries through mise (ADR-0017). Nothing in it may hold a hostname, a tailnet address, a token or a private infra detail. Config comes from env and files.
+Public repo: the fleet repo ships publicly, and Boxes install the binaries through mise (ADR-0017). Since ADR-0082 releases publish on Forgejo and Boxes install through `deploy/box/install.sh`. Nothing in it may hold a hostname, a tailnet address, a token or a private infra detail. Config comes from env and files.
 
 ## Goals and non-goals
 
