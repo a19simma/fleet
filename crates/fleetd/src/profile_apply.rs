@@ -439,7 +439,8 @@ pub fn apply_effective(
 /// composed from the Platform layer, the Profile text and the Box layer of `instructions`.
 ///
 /// The Platform layer applies only when it is present and the Profile toggle is on. A runner
-/// other than claude also gets `AGENTS.md`, the same bytes as `CLAUDE.md`.
+/// other than claude also gets `AGENTS.md`: the Composed text with the context files inline,
+/// where `CLAUDE.md` imports them with `@` lines.
 ///
 /// With [`Profile::default`] and no items, the no-profile case, the Floor applies to the
 /// bundle's own `allow` and `deny`, and every other `permissions` key of the bundle stays.
@@ -845,9 +846,13 @@ fn settle<F: Future>(future: F) -> Option<F::Output> {
 /// and a legacy snapshot that fails its caps, ids or digests. [`LoadError::from_pull`] keeps
 /// the reason fleetd reported before the pull moved to the core.
 ///
+/// The pull runs over the reply in hand and must finish on its first poll. A pull that
+/// returns `Pending` there maps to [`LoadError::Fetch`].
+///
 /// # Errors
 ///
-/// Returns the [`LoadError`] of the first check that fails.
+/// Returns the [`LoadError`] of the first check that fails, and [`LoadError::Fetch`] when the
+/// pull returns `Pending`.
 pub fn load_stamped(
     expected: &ProfileRef,
     reply: &GetProfileBlobReply,

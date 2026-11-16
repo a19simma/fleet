@@ -913,15 +913,16 @@ async fn a_kimi_job_on_the_default_bundle_keeps_an_empty_kimi_code_home() -> Tes
 #[test]
 fn a_kimi_home_that_fails_after_writing_agents_md_leaves_nothing() -> TestResult {
     let root = TempDir::new()?;
-    let built = fleetd::agent::kimi::KimiHome::create_with(
+    let built = fleetd::agent::kimi::KimiHome::create(
         root.path(),
         "job1",
+        1,
         Some(u32::MAX - 1),
         Some(b"rules"),
     );
     assert!(built.is_err());
     assert!(root.path().join(".kimi").is_dir());
-    assert!(!root.path().join(".kimi").join("job1").exists());
+    assert!(!root.path().join(".kimi").join("job1.1").exists());
     Ok(())
 }
 

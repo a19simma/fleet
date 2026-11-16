@@ -438,7 +438,7 @@ fn control_old_0700_kimi_home_is_eacces() -> TestResult {
     if outside_container() {
         return Ok(());
     }
-    let home = KimiHome::create(Path::new(JOBS), "kimi_control")?;
+    let home = KimiHome::create(Path::new(JOBS), "kimi_control", 0, None, None)?;
     let out = Command::new("sudo")
         .args(["-n", "setpriv"])
         .arg(format!("--reuid={JOB_UID}"))

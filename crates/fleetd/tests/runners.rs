@@ -179,9 +179,9 @@ fn only_the_codex_api_key_reaches_the_child_env() {
 #[test]
 fn the_per_job_codex_home_is_private_and_removed_on_drop() -> TestResult {
     let root = TempDir::new()?;
-    let home = CodexHome::create(root.path(), "job1")?;
+    let home = CodexHome::create(root.path(), "job1", 0, None)?;
     let path = home.path().to_path_buf();
-    assert_eq!(path, root.path().join(".codex").join("job1"));
+    assert_eq!(path, root.path().join(".codex").join("job1.0"));
     assert_eq!(
         std::fs::metadata(&path)?.permissions().mode() & 0o777,
         0o700
@@ -202,7 +202,7 @@ fn the_per_job_codex_home_is_private_and_removed_on_drop() -> TestResult {
 fn a_codex_home_rejects_a_bad_job_id() -> TestResult {
     let root = TempDir::new()?;
     for id in ["", "..", "a/b"] {
-        assert!(CodexHome::create(root.path(), id).is_err());
+        assert!(CodexHome::create(root.path(), id, 0, None).is_err());
     }
     Ok(())
 }
@@ -239,7 +239,7 @@ fn a_deny_holds_with_hooks_disabled() -> TestResult {
     }
 
     let root = TempDir::new()?;
-    let home = CodexHome::create(root.path(), "job1")?;
+    let home = CodexHome::create(root.path(), "job1", 0, None)?;
     assert!(!home.path().join("hooks.json").exists());
     assert_eq!(
         std::fs::read_to_string(home.path().join("rules").join("default.rules"))?,

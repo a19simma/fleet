@@ -1123,7 +1123,8 @@ impl<R: Reporter> AgentRunner<R> {
     /// with [`LayerRefusal::JudgeProfile`] before any fetch. A job without a Profile, and every
     /// judge job, keeps the box bundle laid out by [`profile_apply::apply_layered`] under
     /// [`fleet_core::Profile::default`]: its `CLAUDE.md` composed with the layers, and an
-    /// `AGENTS.md` of the same text under a runner other than claude. Only a Profile bundle
+    /// `AGENTS.md` of the Composed text with the context inline under a runner other than
+    /// claude. Only a Profile bundle
     /// changes the agent argv and prompt.
     ///
     /// The ceilings are [`RunConfig::max_turns`] and [`RunConfig::max_budget_usd`]. Call
@@ -1429,9 +1430,10 @@ impl<R: Reporter> AgentRunner<R> {
     /// The stream forgets the feed when the agent run ends, and `finish` resumes it from a
     /// carry, so the job is over only after both. This drops a carry that nothing resumed,
     /// the phases and publish state kept for the job, forgets the feed, and fires the
-    /// [`JobEnd`] hooks (fetch and proxy counters, registry entries). The job id keys all of
-    /// it, and a retry attempt of the same id starts from nothing, because each attempt ends
-    /// here. Safe to call twice and for an unknown job.
+    /// [`JobEnd`] hooks (fetch and proxy counters, registry entries). The carry, phases,
+    /// notes and Codex or Kimi home are keyed by job id and attempt, so a late call for an
+    /// old attempt leaves a retry's home in place; the rest is keyed by job id, and a retry
+    /// attempt of the same id starts from nothing, because each attempt ends here. Safe to call twice and for an unknown job.
     pub fn end_job(&self, job: &Job) {
         let key = Self::carry_key(job);
         self.carries
@@ -1452,8 +1454,8 @@ impl<R: Reporter> AgentRunner<R> {
             .remove(&job.job_id);
         self.forget_publish(&job.job_id);
         self.forget_job_redactor(&job.job_id);
-        self.forget_codex_home(&job.job_id);
-        self.forget_kimi_home(&job.job_id);
+        self.forget_codex_home(job);
+        self.forget_kimi_home(job);
         if let Some(feeds) = &self.feeds {
             feeds.forget(&job.job_id);
         }
@@ -1963,7 +1965,7 @@ impl<R: Reporter> AgentRunner<R> {
 
     async fn stop_capture(&self, job: &Job, capture: Option<Capture>) {
         let Some(capture) = capture else { return };
-        let kimi_home = self.kimi_home_path(&job.job_id);
+        let kimi_home = self.kimi_home_path(job);
         let gathered = capture.stop(kimi_home.as_deref()).await;
         self.gathered
             .lock()
@@ -3794,7 +3796,7 @@ mod tests {
             .clone();
         assert_eq!(spec.argv.first(), Some(&OsString::from("codex-fake")));
         assert_eq!(spec.argv.get(1), Some(&OsString::from("exec")));
-        let home = dir.path().join(".codex").join("job1");
+        let home = dir.path().join(".codex").join("job1.0");
         assert!(home.is_dir());
         runner.end_job(&job);
         assert!(!home.exists());
@@ -3860,7 +3862,7 @@ mod tests {
             ["kimi-fake", "-p", "do it", "--output-format", "stream-json"]
         );
         assert_eq!(spec.cwd, dir.path());
-        let home = dir.path().join(".kimi").join("job1");
+        let home = dir.path().join(".kimi").join("job1.0");
         assert!(home.is_dir());
         runner.end_job(&job);
         assert!(!home.exists());
@@ -4702,5 +4704,124 @@ mod tests {
             *seen.lock().unwrap_or_else(PoisonError::into_inner),
             ["job1", "job1"]
         );
+    }
+
+    fn bundle_with_agents_md(
+        text: &str,
+    ) -> Result<crate::agent_config::Bundle, Box<dyn std::error::Error>> {
+        let mut files = crate::agent_config::Bundle::default().files().clone();
+        files.insert(
+            PathBuf::from(crate::agent_config::AGENTS_MD),
+            text.as_bytes().to_vec(),
+        );
+        Ok(crate::agent_config::Bundle::from_files(files)?)
+    }
+
+    fn attempt_of(agent: &str, attempt: u32) -> Job {
+        Job {
+            agent: agent.into(),
+            attempt,
+            ..test_job()
+        }
+    }
+
+    fn home_of(runner: &AgentRunner<Replies>, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
+        if job.agent == "codex" {
+            runner.codex_home(job, cwd)
+        } else {
+            runner.kimi_home(job, cwd)
+        }
+    }
+
+    #[test]
+    fn a_retry_attempt_gets_a_fresh_home_with_its_own_agents_md()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let mut runner = AgentRunner::new(
+                test_config(dir.path()),
+                Replies { cancel: false },
+                Redactor::default(),
+            );
+            runner.config.bundle = bundle_with_agents_md("first attempt\n")?;
+            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
+            runner.config.bundle = bundle_with_agents_md("second attempt\n")?;
+            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
+            assert_ne!(first, second, "{agent}");
+            assert_eq!(
+                std::fs::read_to_string(second.join("AGENTS.md"))?,
+                "second attempt\n",
+                "{agent}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(first.join("AGENTS.md"))?,
+                "first attempt\n",
+                "{agent}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_end_job_for_an_old_attempt_leaves_the_retry_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let mut runner = AgentRunner::new(
+                test_config(dir.path()),
+                Replies { cancel: false },
+                Redactor::default(),
+            );
+            runner.config.bundle = bundle_with_agents_md("rules\n")?;
+            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
+            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
+            runner.end_job(&attempt_of(agent, 1));
+            assert!(!first.exists(), "{agent}");
+            assert!(second.join("AGENTS.md").is_file(), "{agent}");
+            assert_eq!(home_of(&runner, &attempt_of(agent, 2), &cwd)?, second);
+            runner.end_job(&attempt_of(agent, 2));
+            assert!(!second.exists(), "{agent}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_and_kimi_agents_md_inline_the_context_with_no_import_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = Profile {
+            claude_md: Some("rules\n".to_owned()),
+            context_files: vec![fleet_core::ContextFile {
+                path: "notes/a.md".to_owned(),
+                text: "alpha context".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let (base, reply) = profile_job(&profile);
+            let job = Job {
+                agent: agent.into(),
+                ..base
+            };
+            let runner =
+                AgentRunner::new(test_config(dir.path()), Served(reply), Redactor::default());
+            runner.load_profile(&job, "b").await?;
+            let home = if agent == "codex" {
+                runner.codex_home(&job, &cwd)?
+            } else {
+                runner.kimi_home(&job, &cwd)?
+            };
+            let text = std::fs::read_to_string(home.join("AGENTS.md"))?;
+            assert!(text.contains("alpha context"), "{agent}: {text:?}");
+            assert!(
+                text.lines().all(|line| !line.starts_with('@')),
+                "{agent}: {text:?}"
+            );
+            runner.end_job(&job);
+        }
+        Ok(())
     }
 }

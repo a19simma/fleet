@@ -1,8 +1,9 @@
 //! The Codex job path of the runner (ADR-0044).
 //!
 //! A Codex job runs the argv and environment of [`crate::agent::codex`]. Its one secret is the
-//! `codex_api_key` the credential holder gave this job, and its `CODEX_HOME` lives in the
-//! runner until [`AgentRunner::end_job`] drops it.
+//! `codex_api_key` the credential holder gave this job, and the `CODEX_HOME` of each attempt
+//! lives in the runner, keyed by job id and attempt, until [`AgentRunner::end_job`] for that
+//! attempt drops it.
 
 use std::ffi::OsString;
 use std::io;
@@ -22,29 +23,36 @@ impl<R: Reporter> AgentRunner<R> {
             && crate::agent::resolve(&job.agent).is_some_and(|runner| runner.name() == codex::NAME)
     }
 
-    /// The per-job `CODEX_HOME` of `job`, built under the jobs root on the first call with the
-    /// `AGENTS.md` of the job's bundle and kept until [`AgentRunner::end_job`].
+    /// The per-attempt `CODEX_HOME` of `job`, built under the jobs root on the first call with
+    /// the `AGENTS.md` of the attempt's bundle and kept until [`AgentRunner::end_job`] for the
+    /// same attempt.
     pub(crate) fn codex_home(&self, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
         let agents_md = self.with_bundle(job, |bundle| bundle.agents_md().map(<[u8]>::to_vec));
         let mut homes = self
             .codex_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(home) = homes.get(&job.job_id) {
+        let key = Self::carry_key(job);
+        if let Some(home) = homes.get(&key) {
             return Ok(home.path().to_path_buf());
         }
-        let home = CodexHome::create_with(self.jobs_root(cwd), &job.job_id, agents_md.as_deref())?;
+        let home = CodexHome::create(
+            self.jobs_root(cwd),
+            &job.job_id,
+            job.attempt,
+            agents_md.as_deref(),
+        )?;
         let path = home.path().to_path_buf();
-        homes.insert(job.job_id.clone(), home);
+        homes.insert(key, home);
         drop(homes);
         Ok(path)
     }
 
-    pub(crate) fn forget_codex_home(&self, job_id: &str) {
+    pub(crate) fn forget_codex_home(&self, job: &Job) {
         self.codex_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(job_id);
+            .remove(&Self::carry_key(job));
     }
 
     fn codex_api_key(&self, job_id: &str) -> Option<String> {
@@ -72,9 +80,11 @@ impl<R: Reporter> AgentRunner<R> {
             self.config.codex_bin.as_path(),
             &CodexJob { prompt, cwd, model },
         );
-        let codex_home = self
-            .codex_home(job, cwd)
-            .unwrap_or_else(|_| self.jobs_root(cwd).join(".codex").join(&job.job_id));
+        let codex_home = self.codex_home(job, cwd).unwrap_or_else(|_| {
+            self.jobs_root(cwd)
+                .join(".codex")
+                .join(format!("{}.{}", job.job_id, job.attempt))
+        });
         let key = self.codex_api_key(&job.job_id);
         let mut env = codex::env(
             &self.config.base_env,

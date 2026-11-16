@@ -1026,7 +1026,7 @@ mod tests {
                 .get(std::ffi::OsStr::new("CODEX_HOME"))
                 .ok_or("CODEX_HOME")?,
         );
-        assert_eq!(home, dir.path().join(".codex").join("job1"));
+        assert_eq!(home, dir.path().join(".codex").join("job1.0"));
         assert!(home.join("config.toml").is_file());
         assert_eq!(codex_spec(&runner, dir.path(), "job1"), spec);
         runner.end_job(&codex_job("job1"));
@@ -1199,7 +1199,7 @@ mod tests {
                 .get(std::ffi::OsStr::new("KIMI_CODE_HOME"))
                 .ok_or("KIMI_CODE_HOME")?,
         );
-        assert_eq!(home, dir.path().join(".kimi").join("job1"));
+        assert_eq!(home, dir.path().join(".kimi").join("job1.0"));
         assert_eq!(
             std::fs::metadata(&home)?.permissions().mode() & 0o777,
             0o700

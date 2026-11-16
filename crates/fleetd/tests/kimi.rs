@@ -228,9 +228,9 @@ fn the_model_name_reaches_only_its_own_variable() {
 #[test]
 fn the_per_job_kimi_home_is_private_empty_and_removed_on_drop() -> TestResult {
     let root = TempDir::new()?;
-    let home = KimiHome::create(root.path(), "job1")?;
+    let home = KimiHome::create(root.path(), "job1", 0, None, None)?;
     let path = home.path().to_path_buf();
-    assert_eq!(path, root.path().join(".kimi").join("job1"));
+    assert_eq!(path, root.path().join(".kimi").join("job1.0"));
     assert_eq!(
         std::fs::metadata(&path)?.permissions().mode() & 0o777,
         0o700
@@ -246,7 +246,7 @@ fn the_per_job_kimi_home_is_private_empty_and_removed_on_drop() -> TestResult {
 fn a_kimi_home_rejects_a_bad_job_id() -> TestResult {
     let root = TempDir::new()?;
     for id in ["", "..", "a/b"] {
-        assert!(KimiHome::create(root.path(), id).is_err());
+        assert!(KimiHome::create(root.path(), id, 0, None, None).is_err());
     }
     Ok(())
 }
@@ -271,4 +271,18 @@ fn the_user_agent_is_left_alone() {
         env.keys()
             .all(|name| !name.to_string_lossy().to_uppercase().contains("USER_AGENT"))
     );
+}
+
+#[test]
+fn agents_md_is_written_private_in_the_attempt_home() -> TestResult {
+    let root = TempDir::new()?;
+    let home = KimiHome::create(root.path(), "job1", 3, None, Some(b"rules\n"))?;
+    assert_eq!(home.path(), root.path().join(".kimi").join("job1.3"));
+    let target = home.path().join("AGENTS.md");
+    assert_eq!(std::fs::read(&target)?, b"rules\n");
+    assert_eq!(
+        std::fs::metadata(&target)?.permissions().mode() & 0o7777,
+        0o600
+    );
+    Ok(())
 }
