@@ -824,6 +824,31 @@ fn pin_text(pin: &fleet_proto::v1::LayerPin) -> String {
     format!("v{} {}", pin.version, pin.hash)
 }
 
+/// The layer pins the job page shows.
+///
+/// The pins come from the Job row itself, read in the same query as every other field, so a
+/// claim between two reads never splits them. The Batch mismatch flag comes from the separate
+/// pins read and shows only when that read saw the same Box pin as the Job row.
+#[derive(Debug, PartialEq, Eq)]
+struct LayerView {
+    platform: Option<String>,
+    platform_off: bool,
+    box_layer: Option<String>,
+    box_layer_mismatch: bool,
+}
+
+fn layer_view(job: &Job, flags: &fleet_proto::v1::GetJobPinsReply) -> LayerView {
+    let pins = job.layer_pins.clone().unwrap_or_default();
+    let box_layer_mismatch =
+        flags.box_layer_mismatch && pins.box_layer.is_some() && flags.box_layer == pins.box_layer;
+    LayerView {
+        platform: pins.platform.as_ref().map(pin_text),
+        platform_off: pins.platform_off,
+        box_layer: pins.box_layer.as_ref().map(pin_text),
+        box_layer_mismatch,
+    }
+}
+
 fn badge_class(state: &str) -> &'static str {
     match state {
         "JOB_STATE_RUNNING" => "badge badge-sm badge-warning",
@@ -905,13 +930,12 @@ async fn job_page(cx: &Cx) -> Result<impl View> {
         Err(StoreError::NotFound | StoreError::InvalidJob(_)) => return Err(not_found().into()),
         Err(err) => return Err(internal(&err)),
     };
-    let pins = match store.get_job_pins_for(session.user_id, id).await {
-        Ok(pins) => pins,
+    let flags = match store.get_job_pins_for(session.user_id, id).await {
+        Ok(flags) => flags,
         Err(StoreError::NotFound) => return Err(not_found().into()),
         Err(err) => return Err(internal(&err)),
     };
-    let platform_pin = pins.platform.as_ref().map(pin_text);
-    let box_pin = pins.box_layer.as_ref().map(pin_text);
+    let pins = layer_view(&job, &flags);
     let raw = wants_raw(cx);
     let transcript = load(store, owner, id, raw, Ceilings::DEFAULT)
         .await
@@ -957,7 +981,7 @@ async fn job_page(cx: &Cx) -> Result<impl View> {
                             <dd class="min-w-0 break-all">
                                 if pins.platform_off {
                                     <span id="platform-off" class="text-warning">"platform layer off"</span>
-                                } else if let Some(text) = platform_pin.as_deref() {
+                                } else if let Some(text) = pins.platform.as_deref() {
                                     (text)
                                 } else {
                                     <span id="platform-none" class="text-base-content/60">"none"</span>
@@ -965,7 +989,7 @@ async fn job_page(cx: &Cx) -> Result<impl View> {
                             </dd>
                             <dt class="text-base-content/60">"Box layer"</dt>
                             <dd class="min-w-0 break-all">
-                                if let Some(text) = box_pin.as_deref() {
+                                if let Some(text) = pins.box_layer.as_deref() {
                                     (text)
                                 } else {
                                     <span id="box-layer-none" class="text-base-content/60">"none"</span>
@@ -994,6 +1018,71 @@ mod tests {
         rows: 3,
         render: 100,
     };
+
+    fn pin(version: u32, hash: char) -> fleet_proto::v1::LayerPin {
+        fleet_proto::v1::LayerPin {
+            version,
+            hash: hash.to_string().repeat(64),
+        }
+    }
+
+    fn claimed_job() -> Job {
+        Job {
+            layer_pins: Some(fleet_proto::v1::JobLayerPins {
+                platform: Some(pin(3, '1')),
+                platform_off: false,
+                box_layer: Some(pin(2, '2')),
+            }),
+            ..Job::default()
+        }
+    }
+
+    #[test]
+    fn a_job_claimed_between_the_reads_still_shows_its_pins() {
+        let before_claim = fleet_proto::v1::GetJobPinsReply {
+            platform: Some(pin(3, '1')),
+            ..fleet_proto::v1::GetJobPinsReply::default()
+        };
+        let view = layer_view(&claimed_job(), &before_claim);
+        assert_eq!(view.box_layer, Some(format!("v2 {}", "2".repeat(64))));
+        assert_eq!(view.platform, Some(format!("v3 {}", "1".repeat(64))));
+        assert!(!view.box_layer_mismatch);
+    }
+
+    #[test]
+    fn a_job_requeued_between_the_reads_keeps_its_row_pins_without_a_stale_flag() {
+        let job = Job::default();
+        let flags = fleet_proto::v1::GetJobPinsReply {
+            platform: Some(pin(3, '1')),
+            platform_off: true,
+            box_layer: Some(pin(2, '2')),
+            box_layer_mismatch: true,
+            ..fleet_proto::v1::GetJobPinsReply::default()
+        };
+        assert_eq!(
+            layer_view(&job, &flags),
+            LayerView {
+                platform: None,
+                platform_off: false,
+                box_layer: None,
+                box_layer_mismatch: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_mismatch_flag_shows_only_for_the_same_box_pin() {
+        let mut flags = fleet_proto::v1::GetJobPinsReply {
+            box_layer: Some(pin(2, '2')),
+            box_layer_mismatch: true,
+            ..fleet_proto::v1::GetJobPinsReply::default()
+        };
+        assert!(layer_view(&claimed_job(), &flags).box_layer_mismatch);
+        flags.box_layer = Some(pin(4, '4'));
+        assert!(!layer_view(&claimed_job(), &flags).box_layer_mismatch);
+        flags.box_layer = None;
+        assert!(!layer_view(&Job::default(), &flags).box_layer_mismatch);
+    }
 
     #[test]
     fn the_pager_stops_at_the_row_ceiling() {
