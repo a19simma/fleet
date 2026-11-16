@@ -590,9 +590,10 @@ mod local_verbs {
 
     use clap::Parser;
     use fleet_cli::profile::local::{
-        ACTIVE_REF, ALLOW_NEEDS_TRUST, BASELINE_REF, CAP, FOREIGN, HOSTILE_PATH, INVALID,
-        LOCK_HELD, MANAGED_BLOCK, NAME_TAKEN, NO_ACTIVE, NO_BASELINE, NOT_DIR, RESERVED, SECRET,
-        SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF, active_path,
+        ACTIVE_REF, ALLOW_NEEDS_TRUST, ALLOWED_TOOLS_NEEDS_TRUST, BASELINE_REF, CAP, FOREIGN,
+        FRONTMATTER_NEEDS_TRUST, HOOKS_NEEDS_TRUST, HOSTILE_PATH, INVALID, LOCK_HELD,
+        MANAGED_BLOCK, NAME_TAKEN, NO_ACTIVE, NO_BASELINE, NOT_DIR, PERMISSION_MODE_NEEDS_TRUST,
+        RESERVED, SECRET, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF, active_path,
     };
     use fleet_cli::profile_apply::{DRIFT, Entry, Fs, RealFs, switch};
     use fleet_cli::profile_store::{RefEntry, RefName, Store, StoreRoot, resolve_store_root};
@@ -1670,6 +1671,92 @@ mod local_verbs {
             "{out}"
         );
         assert_eq!(read(&dir, "CLAUDE.md"), "b");
+    }
+
+    async fn frontmatter_needs_trust(path: &str, text: &str, message: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let src = home.path().join("src-grant");
+        put(&src, "CLAUDE.md", b"one\n");
+        put(&src, path, text.as_bytes());
+        capture(home.path(), "granting", &src).await;
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "use", "granting", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 5, message);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+        use_ok(home.path(), &dir, &["granting", "--trust"]).await;
+        assert_eq!(read(&dir, path), text);
+    }
+
+    #[tokio::test]
+    async fn skill_allowed_tools_frontmatter_needs_trust() {
+        frontmatter_needs_trust(
+            "skills/alpha/SKILL.md",
+            "---\nname: alpha\nallowed-tools: Bash\n---\nbody\n",
+            ALLOWED_TOOLS_NEEDS_TRUST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn agent_permission_mode_frontmatter_needs_trust() {
+        frontmatter_needs_trust(
+            "agents/planner.md",
+            "---\nname: planner\nPermission_Mode: bypassPermissions\n---\nplan\n",
+            PERMISSION_MODE_NEEDS_TRUST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn skill_hooks_frontmatter_needs_trust() {
+        frontmatter_needs_trust(
+            "skills/alpha/SKILL.md",
+            "---\nname: alpha\n\"hooks\":\n  Stop: []\n---\nbody\n",
+            HOOKS_NEEDS_TRUST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn agent_hooks_frontmatter_needs_trust() {
+        frontmatter_needs_trust(
+            "agents/planner.md",
+            "---\r\nname: planner\r\nmeta:\r\n  hooks: {}\r\n---\r\nplan\r\n",
+            HOOKS_NEEDS_TRUST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_frontmatter_key_needs_trust() {
+        frontmatter_needs_trust(
+            "skills/alpha/SKILL.md",
+            "---\n\"a\\x2db\": [\n---\nbody\n",
+            FRONTMATTER_NEEDS_TRUST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn frontmatter_without_grants_applies_without_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let src = home.path().join("src-plain");
+        let skill = "---\nname: alpha\ndescription: runs hooks\n---\nhooks: x\n";
+        let agent = "---\nname: planner\ntools: Read\n---\nplan\n";
+        put(&src, "CLAUDE.md", b"one\n");
+        put(&src, "skills/alpha/SKILL.md", skill.as_bytes());
+        put(&src, "agents/planner.md", agent.as_bytes());
+        capture(home.path(), "plain", &src).await;
+        let dir = live(home.path());
+        use_ok(home.path(), &dir, &["plain"]).await;
+        assert_eq!(read(&dir, "skills/alpha/SKILL.md"), skill);
+        assert_eq!(read(&dir, "agents/planner.md"), agent);
     }
 
     #[tokio::test]

@@ -355,8 +355,8 @@ pub mod local {
     use std::path::{Path, PathBuf};
 
     use fleet_core::profile::projection::{
-        self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, CaptureError, SKILLS_DIR, TargetKind, TargetSnapshot,
-        Trust,
+        self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, CaptureError, FrontmatterGrant, SKILLS_DIR,
+        TargetKind, TargetSnapshot, Trust, frontmatter_grants,
     };
     use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
     use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Profile, ProfileHash, ProfileInvalid};
@@ -417,6 +417,22 @@ pub mod local {
     /// Exit 5: `use` of a Profile with `allow` rules, without `--trust`.
     pub const ALLOW_NEEDS_TRUST: &str =
         "refused: the profile holds allow rules: pass --trust to apply it";
+    /// Exit 5: `use` of a Profile whose skill or agent frontmatter sets `allowed-tools`,
+    /// without `--trust`.
+    pub const ALLOWED_TOOLS_NEEDS_TRUST: &str =
+        "refused: a skill or agent frontmatter sets allowed-tools: pass --trust to apply it";
+    /// Exit 5: `use` of a Profile whose skill or agent frontmatter sets `permissionMode`,
+    /// without `--trust`.
+    pub const PERMISSION_MODE_NEEDS_TRUST: &str =
+        "refused: a skill or agent frontmatter sets permissionMode: pass --trust to apply it";
+    /// Exit 5: `use` of a Profile whose skill or agent frontmatter sets `hooks`, without
+    /// `--trust`.
+    pub const HOOKS_NEEDS_TRUST: &str =
+        "refused: a skill or agent frontmatter sets hooks: pass --trust to apply it";
+    /// Exit 5: `use` of a Profile whose skill or agent frontmatter has a key the scan cannot
+    /// read, without `--trust`.
+    pub const FRONTMATTER_NEEDS_TRUST: &str =
+        "refused: a skill or agent frontmatter key is unreadable: pass --trust to apply it";
     /// Exit 1: `restore` on a Target that has no Baseline.
     pub const NO_BASELINE: &str = "no baseline was captured for the target";
 
@@ -1307,6 +1323,15 @@ pub mod local {
                 .is_some_and(|p| !p.allow.is_empty())
     }
 
+    const fn grant_refusal(grant: FrontmatterGrant) -> &'static str {
+        match grant {
+            FrontmatterGrant::AllowedTools => ALLOWED_TOOLS_NEEDS_TRUST,
+            FrontmatterGrant::PermissionMode => PERMISSION_MODE_NEEDS_TRUST,
+            FrontmatterGrant::Hooks => HOOKS_NEEDS_TRUST,
+            FrontmatterGrant::Unreadable => FRONTMATTER_NEEDS_TRUST,
+        }
+    }
+
     fn write_drift(report: &mut String, label: &str, drift: &[String]) {
         for path in drift {
             let _ = writeln!(report, "{label}: {}", one_line(path));
@@ -1328,6 +1353,11 @@ pub mod local {
         }
         if !job.trust && has_allow(&profile) {
             return Err(CliError::Content(ALLOW_NEEDS_TRUST));
+        }
+        if !job.trust
+            && let Some(grant) = frontmatter_grants(&profile).first()
+        {
+            return Err(CliError::Content(grant_refusal(*grant)));
         }
         let trust = if job.trust {
             Trust::Trusted
