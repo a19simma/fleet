@@ -432,7 +432,7 @@ async fn an_admin_post_one_byte_over_the_cap_is_refused_without_echo(pool: PgPoo
     assert!(body.len() <= MAX_LAYER_FORM_BYTES);
     let before = h.versions().await;
     let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
-    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text);
+    assert_inline_error(&reply, "The layer text is too large.", &text);
     assert_eq!(h.versions().await, before);
     h.control(&root).await;
     h.finish().await;
@@ -453,7 +453,7 @@ async fn multibyte_text_under_the_cap_in_chars_but_over_in_bytes_is_refused(pool
             Some(&edit_body(&root.csrf, &text)),
         )
         .await;
-    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text);
+    assert_inline_error(&reply, "The layer text is too large.", &text);
     assert_eq!(h.versions().await, before);
     h.control(&root).await;
     h.finish().await;
@@ -535,7 +535,7 @@ async fn a_blank_save_is_refused_inline_and_keeps_the_text(pool: PgPool) {
             .await;
         assert_inline_error(
             &reply,
-            "the layer text is empty",
+            "The layer text is empty.",
             &blank.replace("\r\n", "\n"),
         );
     }
@@ -685,5 +685,25 @@ async fn the_versions_table_scopes_its_headers_and_shows_utc_minutes(pool: PgPoo
         "{}",
         page.body
     );
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_clear_shows_a_cleared_status_line(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "old rules")
+        .await
+        .unwrap();
+    let body = format!("csrf={}&clear=1", encode(&root.csrf));
+    let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
+    assert_eq!(reply.status, 303);
+    let page = h.send_to("GET", SAVED, Some(&root.cookie), None).await;
+    let status = element(&page.body, "platform-layer-saved");
+    assert!(
+        status.contains("Cleared the Platform layer (version 2)."),
+        "{status}"
+    );
+    assert!(!status.contains("Saved"), "{status}");
     h.finish().await;
 }

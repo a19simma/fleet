@@ -548,9 +548,11 @@ pub(super) fn query_flag(cx: &Cx, key: &str, value: &str) -> bool {
 
 /// Renders every plain-text error response as an HTML page in the [`bare`] frame.
 ///
-/// The page keeps the status and the response headers, and shows the status reason, the
-/// status code and the server's fixed message. A message over [`MAX_ERROR_TEXT_BYTES`] is
-/// dropped. Redirects and non-text responses pass through unchanged.
+/// The page keeps the status and the response headers, and shows the status reason in
+/// sentence case, the status code and the server's fixed message. The message loses a
+/// leading copy of the reason and is left out when nothing else remains; the stylesheet
+/// capitalises its first letter. A message over
+/// [`MAX_ERROR_TEXT_BYTES`] is dropped. Redirects and non-text responses pass through unchanged.
 struct ErrorPages;
 
 impl Layer for ErrorPages {
@@ -584,15 +586,18 @@ async fn error_page(cx: &Cx, response: Response) -> Result<Response> {
         .await
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
-    let reason = status.canonical_reason().unwrap_or("Error").to_owned();
+    let reason = sentence(status.canonical_reason().unwrap_or("Error"));
+    let message = error_detail(&reason, &message);
     let code = status.as_u16().to_string();
     let mut page = view! { cx =>
         (status)
         bare(title: "fleet error", mode: "",
             <h1 class="mb-2 text-sm font-bold">(reason.as_str())</h1>
             <p id="error-status">(code.as_str())</p>
-            <p id="error-message" class="mb-3 text-xs">(message.as_str())</p>
-            <a class="link link-hover text-xs" href="/">"Back to fleet"</a>
+            if let Some(line) = message.as_ref() {
+                <p id="error-message" class="mb-3 text-xs">(line.as_str())</p>
+            }
+            <a class="link link-accent inline-flex min-h-[24px] items-center text-xs" href="/">"Back to fleet"</a>
         )
     }
     .first()
@@ -604,6 +609,25 @@ async fn error_page(cx: &Cx, response: Response) -> Result<Response> {
         }
     }
     Ok(page)
+}
+
+fn sentence(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut chars = lower.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+fn error_detail(reason: &str, message: &str) -> Option<String> {
+    let lower = reason.to_lowercase();
+    let trimmed = message.trim();
+    let rest = trimmed
+        .get(..lower.len())
+        .filter(|head| head.eq_ignore_ascii_case(&lower))
+        .map_or(trimmed, |_| &trimmed[lower.len()..]);
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
 }
 
 fn builder(

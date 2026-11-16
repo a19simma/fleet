@@ -538,7 +538,7 @@ async fn every_error_status_renders_in_the_html_shell_without_echo(pool: PgPool)
     let cookie = h.cookie().await;
     let unknown = h.get(&format!("/{ERROR_MARKER}"), Some(&cookie)).await;
     assert_error_page(&unknown, 404, "unknown path");
-    assert!(unknown.body.contains("Not Found"));
+    assert!(unknown.body.contains("Not found"));
     let missing_box = h.get("/box-tokens/layer", Some(&cookie)).await;
     assert_error_page(&missing_box, 404, "missing box param");
     let unknown_box = h
@@ -810,4 +810,68 @@ async fn the_job_transcript_page_has_no_inline_style_and_known_classes(pool: PgP
     let pretty = h.get(&format!("/jobs/{id}"), Some(&cookie)).await;
     assert!(pretty.body.contains("data-kind=\"tool\""));
     h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_error_page_back_link_is_an_accent_link_with_a_24px_target(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let missing = h.get("/no-such-page", Some(&cookie)).await;
+    let link = tags(&missing.body, "a")
+        .into_iter()
+        .find(|t| attr(t, "href") == Some("/"))
+        .unwrap_or_default();
+    let class = attr(link, "class").unwrap_or_default();
+    let classes: Vec<&str> = class.split(' ').collect();
+    for want in [
+        "link",
+        "link-accent",
+        "inline-flex",
+        "items-center",
+        "min-h-[24px]",
+    ] {
+        assert!(classes.contains(&want), "{link} {want}");
+    }
+    assert!(!classes.contains(&"link-hover"), "{link}");
+    assert!(STYLE_CSS.contains(".min-h-\\[24px\\]{min-height:24px}"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_error_page_names_the_status_once_in_sentence_case(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let missing = h.get("/no-such-page", Some(&cookie)).await;
+    assert!(
+        missing
+            .body
+            .contains("<h1 class=\"mb-2 text-sm font-bold\">Not found</h1>"),
+        "{}",
+        missing.body
+    );
+    assert!(!missing.body.contains("Not Found"));
+    assert!(
+        !missing.body.to_lowercase().contains(">not found</p>"),
+        "{}",
+        missing.body
+    );
+    let over = format!("csrf={CSRF}&url={}", "q".repeat(MAX_BODY_BYTES));
+    let too_large = h.post("/repos/add", &cookie, &over).await;
+    assert!(
+        too_large.body.contains(">Payload too large</h1>"),
+        "{}",
+        too_large.body
+    );
+    h.finish().await;
+}
+
+#[test]
+fn small_inputs_and_table_links_have_a_24px_minimum_target() {
+    for rule in [
+        "main .input-sm{min-block-size:24px}",
+        "main td a.link{min-inline-size:24px}",
+        "#error-message:first-letter{text-transform:uppercase}",
+    ] {
+        assert!(STYLE_CSS.contains(rule), "missing {rule}");
+    }
 }

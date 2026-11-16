@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 
 use fleet_core::BoxName;
-use fleet_proto::{ERR_BOX_LAYER_MODE, ERR_LAYER_TOO_LARGE};
+use fleet_proto::ERR_BOX_LAYER_MODE;
 use topcoat::{
     Result,
     context::Cx,
@@ -145,7 +145,7 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <p id="notice" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
                 }
                 <p class="mb-2 text-xs text-base-content/60">"Enroll a Box from a shell with " <code>(ENROLL_HINT)</code></p>
-                <div class="overflow-x-auto">
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Box tokens">
                     <table class="table table-zebra table-xs">
                         <thead>
                             <tr>
@@ -161,14 +161,14 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                         <tbody>
                             for row in rows {
                                 <tr>
-                                    <td>(row.box_name)</td>
+                                    <td>(row.box_name.as_str())</td>
                                     if row.status == "active" {
                                         <td class="whitespace-nowrap">
-                                            <a class="link link-hover mr-2 text-xs" href=(row.layer)>"Layer"</a>
+                                            <a class="link link-hover mr-2 text-xs" href=(row.layer) aria-label=(format!("Layer for {}", row.box_name))>"Layer"</a>
                                             <form class="inline" method="post" action="/box-tokens/revoke">
                                                 <input type="hidden" name="csrf" value=(csrf.as_str())>
                                                 <input type="hidden" name="id" value=(row.id)>
-                                                <button class="btn btn-xs btn-outline btn-error" type="submit">"Revoke"</button>
+                                                <button class="btn btn-xs btn-outline btn-error" type="submit" aria-label=(format!("Revoke {}", row.box_name))>"Revoke"</button>
                                             </form>
                                         </td>
                                     } else {
@@ -189,7 +189,8 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <input type="hidden" name="csrf" value=(csrf.as_str())>
                     <fieldset class="fieldset">
                         <label class="label" for="box-name">"Box"</label>
-                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off">
+                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off" aria-describedby="box-name-hint">
+                        <p id="box-name-hint" class="text-xs text-base-content/60">"box- followed by digits"</p>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="box-label">"Label"</label>
@@ -334,7 +335,7 @@ async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> R
             let draft = BoxDraft {
                 text,
                 mode,
-                error: ERR_LAYER_TOO_LARGE,
+                error: super::layers::ERR_TEXT_TOO_LARGE,
             };
             render_box(cx, session, name, Some(draft)).await
         }

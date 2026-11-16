@@ -36,6 +36,7 @@ const THEIRS: &str = concat!("box-", "2");
 const REVOKED: &str = concat!("box-", "3");
 const EXPIRED: &str = concat!("box-", "4");
 const UNKNOWN: &str = concat!("box-", "9");
+const TOO_LARGE: &str = "The layer text is too large.";
 const ERR_MODE: &str = "box layer mode must be append or replace";
 
 struct Session {
@@ -562,7 +563,7 @@ async fn text_one_byte_over_the_cap_is_refused_without_echo(pool: PgPool) {
     let body = edit(&alice.csrf, MINE, "append", &text);
     assert!(body.len() <= MAX_LAYER_FORM_BYTES);
     let reply = h.refused(&alice, &body, 400).await;
-    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text, "append");
+    assert_inline_error(&reply, TOO_LARGE, &text, "append");
     h.control(&alice, "append", "control").await;
     h.finish().await;
 }
@@ -578,7 +579,7 @@ async fn multibyte_text_under_the_cap_in_chars_but_over_in_bytes_is_refused(pool
     let reply = h
         .refused(&alice, &edit(&alice.csrf, MINE, "replace", &text), 400)
         .await;
-    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text, "replace");
+    assert_inline_error(&reply, TOO_LARGE, &text, "replace");
     h.control(&alice, "append", "control").await;
     h.finish().await;
 }
@@ -592,7 +593,7 @@ async fn the_route_body_limit_admits_its_size_and_refuses_one_byte_more(pool: Pg
     let at_limit = format!("{head}{}", "q".repeat(MAX_LAYER_FORM_BYTES - head.len()));
     assert_eq!(at_limit.len(), MAX_LAYER_FORM_BYTES);
     let reply = h.refused(&alice, &at_limit, 400).await;
-    assert!(reply.body.contains(fleet_proto::ERR_LAYER_TOO_LARGE));
+    assert!(reply.body.contains(TOO_LARGE));
     let over = format!("{at_limit}q");
     let reply = h.refused(&alice, &over, 413).await;
     assert!(!reply.body.contains("qqqqqqqq"));
@@ -855,7 +856,13 @@ async fn an_invalid_mode_and_an_unknown_box_render_the_html_error_page(pool: PgP
         assert!(reply.body.contains("href=\"/\""));
         assert!(!reply.body.contains("echo-me-not"));
     }
-    assert!(mode.body.contains(ERR_MODE));
+    assert!(mode.body.contains(">Bad request</h1>"), "{}", mode.body);
+    assert!(!mode.body.contains("bad request:"), "{}", mode.body);
+    assert!(
+        mode.body.contains(&format!(">{ERR_MODE}</p>")),
+        "{}",
+        mode.body
+    );
     h.finish().await;
 }
 
@@ -894,5 +901,65 @@ async fn the_box_token_list_puts_the_actions_beside_the_box_name(pool: PgPool) {
     let second = row.split("<td").nth(2).unwrap();
     assert!(second.contains("Layer"), "{row}");
     assert!(second.contains("Revoke"), "{row}");
+    h.finish().await;
+}
+
+fn row_of<'a>(body: &'a str, name: &str) -> &'a str {
+    let start = body.find(&format!("<td>{name}</td>")).unwrap_or_default();
+    let row = &body[start..];
+    &row[..row.find("</tr>").unwrap_or_default()]
+}
+
+#[sqlx::test]
+async fn each_token_row_names_its_box_in_the_layer_and_revoke_labels(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    h.hold(&alice, UNKNOWN).await;
+    let reply = h.send("GET", "/box-tokens", Some(&alice.cookie), "").await;
+    assert_eq!(reply.status, 200);
+    for name in [MINE, UNKNOWN] {
+        let row = row_of(&reply.body, name);
+        assert!(
+            row.contains(&format!("aria-label=\"Layer for {name}\"")),
+            "{row}"
+        );
+        assert!(
+            row.contains(&format!("aria-label=\"Revoke {name}\"")),
+            "{row}"
+        );
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_token_table_scroller_is_a_focusable_labelled_region(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    let reply = h.send("GET", "/box-tokens", Some(&alice.cookie), "").await;
+    let at = reply.body.find("<table").unwrap_or_default();
+    let before = &reply.body[..at];
+    let open = &before[before.rfind("<div").unwrap_or_default()..];
+    assert!(open.contains("overflow-x-auto"), "{open}");
+    assert!(open.contains("tabindex=\"0\""), "{open}");
+    assert!(open.contains("role=\"region\""), "{open}");
+    assert!(open.contains("aria-label=\"Box tokens\""), "{open}");
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_issue_form_explains_the_box_name_format(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let reply = h.send("GET", "/box-tokens", Some(&alice.cookie), "").await;
+    let input = &reply.body[reply.body.find("id=\"box-name\"").unwrap_or_default()..];
+    let input = &input[..input.find('>').unwrap_or_default()];
+    assert!(
+        input.contains("aria-describedby=\"box-name-hint\""),
+        "{input}"
+    );
+    let hint = element(&reply.body, "box-name-hint");
+    assert!(hint.contains("box- followed by digits"), "{hint}");
     h.finish().await;
 }

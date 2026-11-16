@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 
-use fleet_proto::ERR_LAYER_TOO_LARGE;
 use topcoat::{
     Result,
     context::Cx,
@@ -42,7 +41,8 @@ pub(super) const PATH: &str = "/layers/platform";
 const SAVED_PATH: &str = "/layers/platform?saved=1";
 const HISTORY_LIMIT: u16 = 50;
 const ERR_TEXT_MISSING: &str = "the layer text is missing";
-const ERR_TEXT_EMPTY: &str = "the layer text is empty";
+const ERR_TEXT_EMPTY: &str = "The layer text is empty.";
+pub(super) const ERR_TEXT_TOO_LARGE: &str = "The layer text is too large.";
 const ERR_CLEAR_FIELD: &str = "the clear field must be 1";
 
 const VERSIONS: &str = "\
@@ -96,7 +96,7 @@ async fn platform_layer_post(
         Err(LayerError::TooLarge) => {
             let draft = Draft {
                 text,
-                error: ERR_LAYER_TOO_LARGE,
+                error: ERR_TEXT_TOO_LARGE,
             };
             render(cx, session, true, Some(draft)).await
         }
@@ -123,7 +123,13 @@ async fn render(
     let saved = latest
         .as_ref()
         .filter(|_| draft.is_none() && query_flag(cx, "saved", "1"))
-        .map(|layer| format!("Saved Platform layer version {}.", layer.version));
+        .map(|layer| {
+            if layer.text.is_empty() {
+                format!("Cleared the Platform layer (version {}).", layer.version)
+            } else {
+                format!("Saved Platform layer version {}.", layer.version)
+            }
+        });
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     let user = session.username.clone();
     let (text, error) = match draft {
