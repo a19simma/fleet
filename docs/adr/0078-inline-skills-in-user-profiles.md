@@ -54,9 +54,10 @@ Migrations are numbered up front:
 |---|---|
 | 0051 | layer tables (ADRs 0080 and 0081) |
 | 0052 | conversion marker |
-| 0053 | drop `catalog_items` |
+| 0053 | `batch.with_box_layer` (ADR-0080) |
+| 0054 | drop `catalog_items` |
 
-Migration 0053 refuses to run while any skipped Profile is unresolved or any unfinished Job carries snapshot items. An operator resolves every skipped Profile before the drop: its owner saves a fixed version, or an admin records the skip as accepted.
+Migration 0054 refuses to run while any skipped Profile is unresolved or any unfinished Job carries snapshot items. An operator resolves every skipped Profile before the drop: its owner saves a fixed version, or an admin records the skip as accepted.
 
 ### Skills sync with the Profile
 

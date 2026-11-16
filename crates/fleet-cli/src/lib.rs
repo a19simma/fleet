@@ -1519,6 +1519,7 @@ async fn dispatch(
                     agent: agent.unwrap_or_default(),
                     profile: String::new(),
                     environment,
+                    platform_off: false,
                 })
                 .await?
                 .into_inner();

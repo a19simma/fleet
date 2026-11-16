@@ -345,6 +345,7 @@ pub(crate) fn prepare(args: Submit, stdin: &mut impl Read) -> Result<SubmitBatch
         profiles,
         agent: args.agent,
         environment: String::new(),
+        with_box_layer: false,
     })
 }
 

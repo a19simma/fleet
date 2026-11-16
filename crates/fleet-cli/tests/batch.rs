@@ -102,6 +102,7 @@ async fn submitted(pool: &PgPool) -> (Store, String, Vec<String>) {
             profiles: vec!["alpha".into(), "beta".into()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         })
         .await
         .unwrap();

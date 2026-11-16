@@ -134,6 +134,7 @@ pub struct NewJob {
     pub(crate) target_job_id: Option<String>,
     pub(crate) profile: Option<String>,
     pub(crate) environment: EnvRequest,
+    pub(crate) platform_off: bool,
 }
 
 /// A validated final report: the state a box ends its job in and the result fields.
@@ -277,6 +278,7 @@ pub fn validate_submit(request: &SubmitJobRequest) -> Result<NewJob, JobInvalid>
         target_job_id: None,
         profile,
         environment,
+        platform_off: request.platform_off,
     })
 }
 
@@ -331,6 +333,7 @@ pub fn validate_judge(request: &SubmitJudgeRequest) -> Result<NewJob, JobInvalid
         target_job_id: Some(request.target_job_id.clone()),
         profile: None,
         environment: EnvRequest::Bare,
+        platform_off: false,
     })
 }
 

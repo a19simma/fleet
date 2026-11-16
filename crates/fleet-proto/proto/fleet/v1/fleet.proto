@@ -699,6 +699,9 @@ message SubmitJobRequest {
   // Environment name (ADR-0067). Empty means the default behaviour, "-" means none, any other
   // value must pass the Environment name rule.
   string environment = 8;
+  // Turns the Platform layer off for this Job (ADR-0080). False keeps the Profile's choice: it
+  // never turns on a layer the Profile turned off.
+  bool platform_off = 9;
 }
 
 message SubmitJudgeRequest {
@@ -718,6 +721,9 @@ message SubmitBatchRequest {
   // Environment name (ADR-0067), pinned once for every child. Empty means the default
   // behaviour, "-" means none.
   string environment = 8;
+  // Applies the Box layer to every Job of the Batch (ADR-0080). Each Job pins its own Box layer
+  // at claim and records a mismatch when it differs from the first claim in the Batch.
+  bool with_box_layer = 9;
 }
 
 message SubmitBatchReply {

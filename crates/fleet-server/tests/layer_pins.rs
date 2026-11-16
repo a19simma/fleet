@@ -96,6 +96,7 @@ fn request(key: &str, profile: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: profile.to_owned(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -109,7 +110,23 @@ fn batch(key: &str, profiles: &[&str]) -> SubmitBatchRequest {
         profiles: profiles.iter().map(|name| (*name).to_owned()).collect(),
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     }
+}
+
+fn boxed_batch(key: &str, profiles: &[&str]) -> SubmitBatchRequest {
+    SubmitBatchRequest {
+        with_box_layer: true,
+        ..batch(key, profiles)
+    }
+}
+
+async fn mismatch(pool: &PgPool, job_id: &str) -> bool {
+    sqlx::query_scalar("SELECT box_layer_mismatch FROM jobs WHERE job_id = $1")
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn pins(pool: &PgPool, job_id: &str) -> Pins {
@@ -420,6 +437,189 @@ async fn a_new_claim_clears_the_box_pin_of_an_earlier_attempt(pool: PgPool) {
         pins(&pool, &job.job_id).await,
         (None, None, false, None, None)
     );
+}
+
+#[sqlx::test]
+async fn platform_off_on_the_request_pins_no_platform_layer(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    platform(&pool, "platform one").await;
+    let off = SubmitJobRequest {
+        platform_off: true,
+        ..request("request-off", "steady")
+    };
+    let job = store.submit_job_for(Some(alice), &off).await.unwrap();
+    assert_eq!(
+        pins(&pool, &job.job_id).await,
+        (None, None, true, None, None)
+    );
+}
+
+#[sqlx::test]
+async fn platform_off_on_a_legacy_request_pins_no_platform_layer(pool: PgPool) {
+    let store = store(&pool).await;
+    platform(&pool, "platform one").await;
+    let off = SubmitJobRequest {
+        platform_off: true,
+        ..request("legacy-off", "")
+    };
+    let job = store.submit_job(&off).await.unwrap();
+    assert_eq!(
+        pins(&pool, &job.job_id).await,
+        (None, None, true, None, None)
+    );
+}
+
+#[sqlx::test]
+async fn platform_off_false_keeps_the_profiles_platform_off(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "quiet", OFF).await;
+    platform(&pool, "platform one").await;
+    let job = store
+        .submit_job_for(Some(alice), &request("request-on", "quiet"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pins(&pool, &job.job_id).await,
+        (None, None, true, None, None)
+    );
+}
+
+#[sqlx::test]
+async fn a_batch_with_box_layer_pins_each_job_at_claim(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    profile(&pool, alice, "other", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    let pinned = box_layer(&pool, alice, HOLDER, "box one").await;
+    let reply = store
+        .submit_batch_for(Some(alice), &boxed_batch("boxed", &["steady", "other"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        pins(&pool, &reply.job_ids[0]).await,
+        (None, None, false, None, None)
+    );
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    for job_id in &reply.job_ids {
+        assert_eq!(
+            pins(&pool, job_id).await,
+            (
+                None,
+                None,
+                false,
+                Some(pinned.version),
+                Some(pinned.hash.clone())
+            )
+        );
+        assert!(!mismatch(&pool, job_id).await);
+    }
+}
+
+#[sqlx::test]
+async fn a_replayed_batch_with_another_with_box_layer_conflicts(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    store
+        .submit_batch_for(Some(alice), &batch("flip", &["steady"]))
+        .await
+        .unwrap();
+    let err = store
+        .submit_batch_for(Some(alice), &boxed_batch("flip", &["steady"]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, fleet_server::store::StoreError::KeyConflict));
+}
+
+#[sqlx::test]
+async fn a_batch_job_whose_box_layer_differs_from_the_first_is_a_mismatch(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    profile(&pool, alice, "other", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    let first = box_layer(&pool, alice, HOLDER, "box one").await;
+    let reply = store
+        .submit_batch_for(Some(alice), &boxed_batch("differ", &["steady", "other"]))
+        .await
+        .unwrap();
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = box_layer(&pool, alice, HOLDER, "box two").await;
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pins(&pool, &reply.job_ids[0]).await.4,
+        Some(first.hash.clone())
+    );
+    assert!(!mismatch(&pool, &reply.job_ids[0]).await);
+    assert_eq!(pins(&pool, &reply.job_ids[1]).await.4, Some(second.hash));
+    assert!(mismatch(&pool, &reply.job_ids[1]).await);
+}
+
+#[sqlx::test]
+async fn a_static_claim_in_a_with_box_layer_batch_pins_nothing(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    box_layer(&pool, alice, HOLDER, "box one").await;
+    let reply = store
+        .submit_batch_for(Some(alice), &boxed_batch("static", &["steady"]))
+        .await
+        .unwrap();
+    store.claim_job_for(&holder(), None).await.unwrap().unwrap();
+    assert_eq!(
+        pins(&pool, &reply.job_ids[0]).await,
+        (None, None, false, None, None)
+    );
+    assert!(!mismatch(&pool, &reply.job_ids[0]).await);
+}
+
+#[sqlx::test]
+async fn a_box_pin_after_a_first_claim_without_one_is_a_mismatch(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    profile(&pool, alice, "steady", ON).await;
+    profile(&pool, alice, "other", ON).await;
+    token(&pool, alice, HOLDER, "alice").await;
+    let reply = store
+        .submit_batch_for(Some(alice), &boxed_batch("late", &["steady", "other"]))
+        .await
+        .unwrap();
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    let pinned = box_layer(&pool, alice, HOLDER, "box one").await;
+    store
+        .claim_job_for(&holder(), Some(alice))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pins(&pool, &reply.job_ids[0]).await.4, None);
+    assert_eq!(pins(&pool, &reply.job_ids[1]).await.4, Some(pinned.hash));
+    assert!(mismatch(&pool, &reply.job_ids[1]).await);
 }
 
 fn as_user<T>(user_id: i64, message: T) -> Request<T> {

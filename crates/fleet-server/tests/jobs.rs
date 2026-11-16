@@ -72,6 +72,7 @@ fn request(key: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 

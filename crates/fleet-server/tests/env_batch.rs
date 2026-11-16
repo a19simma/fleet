@@ -117,6 +117,7 @@ fn request(key: &str, environment: &str) -> SubmitBatchRequest {
         profiles: vec!["alpha".to_owned(), "beta".to_owned()],
         agent: String::new(),
         environment: environment.to_owned(),
+        with_box_layer: false,
     }
 }
 

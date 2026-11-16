@@ -18,10 +18,10 @@ use crate::store::StoreError;
 /// Most profiles one batch may name.
 pub const MAX_BATCH_PROFILES: usize = 16;
 
-const INSERT_BATCH: &str = "INSERT INTO batch (batch_id, idempotency_key, prompt, repo, base_sha, repeats) \
-     VALUES ($1, $2, $3, $4, $5, 1) ON CONFLICT (idempotency_key) DO NOTHING RETURNING batch_id";
+const INSERT_BATCH: &str = "INSERT INTO batch (batch_id, idempotency_key, prompt, repo, base_sha, repeats, \
+     with_box_layer) VALUES ($1, $2, $3, $4, $5, 1, $6) ON CONFLICT (idempotency_key) DO NOTHING RETURNING batch_id";
 const SELECT_BATCH_BY_KEY: &str =
-    "SELECT batch_id, prompt, repo, base_sha FROM batch WHERE idempotency_key = $1";
+    "SELECT batch_id, prompt, repo, base_sha, with_box_layer FROM batch WHERE idempotency_key = $1";
 const SELECT_BATCH_JOBS: &str = "SELECT job_id, profile_name, profile_id, user_id, agent, environment_id, environment_version FROM jobs WHERE batch_id = $1 ORDER BY batch_pos LIMIT $2";
 const SELECT_BATCH_BY_ID: &str = "SELECT prompt, repo, base_sha, repeats, \
      (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms FROM batch WHERE batch_id = $1";
@@ -84,6 +84,7 @@ pub struct NewBatch {
     profiles: Vec<String>,
     agent: &'static str,
     environment: EnvRequest,
+    with_box_layer: bool,
 }
 
 fn is_sha(text: &str) -> bool {
@@ -123,6 +124,7 @@ pub fn validate_batch(request: &SubmitBatchRequest) -> Result<NewBatch, StoreErr
         agent: request.agent.clone(),
         profile: String::new(),
         environment: request.environment.clone(),
+        platform_off: false,
     })?;
     Ok(NewBatch {
         key: job.key,
@@ -132,6 +134,7 @@ pub fn validate_batch(request: &SubmitBatchRequest) -> Result<NewBatch, StoreErr
         profiles: request.profiles.clone(),
         agent: job.agent,
         environment: job.environment,
+        with_box_layer: request.with_box_layer,
     })
 }
 
@@ -378,6 +381,7 @@ pub(crate) async fn submit(
         .bind(&batch.prompt)
         .bind(&batch.repo)
         .bind(&batch.base_sha)
+        .bind(batch.with_box_layer)
         .fetch_optional(&mut *tx)
         .await?;
     if inserted.is_none() {
@@ -388,7 +392,8 @@ pub(crate) async fn submit(
         let stored_id: String = stored.try_get("batch_id")?;
         let same = stored.try_get::<String, _>("prompt")? == batch.prompt
             && stored.try_get::<String, _>("repo")? == batch.repo
-            && stored.try_get::<String, _>("base_sha")? == batch.base_sha;
+            && stored.try_get::<String, _>("base_sha")? == batch.base_sha
+            && stored.try_get::<bool, _>("with_box_layer")? == batch.with_box_layer;
         let rows = sqlx::query(SELECT_BATCH_JOBS)
             .bind(&stored_id)
             .bind(i64::try_from(MAX_BATCH_PROFILES).unwrap_or(i64::MAX))
@@ -472,6 +477,7 @@ mod tests {
             profiles: vec!["a".to_owned(), "b".to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         }
     }
 

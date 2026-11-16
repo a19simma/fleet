@@ -116,6 +116,7 @@ async fn batch_job(store: &Store, profile: &str) -> String {
             profiles: vec![profile.to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         })
         .await
         .unwrap();
@@ -178,6 +179,7 @@ async fn a_job_without_a_profile_carries_none_and_has_no_blob(pool: PgPool) {
             agent: String::new(),
             profile: String::new(),
             environment: String::new(),
+            platform_off: false,
         })
         .await
         .unwrap();
@@ -403,6 +405,7 @@ async fn the_blob_follows_the_pin_of_either_owner(pool: PgPool) {
             profiles: vec!["alpha".to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         };
         let id = store
             .submit_batch_for(Some(owner), &request)
@@ -519,6 +522,7 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
                 agent: String::new(),
                 profile: "alpha".to_owned(),
                 environment: String::new(),
+                platform_off: false,
             },
         )
         .await
@@ -831,6 +835,7 @@ async fn tools_job(store: &Store, submitter: i64) -> String {
         profiles: vec!["alpha".to_owned()],
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     };
     store
         .submit_batch_for(Some(submitter), &request)

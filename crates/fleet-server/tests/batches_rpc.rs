@@ -90,6 +90,7 @@ fn request(key: &str, profiles: &[&str]) -> SubmitBatchRequest {
         profiles: profiles.iter().map(|p| (*p).to_owned()).collect(),
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     }
 }
 
@@ -530,6 +531,7 @@ async fn plain_jobs_keep_working_beside_batch_jobs(pool: PgPool) {
             agent: String::new(),
             profile: String::new(),
             environment: String::new(),
+            platform_off: false,
         })
         .await
         .unwrap()

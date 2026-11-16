@@ -52,6 +52,7 @@ fn job_request(key: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -119,6 +120,7 @@ async fn world(pool: PgPool) -> World {
                 profiles: vec!["alpha".to_owned()],
                 agent: String::new(),
                 environment: String::new(),
+                with_box_layer: false,
             },
         )
         .await
@@ -308,6 +310,7 @@ async fn a_batch_lists_only_the_callers_jobs(pool: PgPool) {
                 profiles: vec!["alpha".to_owned(), "beta".to_owned()],
                 agent: String::new(),
                 environment: String::new(),
+                with_box_layer: false,
             },
         )
         .await

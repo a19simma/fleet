@@ -218,6 +218,7 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
         agent: String::new(),
         profile: String::new(),
         environment: form.remove("environment").unwrap_or_default(),
+        platform_off: false,
     };
     match store.submit_job_for(Some(session.user_id), &request).await {
         Ok(job) => Ok(see_other(format!("/jobs/{}", job.job_id))),

@@ -59,6 +59,7 @@ async fn serve(pool: PgPool) -> Worker {
             agent: String::new(),
             profile: String::new(),
             environment: String::new(),
+            platform_off: false,
         })
         .await
         .unwrap();

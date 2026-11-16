@@ -139,6 +139,7 @@ impl Harness {
             agent: String::new(),
             profile: String::new(),
             environment: String::new(),
+            platform_off: false,
         };
         self.store
             .submit_job_for(Some(who.user_id), &request)

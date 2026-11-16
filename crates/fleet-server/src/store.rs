@@ -261,7 +261,16 @@ const LOCK_LATEST_BOX_LAYER: &str = "SELECT version, hash FROM box_layer_version
 WHERE user_id = $1 AND box_name = $2 ORDER BY version DESC LIMIT 1 FOR SHARE";
 
 const PIN_BOX_LAYER: &str = "UPDATE jobs SET box_layer_version = $3, box_layer_hash = $4 \
-WHERE job_id = $1 AND user_id = $2 AND batch_id IS NULL";
+WHERE job_id = $1 AND user_id = $2 AND (batch_id IS NULL OR EXISTS ( \
+SELECT 1 FROM batch b WHERE b.batch_id = jobs.batch_id AND b.with_box_layer)) RETURNING batch_id";
+
+const LOCK_CLAIM_BATCH: &str = "SELECT batch_id FROM batch WHERE batch_id = $1 FOR UPDATE";
+
+const MARK_BOX_LAYER_MISMATCH: &str = "UPDATE jobs j SET box_layer_mismatch = true \
+WHERE j.job_id = $1 AND j.box_layer_hash IS NOT NULL AND EXISTS ( \
+SELECT 1 FROM (SELECT e.box_layer_hash FROM jobs e WHERE e.batch_id = j.batch_id \
+AND e.job_id <> j.job_id AND e.claimed_at IS NOT NULL ORDER BY e.claimed_at, e.job_id LIMIT 1) first \
+WHERE first.box_layer_hash IS DISTINCT FROM j.box_layer_hash)";
 
 /// Records the Platform pin of the new Job `job_id` in the submit transaction.
 ///
@@ -317,12 +326,23 @@ async fn pin_box_layer(
         .bind(box_name.as_str())
         .fetch_optional(&mut *conn)
         .await?;
-    if let Some((version, hash)) = latest {
-        sqlx::query(PIN_BOX_LAYER)
+    let Some((version, hash)) = latest else {
+        return Ok(());
+    };
+    let pinned: Option<Option<String>> = sqlx::query_scalar(PIN_BOX_LAYER)
+        .bind(job_id)
+        .bind(owner)
+        .bind(version)
+        .bind(hash)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(Some(batch_id)) = pinned {
+        sqlx::query(LOCK_CLAIM_BATCH)
+            .bind(&batch_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(MARK_BOX_LAYER_MISMATCH)
             .bind(job_id)
-            .bind(owner)
-            .bind(version)
-            .bind(hash)
             .execute(&mut *conn)
             .await?;
     }
@@ -1290,10 +1310,11 @@ impl Store {
             let (environment_id, version) = pin.map_or((None, None), |pin| {
                 (Some(pin.environment_id), Some(pin.version))
             });
-            let platform_off = match &profile {
-                Some((_, pinned)) => profile_platform_off(&mut tx, &pinned.hash).await?,
-                None => false,
-            };
+            let platform_off = job.platform_off
+                || match &profile {
+                    Some((_, pinned)) => profile_platform_off(&mut tx, &pinned.hash).await?,
+                    None => false,
+                };
             let inserted: Option<String> = if let Some((name, pinned)) = profile {
                 sqlx::query_scalar(INSERT_JOB_WITH_PROFILE)
                     .bind(&id)
@@ -1420,7 +1441,7 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some(job_id) = inserted {
-                pin_platform(&mut tx, &job_id, false).await?;
+                pin_platform(&mut tx, &job_id, job.platform_off).await?;
             }
             tx.commit().await?;
         }
@@ -1470,9 +1491,12 @@ impl Store {
     /// pool, and claims any job.
     ///
     /// With `Some(user)` the claim transaction also pins the newest Box layer of `user` for
-    /// `box_name` on a Job outside a Batch (ADR-0080). It reads the user's unrevoked, unexpired
-    /// token row for that name and the newest layer row `FOR SHARE`; with no such token or no
-    /// layer the Job pins no Box layer.
+    /// `box_name` on a Job outside a Batch or in a Batch submitted with `with_box_layer`
+    /// (ADR-0080). It reads the user's unrevoked, unexpired token row for that name and the
+    /// newest layer row `FOR SHARE`; with no such token or no layer the Job pins no Box layer.
+    /// A pinned Batch Job then locks its batch row `FOR UPDATE` and sets `box_layer_mismatch`
+    /// when its Box hash differs from that of the earliest other claim in the Batch, a claim
+    /// that pinned no Box layer included.
     ///
     /// # Errors
     ///

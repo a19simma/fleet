@@ -1469,6 +1469,7 @@ async fn unshare_leaves_a_queued_jobs_snapshot_intact(pool: PgPool) {
                 profiles: vec!["cherry".to_owned()],
                 agent: String::new(),
                 environment: String::new(),
+                with_box_layer: false,
             },
         )
         .await
