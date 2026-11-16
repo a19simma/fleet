@@ -1,0 +1,1984 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+service FleetIngest {
+  rpc PushEvents(PushEventsRequest) returns (PushEventsReply);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+}
+
+service FleetQuery {
+  rpc ListFleet(ListFleetRequest) returns (ListFleetReply);
+}
+
+service FleetJobs {
+  rpc SubmitJob(SubmitJobRequest) returns (Job);
+  rpc GetJob(GetJobRequest) returns (Job);
+  rpc ListJobsPage(ListJobsPageRequest) returns (ListJobsPageReply);
+  rpc ListJobs(ListJobsRequest) returns (ListJobsReply);
+  rpc CancelJob(CancelJobRequest) returns (Job);
+  rpc ReadTranscript(ReadTranscriptRequest) returns (ReadTranscriptReply);
+  rpc ReadJobEvents(ReadJobEventsRequest) returns (ReadJobEventsReply);
+  rpc GetStats(GetStatsRequest) returns (GetStatsReply);
+  rpc GetJobTiming(GetJobTimingRequest) returns (GetJobTimingReply);
+  rpc StreamShellLog(StreamShellLogRequest) returns (stream StreamShellLogChunk);
+}
+
+service FleetProfiles {
+  rpc CreateProfile(CreateProfileRequest) returns (ProfileVersion);
+  rpc GetProfile(GetProfileRequest) returns (ProfileVersion);
+  rpc ListProfiles(ListProfilesRequest) returns (ListProfilesReply);
+  rpc ShareProfile(ShareProfileRequest) returns (Profile);
+  rpc UnshareProfile(UnshareProfileRequest) returns (Profile);
+}
+
+// Read side of the global catalog (ADR-0053). Passes the client scope, then the handler admits only an admin user and lists every item, admin-disabled ones included.
+service FleetCatalog {
+  rpc ListCatalog(ListCatalogRequest) returns (ListCatalogReply);
+}
+
+// Write side of the global catalog (ADR-0053). Admin scope only: no bearer token scope
+// reaches this service until an admin scope exists, so every call is denied.
+service FleetCatalogAdmin {
+  rpc UpsertCatalogItem(UpsertCatalogItemRequest) returns (CatalogItem);
+  rpc SetCatalogItemEnabled(SetCatalogItemEnabledRequest) returns (CatalogItem);
+}
+
+// Per-user capability grants (ADR-0054). Admin scope only: no bearer token scope reaches this
+// service until an admin scope exists, so every call is denied.
+service FleetCapabilityAdmin {
+  rpc GrantCapability(GrantCapabilityRequest) returns (UserCapability);
+  rpc RevokeCapability(RevokeCapabilityRequest) returns (RevokeCapabilityReply);
+  rpc ListCapabilities(ListCapabilitiesRequest) returns (ListCapabilitiesReply);
+}
+
+service FleetJudge {
+  rpc SubmitJudge(SubmitJudgeRequest) returns (Job);
+}
+
+service FleetBatches {
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchReply);
+  rpc GetBatch(GetBatchRequest) returns (GetBatchReply);
+}
+
+service FleetCredentials {
+  rpc PutCredential(PutCredentialRequest) returns (CredentialInfo);
+  rpc ListCredentials(ListCredentialsRequest) returns (ListCredentialsReply);
+  rpc DeleteCredential(DeleteCredentialRequest) returns (DeleteCredentialReply);
+  rpc VerifyCredential(VerifyCredentialRequest) returns (VerifyCredentialReply);
+}
+
+service FleetRepos {
+  rpc AddRepo(AddRepoRequest) returns (RepoInfo);
+  rpc ListRepos(ListReposRequest) returns (ListReposReply);
+  rpc RemoveRepo(RemoveRepoRequest) returns (RemoveRepoReply);
+}
+
+// Git host table (ADR-0068). Any User adds a host, which is always kind `forgejo`; only an admin
+// removes a host or sets `allow_private`. Every reply names a host in its normalised form.
+service FleetHosts {
+  rpc AddHost(AddHostRequest) returns (HostInfo);
+  rpc ListHosts(ListHostsRequest) returns (ListHostsReply);
+  rpc RemoveHost(RemoveHostRequest) returns (RemoveHostReply);
+  rpc ApproveHostPrivate(ApproveHostPrivateRequest) returns (HostInfo);
+  rpc RevokeHostPrivate(RevokeHostPrivateRequest) returns (HostInfo);
+  rpc ListHostRequests(ListHostRequestsRequest) returns (ListHostRequestsReply);
+}
+
+// Browser sessions for the web UI server (ADR-0072). The credential is the session cookie value in
+// metadata `x-fleet-session`; an `authorization` header on the same request is refused. GetSession
+// is a read and needs no CSRF token. EndSession needs `x-fleet-csrf`. A bearer token never reaches
+// this service.
+service FleetSession {
+  rpc GetSession(GetSessionRequest) returns (GetSessionReply);
+  rpc EndSession(EndSessionRequest) returns (EndSessionReply);
+}
+
+message GetSessionRequest {}
+
+// The CSRF token is the session's own; the web UI server echoes it into forms.
+message GetSessionReply {
+  int64 user_id = 1;
+  string username = 2;
+  bool is_admin = 3;
+  string csrf = 4;
+}
+
+message EndSessionRequest {}
+
+message EndSessionReply {}
+
+// The Boxes page read model (ADR-0071): the caller's own Boxes, named by the caller's active Box
+// tokens. Another user's job ids never appear.
+service FleetBoxes {
+  rpc ListBoxesPage(ListBoxesPageRequest) returns (ListBoxesPageReply);
+}
+
+message ListBoxesPageRequest {}
+
+enum BoxPageState {
+  BOX_PAGE_STATE_UNSPECIFIED = 0;
+  BOX_PAGE_STATE_LIVE = 1;
+  BOX_PAGE_STATE_STALE = 2;
+  BOX_PAGE_STATE_LOST = 3;
+  BOX_PAGE_STATE_NEVER = 4;
+}
+
+message BoxPageRow {
+  string name = 1;
+  BoxPageState state = 2;
+  // Empty when the Box never reported.
+  string fleetd_version = 3;
+  // Absent for BOX_PAGE_STATE_NEVER.
+  optional uint64 heartbeat_age_s = 4;
+  // A job of any owner runs on the Box.
+  bool busy = 5;
+  // The running job, present only when the caller owns it.
+  optional string running_job_id = 6;
+}
+
+message ListBoxesPageReply {
+  // Database time of the snapshot, milliseconds since the epoch.
+  uint64 as_of_ms = 1;
+  repeated BoxPageRow rows = 2;
+}
+
+// The account page (ADR-0072): the caller's API tokens and passkeys. Every RPC acts on the caller
+// only; the shared client token and the box token are refused. CreateDeviceCode needs a browser
+// session, because the code enrols a new passkey.
+service FleetAccount {
+  rpc ListApiTokens(ListApiTokensRequest) returns (ListApiTokensReply);
+  rpc CreateApiToken(CreateApiTokenRequest) returns (CreateApiTokenReply);
+  rpc RevokeApiToken(RevokeApiTokenRequest) returns (RevokeApiTokenReply);
+  rpc ListPasskeys(ListPasskeysRequest) returns (ListPasskeysReply);
+  rpc DeletePasskey(DeletePasskeyRequest) returns (DeletePasskeyReply);
+  rpc CreateDeviceCode(CreateDeviceCodeRequest) returns (CreateDeviceCodeReply);
+}
+
+message ListApiTokensRequest {}
+
+message ApiTokenInfo {
+  int64 id = 1;
+  string label = 2;
+  string created_at = 3;
+  bool revoked = 4;
+}
+
+message ListApiTokensReply {
+  repeated ApiTokenInfo tokens = 1;
+}
+
+// The label is at most 64 characters with no control characters.
+message CreateApiTokenRequest {
+  string label = 1;
+}
+
+// The only reply that carries the token value. It is not stored and cannot be read again.
+message CreateApiTokenReply {
+  int64 id = 1;
+  string token = 2;
+}
+
+message RevokeApiTokenRequest {
+  int64 id = 1;
+}
+
+message RevokeApiTokenReply {}
+
+message ListPasskeysRequest {}
+
+message PasskeyInfo {
+  int64 id = 1;
+  string created_at = 2;
+  optional string last_used_at = 3;
+}
+
+message ListPasskeysReply {
+  repeated PasskeyInfo passkeys = 1;
+}
+
+// The caller's last passkey is refused with FAILED_PRECONDITION.
+message DeletePasskeyRequest {
+  int64 id = 1;
+}
+
+message DeletePasskeyReply {}
+
+message CreateDeviceCodeRequest {}
+
+// A single-use code that enrols a passkey on a new device. It replaces the caller's open codes.
+message CreateDeviceCodeReply {
+  string code = 1;
+  uint32 expires_in_minutes = 2;
+}
+
+// Per-Box tokens (ADR-0069). Client scope, per-user API token only: the static client token is
+// refused. Every RPC is owner scoped. A token binds to one Box name and the issuing user.
+service FleetBoxTokens {
+  rpc IssueBoxToken(IssueBoxTokenRequest) returns (IssueBoxTokenReply);
+  rpc ListBoxTokens(ListBoxTokensRequest) returns (ListBoxTokensReply);
+  rpc RevokeBoxToken(RevokeBoxTokenRequest) returns (RevokeBoxTokenReply);
+}
+
+message IssueBoxTokenRequest {
+  string box = 1;
+  string label = 2;
+  // Absent means 90 days. Otherwise 1 to 365; 0 is refused.
+  optional uint32 ttl_days = 3;
+}
+
+// The only reply that carries the token value. It is not stored and cannot be read again.
+message IssueBoxTokenReply {
+  int64 id = 1;
+  string token = 2;
+  string box = 3;
+  string expires_at = 4;
+}
+
+message ListBoxTokensRequest {}
+
+message BoxTokenInfo {
+  int64 id = 1;
+  string box = 2;
+  string label = 3;
+  string created_at = 4;
+  string expires_at = 5;
+  optional string last_used_at = 6;
+  optional string revoked_at = 7;
+}
+
+message ListBoxTokensReply {
+  repeated BoxTokenInfo tokens = 1;
+}
+
+message RevokeBoxTokenRequest {
+  int64 id = 1;
+}
+
+message RevokeBoxTokenReply {}
+
+// Server-side work tracker (ADR-0064). Every mutating request carries a client `key`: a repeat with
+// the same `(project, key)` returns the first result. Items are addressed by their key within a
+// project and projects by name within the caller's account.
+service FleetWork {
+  rpc CreateWorkProject(CreateWorkProjectRequest) returns (WorkProject);
+  rpc ListWorkProjects(ListWorkProjectsRequest) returns (ListWorkProjectsReply);
+  rpc SetWorkSlices(SetWorkSlicesRequest) returns (WorkProject);
+  rpc AddWorkItem(AddWorkItemRequest) returns (WorkItem);
+  rpc ListWorkItems(ListWorkItemsRequest) returns (ListWorkItemsReply);
+  rpc GetWorkItem(GetWorkItemRequest) returns (GetWorkItemReply);
+  rpc AddWorkDep(AddWorkDepRequest) returns (WorkItem);
+  rpc RemoveWorkDep(RemoveWorkDepRequest) returns (WorkItem);
+  rpc CancelWork(CancelWorkRequest) returns (WorkItem);
+  rpc UnblockWork(UnblockWorkRequest) returns (WorkItem);
+  rpc NextWork(NextWorkRequest) returns (NextWorkReply);
+  rpc ClaimWork(ClaimWorkRequest) returns (WorkAttempt);
+  rpc RenewLease(RenewLeaseRequest) returns (WorkAttempt);
+  rpc ReportAttempt(ReportAttemptRequest) returns (WorkAttempt);
+  rpc AddWorkNote(AddWorkNoteRequest) returns (WorkEvent);
+  rpc RecordWorkDefer(RecordWorkDeferRequest) returns (WorkDefer);
+  rpc ResolveWorkDefer(ResolveWorkDeferRequest) returns (WorkDefer);
+  rpc ListWorkDefers(ListWorkDefersRequest) returns (ListWorkDefersReply);
+  rpc ImportWork(ImportWorkRequest) returns (ImportWorkReply);
+  rpc ExportWork(ExportWorkRequest) returns (ExportWorkReply);
+}
+
+service FleetRetro {
+  rpc OpenRetro(OpenRetroRequest) returns (Retro);
+  rpc CloseRetro(CloseRetroRequest) returns (Retro);
+  rpc ListRetros(ListRetrosRequest) returns (ListRetrosReply);
+  rpc FileImprovement(FileImprovementRequest) returns (Improvement);
+  rpc ListImprovements(ListImprovementsRequest) returns (ListImprovementsReply);
+  rpc DispositionImprovement(DispositionImprovementRequest) returns (Improvement);
+  rpc RecordPitfall(RecordPitfallRequest) returns (Pitfall);
+  rpc ListPitfalls(ListPitfallsRequest) returns (ListPitfallsReply);
+  rpc GetWorkBrief(GetWorkBriefRequest) returns (GetWorkBriefReply);
+}
+
+// Suggested edits (ADR-0066). The client scope files, lists and reads. DecideEdit passes only
+// for a per-user API token: the shared client token and the box token are refused.
+service FleetEdit {
+  rpc FileEdit(FileEditRequest) returns (SuggestedEdit);
+  rpc ListEdits(ListEditsRequest) returns (ListEditsReply);
+  rpc GetEdit(GetEditRequest) returns (SuggestedEdit);
+  rpc DecideEdit(DecideEditRequest) returns (SuggestedEdit);
+}
+
+// Job environments (ADR-0067). The caller must be a User: the shared client token and the box
+// token are refused. A foreign name answers exactly as an unknown name. No reply carries a secret
+// value, and PutEnvironmentSecretRequest hides its value under Debug.
+service FleetEnvironments {
+  rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentInfo);
+  rpc ListEnvironments(ListEnvironmentsRequest) returns (ListEnvironmentsReply);
+  rpc GetEnvironment(GetEnvironmentRequest) returns (EnvironmentDetail);
+  rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentReply);
+  rpc PutEnvironmentSecret(PutEnvironmentSecretRequest) returns (PutEnvironmentSecretReply);
+  rpc DeleteEnvironmentSecret(DeleteEnvironmentSecretRequest) returns (DeleteEnvironmentSecretReply);
+  rpc SaveEnvironmentVersion(SaveEnvironmentVersionRequest) returns (SaveEnvironmentVersionReply);
+  rpc GetEnvironmentVersion(GetEnvironmentVersionRequest) returns (EnvironmentVersion);
+  rpc ListEnvironmentVersions(ListEnvironmentVersionsRequest) returns (ListEnvironmentVersionsReply);
+  rpc SetEnvironmentDefault(SetEnvironmentDefaultRequest) returns (SetEnvironmentDefaultReply);
+  rpc GetEnvironmentDefault(GetEnvironmentDefaultRequest) returns (GetEnvironmentDefaultReply);
+  rpc ClearEnvironmentDefault(ClearEnvironmentDefaultRequest) returns (ClearEnvironmentDefaultReply);
+}
+
+service FleetWorker {
+  rpc ClaimJob(ClaimJobRequest) returns (ClaimJobReply);
+  rpc ReportJob(ReportJobRequest) returns (ReportJobReply);
+  rpc GetProfileBlob(GetProfileBlobRequest) returns (GetProfileBlobReply);
+  rpc GetJobTranscript(GetJobTranscriptRequest) returns (GetJobTranscriptReply);
+  rpc GetJobCredentials(GetJobCredentialsRequest) returns (GetJobCredentialsReply);
+  rpc GetJobEnvironment(GetJobEnvironmentRequest) returns (GetJobEnvironmentReply);
+  rpc ReportTiming(ReportTimingRequest) returns (ReportTimingReply);
+  rpc ReportShellLog(ReportShellLogRequest) returns (ReportShellLogReply);
+}
+
+message PutCredentialRequest {
+  string kind = 1;
+  string shape = 2;
+  string value = 3;
+  optional uint64 expires_at_ms = 4;
+  string host = 5;
+}
+
+message CredentialInfo {
+  uint64 id = 1;
+  string kind = 2;
+  string shape = 3;
+  string fingerprint = 4;
+  optional string login = 5;
+  optional uint64 expires_at_ms = 6;
+  string host = 7;
+}
+
+message ListCredentialsRequest {}
+
+message ListCredentialsReply {
+  repeated CredentialInfo credentials = 1;
+}
+
+message DeleteCredentialRequest {
+  uint64 id = 1;
+  string host = 2;
+}
+
+message DeleteCredentialReply {}
+
+message VerifyCredentialRequest {
+  uint64 id = 1;
+}
+
+message VerifyCredentialReply {
+  bool valid = 1;
+  optional string login = 2;
+  optional uint64 expires_at_ms = 3;
+}
+
+message AddRepoRequest {
+  string repo = 1;
+}
+
+message RepoInfo {
+  string host = 1;
+  string path = 2;
+  string forge_kind = 3;
+  bool runnable = 4;
+  uint64 verified_at_ms = 5;
+  optional bool push = 6;
+}
+
+message ListReposRequest {}
+
+message ListReposReply {
+  repeated RepoInfo repos = 1;
+}
+
+message RemoveRepoRequest {
+  string host = 1;
+  string path = 2;
+}
+
+message RemoveRepoReply {}
+
+message AddHostRequest {
+  string host = 1;
+}
+
+message HostInfo {
+  string host = 1;
+  string kind = 2;
+  bool allow_private = 3;
+  repeated string approved_ips = 4;
+  uint64 added_by = 5;
+  optional uint64 approved_by = 6;
+  optional uint64 approved_at_ms = 7;
+  uint64 created_at_ms = 8;
+}
+
+message ListHostsRequest {}
+
+message ListHostsReply {
+  repeated HostInfo hosts = 1;
+}
+
+message RemoveHostRequest {
+  string host = 1;
+}
+
+message RemoveHostReply {}
+
+// The admin names the addresses being approved. The server refuses the call unless the named set
+// equals the set the host resolves to now.
+message ApproveHostPrivateRequest {
+  string host = 1;
+  repeated string approved_ips = 2;
+}
+
+message RevokeHostPrivateRequest {
+  string host = 1;
+}
+
+message ListHostRequestsRequest {}
+
+message HostRequestInfo {
+  string host = 1;
+  uint64 requested_by = 2;
+  repeated string resolved_ips = 3;
+  uint64 requested_at_ms = 4;
+}
+
+message ListHostRequestsReply {
+  repeated HostRequestInfo requests = 1;
+}
+
+// One credential of a Job with the host it was stored for and the host's delivery facts.
+message JobHostCredential {
+  string host = 1;
+  string host_kind = 2;
+  bool allow_private = 3;
+  repeated string approved_ips = 4;
+  JobCredential credential = 5;
+}
+
+message GetJobCredentialsRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+message GitIdentity {
+  string name = 1;
+  string email = 2;
+}
+
+message JobCredential {
+  string kind = 1;
+  string shape = 2;
+  string value = 3;
+  optional uint64 expires_at_ms = 4;
+  optional GitIdentity git_identity = 5;
+}
+
+message GetJobCredentialsReply {
+  repeated JobCredential credentials = 1;
+  repeated JobHostCredential hosts = 2;
+}
+
+message Envelope {
+  string id = 1;
+  uint32 schema_version = 2;
+  string box = 3;
+  string hostname = 4;
+  string machine_id = 5;
+  string boot_id = 6;
+  string source = 7;
+  string kind = 8;
+  uint64 ts_ms = 9;
+  optional string session_id = 10;
+  optional string prompt_id = 11;
+  optional string workdir = 12;
+  optional uint64 occurred_at_ms = 13;
+  string payload_json = 14;
+}
+
+message QueuedEvent {
+  uint64 seq = 1;
+  Envelope envelope = 2;
+}
+
+message PushEventsRequest {
+  repeated QueuedEvent events = 1;
+}
+
+message PushEventsReply {
+  uint64 acked_through_seq = 1;
+  uint32 stored = 2;
+  uint32 duplicate = 3;
+  repeated Rejection rejected = 4;
+}
+
+message Rejection {
+  uint64 seq = 1;
+  string reason = 2;
+}
+
+message HeartbeatRequest {
+  string box = 1;
+  string hostname = 2;
+  string machine_id = 3;
+  string boot_id = 4;
+  string fleetd_version = 5;
+  uint64 uptime_s = 6;
+  uint64 queue_pending = 7;
+  uint64 queue_oldest_age_s = 8;
+  optional uint64 last_ack_age_s = 9;
+  uint32 protocol_version = 10;
+}
+
+message HeartbeatReply {
+  uint32 next_in_s = 1;
+  optional bytes update_manifest = 2;
+  optional bytes update_signature = 3;
+}
+
+message ListFleetRequest {
+  optional string box = 1;
+}
+
+message ListFleetReply {
+  uint64 as_of_ms = 1;
+  repeated BoxView boxes = 2;
+}
+
+message BoxView {
+  string box = 1;
+  string hostname = 2;
+  BoxStatus status = 3;
+  optional uint64 heartbeat_age_s = 4;
+  string boot_id = 5;
+  string fleetd_version = 6;
+  uint64 queue_pending = 7;
+  uint64 queue_oldest_age_s = 8;
+  repeated SessionView sessions = 9;
+}
+
+enum BoxStatus {
+  BOX_STATUS_UNSPECIFIED = 0;
+  BOX_STATUS_UNKNOWN = 1;
+  BOX_STATUS_LIVE = 2;
+  BOX_STATUS_STALE = 3;
+  BOX_STATUS_LOST = 4;
+}
+
+message SessionView {
+  string session_id = 1;
+  string kind = 2;
+  SessionState state = 3;
+  uint64 state_age_s = 4;
+  optional string workdir = 5;
+  optional string last_prompt = 6;
+  optional string last_message = 7;
+  uint64 last_event_age_s = 8;
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_ACTIVE = 1;
+  SESSION_STATE_WORKING = 2;
+  SESSION_STATE_IDLE = 3;
+  SESSION_STATE_STALLED = 4;
+  SESSION_STATE_ENDED = 5;
+  SESSION_STATE_CRASHED = 6;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_SUCCEEDED = 3;
+  JOB_STATE_FAILED = 4;
+  JOB_STATE_CANCELLED = 5;
+  JOB_STATE_LOST = 6;
+}
+
+enum JobKind {
+  JOB_KIND_UNSPECIFIED = 0;
+  JOB_KIND_AGENT = 1;
+  JOB_KIND_JUDGE = 2;
+}
+
+message Job {
+  string job_id = 1;
+  string idempotency_key = 2;
+  string prompt = 3;
+  string repo = 4;
+  string base_ref = 5;
+  bool open_pr = 6;
+  JobState state = 7;
+  string box = 8;
+  uint32 attempt = 9;
+  optional uint64 lease_expires_at_ms = 10;
+  string progress = 11;
+  optional int32 exit_code = 12;
+  optional string branch = 13;
+  optional string pr_url = 14;
+  optional string error = 15;
+  bool cancel_requested = 16;
+  uint64 created_at_ms = 17;
+  optional uint64 claimed_at_ms = 18;
+  optional uint64 finished_at_ms = 19;
+  string phase = 20;
+  optional JobSummary summary = 21;
+  optional ProfileRef profile = 22;
+  optional string batch_id = 23;
+  JobKind kind = 24;
+  optional string target_job_id = 25;
+  optional CiState ci_state = 26;
+  optional uint64 ci_checked_at_ms = 27;
+  optional string ci_url = 28;
+  optional string parent_job_id = 29;
+  uint32 ci_retry_attempt = 30;
+  optional CiRetry ci_retry = 31;
+  uint64 user_id = 32;
+  string agent = 33;
+  // Set by the server alone: whether the owner held profile:tools when the job was submitted.
+  // No request message carries it and the server ignores it on input.
+  bool profile_tools_granted = 34;
+  // Set by the server alone: whether the job pins an Environment version. The server ignores it
+  // on input.
+  bool has_environment = 35;
+}
+
+enum CiRetry {
+  CI_RETRY_UNSPECIFIED = 0;
+  CI_RETRY_SUBMITTED = 1;
+  CI_RETRY_EXHAUSTED = 2;
+  CI_RETRY_DISABLED = 3;
+  CI_RETRY_NO_LOG = 4;
+  CI_RETRY_INELIGIBLE = 5;
+  CI_RETRY_ENV_UNAVAILABLE = 6;
+}
+
+enum CiState {
+  CI_STATE_UNSPECIFIED = 0;
+  CI_STATE_PENDING = 1;
+  CI_STATE_SUCCESS = 2;
+  CI_STATE_FAILURE = 3;
+  CI_STATE_TIMEOUT = 4;
+}
+
+message JobCi {
+  CiState state = 1;
+  optional string url = 2;
+  optional string failure_log = 3;
+}
+
+message JobVerdict {
+  uint32 score = 1;
+  string reason = 2;
+  string judge_model = 3;
+}
+
+message GetJobTranscriptRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+message GetJobTranscriptReply {
+  string target_job_id = 1;
+  repeated TranscriptChunk chunks = 2;
+}
+
+message ProfileRef {
+  string name = 1;
+  uint32 version = 2;
+  string hash = 3;
+}
+
+message GetProfileBlobRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+// catalog is the catalog snapshot taken when the job was submitted, not the live catalog: later
+// admin edits do not change it. It holds at most MAX_BLOB_CATALOG_ITEMS items whose content
+// totals at most MAX_BLOB_CATALOG_BYTES bytes.
+message GetProfileBlobReply {
+  ProfileRef profile = 1;
+  bytes content = 2;
+  repeated CatalogItem catalog = 3;
+}
+
+message SubmitJobRequest {
+  string idempotency_key = 1;
+  string prompt = 2;
+  string repo = 3;
+  string base_ref = 4;
+  bool open_pr = 5;
+  string agent = 6;
+  string profile = 7;
+  // Environment name (ADR-0067). Empty means the default behaviour, "-" means none, any other
+  // value must pass the Environment name rule.
+  string environment = 8;
+}
+
+message SubmitJudgeRequest {
+  string idempotency_key = 1;
+  string prompt = 2;
+  string target_job_id = 3;
+}
+
+message SubmitBatchRequest {
+  string idempotency_key = 1;
+  string prompt = 2;
+  string repo = 3;
+  string base_sha = 4;
+  uint32 repeats = 5;
+  repeated string profiles = 6;
+  string agent = 7;
+  // Environment name (ADR-0067), pinned once for every child. Empty means the default
+  // behaviour, "-" means none.
+  string environment = 8;
+}
+
+message SubmitBatchReply {
+  string batch_id = 1;
+  repeated string job_ids = 2;
+  bool created = 3;
+}
+
+message GetBatchRequest {
+  string batch_id = 1;
+}
+
+message GetBatchReply {
+  string batch_id = 1;
+  string prompt = 2;
+  string repo = 3;
+  string base_sha = 4;
+  uint32 repeats = 5;
+  uint64 created_at_ms = 6;
+  repeated Job jobs = 7;
+}
+
+message GetJobRequest {
+  string job_id = 1;
+}
+
+message ListJobsRequest {
+  optional JobState state = 1;
+  uint32 limit = 2;
+}
+
+message ListJobsReply {
+  repeated Job jobs = 1;
+}
+
+// Filters of the jobs page. Every set filter must match. `archived` picks the archive tab: terminal
+// jobs finished over 7 days ago by the database clock. At most 100 rows, newest first.
+message ListJobsPageRequest {
+  optional JobState state = 1;
+  optional string box = 2;
+  optional string repo = 3;
+  optional int64 since_ms = 4;
+  bool archived = 5;
+}
+
+message JobPageRow {
+  string job_id = 1;
+  JobState state = 2;
+  // Empty before a claim.
+  string box = 3;
+  string repo = 4;
+  uint64 created_ms = 5;
+  optional uint64 finished_ms = 6;
+  // Seconds from claim, or creation when never claimed, to finish.
+  optional uint64 duration_s = 7;
+}
+
+message ListJobsPageReply {
+  repeated JobPageRow jobs = 1;
+}
+
+message CancelJobRequest {
+  string job_id = 1;
+}
+
+message TranscriptChunk {
+  uint64 seq = 1;
+  uint64 ts_ms = 2;
+  string text = 3;
+  bool truncated = 4;
+}
+
+message ReadTranscriptRequest {
+  string job_id = 1;
+  uint64 after_seq = 2;
+  uint32 limit = 3;
+}
+
+message ReadTranscriptReply {
+  repeated TranscriptChunk chunks = 1;
+  bool done = 2;
+}
+
+message ClaimJobRequest {
+  string box = 1;
+}
+
+message ClaimJobReply {
+  optional Job job = 1;
+  uint32 lease_s = 2;
+  uint32 next_in_s = 3;
+}
+
+message ReportJobRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  string phase = 4;
+  string progress = 5;
+  optional JobState terminal_state = 6;
+  optional string pr_url = 7;
+  optional string error = 8;
+  optional int32 exit_code = 9;
+  repeated TranscriptChunk chunks = 10;
+  optional string branch = 11;
+  repeated JobEvent events = 12;
+  optional JobSummary summary = 13;
+  optional JobVerdict verdict = 14;
+  optional JobCi ci = 15;
+}
+
+// Kind of one job telemetry event.
+enum JobEventKind {
+  JOB_EVENT_KIND_UNSPECIFIED = 0;
+  JOB_EVENT_KIND_TOOL = 1;
+  JOB_EVENT_KIND_DENIAL = 2;
+  JOB_EVENT_KIND_API_RETRY = 3;
+  JOB_EVENT_KIND_PHASE = 4;
+  JOB_EVENT_KIND_STUCK = 5;
+  JOB_EVENT_KIND_FETCH = 6;
+}
+
+// One telemetry event of a job, ordered by seq. Which optional fields are set depends on kind.
+message JobEvent {
+  uint32 seq = 1;
+  uint64 ts_ms = 2;
+  JobEventKind kind = 3;
+  optional string tool_use_id = 4;
+  optional string tool = 5;
+  optional bool ok = 6;
+  optional int32 exit_code = 7;
+  optional uint64 dur_ms = 8;
+  optional uint64 out_bytes = 9;
+  optional string out_hash = 10;
+  optional string cmd = 11;
+  optional string detail = 12;
+}
+
+// Aggregate telemetry of a job. complete is false while any field named in missing is unknown.
+message JobSummary {
+  optional uint64 turns = 1;
+  optional uint64 duration_ms = 2;
+  optional uint64 duration_api_ms = 3;
+  optional string stop_reason = 4;
+  optional string result_subtype = 5;
+  optional double cost_est_usd = 6;
+  optional uint64 tokens_in = 7;
+  optional uint64 tokens_out = 8;
+  optional uint64 tokens_cache_read = 9;
+  optional uint64 tokens_cache_write = 10;
+  optional uint64 tool_calls = 11;
+  optional uint64 tool_errors = 12;
+  optional uint64 bash_calls = 13;
+  optional uint64 bash_nonzero = 14;
+  optional uint64 denials = 15;
+  optional uint64 api_retries = 16;
+  optional uint64 first_edit_ms = 17;
+  bool complete = 18;
+  repeated string missing = 19;
+  optional string stuck_rule = 20;
+  optional uint32 stuck_at_seq = 21;
+  optional uint64 stuck_at_ms = 22;
+  optional string bundle_sha = 23;
+  optional string claude_version = 24;
+  optional string model = 25;
+  optional uint64 clone_ms = 26;
+  optional uint64 push_ms = 27;
+  optional uint64 pr_ms = 28;
+  optional uint64 queue_wait_ms = 29;
+}
+
+message ReadJobEventsRequest {
+  string job_id = 1;
+  optional uint32 after_seq = 2;
+  uint32 limit = 3;
+}
+
+message ReadJobEventsReply {
+  repeated JobEvent events = 1;
+  uint32 next_seq = 2;
+}
+
+enum TimingSpanKind {
+  TIMING_SPAN_KIND_UNSPECIFIED = 0;
+  TIMING_SPAN_KIND_API = 1;
+  TIMING_SPAN_KIND_TOOL = 2;
+  TIMING_SPAN_KIND_SHELL = 3;
+  TIMING_SPAN_KIND_BG_SHELL = 4;
+}
+
+message TimingSummary {
+  uint64 wall_ms = 1;
+  uint64 api_wait_ms = 2;
+  uint64 tool_ms = 3;
+  uint64 shell_ms = 4;
+  uint64 idle_ms = 5;
+  uint64 overhead_ms = 6;
+}
+
+message TimingSpan {
+  TimingSpanKind kind = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+  string name = 4;
+  optional string tool_use_id = 5;
+}
+
+message ShellCommand {
+  string id = 1;
+  string command = 2;
+  bool background = 3;
+  uint64 started_ms = 4;
+  optional uint64 ended_ms = 5;
+  uint64 duration_ms = 6;
+  optional int32 exit_code = 7;
+  string log = 8;
+  bool log_truncated = 9;
+  optional string ended_by = 10;
+}
+
+// Time base: every start_ms and end_ms in a report is job-relative milliseconds. The job
+// window is 0 to summary.wall_ms, with 0 at the claim as the box saw it. No field is epoch time.
+// agent_start_ms and agent_end_ms bound the agent window, from agent child start to its exit, in
+// that same base. They must satisfy agent_start_ms <= agent_end_ms <= summary.wall_ms. The server
+// runs the core aggregate over the spans with the job window and this agent window and refuses
+// a summary that differs. A report from a box that sends neither field carries the window 0 to 0,
+// which means the agent never ran, so only an all-overhead summary matches.
+message ReportTimingRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  TimingSummary summary = 4;
+  repeated TimingSpan spans = 5;
+  repeated ShellCommand shell_commands = 6;
+  uint64 agent_start_ms = 7;
+  uint64 agent_end_ms = 8;
+}
+
+message ReportTimingReply {}
+
+message GetJobTimingRequest {
+  string job_id = 1;
+}
+
+message GetJobTimingReply {
+  optional TimingSummary summary = 1;
+  repeated TimingSpan spans = 2;
+  repeated ShellCommand shell_commands = 3;
+}
+
+// Where a shell command is in its life. Names match the job_shell_log_chunks.status CHECK,
+// lowercased without the prefix.
+enum ShellStatus {
+  SHELL_STATUS_UNSPECIFIED = 0;
+  SHELL_STATUS_QUEUED = 1;
+  SHELL_STATUS_RUNNING = 2;
+  SHELL_STATUS_DONE = 3;
+  SHELL_STATUS_FAILED = 4;
+}
+
+// One live chunk of a shell command's output, already redacted by the box. command_id is the
+// ShellCommand id: 1 to MAX_COMMAND_ID_BYTES bytes of [A-Za-z0-9_.:-]. seq counts chunks of
+// one command from 0 and stays below MAX_SHELL_LOG_CHUNKS. bytes is at most
+// MAX_SHELL_LOG_CHUNK_BYTES long and may be empty for a status-only report. status must not
+// be SHELL_STATUS_UNSPECIFIED. Box scope with a live lease on the job.
+message ReportShellLogRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  string command_id = 4;
+  uint32 seq = 5;
+  bytes bytes = 6;
+  ShellStatus status = 7;
+}
+
+message ReportShellLogReply {}
+
+// Streams the stored chunks of one command in seq order from from_seq, then new ones as they
+// arrive. Client scope, owner only.
+message StreamShellLogRequest {
+  string job_id = 1;
+  string command_id = 2;
+  uint32 from_seq = 3;
+}
+
+message StreamShellLogChunk {
+  string command_id = 1;
+  uint32 seq = 2;
+  bytes bytes = 3;
+  ShellStatus status = 4;
+}
+
+// One capability a user holds. capability is the canonical text of fleet_core::capability
+// (profile:tools or forge:github_app). granted_by is the admin user id.
+message UserCapability {
+  uint64 user_id = 1;
+  string capability = 2;
+  uint64 granted_by = 3;
+  uint64 granted_at_ms = 4;
+}
+
+// Idempotent: granting a held capability returns the stored row unchanged. user_id must name
+// an existing user and fit a signed 64-bit integer.
+message GrantCapabilityRequest {
+  uint64 user_id = 1;
+  string capability = 2;
+}
+
+message RevokeCapabilityRequest {
+  uint64 user_id = 1;
+  string capability = 2;
+}
+
+// removed is false when the user did not hold the capability.
+message RevokeCapabilityReply {
+  bool removed = 1;
+}
+
+message ListCapabilitiesRequest {
+  uint64 user_id = 1;
+}
+
+message ListCapabilitiesReply {
+  repeated UserCapability capabilities = 1;
+}
+
+message ReportJobReply {
+  uint64 lease_expires_at_ms = 1;
+  bool cancel_requested = 2;
+  uint64 acked_through_seq = 3;
+  bool transcript_truncated = 4;
+}
+
+enum StatsGroupBy {
+  STATS_GROUP_BY_NONE = 0;
+  STATS_GROUP_BY_REPO = 1;
+  STATS_GROUP_BY_BOX = 2;
+  STATS_GROUP_BY_STATE = 3;
+  STATS_GROUP_BY_DAY = 4;
+  STATS_GROUP_BY_BUNDLE_SHA = 5;
+  STATS_GROUP_BY_CLAUDE_VERSION = 6;
+  STATS_GROUP_BY_MODEL = 7;
+}
+
+message GetStatsRequest {
+  optional int64 since = 1;
+  optional int64 until = 2;
+  optional string repo = 3;
+  optional string box = 4;
+  StatsGroupBy group_by = 5;
+}
+
+message Quantiles {
+  uint64 n = 1;
+  double p50 = 2;
+  double p95 = 3;
+}
+
+message Total {
+  uint64 n = 1;
+  uint64 sum = 2;
+}
+
+message CostStats {
+  uint64 n = 1;
+  double sum = 2;
+  double p50 = 3;
+  double p95 = 4;
+}
+
+message StuckOutcomes {
+  uint64 jobs = 1;
+  uint64 succeeded = 2;
+  uint64 failed = 3;
+  uint64 other_terminal = 4;
+}
+
+message StuckRuleStats {
+  string rule = 1;
+  StuckOutcomes outcomes = 2;
+}
+
+message StatsGroup {
+  string key = 1;
+  uint64 jobs = 2;
+  uint64 succeeded = 3;
+  uint64 failed = 4;
+  uint64 timed_out = 5;
+  uint64 cancelled = 6;
+  uint64 lost = 7;
+  uint64 other = 8;
+  uint64 with_summary = 9;
+  uint64 complete = 10;
+  optional Quantiles duration_ms = 11;
+  optional Quantiles turns = 12;
+  optional CostStats cost_est_usd = 13;
+  optional Total tokens_in = 14;
+  optional Total tokens_out = 15;
+  optional Total tokens_cache_read = 16;
+  optional Total tokens_cache_write = 17;
+  optional Total tool_calls = 18;
+  optional Total tool_errors = 19;
+  optional Total bash_calls = 20;
+  optional Total bash_nonzero = 21;
+  optional Total denials = 22;
+  optional Total api_retries = 23;
+  optional Quantiles first_edit_ms = 24;
+  uint64 stuck_jobs = 25;
+  bool unknown = 26;
+  repeated StuckRuleStats stuck_rules = 27;
+  optional StuckOutcomes clean = 28;
+  optional Quantiles clone_ms = 29;
+  optional Quantiles push_ms = 30;
+  optional Quantiles pr_ms = 31;
+  optional Quantiles queue_wait_ms = 32;
+  optional VerdictStats verdict = 33;
+}
+
+message VerdictStats {
+  uint64 n = 1;
+  double mean = 2;
+  double p50 = 3;
+  double p95 = 4;
+  bool model_graded = 5;
+}
+
+// edit true saves a new version of a profile the caller already owns and never creates one: a
+// name the caller does not own is NOT_FOUND, or PERMISSION_DENIED when only someone else's shared
+// profile has it. edit false creates the caller's own profile or adds a version to it.
+message CreateProfileRequest {
+  string name = 1;
+  string content_json = 2;
+  string content_toml = 3;
+  bool edit = 4;
+}
+
+message GetProfileRequest {
+  string name = 1;
+  optional uint32 version = 2;
+}
+
+// A profile version. GetProfile fills owner, visibility, selection and authored_prompt for
+// the returned version: owner is the owner's display name, never the user id, selection holds
+// at most MAX_SELECTION switched-off entries and authored_prompt is empty when the version sets
+// none. CreateProfile leaves the four fields unset.
+message ProfileVersion {
+  string name = 1;
+  uint32 version = 2;
+  string hash = 3;
+  string content_json = 4;
+  bool created = 5;
+  string owner = 6;
+  ProfileVisibility visibility = 7;
+  repeated SelectionEntry selection = 8;
+  string authored_prompt = 9;
+}
+
+message ListProfilesRequest {
+  uint32 limit = 1;
+  optional string after_name = 2;
+}
+
+// owner is the owner's display name, never the user id. The reader sees a profile only when
+// it is the reader's own or shared.
+message ProfileSummary {
+  string name = 1;
+  uint32 latest_version = 2;
+  string hash = 3;
+  string owner = 4;
+  ProfileVisibility visibility = 5;
+}
+
+message ListProfilesReply {
+  repeated ProfileSummary profiles = 1;
+}
+
+// Who besides the owner may see a Profile (ADR-0052). A new Profile is PRIVATE.
+enum ProfileVisibility {
+  PROFILE_VISIBILITY_UNSPECIFIED = 0;
+  PROFILE_VISIBILITY_PRIVATE = 1;
+  PROFILE_VISIBILITY_SHARED = 2;
+}
+
+// One catalog item a Profile switches off (ADR-0053). Selection is opt-out: a Profile
+// inherits every enabled catalog item and stores only switched-off items, so a stored entry
+// always has enabled = false. A missing enabled field is false. enabled = true is refused
+// with INVALID_ARGUMENT, mirroring fleet_core::Selection.
+message SelectionEntry {
+  string item_id = 1;
+  bool enabled = 2;
+}
+
+// A Profile with its owner, visibility and authored content (ADR-0052, ADR-0053).
+// owner_user_id is the owning user, set when the name is first created and never changed.
+// selection lists only switched-off items, sorted by item_id with no duplicates.
+// authored_prompt is the user-authored prompt text.
+message Profile {
+  string name = 1;
+  uint64 owner_user_id = 2;
+  ProfileVisibility visibility = 3;
+  repeated SelectionEntry selection = 4;
+  string authored_prompt = 5;
+}
+
+// ShareProfile and UnshareProfile reply with a Profile that carries name, owner_user_id and
+// visibility only; selection and authored_prompt are empty. Read the content with GetProfile.
+message ShareProfileRequest {
+  string name = 1;
+}
+
+message UnshareProfileRequest {
+  string name = 1;
+}
+
+// What a catalog item is. Names match fleet_core::catalog::CatalogKind::as_str, lowercased.
+enum CatalogKind {
+  CATALOG_KIND_UNSPECIFIED = 0;
+  CATALOG_KIND_SKILL = 1;
+  CATALOG_KIND_SUBAGENT = 2;
+  CATALOG_KIND_TOOL = 3;
+  CATALOG_KIND_CONTEXT = 4;
+}
+
+// One catalog item (ADR-0053). id and name follow the fleet_core item id shape.
+// content is at most MAX_CATALOG_CONTENT_BYTES bytes and is never empty; for a tool it is
+// the pinned version. digest is the 32-byte fleet_core::catalog digest, computed by the
+// server and ignored on input. admin_enabled is set only by an admin; a new item is created
+// with admin_enabled = false.
+message CatalogItem {
+  string id = 1;
+  CatalogKind kind = 2;
+  string name = 3;
+  string content = 4;
+  bytes digest = 5;
+  bool admin_enabled = 6;
+}
+
+// kind filters by CatalogKind: UNSPECIFIED lists every kind, any value outside 0 to 4 is
+// refused. page_size 0 means DEFAULT_CATALOG_PAGE and larger values are cut to
+// MAX_CATALOG_PAGE. after_id is an exclusive cursor: empty starts at the first item, else it is
+// at most MAX_CATALOG_CURSOR_BYTES bytes of [a-z0-9_-]. A non-admin caller gets PERMISSION_DENIED.
+message ListCatalogRequest {
+  CatalogKind kind = 1;
+  uint32 page_size = 2;
+  string after_id = 3;
+}
+
+// next_id is the id of the last item returned, else the request after_id. A client keeps it as
+// the next after_id and stops on an empty page.
+message ListCatalogReply {
+  repeated CatalogItem items = 1;
+  string next_id = 2;
+}
+
+// Creates the item, or replaces the content of the item with this id. kind and name of an
+// existing id cannot change. A request never sets admin_enabled.
+message UpsertCatalogItemRequest {
+  string id = 1;
+  CatalogKind kind = 2;
+  string name = 3;
+  string content = 4;
+}
+
+message SetCatalogItemEnabledRequest {
+  string id = 1;
+  bool enabled = 2;
+}
+
+message GetStatsReply {
+  repeated StatsGroup groups = 1;
+  bool truncated = 2;
+  int64 since = 3;
+  int64 until = 4;
+  bool clamped = 5;
+}
+
+enum WorkItemState {
+  WORK_ITEM_STATE_UNSPECIFIED = 0;
+  WORK_ITEM_STATE_OPEN = 1;
+  WORK_ITEM_STATE_BLOCKED = 2;
+  WORK_ITEM_STATE_CANCELLED = 3;
+}
+
+enum WorkVerdict {
+  WORK_VERDICT_UNSPECIFIED = 0;
+  WORK_VERDICT_PASS = 1;
+  WORK_VERDICT_FAIL = 2;
+  WORK_VERDICT_LOST = 3;
+}
+
+enum WorkDeferState {
+  WORK_DEFER_STATE_UNSPECIFIED = 0;
+  WORK_DEFER_STATE_OPEN = 1;
+  WORK_DEFER_STATE_PROMOTED = 2;
+  WORK_DEFER_STATE_DROPPED = 3;
+}
+
+message WorkSlice {
+  string name = 1;
+  repeated string paths = 2;
+}
+
+message WorkProject {
+  string name = 1;
+  optional string repo = 2;
+  repeated WorkSlice slices = 3;
+  repeated string mergeable = 4;
+  uint64 created_at_ms = 5;
+}
+
+message CreateWorkProjectRequest {
+  string key = 1;
+  string name = 2;
+  optional string repo = 3;
+}
+
+message ListWorkProjectsRequest {}
+
+message ListWorkProjectsReply {
+  repeated WorkProject projects = 1;
+}
+
+// Replaces the slice set and the mergeable set of a project in one write.
+message SetWorkSlicesRequest {
+  string key = 1;
+  string project = 2;
+  repeated WorkSlice slices = 3;
+  repeated string mergeable = 4;
+}
+
+message WorkDep {
+  string depends_on = 1;
+  string why = 2;
+}
+
+// `passes` and `fails` count Attempts and are never stored. `ready` is computed per read.
+message WorkItem {
+  string key = 1;
+  string title = 2;
+  string body = 3;
+  WorkItemState state = 4;
+  repeated string slices = 5;
+  repeated WorkDep deps = 6;
+  uint32 passes = 7;
+  uint32 fails = 8;
+  bool ready = 9;
+  bool held = 10;
+  uint64 created_at_ms = 11;
+  uint64 updated_at_ms = 12;
+}
+
+message AddWorkItemRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string title = 4;
+  string body = 5;
+  repeated string slices = 6;
+  repeated WorkDep deps = 7;
+}
+
+message ListWorkItemsRequest {
+  string project = 1;
+  optional WorkItemState state = 2;
+  bool ready_only = 3;
+}
+
+message ListWorkItemsReply {
+  repeated WorkItem items = 1;
+}
+
+message GetWorkItemRequest {
+  string project = 1;
+  string item_key = 2;
+}
+
+message GetWorkItemReply {
+  WorkItem item = 1;
+  repeated WorkAttempt attempts = 2;
+  repeated WorkEvent events = 3;
+}
+
+message AddWorkDepRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  WorkDep dep = 4;
+}
+
+message RemoveWorkDepRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string depends_on = 4;
+}
+
+message CancelWorkRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string reason = 4;
+}
+
+message UnblockWorkRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string reason = 4;
+}
+
+// Imports a `.ralph` directory. Dry-run unless `apply` is set. Needs a per-user API token.
+message ImportWorkRequest {
+  string project = 1;
+  bool apply = 2;
+  string tasks_json = 3;
+  string slices_json = 4;
+  string progress_md = 5;
+  string backlog_md = 6;
+}
+
+message ImportWorkReply {
+  bool applied = 1;
+  uint32 items_created = 2;
+  uint32 items_unchanged = 3;
+  uint32 items_raised = 4;
+  uint32 items_differing = 5;
+  uint32 slices_created = 6;
+  uint32 mergeable_created = 7;
+  uint32 defers_created = 8;
+  repeated string notes = 9;
+  repeated string unparsed = 10;
+  uint32 unparsed_dropped = 11;
+}
+
+message ExportWorkRequest {
+  string project = 1;
+}
+
+message ExportWorkReply {
+  string tasks_json = 1;
+  string slices_json = 2;
+}
+
+message NextWorkRequest {
+  string project = 1;
+}
+
+message NextWorkReply {
+  optional WorkItem item = 1;
+}
+
+message ClaimWorkRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string holder = 4;
+  uint32 ttl_secs = 5;
+}
+
+message RenewLeaseRequest {
+  string key = 1;
+  string project = 2;
+  uint64 attempt_id = 3;
+  uint32 ttl_secs = 4;
+}
+
+// `evidence_tail` is cut to 8 KiB by the server after redaction.
+message ReportAttemptRequest {
+  string key = 1;
+  string project = 2;
+  uint64 attempt_id = 3;
+  WorkVerdict verdict = 4;
+  string note = 5;
+  string evidence_tail = 6;
+}
+
+message WorkAttempt {
+  uint64 id = 1;
+  string item_key = 2;
+  string holder = 3;
+  uint64 claimed_at_ms = 4;
+  uint64 expires_at_ms = 5;
+  optional WorkVerdict verdict = 6;
+  string note = 7;
+  string evidence_tail = 8;
+  optional uint64 closed_at_ms = 9;
+}
+
+message WorkEvent {
+  uint64 id = 1;
+  optional string item_key = 2;
+  optional uint64 attempt_id = 3;
+  string kind = 4;
+  string actor = 5;
+  string note = 6;
+  uint64 at_ms = 7;
+}
+
+message AddWorkNoteRequest {
+  string key = 1;
+  string project = 2;
+  string item_key = 3;
+  string note = 4;
+}
+
+message WorkDefer {
+  uint64 id = 1;
+  optional string item_key = 2;
+  optional uint64 attempt_id = 3;
+  string title = 4;
+  string reason = 5;
+  string vertical = 6;
+  WorkDeferState state = 7;
+  optional string promoted_item_key = 8;
+  uint64 created_at_ms = 9;
+}
+
+message RecordWorkDeferRequest {
+  string key = 1;
+  string project = 2;
+  optional string item_key = 3;
+  optional uint64 attempt_id = 4;
+  string title = 5;
+  string reason = 6;
+  string vertical = 7;
+}
+
+// Promote needs `item_key` for the new Work item; drop leaves it empty.
+message ResolveWorkDeferRequest {
+  string key = 1;
+  string project = 2;
+  uint64 defer_id = 3;
+  bool promote = 4;
+  optional string item_key = 5;
+}
+
+message ListWorkDefersRequest {
+  string project = 1;
+  optional string vertical = 2;
+  optional WorkDeferState state = 3;
+}
+
+message ListWorkDefersReply {
+  repeated WorkDefer defers = 1;
+}
+
+enum RetroState {
+  RETRO_STATE_UNSPECIFIED = 0;
+  RETRO_STATE_OPEN = 1;
+  RETRO_STATE_CLOSED = 2;
+}
+
+enum ImprovementKind {
+  IMPROVEMENT_KIND_UNSPECIFIED = 0;
+  IMPROVEMENT_KIND_PROCESS = 1;
+  IMPROVEMENT_KIND_TOOLING = 2;
+  IMPROVEMENT_KIND_DOCS = 3;
+  IMPROVEMENT_KIND_TEST = 4;
+  IMPROVEMENT_KIND_PITFALL = 5;
+  IMPROVEMENT_KIND_OTHER = 6;
+}
+
+enum ImprovementDisposition {
+  IMPROVEMENT_DISPOSITION_UNSPECIFIED = 0;
+  IMPROVEMENT_DISPOSITION_ACCEPTED = 1;
+  IMPROVEMENT_DISPOSITION_REJECTED = 2;
+  IMPROVEMENT_DISPOSITION_DEFERRED = 3;
+  IMPROVEMENT_DISPOSITION_APPLIED = 4;
+}
+
+message Retro {
+  uint64 id = 1;
+  string title = 2;
+  RetroState state = 3;
+  optional string span_from_item_key = 4;
+  optional string span_to_item_key = 5;
+  uint64 opened_at_ms = 6;
+  optional uint64 closed_at_ms = 7;
+}
+
+message OpenRetroRequest {
+  string key = 1;
+  string project = 2;
+  string title = 3;
+  optional string span_from_item_key = 4;
+  optional string span_to_item_key = 5;
+}
+
+// Refused while any Improvement of the Retro has no disposition.
+message CloseRetroRequest {
+  string key = 1;
+  string project = 2;
+  uint64 retro_id = 3;
+}
+
+message ListRetrosRequest {
+  string project = 1;
+  optional RetroState state = 2;
+}
+
+message ListRetrosReply {
+  repeated Retro retros = 1;
+}
+
+message Improvement {
+  uint64 id = 1;
+  optional uint64 retro_id = 2;
+  optional string item_key = 3;
+  string vertical = 4;
+  string title = 5;
+  string body = 6;
+  ImprovementKind kind = 7;
+  uint32 occurrences = 8;
+  optional ImprovementDisposition disposition = 9;
+  optional string disposition_reason = 10;
+  uint64 created_at_ms = 11;
+}
+
+// Filing an existing title adds an occurrence and raises the count.
+message FileImprovementRequest {
+  string key = 1;
+  string project = 2;
+  optional uint64 retro_id = 3;
+  optional string item_key = 4;
+  optional uint64 attempt_id = 5;
+  string vertical = 6;
+  string title = 7;
+  string body = 8;
+  ImprovementKind kind = 9;
+}
+
+message ListImprovementsRequest {
+  string project = 1;
+  optional string vertical = 2;
+  optional uint64 retro_id = 3;
+  optional bool undecided = 4;
+}
+
+message ListImprovementsReply {
+  repeated Improvement improvements = 1;
+}
+
+message DispositionImprovementRequest {
+  string key = 1;
+  string project = 2;
+  uint64 improvement_id = 3;
+  ImprovementDisposition disposition = 4;
+  string reason = 5;
+}
+
+message Pitfall {
+  uint64 id = 1;
+  optional string project = 2;
+  string symptom = 3;
+  string cause = 4;
+  string fix = 5;
+  uint32 hits = 6;
+  optional uint64 last_hit_at_ms = 7;
+  uint64 created_at_ms = 8;
+}
+
+// Without `project` the Pitfall is user-level.
+message RecordPitfallRequest {
+  string key = 1;
+  optional string project = 2;
+  string symptom = 3;
+  string cause = 4;
+  string fix = 5;
+}
+
+message ListPitfallsRequest {
+  optional string project = 1;
+}
+
+message ListPitfallsReply {
+  repeated Pitfall pitfalls = 1;
+}
+
+message GetWorkBriefRequest {
+  string project = 1;
+  string item_key = 2;
+}
+
+// `dropped` counts the lowest-ranked entries cut to fit the token budget.
+message GetWorkBriefReply {
+  string text = 1;
+  uint32 dropped = 2;
+}
+
+enum EditKind {
+  EDIT_KIND_UNSPECIFIED = 0;
+  EDIT_KIND_SLICE_OP = 1;
+  EDIT_KIND_PITFALL = 2;
+  EDIT_KIND_FILE_PATCH = 3;
+}
+
+enum EditState {
+  EDIT_STATE_UNSPECIFIED = 0;
+  EDIT_STATE_PENDING = 1;
+  EDIT_STATE_ACCEPTED = 2;
+  EDIT_STATE_REJECTED = 3;
+  EDIT_STATE_STALE = 4;
+}
+
+enum EditDecision {
+  EDIT_DECISION_UNSPECIFIED = 0;
+  EDIT_DECISION_ACCEPT = 1;
+  EDIT_DECISION_REJECT = 2;
+}
+
+// `target` is a Slice name, a Pitfall symptom or a repository path by kind. `payload` is a tab
+// separated slice op line, `cause` newline `fix`, or a unified diff.
+message SuggestedEdit {
+  uint64 id = 1;
+  EditKind kind = 2;
+  EditState state = 3;
+  string target = 4;
+  string base_hash = 5;
+  string payload = 6;
+  string filed_by = 7;
+  optional uint64 decided_by = 8;
+  optional uint64 decided_at_ms = 9;
+  uint64 created_at_ms = 10;
+}
+
+// `base_hash` is the file blob id for a file patch and must be empty for the other kinds: the
+// server hashes the target at filing time.
+message FileEditRequest {
+  string key = 1;
+  string project = 2;
+  EditKind kind = 3;
+  string target = 4;
+  string base_hash = 5;
+  string payload = 6;
+}
+
+message ListEditsRequest {
+  string project = 1;
+  optional EditState state = 2;
+}
+
+message ListEditsReply {
+  repeated SuggestedEdit edits = 1;
+}
+
+message GetEditRequest {
+  string project = 1;
+  uint64 id = 2;
+}
+
+message DecideEditRequest {
+  string key = 1;
+  string project = 2;
+  uint64 id = 3;
+  EditDecision decision = 4;
+}
+
+enum EnvironmentDelivery {
+  ENVIRONMENT_DELIVERY_UNSPECIFIED = 0;
+  ENVIRONMENT_DELIVERY_FILE = 1;
+  ENVIRONMENT_DELIVERY_ENV = 2;
+}
+
+enum EnvironmentOnFail {
+  ENVIRONMENT_ON_FAIL_UNSPECIFIED = 0;
+  ENVIRONMENT_ON_FAIL_ABORT = 1;
+  ENVIRONMENT_ON_FAIL_CONTINUE = 2;
+}
+
+message EnvironmentInfo {
+  string name = 1;
+  optional uint32 latest_version = 2;
+}
+
+message CreateEnvironmentRequest {
+  string name = 1;
+}
+
+message ListEnvironmentsRequest {}
+
+message ListEnvironmentsReply {
+  repeated EnvironmentInfo environments = 1;
+}
+
+message GetEnvironmentRequest {
+  string name = 1;
+}
+
+message DeleteEnvironmentRequest {
+  string name = 1;
+}
+
+message DeleteEnvironmentReply {}
+
+// The structure of one secret. Unspecified delivery means a delivery file.
+message EnvironmentSecretSpec {
+  string name = 1;
+  bool agent_visible = 2;
+  EnvironmentDelivery delivery = 3;
+}
+
+// Unspecified on_fail means abort and an unset timeout means the default.
+message EnvironmentScriptSpec {
+  string name = 1;
+  string body = 2;
+  EnvironmentOnFail on_fail = 3;
+  optional uint32 timeout_s = 4;
+}
+
+message EnvironmentEntrySpec {
+  oneof kind {
+    EnvironmentSecretSpec secret = 1;
+    EnvironmentScriptSpec script = 2;
+  }
+}
+
+message EnvironmentVersion {
+  uint32 version = 1;
+  string hash = 2;
+  repeated EnvironmentEntrySpec entries = 3;
+  repeated string egress_hosts = 4;
+}
+
+message EnvironmentVersionInfo {
+  uint32 version = 1;
+  string hash = 2;
+}
+
+message EnvironmentSecretInfo {
+  string name = 1;
+  string fingerprint = 2;
+}
+
+message EnvironmentDetail {
+  EnvironmentInfo environment = 1;
+  repeated EnvironmentSecretInfo secrets = 2;
+  optional EnvironmentVersion latest = 3;
+}
+
+message PutEnvironmentSecretRequest {
+  string environment = 1;
+  string name = 2;
+  string value = 3;
+}
+
+message PutEnvironmentSecretReply {
+  string fingerprint = 1;
+}
+
+message DeleteEnvironmentSecretRequest {
+  string environment = 1;
+  string name = 2;
+}
+
+message DeleteEnvironmentSecretReply {}
+
+message GetJobEnvironmentRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+// One released secret. The value is hidden under Debug.
+message JobEnvironmentSecret {
+  string name = 1;
+  string value = 2;
+  bool agent_visible = 3;
+  EnvironmentDelivery delivery = 4;
+}
+
+// An empty reply (version 0) means the job pins no Environment. Field numbers 7 to 9 are reserved
+// for providers (ADR-0067).
+message GetJobEnvironmentReply {
+  reserved 7 to 9;
+  string environment = 1;
+  uint32 version = 2;
+  string hash = 3;
+  repeated JobEnvironmentSecret secrets = 4;
+  repeated EnvironmentScriptSpec scripts = 5;
+  repeated string egress_hosts = 6;
+}
+
+message SaveEnvironmentVersionRequest {
+  string environment = 1;
+  repeated EnvironmentEntrySpec entries = 2;
+  repeated string egress_hosts = 3;
+}
+
+message SaveEnvironmentVersionReply {
+  uint32 version = 1;
+  bool created = 2;
+}
+
+message GetEnvironmentVersionRequest {
+  string environment = 1;
+  uint32 version = 2;
+}
+
+message ListEnvironmentVersionsRequest {
+  string environment = 1;
+}
+
+message ListEnvironmentVersionsReply {
+  repeated EnvironmentVersionInfo versions = 1;
+}
+
+message EnvironmentRepoKey {
+  string host = 1;
+  string path = 2;
+}
+
+// Names what a default Environment binds to: a registered repository of the caller, or a Profile
+// the caller can see, by name. The server stores the Profile by id, so a rename keeps the binding.
+message EnvironmentBindingKey {
+  oneof key {
+    EnvironmentRepoKey repo = 1;
+    string profile = 2;
+  }
+}
+
+message SetEnvironmentDefaultRequest {
+  EnvironmentBindingKey key = 1;
+  string environment = 2;
+}
+
+message SetEnvironmentDefaultReply {}
+
+message GetEnvironmentDefaultRequest {
+  EnvironmentBindingKey key = 1;
+}
+
+// Absent environment means the key has no binding.
+message GetEnvironmentDefaultReply {
+  optional string environment = 1;
+}
+
+message ClearEnvironmentDefaultRequest {
+  EnvironmentBindingKey key = 1;
+}
+
+message ClearEnvironmentDefaultReply {}
