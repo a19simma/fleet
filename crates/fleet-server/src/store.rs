@@ -30,6 +30,44 @@ use crate::projection::{Projection, State, project};
 use crate::stats;
 use crate::telemetry;
 
+/// The Platform pin columns of a Job insert, in the order [`platform_pin!`] fills them.
+macro_rules! platform_pin_columns {
+    () => {
+        "platform_off, platform_layer_version, platform_layer_hash"
+    };
+}
+
+/// The values for [`platform_pin_columns!`]: the shared Platform pin rule of every Job insert.
+///
+/// `off` is a SQL boolean that records `platform_off`; when it holds nothing is pinned.
+/// Otherwise the newest Platform layer version at or below the SQL integer `upto` is pinned,
+/// and with none stored the pin stays unset (ADR-0080). A new Job passes the largest `integer` and
+/// a CI fix Job passes its parent's pinned version, so it copies the parent's pin. A judge Job
+/// passes `true` for `off` and pins nothing.
+macro_rules! platform_pin {
+    ($off:literal, $upto:literal) => {
+        concat!(
+            "(",
+            $off,
+            "), ",
+            "(SELECT v.version FROM platform_layer_versions v WHERE NOT (",
+            $off,
+            ") \
+AND v.version <= (",
+            $upto,
+            ") ORDER BY v.version DESC LIMIT 1), ",
+            "(SELECT v.hash FROM platform_layer_versions v WHERE NOT (",
+            $off,
+            ") \
+AND v.version <= (",
+            $upto,
+            ") ORDER BY v.version DESC LIMIT 1)"
+        )
+    };
+}
+
+pub(crate) use {platform_pin, platform_pin_columns};
+
 mod ci_retry;
 mod work;
 
@@ -157,30 +195,39 @@ const SELECT_JOB_BY_KEY: &str = concat!(
     " FROM jobs WHERE idempotency_key = $1"
 );
 
-const INSERT_JOB: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, agent, \
-environment_id, environment_version) \
-VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10) \
-ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+const INSERT_JOB: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
+agent, environment_id, environment_version, ",
+    platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, ",
+    platform_pin!("$11::boolean", "2147483647"),
+    ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
+);
 
-const STORED_PIN: &str =
-    "SELECT environment_id, environment_version, profile_id FROM jobs WHERE idempotency_key = $1";
+const STORED_PIN: &str = "SELECT environment_id, environment_version, profile_id, profile_hash, \
+platform_off FROM jobs WHERE idempotency_key = $1";
+
+type StoredPin = (Option<i64>, Option<i32>, Option<i64>, Option<Vec<u8>>, bool);
 
 const KEY_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_key = $1)";
 
-const INSERT_JOB_WITH_PROFILE: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, agent, \
-profile_name, profile_id, profile_version, profile_hash, profile_tools_granted, environment_id, \
-environment_version) \
-VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
-ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+const INSERT_JOB_WITH_PROFILE: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
+agent, profile_name, profile_id, profile_version, profile_hash, profile_tools_granted, \
+environment_id, environment_version, ",
+    platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ",
+    platform_pin!("$16::boolean", "2147483647"),
+    ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
+);
 
-const INSERT_JUDGE: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, kind, target_job_id, \
-user_id, agent) \
-SELECT $1, $2, $3, '', '', '', false, 'judge', t.job_id, COALESCE(t.user_id, $5), $6 FROM jobs t \
+const INSERT_JUDGE: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, kind, \
+target_job_id, user_id, agent, ",
+    platform_pin_columns!(),
+    ") SELECT $1, $2, $3, '', '', '', false, 'judge', t.job_id, COALESCE(t.user_id, $5), $6, ",
+    platform_pin!("true", "2147483647"),
+    " FROM jobs t \
 WHERE t.job_id = $4 AND t.kind = 'agent' \
 AND t.state IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST') \
 AND NOT EXISTS (\
@@ -188,7 +235,8 @@ SELECT 1 FROM jobs d WHERE d.target_job_id = t.job_id AND d.kind = 'judge' \
 AND (d.state IN ('QUEUED', 'RUNNING') \
 OR EXISTS (SELECT 1 FROM job_verdict v WHERE v.job_id = d.job_id))) \
 ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+RETURNING job_id"
+);
 
 const SELECT_BOOTSTRAP_USER: &str = "SELECT bootstrap_user_id()";
 
@@ -247,10 +295,6 @@ RETURNING ",
     job_columns!()
 );
 
-const PIN_PLATFORM: &str = "UPDATE jobs SET platform_off = $2, \
-(platform_layer_version, platform_layer_hash) = (SELECT version, hash FROM platform_layer_versions \
-WHERE NOT $2 ORDER BY version DESC LIMIT 1) WHERE job_id = $1";
-
 const SELECT_PROFILE_BLOB: &str = "SELECT content FROM profile_blob WHERE hash = $1";
 
 const LOCK_CLAIM_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
@@ -272,27 +316,8 @@ SELECT 1 FROM (SELECT e.box_layer_hash FROM jobs e WHERE e.batch_id = j.batch_id
 AND e.job_id <> j.job_id AND e.claimed_at IS NOT NULL ORDER BY e.claimed_at, e.job_id LIMIT 1) first \
 WHERE first.box_layer_hash IS DISTINCT FROM j.box_layer_hash)";
 
-/// Records the Platform pin of the new Job `job_id` in the submit transaction.
-///
-/// `off` records `platform_off` and pins nothing. Otherwise the newest Platform layer version
-/// and hash are pinned, and with no Platform layer stored the pin stays unset (ADR-0080).
-///
-/// # Errors
-///
-/// A database error.
-pub(crate) async fn pin_platform(
-    conn: &mut sqlx::PgConnection,
-    job_id: &str,
-    off: bool,
-) -> Result<(), StoreError> {
-    sqlx::query(PIN_PLATFORM)
-        .bind(job_id)
-        .bind(off)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
-}
-
+/// Reads whether the stored Profile blob `hash` turns the Platform layer off, for a replayed
+/// submit whose stored `platform_off` differs from the request.
 async fn profile_platform_off(
     conn: &mut sqlx::PgConnection,
     hash: &[u8],
@@ -1312,12 +1337,11 @@ impl Store {
                 (Some(pin.environment_id), Some(pin.version))
             });
             let platform_off = job.platform_off
-                || match &profile {
-                    Some((_, pinned)) => profile_platform_off(&mut tx, &pinned.hash).await?,
-                    None => false,
-                };
-            let inserted: Option<String> = if let Some((name, pinned)) = profile {
-                sqlx::query_scalar(INSERT_JOB_WITH_PROFILE)
+                || profile
+                    .as_ref()
+                    .is_some_and(|(_, pinned)| pinned.platform_off);
+            if let Some((name, pinned)) = profile {
+                sqlx::query(INSERT_JOB_WITH_PROFILE)
                     .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
@@ -1333,10 +1357,11 @@ impl Store {
                     .bind(pinned.tools_granted)
                     .bind(environment_id)
                     .bind(version)
-                    .fetch_optional(&mut *tx)
-                    .await?
+                    .bind(platform_off)
+                    .execute(&mut *tx)
+                    .await?;
             } else {
-                sqlx::query_scalar(INSERT_JOB)
+                sqlx::query(INSERT_JOB)
                     .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
@@ -1347,11 +1372,9 @@ impl Store {
                     .bind(job.agent)
                     .bind(environment_id)
                     .bind(version)
-                    .fetch_optional(&mut *tx)
-                    .await?
-            };
-            if let Some(job_id) = inserted {
-                pin_platform(&mut tx, &job_id, platform_off).await?;
+                    .bind(platform_off)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         tx.commit().await?;
@@ -1359,7 +1382,7 @@ impl Store {
     }
 
     async fn check_stored_pin(&self, owner: i64, job: &NewJob) -> Result<(), StoreError> {
-        let (environment_id, version, profile_id): (Option<i64>, Option<i32>, Option<i64>) =
+        let (environment_id, version, profile_id, profile_hash, platform_off): StoredPin =
             sqlx::query_as(STORED_PIN)
                 .bind(&job.key)
                 .fetch_one(&self.pool)
@@ -1371,6 +1394,15 @@ impl Store {
                 version,
             });
         let mut conn = self.pool.acquire().await?;
+        if platform_off != job.platform_off {
+            let from_profile = match &profile_hash {
+                Some(hash) if !job.platform_off => profile_platform_off(&mut conn, hash).await?,
+                _ => false,
+            };
+            if !from_profile {
+                return Err(StoreError::KeyConflict);
+            }
+        }
         let matches = if matches!(job.environment, EnvRequest::Default) {
             default_pin_matches(&mut conn, owner, &job.repo, profile_id, held).await?
         } else {
@@ -1427,8 +1459,7 @@ impl Store {
             if matches!(job.environment, EnvRequest::Named(_)) {
                 return Err(StoreError::UnknownEnvironment);
             }
-            let mut tx = self.pool.begin().await?;
-            let inserted: Option<String> = sqlx::query_scalar(INSERT_JOB)
+            sqlx::query(INSERT_JOB)
                 .bind(id)
                 .bind(&job.key)
                 .bind(&job.prompt)
@@ -1439,12 +1470,9 @@ impl Store {
                 .bind(job.agent)
                 .bind(None::<i64>)
                 .bind(None::<i32>)
-                .fetch_optional(&mut *tx)
+                .bind(job.platform_off)
+                .execute(&self.pool)
                 .await?;
-            if let Some(job_id) = inserted {
-                pin_platform(&mut tx, &job_id, job.platform_off).await?;
-            }
-            tx.commit().await?;
         }
         let row = sqlx::query(SELECT_JOB_BY_KEY)
             .bind(&job.key)

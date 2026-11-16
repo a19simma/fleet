@@ -27,17 +27,20 @@ SELECT p.job_id, p.parent_job_id, p.prompt, up.depth + 1 FROM jobs p \
 JOIN up ON p.job_id = up.parent_job_id WHERE up.depth < 16) \
 SELECT prompt FROM up WHERE parent_job_id IS NULL";
 
-const INSERT_FIX: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, pr_url, \
-parent_job_id, ci_retry_attempt, user_id, agent, environment_id, environment_version) \
-SELECT $1, $2, $3, p.repo, p.branch, p.branch, true, p.pr_url, p.job_id, p.ci_retry_attempt + 1, \
-p.user_id, p.agent, p.environment_id, p.environment_version \
-FROM jobs p \
+const INSERT_FIX: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, pr_url, \
+parent_job_id, ci_retry_attempt, user_id, agent, environment_id, environment_version, ",
+    platform_pin_columns!(),
+    ") SELECT $1, $2, $3, p.repo, p.branch, p.branch, true, p.pr_url, p.job_id, \
+p.ci_retry_attempt + 1, p.user_id, p.agent, p.environment_id, p.environment_version, ",
+    platform_pin!("p.platform_off", "COALESCE(p.platform_layer_version, 0)"),
+    " FROM jobs p \
 WHERE p.job_id = $4 AND p.kind = 'agent' AND p.state = 'SUCCEEDED' AND p.open_pr \
 AND p.pr_url IS NOT NULL AND p.ci_state = 'failure' AND p.batch_id IS NULL \
 AND p.profile_name IS NULL AND p.branch = $5 AND p.branch ~ '^swarm/[A-Za-z0-9]{1,64}$' \
 ON CONFLICT DO NOTHING \
-RETURNING job_id";
+RETURNING job_id"
+);
 
 const PARENT_PIN: &str =
     "SELECT user_id, environment_id, environment_version FROM jobs WHERE job_id = $1";

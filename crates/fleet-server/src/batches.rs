@@ -35,10 +35,16 @@ const LOCK_PROFILE_ID: &str = "SELECT pg_advisory_xact_lock($1)";
 const SELECT_LATEST: &str = "SELECT v.version, v.hash, b.content FROM profile p \
      JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
      JOIN profile_blob b ON b.hash = v.hash WHERE p.id = $1";
-const INSERT_BATCH_JOB: &str = "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, \
+const INSERT_BATCH_JOB: &str = concat!(
+    "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, \
      batch_id, repeat_idx, batch_pos, profile_name, profile_id, profile_version, profile_hash, \
-     user_id, agent, profile_tools_granted, environment_id, environment_version) \
-     VALUES ($1, $2, $3, $4, 'swarm/' || $1, false, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)";
+     user_id, agent, profile_tools_granted, environment_id, environment_version, ",
+    crate::store::platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, 'swarm/' || $1, false, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, \
+     $14, $15, ",
+    crate::store::platform_pin!("$16::boolean", "2147483647"),
+    ")"
+);
 const SELECT_BOOTSTRAP_USER: &str = "SELECT bootstrap_user_id()";
 
 /// Why a batch request was refused. The variants carry no client input.
@@ -447,9 +453,9 @@ pub(crate) async fn submit(
             .bind(pin.tools_granted)
             .bind(environment_id)
             .bind(environment_version)
+            .bind(pin.platform_off)
             .execute(&mut *tx)
             .await?;
-        crate::store::pin_platform(&mut tx, &job_id, pin.platform_off).await?;
         job_ids.push(job_id);
     }
     tx.commit().await?;

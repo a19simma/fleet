@@ -930,6 +930,7 @@ pub(crate) struct Pinned {
     pub(crate) version: i32,
     pub(crate) hash: Vec<u8>,
     pub(crate) tools_granted: bool,
+    pub(crate) platform_off: bool,
 }
 
 /// Reports whether `owner` holds `profile:tools`, reading the `users` row and the grant row
@@ -1020,6 +1021,7 @@ pub(crate) async fn pin_for_submit(
         version: row.try_get("version")?,
         hash,
         tools_granted,
+        platform_off: !profile.platform_layer.is_on(),
     })
 }
 
