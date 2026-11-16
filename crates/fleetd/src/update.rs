@@ -571,6 +571,11 @@ pub fn verify_manifest(
     let raw: RawManifest = serde_json::from_slice(manifest)
         .map_err(|err| UpdateError::ManifestEncoding(err.to_string()))?;
     let parsed = validate(raw)?;
+    check_policy(&parsed, policy)?;
+    Ok(parsed)
+}
+
+fn check_policy(parsed: &Manifest, policy: &Policy) -> Result<(), UpdateError> {
     if parsed.seq <= policy.last_seq {
         return Err(UpdateError::SeqNotNewer {
             seen: parsed.seq,
@@ -586,7 +591,7 @@ pub fn verify_manifest(
             supported: policy.protocol,
         });
     }
-    Ok(parsed)
+    Ok(())
 }
 
 /// The highest accepted `seq`, persisted under the state directory.
@@ -995,5 +1000,88 @@ mod tests {
         assert_eq!(parent_dir(Path::new("update.pub")), Path::new("."));
         assert_eq!(parent_dir(Path::new("a/update.pub")), Path::new("a"));
         assert_eq!(parent_dir(Path::new("/update.pub")), Path::new("/"));
+    }
+
+    const EPOCH_SEQ: u64 = 1_794_787_200;
+
+    fn manifest(version: &str, seq: u64) -> Result<Manifest, Box<dyn std::error::Error>> {
+        let json = format!(
+            r#"{{"version":"{version}","min_protocol":1,"seq":{seq},"targets":{{"x86_64-unknown-linux-gnu":{{"sha256":"{}","size":1}}}}}}"#,
+            "a".repeat(64)
+        );
+        Ok(validate(serde_json::from_str(&json)?)?)
+    }
+
+    fn policy(running: &str) -> Result<Policy, Box<dyn std::error::Error>> {
+        Ok(Policy {
+            running: Version::new(running)?,
+            last_seq: 100,
+            protocol: 1,
+        })
+    }
+
+    #[test]
+    fn a_lower_version_with_an_epoch_seq_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let got = check_policy(&manifest("0.5.1", EPOCH_SEQ)?, &policy("0.5.2")?);
+        assert!(matches!(got, Err(UpdateError::VersionNotNewer)), "{got:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_equal_version_with_a_higher_seq_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let got = check_policy(&manifest("0.5.2", EPOCH_SEQ)?, &policy("0.5.2")?);
+        assert!(matches!(got, Err(UpdateError::VersionNotNewer)), "{got:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_higher_version_with_a_higher_seq_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        check_policy(&manifest("0.5.3", EPOCH_SEQ)?, &policy("0.5.2")?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_version_gate_orders_prereleases_by_semver() -> Result<(), Box<dyn std::error::Error>> {
+        for (offered, running) in [
+            ("0.5.2-rc.9", "0.5.2"),
+            ("0.5.2-rc.1", "0.5.2-rc.2"),
+            ("0.5.2-rc.10", "0.5.2-rc.10"),
+            ("0.5.2-1", "0.5.2-beta"),
+        ] {
+            let got = check_policy(&manifest(offered, EPOCH_SEQ)?, &policy(running)?);
+            assert!(
+                matches!(got, Err(UpdateError::VersionNotNewer)),
+                "{offered} over {running}: {got:?}"
+            );
+        }
+        for (offered, running) in [
+            ("0.5.2", "0.5.2-rc.9"),
+            ("0.5.2-rc.10", "0.5.2-rc.9"),
+            ("0.5.2-rc", "0.5.2-beta"),
+            ("0.5.3-rc.1", "0.5.2"),
+        ] {
+            check_policy(&manifest(offered, EPOCH_SEQ)?, &policy(running)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unparseable_manifest_version_is_refused() {
+        for bad in ["v0.5.3", "0.5.3+build", "latest", "", "0.5.x", "0.5.3-"] {
+            assert!(manifest(bad, EPOCH_SEQ).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_version_refusal_never_echoes_the_manifest_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Err(err) = check_policy(&manifest("0.4.77", EPOCH_SEQ)?, &policy("0.5.2")?) else {
+            return Err("lower version accepted".into());
+        };
+        assert_eq!(
+            err.to_string(),
+            "manifest version is not newer than the running one"
+        );
+        Ok(())
     }
 }
