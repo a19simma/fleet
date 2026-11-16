@@ -1,4 +1,4 @@
-import { BASELINE, CODE, CSRF, SID, callsSince, expect, failedLoad, mark, test } from './harness.mjs';
+import { BASELINE, CODE, CSRF, MAX_PAGES, SID, callsSince, expect, failedLoad, mark, test } from './harness.mjs';
 
 const NAV = '[aria-label="Main"]';
 
@@ -71,8 +71,10 @@ test('F3 /readyz is 200 on any answer but Unavailable and 503 on Unavailable or 
   expect(call.session).toEqual([]);
 
   await control.script('GetSession', { status: CODE.DEADLINE_EXCEEDED });
+  const beforeDeadline = await mark(control);
   const deadline = await raw(`${stack.origin}/readyz`);
   expect(deadline.status).toBe(503);
+  expect(await callsSince(control, beforeDeadline, 'GetSession')).toHaveLength(1);
   await control.script('GetSession', { status: CODE.INTERNAL });
   expect((await raw(`${stack.origin}/readyz`)).status).toBe(200);
 });
@@ -207,6 +209,12 @@ test('F9 passkey ceremonies proxy with Set-Cookie passed through and no CSRF hea
     expect((await raw(`${stack.origin}${path}`, { method: path.endsWith('.js') ? 'GET' : 'POST' })).status, path).toBe(200);
   }
 
+  const probed = (await control.web()).length;
+  const withCsrf = await raw(`${stack.origin}/passkey/login/finish`, { method: 'POST', headers: { origin: stack.foreign, 'content-type': 'application/json', 'x-csrf-token': 'probe' }, body: '{}' });
+  expect(withCsrf.status).toBe(200);
+  const [control200] = (await control.web()).slice(probed);
+  expect(control200.headers.map(([n]) => n), 'positive control: the header list shows a sent x-csrf-token').toContain('x-csrf-token');
+
   const bare = (await control.web()).length;
   const noCsrf = await raw(`${stack.origin}/passkey/login/finish`, { method: 'POST', headers: { origin: stack.foreign, 'content-type': 'application/json' }, body: '{}' });
   expect(noCsrf.status).toBe(200);
@@ -289,6 +297,23 @@ test('F13 /jobs lists jobs and applies status, box, repo and since filters from 
   expect(JSON.parse(bad.body)).toEqual({ error: 'bad request' });
 });
 
+test('F13 clicking the Archive tab loads the archived list', async ({ page, stack, control }) => {
+  await page.goto(`${stack.origin}/jobs`);
+  await settled(page);
+  await expect(rows(page, 'jobs')).toHaveCount(2);
+  await control.script('ListJobsPage', { ok: { jobs: [{ jobId: '77', state: 4, box: 'b-old', repo: 'org/archived', createdMs: Date.now(), durationS: 1 }] } });
+  const from = await mark(control);
+  const apiCall = page.waitForRequest((r) => r.url().startsWith(`${stack.origin}/api/jobs?`));
+  await page.getByRole('link', { name: 'Archive' }).click();
+  expect(Object.fromEntries(new URL((await apiCall).url()).searchParams)).toEqual({ archived: '1' });
+  await expect(page).toHaveURL(`${stack.origin}/jobs?archived=1`);
+  await settled(page);
+  await expect(page.getByRole('link', { name: 'Archive' })).toHaveAttribute('aria-current', 'page');
+  await expect(rows(page, 'jobs')).toHaveCount(1);
+  await expect(rows(page, 'jobs').locator('a[href="/jobs/77"]')).toBeVisible();
+  expect(await callsSince(control, from, 'ListJobsPage')).toHaveLength(1);
+});
+
 test('F13 /jobs caps at 100 rows, honours archived and flags filtered; refusals never call upstream', async ({ page, stack, control }) => {
   const job = (i) => ({ jobId: String(1000 + i), state: 4, box: 'b-live', repo: 'org/repo', createdMs: Date.now() - i * 1000, durationS: 1 });
   await control.script('ListJobsPage', { ok: { jobs: Array.from({ length: 101 }, (_, i) => job(i)) } });
@@ -356,17 +381,19 @@ test('F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle', 
 });
 
 test('F14 transcript paging stops at MAX_PAGES and on a page that does not advance seq', async ({ page, stack, control }) => {
-  const MAX_PAGES = 20;
+  expect(MAX_PAGES, 'precondition: MAX_PAGES read from src/job.rs').toBeGreaterThan(1);
   const pages = Array.from({ length: MAX_PAGES }, (_, i) => ({ ok: { chunks: [{ seq: i + 1, text: `page ${i + 1}` }], done: false } }));
   await control.queue('ReadTranscript', pages);
   let from = await mark(control);
   const capped = await apiGet(stack, '/api/jobs/42?raw=1');
   expect(await callsSince(control, from, 'ReadTranscript')).toHaveLength(MAX_PAGES);
-  expect(capped.json.transcript).toEqual({
-    lines: pages.map((p) => p.ok.chunks[0].text),
+  const { raw: rawText, cut, cutText, entries } = capped.json.transcript;
+  expect({ raw: rawText, cut, cutText }).toEqual({
+    raw: pages.map((p) => p.ok.chunks[0].text).join('\n'),
     cut: true,
     cutText: 'Transcript cut: the count of entries not shown is unknown.',
   });
+  expect(entries).toHaveLength(MAX_PAGES);
 
   await control.queue('ReadTranscript', [
     { ok: { chunks: [{ seq: 5, text: 'advanced' }], done: false } },
@@ -378,6 +405,66 @@ test('F14 transcript paging stops at MAX_PAGES and on a page that does not advan
   expect(await callsSince(control, from, 'ReadTranscript')).toHaveLength(2);
   await expect(page.locator('pre[aria-label="Raw transcript"]')).toHaveText('advanced');
   await expect(page.getByText('Transcript cut: the count of entries not shown is unknown.')).toBeVisible();
+  await expect(page.locator('#transcript')).not.toContainText('Open raw');
+});
+
+test('F14 pretty mode renders the transcript view built by the BFF', async ({ page, stack, control }) => {
+  const lines = [
+    { type: 'system', subtype: 'init' },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Running the build' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'make test' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'exit 2' }] } },
+    { type: 'result', subtype: 'error_during_execution', result: 'failed', num_turns: 2, duration_ms: 1500, total_cost_usd: 0.25 },
+  ];
+  await control.script('ReadTranscript', { ok: { chunks: lines.map((l, i) => ({ seq: i + 1, text: JSON.stringify(l) })), done: true } });
+  await page.goto(`${stack.origin}/jobs/42`);
+  await settled(page);
+  const items = page.locator('ol[aria-label="Transcript entries"] > li');
+  await expect(items).toHaveCount(4);
+  await expect(items.nth(0)).toHaveAttribute('data-kind', 'System');
+  await expect(items.nth(1)).toHaveAttribute('data-kind', 'Assistant');
+  await expect(items.nth(1)).toContainText('Running the build');
+  const tool = page.locator('li#e-2');
+  await expect(tool).toHaveAttribute('data-kind', 'Tool');
+  await expect(tool.locator('summary')).toContainText('Bash: make test');
+  await expect(tool.locator('summary')).toContainText('failed');
+  await tool.locator('summary').click();
+  await expect(tool.locator('pre[aria-label="Output of e-2"]')).toHaveText('exit 2');
+  const result = page.locator('li#e-3');
+  await expect(result.locator('details')).toHaveAttribute('open', '');
+  await expect(result).toContainText('$0.25');
+  await expect(page.locator('#jump-failure')).toHaveAttribute('href', '#e-2');
+  await expect(page.locator('#transcript')).toContainText('4 entries');
+  await page.locator('#raw-toggle').click();
+  await expect(page.locator('pre[aria-label="Raw transcript"]')).toContainText('"tool_use_id":"t1"');
+  await expect(page.locator('#jump-failure')).toHaveCount(0);
+});
+
+test('F23 a 500 on a job read renders the (app) error page inside the shell', async ({ page, stack, control, guard }) => {
+  guard.allow(failedLoad(500));
+  await control.script('GetJob', { status: CODE.INTERNAL });
+  await page.goto(`${stack.origin}/jobs/42?raw=1`);
+  await idle(page);
+  const err = page.locator('#app-error');
+  await expect(err).toBeVisible();
+  await expect(err.getByRole('heading', { name: 'Error', exact: true })).toBeVisible();
+  await expect(err.getByText('Something went wrong.')).toBeVisible();
+  await expect(page.locator(NAV)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Go to jobs' })).toHaveCount(0);
+  await expect(page).toHaveTitle('Error · Fleet');
+  await expect(page.locator('#transcript')).toHaveCount(0);
+
+  await control.script('GetJob', BASELINE.GetJob);
+  await page.goto(`${stack.origin}/jobs/42`);
+  await settled(page);
+  await expect(page.locator('#app-error')).toHaveCount(0);
+  await expect(page.locator('#job-meta')).toContainText('org/repo');
+});
+
+test('F1 the prerendered /index.html sends the browser on to /jobs', async ({ page, stack }) => {
+  await page.goto(`${stack.origin}/index.html`);
+  await expect(page).toHaveURL(`${stack.origin}/jobs`);
+  await settled(page);
+  await expect(rows(page, 'jobs')).toHaveCount(2);
 });
 
 test('F15 /jobs/<id>/timing shows the summary, command rows and the ?task= log', async ({ page, stack }) => {
@@ -516,6 +603,11 @@ test('F18 label is trimmed, 1 to 64 chars and plain text; refusals never call up
 });
 
 test('F9 /api writes without the x-csrf-token header are refused before any upstream call', async ({ stack, control }) => {
+  const accepted = await mark(control);
+  const good = await raw(`${stack.origin}/api/tokens`, { method: 'POST', headers: guarded(stack.origin), body: JSON.stringify({ label: 'ci' }) });
+  expect(good.status, 'positive control: the same write with the header passes').toBe(200);
+  expect(await callsSince(control, accepted, 'CreateApiToken')).toHaveLength(1);
+
   const from = await mark(control);
   const headers = guarded(stack.origin);
   delete headers['x-csrf-token'];

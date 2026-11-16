@@ -43,13 +43,6 @@ describe('login, boxes and jobs routes', () => {
 		expect(read(BOXES)).toContain('onMount(');
 	});
 
-	test('jobs_page_reloads_on_every_navigation_and_aborts_the_last', () => {
-		const jobs = read(JOBS);
-		expect(jobs).toMatch(/afterNavigate\(\(\) => \{\s*abort\?\.abort\(\);\s*abort = new AbortController\(\);\s*void ctl\.load\(location\.search, abort\.signal\);/u);
-		expect(jobs).toMatch(/onDestroy\(\(\) => abort\?\.abort\(\)\)/u);
-		expect(jobs).not.toContain('onMount(');
-	});
-
 	test('list_pages_never_read_url_at_prerender_or_render_html', () => {
 		for (const rel of [BOXES, JOBS, LOGIN]) {
 			const src = read(rel);

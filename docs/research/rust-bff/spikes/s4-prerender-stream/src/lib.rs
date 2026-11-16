@@ -40,6 +40,8 @@ mod security_headers;
 mod session;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod timing;
+#[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
+mod transcript;
 
 pub use credentials::{
     CSRF_HEADER, Credentials, Csrf, InvalidCredential, MAX_CREDENTIAL_LEN, SESSION_HEADER,
@@ -63,11 +65,16 @@ pub use page_error::{
 };
 
 pub use job::{
-    CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, MAX_JOB_QUERY,
-    MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES, PAGE_LIMIT,
+    CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, MAX_JOB_QUERY, MAX_PAGES,
+    MAX_PR_URL, PAGE_LIMIT,
 };
 
 pub use timing::{MAX_TASK_ID, MAX_TIMING_QUERY};
+
+pub use transcript::{
+    BODY_BYTES, CUT_SOME_TEXT, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_ENTRIES, TITLE_BYTES,
+    TOOL_NAME_BYTES,
+};
 
 pub use login::{MESSAGE_NEEDS_JS, SIGNED_IN_HOME};
 

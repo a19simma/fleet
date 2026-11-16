@@ -1,18 +1,19 @@
 <!--
 @component
-One job: metadata, summary figures, prompt and the bounded transcript, read
-from `GET /api/jobs/{id}` after mount. `?raw=1` shows the raw lines. Served
-by the `200.html` fallback.
+One job: metadata, summary figures, prompt and the transcript view the BFF
+builds, read from `GET /api/jobs/{id}` after mount. Pretty mode lists the
+entries with tool results paired; `?raw=1` shows the raw text. A failed read
+renders the `(app)` error page. Served by the `200.html` fallback.
 -->
 <script lang="ts">
 	import { page } from '$app/state';
 	import EmptyState from '#lib/console/components/EmptyState.svelte';
-	import ErrorState from '#lib/console/components/ErrorState.svelte';
 	import MetaGrid from '#lib/console/components/MetaGrid.svelte';
 	import Notice from '#lib/console/components/Notice.svelte';
 	import StatusBadge from '#lib/console/components/StatusBadge.svelte';
 	import Time from '#lib/console/components/Time.svelte';
 	import { statusInfo } from '#lib/console/index.js';
+	import PageFailure from '#lib/components/PageFailure.svelte';
 	import { jobTitle } from '#lib/job.js';
 	import { JobPage } from '#lib/job.svelte.js';
 
@@ -37,7 +38,7 @@ by the `200.html` fallback.
 <svelte:head><title>{jobTitle('Job', id, ctl.error)}</title></svelte:head>
 
 {#if ctl.error !== undefined}
-	<ErrorState status={ctl.error} retryHref={page.url.pathname + page.url.search} />
+	<PageFailure status={ctl.error} />
 {:else if d !== undefined}
 	{@const job = d.job}
 
@@ -104,16 +105,19 @@ by the `200.html` fallback.
 		<section id="transcript" aria-labelledby="tx-h" class="min-w-0">
 			<h2 id="tx-h" class="mb-2 font-semibold">Transcript</h2>
 			<div class="mb-2 flex flex-wrap items-center gap-4 text-small">
-				<span class="text-muted">{d.transcript.lines.length} entries</span>
+				<span class="text-muted">{d.transcript.entries.length} entries</span>
 				{#if d.raw}
 					<a id="raw-toggle" class="inline-flex min-h-6 items-center" href={base}>Pretty</a>
 				{:else}
 					<a id="raw-toggle" class="inline-flex min-h-6 items-center" href="{base}?raw=1">Raw</a>
 				{/if}
 				<a class="inline-flex min-h-6 items-center" href="#tx-end">Jump to end</a>
+				{#if d.transcript.failureId !== undefined && !d.raw}
+					<a id="jump-failure" class="inline-flex min-h-6 items-center" href="#{d.transcript.failureId}">Jump to failure</a>
+				{/if}
 			</div>
 			{#if d.transcript.cut}
-				<Notice kind="warning">{d.transcript.cutText} <a href="{base}?raw=1">Open raw for the full stream.</a></Notice>
+				<Notice kind="warning">{d.transcript.cutText}</Notice>
 			{/if}
 			{#if d.empty !== undefined}
 				<EmptyState title={d.empty} />
@@ -122,12 +126,41 @@ by the `200.html` fallback.
 					tabindex="0"
 					role="region"
 					aria-label="Raw transcript"
-					class="overflow-x-auto rounded-field bg-sunken p-3 font-mono text-meta">{d.transcript.lines.join('\n')}</pre>
+					class="overflow-x-auto rounded-field bg-sunken p-3 font-mono text-meta">{d.transcript.raw}</pre>
 			{:else}
 				<ol aria-label="Transcript entries" class="flex flex-col gap-1">
-					{#each d.transcript.lines as line, i (i)}
-						<li class="rounded-field border border-line p-2">
-							<pre class="overflow-x-auto font-mono text-meta whitespace-pre-wrap">{line}</pre>
+					{#each d.transcript.entries as e (e.id)}
+						<li id={e.id} data-kind={e.kind}>
+							<details open={e.open} class="rounded-field border border-line">
+								<summary class="flex min-h-6 cursor-pointer items-center gap-2 px-2 {e.muted ? 'text-muted' : ''}">
+									<span class="font-semibold">{e.kind}</span>
+									<span class="min-w-0 flex-1 truncate">{e.title}</span>
+									{#if e.result === 'failed'}
+										<span class="text-error">✕<span class="sr-only"> failed</span></span>
+									{:else if e.result === 'ok'}
+										<span class="text-success">✓<span class="sr-only"> ok</span></span>
+									{/if}
+								</summary>
+								<div class="border-t border-line p-2">
+									{#if e.stats.length > 0}
+										<MetaGrid items={e.stats} />
+									{/if}
+									{#if e.body !== ''}
+										<pre
+											tabindex="0"
+											role="region"
+											aria-label="{e.kind} {e.id}"
+											class="overflow-x-auto font-mono text-meta whitespace-pre-wrap">{e.body}</pre>
+									{/if}
+									{#if e.output !== undefined}
+										<pre
+											tabindex="0"
+											role="region"
+											aria-label="Output of {e.id}"
+											class="mt-2 overflow-x-auto bg-sunken p-2 font-mono text-meta">{e.output}</pre>
+									{/if}
+								</div>
+							</details>
 						</li>
 					{/each}
 				</ol>

@@ -130,7 +130,7 @@ async fn index_serves_no_cache() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache");
     assert!(header_of(&res, header::CONTENT_TYPE).starts_with("text/html"));
-    assert!(text(res).await.contains("Prerendered home"));
+    assert!(text(res).await.contains("<title>Fleet</title>"));
 }
 
 #[tokio::test]

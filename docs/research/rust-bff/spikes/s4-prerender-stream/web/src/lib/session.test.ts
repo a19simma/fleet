@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
-import { DEFAULT_NEXT, SESSION_PATH, loadSession, loginHref, safeNext } from './session.js';
+import { DEFAULT_NEXT, loginHref, safeNext } from './next.js';
+import { SESSION_PATH, loadSession } from './session.js';
 
 type FetchFn = typeof fetch;
 

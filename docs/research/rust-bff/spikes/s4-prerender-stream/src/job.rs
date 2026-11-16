@@ -6,8 +6,9 @@
 //! checked by the [`JobQuery`] extractor before the session lookup, so a
 //! hostile request is 400 with no upstream call. fleet-ui checks neither.
 //!
-//! The transcript goes out as plain lines. The pretty entry view of fleet-ui
-//! `buildTranscript` is not built here.
+//! The lines go through [`transcript::build`](crate::transcript), the port of
+//! fleet-ui `buildTranscript`: the body carries the pretty entries and the raw
+//! text, both cut by the same caps.
 
 use axum::{
     Json,
@@ -26,16 +27,13 @@ use crate::{
     pages::{Status, now_ms},
     record_id::RecordId,
     session::{bad_request, no_store},
+    transcript::{self, Transcript},
 };
 
 /// Chunks asked for per `ReadTranscript` call, copied from fleet-ui.
 pub const PAGE_LIMIT: u32 = 500;
 /// Most `ReadTranscript` calls one request makes, copied from fleet-ui.
 pub const MAX_PAGES: usize = 20;
-/// Most transcript lines one response carries.
-pub const MAX_TRANSCRIPT_LINES: usize = 2000;
-/// Most transcript text one response carries, in bytes, newlines included.
-pub const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
 /// Longest PR URL that still renders as a link, in bytes.
 pub const MAX_PR_URL: usize = 2048;
 /// Longest `/api/jobs/{id}` query string, in bytes.
@@ -49,8 +47,6 @@ pub const EMPTY_ENDED: &str = "The job ended without a transcript.";
 pub const EMPTY_PENDING: &str = "No transcript yet.";
 /// Cut text when the page loop stopped before the transcript was done.
 pub const CUT_UNKNOWN: &str = "Transcript cut: the count of entries not shown is unknown.";
-/// Cut text when only part of one line was dropped.
-pub const CUT_SOME_TEXT: &str = "Transcript cut: some text not shown.";
 
 const RAW_VALUES: [(&str, bool); 2] = [("0", false), ("1", true)];
 
@@ -158,74 +154,13 @@ impl From<JobSummary> for SummaryView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TranscriptView {
-    lines: Vec<String>,
-    cut: bool,
-    cut_text: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct JobBody {
     job: JobView,
     summary: Option<SummaryView>,
     now_ms: i64,
     raw: bool,
-    transcript: TranscriptView,
+    transcript: Transcript,
     empty: Option<&'static str>,
-}
-
-#[derive(Default)]
-struct Bounded {
-    lines: Vec<String>,
-    bytes: usize,
-    dropped: usize,
-    clipped: bool,
-}
-
-impl Bounded {
-    fn push(&mut self, mut line: String) {
-        if self.lines.len() >= MAX_TRANSCRIPT_LINES || self.bytes >= MAX_TRANSCRIPT_BYTES {
-            self.dropped += 1;
-            return;
-        }
-        let room = MAX_TRANSCRIPT_BYTES - self.bytes;
-        if line.len() > room {
-            let cut = (0..=room)
-                .rev()
-                .find(|&i| line.is_char_boundary(i))
-                .unwrap_or_default();
-            line.truncate(cut);
-            self.clipped = true;
-        }
-        self.bytes += line.len() + 1;
-        self.lines.push(line);
-    }
-
-    fn finish(self, page_cut: bool) -> TranscriptView {
-        let noun = if self.dropped == 1 {
-            "entry"
-        } else {
-            "entries"
-        };
-        let cut_text = if self.dropped > 0 {
-            format!(
-                "Transcript cut: at least {} {noun} not shown.",
-                self.dropped
-            )
-        } else if self.clipped {
-            CUT_SOME_TEXT.to_owned()
-        } else if page_cut {
-            CUT_UNKNOWN.to_owned()
-        } else {
-            String::new()
-        };
-        TranscriptView {
-            cut: self.dropped > 0 || self.clipped || page_cut,
-            cut_text,
-            lines: self.lines,
-        }
-    }
 }
 
 const fn empty_text(status: Status) -> &'static str {
@@ -273,7 +208,7 @@ pub(crate) async fn job(
         Ok(job) => job,
         Err(err) => return err.into_response(),
     };
-    let mut bounded = Bounded::default();
+    let mut lines = Vec::new();
     let mut after_seq = 0;
     let mut done = false;
     let mut pages = 0;
@@ -294,18 +229,24 @@ pub(crate) async fn job(
         }
         for chunk in reply.chunks {
             after_seq = chunk.seq;
-            bounded.push(chunk.text);
+            lines.push(chunk.text);
         }
         done = reply.done || last.is_none();
     }
     let (job, summary) = job_view(job);
-    let empty = bounded.lines.is_empty().then(|| empty_text(job.status));
+    let empty = lines.is_empty().then(|| empty_text(job.status));
+    let built = transcript::build(&lines);
+    let transcript = if done {
+        built
+    } else {
+        built.page_cut(CUT_UNKNOWN)
+    };
     let body = JobBody {
         job,
         summary,
         now_ms: now_ms(),
         raw: query.raw,
-        transcript: bounded.finish(!done),
+        transcript,
         empty,
     };
     no_store(Json(body).into_response())

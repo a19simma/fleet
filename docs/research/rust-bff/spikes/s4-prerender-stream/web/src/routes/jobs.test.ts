@@ -25,15 +25,26 @@ describe('job routes', () => {
 			'id="job-summary"',
 			'id="transcript"',
 			'id="raw-toggle"',
-			'{d.transcript.cutText}',
+			'<Notice kind="warning">{d.transcript.cutText}</Notice>',
+			'{#each d.transcript.entries as e (e.id)}',
+			'<details open={e.open}',
+			'href="#{d.transcript.failureId}">Jump to failure</a>',
+			'{d.transcript.raw}</pre>',
 			'<EmptyState title={d.empty} />',
 			'aria-label="Raw transcript"',
 			'aria-label="Transcript entries"',
-			'<ErrorState status={ctl.error}',
+			'<PageFailure status={ctl.error} />',
 			"{ label: 'Pull request', snippet: prLink }"
 		]) {
 			expect(src, part).toContain(part);
 		}
+	});
+
+	test('job_cut_notice_never_claims_raw_is_fuller', () => {
+		const src = read(DETAIL);
+		expect(src).not.toMatch(/full stream/u);
+		expect(src).not.toContain('{d.transcript.lines');
+		for (const rel of [DETAIL, TIMING]) expect(read(rel), rel).not.toContain('ErrorState');
 	});
 
 	test('job_detail_links_pr_only_when_pr_link', () => {
@@ -59,7 +70,7 @@ describe('job routes', () => {
 			'Log cut at the server limit.',
 			'Select a task to see its log.',
 			'No shell tasks reported.',
-			'<ErrorState status={ctl.error}'
+			'<PageFailure status={ctl.error} />'
 		]) {
 			expect(src, part).toContain(part);
 		}

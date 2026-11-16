@@ -1,5 +1,6 @@
 import { Follower, type FollowState, type FollowTimer, type FollowTransport } from './follow.js';
-import { loginHref } from './session.js';
+import type { ErrorStatus } from './api.js';
+import { loginHref } from './next.js';
 import { loadTiming, type Timing } from './timing.js';
 
 /**
@@ -12,7 +13,7 @@ import { loadTiming, type Timing } from './timing.js';
  */
 export class TimingPage {
 	timing: Timing | undefined = $state();
-	error: number | undefined = $state();
+	error: ErrorStatus | undefined = $state();
 	streamed: string | undefined = $state();
 	streamState: FollowState = $state('idle');
 

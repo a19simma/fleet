@@ -16,7 +16,7 @@ use s4_prerender_stream::fleet::v1::{
 };
 use s4_prerender_stream::{
     CUT_SOME_TEXT, CUT_UNKNOWN, EMPTY_ENDED, EMPTY_NOT_STARTED, EMPTY_PENDING, LogLimits,
-    MAX_JOB_QUERY, MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES,
+    MAX_JOB_QUERY, MAX_PAGES, MAX_PR_URL, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_ENTRIES,
     MESSAGE_NOT_FOUND, MESSAGE_UNAVAILABLE, PAGE_LIMIT, Upstream, WebProxy,
 };
 use serde_json::{Value, json};
@@ -130,6 +130,17 @@ fn page(chunks: Vec<TranscriptChunk>, done: bool) -> Reply {
     Reply::ok(&ReadTranscriptReply { chunks, done })
 }
 
+fn summary_of(body: &Value) -> Value {
+    let at = |k: &str| body.pointer(&format!("/transcript/{k}")).cloned();
+    json!({"raw": at("raw"), "cut": at("cut"), "cutText": at("cutText")})
+}
+
+fn entry_count(body: &Value) -> Option<usize> {
+    body.pointer("/transcript/entries")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+}
+
 fn after_seqs(fake: &Fake) -> Result<Vec<u64>, Error> {
     calls_of(fake, "ReadTranscript")
         .iter()
@@ -169,6 +180,10 @@ async fn detail_carries_job_summary_and_paged_transcript() -> TestResult {
     let body = res.json()?;
     let now = body["nowMs"].as_i64().ok_or("nowMs")?;
     assert!(now > 0);
+    let entries = body["transcript"]["entries"].clone();
+    assert_eq!(entries.as_array().map(Vec::len), Some(3));
+    assert_eq!(entries[2]["kind"], json!("Raw"));
+    assert_eq!(entries[2]["title"], json!("c"));
     assert_eq!(
         body,
         json!({
@@ -184,7 +199,9 @@ async fn detail_carries_job_summary_and_paged_transcript() -> TestResult {
             },
             "nowMs": now,
             "raw": false,
-            "transcript": {"lines": ["a", "b", "c"], "cut": false, "cutText": ""},
+            "transcript": {
+                "entries": entries, "raw": "a\nb\nc", "cut": false, "cutText": "", "failureId": null
+            },
             "empty": null
         })
     );
@@ -200,6 +217,42 @@ async fn detail_carries_job_summary_and_paged_transcript() -> TestResult {
         assert_eq!(req.limit, PAGE_LIMIT);
     }
     assert_eq!(after_seqs(&fake)?, vec![0, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pretty_view_pairs_tool_results_and_names_the_failure() -> TestResult {
+    let fake = signed_in_fake().await?;
+    fake.script("GetJob", Reply::ok(&job(JobState::Failed)))?;
+    let tool_use = json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make\r\nrm -rf x"}}
+    ]}});
+    let tool_result = json!({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "exit 2"}
+    ]}});
+    let result = json!({"type": "result", "subtype": "error", "result": "failed", "num_turns": 2});
+    fake.script(
+        "ReadTranscript",
+        page(
+            vec![
+                chunk(1, &tool_use.to_string()),
+                chunk(2, &tool_result.to_string()),
+                chunk(3, &result.to_string()),
+            ],
+            true,
+        ),
+    )?;
+    let body = send(JOB, &fake).await?.json()?;
+    let t = &body["transcript"];
+    assert_eq!(entry_count(&body), Some(2));
+    assert_eq!(t["entries"][0]["kind"], json!("Tool"));
+    assert_eq!(t["entries"][0]["title"], json!("Bash: make"));
+    assert_eq!(t["entries"][0]["result"], json!("failed"));
+    assert_eq!(t["entries"][0]["output"], json!("exit 2"));
+    assert_eq!(t["entries"][1]["kind"], json!("Result"));
+    assert_eq!(t["entries"][1]["stats"]["turns"], json!(2.0));
+    assert_eq!(t["failureId"], json!("e-0"));
+    assert_eq!(t["raw"].as_str().map(|r| r.lines().count()), Some(3));
     Ok(())
 }
 
@@ -386,8 +439,8 @@ async fn repeated_seq_stops_the_loop() -> TestResult {
     assert_eq!(calls_of(&fake, "ReadTranscript").len(), 2);
     assert_eq!(after_seqs(&fake)?, vec![0, 2]);
     assert_eq!(
-        body["transcript"],
-        json!({"lines": ["a", "b"], "cut": true, "cutText": CUT_UNKNOWN})
+        summary_of(&body),
+        json!({"raw": "a\nb", "cut": true, "cutText": CUT_UNKNOWN})
     );
     Ok(())
 }
@@ -407,8 +460,8 @@ async fn backwards_seq_stops_the_loop() -> TestResult {
     let body = send(JOB, &fake).await?.json()?;
     assert_eq!(calls_of(&fake, "ReadTranscript").len(), 2);
     assert_eq!(
-        body["transcript"],
-        json!({"lines": ["a"], "cut": true, "cutText": CUT_UNKNOWN})
+        summary_of(&body),
+        json!({"raw": "a", "cut": true, "cutText": CUT_UNKNOWN})
     );
     Ok(())
 }
@@ -436,8 +489,8 @@ async fn empty_page_ends_the_loop() -> TestResult {
     let body = send(JOB, &fake).await?.json()?;
     assert_eq!(calls_of(&fake, "ReadTranscript").len(), 2);
     assert_eq!(
-        body["transcript"],
-        json!({"lines": ["a"], "cut": false, "cutText": ""})
+        summary_of(&body),
+        json!({"raw": "a", "cut": false, "cutText": ""})
     );
     Ok(())
 }
@@ -458,10 +511,7 @@ async fn page_cap_stops_one_page_over() -> TestResult {
     assert_eq!(calls_of(&fake, "ReadTranscript").len(), cap);
     assert_eq!(body["transcript"]["cut"], json!(true));
     assert_eq!(body["transcript"]["cutText"], json!(CUT_UNKNOWN));
-    assert_eq!(
-        body["transcript"]["lines"].as_array().map(Vec::len),
-        Some(cap)
-    );
+    assert_eq!(entry_count(&body), Some(cap));
     Ok(())
 }
 
@@ -490,15 +540,14 @@ async fn default_page_cap_is_max_pages() -> TestResult {
 }
 
 #[tokio::test]
-async fn line_cap_counts_dropped_lines() -> TestResult {
+async fn entry_cap_counts_dropped_entries() -> TestResult {
     let fake = signed_in_fake().await?;
     fake.script("GetJob", Reply::ok(&job(JobState::Running)))?;
-    let total = u64::try_from(MAX_TRANSCRIPT_LINES)? + 2;
+    let total = u64::try_from(MAX_TRANSCRIPT_ENTRIES)? + 2;
     let chunks: Vec<TranscriptChunk> = (1..=total).map(|i| chunk(i, "x")).collect();
     fake.script("ReadTranscript", page(chunks, true))?;
     let body = send(JOB, &fake).await?.json()?;
-    let lines = body["transcript"]["lines"].as_array().map(Vec::len);
-    assert_eq!(lines, Some(MAX_TRANSCRIPT_LINES));
+    assert_eq!(entry_count(&body), Some(MAX_TRANSCRIPT_ENTRIES));
     assert_eq!(
         body["transcript"]["cutText"],
         json!("Transcript cut: at least 2 entries not shown.")
@@ -507,10 +556,10 @@ async fn line_cap_counts_dropped_lines() -> TestResult {
 }
 
 #[tokio::test]
-async fn line_cap_names_one_entry() -> TestResult {
+async fn entry_cap_names_one_entry() -> TestResult {
     let fake = signed_in_fake().await?;
     fake.script("GetJob", Reply::ok(&job(JobState::Running)))?;
-    let total = u64::try_from(MAX_TRANSCRIPT_LINES)? + 1;
+    let total = u64::try_from(MAX_TRANSCRIPT_ENTRIES)? + 1;
     let chunks: Vec<TranscriptChunk> = (1..=total).map(|i| chunk(i, "x")).collect();
     fake.script("ReadTranscript", page(chunks, true))?;
     let body = send(JOB, &fake).await?.json()?;
@@ -530,7 +579,7 @@ async fn text_cap_counts_bytes_and_keeps_char_boundaries() -> TestResult {
     fake.script("ReadTranscript", page(vec![chunk(1, &fits)], true))?;
     let body = send(JOB, &fake).await?.json()?;
     assert_eq!(body["transcript"]["cut"], json!(false));
-    assert_eq!(body["transcript"]["lines"][0], json!(fits));
+    assert_eq!(body["transcript"]["raw"], json!(fits));
 
     let over = format!("a{fits}");
     assert!(over.chars().count() < MAX_TRANSCRIPT_BYTES);
@@ -541,13 +590,10 @@ async fn text_cap_counts_bytes_and_keeps_char_boundaries() -> TestResult {
         page(vec![chunk(1, &over), chunk(2, "after")], true),
     )?;
     let body = send(JOB, &fake).await?.json()?;
-    let kept = body["transcript"]["lines"][0].as_str().ok_or("line")?;
+    let kept = body["transcript"]["raw"].as_str().ok_or("raw")?;
     assert_eq!(kept.len(), MAX_TRANSCRIPT_BYTES - 1);
     assert!(over.starts_with(kept));
-    assert_eq!(
-        body["transcript"]["lines"].as_array().map(Vec::len),
-        Some(1)
-    );
+    assert_eq!(entry_count(&body), Some(1));
     assert_eq!(body["transcript"]["cut"], json!(true));
     assert_eq!(
         body["transcript"]["cutText"],

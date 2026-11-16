@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { isI64Id } from './api.js';
-import { jobApiPath, jobTitle, loadJob, summaryStats } from './job.js';
+import { jobApiPath, jobTitle, loadJob, parseJobDetail, resultStats, summaryStats } from './job.js';
 import { JobPage } from './job.svelte.js';
 
 const JOB = {
@@ -19,8 +19,12 @@ const JOB = {
 };
 const SUMMARY = { turns: 7, durationMs: 12_400, toolCalls: 9, toolErrors: 1, costEstUsd: 0.5, stopReason: 'end_turn' };
 
+const TOOL = { id: 'e-0', kind: 'Tool', title: 'Bash: ls', body: '{}', muted: false, open: false, result: 'failed', output: 'exit 2', stats: null };
+const RESULT = { id: 'e-1', kind: 'Result', title: 'success', body: 'done', muted: false, open: true, result: null, output: null, stats: { turns: 3, durationMs: 1_500, costUsd: 0.25 } };
+const TRANSCRIPT = { entries: [TOOL, RESULT], raw: 'a\nb', cut: false, cutText: '', failureId: 'e-0' };
+
 function body(over: Record<string, unknown> = {}) {
-	return { job: JOB, summary: SUMMARY, nowMs: 2_000, raw: false, transcript: { lines: ['a', 'b'], cut: false, cutText: '' }, empty: null, ...over };
+	return { job: JOB, summary: SUMMARY, nowMs: 2_000, raw: false, transcript: TRANSCRIPT, empty: null, ...over };
 }
 
 function fake(status: number, reply: unknown) {
@@ -58,7 +62,16 @@ describe('job detail', () => {
 		expect(f.calls).toEqual(['/api/jobs/42']);
 		if (r.kind !== 'ok') throw new Error(r.kind);
 		expect(r.detail.job).toEqual({ ...JOB, error: undefined });
-		expect(r.detail.transcript.lines).toEqual(['a', 'b']);
+		expect(r.detail.transcript).toEqual({
+			entries: [
+				{ ...TOOL, result: 'failed', output: 'exit 2', stats: [] },
+				{ ...RESULT, result: undefined, output: undefined, stats: [{ label: 'Turns', value: '3' }, { label: 'Duration', value: '2s' }, { label: 'Cost', value: '$0.25' }] }
+			],
+			raw: 'a\nb',
+			cut: false,
+			cutText: '',
+			failureId: 'e-0'
+		});
 		expect(r.detail.summary).toEqual([
 			{ label: 'Turns', value: '7' },
 			{ label: 'Duration', value: '12s' },
@@ -83,11 +96,11 @@ describe('job detail', () => {
 	});
 
 	test('job_load_summary_null_cut_and_empty', async () => {
-		const f = fake(200, body({ summary: null, transcript: { lines: [], cut: true, cutText: 'Transcript cut.' }, empty: 'No transcript yet.' }));
+		const f = fake(200, body({ summary: null, transcript: { entries: [], raw: '', cut: true, cutText: 'Transcript cut.', failureId: null }, empty: 'No transcript yet.' }));
 		const r = await loadJob(f.fn, '42', false, '/jobs/42');
 		if (r.kind !== 'ok') throw new Error(r.kind);
 		expect(r.detail.summary).toEqual([]);
-		expect(r.detail.transcript).toEqual({ lines: [], cut: true, cutText: 'Transcript cut.' });
+		expect(r.detail.transcript).toEqual({ entries: [], raw: '', cut: true, cutText: 'Transcript cut.', failureId: undefined });
 		expect(r.detail.empty).toBe('No transcript yet.');
 	});
 
@@ -116,9 +129,42 @@ describe('job detail', () => {
 	});
 
 	test('job_load_bad_shape_is_500', async () => {
-		for (const bad of [{}, body({ job: { ...JOB, prLink: 'yes' } }), body({ transcript: { lines: [1], cut: false, cutText: '' } }), body({ summary: { ...SUMMARY, turns: '7' } })]) {
+		for (const bad of [{}, body({ job: { ...JOB, prLink: 'yes' } }), body({ transcript: { lines: ['a'], cut: false, cutText: '' } }), body({ summary: { ...SUMMARY, turns: '7' } })]) {
 			expect(await loadJob(fake(200, bad).fn, '42', false, '/jobs/42')).toEqual({ kind: 'error', status: 500 });
 		}
+	});
+
+	test('job_transcript_entries_off_the_contract_are_500', () => {
+		const tx = (over: Record<string, unknown>, top: Record<string, unknown> = {}) => body({ transcript: { ...TRANSCRIPT, entries: [{ ...TOOL, ...over }], failureId: null, ...top } });
+		expect(parseJobDetail(tx({}))).toBeDefined();
+		const cases: [string, unknown][] = [
+			['id with a quote', tx({ id: 'e-0" onload="x' })],
+			['id with a hash', tx({ id: '#e-0' })],
+			['id with leading zero', tx({ id: 'e-01' })],
+			['id empty', tx({ id: '' })],
+			['kind unknown', tx({ kind: 'Script' })],
+			['kind lower case', tx({ kind: 'tool' })],
+			['title not string', tx({ title: 1 })],
+			['body missing', tx({ body: undefined })],
+			['muted not bool', tx({ muted: 'false' })],
+			['result unknown', tx({ result: 'error' })],
+			['output not string', tx({ output: 2 })],
+			['stats not object', tx({ stats: [] })],
+			['stats turns string', tx({ stats: { turns: '3', durationMs: null, costUsd: null } })],
+			['stats cost missing', tx({ stats: { turns: 3, durationMs: null } })],
+			['entries not array', tx({}, { entries: {} })],
+			['raw missing', tx({}, { raw: undefined })],
+			['failureId not an entry', tx({}, { failureId: 'e-9' })],
+			['failureId not string', tx({}, { failureId: 0 })]
+		];
+		for (const [name, bad] of cases) expect(parseJobDetail(bad), name).toBeUndefined();
+	});
+
+	test('job_result_stats_format_and_skip_absent', () => {
+		expect(resultStats(null)).toEqual([]);
+		expect(resultStats({ turns: null, durationMs: null, costUsd: null })).toEqual([]);
+		expect(resultStats({ turns: 0, durationMs: 499, costUsd: null })).toEqual([{ label: 'Turns', value: '0' }, { label: 'Duration', value: '0s' }]);
+		expect(resultStats({ turns: null, durationMs: null, costUsd: 1 })).toEqual([{ label: 'Cost', value: '$1.00' }]);
 	});
 
 	test('job_page_401_navigates_and_404_sets_error', async () => {

@@ -32,11 +32,32 @@ export interface JobSummary {
 	readonly stopReason: string | undefined;
 }
 
-/** The bounded transcript lines and the cut notice. */
+/** Kinds of transcript entry, as the BFF names them. */
+export const ENTRY_KINDS = ['System', 'Thinking', 'Assistant', 'User', 'Tool', 'Result', 'Meta', 'Raw'] as const;
+
+/** What one transcript entry shows. */
+export type EntryKind = (typeof ENTRY_KINDS)[number];
+
+/** One entry of the pretty transcript view the BFF builds. */
+export interface Entry {
+	readonly id: string;
+	readonly kind: EntryKind;
+	readonly title: string;
+	readonly body: string;
+	readonly muted: boolean;
+	readonly open: boolean;
+	readonly result: 'ok' | 'failed' | undefined;
+	readonly output: string | undefined;
+	readonly stats: readonly Stat[];
+}
+
+/** The built transcript: pretty entries, the raw text and the cut notice. */
 export interface Transcript {
-	readonly lines: readonly string[];
+	readonly entries: readonly Entry[];
+	readonly raw: string;
 	readonly cut: boolean;
 	readonly cutText: string;
+	readonly failureId: string | undefined;
 }
 
 /** Everything the job detail page renders. */
@@ -130,10 +151,49 @@ function parseJob(v: unknown): Job | undefined {
 	};
 }
 
+const ENTRY_ID = /^e-(?:0|[1-9][0-9]{0,8})$/u;
+
+function optFigure(v: unknown): number | undefined | false {
+	if (v === null) return undefined;
+	return typeof v === 'number' && Number.isFinite(v) ? v : false;
+}
+
+/** The Result figures in fleet-ui order and wording; absent figures are left out. */
+export function resultStats(v: unknown): Stat[] | undefined {
+	if (v === null) return [];
+	if (!isRecord(v)) return undefined;
+	const turns = optFigure(v.turns);
+	const durationMs = optFigure(v.durationMs);
+	const costUsd = optFigure(v.costUsd);
+	if (turns === false || durationMs === false || costUsd === false) return undefined;
+	const pairs: [string, string | undefined][] = [
+		['Turns', turns?.toString()],
+		['Duration', durationMs === undefined ? undefined : seconds(durationMs)],
+		['Cost', costUsd === undefined ? undefined : usd(costUsd)]
+	];
+	return pairs.flatMap(([label, value]) => (value === undefined ? [] : [{ label, value }]));
+}
+
+function parseEntry(v: unknown): Entry | undefined {
+	if (!isRecord(v)) return undefined;
+	const { id, kind, title, body, muted, open, result, output } = v;
+	if (typeof id !== 'string' || !ENTRY_ID.test(id)) return undefined;
+	if (!ENTRY_KINDS.includes(kind as EntryKind) || typeof title !== 'string' || typeof body !== 'string') return undefined;
+	if (typeof muted !== 'boolean' || typeof open !== 'boolean' || !isOptString(output)) return undefined;
+	if (result !== null && result !== 'ok' && result !== 'failed') return undefined;
+	const stats = resultStats(v.stats);
+	if (stats === undefined) return undefined;
+	return { id, kind: kind as EntryKind, title, body, muted, open, result: result ?? undefined, output: output ?? undefined, stats };
+}
+
 function parseTranscript(v: unknown): Transcript | undefined {
-	if (!isRecord(v) || !Array.isArray(v.lines) || typeof v.cut !== 'boolean' || typeof v.cutText !== 'string') return undefined;
-	if (!v.lines.every((l) => typeof l === 'string')) return undefined;
-	return { lines: v.lines as string[], cut: v.cut, cutText: v.cutText };
+	if (!isRecord(v) || !Array.isArray(v.entries) || typeof v.raw !== 'string') return undefined;
+	if (typeof v.cut !== 'boolean' || typeof v.cutText !== 'string' || !isOptString(v.failureId)) return undefined;
+	const entries = v.entries.map(parseEntry);
+	if (entries.some((e) => e === undefined)) return undefined;
+	const failureId = v.failureId ?? undefined;
+	if (failureId !== undefined && !entries.some((e) => e?.id === failureId)) return undefined;
+	return { entries: entries as Entry[], raw: v.raw, cut: v.cut, cutText: v.cutText, failureId };
 }
 
 /** The detail in a 200 body, or undefined off the contract shape. */

@@ -9,11 +9,11 @@ change and on unmount. Served by the `200.html` fallback.
 	import { onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import EmptyState from '#lib/console/components/EmptyState.svelte';
-	import ErrorState from '#lib/console/components/ErrorState.svelte';
 	import MetaGrid from '#lib/console/components/MetaGrid.svelte';
 	import Notice from '#lib/console/components/Notice.svelte';
 	import StatusBadge from '#lib/console/components/StatusBadge.svelte';
 	import Table from '#lib/console/components/Table.svelte';
+	import PageFailure from '#lib/components/PageFailure.svelte';
 	import { browserTimer } from '#lib/follow.js';
 	import { jobTitle } from '#lib/job.js';
 	import { connectFollowTransport } from '#lib/log-transport.js';
@@ -61,7 +61,7 @@ change and on unmount. Served by the `200.html` fallback.
 {#snippet none()}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/snippet}
 
 {#if ctl.error !== undefined}
-	<ErrorState status={ctl.error} retryHref={page.url.pathname + page.url.search} />
+	<PageFailure status={ctl.error} />
 {:else if t !== undefined}
 	<header class="mb-4 flex flex-wrap items-center justify-between gap-2">
 		<h1 class="text-title">Timing of <span class="font-mono">{t.jobId}</span></h1>

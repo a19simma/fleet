@@ -1,9 +1,10 @@
+import type { ErrorStatus } from './api.js';
 import { loadJob, type JobDetail } from './job.js';
 
 /** State of the `/jobs/[id]` page. */
 export class JobPage {
 	detail: JobDetail | undefined = $state();
-	error: number | undefined = $state();
+	error: ErrorStatus | undefined = $state();
 
 	readonly #fetch: typeof fetch;
 	readonly #navigate: (href: string) => void;

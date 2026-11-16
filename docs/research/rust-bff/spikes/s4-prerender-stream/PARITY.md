@@ -65,11 +65,10 @@ The T24 gate listed eleven partial rows. T31 closed each in the browser suite:
 - F19: a new test covers the `^[1-9][0-9]{0,18}$` rule and the i64 bound, with no upstream call on a refusal.
 - F16 and F18 foreign-Origin tests assert the fixed forbidden body, the Origin header sent, and no upstream stream or write.
 
-Still open from the T31 gate: the F3 `DeadlineExceeded` step does not assert that `GetSession` was called; the F9 ceremony check `not.toContain('x-csrf-token')` holds trivially because the SPA never sends that header there; F14 copies `MAX_PAGES` = 20 as a literal.
+Closed in T43: the F3 `DeadlineExceeded` step asserts one `GetSession` call; the F9 ceremony check has a positive control that sends `x-csrf-token` and sees it forwarded, and the F9 `/api` write check has one that sends it and gets 200 with one `CreateApiToken`; the F14 test reads `MAX_PAGES` from `src/job.rs`. New e2e tests cover the F14 pretty view, an F23 500 on the `(app)` error page, the F1 `/index.html` redirect to `/jobs` and a click on the F13 Archive tab.
 
 ## Open parity gaps
 
-- F14: fleet-ui `buildTranscript` builds a pretty entry view from the transcript. s4 does not port it: the Pretty mode of the SPA lists each raw entry line as its own item, and the Raw mode joins the same lines in one block.
 - F9 and F17: fleet-ui shows an Add passkey button that runs the `/passkey/add/{start,finish}` ceremony. s4 does not port the button, and `/passkey/add` stays off the proxy allowlist (T29, F9 scope), so a direct request gets the shell.
 
 ## Known differences from fleet-ui
@@ -78,7 +77,7 @@ These rows pass, and s4 still differs from fleet-ui in the details below. Each i
 
 - F12: ties sort by the byte order of the box name; fleet-ui uses `localeCompare`.
 - F13: a filter value outside its closed list, an unknown or repeated key, or an over-long query is 400 with no upstream call; fleet-ui falls back to the default value.
-- F14: the transcript goes out as plain lines; the `buildTranscript` pretty entry view is not ported (see Open parity gaps). Lines cap at 256 KiB counted in bytes; fleet-ui counts UTF-16 units.
+- F14: `src/transcript.rs` ports `buildTranscript`; the endpoint returns the built entries, the raw text, the cut flag and text, and the failure entry id. Caps count bytes (256 KiB raw, 160-byte titles, 16 KiB bodies); fleet-ui counts UTF-16 units. Every title is cut at its first line break (LF, CR, NEL, U+2028, U+2029) and has control characters replaced. A line with a lone surrogate escape or JSON nested deeper than 128 levels shows as a Raw entry. The cut notice states only the cut and no longer points at Raw mode.
 - F15: an invalid `?task=` is 400; fleet-ui drops it to no selection. The SPA sends the task id raw, never through `encodeURIComponent`.
 - F16: the BFF sends a heartbeat frame after 30 s of silence. fleet-ui streams plain text with no heartbeat.
 - F25: see above.

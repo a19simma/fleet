@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { test as base, expect } from '@playwright/test';
 
-import { DEBUG_DIR } from './paths.mjs';
+import { CRATE, DEBUG_DIR } from './paths.mjs';
 
 const READY_DEADLINE_MS = 20_000;
 const BIND_ATTEMPTS = 5;
@@ -13,6 +13,16 @@ const ADDR_IN_USE = /address already in use/i;
 const LOG_CAP_BYTES = 1 << 20;
 const PORT_LINE_CAP = 4096;
 const COOKIE = '__Host-fleet_session';
+
+function rustConst(rel, name) {
+  const src = fs.readFileSync(path.join(CRATE, rel), 'utf8');
+  const m = new RegExp(`^pub const ${name}: usize = ([0-9][0-9_]*);$`, 'm').exec(src);
+  if (m === null) throw new Error(`pub const ${name}: usize not found in ${rel}`);
+  return Number(m[1].replaceAll('_', ''));
+}
+
+/** `ReadTranscript` calls per job read, from `src/job.rs`, the one place it is set. */
+export const MAX_PAGES = rustConst('src/job.rs', 'MAX_PAGES');
 
 export const SID = process.env.S4_E2E_SID ?? '';
 export const CSRF = process.env.S4_E2E_CSRF ?? '';

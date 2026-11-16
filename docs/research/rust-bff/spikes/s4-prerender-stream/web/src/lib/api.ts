@@ -1,4 +1,4 @@
-import { loginHref } from './session.js';
+import { loginHref } from './next.js';
 
 const MAX_I64 = 9_223_372_036_854_775_807n;
 
@@ -51,7 +51,7 @@ export function isOptString(v: unknown): v is string | null {
 }
 
 /**
- * Sends `init` to `apiPath` same-origin and uncached for the page at `path`.
+ * Sends `init` to `apiPath` same-origin and uncached for the page at `path`; `init` cannot change either.
  *
  * 401 becomes a sign-in redirect; a fetch that throws reads as aborted when `init.signal` fired,
  * else unreachable; any other status is a reply.
@@ -59,7 +59,7 @@ export function isOptString(v: unknown): v is string | null {
 export async function send(fetchFn: typeof fetch, apiPath: string, init: RequestInit, path: string): Promise<Sent> {
 	let res: Response;
 	try {
-		res = await fetchFn(apiPath, { method: init.method, credentials: 'same-origin', cache: 'no-store', ...init });
+		res = await fetchFn(apiPath, { ...init, credentials: 'same-origin', cache: 'no-store' });
 	} catch {
 		return init.signal?.aborted === true ? { kind: 'aborted' } : { kind: 'unreachable' };
 	}

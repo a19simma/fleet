@@ -20,11 +20,12 @@ describe('shell routes', () => {
 	});
 
 	test('shell_error_pages_use_kit_error_state', () => {
-		for (const rel of ['+error.svelte', '(app)/+error.svelte']) {
+		for (const [rel, status] of [['+error.svelte', /<ErrorState status=\{page\.status\}/u], ['(app)/+error.svelte', /<ErrorState \{status\}/u]] as const) {
 			const src = read(rel);
-			expect(src).toContain("from '#lib/console/components/ErrorState.svelte'");
-			expect(src).toMatch(/<ErrorState status=\{page\.status\}/u);
+			expect(src, rel).toContain("from '#lib/console/components/ErrorState.svelte'");
+			expect(src, rel).toMatch(status);
 		}
+		expect(read('(app)/+error.svelte')).toContain('isHttpError(error) ? error.status : page.status');
 	});
 
 	test('shell_error_pages_retry_keeps_query', () => {
