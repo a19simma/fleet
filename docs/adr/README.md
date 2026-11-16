@@ -18,7 +18,7 @@ ADRs for fleetd, the Fleet server and the `fleet` CLI. The plan is in `../plan.m
 | [0022](0022-job-transcripts-on-the-server.md) | Job transcripts on the server | Accepted, built in the server, amends 0013 |
 | [0023](0023-two-bearer-token-scopes.md) | Two bearer token scopes | Accepted, built in the server, amends 0014, identity gates the admin services per 0056 |
 | [0024](0024-job-git-credentials-and-permissions.md) | Job git credentials and permission policy | Accepted, runner, push and pull request step and reporter built and run by the daemon, repo host allowlist, cleared workspace git, token host, hardened mirror and scoped fetch credential added, amends 0011, Known limit superseded by 0031, amended by 0058, amended by 0068 |
-| [0025](0025-fleet-infra-directory-and-scoped-deploy.md) | Fleet infra directory and scoped deploy | Accepted, built, amends 0013, amended by 0073 (ServiceAccount kind, not built) |
+| [0025](0025-fleet-infra-directory-and-scoped-deploy.md) | Fleet infra directory and scoped deploy | Accepted, built, amends 0013, amended by 0073 (ServiceAccount kind, built) |
 | [0028](0028-eval-judge-and-ci-follow-up.md) | Eval, judge and CI follow-up | Accepted 2026-10-27, judge Job, CI status and CI retry built, builds on 0029 and 0030, amends 0021 and 0023 |
 | [0029](0029-job-telemetry.md) | Job telemetry | Accepted, built in the daemon and the server, amends 0021, beside 0022, superseded in part by 0055 |
 | [0030](0030-metrics-and-improvement-loop.md) | Metrics and the improvement loop | Accepted, `GetStats`, caps and shadow stuck detector built, enforcement not built, builds on 0029 |

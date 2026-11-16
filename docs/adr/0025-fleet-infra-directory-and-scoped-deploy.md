@@ -1,6 +1,6 @@
 # Fleet infra directory and scoped deploy
 
-Status: Accepted. Built: `infra/` holds the manifests and CI checks the allowed kinds. Amends ADR-0013. Amended 2026-11-01: routes are not in `infra/`. Amended by ADR-0073: ServiceAccount joins the allowed kinds; `infra/` and `check-kinds.sh` add it in IC-5, not yet built.
+Status: Accepted. Built: `infra/` holds the manifests and CI checks the allowed kinds. Amends ADR-0013. Amended 2026-11-01: routes are not in `infra/`. Amended by ADR-0073: ServiceAccount joins the allowed kinds. Built: `infra/serviceaccount.yaml` and `check-kinds.sh` accept it.
 
 ADR-0013 names Kubernetes and Argo CD as the deployment stack and leaves the deploy target open. The manifests lived in a private homelab repo, so every server change needed a commit there. A public repo can ship its own manifests if the cluster limits what they may create.
 

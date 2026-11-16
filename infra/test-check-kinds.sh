@@ -79,6 +79,51 @@ YAML
 add_resource "$d"
 expect_fail "$d" "GRPCRoute" "kind GRPCRoute"
 
+d=$(fresh serviceaccount)
+cat >"$d/extra.yaml" <<'YAML'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: x
+  namespace: fleet-server
+automountServiceAccountToken: false
+YAML
+add_resource "$d"
+if "$here/check-kinds.sh" "$d" >/dev/null 2>&1; then
+  echo "ok: ServiceAccount accepted"
+else
+  echo "FAIL: ServiceAccount rejected" >&2
+  failures=$((failures + 1))
+fi
+
+d=$(fresh clusterrolebinding)
+cat >"$d/extra.yaml" <<'YAML'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: x
+  namespace: fleet-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:service-account-issuer-discovery
+subjects: []
+YAML
+add_resource "$d"
+expect_fail "$d" "ClusterRoleBinding" "kind ClusterRoleBinding"
+
+d=$(fresh ciliumnetworkpolicy)
+cat >"$d/extra.yaml" <<'YAML'
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: x
+  namespace: fleet-server
+spec: {}
+YAML
+add_resource "$d"
+expect_fail "$d" "CiliumNetworkPolicy" "kind CiliumNetworkPolicy"
+
 d=$(fresh namespace)
 cat >"$d/extra.yaml" <<'YAML'
 apiVersion: v1
