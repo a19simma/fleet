@@ -21,6 +21,7 @@ use super::{
     ADMIN_REQUIRED, BearerAuth, Caller, Requirement, Resolved, admin_allowed, requirement,
 };
 use crate::config::Secret;
+use crate::cred::users::SessionOwner;
 
 /// The gRPC metadata key that carries the session cookie value.
 pub const SESSION_HEADER: &str = "x-fleet-session";
@@ -312,33 +313,14 @@ impl BearerAuth {
             .filter(|_| is_session_value(cookie))
             .ok_or_else(|| Status::unauthenticated(SESSION_INVALID))?;
         let owner = users
-            .resolve_session(cookie)
+            .resolve_session(cookie, |owner| session_checks(path, needed, csrf, owner))
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| Status::unauthenticated(SESSION_INVALID))?;
+            .ok_or_else(|| Status::unauthenticated(SESSION_INVALID))??;
         let caller = Caller {
             user_id: owner.user_id,
             is_admin: owner.is_admin,
         };
-        let admin_refused = match needed {
-            Requirement::Admin => !admin_allowed(Some(caller)),
-            Requirement::AdminUnknown => true,
-            _ => false,
-        };
-        if admin_refused {
-            return Err(Status::permission_denied(ADMIN_REQUIRED));
-        }
-        if !is_read(path) {
-            match csrf {
-                Metadata::Absent => return Err(Status::permission_denied(CSRF_REQUIRED)),
-                Metadata::Repeated => return Err(Status::permission_denied(CSRF_INVALID)),
-                Metadata::One(token) if !constant_time_eq(token, owner.csrf.expose()) => {
-                    return Err(Status::permission_denied(CSRF_INVALID));
-                }
-                Metadata::One(_) => {}
-            }
-        }
-        users.touch_session(cookie).await.map_err(unavailable)?;
         let cookie = std::str::from_utf8(cookie)
             .map_err(|_| Status::unauthenticated(SESSION_INVALID))?
             .to_owned();
@@ -356,6 +338,37 @@ impl BearerAuth {
                 csrf: Secret::new(csrf),
             }),
         })
+    }
+}
+
+fn session_checks(
+    path: &str,
+    needed: Requirement,
+    csrf: Metadata<'_>,
+    owner: &SessionOwner,
+) -> Result<(), Status> {
+    let caller = Caller {
+        user_id: owner.user_id,
+        is_admin: owner.is_admin,
+    };
+    let admin_refused = match needed {
+        Requirement::Admin => !admin_allowed(Some(caller)),
+        Requirement::AdminUnknown => true,
+        _ => false,
+    };
+    if admin_refused {
+        return Err(Status::permission_denied(ADMIN_REQUIRED));
+    }
+    if is_read(path) {
+        return Ok(());
+    }
+    match csrf {
+        Metadata::Absent => Err(Status::permission_denied(CSRF_REQUIRED)),
+        Metadata::Repeated => Err(Status::permission_denied(CSRF_INVALID)),
+        Metadata::One(token) if !constant_time_eq(token, owner.csrf.expose()) => {
+            Err(Status::permission_denied(CSRF_INVALID))
+        }
+        Metadata::One(_) => Ok(()),
     }
 }
 

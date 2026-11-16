@@ -46,15 +46,14 @@ pub const NEW_DEVICE_CODE_TTL_MINUTES: i32 = 10;
 /// window leaves the row alone, so a burst of requests writes it once.
 pub const SESSION_TOUCH_SECS: i64 = 60;
 
-const FIND_SESSION: &str = "\
-SELECT s.user_id, u.username, u.is_admin, s.csrf FROM web_sessions s JOIN users u ON u.id = s.user_id \
+const LOCK_SESSION: &str = "\
+SELECT s.user_id, u.username, u.is_admin, s.csrf, \
+s.last_seen <= now() - ($3::bigint * interval '1 second') \
+FROM web_sessions s JOIN users u ON u.id = s.user_id \
 WHERE s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
-AND s.last_seen > now() - ($2::bigint * interval '1 second')";
-const TOUCH_SESSION: &str = "\
-UPDATE web_sessions SET last_seen = now() \
-WHERE id_hash = sha256($1::bytea) AND expires_at > now() \
-AND last_seen > now() - ($2::bigint * interval '1 second') \
-AND last_seen <= now() - ($3::bigint * interval '1 second')";
+AND s.last_seen > now() - ($2::bigint * interval '1 second') FOR UPDATE OF s";
+const TOUCH_SESSION: &str =
+    "UPDATE web_sessions SET last_seen = now() WHERE id_hash = sha256($1::bytea)";
 const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
 const LIST_TOKENS: &str = "\
 SELECT id, label, \
@@ -123,42 +122,51 @@ pub struct PasskeyRow {
 }
 
 impl Users {
-    /// Resolves a session cookie value to its user and admin flag, or `None` when the session
-    /// is unknown, past its absolute expiry or idle for [`SESSION_IDLE_SECS`] or longer. It
-    /// writes nothing: the caller moves the idle window with [`Users::touch_session`] once every
-    /// check passed.
+    /// Resolves a session cookie value to its user and admin flag, runs `check` on it and, when
+    /// the check passes, moves the idle window, all in one transaction that holds the session
+    /// row locked.
+    ///
+    /// Answers `None` when the session is unknown, ended, past its absolute expiry or idle for
+    /// [`SESSION_IDLE_SECS`] or longer. A logout racing the lookup either ends the session first
+    /// and the lookup answers `None`, or waits until the lookup committed. A refused check
+    /// answers `Some(Err(..))` and leaves the row alone. The idle window moves to now only when
+    /// it was last moved [`SESSION_TOUCH_SECS`] or more ago.
     ///
     /// # Errors
     ///
     /// Returns [`UserError::Db`] for a database failure.
-    pub async fn resolve_session(&self, cookie: &[u8]) -> Result<Option<SessionOwner>, UserError> {
-        let row: Option<(i64, String, bool, String)> = sqlx::query_as(FIND_SESSION)
+    pub async fn resolve_session<E>(
+        &self,
+        cookie: &[u8],
+        check: impl FnOnce(&SessionOwner) -> Result<(), E>,
+    ) -> Result<Option<Result<SessionOwner, E>>, UserError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(i64, String, bool, String, bool)> = sqlx::query_as(LOCK_SESSION)
             .bind(cookie)
             .bind(SESSION_IDLE_SECS)
-            .fetch_optional(&self.pool)
+            .bind(SESSION_TOUCH_SECS)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(row.map(|(user_id, username, is_admin, csrf)| SessionOwner {
+        let Some((user_id, username, is_admin, csrf, stale)) = row else {
+            return Ok(None);
+        };
+        let owner = SessionOwner {
             user_id,
             username,
             is_admin,
             csrf: Secret::new(csrf),
-        }))
-    }
-
-    /// Moves a live session's idle window to now, unless it was last moved within
-    /// [`SESSION_TOUCH_SECS`]. An unknown, idle or expired session is left alone.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UserError::Db`] for a database failure.
-    pub async fn touch_session(&self, cookie: &[u8]) -> Result<(), UserError> {
-        sqlx::query(TOUCH_SESSION)
-            .bind(cookie)
-            .bind(SESSION_IDLE_SECS)
-            .bind(SESSION_TOUCH_SECS)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        };
+        if let Err(refusal) = check(&owner) {
+            return Ok(Some(Err(refusal)));
+        }
+        if stale {
+            sqlx::query(TOUCH_SESSION)
+                .bind(cookie)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(Ok(owner)))
     }
 
     /// Deletes the session behind a cookie value. An unknown value is a no-op.

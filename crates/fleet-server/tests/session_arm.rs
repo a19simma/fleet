@@ -145,6 +145,52 @@ async fn a_revoked_session_is_refused(pool: PgPool) {
     refused(result, Code::Unauthenticated, SESSION_INVALID);
 }
 
+async fn waiting_on_a_lock(pool: &PgPool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+        > 0
+}
+
+#[sqlx::test]
+async fn a_logout_racing_the_lookup_refuses_the_request(pool: PgPool) {
+    let id = user(&pool, "alice", false).await;
+    session(&pool, id, COOKIE, "1 hour", "120 seconds").await;
+    let mut logout = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)")
+        .bind(COOKIE.as_bytes())
+        .execute(&mut *logout)
+        .await
+        .unwrap();
+    let auth = auth(&pool);
+    let request = tokio::spawn(async move {
+        auth.resolve_request(
+            WRITE,
+            &with_session(COOKIE.as_bytes(), Some(CSRF.as_bytes())),
+        )
+        .await
+        .map(|done| done.resolved.caller)
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !request.is_finished() && !waiting_on_a_lock(&pool).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the request never reached the session row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    logout.commit().await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+        .await
+        .unwrap()
+        .unwrap();
+    refused(result, Code::Unauthenticated, SESSION_INVALID);
+}
+
 #[sqlx::test]
 async fn an_unknown_session_is_refused(pool: PgPool) {
     live(&pool, false).await;

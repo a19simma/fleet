@@ -766,17 +766,20 @@ impl WebAuth {
         Ok(session)
     }
 
-    /// Resolves a session cookie value to its user, or `None` when unknown or expired, through
-    /// [`Users::resolve_session`], and moves the idle window with [`Users::touch_session`].
+    /// Resolves a session cookie value to its user and moves its idle window, or `None` when
+    /// unknown, ended or expired, through [`Users::resolve_session`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Internal`] for a database failure.
     pub async fn session(&self, cookie: &[u8]) -> Result<Option<SessionInfo>, AuthError> {
-        let Some(owner) = self.users.resolve_session(cookie).await? else {
+        let resolved = self
+            .users
+            .resolve_session(cookie, |_| Ok::<(), std::convert::Infallible>(()))
+            .await?;
+        let Some(Ok(owner)) = resolved else {
             return Ok(None);
         };
-        self.users.touch_session(cookie).await?;
         Ok(Some(SessionInfo {
             user_id: owner.user_id,
             username: owner.username,
