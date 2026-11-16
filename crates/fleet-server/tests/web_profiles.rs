@@ -1,6 +1,7 @@
 //! The profile pages over HTTP: session and CSRF gates, owner-only share buttons, read-only
 //! views for others, inline subagents, the owner's Platform layer toggle and its warning, no
-//! selection editor, escaping and refusals that leave
+//! selection editor, the toggle's version check against a concurrent push, escaping and
+//! refusals that leave
 //! the profile unchanged. The tests need a Postgres superuser URL in `DATABASE_URL` for
 //! `#[sqlx::test]` and live in their own binary because each one binds a socket.
 
@@ -483,7 +484,7 @@ async fn the_owner_turns_the_platform_layer_off_and_on(pool: PgPool) {
     let alice = h.session("alice", 'a').await;
     let id = h.profile(&alice, "mine", r#"{"model":"m1"}"#, false).await;
     let path = format!("/profiles/{id}/platform");
-    let off = format!("csrf={}&platform_off=1", alice.csrf);
+    let off = format!("csrf={}&platform_off=1&version=1", alice.csrf);
     let reply = h.post(&alice, &path, &off).await;
     assert_eq!(
         (reply.status, reply.location()),
@@ -495,7 +496,9 @@ async fn the_owner_turns_the_platform_layer_off_and_on(pool: PgPool) {
     assert_eq!(json["model"], "m1", "{json}");
     let page = h.get(&alice, &format!("/profiles/{id}")).await;
     assert!(page.body.contains("checked"), "{}", page.body);
-    let reply = h.post_csrf(&alice, &path).await;
+    let reply = h
+        .post(&alice, &path, &format!("csrf={}&version=2", alice.csrf))
+        .await;
     assert_eq!(reply.status, 303);
     let (_, json) = h.latest(id).await;
     assert!(json.get("platform_layer").is_none(), "{json}");
@@ -539,7 +542,7 @@ async fn a_hostile_platform_value_is_refused_without_echo(pool: PgPool) {
         "true",
         "1%20",
     ] {
-        let body = format!("csrf={}&platform_off={value}", alice.csrf);
+        let body = format!("csrf={}&platform_off={value}&version=1", alice.csrf);
         let reply = h.post(&alice, &path, &body).await;
         assert_eq!(reply.status, 400, "{value}");
         assert!(!reply.body.contains("script"), "{value}");
@@ -567,7 +570,7 @@ async fn a_platform_post_needs_the_csrf_token_and_the_owner(pool: PgPool) {
             .await;
         assert_eq!(reply.status, 403, "{body}");
     }
-    let forged = format!("csrf={}&platform_off=1", bob.csrf);
+    let forged = format!("csrf={}&platform_off=1&version=1", bob.csrf);
     let reply = h
         .post(&bob, &format!("/profiles/{open}/platform"), &forged)
         .await;
@@ -580,6 +583,69 @@ async fn a_platform_post_needs_the_csrf_token_and_the_owner(pool: PgPool) {
         let (version, json) = h.latest(id).await;
         assert_eq!(version, 1);
         assert!(json.get("platform_layer").is_none(), "{json}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_cli_push_between_page_load_and_toggle_gets_409_and_keeps_the_push(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", r#"{"model":"m1"}"#, false).await;
+    let page = h.get(&alice, &format!("/profiles/{id}")).await;
+    assert!(
+        page.body.contains(r#"name="version" value="1""#),
+        "{}",
+        page.body
+    );
+    profiles::update_owned(
+        &h.pool,
+        Some(alice.user_id),
+        None,
+        id,
+        ProfileContent::Json(r#"{"model":"m2"}"#),
+    )
+    .await
+    .unwrap();
+    let body = format!("csrf={}&platform_off=1&version=1", alice.csrf);
+    let reply = h
+        .post(&alice, &format!("/profiles/{id}/platform"), &body)
+        .await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.body, profiles::ERR_PROFILE_STALE_VERSION);
+    let (version, json) = h.latest(id).await;
+    assert_eq!(version, 2);
+    assert_eq!(json["model"], "m2", "{json}");
+    assert!(json.get("platform_layer").is_none(), "{json}");
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_missing_or_hostile_version_field_is_refused_without_echo(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", "{}", false).await;
+    let path = format!("/profiles/{id}/platform");
+    let missing = format!("csrf={}&platform_off=1", alice.csrf);
+    let reply = h.post(&alice, &path, &missing).await;
+    assert_eq!(reply.status, 400);
+    for value in [
+        "",
+        "%3Cscript%3E",
+        "%2B1",
+        "-1",
+        "1%20",
+        "1%0D%0A",
+        "%EF%BC%91",
+        "99999999999",
+    ] {
+        let body = format!("csrf={}&platform_off=1&version={value}", alice.csrf);
+        let reply = h.post(&alice, &path, &body).await;
+        assert_eq!(reply.status, 400, "{value}");
+        assert!(!reply.body.contains("script"), "{value}");
+        let (version, json) = h.latest(id).await;
+        assert_eq!(version, 1, "{value}");
+        assert!(json.get("platform_layer").is_none(), "{value}");
     }
     h.finish().await;
 }

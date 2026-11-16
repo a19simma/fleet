@@ -10,12 +10,16 @@
 //! The detail page lists the profile's inline subagents (ADR-0078), name and body, for the
 //! owner and for readers of a shared profile. The web console edits one profile field: the
 //! owner's Platform layer toggle (ADR-0080), shown beside a warning and saved as a new version
-//! through [`profiles::update_owned`]. There is no selection editor and no prompt editor.
+//! through [`profiles::set_platform_layer_owned`]. The form carries the version the page showed
+//! in a hidden field, and a toggle posted after another save answers 409 with a fixed message
+//! and writes nothing. There is no selection editor and no prompt editor.
 
 use std::collections::HashMap;
 
 use fleet_core::{PlatformLayer, Profile};
 use sqlx::{PgPool, Row as _};
+use topcoat::router::StatusCode;
+use topcoat::router::response::{IntoResponse as _, Response};
 use topcoat::{
     Result,
     context::{Cx, app_context},
@@ -31,7 +35,7 @@ use super::jobs::ConsoleSlot;
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
-use crate::profiles::{self, ProfileContent, ProfileFault};
+use crate::profiles::{self, ProfileFault};
 use crate::store::StoreError;
 
 const LIST_LIMIT: i64 = 200;
@@ -55,6 +59,8 @@ pub(super) const PLATFORM_OFF_FIELD: &str = "platform_off";
 
 const ERR_PLATFORM_FIELD: &str = "the platform layer field is invalid";
 const ERR_NOT_EDITABLE: &str = "this profile cannot be edited here";
+const ERR_VERSION_FIELD: &str = "the profile version field is invalid";
+const VERSION_FIELD: &str = "version";
 
 /// Reads the Platform opt-out checkbox of `form`.
 ///
@@ -261,6 +267,7 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
                     }
                     <form method="post" action=(platform_action.as_str()) class="mb-3 max-w-xl text-xs">
                         <input type="hidden" name="csrf" value=(csrf.as_str())>
+                        <input type="hidden" name=(VERSION_FIELD) value=(found.latest.as_str())>
                         <label class="label flex items-center gap-2" for="platform-off">
                             if platform_off {
                                 <input class="checkbox checkbox-sm" id="platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" checked="" aria-describedby="platform-warning">
@@ -321,7 +328,7 @@ async fn change(cx: &Cx, form: &HashMap<String, String>, share: bool) -> Result<
 }
 
 #[route(POST "/profiles/{profile_id}/platform")]
-async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
+async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<Response> {
     let auth = auth(cx)?;
     let pool = pool(cx)?;
     let session = signed_in(cx, auth).await?;
@@ -330,33 +337,35 @@ async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Re
     }
     let off = platform_off_field(&form)
         .ok_or_else(|| topcoat::Error::from(bad_request(ERR_PLATFORM_FIELD)))?;
+    let expected = form
+        .get(VERSION_FIELD)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| topcoat::Error::from(bad_request(ERR_VERSION_FIELD)))?;
     let id = path_param::<ProfileId>(cx)
         .parse::<i64>()
         .map_err(|_| topcoat::Error::from(not_found()))?;
-    let found = load(pool, session.user_id, id).await?;
-    if !found.mine {
-        return Err(forbidden().into());
-    }
-    let mut profile = Profile::from_json(found.content.as_bytes())
-        .map_err(|_| topcoat::Error::from(bad_request(ERR_NOT_EDITABLE)))?;
-    profile.platform_layer = if off {
+    let layer = if off {
         PlatformLayer::Off
     } else {
         PlatformLayer::On
     };
-    let text = String::from_utf8(profile.canonical_json()).map_err(|err| internal(&err))?;
     let store = app_context::<ConsoleSlot>(cx).0.as_deref();
     let allowlist = store.and_then(crate::store::Store::model_allowlist);
-    match profiles::update_owned(
+    match profiles::set_platform_layer_owned(
         pool,
         Some(session.user_id),
         allowlist,
-        found.id,
-        ProfileContent::Json(&text),
+        id,
+        expected,
+        layer,
     )
     .await
     {
-        Ok(_) => Ok(see_other(format!("/profiles/{}", found.id))),
+        Ok(_) => see_other(format!("/profiles/{id}")).into_response(cx),
+        Err(StoreError::InvalidProfile(ProfileFault::StaleVersion)) => {
+            (StatusCode::CONFLICT, profiles::ERR_PROFILE_STALE_VERSION).into_response(cx)
+        }
         Err(StoreError::NotFound) => Err(not_found().into()),
         Err(
             StoreError::InvalidProfile(ProfileFault::NotOwner)
