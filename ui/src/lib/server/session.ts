@@ -1,4 +1,4 @@
-import { Code, ConnectError, createClient } from '@connectrpc/connect';
+import { Code, ConnectError, createClient, type Interceptor } from '@connectrpc/connect';
 import { FleetSession } from '#lib/gen/fleet/v1/fleet_pb.js';
 import { fleetTransport } from './grpc.js';
 
@@ -40,11 +40,11 @@ const PROBE_TIMEOUT_MS = 2000;
 
 const SIGNED_OUT_CODES: ReadonlySet<Code> = new Set([Code.Unauthenticated, Code.PermissionDenied, Code.NotFound]);
 
-/** Session client calling `FleetSession.GetSession` on fleet-server at `baseUrl`. */
-export function grpcSessionClient(baseUrl: URL): SessionClient {
+/** Session client calling `FleetSession.GetSession` on fleet-server at `baseUrl`, sent with `identity`. */
+export function grpcSessionClient(baseUrl: URL, identity: Interceptor): SessionClient {
 	return {
 		async getSession(sessionId) {
-			const client = createClient(FleetSession, fleetTransport(baseUrl, { kind: 'read', session: sessionId }));
+			const client = createClient(FleetSession, fleetTransport(baseUrl, identity, { kind: 'read', session: sessionId }));
 			try {
 				const res = await client.getSession({});
 				return {
@@ -58,7 +58,7 @@ export function grpcSessionClient(baseUrl: URL): SessionClient {
 			}
 		},
 		async probe() {
-			const client = createClient(FleetSession, fleetTransport(baseUrl, { kind: 'anonymous' }));
+			const client = createClient(FleetSession, fleetTransport(baseUrl, identity, { kind: 'anonymous' }));
 			try {
 				await client.getSession({}, { timeoutMs: PROBE_TIMEOUT_MS });
 				return true;

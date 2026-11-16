@@ -1,4 +1,4 @@
-import { Code, ConnectError, createClient, type Client } from '@connectrpc/connect';
+import { Code, ConnectError, createClient, type Client, type Interceptor } from '@connectrpc/connect';
 import { error, isHttpError, isRedirect, redirect } from '@sveltejs/kit';
 import { FleetAccount, FleetBoxes, FleetJobs } from '#lib/gen/fleet/v1/fleet_pb.js';
 import { PAGE_MESSAGES, type PageStatus } from '#lib/page-messages.js';
@@ -24,16 +24,16 @@ export interface Rpc {
 	write(csrf: string): FleetClients;
 }
 
-/** Builds {@link Rpc} over gRPC to `baseUrl` for session id `session`. */
-export function grpcRpc(baseUrl: URL, session: string): Rpc {
+/** Builds {@link Rpc} over gRPC to `baseUrl` for session id `session`, sent with `identity`. */
+export function grpcRpc(baseUrl: URL, identity: Interceptor, session: string): Rpc {
 	const clients = (transport: ReturnType<typeof fleetTransport>): FleetClients => ({
 		jobs: createClient(FleetJobs, transport),
 		boxes: createClient(FleetBoxes, transport),
 		account: createClient(FleetAccount, transport)
 	});
 	return {
-		read: () => clients(fleetTransport(baseUrl, { kind: 'read', session })),
-		write: (csrf) => clients(fleetTransport(baseUrl, { kind: 'mutation', session, csrf }))
+		read: () => clients(fleetTransport(baseUrl, identity, { kind: 'read', session })),
+		write: (csrf) => clients(fleetTransport(baseUrl, identity, { kind: 'mutation', session, csrf }))
 	};
 }
 

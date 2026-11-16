@@ -30,12 +30,13 @@ Pages call `FleetSession`, `FleetBoxes`, `FleetJobs` and `FleetAccount` through 
 
 ## Environment
 
-| Variable         | Meaning                                                                                                                                                                             |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FLEET_GRPC_URL` | `fleet-server` gRPC base URL, plain `http://` (h2c)                                                                                                                                 |
-| `FLEET_WEB_URL`  | `fleet-server` web base URL for proxied paths                                                                                                                                       |
-| `ORIGIN`         | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
-| `PORT`, `HOST`   | adapter-node, see the deploy contract                                                                                                                                               |
+| Variable                  | Meaning                                                                                                                                                                             |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FLEET_GRPC_URL`          | `fleet-server` gRPC base URL, plain `http://` (h2c)                                                                                                                                 |
+| `FLEET_CLIENT_TOKEN_FILE` | path of the projected ServiceAccount token (audience `fleet-server`) sent as `x-fleet-client` on every gRPC call; reread every 30 s, startup fails when missing or empty            |
+| `FLEET_WEB_URL`           | `fleet-server` web base URL for proxied paths                                                                                                                                       |
+| `ORIGIN`                  | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
+| `PORT`, `HOST`            | adapter-node, see the deploy contract                                                                                                                                               |
 
 The server refuses to start when either Fleet URL or `ORIGIN` is unset or not absolute.
 

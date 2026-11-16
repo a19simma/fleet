@@ -31,7 +31,8 @@ export default defineConfig({
 				HOST: '127.0.0.1',
 				ORIGIN: 'http://127.0.0.1:3000',
 				FLEET_GRPC_URL: 'http://127.0.0.1:4174',
-				FLEET_WEB_URL: 'http://127.0.0.1:4173'
+				FLEET_WEB_URL: 'http://127.0.0.1:4173',
+				FLEET_CLIENT_TOKEN_FILE: 'tests/e2e/client-token'
 			}
 		}
 	]

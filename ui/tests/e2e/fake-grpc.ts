@@ -1,10 +1,11 @@
 /**
  * Fake fleet-server for the e2e suite: FleetSession, FleetBoxes, FleetJobs and
  * FleetAccount over h2c with fixed fixtures. A call is signed in only with the
- * session value in `E2E_SESSION`; writes also need `E2E_CSRF`.
+ * session value in `E2E_SESSION`; writes also need `E2E_CSRF`. Every call
+ * needs `E2E_CLIENT_TOKEN` in `x-fleet-client`, as the internal listener does.
  */
 import { createServer } from 'node:http2';
-import { Code, ConnectError, type ConnectRouter, type HandlerContext } from '@connectrpc/connect';
+import { Code, ConnectError, type ConnectRouter, type HandlerContext, type Interceptor } from '@connectrpc/connect';
 import { connectNodeAdapter } from '@connectrpc/connect-node';
 import {
 	BoxPageState,
@@ -15,7 +16,7 @@ import {
 	JobState,
 	ShellStatus
 } from '../../src/lib/gen/fleet/v1/fleet_pb.ts';
-import { E2E_CSRF, E2E_SESSION, FAKE_GRPC_PORT } from './fixtures.ts';
+import { E2E_CLIENT_TOKEN, E2E_CSRF, E2E_SESSION, FAKE_GRPC_PORT } from './fixtures.ts';
 
 const now = BigInt(Date.now());
 const line = (v: unknown) => JSON.stringify(v);
@@ -174,4 +175,11 @@ function routes(router: ConnectRouter): void {
 	});
 }
 
-createServer(connectNodeAdapter({ routes })).listen(FAKE_GRPC_PORT, '127.0.0.1');
+const clientIdentity: Interceptor = (next) => (req) => {
+	if (req.header.get('x-fleet-client') !== E2E_CLIENT_TOKEN) {
+		throw new ConnectError('client identity required', Code.Unauthenticated);
+	}
+	return next(req);
+};
+
+createServer(connectNodeAdapter({ routes, interceptors: [clientIdentity] })).listen(FAKE_GRPC_PORT, '127.0.0.1');
