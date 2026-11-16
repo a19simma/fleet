@@ -4,11 +4,12 @@
 //! [`apply_plan`] turns a Profile into owned file writes and one keyed `settings.json` merge.
 //! Both work on paths and bytes only; the caller reads and writes the file system.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use yaml_rust2::parser::{Event, Parser};
 
 use crate::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use crate::layer::{Composed, MAX_INSTRUCTION_BYTES};
@@ -1044,6 +1045,208 @@ fn profile_paths(
         paths.push(LocalPath::new(&agent_path(subagent.name()))?);
     }
     Ok(paths)
+}
+
+/// A grant in the frontmatter of a skill file or a subagent file (ADR-0077).
+///
+/// Claude Code reads these keys from the leading `---` block of `SKILL.md` and
+/// `agents/<name>.md`. Each widens what the agent may do, so the CLI treats each like an
+/// `allow` rule and applies it only with `--trust`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FrontmatterGrant {
+    /// `allowed-tools` or a case and separator variant of it.
+    AllowedTools,
+    /// `permissionMode` or a case and separator variant of it.
+    PermissionMode,
+    /// `hooks` or a case variant of it.
+    Hooks,
+    /// Frontmatter the scan cannot read: a key with a backslash escape, a YAML parse error, a
+    /// key that is not a scalar, or more aliases or nesting than the caps allow.
+    Unreadable,
+}
+
+/// Reports the frontmatter grants in the Profile skill files and subagent files.
+///
+/// The scan fails closed and over-reports. A leading BOM is skipped. Frontmatter opens at
+/// the first non-blank line when that line trims to `---`, with lines split at LF, CR, NEL,
+/// U+2028 and U+2029, so a consumer that splits at fewer separators sees no wider opening.
+///
+/// The closing line follows the strictest rule a consumer could use, so a fake closing line
+/// inside a YAML scalar never ends the scan early. Lines split at LF only. The closing line
+/// starts at column 0 right after an LF and is exactly `---`, optionally followed by one
+/// `\r`. `...` never closes. These sibling variants do not close, so the scan runs past
+/// them and over-refuses: `---` followed by spaces or a tab, `---` followed by any other
+/// text such as `--- # comment`, an indented `---`, `----`, and `---` after a bare CR, NEL,
+/// U+2028 or U+2029. Unclosed frontmatter runs to the end of the file.
+///
+/// Two scans read that region and the result is their union, so a difference between them
+/// only refuses more. The line scan splits lines at LF, CR, NEL, U+2028 and U+2029, splits
+/// each line at `,`, `{` and `[`, and takes the text before the first `:` of each part as a
+/// key. The YAML scan parses the region with `yaml-rust2` and takes every mapping key at
+/// every depth, with an alias key resolved to its anchored scalar. A key folds to its
+/// lowercase ASCII letters and digits and is reported when it contains `allowedtools`,
+/// `permissionmode` or `hooks`.
+///
+/// [`FrontmatterGrant::Unreadable`] is reported for a line-scan key with a backslash, a YAML
+/// parse error, a key that is not a scalar, more than [`MAX_YAML_ALIASES`] aliases, or
+/// collections nested deeper than [`MAX_YAML_DEPTH`]. Aliases are never expanded. Text after
+/// the closing line is body and is not scanned.
+#[must_use]
+pub fn frontmatter_grants(profile: &Profile) -> BTreeSet<FrontmatterGrant> {
+    let skill_texts = profile
+        .skills
+        .iter()
+        .flat_map(|s| s.files.iter().map(|f| f.text.as_str()));
+    let agent_texts = profile.subagents.iter().map(Subagent::body);
+    let mut grants = BTreeSet::new();
+    for text in skill_texts.chain(agent_texts) {
+        let Some(region) = frontmatter_region(text) else {
+            continue;
+        };
+        for line in region.split(LINE_BREAKS) {
+            line_grants(line, &mut grants);
+        }
+        match yaml_keys(region) {
+            Some(keys) => keys.iter().for_each(|key| key_grants(key, &mut grants)),
+            None => {
+                grants.insert(FrontmatterGrant::Unreadable);
+            }
+        }
+    }
+    grants
+}
+
+/// The most YAML aliases a frontmatter block may use before the scan reports
+/// [`FrontmatterGrant::Unreadable`].
+pub const MAX_YAML_ALIASES: usize = 64;
+
+/// The deepest YAML collection nesting a frontmatter block may reach before the scan
+/// reports [`FrontmatterGrant::Unreadable`].
+pub const MAX_YAML_DEPTH: usize = 64;
+
+const LINE_BREAKS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+
+fn frontmatter_region(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let start = frontmatter_start(text)?;
+    let region = text.get(start..).unwrap_or_default();
+    let end = closing_line(text, start).map_or(region.len(), |at| at - start);
+    Some(region.get(..end).unwrap_or(region))
+}
+
+enum YamlFrame {
+    Mapping { key_next: bool },
+    Sequence,
+}
+
+fn yaml_keys(region: &str) -> Option<Vec<String>> {
+    let mut parser = Parser::new_from_str(region);
+    let mut anchors: HashMap<usize, String> = HashMap::new();
+    let mut stack: Vec<YamlFrame> = Vec::new();
+    let mut keys = Vec::new();
+    let mut aliases = 0_usize;
+    loop {
+        let (event, _) = parser.next_token().ok()?;
+        let at_key = matches!(stack.last(), Some(YamlFrame::Mapping { key_next: true }));
+        let opened = match event {
+            Event::StreamEnd => return Some(keys),
+            Event::Scalar(value, _, anchor, _) => {
+                if at_key {
+                    keys.push(value.clone());
+                }
+                if anchor > 0 {
+                    anchors.insert(anchor, value);
+                }
+                None
+            }
+            Event::Alias(anchor) => {
+                aliases += 1;
+                if aliases > MAX_YAML_ALIASES {
+                    return None;
+                }
+                if at_key {
+                    keys.push(anchors.get(&anchor)?.clone());
+                }
+                None
+            }
+            Event::MappingStart(..) => Some(YamlFrame::Mapping { key_next: true }),
+            Event::SequenceStart(..) => Some(YamlFrame::Sequence),
+            Event::MappingEnd | Event::SequenceEnd => {
+                stack.pop();
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(YamlFrame::Mapping { key_next }) = stack.last_mut() {
+            *key_next = !*key_next;
+        }
+        if let Some(frame) = opened {
+            if at_key || stack.len() >= MAX_YAML_DEPTH {
+                return None;
+            }
+            stack.push(frame);
+        }
+    }
+}
+
+fn frontmatter_start(text: &str) -> Option<usize> {
+    let mut at = 0;
+    for line in text.split(LINE_BREAKS) {
+        let next = at + line.len();
+        if !line.trim().is_empty() {
+            return (line.trim() == "---").then(|| {
+                text.get(next..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(next, |c| next + c.len_utf8())
+            });
+        }
+        at = next
+            + text
+                .get(next..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(0, char::len_utf8);
+    }
+    None
+}
+
+fn closing_line(text: &str, start: usize) -> Option<usize> {
+    let mut at = start;
+    for line in text.get(start..)?.split_inclusive('\n') {
+        let after_lf = at > 0 && text.as_bytes().get(at - 1) == Some(&b'\n');
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if after_lf && matches!(body, "---" | "---\r") {
+            return Some(at);
+        }
+        at += line.len();
+    }
+    None
+}
+
+fn line_grants(line: &str, grants: &mut BTreeSet<FrontmatterGrant>) {
+    for part in line.split([',', '{', '[']) {
+        let key = part.split(':').next().unwrap_or(part);
+        if key.contains('\\') {
+            grants.insert(FrontmatterGrant::Unreadable);
+        }
+        key_grants(key, grants);
+    }
+}
+
+fn key_grants(key: &str, grants: &mut BTreeSet<FrontmatterGrant>) {
+    let folded: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    for (name, grant) in [
+        ("allowedtools", FrontmatterGrant::AllowedTools),
+        ("permissionmode", FrontmatterGrant::PermissionMode),
+        ("hooks", FrontmatterGrant::Hooks),
+    ] {
+        if folded.contains(name) {
+            grants.insert(grant);
+        }
+    }
 }
 
 fn is_marker(line: &str) -> bool {

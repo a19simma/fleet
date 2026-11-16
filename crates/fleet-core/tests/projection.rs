@@ -7,8 +7,9 @@ use fleet_core::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal};
 use fleet_core::profile::projection::{
     BLOCK_BEGIN, BLOCK_END, CaptureError, Captured, ClaudeMd, ClaudeMdOwnership, DropReason,
-    Dropped, JOB_CTX_DIR, Newline, Owned, PermissionIntent, Plan, PlanError, PlanInput, Prior,
-    TargetKind, TargetSnapshot, Trust, apply_plan, capture,
+    Dropped, FrontmatterGrant, JOB_CTX_DIR, MAX_YAML_ALIASES, MAX_YAML_DEPTH, Newline, Owned,
+    PermissionIntent, Plan, PlanError, PlanInput, Prior, TargetKind, TargetSnapshot, Trust,
+    apply_plan, capture, frontmatter_grants,
 };
 use fleet_core::text::is_hostile;
 use fleet_core::tools::ToolSpec;
@@ -1901,5 +1902,351 @@ fn agents_md_over_the_instruction_cap_is_refused_only_where_written() -> Result<
         job(&profile, RunnerKind::Codex, Some(&over), &[]),
         Err(PlanError::ComposedTooLarge)
     );
+    Ok(())
+}
+
+fn grants_in_skill(text: &str) -> BTreeSet<FrontmatterGrant> {
+    frontmatter_grants(&Profile {
+        skills: vec![Skill {
+            name: "lint".to_owned(),
+            files: vec![file("SKILL.md", text)],
+        }],
+        ..Profile::default()
+    })
+}
+
+fn grants_in_agent(text: &str) -> Result<BTreeSet<FrontmatterGrant>, Box<dyn Error>> {
+    Ok(frontmatter_grants(&Profile {
+        subagents: vec![Subagent::new("planner", text)?],
+        ..Profile::default()
+    }))
+}
+
+/// Hostile frontmatter rows: name, skill text, expected grants.
+const HOSTILE_FRONTMATTER: &[(&str, &str, &[FrontmatterGrant])] = &[
+    (
+        "plain allowed-tools",
+        "---\nallowed-tools: Bash\n---\nbody\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "plain permissionMode",
+        "---\npermissionMode: bypassPermissions\n---\n",
+        &[FrontmatterGrant::PermissionMode],
+    ),
+    (
+        "plain hooks",
+        "---\nhooks:\n  Stop: []\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "title case",
+        "---\nAllowed-Tools: Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "underscore",
+        "---\nallowed_tools: Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "upper",
+        "---\nPERMISSIONMODE: x\n---\n",
+        &[FrontmatterGrant::PermissionMode],
+    ),
+    (
+        "double quoted",
+        "---\n\"allowed-tools\": Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "single quoted",
+        "---\n'hooks': {}\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "inner space",
+        "---\nallowed tools: Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "space before colon",
+        "---\nhooks  : {}\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "leading indent",
+        "---\n   permissionMode: x\n---\n",
+        &[FrontmatterGrant::PermissionMode],
+    ),
+    (
+        "nested",
+        "---\nmetadata:\n  hooks:\n    Stop: []\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "flow mapping",
+        "---\nmeta: {a: 1, allowed-tools: Bash}\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "complex key",
+        "---\n? permissionMode\n: x\n---\n",
+        &[FrontmatterGrant::PermissionMode],
+    ),
+    (
+        "duplicate",
+        "---\nhooks: {}\nhooks: {}\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "all three",
+        "---\nallowed-tools: x\npermissionMode: y\nhooks: z\n---\n",
+        &[
+            FrontmatterGrant::AllowedTools,
+            FrontmatterGrant::PermissionMode,
+            FrontmatterGrant::Hooks,
+        ],
+    ),
+    (
+        "crlf",
+        "---\r\nallowed-tools: Bash\r\n---\r\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "bare cr",
+        "---\rallowed-tools: Bash\r---\r",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "nel",
+        "---\u{85}hooks: x\u{85}---\u{85}",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "line separator",
+        "---\u{2028}hooks: x\u{2028}---",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "bom",
+        "\u{feff}---\nhooks: x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "blank lines first",
+        "\n\n---\nhooks: x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "unclosed",
+        "---\nname: a\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "escaped key",
+        "---\n\"allowed\\x2dtools\": Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools, FrontmatterGrant::Unreadable],
+    ),
+    (
+        "block scalar fake close",
+        "---\ndescription: |\n  ---\nhooks:\n  Stop: [x]\n---\nbody",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "quoted fake close with spaces",
+        "---\ndescription: \"x\n --- \n y\"\nallowed-tools: Bash\n---\n",
+        &[FrontmatterGrant::AllowedTools],
+    ),
+    (
+        "quoted fake close with cr",
+        "---\ndescription: \"x\r---\r\"\npermissionMode: bypassPermissions\n---\n",
+        &[
+            FrontmatterGrant::PermissionMode,
+            FrontmatterGrant::Unreadable,
+        ],
+    ),
+    (
+        "tag on key",
+        "---\n!!str hooks: x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "anchor on key",
+        "---\n&a hooks: x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "merge key",
+        "---\nbase: &x\n  hooks: y\nother:\n  <<: *x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "tab separated key",
+        "---\n\thooks:\tx\n---\n",
+        &[FrontmatterGrant::Hooks, FrontmatterGrant::Unreadable],
+    ),
+    (
+        "close with trailing spaces",
+        "---\nname: a\n---  \nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "close with trailing tab",
+        "---\nname: a\n---\t\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "close after bare cr",
+        "---\nname: a\r---\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "indented close",
+        "---\nname: a\n ---\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "four dashes",
+        "---\nname: a\n----\nhooks: x\n",
+        &[FrontmatterGrant::Hooks, FrontmatterGrant::Unreadable],
+    ),
+    (
+        "close with comment",
+        "---\nname: a\n--- # end\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    ("close with cr", "---\nname: a\n---\r\nhooks: x\n", &[]),
+    (
+        "dots do not close",
+        "---\nname: a\n...\nhooks: x\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "after close",
+        "---\nname: a\n---\nallowed-tools: Bash\nhooks: x\n",
+        &[],
+    ),
+    (
+        "in body fence",
+        "---\nname: a\n---\n```yaml\npermissionMode: x\n```\n",
+        &[],
+    ),
+    ("fence first", "```\n---\nhooks: x\n---\n```\n", &[]),
+    ("no frontmatter", "allowed-tools: Bash\n", &[]),
+    (
+        "value only",
+        "---\ndescription: runs hooks and allowed-tools\n---\n",
+        &[],
+    ),
+    ("cyrillic o", "---\nh\u{43e}\u{43e}ks: x\n---\n", &[]),
+    (
+        "alias key with anchor in value",
+        "---\nx: &k hooks\n*k : {Stop: []}\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "verbatim tag with comma and colon",
+        "---\n!<tag:yaml.org,2002:str> hooks: x\n---\n",
+        &[FrontmatterGrant::Hooks],
+    ),
+    (
+        "shorthand tag with colon",
+        "---\n!e:x permissionMode: bypassPermissions\n---\n",
+        &[FrontmatterGrant::PermissionMode],
+    ),
+    (
+        "collection alias as key",
+        "---\nx: &k {hooks: 1}\n? *k\n: y\n---\n",
+        &[FrontmatterGrant::Hooks, FrontmatterGrant::Unreadable],
+    ),
+    ("alias bomb", ALIAS_BOMB, &[FrontmatterGrant::Unreadable]),
+    (
+        "crlf quoted fake close",
+        "---\r\nname: \"a\r\n---\r\nhooks: x\"\r\n---\r\n",
+        &[FrontmatterGrant::Unreadable],
+    ),
+    (
+        "collection as key",
+        "---\n? [hooks]\n: x\n---\n",
+        &[FrontmatterGrant::Hooks, FrontmatterGrant::Unreadable],
+    ),
+];
+
+const ALIAS_BOMB: &str = "---\na: &a [x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\ng: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]\nh: &h [*g, *g, *g, *g, *g, *g, *g, *g, *g]\ni: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h]\n---\n";
+
+#[test]
+fn frontmatter_grants_alias_cap_boundary() {
+    let aliases = |n: usize| {
+        let refs = vec!["*a"; n].join(", ");
+        format!("---\na: &a x\nb: [{refs}]\n---\n")
+    };
+    assert_eq!(grants_in_skill(&aliases(MAX_YAML_ALIASES)), BTreeSet::new());
+    assert_eq!(
+        grants_in_skill(&aliases(MAX_YAML_ALIASES + 1)),
+        BTreeSet::from([FrontmatterGrant::Unreadable])
+    );
+}
+
+#[test]
+fn frontmatter_grants_depth_cap_boundary() {
+    let nested = |n: usize| format!("---\na: {}{}\n---\n", "[".repeat(n), "]".repeat(n));
+    assert_eq!(
+        grants_in_skill(&nested(MAX_YAML_DEPTH - 1)),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        grants_in_skill(&nested(MAX_YAML_DEPTH)),
+        BTreeSet::from([FrontmatterGrant::Unreadable])
+    );
+}
+
+#[test]
+fn frontmatter_grants_hostile_table() {
+    let failed: Vec<String> = HOSTILE_FRONTMATTER
+        .iter()
+        .filter_map(|(name, text, want)| {
+            let want: BTreeSet<FrontmatterGrant> = want.iter().copied().collect();
+            let got = grants_in_skill(text);
+            (got != want).then(|| format!("{name}: got {got:?}, want {want:?}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn frontmatter_grants_scan_every_skill_file_and_subagents() -> TestResult {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "lint".to_owned(),
+            files: vec![
+                file("SKILL.md", "---\nname: lint\n---\n"),
+                file("ref/x.md", "---\nhooks: x\n---\n"),
+            ],
+        }],
+        ..Profile::default()
+    };
+    assert_eq!(
+        frontmatter_grants(&profile),
+        BTreeSet::from([FrontmatterGrant::Hooks])
+    );
+    assert_eq!(
+        grants_in_agent("---\nname: planner\npermissionMode: acceptEdits\n---\nplan\n")?,
+        BTreeSet::from([FrontmatterGrant::PermissionMode])
+    );
+    Ok(())
+}
+
+#[test]
+fn frontmatter_grants_positive_control() -> TestResult {
+    assert_eq!(
+        grants_in_skill("---\nname: lint\ndescription: lint code\n---\nbody\n"),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        grants_in_agent("---\nname: planner\ntools: Read\n---\nplan\n")?,
+        BTreeSet::new()
+    );
+    assert_eq!(frontmatter_grants(&full_profile()?), BTreeSet::new());
     Ok(())
 }
