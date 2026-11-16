@@ -6,7 +6,10 @@
 
 use fleet_core::Profile;
 use fleet_core::catalog::CatalogItem;
+use fleet_core::catalog::RunnerKind;
+use fleet_core::layer::{BoxLayer as CoreBox, BoxLayerMode as CoreMode, PlatformLayerText};
 use fleet_core::model_allowlist::ModelAllowlist;
+use fleet_core::profile::PlatformLayer;
 use fleet_core::tools::ToolSpec;
 use fleet_core::{
     Attribution, ContextFile, ProfileInvalid, PromptText, Selection, Settings, SettingsPermissions,
@@ -16,7 +19,8 @@ use fleet_proto::v1::{self, GetProfileBlobReply, ProfileRef};
 use fleet_proto::{MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, catalog_kind_from_wire};
 use fleetd::agent_config::{Bundle, BundleError};
 use fleetd::floor::BoxCeilings;
-use fleetd::profile_apply::{Applied, ApplyError, LoadError, load_stamped};
+use fleetd::layers::{self, Instructions, LayerRefusal};
+use fleetd::profile_apply::{Applied, ApplyError, LoadError, apply_layered, load_stamped};
 
 const SKILL: i32 = v1::CatalogKind::Skill as i32;
 const SUBAGENT: i32 = v1::CatalogKind::Subagent as i32;
@@ -689,5 +693,128 @@ fn delta_a_legacy_item_with_a_windows_device_name_is_refused() {
             got.err().map(|err| err.reason()),
             Some("profile invalid: a profile path or skill name is not allowed")
         );
+    }
+}
+
+fn layer_reply(mode: CoreMode) -> Result<v1::GetJobLayersReply, Box<dyn std::error::Error>> {
+    let platform = PlatformLayerText::new("platform rules".to_owned())?;
+    let boxed = CoreBox::new(mode, "box rules".to_owned())?;
+    let wire_mode = match mode {
+        CoreMode::Append => v1::BoxLayerMode::Append,
+        CoreMode::Replace => v1::BoxLayerMode::Replace,
+    };
+    Ok(v1::GetJobLayersReply {
+        platform: Some(v1::PlatformLayer {
+            version: 1,
+            text: platform.text().to_owned(),
+            hash: platform.hash().to_string(),
+        }),
+        box_layer: Some(v1::BoxLayer {
+            version: 1,
+            mode: wire_mode.into(),
+            text: boxed.text().to_owned(),
+            hash: boxed.hash().to_string(),
+        }),
+    })
+}
+
+fn layered(mode: CoreMode, runner: RunnerKind) -> Result<Instructions, Box<dyn std::error::Error>> {
+    Ok(Instructions {
+        layers: layers::verify(&layer_reply(mode)?)?,
+        runner,
+    })
+}
+
+fn layered_sha(
+    profile: &Profile,
+    instructions: &Instructions,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let applied = apply_layered(
+        profile,
+        &[],
+        &Bundle::default(),
+        &ceilings(),
+        JOB_PROMPT,
+        instructions,
+    )?;
+    Ok(applied.bundle.sha256())
+}
+
+#[test]
+fn golden_layers_empty_keep_the_v1_full_bundle() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        layered_sha(&v1_full(), &Instructions::default())?,
+        "fdc68ed643dd42a6098b961c6702b187baf28ad6362c08c60180d0fba8bc9831"
+    );
+    Ok(())
+}
+
+#[test]
+fn golden_layers_v1_full_claude_platform_and_append_box() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_eq!(
+        layered_sha(&v1_full(), &layered(CoreMode::Append, RunnerKind::Claude)?)?,
+        "edb6545fee5edd2af412911caef5efdbb53fcd75bf52e28bf5c25d44b68f59ee"
+    );
+    Ok(())
+}
+
+#[test]
+fn golden_layers_v1_full_codex_agents_md() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        layered_sha(&v1_full(), &layered(CoreMode::Append, RunnerKind::Codex)?)?,
+        "9d4b32ef52d79934375f0e615397b84db0b36382b25f9801d8cdbc08616616a9"
+    );
+    Ok(())
+}
+
+#[test]
+fn golden_layers_v1_full_platform_off_kimi_replace() -> Result<(), Box<dyn std::error::Error>> {
+    let profile = Profile {
+        platform_layer: PlatformLayer::Off,
+        ..v1_full()
+    };
+    assert_eq!(
+        layered_sha(&profile, &layered(CoreMode::Replace, RunnerKind::Kimi)?)?,
+        "c3778b6d10db7d59d31122e3cbb4d526c8ed41cb7043066611d02986a5b1b498"
+    );
+    Ok(())
+}
+
+#[test]
+fn golden_layers_no_profile_codex() -> Result<(), Box<dyn std::error::Error>> {
+    let bundle = layers::layered_default(
+        &Bundle::default(),
+        &layered(CoreMode::Append, RunnerKind::Codex)?,
+    )?;
+    assert_eq!(
+        bundle.sha256(),
+        "8a7760359f374d4dc199df562c3b4e0ff60052cdb2662ab189d7a6f8bf57311b"
+    );
+    Ok(())
+}
+
+#[test]
+fn golden_layers_refusal_reasons() {
+    let rows = [
+        (
+            LayerRefusal::Fetch,
+            "instruction layers could not be fetched",
+        ),
+        (
+            LayerRefusal::NotFound,
+            "instruction layers were not found for this job",
+        ),
+        (
+            LayerRefusal::PinMismatch,
+            "instruction layer does not match its pin",
+        ),
+        (LayerRefusal::Hash, "instruction layer hash is malformed"),
+        (LayerRefusal::Mode, "box layer mode is not set"),
+        (LayerRefusal::TooLarge, "instruction layer is too large"),
+        (LayerRefusal::Compose, "instructions could not be composed"),
+    ];
+    for (refusal, reason) in rows {
+        assert_eq!(LoadError::Layers(refusal).reason(), reason);
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! Codex runs as `codex exec` with the Floor set by sandbox and approval settings, not by hooks:
 //! the sandbox is `workspace-write` with network off, approvals are `never` and hooks are
-//! disabled and never trusted. A per-job `CODEX_HOME` holds the rules file and is removed when
-//! the job ends. The only secret in the child environment is `CODEX_API_KEY`.
+//! disabled and never trusted. A per-job `CODEX_HOME` holds the rules file and the Composed
+//! instructions as `AGENTS.md`, which Codex reads from `$CODEX_HOME`, and is removed when the
+//! job ends. The only secret in the child environment is `CODEX_API_KEY`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -13,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::AgentRunner;
+use crate::agent_config::AGENTS_MD;
 use crate::runner::{RunConfig, env_forbidden};
 use crate::workspace::validate_job_id;
 
@@ -161,7 +163,8 @@ pub fn env(
 
 /// The per-job `CODEX_HOME`, `<root>/.codex/<job id>`, removed on drop.
 ///
-/// It holds the Floor config and rules, and whatever Codex writes there while it runs.
+/// It holds the Floor config and rules, the `AGENTS.md` it was built with, and whatever Codex
+/// writes there while it runs.
 #[derive(Debug)]
 pub struct CodexHome {
     path: PathBuf,
@@ -176,6 +179,16 @@ impl CodexHome {
     /// Returns the I/O error when the id is invalid or a file cannot be written. A partly
     /// built directory is removed first.
     pub fn create(root: &Path, job_id: &str) -> io::Result<Self> {
+        Self::create_with(root, job_id, None)
+    }
+
+    /// Like [`CodexHome::create`], and with `agents_md` it also writes `$CODEX_HOME/AGENTS.md`
+    /// with mode 0600, the global instructions file Codex reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`CodexHome::create`]. A failed write leaves no directory behind.
+    pub fn create_with(root: &Path, job_id: &str, agents_md: Option<&[u8]>) -> io::Result<Self> {
         validate_job_id(job_id).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let parent = root.join(CODEX_DIR);
         let path = parent.join(job_id);
@@ -185,20 +198,24 @@ impl CodexHome {
             .create(&parent)?;
         remove_if_present(&path)?;
         let home = Self { path };
-        home.fill()?;
+        home.fill(agents_md)?;
         Ok(home)
     }
 
-    fn fill(&self) -> io::Result<()> {
+    fn fill(&self, agents_md: Option<&[u8]>) -> io::Result<()> {
         let rules = self.path.join(RULES_DIR);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&rules)?;
+        let agents = agents_md.map(|body| (self.path.join(AGENTS_MD), body));
         for (target, body) in [
-            (self.path.join(CONFIG_FILE), CONFIG_TOML),
-            (rules.join(RULES_FILE), RULES),
-        ] {
+            (self.path.join(CONFIG_FILE), CONFIG_TOML.as_bytes()),
+            (rules.join(RULES_FILE), RULES.as_bytes()),
+        ]
+        .into_iter()
+        .chain(agents)
+        {
             fs::write(&target, body)?;
             fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
         }

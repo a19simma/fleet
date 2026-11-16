@@ -40,6 +40,7 @@ pub mod http1;
 pub mod jobenv;
 mod jobs;
 pub mod jobsock;
+pub mod layers;
 pub mod managed_settings;
 pub mod netguard;
 pub mod otel;

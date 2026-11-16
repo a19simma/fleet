@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 
 use fleet_core::Profile;
 use fleet_core::ProfileInvalid;
-use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind, RunnerKind};
+use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind};
 use fleet_core::layer::compose;
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::local_path::LocalPathRefusal;
@@ -33,6 +33,7 @@ use tonic::{Code, Status};
 
 use crate::agent_config::{Bundle, BundleError};
 use crate::floor::{self, BoxCeilings};
+use crate::layers::{Instructions, LayerRefusal};
 
 const CLAUDE_MD: &str = "CLAUDE.md";
 const SETTINGS: &str = "settings.json";
@@ -273,6 +274,7 @@ fn overlay(
     profile: &Profile,
     items: &[CatalogItem],
     settings: Vec<u8>,
+    instructions: &Instructions,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, ApplyError> {
     if profile
         .context_files
@@ -324,16 +326,16 @@ fn overlay(
         .collect();
     let imports: Vec<&str> = imports.iter().map(String::as_str).collect();
     let composed = compose(
-        None,
+        instructions.layers.platform(),
         profile.platform_layer,
         profile.claude_md.as_deref().unwrap_or(&default_md),
-        None,
+        instructions.layers.box_layer(),
         &imports,
     )
     .map_err(|_| ApplyError::Bundle(BundleError::TooLarge))?;
     let plan = apply_plan(&PlanInput {
         kind: TargetKind::JobBundle {
-            runner: RunnerKind::Claude,
+            runner: instructions.runner,
         },
         profile,
         target: &TargetSnapshot::default(),
@@ -412,6 +414,33 @@ pub fn apply_effective(
     ceilings: &BoxCeilings,
     job_prompt: &str,
 ) -> Result<Applied, ApplyError> {
+    apply_layered(
+        profile,
+        items,
+        default,
+        ceilings,
+        job_prompt,
+        &Instructions::default(),
+    )
+}
+
+/// Lays `profile` and `items` over `default` as [`apply_effective`] does, with `CLAUDE.md`
+/// composed from the Platform layer, the Profile text and the Box layer of `instructions`.
+///
+/// The Platform layer applies only when it is present and the Profile toggle is on. A runner
+/// other than claude also gets `AGENTS.md`, the same bytes as `CLAUDE.md`.
+///
+/// # Errors
+///
+/// Returns [`ApplyError`] as [`apply_effective`] does.
+pub fn apply_layered(
+    profile: &Profile,
+    items: &[CatalogItem],
+    default: &Bundle,
+    ceilings: &BoxCeilings,
+    job_prompt: &str,
+    instructions: &Instructions,
+) -> Result<Applied, ApplyError> {
     let mut tools = profile.tools.clone();
     tools.extend(catalog_tools(items)?);
     let mut names = BTreeSet::new();
@@ -433,7 +462,7 @@ pub fn apply_effective(
     }
     let settings_allow = floor::with_floor_allow(&effective.allow);
     let settings = settings_json(default, profile, &settings_allow, &effective.deny);
-    let bundle = Bundle::from_files(overlay(default, profile, items, settings)?)?;
+    let bundle = Bundle::from_files(overlay(default, profile, items, settings, instructions)?)?;
     let mut argv = Vec::new();
     if let Some(model) = &effective.model {
         argv.extend(["--model".to_owned(), model.clone()]);
@@ -513,6 +542,8 @@ pub enum LoadError {
     ToolsNotGranted,
     /// The Profile could not be laid over the bundle.
     Apply(ApplyError),
+    /// The instruction layers of the Job were refused.
+    Layers(LayerRefusal),
 }
 
 const TOOL_ENTRY_REASON: &str =
@@ -589,6 +620,7 @@ impl LoadError {
             }
             Self::Apply(ApplyError::Path) => invalid_reason(ProfileInvalid::Path),
             Self::Apply(_) => "profile invalid: profile could not be laid over the bundle",
+            Self::Layers(refusal) => refusal.reason(),
         }
     }
 }
@@ -737,6 +769,7 @@ pub fn apply_pulled(
     allowlist: Option<&ModelAllowlist>,
     tools_granted: bool,
     job_prompt: &str,
+    instructions: &Instructions,
 ) -> Result<Applied, LoadError> {
     let profile = &pulled.profile;
     let items = effective_items(profile, &pulled.snapshot);
@@ -753,7 +786,8 @@ pub fn apply_pulled(
         );
         LoadError::ModelDenied
     })?;
-    apply_effective(profile, &items, default, ceilings, job_prompt).map_err(LoadError::Apply)
+    apply_layered(profile, &items, default, ceilings, job_prompt, instructions)
+        .map_err(LoadError::Apply)
 }
 
 struct Reply<'a>(&'a GetProfileBlobReply);
@@ -809,6 +843,7 @@ pub fn load_stamped(
         allowlist,
         tools_granted,
         job_prompt,
+        &Instructions::default(),
     )
 }
 

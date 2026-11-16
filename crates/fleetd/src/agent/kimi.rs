@@ -3,7 +3,8 @@
 //! The argv and environment match the Kimi Code 2.4.1 CLI as run on a test box:
 //! `kimi -p <prompt> --output-format stream-json [-m model]` in the job workdir. The model
 //! provider comes from the `KIMI_MODEL_*` variables, so no config file is written: the per-job
-//! `KIMI_CODE_HOME` directory is empty at start and is removed when the job ends. The only
+//! `KIMI_CODE_HOME` directory holds at start only the Composed instructions as `AGENTS.md`,
+//! which Kimi Code reads from `$KIMI_CODE_HOME`, and is removed when the job ends. The only
 //! secret in the child environment is [`API_KEY_ENV`]. fleetd sets no `User-Agent`: traffic
 //! reached the model host through the `HTTPS_PROXY` CONNECT tunnel only in the observed run.
 //!
@@ -20,11 +21,12 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::AgentRunner;
-use crate::jobenv::share_dir;
+use crate::agent_config::AGENTS_MD;
+use crate::jobenv::{share_dir, share_tree};
 use crate::runner::{RunConfig, env_forbidden};
 use crate::workspace::validate_job_id;
 
@@ -181,7 +183,8 @@ pub fn env(
 
 /// The per-job Kimi directory, `<root>/.kimi/<job id>`, removed on drop.
 ///
-/// It starts empty and holds whatever Kimi writes there while it runs.
+/// It starts empty or with the `AGENTS.md` it was built with, and holds whatever Kimi writes
+/// there while it runs.
 #[derive(Debug)]
 pub struct KimiHome {
     path: PathBuf,
@@ -209,6 +212,22 @@ impl KimiHome {
     /// Returns the I/O error when the id is invalid, the directory cannot be made or the
     /// group cannot be applied.
     pub fn create_shared(root: &Path, job_id: &str, group: Option<u32>) -> io::Result<Self> {
+        Self::create_with(root, job_id, group, None)
+    }
+
+    /// Like [`KimiHome::create_shared`], and with `agents_md` it also writes
+    /// `$KIMI_CODE_HOME/AGENTS.md`, the global instructions file Kimi Code reads, with mode
+    /// 0600, or 0660 under a `group`.
+    ///
+    /// # Errors
+    ///
+    /// As [`KimiHome::create_shared`]. A failed write leaves no directory behind.
+    pub fn create_with(
+        root: &Path,
+        job_id: &str,
+        group: Option<u32>,
+        agents_md: Option<&[u8]>,
+    ) -> io::Result<Self> {
         validate_job_id(job_id).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let parent = root.join(KIMI_DIR);
         let path = parent.join(job_id);
@@ -219,9 +238,14 @@ impl KimiHome {
         remove_if_present(&path)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let home = Self { path };
+        if let Some(body) = agents_md {
+            let target = home.path.join(AGENTS_MD);
+            fs::write(&target, body)?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        }
         if let Some(gid) = group {
             share_dir(&parent, gid)?;
-            share_dir(&home.path, gid)?;
+            share_tree(&home.path, gid)?;
         }
         Ok(home)
     }
