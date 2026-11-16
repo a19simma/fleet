@@ -2,7 +2,7 @@ name: release
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
       tag:
@@ -18,6 +18,13 @@ jobs:
       RELEASES_REPO: ${{ vars.RELEASES_REPO || format('{0}-releases', github.repository) }}
       DOCKER_BUILDKIT: '1'
     steps:
+      - name: check tag
+        shell: bash
+        run: |
+          if [ "$TAG" = latest ] || ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag is not of the form vX.Y.Z, refusing to release" >&2
+            exit 1
+          fi
       - name: checkout
         run: git clone --depth 1 --branch "$TAG" "${{ github.server_url }}/${{ github.repository }}.git" src
         env:
@@ -27,8 +34,9 @@ jobs:
       - name: tooling
         run: |
           apt-get update -qq
-          apt-get install -y -qq docker.io curl jq >/dev/null
+          apt-get install -y -qq docker.io curl jq python3 >/dev/null
           docker info >/dev/null
+          bash src/.github/scripts/install-minisign.sh
       - name: build
         working-directory: src
         run: |
@@ -43,21 +51,47 @@ jobs:
             tar -C "../out-$arch" -czf "../dist/fleetd-$target.tar.gz" fleetd
             tar -C "../out-$arch" -czf "../dist/fleet-cli-$target.tar.gz" fleet
           done
+          .github/scripts/repack_release_archives.sh ../dist ../repacked
+          mv ../repacked/fleetd-*.tar.gz ../dist/
           tar -C deploy -czf ../dist/fleet-deploy.tar.gz .
           cp deploy/box/install.sh ../dist/install.sh
           cd ../dist
           sha256sum * > SHA256SUMS
+      - name: write the manifest
+        run: |
+          base="${{ github.server_url }}/$RELEASES_REPO/releases/download/$TAG"
+          src/.github/scripts/build_release_manifest.sh dist "$TAG" "$(date -u +%s)" "$base" dist/manifest.json
+      - name: sign
+        env:
+          SIGNING_KEY: ${{ secrets.FLEET_UPDATE_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.FLEET_UPDATE_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "secret FLEET_UPDATE_SIGNING_KEY is not set, so no update manifest was signed and nothing was published" >&2
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          if [ -n "$SIGNING_PASSWORD" ]; then
+            printf '%s\n' "$SIGNING_PASSWORD" | minisign -S -H -s "$key" -m dist/manifest.json
+          else
+            minisign -S -H -W -s "$key" -m dist/manifest.json
+          fi
+          test "$(sed -n 2p dist/manifest.json.minisig | base64 -d | head -c 2)" = "ED"
+      - name: verify
+        run: minisign -V -p src/crates/fleetd/trust/update.pub -m dist/manifest.json
       - name: publish
         run: |
           [ -n "$RELEASE_TOKEN" ] || { echo "RELEASE_TOKEN secret is not set" >&2; exit 1; }
           api="${{ github.server_url }}/api/v1/repos/$RELEASES_REPO"
           tag="$TAG"
-          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
           auth="Authorization: token $RELEASE_TOKEN"
           id=$(curl -sf -H "$auth" "$api/releases/tags/$tag" | jq -r .id || true)
           if [ -z "$id" ] || [ "$id" = null ]; then
             id=$(curl -sf -X POST "$api/releases" -H "$auth" -H 'Content-Type: application/json' \
-              -d "$(jq -n --arg t "$tag" --argjson p "$pre" '{tag_name:$t,name:$t,draft:false,prerelease:$p}')" | jq -r .id)
+              -d "$(jq -n --arg t "$tag" '{tag_name:$t,name:$t,draft:false,prerelease:false}')" | jq -r .id)
           fi
           for f in dist/*; do
             curl -sf -X POST "$api/releases/$id/assets?name=$(basename "$f")" -H "$auth" -F "attachment=@$f" >/dev/null
