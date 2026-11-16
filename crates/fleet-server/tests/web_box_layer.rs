@@ -199,7 +199,7 @@ impl Harness {
         let reply = self.post(who, &edit(&who.csrf, MINE, mode, text)).await;
         assert_eq!(
             (reply.status, reply.location.as_str()),
-            (303, format!("{PATH}?box={MINE}").as_str())
+            (303, format!("{PATH}?box={MINE}&saved=1").as_str())
         );
         let newest = layers::latest_box(&self.pool, who.user_id, &named(MINE))
             .await
@@ -562,8 +562,7 @@ async fn text_one_byte_over_the_cap_is_refused_without_echo(pool: PgPool) {
     let body = edit(&alice.csrf, MINE, "append", &text);
     assert!(body.len() <= MAX_LAYER_FORM_BYTES);
     let reply = h.refused(&alice, &body, 400).await;
-    assert!(reply.body.contains(fleet_proto::ERR_LAYER_TOO_LARGE));
-    assert!(!reply.body.contains("!!!!!!!!"));
+    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text, "append");
     h.control(&alice, "append", "control").await;
     h.finish().await;
 }
@@ -577,9 +576,9 @@ async fn multibyte_text_under_the_cap_in_chars_but_over_in_bytes_is_refused(pool
     assert!(text.chars().count() <= MAX_LAYER_TEXT_BYTES);
     assert!(text.len() > MAX_LAYER_TEXT_BYTES);
     let reply = h
-        .refused(&alice, &edit(&alice.csrf, MINE, "append", &text), 400)
+        .refused(&alice, &edit(&alice.csrf, MINE, "replace", &text), 400)
         .await;
-    assert!(reply.body.contains(fleet_proto::ERR_LAYER_TOO_LARGE));
+    assert_inline_error(&reply, fleet_proto::ERR_LAYER_TOO_LARGE, &text, "replace");
     h.control(&alice, "append", "control").await;
     h.finish().await;
 }
@@ -599,6 +598,36 @@ async fn the_route_body_limit_admits_its_size_and_refuses_one_byte_more(pool: Pg
     assert!(!reply.body.contains("qqqqqqqq"));
     h.control(&alice, "append", "control").await;
     h.finish().await;
+}
+
+fn element<'a>(html: &'a str, id: &str) -> &'a str {
+    let at = html.find(&format!("id=\"{id}\"")).unwrap();
+    let start = html[..at].rfind('<').unwrap();
+    let close = html[start..].find('>').unwrap();
+    let name = html[start + 1..].split([' ', '>']).next().unwrap();
+    let end = html[start..]
+        .find(&format!("</{name}>"))
+        .map_or(start + close + 1, |end| start + end);
+    &html[start..end]
+}
+
+fn opening(html: &str, id: &str) -> String {
+    let tag = element(html, id);
+    tag[..tag.find('>').unwrap()].to_owned()
+}
+
+fn assert_inline_error(reply: &Reply, message: &str, text: &str, mode: &str) {
+    assert_eq!(reply.status, 400);
+    assert!(reply.body.starts_with("<!DOCTYPE html>"));
+    let alert = element(&reply.body, "box-layer-error");
+    assert!(alert.contains("role=\"alert\""), "{alert}");
+    assert!(alert.contains(message), "{alert}");
+    assert!(!alert.contains(&text[..text.len().min(8)]), "{alert}");
+    let open = opening(&reply.body, "box-layer-edit");
+    assert!(open.contains("aria-invalid=\"true\""), "{open}");
+    assert!(open.contains("box-layer-error"), "{open}");
+    assert_eq!(textarea_value(&reply.body, "box-layer-edit"), text);
+    assert!(reply.body.contains(&format!("value=\"{mode}\" selected")));
 }
 
 fn textarea_value(page: &str, id: &str) -> String {
@@ -724,5 +753,146 @@ async fn a_post_past_the_version_cap_is_refused_and_writes_nothing(pool: PgPool)
         .await;
     assert!(reply.body.contains(ERR_BOX_LAYER_VERSIONS));
     assert!(!reply.body.contains("echo-me-not"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_editor_caps_the_textarea_and_explains_the_modes(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    let page = h.get(&alice, &format!("?box={MINE}")).await;
+    assert_eq!(page.status, 200);
+    let edit = opening(&page.body, "box-layer-edit");
+    assert!(
+        edit.contains(&format!("maxlength=\"{MAX_LAYER_TEXT_BYTES}\"")),
+        "{edit}"
+    );
+    let select = opening(&page.body, "box-layer-mode");
+    assert!(
+        select.contains("aria-describedby=\"box-layer-mode-hint\""),
+        "{select}"
+    );
+    let hint = element(&page.body, "box-layer-mode-hint");
+    for want in [
+        "append",
+        "after the Profile text",
+        "replace",
+        "takes the place of the Profile text",
+        "Platform layer stays",
+    ] {
+        assert!(hint.contains(want), "{want}: {hint}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn an_empty_box_layer_shows_an_empty_state_line(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    h.control(&alice, "replace", "").await;
+    let page = h.get(&alice, &format!("?box={MINE}")).await;
+    assert_eq!(page.status, 200);
+    assert!(!page.body.contains("id=\"box-layer-text\""));
+    assert!(element(&page.body, "box-layer-empty").contains("The Box layer is empty."));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_box_layer_text_wraps_long_unbroken_lines(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    h.control(&alice, "append", &"x".repeat(500)).await;
+    let page = h.get(&alice, &format!("?box={MINE}")).await;
+    assert!(opening(&page.body, "box-layer-text").contains("wrap-anywhere"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_save_shows_a_status_line_naming_the_saved_version(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    h.control(&alice, "append", "rules").await;
+    let page = h.get(&alice, &format!("?box={MINE}&saved=1")).await;
+    assert_eq!(page.status, 200);
+    let status = element(&page.body, "box-layer-saved");
+    assert!(status.contains("role=\"status\""), "{status}");
+    assert!(status.contains("Saved Box layer version 1."), "{status}");
+    for query in [
+        format!("?box={MINE}"),
+        format!("?box={MINE}&saved=echo-me-not"),
+    ] {
+        let plain = h.get(&alice, &query).await;
+        assert_eq!(plain.status, 200, "{query}");
+        assert!(!plain.body.contains("role=\"status\""), "{query}");
+        assert!(!plain.body.contains("echo-me-not"), "{query}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn an_invalid_mode_and_an_unknown_box_render_the_html_error_page(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    let mode = h
+        .refused(
+            &alice,
+            &edit(&alice.csrf, MINE, "echo-me-not", "rules"),
+            400,
+        )
+        .await;
+    let unknown = h.get(&alice, &format!("?box={UNKNOWN}")).await;
+    for (reply, status) in [(&mode, 400), (&unknown, 404)] {
+        assert_eq!(reply.status, status);
+        assert!(reply.body.starts_with("<!DOCTYPE html>"), "{}", reply.body);
+        assert!(reply.body.contains("<html lang=\"en\""));
+        assert!(reply.body.contains("<title>"));
+        assert_eq!(reply.body.matches("<h1").count(), 1);
+        assert!(reply.body.contains("href=\"/\""));
+        assert!(!reply.body.contains("echo-me-not"));
+    }
+    assert!(mode.body.contains(ERR_MODE));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_box_token_list_puts_the_actions_beside_the_box_name(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let (alice, _) = owner_with_layers(&h).await;
+    let reply = h.send("GET", "/box-tokens", Some(&alice.cookie), "").await;
+    assert_eq!(reply.status, 200);
+    let head =
+        &reply.body[reply.body.find("<thead>").unwrap()..reply.body.find("</thead>").unwrap()];
+    let names: Vec<&str> = head
+        .split("<th")
+        .skip(2)
+        .map(|cell| {
+            let inner = &cell[cell.find('>').unwrap() + 1..];
+            &inner[..inner.find("</th>").unwrap()]
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Box",
+            "Actions",
+            "Label",
+            "Created",
+            "Expires",
+            "Last used",
+            "Status"
+        ]
+    );
+    assert_eq!(head.matches("scope=\"col\"").count(), 7, "{head}");
+    let row_start = reply.body.find(&format!("<td>{MINE}</td>")).unwrap();
+    let row = &reply.body[row_start..];
+    let row = &row[..row.find("</tr>").unwrap()];
+    let second = row.split("<td").nth(2).unwrap();
+    assert!(second.contains("Layer"), "{row}");
+    assert!(second.contains("Revoke"), "{row}");
     h.finish().await;
 }

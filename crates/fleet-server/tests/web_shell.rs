@@ -19,7 +19,7 @@ use fleet_server::cred::store::CredentialStore;
 use fleet_server::cred::{CredentialService, FileSealer, Users};
 use fleet_server::service::serve_with_web;
 use fleet_server::store::Store;
-use fleet_server::web::{NAV_FOCUS_JS, SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
+use fleet_server::web::{MAX_BODY_BYTES, SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -398,11 +398,41 @@ fn nav_links_have_a_24px_minimum_target() {
 }
 
 #[test]
-fn the_top_bar_fade_rule_masks_the_clipped_edge() {
+fn the_stylesheet_has_no_nav_fade_rule() {
     assert!(
-        STYLE_CSS.contains(".nav-fade{") && STYLE_CSS.contains("mask-image:linear-gradient("),
-        "no nav-fade mask rule"
+        !STYLE_CSS.contains("nav-fade"),
+        "the wrapped top bar needs no fade"
     );
+}
+
+#[test]
+fn main_buttons_header_links_and_checkboxes_have_a_24px_minimum_target() {
+    for rule in [
+        "main .btn-xs{min-block-size:24px}",
+        "main header a{",
+        "main .checkbox{--size:24px}",
+        "main .btn-sm{min-block-size:24px}",
+    ] {
+        assert!(STYLE_CSS.contains(rule), "missing {rule}");
+    }
+    let at = STYLE_CSS.find("main header a{").unwrap();
+    let body = &STYLE_CSS[at..at + STYLE_CSS[at..].find('}').unwrap()];
+    assert!(body.contains("min-block-size:24px"), "{body}");
+    assert!(body.contains("align-items:center"), "{body}");
+}
+
+#[test]
+fn an_unchecked_checkbox_border_meets_3_to_1_on_every_surface() {
+    let rule = ".checkbox:not(:checked){border-color:#";
+    let at = STYLE_CSS
+        .find(rule)
+        .expect("no solid unchecked checkbox border rule");
+    let fg = &STYLE_CSS[at + rule.len() - 1..at + rule.len() + 6];
+    for surface in ["--color-base-100", "--color-base-200"] {
+        let bg = token(STYLE_CSS, surface);
+        let ratio = contrast(fg, &bg);
+        assert!(ratio >= 3.0, "{fg} on {bg} is {ratio:.2}");
+    }
 }
 
 #[test]
@@ -414,63 +444,130 @@ fn shell_buttons_have_a_24px_minimum_target() {
 }
 
 #[sqlx::test]
-async fn the_top_bar_scrolls_with_a_fade_cue_and_focus_padding(pool: PgPool) {
+async fn the_top_bar_wraps_so_the_current_item_shows_without_script(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     let page = h.get("/jobs", Some(&cookie)).await;
     let navs = tags(&page.body, "nav");
     let bar = navs.iter().find(|t| t.contains("lg:hidden")).unwrap();
     let bar_class = attr(bar, "class").unwrap();
-    for want in ["nav-fade", "scroll-px-8", "overflow-x-auto", "gap-1"] {
+    for want in ["flex-wrap", "gap-1"] {
         assert!(bar_class.split(' ').any(|c| c == want), "{bar} {want}");
     }
-    assert!(!bar_class.split(' ').any(|c| c == "gap-3"), "{bar}");
+    for gone in ["nav-fade", "scroll-px-8", "overflow-x-auto"] {
+        assert!(!bar_class.split(' ').any(|c| c == gone), "{bar} {gone}");
+    }
     let lists = tags(&page.body, "ul");
     let list = lists
         .iter()
         .find(|t| t.contains("menu-horizontal"))
         .unwrap();
     let list_class = attr(list, "class").unwrap();
-    for want in ["p-0", "pe-8"] {
-        assert!(list_class.split(' ').any(|c| c == want), "{list} {want}");
+    assert!(list_class.split(' ').any(|c| c == "flex-wrap"), "{list}");
+    for gone in ["flex-nowrap", "pe-8"] {
+        assert!(!list_class.split(' ').any(|c| c == gone), "{list} {gone}");
     }
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_signed_in_shell_links_the_nav_focus_script(pool: PgPool) {
+async fn no_page_links_a_nav_script_and_its_route_is_gone(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     let page = h.get("/jobs", Some(&cookie)).await;
-    let scripts = tags(&page.body, "script");
-    assert!(
-        scripts
-            .iter()
-            .any(|t| attr(t, "src") == Some("/static/navfocus.js")),
-        "{scripts:?}"
-    );
-    let login = h.get("/login", None).await;
-    assert!(!login.body.contains("/static/navfocus.js"));
+    assert_eq!(page.status, 200);
+    assert!(tags(&page.body, "script").is_empty(), "{}", page.body);
+    let reply = h.get("/static/navfocus.js", None).await;
+    assert_eq!(reply.status, 404);
     h.finish().await;
 }
 
 #[sqlx::test]
-async fn the_nav_focus_script_is_served_and_clears_the_fade_zone(pool: PgPool) {
+async fn the_shell_renders_one_sign_out_form_for_both_buttons(pool: PgPool) {
     let h = Harness::start(pool).await;
-    let reply = h.get("/static/navfocus.js", None).await;
-    assert_eq!(reply.status, 200);
-    assert!(reply.content_type.starts_with("text/javascript"));
-    assert_eq!(reply.body, NAV_FOCUS_JS);
-    for want in [
-        "focusin",
-        "getBoundingClientRect",
-        "scrollLeft",
-        "Main mobile",
-    ] {
-        assert!(reply.body.contains(want), "{want}");
-    }
-    assert!(!reply.body.contains("innerHTML"));
-    assert!(!reply.body.contains("smooth"));
+    let cookie = h.cookie().await;
+    let page = h.get("/jobs", Some(&cookie)).await;
+    let forms: Vec<&str> = tags(&page.body, "form")
+        .into_iter()
+        .filter(|t| attr(t, "action") == Some("/logout"))
+        .collect();
+    assert_eq!(forms.len(), 1, "{forms:?}");
+    assert_eq!(attr(forms[0], "id"), Some("logout"));
+    let buttons: Vec<&str> = tags(&page.body, "button")
+        .into_iter()
+        .filter(|t| attr(t, "form") == Some("logout"))
+        .collect();
+    assert_eq!(buttons.len(), 2, "{buttons:?}");
+    let main = page.body.find("<main").unwrap();
+    assert!(!page.body[main..].contains("form=\"logout\""));
+    h.finish().await;
+}
+
+const ERROR_MARKER: &str = "echo-me-not";
+
+fn assert_error_page(reply: &Reply, status: u16, label: &str) {
+    assert_eq!(reply.status, status, "{label}");
+    assert!(
+        reply.content_type.starts_with("text/html"),
+        "{label} {}",
+        reply.content_type
+    );
+    assert!(reply.body.starts_with("<!DOCTYPE html>"), "{label}");
+    assert!(reply.body.contains("<html lang=\"en\""), "{label}");
+    assert_eq!(tags(&reply.body, "title").len(), 1, "{label}");
+    assert_eq!(reply.body.matches("<h1").count(), 1, "{label}");
+    assert!(reply.body.contains("<main id=\"app\""), "{label}");
+    assert!(reply.body.contains("href=\"/\""), "{label}");
+    assert!(
+        reply
+            .body
+            .contains(&format!("<p id=\"error-status\">{status}</p>")),
+        "{label}"
+    );
+    assert!(!reply.body.contains(ERROR_MARKER), "{label}");
+    assert_eq!(
+        inline_violations(&reply.body),
+        Vec::<String>::new(),
+        "{label}"
+    );
+}
+
+#[sqlx::test]
+async fn every_error_status_renders_in_the_html_shell_without_echo(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let unknown = h.get(&format!("/{ERROR_MARKER}"), Some(&cookie)).await;
+    assert_error_page(&unknown, 404, "unknown path");
+    assert!(unknown.body.contains("Not Found"));
+    let missing_box = h.get("/box-tokens/layer", Some(&cookie)).await;
+    assert_error_page(&missing_box, 404, "missing box param");
+    let unknown_box = h
+        .get(
+            &format!("/box-tokens/layer?box={ERROR_MARKER}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_error_page(&unknown_box, 404, "unknown box");
+    let forbidden = h
+        .post(
+            "/box-tokens/revoke",
+            &cookie,
+            &format!("csrf={ERROR_MARKER}&id=1"),
+        )
+        .await;
+    assert_error_page(&forbidden, 403, "wrong csrf");
+    let over = format!("csrf={CSRF}&url={}", "q".repeat(MAX_BODY_BYTES));
+    let too_large = h.post("/repos/add", &cookie, &over).await;
+    assert_error_page(&too_large, 413, "body too large");
+    assert!(!too_large.body.contains("qqqqqqqq"));
+    let known = selectors(STYLE_CSS);
+    let missing: Vec<String> = class_tokens(&unknown.body)
+        .into_iter()
+        .filter(|class| !known.contains(class))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    let redirect = h.get("/jobs", None).await;
+    assert_eq!(redirect.status, 303);
     h.finish().await;
 }
 
@@ -495,14 +592,7 @@ async fn the_shell_is_a_sidebar_from_lg_and_a_top_bar_below(pool: PgPool) {
     let page = h.get("/jobs", Some(&cookie)).await;
     assert_eq!(page.status, 200);
     let classes = class_tokens(&page.body);
-    for want in [
-        "lg:flex",
-        "lg:w-48",
-        "lg:hidden",
-        "lg:flex-row",
-        "flex-col",
-        "overflow-x-auto",
-    ] {
+    for want in ["lg:flex", "lg:w-48", "lg:hidden", "lg:flex-row", "flex-col"] {
         assert!(classes.contains(want), "missing {want}");
     }
     let navs = tags(&page.body, "nav");
@@ -510,13 +600,7 @@ async fn the_shell_is_a_sidebar_from_lg_and_a_top_bar_below(pool: PgPool) {
     let side = navs.iter().find(|t| t.contains("lg:w-48")).unwrap();
     let bar = navs.iter().find(|t| t.contains("lg:hidden")).unwrap();
     let bar_class = attr(bar, "class").unwrap();
-    for want in [
-        "flex",
-        "overflow-x-auto",
-        "gap-1",
-        "border-b",
-        "border-base-300",
-    ] {
+    for want in ["flex", "flex-wrap", "gap-1", "border-b", "border-base-300"] {
         assert!(bar_class.split(' ').any(|c| c == want), "{bar} {want}");
     }
     let side_class = attr(side, "class").unwrap();
@@ -529,7 +613,7 @@ async fn the_shell_is_a_sidebar_from_lg_and_a_top_bar_below(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn the_top_bar_puts_sign_out_before_the_scrolling_nav(pool: PgPool) {
+async fn the_top_bar_puts_sign_out_before_the_nav_list(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     let page = h.get("/jobs", Some(&cookie)).await;
@@ -539,7 +623,8 @@ async fn the_top_bar_puts_sign_out_before_the_scrolling_nav(pool: PgPool) {
     let list = bar.find("<ul").unwrap();
     assert!(sign_out < list, "Sign out must precede the nav list: {bar}");
     assert!(!bar.contains("ml-auto"), "{bar}");
-    assert_eq!(bar.matches("name=\"csrf\"").count(), 1, "{bar}");
+    assert_eq!(bar.matches("name=\"csrf\"").count(), 0, "{bar}");
+    assert_eq!(bar.matches("form=\"logout\"").count(), 1, "{bar}");
     h.finish().await;
 }
 

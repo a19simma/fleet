@@ -14,15 +14,16 @@ use topcoat::{
     Result,
     context::{Cx, app_context},
     router::{
-        BodyLimit, HeaderMap, HeaderValue, OriginPolicy, Router, RouterBuilderDiscoverExt,
+        Body, BodyLimit, HeaderMap, HeaderValue, Layer, LayerFuture, Next, OriginPolicy, Path,
+        Router, RouterBuilderDiscoverExt,
         content::{Form, Json},
         error::{bad_request, forbidden, internal_server_error, not_found, see_other},
         header, page,
-        request::{extensions, headers},
-        response::response_headers,
-        route,
+        request::{extensions, headers, uri},
+        response::{IntoResponse, Response, response_headers},
+        route, to_bytes,
     },
-    view::{View, view},
+    view::{View, ViewExt, view},
 };
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
@@ -47,31 +48,6 @@ pub const PASSKEY_JS: &str = include_str!("../../assets/passkey.js");
 
 /// URL path of the embedded script.
 pub const SCRIPT_PATH: &str = "/static/passkey.js";
-
-/// Script that scrolls a focused top bar link clear of the right-edge fade.
-pub const NAV_FOCUS_JS: &str = r#"(function () {
-  var nav = document.querySelector('nav[aria-label="Main mobile"]');
-  if (!nav) { return; }
-  var CLEAR = 48;
-  var EDGE = 16;
-  nav.addEventListener("focusin", function (event) {
-    var target = event.target;
-    if (!(target instanceof Element)) { return; }
-    var bar = nav.getBoundingClientRect();
-    var box = target.getBoundingClientRect();
-    var over = box.right - (bar.left + nav.clientWidth - CLEAR);
-    if (over > 0) {
-      nav.scrollLeft += over;
-      return;
-    }
-    var under = bar.left + EDGE - box.left;
-    if (under > 0) { nav.scrollLeft -= under; }
-  });
-})();
-"#;
-
-/// URL path of the top bar focus script.
-pub(super) const NAV_SCRIPT_PATH: &str = "/static/navfocus.js";
 
 /// Heading rendered by the home page.
 pub const HOME_MARKER: &str = "fleet";
@@ -416,11 +392,6 @@ async fn script() -> Result<([(header::HeaderName, &'static str); 1], &'static s
     Ok(([(header::CONTENT_TYPE, "text/javascript")], PASSKEY_JS))
 }
 
-#[route(GET "/static/navfocus.js")]
-async fn nav_script() -> Result<([(header::HeaderName, &'static str); 1], &'static str)> {
-    Ok(([(header::CONTENT_TYPE, "text/javascript")], NAV_FOCUS_JS))
-}
-
 #[route(POST "/passkey/setup/start")]
 async fn setup_start(cx: &Cx, Json(body): Json<Value>) -> Result<Json<Value>> {
     let auth = auth(cx)?;
@@ -565,6 +536,76 @@ pub struct Web {
     router: Arc<Router>,
 }
 
+/// The largest plain-text error body [`ErrorPages`] reads into the HTML page, in bytes.
+const MAX_ERROR_TEXT_BYTES: usize = 4096;
+
+/// Whether the request query holds `key` with exactly `value`.
+pub(super) fn query_flag(cx: &Cx, key: &str, value: &str) -> bool {
+    uri(cx).query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == key && v == value)
+    })
+}
+
+/// Renders every plain-text error response as an HTML page in the [`bare`] frame.
+///
+/// The page keeps the status and the response headers, and shows the status reason, the
+/// status code and the server's fixed message. A message over [`MAX_ERROR_TEXT_BYTES`] is
+/// dropped. Redirects and non-text responses pass through unchanged.
+struct ErrorPages;
+
+impl Layer for ErrorPages {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        Box::pin(async move {
+            let response = match next.run(cx, body).await {
+                Ok(response) => response,
+                Err(error) => Err::<(), topcoat::Error>(error).into_response(cx)?,
+            };
+            error_page(cx, response).await
+        })
+    }
+}
+
+async fn error_page(cx: &Cx, response: Response) -> Result<Response> {
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !plain || !(status.is_client_error() || status.is_server_error()) {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    let message = to_bytes(body, MAX_ERROR_TEXT_BYTES)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let reason = status.canonical_reason().unwrap_or("Error").to_owned();
+    let code = status.as_u16().to_string();
+    let mut page = view! { cx =>
+        (status)
+        bare(title: "fleet error", mode: "",
+            <h1 class="mb-2 text-sm font-bold">(reason.as_str())</h1>
+            <p id="error-status">(code.as_str())</p>
+            <p id="error-message" class="mb-3 text-xs">(message.as_str())</p>
+            <a class="link link-hover text-xs" href="/">"Back to fleet"</a>
+        )
+    }
+    .first()
+    .await?
+    .into_response(cx)?;
+    for (name, value) in &parts.headers {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            page.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    Ok(page)
+}
+
 fn builder(
     auth: Option<Arc<WebAuth>>,
     credentials: Option<Arc<Backend>>,
@@ -577,6 +618,7 @@ fn builder(
     Router::builder()
         .discover()
         .origin_policy(OriginPolicy::new().trust_origins(origins.iter().cloned()))
+        .layer(ErrorPages)
         .layer(BodyLimit::max(MAX_BODY_BYTES))
         .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::layers::PATH))
         .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::box_tokens::LAYER_PATH))

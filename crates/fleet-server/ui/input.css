@@ -53,4 +53,8 @@ pre, code, kbd { font-family: var(--font-mono); }
 .menu :where(a) { min-block-size: 24px; }
 .table td a.link { display: inline-flex; align-items: center; min-block-size: 24px; }
 nav .btn-xs { min-block-size: 24px; }
-.nav-fade { mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent); }
+main header a { display: inline-flex; align-items: center; min-block-size: 24px; }
+main .btn-xs { min-block-size: 24px; }
+main .checkbox { --size: 24px; }
+.checkbox:not(:checked) { border-color: #6e7681; }
+main .btn-sm { min-block-size: 24px; }

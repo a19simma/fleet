@@ -1,7 +1,8 @@
 //! The shared page frame: one place that emits the document skeleton.
 //!
 //! [`shell`] frames the signed-in pages with the sidebar. [`bare`] frames the public pages
-//! with a centred card. Both put `data-mode` and `data-csrf` on `<main id="app">`, where
+//! and the error pages with a centred card. The shell renders one sign-out form outside the
+//! navigation, and both sign-out buttons submit it through their `form` attribute. Both put `data-mode` and `data-csrf` on `<main id="app">`, where
 //! `passkey.js` reads them. Every class is a literal string so Tailwind finds it.
 
 use topcoat::{
@@ -9,7 +10,7 @@ use topcoat::{
     view::{Child, View, component, view},
 };
 
-use super::pages::{NAV_SCRIPT_PATH, STYLE_PATH};
+use super::pages::STYLE_PATH;
 
 /// The sidebar entry a page marks as current. [`Nav::Admin`] has no entry, so an admin page
 /// marks none.
@@ -62,10 +63,12 @@ pub(super) async fn shell(
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <title>(title)</title>
                 <link rel="stylesheet" href=(STYLE_PATH)>
-                <script src=(NAV_SCRIPT_PATH) defer=""></script>
             </head>
             <body class="bg-base-100 text-base-content">
                 <a class="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-base-300 focus:p-2" href="#app">"Skip to content"</a>
+                <form id="logout" method="post" action="/logout">
+                    <input type="hidden" name="csrf" value=(csrf)>
+                </form>
                 <div class="flex min-h-screen flex-col lg:flex-row">
                     <nav class="hidden lg:flex lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:w-48 shrink-0 flex-col border-r border-base-300 bg-base-200" aria-label="Main">
                         <ul class="menu menu-sm w-full">
@@ -82,18 +85,12 @@ pub(super) async fn shell(
                         </ul>
                         <div class="mt-auto flex flex-col gap-2 border-t border-base-300 p-2 text-xs">
                             <span class="truncate text-base-content/60">(user)</span>
-                            <form method="post" action="/logout">
-                                <input type="hidden" name="csrf" value=(csrf)>
-                                <button class="btn btn-outline btn-xs w-full" type="submit">"Sign out"</button>
-                            </form>
+                            <button class="btn btn-outline btn-xs w-full" type="submit" form="logout">"Sign out"</button>
                         </div>
                     </nav>
-                    <nav class="nav-fade flex lg:hidden overflow-x-auto scroll-px-8 gap-1 border-b border-base-300 bg-base-200 p-2 text-xs" aria-label="Main mobile">
-                        <form class="shrink-0" method="post" action="/logout">
-                            <input type="hidden" name="csrf" value=(csrf)>
-                            <button class="btn btn-outline btn-xs" type="submit">"Sign out"</button>
-                        </form>
-                        <ul class="menu menu-sm menu-horizontal flex-nowrap items-center p-0 pe-8">
+                    <nav class="flex flex-wrap items-center lg:hidden gap-1 border-b border-base-300 bg-base-200 p-2 text-xs" aria-label="Main mobile">
+                        <button class="btn btn-outline btn-xs shrink-0" type="submit" form="logout">"Sign out"</button>
+                        <ul class="menu menu-sm menu-horizontal flex-wrap items-center p-0">
                             <li class="menu-title">"fleet"</li>
                             for item in NAV_ITEMS {
                                 <li>
