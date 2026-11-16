@@ -80,7 +80,8 @@ pub struct Plan {
     refused: Vec<(String, CliError)>,
 }
 
-/// Reads and checks every ref `args` names. Nothing is sent.
+/// Finishes every interrupted switch under the store lock (ADR-0075), then reads and checks
+/// every ref `args` names. Nothing is sent.
 ///
 /// `--all` skips Baselines and refs with pull or Batch provenance, whose content is a server
 /// version, and records a refused ref in the plan instead of failing.
@@ -89,9 +90,14 @@ pub struct Plan {
 ///
 /// Returns [`CliError::Content`] for a secret, an invalid Profile or a store that fails
 /// verification, [`CliError::Refused`] for an unknown ref and [`CliError::Usage`] for a bad
-/// ref name.
+/// ref name, plus the errors of switch recovery and [`CliError::Conflict`] when another fleet
+/// process holds the store lock.
 pub fn prepare(args: &PushArgs, env: &LocalEnv) -> Result<Plan, CliError> {
-    let (store, refs) = local::open_refs(args.store.as_deref(), env)?;
+    let store = local::open_store(args.store.as_deref(), env)?;
+    let lock = store.lock().map_err(local::store_error)?;
+    local::recover_first(&store, &lock, None)?;
+    let refs = store.read_refs().map_err(local::store_error)?;
+    drop(lock);
     let mut plan = Plan {
         all: args.all,
         ..Plan::default()
