@@ -2,9 +2,11 @@
 //!
 //! The argv and environment match the Kimi Code 2.4.1 CLI as run on a test box:
 //! `kimi -p <prompt> --output-format stream-json [-m model]` in the job workdir. The model
-//! provider comes from the `KIMI_MODEL_*` variables, so no config file is written: the per-job
-//! `KIMI_CODE_HOME` directory holds at start only the Composed instructions as `AGENTS.md`,
-//! which Kimi Code reads from `$KIMI_CODE_HOME`, and is removed when the job ends. The only
+//! provider comes from the `KIMI_MODEL_*` variables, so no config file is written: the
+//! per-attempt `KIMI_CODE_HOME` directory holds at start only the Composed instructions as
+//! `AGENTS.md`, and is removed when the attempt ends. Kimi Code 2.x reads
+//! `$KIMI_CODE_HOME/AGENTS.md` as plain text and expands no `@` import line, so the Composed
+//! text carries the context files inline. The only
 //! secret in the child environment is [`API_KEY_ENV`]. fleetd sets no `User-Agent`: traffic
 //! reached the model host through the `HTTPS_PROXY` CONNECT tunnel only in the observed run.
 //!
@@ -181,56 +183,41 @@ pub fn env(
     env
 }
 
-/// The per-job Kimi directory, `<root>/.kimi/<job id>`, removed on drop.
+/// The per-attempt Kimi directory, `<root>/.kimi/<job id>.<attempt>`, removed on drop.
 ///
-/// It starts empty or with the `AGENTS.md` it was built with, and holds whatever Kimi writes
-/// there while it runs.
+/// A job id holds only `[A-Za-z0-9_]`, so the name of one attempt never matches another job's
+/// directory, and a retry of the same job gets a directory of its own. It starts empty or with
+/// the `AGENTS.md` it was built with, and holds whatever Kimi writes there while it runs.
 #[derive(Debug)]
 pub struct KimiHome {
     path: PathBuf,
 }
 
 impl KimiHome {
-    /// Builds the empty directory with mode 0700. A leftover of the same id is replaced.
+    /// Builds the directory of `attempt` of `job_id` with mode 0700. With `agents_md` it also
+    /// writes `$KIMI_CODE_HOME/AGENTS.md`, the global instructions file Kimi Code reads, with
+    /// mode 0600, or 0660 under a `group`. A leftover of the same attempt is replaced.
+    ///
+    /// With a `group`, `.kimi` and the attempt directory become group-writable for it (2770),
+    /// as the Claude job directory does, so a job uid in that group can write config and cache
+    /// there. `None` leaves mode 0700. The modes carry no sticky bit, so jobs that share the
+    /// group can rename or delete a sibling's directory, as with `.agent`. The directory is
+    /// made in place, not staged and renamed as `JobDir` does.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error when the id is invalid or the directory cannot be made.
-    pub fn create(root: &Path, job_id: &str) -> io::Result<Self> {
-        Self::create_shared(root, job_id, None)
-    }
-
-    /// Like [`KimiHome::create`]. With a `group`, `.kimi` and the job directory become
-    /// group-writable for it (2770), as the Claude job directory does, so a job uid in that
-    /// group can write config and cache there. `None` leaves mode 0700. The modes carry no
-    /// sticky bit, so jobs that share the group can rename or delete a sibling's directory, as
-    /// with `.agent`. The directory is made in place, not staged and renamed as `JobDir`
-    /// does; a failed share removes it on drop.
-    ///
-    /// # Errors
-    ///
-    /// Returns the I/O error when the id is invalid, the directory cannot be made or the
-    /// group cannot be applied.
-    pub fn create_shared(root: &Path, job_id: &str, group: Option<u32>) -> io::Result<Self> {
-        Self::create_with(root, job_id, group, None)
-    }
-
-    /// Like [`KimiHome::create_shared`], and with `agents_md` it also writes
-    /// `$KIMI_CODE_HOME/AGENTS.md`, the global instructions file Kimi Code reads, with mode
-    /// 0600, or 0660 under a `group`.
-    ///
-    /// # Errors
-    ///
-    /// As [`KimiHome::create_shared`]. A failed write leaves no directory behind.
-    pub fn create_with(
+    /// Returns the I/O error when the id is invalid, the directory or `AGENTS.md` cannot be
+    /// made or the group cannot be applied. A failure leaves no directory behind.
+    pub fn create(
         root: &Path,
         job_id: &str,
+        attempt: u32,
         group: Option<u32>,
         agents_md: Option<&[u8]>,
     ) -> io::Result<Self> {
         validate_job_id(job_id).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let parent = root.join(KIMI_DIR);
-        let path = parent.join(job_id);
+        let path = parent.join(format!("{job_id}.{attempt}"));
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

@@ -2,9 +2,11 @@
 //!
 //! Codex runs as `codex exec` with the Floor set by sandbox and approval settings, not by hooks:
 //! the sandbox is `workspace-write` with network off, approvals are `never` and hooks are
-//! disabled and never trusted. A per-job `CODEX_HOME` holds the rules file and the Composed
-//! instructions as `AGENTS.md`, which Codex reads from `$CODEX_HOME`, and is removed when the
-//! job ends. The only secret in the child environment is `CODEX_API_KEY`.
+//! disabled and never trusted. A per-attempt `CODEX_HOME` holds the rules file and the Composed
+//! instructions as `AGENTS.md`, and is removed when the attempt ends. Codex reads
+//! `$CODEX_HOME/AGENTS.md` as plain text and expands no `@` import line, so the Composed text
+//! carries the context files inline. The only secret in the child environment is
+//! `CODEX_API_KEY`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -161,48 +163,62 @@ pub fn env(
     env
 }
 
-/// The per-job `CODEX_HOME`, `<root>/.codex/<job id>`, removed on drop.
+/// The per-attempt `CODEX_HOME`, `<root>/.codex/<job id>.<attempt>`, removed on drop.
 ///
-/// It holds the Floor config and rules, the `AGENTS.md` it was built with, and whatever Codex
-/// writes there while it runs.
+/// A job id holds only `[A-Za-z0-9_]`, so the name of one attempt never matches another job's
+/// directory, and a retry of the same job gets a directory of its own. It holds the Floor
+/// config and rules, the `AGENTS.md` it was built with, and whatever Codex writes there while
+/// it runs.
 #[derive(Debug)]
 pub struct CodexHome {
     path: PathBuf,
 }
 
 impl CodexHome {
-    /// Builds the directory with mode 0700 and its files 0600. A leftover of the same id is
-    /// replaced.
+    /// Builds the directory of `attempt` of `job_id` with mode 0700 and its files 0600. With
+    /// `agents_md` it also writes `$CODEX_HOME/AGENTS.md`, the global instructions file Codex
+    /// reads. A leftover of the same attempt is replaced.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error when the id is invalid or a file cannot be written. A partly
-    /// built directory is removed first.
-    pub fn create(root: &Path, job_id: &str) -> io::Result<Self> {
-        Self::create_with(root, job_id, None)
+    /// Returns the I/O error when the id is invalid or a file cannot be written. A failed
+    /// write leaves no directory behind.
+    pub fn create(
+        root: &Path,
+        job_id: &str,
+        attempt: u32,
+        agents_md: Option<&[u8]>,
+    ) -> io::Result<Self> {
+        Self::build(root, job_id, attempt, agents_md, |path, body| {
+            fs::write(path, body)
+        })
     }
 
-    /// Like [`CodexHome::create`], and with `agents_md` it also writes `$CODEX_HOME/AGENTS.md`
-    /// with mode 0600, the global instructions file Codex reads.
-    ///
-    /// # Errors
-    ///
-    /// As [`CodexHome::create`]. A failed write leaves no directory behind.
-    pub fn create_with(root: &Path, job_id: &str, agents_md: Option<&[u8]>) -> io::Result<Self> {
+    fn build(
+        root: &Path,
+        job_id: &str,
+        attempt: u32,
+        agents_md: Option<&[u8]>,
+        write: impl Fn(&Path, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         validate_job_id(job_id).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let parent = root.join(CODEX_DIR);
-        let path = parent.join(job_id);
+        let path = parent.join(format!("{job_id}.{attempt}"));
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&parent)?;
         remove_if_present(&path)?;
         let home = Self { path };
-        home.fill(agents_md)?;
+        home.fill(agents_md, write)?;
         Ok(home)
     }
 
-    fn fill(&self, agents_md: Option<&[u8]>) -> io::Result<()> {
+    fn fill(
+        &self,
+        agents_md: Option<&[u8]>,
+        write: impl Fn(&Path, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let rules = self.path.join(RULES_DIR);
         fs::DirBuilder::new()
             .recursive(true)
@@ -216,7 +232,7 @@ impl CodexHome {
         .into_iter()
         .chain(agents)
         {
-            fs::write(&target, body)?;
+            write(&target, body)?;
             fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
@@ -239,5 +255,55 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::{CODEX_DIR, CodexHome};
+    use crate::agent_config::AGENTS_MD;
+
+    #[test]
+    fn agents_md_is_written_private_in_the_attempt_home() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let home = CodexHome::create(root.path(), "job1", 3, Some(b"rules\n"))?;
+        assert_eq!(home.path(), root.path().join(CODEX_DIR).join("job1.3"));
+        let target = home.path().join(AGENTS_MD);
+        assert_eq!(fs::read(&target)?, b"rules\n");
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_agents_md_write_is_refused_and_leaves_no_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let built = CodexHome::build(
+            root.path(),
+            "job1",
+            1,
+            Some(b"rules"),
+            |path: &Path, body: &[u8]| {
+                if path.ends_with(AGENTS_MD) {
+                    fs::write(path, &body[..1])?;
+                    Err(io::Error::from(io::ErrorKind::StorageFull))
+                } else {
+                    fs::write(path, body)
+                }
+            },
+        );
+        assert_eq!(
+            built.map(|_| ()).map_err(|err| err.kind()),
+            Err(io::ErrorKind::StorageFull)
+        );
+        assert!(root.path().join(CODEX_DIR).is_dir());
+        assert!(!root.path().join(CODEX_DIR).join("job1.1").exists());
+        Ok(())
     }
 }

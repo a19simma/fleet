@@ -62,42 +62,45 @@ impl<R: Reporter> AgentRunner<R> {
         Ok(())
     }
 
-    /// The per-job `KIMI_CODE_HOME` of `job`, built under the jobs root on the first call with
-    /// the `AGENTS.md` of the job's bundle and kept until [`AgentRunner::end_job`].
+    /// The per-attempt `KIMI_CODE_HOME` of `job`, built under the jobs root on the first call
+    /// with the `AGENTS.md` of the attempt's bundle and kept until [`AgentRunner::end_job`] for
+    /// the same attempt.
     pub(crate) fn kimi_home(&self, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
         let agents_md = self.with_bundle(job, |bundle| bundle.agents_md().map(<[u8]>::to_vec));
         let mut homes = self
             .kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(home) = homes.get(&job.job_id) {
+        let key = Self::carry_key(job);
+        if let Some(home) = homes.get(&key) {
             return Ok(home.path().to_path_buf());
         }
-        let home = KimiHome::create_with(
+        let home = KimiHome::create(
             self.jobs_root(cwd),
             &job.job_id,
+            job.attempt,
             self.config.job_gid,
             agents_md.as_deref(),
         )?;
         let path = home.path().to_path_buf();
-        homes.insert(job.job_id.clone(), home);
+        homes.insert(key, home);
         drop(homes);
         Ok(path)
     }
 
-    pub(crate) fn kimi_home_path(&self, job_id: &str) -> Option<PathBuf> {
+    pub(crate) fn kimi_home_path(&self, job: &Job) -> Option<PathBuf> {
         self.kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(job_id)
+            .get(&Self::carry_key(job))
             .map(|home| home.path().to_path_buf())
     }
 
-    pub(crate) fn forget_kimi_home(&self, job_id: &str) {
+    pub(crate) fn forget_kimi_home(&self, job: &Job) {
         self.kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(job_id);
+            .remove(&Self::carry_key(job));
     }
 
     fn kimi_api_key(&self, job_id: &str) -> Option<String> {
