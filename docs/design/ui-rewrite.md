@@ -332,7 +332,7 @@ The image sets `PORT=3000` and `HOST=0.0.0.0`; the Deployment does not repeat th
 
 Readiness couples `fleet-ui` to `fleet-server`: `/readyz` passes only while `fleet-server` answers. This is accepted: a `fleet-server` restart makes the UI return 503 until `fleet-server` is ready.
 
-`infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
+`infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. The PoC frontends s4 and s5 reach 7071 from another namespace through the operator-repo NetworkPolicy `fleet-server-poc-internal`. Today 7071 authenticates only the browser session: nothing authenticates the calling service, and the network is the only guard on the caller (security finding SEC-001). Service authentication for 7071 is an open decision pending a spike (Cilium mutual auth with SPIFFE, or an IdP such as Zitadel), and it blocks the merge to main. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
 
 `fleet-ui` is not deployed today (see `infra/README.md`). It holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
 
