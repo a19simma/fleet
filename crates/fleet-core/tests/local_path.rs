@@ -1,4 +1,4 @@
-//! Hostile-input table rows 1 to 12 for `fleet_core::profile::local_path`.
+//! Hostile-input table rows 1 to 13 for `fleet_core::profile::local_path`.
 
 use std::collections::BTreeSet;
 
@@ -6,6 +6,8 @@ use fleet_core::MAX_PATH_BYTES;
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
+
+const CASE_FOLDING: &str = include_str!("data/CaseFolding.txt");
 
 fn refused(path: &str) -> Option<LocalPathRefusal> {
     LocalPath::new(path).err()
@@ -109,6 +111,22 @@ fn row06_hostile_characters_refused() {
 }
 
 #[test]
+fn row06_left_to_right_mark_refused() {
+    assert_eq!(
+        refused("dir/a\u{200E}b.md"),
+        Some(LocalPathRefusal::Hostile)
+    );
+}
+
+#[test]
+fn row06_right_to_left_mark_refused() {
+    assert_eq!(
+        refused("dir/a\u{200F}b.md"),
+        Some(LocalPathRefusal::Hostile)
+    );
+}
+
+#[test]
 fn row07_byte_cap_counts_bytes_not_chars() {
     let at_cap = at_cap_path();
     assert_eq!(at_cap.len(), MAX_PATH_BYTES);
@@ -148,35 +166,60 @@ fn row08_case_collision_refused() {
     );
 }
 
-#[test]
-fn row08_case_collision_over_every_cased_scalar() {
-    let mut checked = 0_u32;
-    for c in (0..=0x0010_FFFF_u32).filter_map(char::from_u32) {
-        for other in [
-            c.to_uppercase().collect::<String>(),
-            c.to_lowercase().collect::<String>(),
-        ] {
-            if other == c.to_string() {
-                continue;
-            }
-            let a = format!("d/x{c}y.md");
-            let b = format!("d/x{other}y.md");
-            if a.nfc().collect::<String>() == b.nfc().collect::<String>() {
-                continue;
-            }
-            let (Ok(pa), Ok(pb)) = (LocalPath::new(&a), LocalPath::new(&b)) else {
-                continue;
-            };
-            assert_eq!(
-                check_collisions(&[pa, pb]),
-                Err(LocalPathRefusal::CaseCollision),
-                "U+{:04X}",
-                c as u32
-            );
-            checked += 1;
+fn folding_rows() -> Vec<(char, String)> {
+    let mut rows = Vec::new();
+    for line in CASE_FOLDING.lines() {
+        let data = line.split('#').next().unwrap_or_default();
+        let fields: Vec<&str> = data.split(';').map(str::trim).collect();
+        let [code, status, mapping, ..] = fields.as_slice() else {
+            continue;
+        };
+        if !matches!(*status, "C" | "F") {
+            continue;
+        }
+        let Some(c) = u32::from_str_radix(code, 16).ok().and_then(char::from_u32) else {
+            continue;
+        };
+        let folded: Option<String> = mapping
+            .split(' ')
+            .map(|hex| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
+            .collect();
+        if let Some(folded) = folded {
+            rows.push((c, folded));
         }
     }
-    assert!(checked > 2000, "{checked}");
+    rows
+}
+
+#[test]
+fn row08_case_collision_over_every_case_folding_row() {
+    assert!(CASE_FOLDING.starts_with("# CaseFolding-18.0.0.txt"));
+    let rows = folding_rows();
+    assert!(
+        rows.iter().any(|(c, f)| *c == '\u{1E9E}' && f == "ss"),
+        "positive control: U+1E9E folds to ss"
+    );
+    assert!(rows.iter().any(|(c, f)| *c == 'A' && f == "a"));
+    let mut checked = 0_u32;
+    for (c, folded) in &rows {
+        let a = format!("d/x{c}y.md");
+        let b = format!("d/x{folded}y.md");
+        if a.nfc().collect::<String>() == b.nfc().collect::<String>() {
+            continue;
+        }
+        let (Ok(pa), Ok(pb)) = (LocalPath::new(&a), LocalPath::new(&b)) else {
+            continue;
+        };
+        assert_eq!(pa.key(), pb.key(), "U+{:04X}", *c as u32);
+        assert_eq!(
+            check_collisions(&[pa, pb]),
+            Err(LocalPathRefusal::CaseCollision),
+            "U+{:04X}",
+            *c as u32
+        );
+        checked += 1;
+    }
+    assert!(checked > 1400, "{checked}");
 }
 
 #[test]
@@ -238,6 +281,22 @@ fn row10_windows_reserved_names_refused() {
             );
         }
     }
+    for stem in ["CONIN$", "CONOUT$", "CLOCK$"] {
+        for name in [
+            stem.to_owned(),
+            stem.to_lowercase(),
+            format!("{stem}.txt"),
+            format!("{stem} .md"),
+        ] {
+            let path = format!("dir/{name}");
+            assert_eq!(
+                refused(&path),
+                Some(LocalPathRefusal::WindowsReserved),
+                "{path:?}"
+            );
+        }
+    }
+    assert_eq!(refused("CONIN$x.md"), None);
     assert_eq!(refused("a:b"), Some(LocalPathRefusal::Absolute));
     for path in ["CON", "nul.txt", "aux", "COM1", "Aux/x.md"] {
         assert_eq!(
@@ -330,6 +389,42 @@ fn row12_credential_locations_refused() {
 }
 
 #[test]
+fn row13_file_dir_collision_refused() {
+    for raw in [
+        &["a", "a/b"][..],
+        &["a/b", "a"],
+        &["Notes", "notes/x"],
+        &["notes/x", "Notes"],
+        &["d/e/F", "x.md", "d/e/f/g/h.md"],
+        &["a", "a-b", "a/b"],
+        &["caf\u{e9}", "CAFE\u{301}/x.md"],
+    ] {
+        assert_eq!(
+            collision(raw),
+            Err(LocalPathRefusal::FileDirCollision),
+            "{raw:?}"
+        );
+    }
+    assert_eq!(collision(&["ab", "a/b", "a-b", "b/a"]), Ok(()));
+}
+
+#[test]
+fn key_is_folded_nfc_components() {
+    let key = |p: &str| LocalPath::new(p).map(|p| p.key());
+    assert_eq!(key("Notes/X.md"), key("notes/x.md"));
+    assert_eq!(key("STRASSE/a"), key("stra\u{df}e/A"));
+    assert_eq!(key("caf\u{e9}/a"), key("CAFE\u{301}/a"));
+    assert_ne!(key("a/b"), key("ab"));
+    let (Ok(file), Ok(dir), Ok(other)) = (key("Notes/X/y.md"), key("notes/x"), key("notes/xy"))
+    else {
+        panic!("positive controls must pass");
+    };
+    assert!(file.starts_with(&dir));
+    assert!(!other.starts_with(&dir));
+    assert!(dir.starts_with(&dir));
+}
+
+#[test]
 fn exact_duplicate_refused() {
     assert_eq!(
         collision(&["a.md", "b.md", "a.md"]),
@@ -405,6 +500,7 @@ fn messages_are_fixed_distinct_and_never_echo_input() {
         LocalPathRefusal::Duplicate,
         LocalPathRefusal::NormalizationCollision,
         LocalPathRefusal::CaseCollision,
+        LocalPathRefusal::FileDirCollision,
     ];
     let messages: BTreeSet<String> = all.iter().map(ToString::to_string).collect();
     assert_eq!(messages.len(), all.len());

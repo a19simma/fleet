@@ -13,6 +13,7 @@ publish = false
 dist = false
 
 [dependencies]
+icu_casemap = "2.4.0"
 idna = "1.1.0"
 serde.workspace = true
 serde_json.workspace = true
