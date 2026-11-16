@@ -47,7 +47,7 @@ pub struct PushArgs {
     /// Local profile name.
     #[arg(required_unless_present = "all", conflicts_with = "all")]
     pub name: Option<String>,
-    /// Push every local profile but baselines and unchanged pulls.
+    /// Push every local profile; skips baselines and refs pulled from a server or a Batch.
     #[arg(long)]
     pub all: bool,
     /// Server profile name; the local name when absent.
@@ -83,8 +83,7 @@ pub struct Plan {
 /// Reads and checks every ref `args` names. Nothing is sent.
 ///
 /// `--all` skips Baselines and refs with pull or Batch provenance, whose content is a server
-/// version,
-/// and records a refused ref in the plan instead of failing.
+/// version, and records a refused ref in the plan instead of failing.
 ///
 /// # Errors
 ///

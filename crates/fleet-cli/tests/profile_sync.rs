@@ -2,7 +2,8 @@
 //! send, the checks before any call, `--dry-run`, `--as`, `--all`, `name@version`, the mapping of
 //! every reply state and hostile-table rows 13 to 19 for pull, each asserting the store is
 //! unchanged, and `push --all` and `pull --all`: paging, the page cap, a repeated page and one
-//! failing item reported while the rest go on. The tests live in their own binary because each
+//! failing item reported while the rest go on, a pulled ref refreshed, a local ref skipped and
+//! a page longer than `PULL_PAGE` refused. The tests live in their own binary because each
 //! one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
@@ -14,10 +15,12 @@ use std::time::Duration;
 use clap::Parser;
 use fleet_cli::profile::local::{NAME_TAKEN, SECRET};
 use fleet_cli::profile_store::{RefEntry, RefName, Store, resolve_store_root};
-use fleet_cli::profile_sync::all::{LIST_REFUSED, MAX_PULL_PAGES, PARTIAL, PULL_NAME};
+use fleet_cli::profile_sync::all::{
+    LIST_REFUSED, MAX_PULL_PAGES, PAGE_OVERSIZED, PARTIAL, PULL_NAME,
+};
 use fleet_cli::profile_sync::pull::{
     BAD_VERSION, HASH_MISMATCH, MALFORMED, NOT_CANONICAL, NOT_FOUND, PULL_FAILED, PULL_INVALID,
-    PULL_PATH, PULL_PERMISSION_DENIED, PULL_REJECTED, PULL_UNAVAILABLE, REPLY_OVERSIZED,
+    PULL_PATH, PULL_PERMISSION_DENIED, PULL_REJECTED, PULL_UNAVAILABLE, REPLY_OVERSIZED, STALE,
     WRONG_PROFILE,
 };
 use fleet_cli::profile_sync::{
@@ -26,13 +29,13 @@ use fleet_cli::profile_sync::{
 use fleet_cli::{Cli, CliError, run};
 use fleet_core::Profile;
 use fleet_core::profile::pull::MAX_PROFILE_JSON_BYTES;
-use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::{
     CreateProfileRequest, GetProfileRequest, ListInlineContentReply, ListInlineContentRequest,
     ListProfilesReply, ListProfilesRequest, Profile as WireProfile, ProfileSummary, ProfileVersion,
     ShareProfileRequest, UnshareProfileRequest,
 };
+use fleet_proto::{MAX_PROFILE_MESSAGE_BYTES, PULL_PAGE};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Request, Response, Status};
@@ -99,6 +102,7 @@ enum List {
     Off,
     Pages(Vec<Vec<&'static str>>),
     Count(usize),
+    Wide(usize),
     Repeat,
 }
 
@@ -261,7 +265,8 @@ impl FleetProfiles for Fake {
                 .map(|page| page.iter().map(|n| (*n).to_owned()).collect())
                 .unwrap_or_default(),
             List::Count(count) if index < *count => vec![format!("p{index:05}")],
-            List::Off | List::Count(_) => Vec::new(),
+            List::Wide(width) if index == 0 => (0..*width).map(|i| format!("w{i:05}")).collect(),
+            List::Off | List::Count(_) | List::Wide(_) => Vec::new(),
             List::Repeat => vec!["alpha".to_owned()],
         };
         Ok(Response::new(ListProfilesReply {
@@ -1237,6 +1242,133 @@ async fn pull_all_control_a_list_one_page_under_the_cap_is_pulled() {
     assert_eq!(fake.gets().len(), MAX_PULL_PAGES - 1);
 }
 
+fn ref_hash(home: &Home, name: &str) -> Option<String> {
+    let refs = std::fs::read(home.store_path().join("refs.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_slice(&refs).unwrap_or_default();
+    value
+        .get(name)
+        .and_then(|entry| entry.get("hash"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn ref_origin(home: &Home, name: &str) -> String {
+    let refs = std::fs::read(home.store_path().join("refs.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_slice(&refs).unwrap_or_default();
+    value
+        .get(name)
+        .and_then(|entry| entry.get("origin"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
+async fn served_origin(addr: SocketAddr) -> String {
+    let scratch = Home::new();
+    let (result, out) = scratch.cli(addr, &["pull", "--all"]).await;
+    assert!(result.is_ok(), "{out}");
+    ref_origin(&scratch, "alpha")
+}
+
+fn alpha_at(version: u32, json: &str) -> Fake {
+    let served = Served {
+        version,
+        ..Served::named("alpha", json)
+    };
+    Fake::listing(
+        Get::ByName(vec![served]),
+        List::Pages(vec![vec!["alpha"], vec![], vec!["alpha"]]),
+    )
+}
+
+#[tokio::test]
+async fn pull_all_refreshes_a_pulled_ref_to_the_newer_server_version() {
+    let home = Home::new();
+    let fake = alpha_at(2, BETA);
+    let new = Served::of(BETA).hash;
+    let addr = serve(fake.clone()).await;
+    let origin = served_origin(addr).await;
+    assert!(origin.ends_with(" name=alpha version=2"), "{origin}");
+    let old = home.put_as(
+        "alpha",
+        ALPHA,
+        &origin.replace(" version=2", " version=1"),
+        "pull",
+    );
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert!(result.is_ok(), "{out}");
+    assert_ne!(old, new);
+    assert_eq!(ref_hash(&home, "alpha"), Some(new));
+    assert!(out.contains("version: 2\n"), "{out}");
+    assert!(out.contains("stored: yes\n"), "{out}");
+}
+
+#[tokio::test]
+async fn pull_all_control_an_unchanged_pulled_ref_stores_nothing_new() {
+    let home = Home::new();
+    let fake = Fake::listing(
+        Get::ByName(vec![Served::named("alpha", ALPHA)]),
+        List::Pages(vec![vec!["alpha"], vec![], vec!["alpha"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (first, _) = home.cli(addr, &["pull", "--all"]).await;
+    first.unwrap();
+    let before = store_state(&home);
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    result.unwrap();
+    assert!(out.contains("stored: no\n"), "{out}");
+    assert_eq!(store_state(&home), before);
+}
+
+#[tokio::test]
+async fn pull_all_skips_a_local_ref_and_reports_it() {
+    let home = Home::new();
+    let local = home.put("alpha", ALPHA, "local");
+    let batch = home.put_as("beta", ALPHA, "s", "batch=b1 job=j1");
+    let fake = Fake::listing(
+        Get::ByName(vec![
+            Served::named("alpha", BETA),
+            Served::named("beta", BETA),
+            Served::named("gamma", BETA),
+        ]),
+        List::Pages(vec![vec!["alpha", "beta", "gamma"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert!(result.is_ok(), "{out}");
+    assert!(out.contains("skipped alpha: local\n"), "{out}");
+    assert!(out.contains("skipped beta: batch\n"), "{out}");
+    assert_eq!(ref_hash(&home, "alpha"), Some(local));
+    assert_eq!(ref_hash(&home, "beta"), Some(batch));
+    let gets: Vec<String> = fake.gets().into_iter().map(|g| g.name).collect();
+    assert_eq!(gets, ["gamma"]);
+    assert_eq!(ref_names(&home), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_page_longer_than_pull_page_and_stores_nothing() {
+    let home = Home::new();
+    let fake = Fake::listing(Get::Any(ALPHA), List::Wide(PULL_PAGE as usize + 1));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (5, PAGE_OVERSIZED.to_owned()));
+    assert_eq!(fake.lists().len(), 1);
+    assert_eq!(fake.gets().len(), 0);
+    assert_eq!(store_state(&home), Vec::new());
+    assert_eq!(out, "");
+}
+
+#[tokio::test]
+async fn pull_all_control_a_page_of_exactly_pull_page_is_pulled() {
+    let home = Home::new();
+    let fake = Fake::listing(Get::Any(ALPHA), List::Wide(PULL_PAGE as usize));
+    let addr = serve(fake.clone()).await;
+    let (result, _) = home.cli(addr, &["pull", "--all", "--dry-run"]).await;
+    result.unwrap();
+    assert_eq!(fake.lists().len(), 2);
+    assert_eq!(fake.gets().len(), PULL_PAGE as usize);
+}
+
 #[tokio::test]
 async fn pull_all_dry_run_verifies_and_stores_nothing() {
     let home = Home::new();
@@ -1862,4 +1994,61 @@ mod from_batch {
         assert_eq!((code, message.as_str()), (5, PULL_NAME));
         assert_eq!(fake.total(), 0);
     }
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_rollback_from_v2_to_v1_and_keeps_the_ref() {
+    let home = Home::new();
+    let addr = serve(alpha_at(1, ALPHA)).await;
+    let origin = served_origin(addr).await;
+    assert!(origin.ends_with(" name=alpha version=1"), "{origin}");
+    let kept = home.put_as(
+        "alpha",
+        BETA,
+        &origin.replace(" version=1", " version=2"),
+        "pull",
+    );
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (5, PARTIAL.to_owned()));
+    assert!(out.contains(&format!("failed alpha: {STALE}\n")), "{out}");
+    assert_eq!(ref_hash(&home, "alpha"), Some(kept));
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_pulled_ref_from_another_server() {
+    let home = Home::new();
+    let addr = serve(alpha_at(2, BETA)).await;
+    let origin = served_origin(addr).await;
+    let moved = origin
+        .replace(
+            &format!("server=http://{addr} "),
+            "server=http://other.invalid ",
+        )
+        .replace(" version=2", " version=1");
+    assert_ne!(moved, origin.replace(" version=2", " version=1"));
+    let kept = home.put_as("alpha", ALPHA, &moved, "pull");
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (4, PARTIAL.to_owned()));
+    assert!(
+        out.contains(&format!("failed alpha: {NAME_TAKEN}\n")),
+        "{out}"
+    );
+    assert_eq!(ref_hash(&home, "alpha"), Some(kept));
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_pulled_ref_from_another_owner() {
+    let home = Home::new();
+    let addr = serve(alpha_at(2, BETA)).await;
+    let origin = served_origin(addr).await;
+    let other = format!("server=http://{addr} owner=mallory name=alpha version=1");
+    assert!(!origin.contains("owner=mallory "), "{origin}");
+    let kept = home.put_as("alpha", ALPHA, &other, "pull");
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (4, PARTIAL.to_owned()));
+    assert!(
+        out.contains(&format!("failed alpha: {NAME_TAKEN}\n")),
+        "{out}"
+    );
+    assert_eq!(ref_hash(&home, "alpha"), Some(kept));
 }

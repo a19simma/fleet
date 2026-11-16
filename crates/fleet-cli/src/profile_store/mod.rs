@@ -125,6 +125,76 @@ pub enum AddRef {
     NameTaken,
 }
 
+/// The outcome of [`Store::refresh_pulled_ref`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshRef {
+    /// The object was written, read back and the ref recorded or moved.
+    Refreshed,
+    /// The name already holds an identical entry; nothing was written.
+    Same,
+    /// The name holds a ref with other provenance or another server, owner or name; nothing was
+    /// written.
+    NameTaken,
+    /// The name holds a ref of the same identity at this version or a newer one; nothing was
+    /// written.
+    Stale,
+}
+
+/// The server, owner, name and version a pulled ref records as its `origin`.
+///
+/// Renders as `server=<url> owner=<owner> name=<name> version=<n>`. [`PulledOrigin::parse`]
+/// accepts only text that renders back to itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledOrigin {
+    server: String,
+    owner: String,
+    name: String,
+    version: u32,
+}
+
+impl PulledOrigin {
+    /// The origin of version `version` of `name`, owned by `owner` on `server`.
+    #[must_use]
+    pub const fn new(server: String, owner: String, name: String, version: u32) -> Self {
+        Self {
+            server,
+            owner,
+            name,
+            version,
+        }
+    }
+
+    /// Parses a rendered origin; `None` for any text that does not render back to itself.
+    #[must_use]
+    pub fn parse(origin: &str) -> Option<Self> {
+        let rest = origin.strip_prefix("server=")?;
+        let (rest, version) = rest.rsplit_once(" version=")?;
+        let (rest, name) = rest.rsplit_once(" name=")?;
+        let (server, owner) = rest.split_once(" owner=")?;
+        let parsed = Self::new(
+            server.to_owned(),
+            owner.to_owned(),
+            name.to_owned(),
+            version.parse().ok()?,
+        );
+        (parsed.to_string() == origin).then_some(parsed)
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        self.server == other.server && self.owner == other.owner && self.name == other.name
+    }
+}
+
+impl fmt::Display for PulledOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "server={} owner={} name={} version={}",
+            self.server, self.owner, self.name, self.version
+        )
+    }
+}
+
 /// One ref: the object it names and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefEntry {
@@ -475,7 +545,7 @@ impl Store {
         entry: RefEntry,
         read_back: &dyn Fn(&ProfileHash) -> Result<Profile, StoreError>,
     ) -> Result<AddRef, StoreError> {
-        let mut refs = self.read_refs()?;
+        let refs = self.read_refs()?;
         if let Some(existing) = refs.get(&name) {
             return Ok(if *existing == entry {
                 AddRef::Same
@@ -483,6 +553,65 @@ impl Store {
                 AddRef::NameTaken
             });
         }
+        self.write_ref(lock, refs, name, profile, entry, read_back)?;
+        Ok(AddRef::New)
+    }
+
+    /// Records or moves the pulled ref `name` to version `origin` of `profile`, under the held
+    /// store lock.
+    ///
+    /// An absent name, or a name whose ref has the same `provenance`, server, owner and name at
+    /// a lower version, gets the object written, read back re-hashed, then the ref. A name that
+    /// already holds this exact entry is [`RefreshRef::Same`]. Any other provenance or identity
+    /// is [`RefreshRef::NameTaken`], and the same identity at this version or a newer one is
+    /// [`RefreshRef::Stale`]: server versions only go up, so that reply is a rollback or a
+    /// replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Tampered`] when `hash` is not the hash of `profile` or the readback
+    /// does not match it, with no ref written, and any read or write error.
+    pub fn refresh_pulled_ref(
+        &self,
+        lock: &StoreLock,
+        name: RefName,
+        profile: &Profile,
+        hash: ProfileHash,
+        origin: &PulledOrigin,
+        provenance: &str,
+    ) -> Result<RefreshRef, StoreError> {
+        let entry = RefEntry {
+            hash,
+            origin: origin.to_string(),
+            provenance: provenance.to_owned(),
+        };
+        let refs = self.read_refs()?;
+        if let Some(existing) = refs.get(&name) {
+            if *existing == entry {
+                return Ok(RefreshRef::Same);
+            }
+            let stored = PulledOrigin::parse(&existing.origin)
+                .filter(|stored| existing.provenance == provenance && stored.same_identity(origin));
+            let Some(stored) = stored else {
+                return Ok(RefreshRef::NameTaken);
+            };
+            if origin.version <= stored.version {
+                return Ok(RefreshRef::Stale);
+            }
+        }
+        self.write_ref(lock, refs, name, profile, entry, &|hash| self.get(hash))?;
+        Ok(RefreshRef::Refreshed)
+    }
+
+    fn write_ref(
+        &self,
+        lock: &StoreLock,
+        mut refs: Refs,
+        name: RefName,
+        profile: &Profile,
+        entry: RefEntry,
+        read_back: &dyn Fn(&ProfileHash) -> Result<Profile, StoreError>,
+    ) -> Result<(), StoreError> {
         if profile.hash() != entry.hash {
             return Err(StoreError::Tampered);
         }
@@ -491,8 +620,7 @@ impl Store {
             return Err(StoreError::Tampered);
         }
         refs.insert(name, entry);
-        self.write_refs(lock, &refs)?;
-        Ok(AddRef::New)
+        self.write_refs(lock, &refs)
     }
 
     /// Replaces `refs.json` via a temporary file and rename.
