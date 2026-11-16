@@ -7,10 +7,11 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | Service | RPCs | Token |
 |---|---|---|
 | `FleetIngest` | `PushEvents`, `Heartbeat` | box |
-| `FleetWorker` | `ClaimJob`, `ReportJob`, `GetProfileBlob`, `GetJobTranscript`, `GetJobCredentials`, `ReportTiming`, `ReportShellLog` | box |
+| `FleetWorker` | `ClaimJob`, `ReportJob`, `GetProfileBlob`, `GetJobLayers`, `GetJobTranscript`, `GetJobCredentials`, `ReportTiming`, `ReportShellLog` | box |
 | `FleetQuery` | `ListFleet` | client |
-| `FleetJobs` | `SubmitJob`, `GetJob`, `ListJobs`, `CancelJob`, `ReadTranscript`, `ReadJobEvents`, `GetStats`, `GetJobTiming`, `StreamShellLog` | client |
-| `FleetProfiles` | `CreateProfile`, `GetProfile`, `ListProfiles`, `ShareProfile`, `UnshareProfile` | client |
+| `FleetJobs` | `SubmitJob`, `GetJob`, `ListJobs`, `CancelJob`, `ReadTranscript`, `ReadJobEvents`, `GetStats`, `GetJobTiming`, `StreamShellLog`, `GetJobPins` | client |
+| `FleetProfiles` | `CreateProfile`, `GetProfile`, `ListProfiles`, `ShareProfile`, `UnshareProfile`, `ListInlineContent` (admin user API token only, ADR-0078) | client |
+| `FleetLayers` | `GetPlatformLayer`, `ListPlatformLayerVersions`, `SetPlatformLayer` (admin only), `GetBoxLayer`, `SetBoxLayer` (ADR-0080, ADR-0081) | client scope, per-user API token only |
 | `FleetRepos` | `AddRepo`, `ListRepos`, `RemoveRepo` (ADR-0059): verify before insert, per-User rows, at most 100 repositories per User, 10 checks per User per 60 s, 8 concurrent checks | client scope, interactive user only |
 | `FleetHosts` | `AddHost`, `ListHosts`, `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate`, `ListHostRequests` (ADR-0068): vet, identify and insert in one transaction, at most 20 hosts per User and 500 in total, the per-User check limiter, one `host_audit` row per add and remove. `RemoveHost`, `ApproveHostPrivate`, `RevokeHostPrivate` and `ListHostRequests` are admin only, and `RemoveHost` refuses a host with credentials or repositories. `GetJobCredentials` (`FleetWorker`) reads the Job repository host from `git_hosts` live under `FOR SHARE`; a Job on a host with no row, a `github` row off `github.com`, a Forgejo host without `allow_private` whose registered repository has the epoch `verified_at` that a revoke writes, or a repository that does not parse, is refused with `PRECONDITION_HOST_NO_CREDENTIAL` before any credential is opened or App token minted. The reply holds one `hosts` entry: `github.com` repeats the forge credential, a Forgejo host carries only its `forgejo_pat` | client scope, any user adds and lists |
 | `FleetJudge`, `FleetBatches`, `FleetCredentials` | see `crates/fleet-proto/proto/fleet/v1/fleet.proto` | client |

@@ -1,6 +1,6 @@
 # Users and auth
 
-Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056 and ADR-0069. Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
+Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069, ADR-0078, ADR-0080 and ADR-0081. Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
 
 Credentials and the web UI make Fleet multi-user. The shared client token cannot say whose a Job or a credential is. This ADR adds users, browser login, per-user API tokens and Job ownership.
 
@@ -92,3 +92,18 @@ A User issues per-Box tokens, and `reset-passkeys` revokes them with the User's 
 `FleetBoxTokens` joins the Client scope and stays out of the Box scope. `IssueBoxToken`, `ListBoxTokens` and `RevokeBoxToken` accept only a per-user API token: the auth layer refuses the static Client token with a fixed reason. All three are owner scoped, and a foreign or unknown token id gives the same `NOT_FOUND`.
 
 A per-Box token reaches only the Box scope. Every Box-scope RPC refuses a request that names a Box other than the bound one with `PERMISSION_DENIED`. `ClaimJob` claims only the token user's jobs, and `GetJobCredentials` and `GetJobEnvironment` release only for a job that user owns.
+
+## Amendment (ADR-0078, ADR-0080, ADR-0081)
+
+The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
+
+| Service | RPC | Scope | Caller rule |
+|---|---|---|---|
+| `FleetLayers` | `GetPlatformLayer` | Client | Per-user API token; every signed-in User reads it. The static Client token is refused. |
+| `FleetLayers` | `ListPlatformLayerVersions` | Client | Per-user API token; every signed-in User reads it. The static Client token is refused. |
+| `FleetLayers` | `SetPlatformLayer` | Client | Admin user API token only. |
+| `FleetLayers` | `GetBoxLayer` | Client | Per-user API token of the User holding an active per-Box token for that Box name; any other caller gets `NOT_FOUND`. |
+| `FleetLayers` | `SetBoxLayer` | Client | Same rule as `GetBoxLayer`. A per-Box token never writes a layer. |
+| `FleetJobs` | `GetJobPins` | Client | Per-user API token. The Job owner or an admin reads the pins; any other caller, an unknown Job and an invalid id get `NOT_FOUND` with one fixed message. |
+| `FleetProfiles` | `ListInlineContent` | Client | Admin user API token only (ADR-0078). |
+| `FleetWorker` | `GetJobLayers` | Box | Box token or per-Box token. A per-Box token naming another Box gets `PERMISSION_DENIED`; no running Job for the lease and Box gives `NOT_FOUND`. |

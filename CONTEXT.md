@@ -22,7 +22,7 @@ One of `repeat_action_observation`, `repeat_error`, `alternating` and `monologue
 _Avoid_: loop detector, watchdog
 
 **Profile**:
-A named, versioned, immutable config that overlays a **Bundle** for one Job: `claude_md`, context files, prompt template, skills, allow and deny rules, model, caps and settings. It holds no MCP, hooks or secrets (ADR-0034). It can also carry a **Selection** of **Catalog items** to switch off (ADR-0053, Proposed and partly built).
+A named, versioned, immutable config that overlays a **Bundle** for one Job: `claude_md`, context files, prompt template, skills, allow and deny rules, model, caps and settings. It holds no MCP, hooks or secrets (ADR-0034). It also carries inline `subagents` (ADR-0078). A **Selection** of **Catalog items** was part of a Profile until ADR-0078 removed the Catalog; save refuses a non-empty one.
 _Avoid_: preset, template
 
 **Profile identity**:
@@ -38,7 +38,7 @@ One numbered entry of a **Profile** (by **Profile identity**), pointing at one *
 _Avoid_: revision
 
 **Profile hash**:
-The `sha256("fleet-profile-v1\0" + canonical JSON)` content hash of a **Profile**, recorded on each Job. A Profile with a **Selection** or an authored prompt hashes under the `fleet-profile-v3\0` prefix (ADR-0053, Proposed and partly built).
+The `sha256("fleet-profile-v1\0" + canonical JSON)` content hash of a **Profile**, recorded on each Job. A Profile with an authored prompt hashes under the `fleet-profile-v3\0` prefix (ADR-0053), as stored Profiles with a **Selection** did. A Profile with `subagents` or the Platform layer off hashes under `fleet-profile-v4\0` (ADR-0078, ADR-0080).
 _Avoid_: etag
 
 **Batch**:
@@ -301,7 +301,7 @@ The `private` or `shared` setting of a **Profile**. A new Profile is `private`, 
 _Avoid_: access level, sharing mode
 
 **Capability**:
-A grant an **Admin** gives a **User**. `profile:tools` is needed to save or submit a **Profile** that lists `tools` or selects a `tool` **Catalog item**. `forge:github_app` gates the `github_app` credential kind (ADR-0058). `env:scripts` is needed to save an **Environment** script (ADR-0067). A request under the **Client token** acts as the **Bootstrap user**, which holds the Capability only if an Admin grants it (ADR-0054).
+A grant an **Admin** gives a **User**. `profile:tools` is needed to save or submit a **Profile** that lists `tools`. `forge:github_app` gates the `github_app` credential kind (ADR-0058). `env:scripts` is needed to save an **Environment** script (ADR-0067). A request under the **Client token** acts as the **Bootstrap user**, which holds the Capability only if an Admin grants it (ADR-0054).
 _Avoid_: role, permission
 
 **Model allowlist**:

@@ -38,7 +38,7 @@ The Selection is an opt-out list: every enabled Catalog item reaches every Profi
 - `fleet-server admin catalog-convert --dry-run` reports what conversion would write, skip and drop, and writes nothing.
 - A converted Profile that fails the strict path guard, or whose copied item clashes with an existing inline name, is skipped and reported. It is never half-written: the Profile keeps its old latest version.
 
-A Job submitted after the conversion from a skipped Profile runs without the Catalog items. The conversion report names each skipped Profile and the reason it was skipped.
+A Job submitted after the conversion from a skipped Profile runs without the Catalog items. The conversion report names each skipped Profile and the reason it was skipped. Inferred, not part of the design: the startup conversion logs counts only, the names come from `fleet-server admin catalog-convert --dry-run`, and nothing tells the Profile owner or a submitter at submit.
 
 ### Jobs and the legacy snapshot
 
@@ -46,7 +46,7 @@ The submit snapshot (ADR-0053) is deleted. A Job queued before conversion keeps 
 
 ### Removal
 
-The Catalog RPCs, the Catalog web pages, the `fleet profile item` CLI and the submit snapshot are deleted. `fleet profile prompt` stays. `fleet_core::catalog::resolve` and the inline-versus-Catalog precedence rule go with them, as does the Catalog part of a `ResolveProfile` read.
+The Catalog RPCs, the Catalog web pages, the `fleet profile item` CLI and the submit snapshot are deleted. `fleet profile prompt` stays. The inline-versus-Catalog precedence rule goes with them, as does the Catalog part of a `ResolveProfile` read. `fleet_core::catalog::resolve` stays while a stored Job carries a legacy snapshot: fleetd calls it to queue the Kimi dropped-subagent notes (`crates/fleetd/src/agent/notes.rs`).
 
 Migrations are numbered up front:
 

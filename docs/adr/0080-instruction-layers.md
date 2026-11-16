@@ -50,7 +50,7 @@ Architect recommendation, taken under the 2026-11-15 decision: Batch Jobs (ADR-0
 
 ### Other runners
 
-Architect recommendation, taken under the 2026-11-15 decision: fleetd writes `AGENTS.md` for runners other than claude from the same Composed instructions.
+Architect recommendation, taken under the 2026-11-15 decision: fleetd writes `AGENTS.md` for runners other than claude from the same Composed instructions. Built: fleetd writes it into the per-job `CODEX_HOME` and `KIMI_CODE_HOME` (`crates/fleetd/src/agent/codex.rs`, `crates/fleetd/src/agent/kimi.rs`).
 
 ### Laptop
 
