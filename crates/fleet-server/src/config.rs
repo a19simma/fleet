@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use fleet_core::credential::{BotIdentity, BotIdentityError};
 use fleet_core::model_allowlist::ModelAllowlist;
-use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES};
+use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES, UpdateHost};
 
 use crate::cred::app_jwt::{AppKey, AppKeyError};
 use crate::cred::app_policy::{AppPolicy, PolicyError as AppPolicyError};
@@ -417,10 +417,12 @@ fn parse_api_base(api: &str, host: &str, forge: Forge) -> Result<String, RepoHos
     Ok(format!("https://{authority}{prefix}"))
 }
 
-/// Longest GitHub owner login, in bytes.
-pub const MAX_UPDATE_OWNER_LEN: usize = 39;
+/// Longest Forgejo owner name, in bytes: the `MaxSize(40)` binding of the user form
+/// ([`services/forms/user_form.go`](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/services/forms/user_form.go)).
+pub const MAX_UPDATE_OWNER_LEN: usize = 40;
 
-/// Longest GitHub repository name, in bytes.
+/// Longest Forgejo repository name, in bytes: the `MaxSize(100)` binding of the repository form
+/// ([`services/forms/repo_form.go`](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/services/forms/repo_form.go)).
 pub const MAX_UPDATE_REPO_LEN: usize = 100;
 
 /// Default pause between release feed polls, in seconds.
@@ -433,6 +435,7 @@ pub const MIN_UPDATE_POLL_SECS: u64 = 60;
 pub const MAX_UPDATE_POLL_SECS: u64 = 86_400;
 
 const UPDATE_REPO_VAR: &str = "FLEET_UPDATE_REPO";
+const UPDATE_HOST_VAR: &str = "FLEET_UPDATE_HOST";
 const UPDATE_MANIFEST_VAR: &str = "FLEET_UPDATE_MANIFEST";
 const UPDATE_POLL_VAR: &str = "FLEET_UPDATE_POLL_SECS";
 
@@ -443,11 +446,12 @@ pub enum UpdateRepoError {
     /// The value has no slash or more than one. `/r` returns [`Self::Owner`] and `o/` returns
     /// [`Self::Repo`].
     Shape,
-    /// The owner is empty, over [`MAX_UPDATE_OWNER_LEN`] bytes or holds a byte outside
-    /// `[A-Za-z0-9-]`.
+    /// The owner is empty, over [`MAX_UPDATE_OWNER_LEN`] bytes, does not start with a letter or
+    /// digit, holds a byte outside `[A-Za-z0-9._-]`, holds two of `.`, `_` and `-` in a row, or
+    /// ends with one of them.
     Owner,
-    /// The repository is empty, over [`MAX_UPDATE_REPO_LEN`] bytes, `.` or `..`, or holds a byte
-    /// outside `[A-Za-z0-9._-]`.
+    /// The repository is empty, over [`MAX_UPDATE_REPO_LEN`] bytes, `.`, `..` or `-`, or holds
+    /// a byte outside `[A-Za-z0-9._-]`.
     Repo,
 }
 
@@ -457,13 +461,18 @@ impl fmt::Display for UpdateRepoError {
             Self::Shape => f.write_str("must be owner/repo with exactly one slash"),
             Self::Owner => write!(
                 f,
-                "owner must be 1 to {MAX_UPDATE_OWNER_LEN} bytes of letters, digits and `-`"
+                concat!(
+                    "owner must be 1 to {} bytes of letters, digits, `.`, `_` and `-`, ",
+                    "start with a letter or digit, and hold no two of `.`, `_` and `-` in a ",
+                    "row or at the end"
+                ),
+                MAX_UPDATE_OWNER_LEN
             ),
             Self::Repo => write!(
                 f,
                 concat!(
                     "repository must be 1 to {} bytes of letters, digits, ",
-                    "`.`, `_` and `-`, and not `.` or `..`"
+                    "`.`, `_` and `-`, and not `.`, `..` or `-`"
                 ),
                 MAX_UPDATE_REPO_LEN
             ),
@@ -473,8 +482,9 @@ impl fmt::Display for UpdateRepoError {
 
 impl std::error::Error for UpdateRepoError {}
 
-/// The repository whose latest release carries the update manifest, parsed from
-/// `FLEET_UPDATE_REPO` (ADR-0060). The fields are private so every value passed the grammar.
+/// The Forgejo releases repository whose latest release carries the update manifest, parsed
+/// from `FLEET_UPDATE_REPO` (ADR-0060, ADR-0082). The fields are private so every value passed
+/// the grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateRepo {
     owner: String,
@@ -482,9 +492,17 @@ pub struct UpdateRepo {
 }
 
 impl UpdateRepo {
-    /// Parses `owner/repo` strictly. The owner is 1 to [`MAX_UPDATE_OWNER_LEN`] bytes of
-    /// `[A-Za-z0-9-]`. The repository is 1 to [`MAX_UPDATE_REPO_LEN`] bytes of `[A-Za-z0-9._-]`
-    /// and not `.` or `..`. Case is kept. There is no trimming.
+    /// Parses `owner/repo` strictly with the Forgejo name rules. The owner follows
+    /// `validUsernamePatternWithDots` and `invalidUsernamePattern` in
+    /// [`modules/validation/helpers.go`](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/modules/validation/helpers.go):
+    /// 1 to [`MAX_UPDATE_OWNER_LEN`] bytes matching `^[\da-zA-Z][-.\w]*$`, with no match of
+    /// `[-._]{2,}|[-._]$`. The repository follows `AlphaDashDotPattern` in
+    /// [`models/db/name.go`](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/models/db/name.go)
+    /// and `reservedRepoNames` in
+    /// [`models/repo/repo.go`](https://codeberg.org/forgejo/forgejo/src/branch/forgejo/models/repo/repo.go):
+    /// 1 to [`MAX_UPDATE_REPO_LEN`] bytes of `[A-Za-z0-9._-]`, and not `.`, `..` or `-`. Forgejo's
+    /// reserved owner names are not checked: such an owner cannot exist, so its feed only fails
+    /// to fetch. Case is kept. There is no trimming.
     ///
     /// # Errors
     ///
@@ -494,16 +512,11 @@ impl UpdateRepo {
         let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
             return Err(UpdateRepoError::Shape);
         };
-        let owner_ok = (1..=MAX_UPDATE_OWNER_LEN).contains(&owner.len())
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        if !owner_ok {
+        if !owner_ok(owner) {
             return Err(UpdateRepoError::Owner);
         }
         let repo_ok = (1..=MAX_UPDATE_REPO_LEN).contains(&repo.len())
-            && repo != "."
-            && repo != ".."
+            && !matches!(repo, "." | ".." | "-")
             && repo
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
@@ -530,6 +543,96 @@ impl UpdateRepo {
 impl fmt::Display for UpdateRepo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.owner, self.repo)
+    }
+}
+
+/// The release feed from `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO`, both or neither, and
+/// refused when `manifest_set` says `FLEET_UPDATE_MANIFEST` is set too.
+fn update_source(
+    lookup: &impl Fn(&str) -> Option<String>,
+    manifest_set: bool,
+) -> Result<Option<UpdateSource>, ConfigError> {
+    let update_repo = lookup(UPDATE_REPO_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|raw| {
+            UpdateRepo::parse(&raw).map_err(|err| ConfigError::Invalid {
+                var: UPDATE_REPO_VAR,
+                reason: err.to_string(),
+            })
+        })
+        .transpose()?;
+    let update_host = lookup(UPDATE_HOST_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|raw| {
+            UpdateHost::parse(&raw).map_err(|err| ConfigError::Invalid {
+                var: UPDATE_HOST_VAR,
+                reason: err.to_string(),
+            })
+        })
+        .transpose()?;
+    let source = match (update_host, update_repo) {
+        (Some(host), Some(repo)) => Some(UpdateSource::new(host, repo)),
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ConfigError::Invalid {
+                var: UPDATE_REPO_VAR,
+                reason: format!("required when {UPDATE_HOST_VAR} is set"),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::Invalid {
+                var: UPDATE_HOST_VAR,
+                reason: format!("required when {UPDATE_REPO_VAR} is set"),
+            });
+        }
+    };
+    if source.is_some() && manifest_set {
+        return Err(ConfigError::Invalid {
+            var: UPDATE_REPO_VAR,
+            reason: format!("must not be set together with {UPDATE_MANIFEST_VAR}"),
+        });
+    }
+    Ok(source)
+}
+
+fn owner_ok(owner: &str) -> bool {
+    let separator = |b: u8| matches!(b, b'.' | b'_' | b'-');
+    let bytes = owner.as_bytes();
+    (1..=MAX_UPDATE_OWNER_LEN).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(|b| !separator(*b))
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || separator(*b))
+        && !bytes
+            .windows(2)
+            .any(|pair| pair.iter().all(|b| separator(*b)))
+}
+
+/// The release feed source of ADR-0082.
+///
+/// It holds the Forgejo host from `FLEET_UPDATE_HOST` and the releases repository from
+/// `FLEET_UPDATE_REPO`. Both are validated, and the pair exists only when both variables are set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSource {
+    host: UpdateHost,
+    repo: UpdateRepo,
+}
+
+impl UpdateSource {
+    /// The pair of an already validated host and repository.
+    pub const fn new(host: UpdateHost, repo: UpdateRepo) -> Self {
+        Self { host, repo }
+    }
+
+    /// The Forgejo host: the first-hop host and the only redirect host.
+    pub const fn host(&self) -> &UpdateHost {
+        &self.host
+    }
+
+    /// The releases repository.
+    pub const fn repo(&self) -> &UpdateRepo {
+        &self.repo
     }
 }
 
@@ -562,9 +665,10 @@ pub struct Config {
     /// Path of the signed update manifest, from `FLEET_UPDATE_MANIFEST`. The signature is the
     /// file of the same name with `.minisig` appended. `None` when unset or empty.
     pub update_manifest: Option<PathBuf>,
-    /// Repository whose latest release carries the manifest, from `FLEET_UPDATE_REPO`. `None`
-    /// when unset or empty. Setting it together with `FLEET_UPDATE_MANIFEST` refuses start.
-    pub update_repo: Option<UpdateRepo>,
+    /// The release feed, from `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO`. `None` when both are
+    /// unset or empty. One without the other refuses start, and so does setting the pair together
+    /// with `FLEET_UPDATE_MANIFEST`.
+    pub update_source: Option<UpdateSource>,
     /// Pause between release feed polls, from `FLEET_UPDATE_POLL_SECS`: [`MIN_UPDATE_POLL_SECS`]
     /// to [`MAX_UPDATE_POLL_SECS`], default [`DEFAULT_UPDATE_POLL_SECS`].
     pub update_poll: Duration,
@@ -939,7 +1043,8 @@ impl Config {
     /// `FLEET_MASTER_KEY_FILE`. A set `FLEET_REPO_HOSTS` that fails [`RepoHosts::parse`] is
     /// [`ConfigError::Invalid`] for that variable. The App key file and the master key file are
     /// made absolute against the working directory here. `FLEET_UPDATE_REPO` must pass
-    /// [`UpdateRepo::parse`], must not be set with `FLEET_UPDATE_MANIFEST`, and
+    /// [`UpdateRepo::parse`] and `FLEET_UPDATE_HOST` must pass [`UpdateHost::parse`]; the two are
+    /// set together or not at all, must not be set with `FLEET_UPDATE_MANIFEST`, and
     /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|var| std::env::var(var).ok())
@@ -984,21 +1089,7 @@ impl Config {
         let update_manifest = lookup(UPDATE_MANIFEST_VAR)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let update_repo = lookup(UPDATE_REPO_VAR)
-            .filter(|v| !v.is_empty())
-            .map(|raw| {
-                UpdateRepo::parse(&raw).map_err(|err| ConfigError::Invalid {
-                    var: UPDATE_REPO_VAR,
-                    reason: err.to_string(),
-                })
-            })
-            .transpose()?;
-        if update_repo.is_some() && update_manifest.is_some() {
-            return Err(ConfigError::Invalid {
-                var: UPDATE_REPO_VAR,
-                reason: format!("must not be set together with {UPDATE_MANIFEST_VAR}"),
-            });
-        }
+        let update_source = update_source(&lookup, update_manifest.is_some())?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1018,7 +1109,7 @@ impl Config {
             repo_hosts: repo_hosts(&lookup)?,
             master_key_file,
             update_manifest,
-            update_repo,
+            update_source,
             update_poll,
             web_origin: lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty()),
             web_rp_id: lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty()),
@@ -1221,7 +1312,10 @@ mod tests {
             "a/x..",
             "a/...",
             "A/B",
-            "-/-",
+            "o.x/r",
+            "o_x/r",
+            "a1.b-c_d/r",
+            "9/r",
         ] {
             let parsed = UpdateRepo::parse(raw).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
             assert_eq!(parsed.to_string(), raw);
@@ -1273,7 +1367,28 @@ mod tests {
                 UpdateRepoError::Shape,
             ),
             ("dot owner", "./r".into(), UpdateRepoError::Owner),
-            ("underscore owner", "o_x/r".into(), UpdateRepoError::Owner),
+            ("leading dot owner", ".a/r".into(), UpdateRepoError::Owner),
+            ("trailing dot owner", "a./r".into(), UpdateRepoError::Owner),
+            (
+                "dotdot inside owner",
+                "a..b/r".into(),
+                UpdateRepoError::Owner,
+            ),
+            (
+                "mixed separators owner",
+                "a._b/r".into(),
+                UpdateRepoError::Owner,
+            ),
+            ("leading dash owner", "-o/r".into(), UpdateRepoError::Owner),
+            (
+                "trailing underscore owner",
+                "o_/r".into(),
+                UpdateRepoError::Owner,
+            ),
+            ("percent 2f owner", "a%2fb/r".into(), UpdateRepoError::Owner),
+            ("percent 2f repo", "o/a%2fb".into(), UpdateRepoError::Repo),
+            ("nul owner", "o\0/r".into(), UpdateRepoError::Owner),
+            ("dash repo", "o/-".into(), UpdateRepoError::Repo),
             ("dot repo", "o/.".into(), UpdateRepoError::Repo),
             ("dotdot repo", "o/..".into(), UpdateRepoError::Repo),
             ("dotdot owner", "../r".into(), UpdateRepoError::Owner),
@@ -1316,29 +1431,118 @@ mod tests {
             UpdateRepo::parse(&repo(MAX_UPDATE_REPO_LEN + 1)),
             Err(UpdateRepoError::Repo)
         );
-        assert_eq!(MAX_UPDATE_OWNER_LEN, 39);
+        assert_eq!(MAX_UPDATE_OWNER_LEN, 40);
         assert_eq!(MAX_UPDATE_REPO_LEN, 100);
     }
 
+    const HOST: (&str, &str) = ("FLEET_UPDATE_HOST", "forge.example");
+
+    fn invalid_var(got: Result<Config, ConfigError>) -> (&'static str, String) {
+        match got {
+            Err(ConfigError::Invalid { var, reason }) => (var, reason),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
     #[test]
-    fn update_repo_is_read_from_the_environment() {
-        assert_eq!(with_update(&[]).unwrap().update_repo, None);
-        assert_eq!(
-            with_update(&[("FLEET_UPDATE_REPO", "")])
-                .unwrap()
-                .update_repo,
-            None
+    fn update_source_with_host_and_repo_set() {
+        let set = with_update(&[HOST, ("FLEET_UPDATE_REPO", "Acme/fleet")]).unwrap();
+        let source = set.update_source.unwrap();
+        assert_eq!(source.host().as_str(), "forge.example");
+        assert_eq!(source.repo(), &UpdateRepo::parse("Acme/fleet").unwrap());
+    }
+
+    #[test]
+    fn update_source_with_neither_set_is_none() {
+        assert_eq!(with_update(&[]).unwrap().update_source, None);
+        let empty = with_update(&[("FLEET_UPDATE_HOST", ""), ("FLEET_UPDATE_REPO", "")]);
+        assert_eq!(empty.unwrap().update_source, None);
+    }
+
+    #[test]
+    fn update_source_with_the_host_missing_refuses_start() {
+        let (var, reason) = invalid_var(with_update(&[("FLEET_UPDATE_REPO", "acme/fleet")]));
+        assert_eq!(var, "FLEET_UPDATE_HOST");
+        assert_eq!(reason, "required when FLEET_UPDATE_REPO is set");
+    }
+
+    #[test]
+    fn update_source_with_the_repo_missing_refuses_start() {
+        let (var, reason) = invalid_var(with_update(&[HOST]));
+        assert_eq!(var, "FLEET_UPDATE_REPO");
+        assert_eq!(reason, "required when FLEET_UPDATE_HOST is set");
+    }
+
+    fn host_refused(raw: &str) {
+        let got = with_update(&[
+            ("FLEET_UPDATE_HOST", raw),
+            ("FLEET_UPDATE_REPO", "acme/fleet"),
+        ]);
+        let err = got.as_ref().map(|_| ()).unwrap_err().to_string();
+        let (var, reason) = invalid_var(got);
+        assert_eq!(var, "FLEET_UPDATE_HOST", "{raw:?}");
+        assert_eq!(reason, fleet_proto::UPDATE_HOST_INVALID, "{raw:?}");
+        assert!(!err.contains(raw), "{raw:?} echoed");
+    }
+
+    macro_rules! host_refusals {
+        ($($name:ident => $raw:expr;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    host_refused(&$raw);
+                }
+            )*
+        };
+    }
+
+    host_refusals! {
+        update_host_ipv4_literal_refuses_start => "192.0.2.1";
+        update_host_ipv6_literal_refuses_start => "[2001:db8::1]";
+        update_host_trailing_dot_refuses_start => "forge.example.";
+        update_host_userinfo_refuses_start => "user@forge.example";
+        update_host_port_refuses_start => "forge.example:443";
+        update_host_uppercase_refuses_start => "Forge.example";
+        update_host_idn_refuses_start => "f\u{f6}rge.example";
+        update_host_cr_refuses_start => "forge.example\r";
+        update_host_lf_refuses_start => "forge.example\n";
+        update_host_nel_refuses_start => "forge.example\u{85}";
+        update_host_u2028_refuses_start => "forge.example\u{2028}";
+        update_host_whitespace_refuses_start => "forge .example";
+        update_host_empty_label_refuses_start => "forge..example";
+        update_host_over_long_name_refuses_start =>
+            format!("{}.{}.{}.{}", "a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62));
+        update_host_over_long_label_refuses_start => format!("{}.example", "a".repeat(64));
+    }
+
+    #[test]
+    fn update_host_empty_string_is_unset() {
+        let (var, _) = invalid_var(with_update(&[
+            ("FLEET_UPDATE_HOST", ""),
+            ("FLEET_UPDATE_REPO", "acme/fleet"),
+        ]));
+        assert_eq!(var, "FLEET_UPDATE_HOST");
+    }
+
+    #[test]
+    fn update_host_at_the_name_and_label_caps_is_accepted() {
+        let name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "a".repeat(63),
+            "a".repeat(63),
+            "a".repeat(61)
         );
-        let set = with_update(&[("FLEET_UPDATE_REPO", "Acme/fleet")]).unwrap();
-        assert_eq!(
-            set.update_repo,
-            Some(UpdateRepo::parse("Acme/fleet").unwrap())
-        );
+        assert_eq!(name.len(), fleet_proto::MAX_UPDATE_HOST_BYTES);
+        let got = with_update(&[("FLEET_UPDATE_HOST", &name), ("FLEET_UPDATE_REPO", "o/r")]);
+        assert!(got.unwrap().update_source.is_some());
     }
 
     #[test]
     fn update_repo_with_update_manifest_refuses_start() {
         let err = with_update(&[
+            HOST,
             ("FLEET_UPDATE_REPO", "acme/fleet"),
             ("FLEET_UPDATE_MANIFEST", "/etc/fleet/manifest.json"),
         ])
@@ -1359,6 +1563,7 @@ mod tests {
         );
         assert!(
             with_update(&[
+                HOST,
                 ("FLEET_UPDATE_REPO", "acme/fleet"),
                 ("FLEET_UPDATE_MANIFEST", ""),
             ])

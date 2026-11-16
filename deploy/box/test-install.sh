@@ -82,7 +82,10 @@ done
 chmod +x "$stubs"/*
 
 run_install() {
-  FIXTURE="$fixture" CALLS="$2" PATH="$stubs:$PATH" sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --claude-version 2.1.289 --root "$1" >"$1.log" 2>&1
+  run_root=$1
+  run_calls=$2
+  shift 2
+  FIXTURE="$fixture" CALLS="$run_calls" PATH="$stubs:$PATH" sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --claude-version 2.1.289 --root "$run_root" "$@" >"$run_root.log" 2>&1
 }
 
 root="$scratch/with-secrets"
@@ -204,6 +207,70 @@ claude_bin = "/usr/local/bin/claude-real"
 agent_env_passthrough = ["DISABLE_UPDATES"]
 [mise]
 agent_env_passthrough = ["kept"]'
+
+update_host_case() {
+  name=$1
+  input=$2
+  want=$3
+  shift 3
+  root="$scratch/update-host-$name"
+  mkdir -p "$root/etc/fleetd"
+  if [ -n "$input" ]; then
+    printf '%s\n' "$input" >"$root/etc/fleetd/config.toml"
+  fi
+  : >"$scratch/update-host-$name.calls"
+  if run_install "$root" "$scratch/update-host-$name.calls" "$@" && run_install "$root" "$scratch/update-host-$name.calls" "$@" \
+    && [ "$(cat "$root/etc/fleetd/config.toml")" = "$want" ]; then
+    echo "ok: update_hosts after two runs ($name)"
+  else
+    echo "FAIL: update_hosts ($name): $(cat "$root/etc/fleetd/config.toml" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+update_host_case absent 'agent_launcher = "systemd"' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+update_host_case absent-keeps-existing 'update_hosts = ["old.example"]' 'update_hosts = ["old.example"]
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+update_host_case set-fresh '' 'agent_launcher = "systemd"
+job_group = "fleet-work"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+update_hosts = ["forge.example"]' --update-host forge.example
+
+update_host_case set-above-table 'agent_launcher = "systemd"
+[mise]
+update_hosts = ["kept"]' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+update_hosts = ["forge.example"]
+[mise]
+update_hosts = ["kept"]' --update-host forge.example
+
+update_host_case replaces-existing 'update_hosts = ["old.example", "github.com"]
+agent_launcher = "systemd"' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+update_hosts = ["forge.example"]' --update-host forge.example
+
+for bad_host in Forge.example forge.example. forge.example:443 user@forge.example 192.0.2.1 'forge example' forge..example -forge.example; do
+  root="$scratch/update-host-bad"
+  mkdir -p "$root/etc/fleetd"
+  printf 'agent_launcher = "systemd"\n' >"$root/etc/fleetd/config.toml"
+  if run_install "$root" "$scratch/update-host-bad.calls" --update-host "$bad_host"; then
+    echo "FAIL: install accepted --update-host $bad_host" >&2
+    failures=$((failures + 1))
+  elif grep -q 'update-host must be a lowercase DNS host name' "$root.log" && [ "$(cat "$root/etc/fleetd/config.toml")" = 'agent_launcher = "systemd"' ]; then
+    echo "ok: --update-host $bad_host is refused and the config left alone"
+  else
+    echo "FAIL: --update-host $bad_host gave the wrong outcome: $(cat "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+done
 
 root="$scratch/passthrough-multiline"
 mkdir -p "$root/etc/fleetd"

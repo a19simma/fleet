@@ -23,15 +23,81 @@ pub use notice::CredentialNotice;
 /// additive only, so a new server serves an old fleetd. An old fleetd sends 0.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The only host of the first hop of a release download.
-pub const UPDATE_FIRST_HOP_HOST: &str = "github.com";
+/// Longest release host name, in bytes: the RFC 1035 section 2.3.4 limit, which RFC 1123
+/// section 2.1 keeps.
+pub const MAX_UPDATE_HOST_BYTES: usize = 253;
 
-/// The asset hosts a redirect may name, besides the first-hop host [`UPDATE_FIRST_HOP_HOST`].
-/// Exact names only.
-pub const UPDATE_REDIRECT_HOSTS: [&str; 2] = [
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
+/// Longest label of a release host name, in bytes (RFC 1035 section 2.3.4).
+pub const MAX_UPDATE_HOST_LABEL_BYTES: usize = 63;
+
+/// Refusal text for a release host outside the grammar of [`UpdateHost::parse`]. It names no
+/// part of the refused value.
+pub const UPDATE_HOST_INVALID: &str = "must be a lowercase DNS host name";
+
+/// Why a release host was refused. It carries none of the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateHostError;
+
+impl std::fmt::Display for UpdateHostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UPDATE_HOST_INVALID)
+    }
+}
+
+impl std::error::Error for UpdateHostError {}
+
+/// The host that serves release downloads (ADR-0082): the server's `FLEET_UPDATE_HOST` and each
+/// entry of fleetd's `update_hosts`. The field is private, so every value passed
+/// [`UpdateHost::parse`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UpdateHost(String);
+
+impl UpdateHost {
+    /// Parses an exact host name with the RFC 1123 section 2.1 hostname grammar: labels of 1 to
+    /// [`MAX_UPDATE_HOST_LABEL_BYTES`] bytes of letters, digits and `-` that neither start nor
+    /// end with `-`, joined by `.`, at most [`MAX_UPDATE_HOST_BYTES`] bytes in all. The
+    /// highest-level label is alphabetic, as section 2.1 requires, so no IPv4 form passes.
+    /// Letters must be lowercase, so the value equals the host the URL parser yields. There is
+    /// no trimming, no trailing dot, no port and no userinfo.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpdateHostError`] for any value outside that grammar.
+    pub fn parse(raw: &str) -> Result<Self, UpdateHostError> {
+        if raw.is_empty() || raw.len() > MAX_UPDATE_HOST_BYTES {
+            return Err(UpdateHostError);
+        }
+        let labels_ok = raw.split('.').all(|label| {
+            (1..=MAX_UPDATE_HOST_LABEL_BYTES).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        let top_alphabetic = raw
+            .rsplit('.')
+            .next()
+            .is_some_and(|top| top.bytes().all(|b| b.is_ascii_lowercase()));
+        if labels_ok && top_alphabetic {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(UpdateHostError)
+        }
+    }
+
+    /// The host name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for UpdateHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Longest signed update manifest, in bytes, in `HeartbeatReply.update_manifest`. The server
 /// relays no more and fleetd reads no more.
@@ -741,5 +807,152 @@ mod cap_tests {
             pages.zip(page).map(|(a, b)| a * b),
             Some(MAX_PULL_PROFILES as u64)
         );
+    }
+}
+
+#[cfg(test)]
+mod update_host_tests {
+    use super::*;
+
+    fn refused(raw: &str) {
+        assert_eq!(UpdateHost::parse(raw), Err(UpdateHostError), "{raw:?}");
+    }
+
+    fn label(n: usize) -> String {
+        "a".repeat(n)
+    }
+
+    #[test]
+    fn update_host_accepts_rfc_1123_names() {
+        for raw in [
+            "forge.example",
+            "a.b",
+            "localhost",
+            "1forge.example",
+            "x-y.e-x.example",
+        ] {
+            assert_eq!(
+                UpdateHost::parse(raw).map(|host| host.to_string()),
+                Ok(raw.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn update_host_refuses_an_ipv4_literal() {
+        refused("192.0.2.1");
+        refused("3232235777");
+    }
+
+    #[test]
+    fn update_host_refuses_an_ipv6_literal() {
+        refused("[2001:db8::1]");
+        refused("2001:db8::1");
+    }
+
+    #[test]
+    fn update_host_refuses_a_trailing_dot() {
+        refused("forge.example.");
+    }
+
+    #[test]
+    fn update_host_refuses_userinfo() {
+        refused("user@forge.example");
+    }
+
+    #[test]
+    fn update_host_refuses_a_port() {
+        refused("forge.example:443");
+    }
+
+    #[test]
+    fn update_host_refuses_uppercase() {
+        refused("Forge.example");
+    }
+
+    #[test]
+    fn update_host_refuses_idn_and_non_ascii() {
+        refused("f\u{f6}rge.example");
+        refused("xn--frge-ira.\u{e9}xample");
+    }
+
+    #[test]
+    fn update_host_refuses_cr() {
+        refused("forge.example\r");
+    }
+
+    #[test]
+    fn update_host_refuses_lf() {
+        refused("forge.example\n");
+    }
+
+    #[test]
+    fn update_host_refuses_nel() {
+        refused("forge.example\u{85}");
+    }
+
+    #[test]
+    fn update_host_refuses_u2028() {
+        refused("forge.example\u{2028}");
+    }
+
+    #[test]
+    fn update_host_refuses_whitespace() {
+        refused(" forge.example");
+        refused("forge .example");
+        refused("forge.example\t");
+    }
+
+    #[test]
+    fn update_host_refuses_an_empty_label() {
+        refused("forge..example");
+        refused(".forge.example");
+    }
+
+    #[test]
+    fn update_host_refuses_the_empty_string() {
+        refused("");
+    }
+
+    #[test]
+    fn update_host_refuses_hyphen_edges_and_other_bytes() {
+        refused("-forge.example");
+        refused("forge-.example");
+        refused("forge_x.example");
+        refused("forge.example/x");
+        refused("forge\\x.example");
+        refused("forge.example\0");
+    }
+
+    #[test]
+    fn update_host_name_cap_holds_at_the_cap_and_one_byte_over() {
+        let at = format!("{}.{}.{}.{}", label(63), label(63), label(63), label(61));
+        assert_eq!(at.len(), MAX_UPDATE_HOST_BYTES);
+        assert!(UpdateHost::parse(&at).is_ok());
+        let over = format!("{}.{}.{}.{}", label(63), label(63), label(63), label(62));
+        assert_eq!(over.len(), MAX_UPDATE_HOST_BYTES + 1);
+        refused(&over);
+        let wide = format!(
+            "{}.{}.{}.{}\u{e9}",
+            label(63),
+            label(63),
+            label(63),
+            label(60)
+        );
+        assert!(wide.chars().count() <= MAX_UPDATE_HOST_BYTES);
+        assert!(wide.len() > MAX_UPDATE_HOST_BYTES);
+        refused(&wide);
+    }
+
+    #[test]
+    fn update_host_label_cap_holds_at_the_cap_and_one_byte_over() {
+        assert!(UpdateHost::parse(&format!("{}.example", label(63))).is_ok());
+        refused(&format!("{}.example", label(64)));
+    }
+
+    #[test]
+    fn update_host_error_names_no_input() {
+        assert_eq!(UpdateHostError.to_string(), UPDATE_HOST_INVALID);
+        assert!(!UPDATE_HOST_INVALID.contains("forge"));
     }
 }

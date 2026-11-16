@@ -2,8 +2,8 @@
 set -eu
 
 usage() {
-  echo "usage: install.sh --base-url <https://forge host> --repo <owner/repo> --tag <vX.Y.Z> --claude-version <X.Y.Z> [--root <dir>]" >&2
-  echo "       install.sh --claude-only --claude-version <X.Y.Z> [--root <dir>]" >&2
+  echo "usage: install.sh --base-url <https://forge host> --repo <owner/repo> --tag <vX.Y.Z> --claude-version <X.Y.Z> [--update-host <name>] [--root <dir>]" >&2
+  echo "       install.sh --claude-only --claude-version <X.Y.Z> [--update-host <name>] [--root <dir>]" >&2
   exit 2
 }
 
@@ -12,6 +12,7 @@ repo=""
 tag=""
 root=""
 claude_version=""
+update_host=""
 claude_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -20,6 +21,7 @@ while [ "$#" -gt 0 ]; do
     --tag) [ "$#" -ge 2 ] || usage; tag="$2"; shift 2 ;;
     --root) [ "$#" -ge 2 ] || usage; root="$2"; shift 2 ;;
     --claude-version) [ "$#" -ge 2 ] || usage; claude_version="$2"; shift 2 ;;
+    --update-host) [ "$#" -ge 2 ] || usage; update_host="$2"; [ -n "$update_host" ] || usage; shift 2 ;;
     --claude-only) claude_only=1; shift ;;
     *) usage ;;
   esac
@@ -42,6 +44,13 @@ case "$tag" in *[!A-Za-z0-9._+-]*) echo "install: bad --tag" >&2; exit 2 ;; esac
 fi
 case "$claude_version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "install: --claude-version must look like 1.2.3" >&2; exit 2 ;; esac
 case "$claude_version" in *[!0-9.]*) echo "install: bad --claude-version" >&2; exit 2 ;; esac
+if [ -n "$update_host" ]; then
+  bad_host() { echo "install: --update-host must be a lowercase DNS host name" >&2; exit 2; }
+  case "$update_host" in *[!a-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*) bad_host ;; esac
+  case "${update_host##*.}" in *[!a-z]*) bad_host ;; esac
+  [ "${#update_host}" -le 253 ] || bad_host
+  printf '%s\n' "$update_host" | awk -F. '{ for (i = 1; i <= NF; i++) if (length($i) > 63) exit 1 }' || bad_host
+fi
 
 [ "$(id -u)" -eq 0 ] || { echo "install: run as root" >&2; exit 1; }
 
@@ -122,12 +131,18 @@ ln -sfn "/opt/claude/$claude_version/claude" "$root/usr/local/bin/claude-real"
 
 claude_bin_line='claude_bin = "/usr/local/bin/claude-real"'
 passthrough_line='agent_env_passthrough = ["DISABLE_UPDATES"]'
+hosts_line=""
+[ -z "$update_host" ] || hosts_line="update_hosts = [\"$update_host\"]"
 config="$root/etc/fleetd/config.toml"
 if [ -e "$config" ]; then
-  awk -v line="$claude_bin_line" -v pass="$passthrough_line" '
-    function top() { print line; print pass; done = 1 }
+  awk -v line="$claude_bin_line" -v pass="$passthrough_line" -v hosts="$hosts_line" '
+    function top() { print line; print pass; if (hosts != "") print hosts; done = 1 }
     !done && /^[[:space:]]*\[/ { top() }
     !done && /^[[:space:]]*claude_bin[[:space:]]*=/ { next }
+    !done && hosts != "" && /^[[:space:]]*update_hosts[[:space:]]*=/ {
+      if ($0 !~ /\][[:space:]]*(#.*)?$/) { bad = 2; exit 2 }
+      next
+    }
     !done && /^[[:space:]]*agent_env_passthrough[[:space:]]*=/ {
       if ($0 !~ /\][[:space:]]*(#.*)?$/) { bad = 1; exit 1 }
       if ($0 !~ /"DISABLE_UPDATES"/) {
@@ -139,9 +154,17 @@ if [ -e "$config" ]; then
     }
     { print }
     END { if (!bad && !done) top() }
-  ' "$config" > "$work/config.toml" || { echo "install: agent_env_passthrough in config.toml must be a one-line list" >&2; exit 1; }
+  ' "$config" > "$work/config.toml" || {
+    if [ "$?" -eq 2 ]; then
+      echo "install: update_hosts in config.toml must be a one-line list" >&2
+    else
+      echo "install: agent_env_passthrough in config.toml must be a one-line list" >&2
+    fi
+    exit 1
+  }
 else
   printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n%s\n%s\n' "$claude_bin_line" "$passthrough_line" > "$work/config.toml"
+  [ -z "$hosts_line" ] || printf '%s\n' "$hosts_line" >> "$work/config.toml"
 fi
 install -m 0644 -o root -g root "$work/config.toml" "$config"
 

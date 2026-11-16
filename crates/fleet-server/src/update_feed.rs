@@ -188,7 +188,12 @@ pub trait FeedSource: Send + Sync {
     async fn fetch_pair(&self) -> Result<(Vec<u8>, Vec<u8>), ReleaseRefusal>;
 }
 
-/// The feed of one repository's latest release, fetched through [`ReleaseFetcher`].
+/// The feed of the latest release of one Forgejo releases repository (ADR-0082).
+///
+/// It fetches through [`ReleaseFetcher`] from the release host the fetcher holds. The paths are
+/// `/{owner}/{repo}/releases/download/latest/manifest.json` and the same with `.minisig`:
+/// Forgejo has no `/releases/latest/download/` route, and its download route treats the tag
+/// `latest` as the latest release when no tag of that name exists.
 pub struct ReleaseFeed {
     fetcher: ReleaseFetcher,
     repo: UpdateRepo,
@@ -216,7 +221,7 @@ impl ReleaseFeed {
 
     fn path(&self, suffix: &str) -> String {
         format!(
-            "/{}/{}/releases/latest/download/manifest.json{suffix}",
+            "/{}/{}/releases/download/latest/manifest.json{suffix}",
             self.repo.owner(),
             self.repo.repo()
         )
@@ -932,6 +937,8 @@ mod tests {
     struct Fake {
         delay: Duration,
         seen: Mutex<Vec<String>>,
+        manifest: Vec<u8>,
+        signature: Vec<u8>,
     }
 
     #[tonic::async_trait]
@@ -943,9 +950,9 @@ mod tests {
                 .push(format!("{}{}", request.host, request.path));
             sleep(self.delay).await;
             let body = if request.path.ends_with(".minisig") {
-                b"sig".to_vec()
+                self.signature.clone()
             } else {
-                manifest(3, "r")
+                self.manifest.clone()
             };
             Ok(ForgeReply {
                 status: StatusCode::OK,
@@ -956,12 +963,25 @@ mod tests {
     }
 
     fn release_feed(delay: Duration) -> (ReleaseFeed, Arc<Fake>) {
+        sized_feed(delay, manifest(3, "r"), b"sig".to_vec())
+    }
+
+    fn sized_feed(
+        delay: Duration,
+        manifest: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> (ReleaseFeed, Arc<Fake>) {
         let fake = Arc::new(Fake {
             delay,
             seen: Mutex::new(Vec::new()),
+            manifest,
+            signature,
         });
         let feed = ReleaseFeed::new(
-            ReleaseFetcher::new(fake.clone()),
+            ReleaseFetcher::new(
+                fake.clone(),
+                fleet_proto::UpdateHost::parse("forge.example").unwrap(),
+            ),
             UpdateRepo::parse("Own-er/re.po_1").unwrap(),
         );
         (feed, fake)
@@ -976,8 +996,8 @@ mod tests {
         assert_eq!(
             *fake.seen.lock().unwrap(),
             vec![
-                "github.com/Own-er/re.po_1/releases/latest/download/manifest.json".to_owned(),
-                "github.com/Own-er/re.po_1/releases/latest/download/manifest.json.minisig"
+                "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json".to_owned(),
+                "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json.minisig"
                     .to_owned(),
             ]
         );
@@ -989,5 +1009,28 @@ mod tests {
         assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::Timeout));
         let (fast, _) = release_feed(Duration::from_secs(10));
         assert!(fast.fetch_pair().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn release_feed_accepts_a_manifest_and_signature_at_the_caps() {
+        let manifest = vec![b' '; fleet_proto::MAX_MANIFEST_BYTES];
+        let signature = vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES];
+        let (feed, _) = sized_feed(Duration::ZERO, manifest.clone(), signature.clone());
+        assert_eq!(feed.fetch_pair().await, Ok((manifest, signature)));
+    }
+
+    #[tokio::test]
+    async fn release_feed_refuses_a_manifest_one_byte_over_the_cap() {
+        let manifest = vec![b' '; fleet_proto::MAX_MANIFEST_BYTES + 1];
+        let (feed, fake) = sized_feed(Duration::ZERO, manifest, b"sig".to_vec());
+        assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn release_feed_refuses_a_signature_one_byte_over_the_cap() {
+        let signature = vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES + 1];
+        let (feed, _) = sized_feed(Duration::ZERO, manifest(3, "r"), signature);
+        assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
     }
 }

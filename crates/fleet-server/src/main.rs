@@ -11,7 +11,7 @@ use axum::routing::get;
 use fleet_server::auth::BearerAuth;
 use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
-    Config, CredentialsState, Forge, RepoHosts, UpdateRepo, exposed_binds, is_loopback,
+    Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds, is_loopback,
 };
 use fleet_server::cred::admin::{
     AdminError, AdminInvocation, SETUP_CODE_TTL_HOURS, parse, run as run_admin,
@@ -134,7 +134,8 @@ fn repo_service(
     )
 }
 
-/// Starts the release feed poller when `repo` is set and returns the cache it fills with its task.
+/// Starts the release feed poller when `source` is set and returns the cache it fills with its
+/// task.
 /// `make_source` runs only then. The poll loop runs inside the task, so a slow first fetch never
 /// delays readiness, and the task ends when `stop_rx` holds `true`.
 ///
@@ -142,15 +143,16 @@ fn repo_service(
 ///
 /// Returns the error of `make_source`.
 fn spawn_update_feed(
-    repo: Option<&UpdateRepo>,
+    source: Option<&UpdateSource>,
     interval: Duration,
     stop_rx: watch::Receiver<bool>,
-    make_source: impl FnOnce(&UpdateRepo) -> Result<Arc<dyn FeedSource>, BoxError>,
+    make_source: impl FnOnce(&UpdateSource) -> Result<Arc<dyn FeedSource>, BoxError>,
 ) -> Result<Option<(FeedCache, JoinHandle<()>)>, BoxError> {
-    let Some(repo) = repo else {
+    let Some(update) = source else {
         return Ok(None);
     };
-    let source = make_source(repo)?;
+    let repo = update.repo();
+    let source = make_source(update)?;
     let cache = FeedCache::new();
     let poller = FeedPoller::new(source, cache.clone(), interval, Arc::new(SystemJitter));
     tracing::info!(%repo, "release feed polling started");
@@ -165,13 +167,14 @@ async fn join_feed(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// The relay for `config`: the feed when `FLEET_UPDATE_REPO` is set, else the file source.
+/// The relay for `config`: the feed when `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO` are set,
+/// else the file source.
 fn update_relay(
     config: &Config,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<(UpdateRelay, Option<JoinHandle<()>>), BoxError> {
     let feed = spawn_update_feed(
-        config.update_repo.as_ref(),
+        config.update_source.as_ref(),
         config.update_poll,
         stop_rx,
         release_source,
@@ -182,9 +185,9 @@ fn update_relay(
     })
 }
 
-fn release_source(repo: &UpdateRepo) -> Result<Arc<dyn FeedSource>, BoxError> {
-    let fetcher = ReleaseFetcher::new(Arc::new(PinnedHttps::system()?));
-    Ok(Arc::new(ReleaseFeed::new(fetcher, repo.clone())))
+fn release_source(source: &UpdateSource) -> Result<Arc<dyn FeedSource>, BoxError> {
+    let fetcher = ReleaseFetcher::new(Arc::new(PinnedHttps::system()?), source.host().clone());
+    Ok(Arc::new(ReleaseFeed::new(fetcher, source.repo().clone())))
 }
 
 fn configured_store(pool: sqlx::PgPool, config: &Config) -> Store {
@@ -621,6 +624,13 @@ mod tests {
         }
     }
 
+    fn feed_source() -> UpdateSource {
+        UpdateSource::new(
+            fleet_proto::UpdateHost::parse("forge.example").unwrap(),
+            fleet_server::config::UpdateRepo::parse("acme/fleet").unwrap(),
+        )
+    }
+
     #[tokio::test]
     async fn the_feed_poller_starts_only_when_the_repo_is_set() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -629,7 +639,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let make = |built: &Arc<AtomicUsize>, calls: &Arc<AtomicUsize>| {
             let (built, calls) = (Arc::clone(built), Arc::clone(calls));
-            move |_: &UpdateRepo| -> Result<Arc<dyn FeedSource>, BoxError> {
+            move |_: &UpdateSource| -> Result<Arc<dyn FeedSource>, BoxError> {
                 built.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::new(Counting(calls)))
             }
@@ -646,7 +656,7 @@ mod tests {
         assert_eq!(built.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let repo = UpdateRepo::parse("acme/fleet").unwrap();
+        let repo = feed_source();
         let (cache, task) = spawn_update_feed(
             Some(&repo),
             Duration::from_secs(60),
@@ -672,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn a_source_that_cannot_be_built_fails_startup() {
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let repo = UpdateRepo::parse("acme/fleet").unwrap();
+        let repo = feed_source();
         let err = spawn_update_feed(Some(&repo), Duration::from_secs(60), stop_rx, |_| {
             Err("no tls".into())
         })

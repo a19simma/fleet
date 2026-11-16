@@ -19,6 +19,7 @@ use crate::app::{AppState, hook_router, hook_socket_router, socket_router};
 use crate::config::Config;
 use crate::env_launcher::{DEFAULT_RUN_ROOT, SystemdSetupLauncher};
 use crate::events::Limits;
+use crate::fetch_policy::HostPattern;
 use crate::heartbeat::Heartbeat;
 use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
@@ -373,13 +374,15 @@ pub async fn run_with_env(
                 Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
                 None => target,
             };
-            match start_production(
-                &config.update_trust_root,
-                config.update_trust_source,
-                Path::new(DEFAULT_BIN_ROOT),
-                config.update_hosts.clone(),
-                &update,
-            ) {
+            match start_updater(&config.update_hosts, |hosts| {
+                start_production(
+                    &config.update_trust_root,
+                    config.update_trust_source,
+                    Path::new(DEFAULT_BIN_ROOT),
+                    hosts,
+                    &update,
+                )
+            }) {
                 Some((sink, task)) => {
                     updater_task = Some(task);
                     target.with_on_reply(move |reply| sink.offer(reply))
@@ -611,6 +614,22 @@ async fn run_with_hub(
     result
 }
 
+/// Log reason when self-update is off because `update_hosts` names no host.
+const UPDATE_HOSTS_UNSET: &str = "update_hosts names no release host";
+
+/// Runs `start` with `hosts`, or logs one warning and returns `None` without calling it when
+/// `hosts` is empty: with no release host configured no download is ever attempted (ADR-0082).
+fn start_updater<T>(
+    hosts: &[HostPattern],
+    start: impl FnOnce(Vec<HostPattern>) -> Option<T>,
+) -> Option<T> {
+    if hosts.is_empty() {
+        tracing::warn!(reason = UPDATE_HOSTS_UNSET, "self-update disabled");
+        return None;
+    }
+    start(hosts.to_vec())
+}
+
 /// Under the systemd launcher, stops leftover `fleet-env@*` units and shreds the setup
 /// directories of Jobs that cannot still be running: at startup none is.
 async fn sweep_setup_dirs(config: &Config, setup_root: &Path) {
@@ -634,6 +653,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn self_update_with_no_update_hosts_never_starts() {
+        let calls = AtomicUsize::new(0);
+        let got = start_updater(&[], |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(())
+        });
+        assert_eq!(got, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!UPDATE_HOSTS_UNSET.contains("forge"));
+    }
+
+    #[test]
+    fn self_update_with_update_hosts_starts_with_them() {
+        let hosts = vec![HostPattern::Exact("forge.example".to_owned())];
+        let got = start_updater(&hosts, Some);
+        assert_eq!(got, Some(hosts));
+    }
 
     fn app() -> Router {
         Router::new().route("/healthz", get(|| async { "ok" }))
