@@ -1,8 +1,9 @@
 //! `fleet admin inline list` and `fleet admin inline show` against a fake `FleetProfiles`
 //! server: an admin reply, every mapped status, an empty list, an oversized reply, the page-token
 //! loop across an empty page and its cap, withheld bodies, a malformed reply, and hostile server
-//! strings sanitised in every printed field. The tests live in their own binary because each
-//! one binds a socket.
+//! strings sanitised in every printed field. A paging model behind [`InlinePages`] drives a
+//! shrunk page cap, unreadable entries and the two `show` passes. The tests live in their own
+//! binary because most bind a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -11,12 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
+use fleet_cli::Scrub;
 use fleet_cli::inline_review::{
-    ADMIN_ONLY, DATA_LOSS, FAILED, MALFORMED, MAX_INLINE_PAGES, MAX_INLINE_REPLY_BYTES, NO_CONTENT,
-    NOT_FOUND, PAGE_LIMIT, REJECTED, REPLY_OVERSIZED, UNAVAILABLE,
+    ADMIN_ONLY, DATA_LOSS, FAILED, InlinePages, Kind, MALFORMED, MAX_INLINE_PAGES, NO_CONTENT,
+    NOT_FOUND, PAGE_LIMIT, PAGE_SIZE, REJECTED, REPLY_OVERSIZED, ShowArgs, TRUNCATED, UNAVAILABLE,
+    list_with, show_with,
 };
 use fleet_cli::profile_sync::UNAUTHENTICATED;
 use fleet_cli::{Cli, CliError, run};
+use fleet_proto::MAX_INLINE_REPLY_BYTES;
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::{
     CreateProfileRequest, GetProfileRequest, InlineContentFile, InlineContentItem,
@@ -110,7 +114,7 @@ impl FleetProfiles for Fake {
                 .calls
                 .lock()
                 .map_err(|_| Status::internal("poisoned"))?;
-            calls.push(request);
+            calls.push(request.clone());
             calls.len() - 1
         };
         match &self.script {
@@ -119,8 +123,10 @@ impl FleetProfiles for Fake {
                 profiles: Vec::new(),
                 next_page_token: format!("{}", index + 1),
             })),
-            Script::Pages(pages) => pages
-                .get(index)
+            Script::Pages(pages) => std::iter::once("")
+                .chain(pages.iter().map(|p| p.next_page_token.as_str()))
+                .position(|token| token == request.page_token)
+                .and_then(|at| pages.get(at))
                 .cloned()
                 .map(|mut reply| {
                     if !bodies {
@@ -215,6 +221,7 @@ fn profile(owner: &str, name: &str, items: Vec<InlineContentItem>) -> InlineProf
         hash: "ab".repeat(32),
         items,
         bodies_withheld: false,
+        unreadable: false,
     }
 }
 
@@ -310,11 +317,11 @@ async fn the_page_loop_follows_tokens_across_an_empty_page() {
 }
 
 #[tokio::test]
-async fn the_page_loop_stops_at_its_cap_and_prints_nothing() {
+async fn the_page_loop_stops_at_its_cap_with_the_truncation_marker() {
     let fake = Fake::new(Script::Forever);
     let (result, out) = cli(&fake, &["list"]).await;
     assert_eq!(refusal(result), (5, PAGE_LIMIT.to_owned()));
-    assert_eq!(out, "");
+    assert_eq!(out, format!("{TRUNCATED}\n"));
     assert_eq!(fake.calls().len(), MAX_INLINE_PAGES);
 }
 
@@ -416,9 +423,19 @@ async fn show_finds_the_profile_on_a_later_page_and_asks_for_bodies() {
     let (result, out) = cli(&fake, &["show", "ada", "dev"]).await;
     result.unwrap();
     assert_eq!(out, ADA_SHOW);
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|c| c.include_bodies));
+    let calls: Vec<(String, bool)> = fake
+        .calls()
+        .into_iter()
+        .map(|c| (c.page_token, c.include_bodies))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (String::new(), false),
+            ("4".to_owned(), false),
+            ("4".to_owned(), true)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -653,4 +670,233 @@ async fn show_never_matches_a_hostile_server_owner_to_a_clean_argument() {
     let (result, out) = cli(&fake, &["show", "ada", "dev"]).await;
     assert_eq!(refusal(result), (1, NOT_FOUND.to_owned()));
     assert_eq!(out, "");
+}
+
+#[derive(Default)]
+struct Model {
+    profiles: Vec<InlineProfileContent>,
+    plain_page: usize,
+    body_page: usize,
+    calls: Vec<ListInlineContentRequest>,
+}
+
+impl Model {
+    fn new(profiles: Vec<InlineProfileContent>, plain_page: usize, body_page: usize) -> Self {
+        Self {
+            profiles,
+            plain_page,
+            body_page,
+            calls: Vec::new(),
+        }
+    }
+}
+
+impl InlinePages for Model {
+    fn page(
+        &mut self,
+        request: ListInlineContentRequest,
+    ) -> impl Future<Output = Result<ListInlineContentReply, Status>> {
+        std::future::ready(self.reply(request))
+    }
+}
+
+impl Model {
+    fn reply(
+        &mut self,
+        request: ListInlineContentRequest,
+    ) -> Result<ListInlineContentReply, Status> {
+        let start: usize = if request.page_token.is_empty() {
+            0
+        } else {
+            request
+                .page_token
+                .parse()
+                .map_err(|_| Status::invalid_argument("token"))?
+        };
+        let size = if request.include_bodies {
+            self.body_page
+        } else {
+            self.plain_page
+        };
+        let end = (start + size).min(self.profiles.len());
+        let mut profiles = self
+            .profiles
+            .get(start..end)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        if !request.include_bodies {
+            for f in profiles
+                .iter_mut()
+                .flat_map(|p| p.items.iter_mut())
+                .flat_map(|i| i.files.iter_mut())
+            {
+                f.body = None;
+            }
+        }
+        self.calls.push(request);
+        let next = if end < self.profiles.len() {
+            end.to_string()
+        } else {
+            String::new()
+        };
+        Ok(ListInlineContentReply {
+            profiles,
+            next_page_token: next,
+        })
+    }
+}
+
+fn named(owner: &str, name: &str) -> InlineProfileContent {
+    let mut entry = bob();
+    owner.clone_into(&mut entry.owner);
+    name.clone_into(&mut entry.profile);
+    entry
+}
+
+fn unreadable(owner: &str, name: &str) -> InlineProfileContent {
+    let mut entry = profile(owner, name, Vec::new());
+    entry.unreadable = true;
+    entry
+}
+
+fn show_args(owner: &str, name: &str) -> ShowArgs {
+    ShowArgs {
+        owner: owner.to_owned(),
+        profile: name.to_owned(),
+        kind: None,
+        name: None,
+    }
+}
+
+#[tokio::test]
+async fn show_finds_a_profile_past_the_page_cap_of_body_pages() {
+    let profiles = (0..6).map(|n| named("bob", &format!("p{n}"))).collect();
+    let mut model = Model::new(profiles, 3, 1);
+    let mut out = Vec::new();
+    show_with(
+        &mut model,
+        &Scrub::default(),
+        &show_args("bob", "p3"),
+        &mut out,
+        2,
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with("owner: bob\nprofile: p3\n"), "{out}");
+    assert!(
+        out.ends_with("[skill] deploy\n--- SKILL.md (6 bytes)\nShip.\n"),
+        "{out}"
+    );
+    let calls: Vec<(&str, bool, u32)> = model
+        .calls
+        .iter()
+        .map(|c| (c.page_token.as_str(), c.include_bodies, c.limit))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("", false, PAGE_SIZE),
+            ("3", false, PAGE_SIZE),
+            ("3", true, PAGE_SIZE)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn show_refuses_at_the_page_cap_when_the_profile_is_further() {
+    let profiles = (0..6).map(|n| named("bob", &format!("p{n}"))).collect();
+    let mut model = Model::new(profiles, 2, 1);
+    let mut out = Vec::new();
+    let result = show_with(
+        &mut model,
+        &Scrub::default(),
+        &show_args("bob", "p5"),
+        &mut out,
+        2,
+    )
+    .await;
+    assert_eq!(refusal(result), (5, PAGE_LIMIT.to_owned()));
+    assert_eq!(out, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn list_over_the_page_cap_prints_the_rows_and_the_truncation_marker() {
+    let profiles = vec![named("a", "x"), named("b", "y"), named("c", "z")];
+    let mut model = Model::new(profiles, 1, 1);
+    let mut out = Vec::new();
+    let result = list_with(&mut model, &Scrub::default(), &mut out, 2).await;
+    assert_eq!(refusal(result), (5, PAGE_LIMIT.to_owned()));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "a/x v3 skill deploy files=1 bytes=6\nb/y v3 skill deploy files=1 bytes=6\n{TRUNCATED}\n"
+        )
+    );
+    assert!(model.calls.iter().all(|c| c.limit == PAGE_SIZE));
+}
+
+#[tokio::test]
+async fn list_prints_an_unreadable_profile_between_good_ones() {
+    let profiles = vec![named("a", "x"), unreadable("b", "y"), named("c", "z")];
+    let mut model = Model::new(profiles, 50, 50);
+    let mut out = Vec::new();
+    list_with(&mut model, &Scrub::default(), &mut out, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "a/x v3 skill deploy files=1 bytes=6\n\
+         b/y v3 unreadable on the server\n\
+         c/z v3 skill deploy files=1 bytes=6\n"
+    );
+}
+
+#[tokio::test]
+async fn show_prints_an_unreadable_profile_with_the_fixed_line() {
+    let mut model = Model::new(vec![unreadable("b", "y")], 50, 50);
+    let mut out = Vec::new();
+    let mut args = show_args("b", "y");
+    args.kind = Some(Kind::Skill);
+    show_with(&mut model, &Scrub::default(), &args, &mut out, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "owner: b\nprofile: y\nversion: 3\nhash: {}\ncontent: unreadable on the server\n\n",
+            "ab".repeat(32)
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_entry_with_items_is_malformed() {
+    let mut bad = named("b", "y");
+    bad.unreadable = true;
+    let mut model = Model::new(vec![bad], 50, 50);
+    let mut out = Vec::new();
+    let result = list_with(&mut model, &Scrub::default(), &mut out, 2).await;
+    assert_eq!(refusal(result), (5, MALFORMED.to_owned()));
+}
+
+#[tokio::test]
+async fn show_checks_only_the_matching_entry() {
+    let mut other = named("a", "x");
+    if let Some(first) = other.items.first_mut() {
+        first.kind = 99;
+        first.files = vec![file("SKILL.md", Some("abc"), 4)];
+    }
+    let mut model = Model::new(vec![other, named("b", "y")], 50, 50);
+    let mut out = Vec::new();
+    show_with(
+        &mut model,
+        &Scrub::default(),
+        &show_args("b", "y"),
+        &mut out,
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("[skill] deploy"));
 }

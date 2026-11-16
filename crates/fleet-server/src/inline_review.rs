@@ -5,7 +5,8 @@
 //! `users.is_admin` from the database, so a [`crate::auth::Caller`] that claims admin is not
 //! trusted, and every caller that is not a stored admin gets
 //! [`ERR_INLINE_CONTENT_ADMIN_ONLY`]. The page token is the decimal id of the last Profile
-//! read and is parsed once, after the admin check.
+//! read and is parsed once, after the admin check. A stored blob that does not decode comes
+//! back as an entry with `unreadable` set and no items, and the listing goes on past it.
 
 use std::fmt::Write as _;
 
@@ -24,8 +25,9 @@ pub const DEFAULT_PAGE: u32 = 20;
 /// Most Profiles per page; a larger `limit` is cut to this.
 pub const MAX_PAGE: u32 = 50;
 
-/// Most body bytes in one reply, under the 1 MiB message cap.
-pub const MAX_REPLY_BODY_BYTES: usize = 512 * 1024;
+/// Most body bytes in one reply: half of [`fleet_proto::MAX_INLINE_REPLY_BYTES`], the
+/// client's decode cap, which leaves the other half for the other fields.
+pub const MAX_REPLY_BODY_BYTES: usize = fleet_proto::MAX_INLINE_REPLY_BYTES / 2;
 
 /// Most Profile rows read for one reply, counting Profiles without inline content.
 pub const MAX_SCAN_ROWS: u32 = 500;
@@ -111,7 +113,8 @@ pub async fn list(
 ///
 /// `PERMISSION_DENIED` with [`ERR_INLINE_CONTENT_ADMIN_ONLY`] unless `caller` is a stored
 /// admin, `INVALID_ARGUMENT` with [`ERR_INLINE_CONTENT_PAGE_TOKEN`] for a malformed token,
-/// `DATA_LOSS` for a stored blob that does not parse and `UNAVAILABLE` on a database error.
+/// `DATA_LOSS` for a row whose columns do not decode and `UNAVAILABLE` on a database error.
+/// A blob that does not parse is listed with `unreadable` set and counts as one Profile.
 pub async fn list_with(
     pool: &PgPool,
     caller: Option<i64>,
@@ -210,11 +213,16 @@ fn entry(
 ) -> Result<Option<(InlineProfileContent, usize)>, Status> {
     let lost = || Status::data_loss(ERR_BLOB);
     let content: Vec<u8> = row.try_get("content").map_err(|_| lost())?;
-    let profile = Profile::from_stored_json(&content).map_err(|_| lost())?;
-    let (items, size) = items(&profile, with_bodies);
-    if items.is_empty() {
-        return Ok(None);
-    }
+    let (items, size, unreadable) = match Profile::from_stored_json(&content) {
+        Ok(profile) => {
+            let (items, size) = items(&profile, with_bodies);
+            if items.is_empty() {
+                return Ok(None);
+            }
+            (items, size, false)
+        }
+        Err(_) => (Vec::new(), 0, true),
+    };
     let version: i32 = row.try_get("version").map_err(|_| lost())?;
     let hash: Vec<u8> = row.try_get("hash").map_err(|_| lost())?;
     Ok(Some((
@@ -225,6 +233,7 @@ fn entry(
             hash: hex(&hash),
             items,
             bodies_withheld: false,
+            unreadable,
         },
         size,
     )))

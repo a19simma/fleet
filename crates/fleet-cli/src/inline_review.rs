@@ -1,25 +1,29 @@
 //! `fleet admin inline list` and `fleet admin inline show`: admin review of the inline content
 //! of every Profile with `FleetProfiles.ListInlineContent` (ADR-0078).
 //!
-//! The command follows page tokens until one comes back empty, for at most
-//! [`MAX_INLINE_PAGES`] requests, and a short or empty page does not end the loop. Each reply is
-//! decoded under [`MAX_INLINE_REPLY_BYTES`] and checked before anything is printed: an unknown
-//! item kind, a missing body or a body whose length differs from its size refuses the whole
-//! reply. Output is built in memory and written only when every page passed. Every server
-//! string goes through [`Scrub`] before printing: one-line fields with [`Scrub::ident`] and
-//! bodies with [`Scrub::text`]. Server failures map to fixed messages that echo no server text
-//! or client input.
+//! Each request asks for [`PAGE_SIZE`] Profiles and the command follows page tokens until one
+//! comes back empty, for at most [`MAX_INLINE_PAGES`] requests per pass; a short or empty page
+//! does not end the loop. Each reply is decoded under [`fleet_proto::MAX_INLINE_REPLY_BYTES`].
+//! Only an entry the command prints is checked: an unknown item kind, a missing body, a body
+//! whose length differs from its size, or items on an entry flagged unreadable refuse it.
+//! `list` streams: it writes each page once that page passed, and at the page cap it writes
+//! [`TRUNCATED`] and exits with [`PAGE_LIMIT`]. `show` takes two passes: one without bodies to
+//! find the page holding the Profile, then one with bodies from that page's token. Every
+//! server string goes through [`Scrub`] before printing: one-line fields with
+//! [`Scrub::ident`] and bodies with [`Scrub::text`]. Server failures map to fixed messages
+//! that echo no server text or client input.
 
 use std::fmt::Write as _;
 use std::io::Write;
 
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::{
-    InlineContentItem, InlineContentKind, InlineProfileContent, ListInlineContentRequest,
+    InlineContentItem, InlineContentKind, InlineProfileContent, ListInlineContentReply,
+    ListInlineContentRequest,
 };
-use tonic::Code;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
+use tonic::{Code, Status};
 
 use crate::profile_sync::UNAUTHENTICATED;
 use crate::{Bearer, CliError, Scrub};
@@ -27,12 +31,11 @@ use crate::{Bearer, CliError, Scrub};
 /// The client for the inline review RPC.
 pub type InlineClient = FleetProfilesClient<InterceptedService<Channel, Bearer>>;
 
-/// The decode cap on one reply: the server's 1 MiB message cap, which bounds its 512 KiB of
-/// bodies plus the other fields.
-pub const MAX_INLINE_REPLY_BYTES: usize = 1024 * 1024;
-
-/// Most `ListInlineContent` requests one command sends.
+/// Most `ListInlineContent` requests one pass sends.
 pub const MAX_INLINE_PAGES: usize = 64;
+
+/// Profiles asked for per `ListInlineContent` request: the server's page cap.
+pub const PAGE_SIZE: u32 = 50;
 
 /// Longest owner or Profile name argument `show` accepts, in bytes.
 pub const MAX_ARG_BYTES: usize = 256;
@@ -49,7 +52,7 @@ pub const REJECTED: &str = "the server refused the inline content request as inv
 pub const FAILED: &str = "the server failed the inline content request";
 /// Exit 1: no Profile, or no item, matches the `show` selection.
 pub const NOT_FOUND: &str = "no profile or item with inline content matches the selection";
-/// Exit 5: a reply exceeds [`MAX_INLINE_REPLY_BYTES`].
+/// Exit 5: a reply exceeds [`fleet_proto::MAX_INLINE_REPLY_BYTES`].
 pub const REPLY_OVERSIZED: &str = "refused: the server reply exceeds the inline content size limit";
 /// Exit 5: the server still had pages after [`MAX_INLINE_PAGES`] requests.
 pub const PAGE_LIMIT: &str = "refused: the server sent more pages than the inline content limit";
@@ -61,6 +64,10 @@ pub const BAD_ARGUMENT: &str =
     "the owner and profile must be non-empty, at most 256 bytes and printable";
 /// The line `list` prints when no Profile has inline content.
 pub const NO_CONTENT: &str = "no inline content";
+/// The line `list` prints after the rows it read when the server still had pages at the cap.
+pub const TRUNCATED: &str = "(truncated: the server has more pages than the inline content limit)";
+/// Printed for a Profile whose stored content the server could not decode.
+pub const UNREADABLE: &str = "unreadable on the server";
 
 /// The admin subcommands.
 #[derive(Debug, clap::Subcommand)]
@@ -166,9 +173,12 @@ fn refusal(code: Code) -> CliError {
     }
 }
 
-/// Checks one Profile entry: every kind known, and with bodies asked for and not withheld,
-/// every file carries a body of exactly its size.
+/// Checks one Profile entry: every kind known, an unreadable entry without items, and with
+/// bodies asked for and not withheld, every file carries a body of exactly its size.
 fn checked(entry: &InlineProfileContent, bodies: bool) -> Result<(), CliError> {
+    if entry.unreadable && !entry.items.is_empty() {
+        return Err(CliError::Content(MALFORMED));
+    }
     for item in &entry.items {
         Kind::from_wire(item.kind)?;
         for file in &item.files {
@@ -183,32 +193,62 @@ fn checked(entry: &InlineProfileContent, bodies: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Requests pages until the token is empty or `visit` returns `true`. Returns whether `visit`
-/// stopped the loop.
-async fn pages(
-    client: &mut InlineClient,
-    bodies: bool,
-    mut visit: impl FnMut(&InlineProfileContent) -> bool,
-) -> Result<bool, CliError> {
-    let mut token = String::new();
-    for _ in 0..MAX_INLINE_PAGES {
-        let reply = client
-            .list_inline_content(ListInlineContentRequest {
-                limit: 0,
-                page_token: token,
-                include_bodies: bodies,
-            })
+/// One page of `ListInlineContent`: the seam between the commands and the RPC.
+pub trait InlinePages {
+    /// Sends one request and returns the reply.
+    fn page(
+        &mut self,
+        request: ListInlineContentRequest,
+    ) -> impl Future<Output = Result<ListInlineContentReply, Status>>;
+}
+
+impl InlinePages for InlineClient {
+    async fn page(
+        &mut self,
+        request: ListInlineContentRequest,
+    ) -> Result<ListInlineContentReply, Status> {
+        self.list_inline_content(request)
             .await
-            .map_err(|s| refusal(s.code()))?
-            .into_inner();
-        for entry in &reply.profiles {
-            checked(entry, bodies)?;
-            if visit(entry) {
-                return Ok(true);
-            }
+            .map(tonic::Response::into_inner)
+    }
+}
+
+async fn fetch(
+    source: &mut impl InlinePages,
+    token: &str,
+    bodies: bool,
+) -> Result<ListInlineContentReply, CliError> {
+    source
+        .page(ListInlineContentRequest {
+            limit: PAGE_SIZE,
+            page_token: token.to_owned(),
+            include_bodies: bodies,
+        })
+        .await
+        .map_err(|s| refusal(s.code()))
+}
+
+/// Requests pages from `token` until one holds the Profile `args` names, for at most
+/// `max_pages` requests. Returns the token of that page and the checked entry.
+async fn find(
+    source: &mut impl InlinePages,
+    args: &ShowArgs,
+    bodies: bool,
+    mut token: String,
+    max_pages: usize,
+) -> Result<(String, InlineProfileContent), CliError> {
+    for _ in 0..max_pages {
+        let reply = fetch(source, &token, bodies).await?;
+        if let Some(entry) = reply
+            .profiles
+            .into_iter()
+            .find(|entry| entry.owner == args.owner && entry.profile == args.profile)
+        {
+            checked(&entry, bodies)?;
+            return Ok((token, entry));
         }
         if reply.next_page_token.is_empty() {
-            return Ok(false);
+            return Err(CliError::Refused(NOT_FOUND));
         }
         token = reply.next_page_token;
     }
@@ -248,26 +288,63 @@ fn summary(
     text.push('\n');
 }
 
-/// `fleet admin inline list`: one line per inline item of every Profile, no bodies. Prints
-/// [`NO_CONTENT`] when there is none and nothing on a refusal.
+/// `fleet admin inline list` under [`MAX_INLINE_PAGES`].
 pub(crate) async fn list(
     client: &mut InlineClient,
     scrub: &Scrub,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let mut text = String::new();
-    pages(client, false, |entry| {
-        for item in &entry.items {
-            summary(&mut text, scrub, entry, item);
+    list_with(client, scrub, out, MAX_INLINE_PAGES).await
+}
+
+/// `fleet admin inline list` under a page cap.
+///
+/// Prints one line per inline item of every Profile, no bodies, and one [`UNREADABLE`] line
+/// per Profile the server could not decode. Writes each page once it passed, [`NO_CONTENT`] when there is none, and [`TRUNCATED`] after `max_pages` pages that
+/// still had a next token.
+///
+/// # Errors
+///
+/// [`CliError::Content`] with [`PAGE_LIMIT`] at the page cap, after the rows and
+/// [`TRUNCATED`]; a refusal of a page after the pages before it were written.
+pub async fn list_with(
+    source: &mut impl InlinePages,
+    scrub: &Scrub,
+    out: &mut impl Write,
+    max_pages: usize,
+) -> Result<(), CliError> {
+    let mut token = String::new();
+    let mut written = false;
+    for _ in 0..max_pages {
+        let reply = fetch(source, &token, false).await?;
+        let mut text = String::new();
+        for entry in &reply.profiles {
+            checked(entry, false)?;
+            if entry.unreadable {
+                let _ = writeln!(
+                    text,
+                    "{}/{} v{} {UNREADABLE}",
+                    scrub.ident(&entry.owner),
+                    scrub.ident(&entry.profile),
+                    entry.version,
+                );
+            }
+            for item in &entry.items {
+                summary(&mut text, scrub, entry, item);
+            }
         }
-        false
-    })
-    .await?;
-    if text.is_empty() {
-        text = format!("{NO_CONTENT}\n");
+        written |= !text.is_empty();
+        out.write_all(text.as_bytes())?;
+        if reply.next_page_token.is_empty() {
+            if !written {
+                writeln!(out, "{NO_CONTENT}")?;
+            }
+            return Ok(());
+        }
+        token = reply.next_page_token;
     }
-    out.write_all(text.as_bytes())?;
-    Ok(())
+    writeln!(out, "{TRUNCATED}")?;
+    Err(CliError::Content(PAGE_LIMIT))
 }
 
 fn selected(args: &ShowArgs, item: &InlineContentItem) -> bool {
@@ -283,6 +360,9 @@ fn render(text: &mut String, scrub: &Scrub, entry: &InlineProfileContent, args: 
     let _ = writeln!(text, "profile: {}", scrub.ident(&entry.profile));
     let _ = writeln!(text, "version: {}", entry.version);
     let _ = writeln!(text, "hash: {}", scrub.ident(&entry.hash));
+    if entry.unreadable {
+        let _ = writeln!(text, "content: {UNREADABLE}");
+    }
     if entry.bodies_withheld {
         text.push_str("bodies: withheld by the server, over its reply size cap\n");
     }
@@ -316,26 +396,37 @@ fn render(text: &mut String, scrub: &Scrub, entry: &InlineProfileContent, args: 
     }
 }
 
-/// `fleet admin inline show`: finds the Profile whose raw owner and name equal the arguments,
-/// with bodies, and prints a header and the selected items with scrubbed bodies. Prints
-/// nothing on a refusal.
+/// `fleet admin inline show` under [`MAX_INLINE_PAGES`] per pass.
 pub(crate) async fn show(
     client: &mut InlineClient,
     scrub: &Scrub,
     args: &ShowArgs,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let mut found = None;
-    pages(client, true, |entry| {
-        let hit = entry.owner == args.owner && entry.profile == args.profile;
-        if hit {
-            found = Some(entry.clone());
-        }
-        hit
-    })
-    .await?;
-    let entry = found.ok_or(CliError::Refused(NOT_FOUND))?;
-    if !entry.items.iter().any(|item| selected(args, item)) {
+    show_with(client, scrub, args, out, MAX_INLINE_PAGES).await
+}
+
+/// `fleet admin inline show` under a page cap per pass.
+///
+/// Finds the Profile whose raw owner and name equal the arguments, first without bodies and then with bodies from the page that held it, and prints a header
+/// and the selected items with scrubbed bodies. A Profile the server could not decode prints
+/// its header and [`UNREADABLE`]. Prints nothing on a refusal.
+///
+/// # Errors
+///
+/// [`CliError::Refused`] with [`NOT_FOUND`] when no Profile or item matches,
+/// [`CliError::Content`] with [`PAGE_LIMIT`] when a pass runs past `max_pages`, and the fixed
+/// refusals of the RPC.
+pub async fn show_with(
+    source: &mut impl InlinePages,
+    scrub: &Scrub,
+    args: &ShowArgs,
+    out: &mut impl Write,
+    max_pages: usize,
+) -> Result<(), CliError> {
+    let (start, _) = find(source, args, false, String::new(), max_pages).await?;
+    let (_, entry) = find(source, args, true, start, max_pages).await?;
+    if !entry.unreadable && !entry.items.iter().any(|item| selected(args, item)) {
         return Err(CliError::Refused(NOT_FOUND));
     }
     let mut text = String::new();

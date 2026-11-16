@@ -1232,6 +1232,9 @@ message InlineProfileContent {
   string hash = 4;
   repeated InlineContentItem items = 5;
   bool bodies_withheld = 6;
+  // Set when the server set owner, profile, version and hash but could not decode the
+  // stored content; items is then empty.
+  bool unreadable = 7;
 }
 
 // An empty next_page_token means the listing is complete.

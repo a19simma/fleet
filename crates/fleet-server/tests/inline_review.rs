@@ -536,3 +536,54 @@ async fn a_bad_page_token_from_a_non_admin_gets_the_admin_refusal(pool: PgPool) 
     .await;
     assert_refused(status);
 }
+
+#[sqlx::test]
+async fn a_blob_that_does_not_decode_is_flagged_and_the_listing_goes_on(pool: PgPool) {
+    let w = world(pool).await;
+    save(&w.pool, w.alice, "a", SKILL).await;
+    let bad = "07".repeat(32);
+    sqlx::query("INSERT INTO profile_blob (hash, content, size) VALUES (decode($1, 'hex'), $2, 9)")
+        .bind(&bad)
+        .bind(b"{not json".as_slice())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, 'b', 'private')",
+    )
+    .bind(w.alice)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO profile_version (profile_id, version, hash) \
+         SELECT id, 1, decode($2, 'hex') FROM profile WHERE owner_user_id = $1 AND name = 'b'",
+    )
+    .bind(w.alice)
+    .bind(&bad)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    save(&w.pool, w.alice, "c", SUBAGENT).await;
+    for body in [bodies(), ListInlineContentRequest::default()] {
+        let got = as_admin(&w, body).await;
+        let names: Vec<&str> = got.profiles.iter().map(|p| p.profile.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        assert_eq!(got.next_page_token, "");
+        let flagged: Vec<bool> = got.profiles.iter().map(|p| p.unreadable).collect();
+        assert_eq!(flagged, vec![false, true, false]);
+        let b = &got.profiles[1];
+        assert_eq!((b.owner.as_str(), b.version), ("alice", 1));
+        assert_eq!(b.hash, bad);
+        assert_eq!(b.items, Vec::<InlineContentItem>::new());
+        assert!(!b.bodies_withheld);
+    }
+}
+
+#[test]
+fn the_body_cap_leaves_room_under_the_shared_reply_cap() {
+    assert_eq!(
+        inline_review::MAX_REPLY_BODY_BYTES * 2,
+        fleet_proto::MAX_INLINE_REPLY_BYTES
+    );
+}
