@@ -34,6 +34,11 @@ const DEFAULT_QUEUE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_QUEUE_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 const DEFAULT_DEDUPE_SECS: u64 = 10;
 const DEFAULT_CLAUDE_BIN: &str = "claude";
+
+/// Refusal text for a `claude_bin` that is not absolute under `agent_launcher = "systemd"`.
+/// It names no path, so the rejected value never reaches a log.
+pub const CLAUDE_BIN_NOT_ABSOLUTE: &str =
+    "claude_bin must be an absolute path when agent_launcher is systemd";
 const GH_SEARCH_DIRS: [&str; 4] = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/bin"];
 const GH_FALLBACK: &str = "/usr/bin/gh";
 const DEFAULT_REPO_HOSTS: [&str; 1] = ["github.com"];
@@ -154,7 +159,9 @@ pub struct Config {
     pub box_name: Option<String>,
     /// Window in which an identical hook body is dropped as a repeat.
     pub dedupe_window: Duration,
-    /// Agent binary that runs jobs.
+    /// Agent binary that runs jobs, `claude` when unset. Under `agent_launcher = "systemd"` it
+    /// must be absolute: a relative or unset value fails the load with
+    /// [`CLAUDE_BIN_NOT_ABSOLUTE`], because the job unit cannot reach a per-user install.
     pub claude_bin: PathBuf,
     /// Kimi Code binary that runs `kimi` jobs, `kimi` when unset. Use an absolute path when the
     /// job user has no `kimi` in its `PATH`.
@@ -411,9 +418,7 @@ impl Config {
             dedupe_window: Duration::from_secs(
                 file.dedupe_window_secs.unwrap_or(DEFAULT_DEDUPE_SECS),
             ),
-            claude_bin: file
-                .claude_bin
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_CLAUDE_BIN)),
+            claude_bin: resolve_claude_bin(file.claude_bin, agent_launcher)?,
             kimi_bin: file
                 .kimi_bin
                 .unwrap_or_else(|| PathBuf::from(crate::agent::kimi::DEFAULT_PROGRAM)),
@@ -602,6 +607,17 @@ fn resolve_launcher(
             value: systemctl.display().to_string(),
         })
     }
+}
+
+fn resolve_claude_bin(file: Option<PathBuf>, launcher: AgentLauncher) -> Result<PathBuf, Error> {
+    let bin = file.unwrap_or_else(|| PathBuf::from(DEFAULT_CLAUDE_BIN));
+    if launcher == AgentLauncher::Systemd && !bin.is_absolute() {
+        return Err(Error::InvalidValue {
+            name: "claude_bin",
+            value: CLAUDE_BIN_NOT_ABSOLUTE.to_owned(),
+        });
+    }
+    Ok(bin)
 }
 
 fn group_name_ok(name: &str) -> bool {

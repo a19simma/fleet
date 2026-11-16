@@ -67,7 +67,10 @@ pub mod wire_timing;
 pub mod workspace;
 
 pub use app::{AppState, hook_router, hook_socket_router, socket_router};
-pub use config::{AgentLauncher, Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_PATH, SecretsFile};
+pub use config::{
+    AgentLauncher, CLAUDE_BIN_NOT_ABSOLUTE, Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_PATH,
+    SecretsFile,
+};
 pub use dump::dump;
 pub use error::Error;
 pub use events::{Enqueued, Limits, OVERFLOW_KIND, QueuedEvent};

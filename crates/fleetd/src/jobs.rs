@@ -1576,9 +1576,14 @@ mod tests {
             let config = Config::resolve(Some(text), &|_| None)?;
             tool_preflight(&config, None, Services::new(), None)
         };
-        assert!(make("agent_launcher = \"systemd\"\n")?.is_none());
-        assert!(make("tool_cache_uid = 990\nagent_launcher = \"systemd\"\n")?.is_none());
-        let refused = make(&format!("agent_launcher = \"systemd\"\n{mise}"));
+        assert!(
+            make("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n")?
+                .is_none()
+        );
+        assert!(make("tool_cache_uid = 990\nagent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n")?.is_none());
+        let refused = make(&format!(
+            "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{mise}"
+        ));
         assert!(matches!(
             refused,
             Err(Error::InvalidValue {
@@ -1587,7 +1592,7 @@ mod tests {
             })
         ));
         let systemd = make(&format!(
-            "tool_cache_uid = 990\nagent_launcher = \"systemd\"\n{mise}"
+            "tool_cache_uid = 990\nagent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{mise}"
         ))?;
         assert!(
             format!("{systemd:?}").contains("installer: Some"),
@@ -2503,7 +2508,9 @@ mod tests {
         fn a_default_config_serves_exactly_broker_fetch_and_egress_proxy_under_systemd()
         -> TestResult {
             let feeds = Arc::new(FeedBook::default());
-            let config = config_of("agent_launcher = \"systemd\"\n")?;
+            let config = config_of(
+                "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+            )?;
             assert_eq!(served(&config, &feeds), ["broker", "egress proxy", "fetch"]);
             assert_eq!(
                 names(&job_services(&config, &feeds).services),
@@ -2526,7 +2533,12 @@ mod tests {
         #[tokio::test]
         async fn an_unknown_or_unregistered_service_name_closes_with_no_reply() -> TestResult {
             let feeds = Arc::new(FeedBook::default());
-            let rig = rig(&config_of("agent_launcher = \"systemd\"\n")?, &feeds)?;
+            let rig = rig(
+                &config_of(
+                    "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+                )?,
+                &feeds,
+            )?;
             let names: [&[u8]; 8] = [
                 b"broker", b"bogus", b"Fetch", b"FETCH", b"fetch ", b"egress", b"fetch\0", b"",
             ];
@@ -2543,7 +2555,12 @@ mod tests {
         async fn fetch_refuses_hostile_requests_with_fixed_text_and_never_echoes_them() -> TestResult
         {
             let feeds = Arc::new(FeedBook::default());
-            let rig = rig(&config_of("agent_launcher = \"systemd\"\n")?, &feeds)?;
+            let rig = rig(
+                &config_of(
+                    "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+                )?,
+                &feeds,
+            )?;
             let invalid = format!(
                 r#"{{"status":"error","error":"{}"}}"#,
                 Refusal::InvalidRequest.message()
@@ -2602,7 +2619,12 @@ mod tests {
         async fn fetch_for_a_job_with_no_registered_feed_is_refused_before_any_lookup() -> TestResult
         {
             let feeds = Arc::new(FeedBook::default());
-            let rig = rig(&config_of("agent_launcher = \"systemd\"\n")?, &feeds)?;
+            let rig = rig(
+                &config_of(
+                    "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+                )?,
+                &feeds,
+            )?;
             let reply = rig.fetch(br#"{"url":"https://docs.example/page"}"#).await?;
             assert_eq!(
                 reply,
@@ -2619,8 +2641,9 @@ mod tests {
             let feeds = Arc::new(FeedBook::default());
             let feed = register(&feeds, "job1");
             let other = register(&feeds, "job2");
-            let config =
-                config_of("agent_launcher = \"systemd\"\nfetch_connect_timeout_secs = 2\n")?;
+            let config = config_of(
+                "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nfetch_connect_timeout_secs = 2\n",
+            )?;
             let rig = rig(&config, &feeds)?;
             let reply = rig
                 .fetch(br#"{"url":"https://nohost.invalid/page"}"#)
@@ -2639,7 +2662,12 @@ mod tests {
             let feeds = Arc::new(FeedBook::default());
             let _feed = register(&feeds, "job1");
             feeds.forget("job1");
-            let rig = rig(&config_of("agent_launcher = \"systemd\"\n")?, &feeds)?;
+            let rig = rig(
+                &config_of(
+                    "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+                )?,
+                &feeds,
+            )?;
             let reply = rig.fetch(br#"{"url":"https://docs.example/page"}"#).await?;
             assert!(reply.contains(Refusal::NotRecorded.message()), "{reply}");
             Ok(())
@@ -2648,7 +2676,12 @@ mod tests {
         #[tokio::test]
         async fn the_egress_proxy_refuses_every_hostile_connect_with_the_one_403() -> TestResult {
             let feeds = Arc::new(FeedBook::default());
-            let rig = rig(&config_of("agent_launcher = \"systemd\"\n")?, &feeds)?;
+            let rig = rig(
+                &config_of(
+                    "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+                )?,
+                &feeds,
+            )?;
             let table: [(&str, &[u8]); 9] = [
                 (
                     "host off the allow list",
@@ -2691,8 +2724,9 @@ mod tests {
         async fn an_allowed_name_that_resolves_to_loopback_is_refused_by_the_pinned_dial()
         -> TestResult {
             let feeds = Arc::new(FeedBook::default());
-            let config =
-                config_of("agent_launcher = \"systemd\"\negress_allow = [\"localhost\"]\n")?;
+            let config = config_of(
+                "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\negress_allow = [\"localhost\"]\n",
+            )?;
             let rig = rig(&config, &feeds)?;
             let got = rig
                 .connect(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")
@@ -2724,7 +2758,8 @@ mod tests {
             };
             use super::super::Recorder;
 
-            const SYSTEMD: &str = "agent_launcher = \"systemd\"\n";
+            const SYSTEMD: &str =
+                "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n";
             const LAUNCHES: Duration = Duration::from_secs(60);
 
             struct Fixture {
@@ -3204,7 +3239,7 @@ mod tests {
             const URL: &str = "https://nohost.invalid/page";
             const FETCH: &[u8] = br#"{"url":"https://nohost.invalid/page"}"#;
             const HOSTILE: &[u8] = b"CONNECT localhost:443 HTTP/1.1\r\n\r\n";
-            const CONFIG: &str = "agent_launcher = \"systemd\"\nfetch_max_per_job = 1\nfetch_connect_timeout_secs = 2\n";
+            const CONFIG: &str = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nfetch_max_per_job = 1\nfetch_connect_timeout_secs = 2\n";
 
             struct Probe;
 

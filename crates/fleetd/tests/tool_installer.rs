@@ -604,9 +604,11 @@ fn config(text: &str) -> Config {
 
 #[test]
 fn the_production_installer_exists_only_for_systemd_with_mise() {
-    let systemd = format!("agent_launcher = \"systemd\"\n{MISE}");
+    let systemd = format!(
+        "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{MISE}"
+    );
     let direct = format!("agent_launcher = \"direct\"\n{MISE}");
-    let plain = "agent_launcher = \"systemd\"\n";
+    let plain = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n";
     let pick = |text: &str| select_tool_installer(&config(text), None, Services::new(), None);
     assert!(pick(&systemd).is_some());
     assert!(pick(&direct).is_none());
@@ -615,8 +617,11 @@ fn the_production_installer_exists_only_for_systemd_with_mise() {
 
 #[test]
 fn the_production_launcher_sets_tool_install_when_mise_is_configured() {
-    let with = config(&format!("agent_launcher = \"systemd\"\n{MISE}"));
-    let without = config("agent_launcher = \"systemd\"\n");
+    let with = config(&format!(
+        "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{MISE}"
+    ));
+    let without =
+        config("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n");
     let shown = |config: &Config| format!("{:?}", select_launcher(config, None, Services::new()));
     assert!(
         shown(&with).contains("tool_install: Some"),
@@ -689,7 +694,7 @@ async fn the_tool_count_is_capped_at_the_cache_entry_limit() {
 #[test]
 fn only_exact_egress_hosts_count_toward_the_install_check() {
     let text = format!(
-        "agent_launcher = \"systemd\"\negress_allow = [\"a.example.com\", \"*.example.org\", \"b.example.net\"]\n{MISE}"
+        "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\negress_allow = [\"a.example.com\", \"*.example.org\", \"b.example.net\"]\n{MISE}"
     );
     let installer = select_tool_installer(&config(&text), None, Services::new(), None).unwrap();
     assert!(
@@ -705,7 +710,9 @@ fn only_exact_egress_hosts_count_toward_the_install_check() {
 
 #[test]
 fn the_hosts_hook_reaches_the_production_installer() {
-    let text = format!("agent_launcher = \"systemd\"\n{MISE}");
+    let text = format!(
+        "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{MISE}"
+    );
     let hook: fleetd::systemd::HostsHook = Arc::new(|_, _| {});
     let with = select_tool_installer(&config(&text), None, Services::new(), Some(hook)).unwrap();
     assert!(format!("{with:?}").contains("hosts_hook: true"), "{with:?}");

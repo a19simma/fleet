@@ -75,6 +75,7 @@
 ## Config keys
 
 - **`Config::resolve` sits at the clippy `too_many_lines` cap.** Put a new key's env, file and validation logic in a helper fn and call it once, or clippy fails the build.
+- **A systemd test config needs an absolute `claude_bin`.** `Config::resolve` refuses an unset or relative `claude_bin` under `agent_launcher = "systemd"` (file or `FLEETD_AGENT_LAUNCHER`). Add `claude_bin = "/usr/local/bin/claude-real"` to every new systemd config string, or the test fails at load.
 - **Binding a `tokio::net::UnixListener` needs a runtime.** A plain `#[test]` that calls `bind_socket` or `bind_hook_socket` panics with "no reactor running"; use `#[tokio::test]`.
 
 ## Named pipes and modes

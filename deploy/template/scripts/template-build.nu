@@ -96,6 +96,9 @@ def step5 [] {
   ssh-vm "~/.local/bin/mise settings add trusted_config_paths /home/agent/repos"
   ssh-vm "~/.local/bin/mise which nu"
   ssh-vm "~/.local/bin/mise which claude"
+  let claude = (open (box-file mise.toml) | get tools.claude)
+  let install = ($env.FILE_PWD | path dirname | path dirname | path join box install.sh)
+  open --raw $install | ssh-vm-stdin $"sudo sh -s -- --claude-only --claude-version ($claude)"
 }
 
 def step6 [] {
@@ -120,6 +123,7 @@ def step7 [] {
   let secrets_file = "/etc/swarm/secrets.env"
   ssh-vm "sudo mkdir -p /etc/swarm"
   open --raw (box-file swarm.env.template) | ssh-vm-stdin "sudo tee /etc/swarm/box.env >/dev/null && sudo chmod 644 /etc/swarm/box.env"
+  ssh-vm "grep -qx 'DISABLE_UPDATES=1' /etc/swarm/box.env || echo 'DISABLE_UPDATES=1' | sudo tee -a /etc/swarm/box.env >/dev/null"
   ssh-vm $"sudo install -m 640 -o fleetd -g agent /dev/null ($secrets_file)"
   $"CLAUDE_CODE_OAUTH_TOKEN=(read-secret claude-token)\n" | ssh-vm-stdin $"sudo tee ($secrets_file) >/dev/null"
   open --raw (box-file claude.json) | ssh-vm-stdin "umask 077; cat > /home/agent/.claude.json; chmod 600 /home/agent/.claude.json"

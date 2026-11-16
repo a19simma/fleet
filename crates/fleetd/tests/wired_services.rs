@@ -53,7 +53,7 @@ const PRIVATE_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
 const GREETING: &[u8] = b"hello-from-target";
 const PR_URL: &str = "https://github.com/o/r/pull/1";
 const TOKEN: &str = "tok-secret-value";
-const CONFIG: &str = "agent_launcher = \"systemd\"\nfetch_connect_timeout_secs = 5\negress_allow = [\"private.example\"]\n";
+const CONFIG: &str = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nfetch_connect_timeout_secs = 5\negress_allow = [\"private.example\"]\n";
 
 struct Tools {
     _dir: TempDir,
