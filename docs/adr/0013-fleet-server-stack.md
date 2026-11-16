@@ -25,7 +25,7 @@ The Fleet server is a long-running service in Rust, with gRPC through tonic and 
 - One language and one proto crate across fleetd, server and CLI.
 - A database to back up. Losing it loses fleet history. Results still live on git remotes.
 - The server is a new availability dependency. Boxes queue events while it is away (ADR-0012).
-- Tailscale is not a dependency. Any VPN or routable path works, and an existing VPN carries only ssh access and Template provisioning, outside fleet traffic.
+- Tailscale is not a dependency. Any VPN or routable path works, and Tailscale is removed from the Box template and the Boxes (ADR-0073).
 - Prompts are sensitive data at rest. The database follows the same care as Box credentials.
 
 ## Amendments

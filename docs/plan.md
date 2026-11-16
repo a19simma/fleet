@@ -4,7 +4,7 @@ Status: draft. Phase 1 is in: the listeners, the SQLite queue and the hook norma
 
 v1 cut and recovery design added 2026-10-24 (see v1 cut). ADRs 0011 to 0017 flipped to Accepted on 2026-10-24. ADR-0018 (ingest protocol) and ADR-0019 (events storage) were added and Accepted the same day. They supersede the stream and ack parts of ADR-0012, the monthly-partition line of ADR-0013 and the forwarder section below.
 
-Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. In the existing setup a VPN carries only ssh access to Boxes and Template provisioning, which are separate from fleet traffic.
+Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the Box template and the Boxes (ADR-0073); ssh to a Box uses its LAN address.
 
 ## Background
 
@@ -433,7 +433,7 @@ Projections update in the same transaction as the event insert. The change feed 
 | `fleet watch` | none | v1: the client polls `ListFleet` and prints transitions: a session going idle, a Box going stale. Later: the `Watch` stream of `FleetUpdate`, which also covers a Job finishing with cost |
 | `fleet drain box-N` | manual | `SetDrain`, then show readiness: pueue idle, queue empty, no unpushed commits, fleetd queue pending zero |
 
-The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no VPN call, identity lookup or MagicDNS assumption. The ssh fallback and attach are the only paths that need the VPN, as ssh access. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_CLIENT_TOKEN"` for `FleetQuery` and `FleetJobs` (the box token for `FleetIngest` and `FleetWorker`): reflection sits behind the same auth interceptor, so even listing services needs the token.
+The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no VPN call, identity lookup or MagicDNS assumption. The ssh fallback and attach reach a Box by its LAN address. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_CLIENT_TOKEN"` for `FleetQuery` and `FleetJobs` (the box token for `FleetIngest` and `FleetWorker`): reflection sits behind the same auth interceptor, so even listing services needs the token.
 
 ## Job queue seam
 

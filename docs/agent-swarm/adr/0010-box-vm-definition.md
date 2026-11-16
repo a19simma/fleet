@@ -1,5 +1,7 @@
 # Box VM definition
 
+Status: Superseded in part by [ADR 0073](../../adr/0073-remove-tailscale.md): the Tailscale peer name check and "found by Tailscale name". "Full clone" is wrong for Boxes 3 and up, which are linked clones (`thin_from = 3` in `tofu/boxes/main.tf`).
+
 A Box is a full clone of Template 199. The bpg provider keeps some Template settings and resets others to schema defaults. A Box must not inherit the Template's static address or hostname, and must not wait for a guest agent that is not installed.
 
 ## Decision

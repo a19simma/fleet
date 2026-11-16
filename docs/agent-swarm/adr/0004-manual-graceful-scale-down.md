@@ -1,5 +1,7 @@
 # Manual graceful scale-down
 
+Status: Superseded in part by [ADR 0073](../../adr/0073-remove-tailscale.md): the Tailscale ephemeral keys.
+
 Removing a Box deletes its disk. A running Job or an unpushed commit dies with it.
 
 ## Decision

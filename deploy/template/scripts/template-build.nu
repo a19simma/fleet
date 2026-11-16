@@ -3,6 +3,9 @@ const VM_USER = "agent"
 const PVE = "192.168.1.2"
 const VMID = 199
 const SECRETS = "~/.config/agent-swarm"
+const RELEASES_BASE_URL = "https://github.com"
+const RELEASES_REPO = "simon/fleet-releases"
+const FLEET_TAG = "v0.4.3"
 const PUEUE_VERSION = "v4.0.4"
 const SSH_OPTS = [-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes]
 
@@ -50,15 +53,13 @@ sudo usermod -aG docker agent"
 }
 
 def step3 [] {
-  let base = "https://pkgs.tailscale.com/stable/debian/trixie"
+  let assets = $"($RELEASES_BASE_URL)/($RELEASES_REPO)/releases/download/($FLEET_TAG)"
   ssh-vm $"set -eu
-sudo curl -fsSL ($base).noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-sudo curl -fsSL ($base).tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list
-sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale
-sudo apt-mark hold tailscale
-sudo systemctl disable --now tailscaled
-sudo rm -f /var/lib/tailscale/tailscaled.state"
+curl --proto '=https' --tlsv1.2 -fsSL ($assets)/install.sh -o /tmp/fleet-install.sh
+sudo sh /tmp/fleet-install.sh --base-url ($RELEASES_BASE_URL) --repo ($RELEASES_REPO) --tag ($FLEET_TAG)
+rm -f /tmp/fleet-install.sh
+systemctl is-enabled fleetd
+if systemctl is-active --quiet fleetd; then exit 1; fi"
 }
 
 def pueue-digests [] {
@@ -119,10 +120,8 @@ def step7 [] {
   let secrets_file = "/etc/swarm/secrets.env"
   ssh-vm "sudo mkdir -p /etc/swarm"
   open --raw (box-file swarm.env.template) | ssh-vm-stdin "sudo tee /etc/swarm/box.env >/dev/null && sudo chmod 644 /etc/swarm/box.env"
-  ssh-vm $"sudo install -m 640 -o root -g agent /dev/null ($secrets_file)"
+  ssh-vm $"sudo install -m 640 -o fleetd -g agent /dev/null ($secrets_file)"
   $"CLAUDE_CODE_OAUTH_TOKEN=(read-secret claude-token)\n" | ssh-vm-stdin $"sudo tee ($secrets_file) >/dev/null"
-  ssh-vm "sudo install -m 600 -o root -g root /dev/null /etc/swarm/tailscale-key"
-  $"(read-secret tailscale-key)\n" | ssh-vm-stdin "sudo tee /etc/swarm/tailscale-key >/dev/null"
   open --raw (box-file claude.json) | ssh-vm-stdin "umask 077; cat > /home/agent/.claude.json; chmod 600 /home/agent/.claude.json"
   let token = (read-secret github-token)
   let login = (try { $"($token)\n" | ssh-vm-stdin (gh-remote "auth login --hostname github.com --git-protocol https --with-token --insecure-storage"); null } catch {|e| $e.msg })
@@ -152,7 +151,7 @@ def step9 [] {
   "set -eu
 cloud-init clean --logs --seed
 truncate -s 0 /etc/machine-id
-rm -f /var/lib/dbus/machine-id /etc/ssh/ssh_host_* /var/lib/tailscale/tailscaled.state
+rm -f /var/lib/dbus/machine-id /etc/ssh/ssh_host_*
 rm -f /home/agent/.bash_history /root/.bash_history /home/agent/.config/nushell/history.*
 apt-get clean
 fstrim -a || true
@@ -180,7 +179,7 @@ def main [--from: int = 1] {
   let steps = [
     {n: 1, name: "wait for ssh and cloud-init", run: {|| step1 }}
     {n: 2, name: "apt packages", run: {|| step2 }}
-    {n: 3, name: "tailscale", run: {|| step3 }}
+    {n: 3, name: "fleetd", run: {|| step3 }}
     {n: 4, name: "pueue", run: {|| step4 }}
     {n: 5, name: "mise tools", run: {|| step5 }}
     {n: 6, name: "configs and stow", run: {|| step6 }}

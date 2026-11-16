@@ -1,5 +1,7 @@
 # Agent credentials
 
+Status: Superseded in part by [ADR 0073](../../adr/0073-remove-tailscale.md): the Tailscale credential row and section.
+
 A Box runs Claude Code unattended, joins Tailscale and pushes branches. Each needs a credential that the template carries (ADR-0005).
 
 ## Decision
