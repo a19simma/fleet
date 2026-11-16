@@ -2828,8 +2828,10 @@ mod tests {
                 let fx = fixture()?;
                 let wired = fx.services()?;
                 let seen = Arc::new(Mutex::new(Vec::new()));
+                let gate = Arc::new((Mutex::new(None::<usize>), std::sync::Condvar::new()));
                 let spy = Spy::new({
                     let seen = Arc::clone(&seen);
+                    let gate = Arc::clone(&gate);
                     let registry = wired.broker.clone();
                     let jobs = fx.jobs();
                     move |spec| {
@@ -2839,12 +2841,21 @@ mod tests {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         let scratch = jobs.join(".broker").join(&id);
+                        let (live, both) = &*gate;
+                        let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
                         push_to(&seen, (id, scratch.clone(), scratch_is_private(&scratch)));
-                        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-                        while taken(&seen).len() < 2 && std::time::Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(20));
+                        if taken(&seen).len() == 2 {
+                            *live = Some(registry.len());
+                            drop(live);
+                            both.notify_all();
+                            return;
                         }
-                        assert_eq!(registry.len(), 2, "both brokers live while both launch");
+                        tokio::task::block_in_place(|| {
+                            drop(
+                                both.wait_timeout_while(live, LAUNCHES, |live| live.is_none())
+                                    .unwrap_or_else(PoisonError::into_inner),
+                            );
+                        });
                     }
                 });
                 let (runner, _rx) = fx.runner(&wired, AgentLauncher::Systemd, spy);
@@ -2869,6 +2880,11 @@ mod tests {
                 assert_eq!(got.len(), 2);
                 assert_ne!(got[0].1, got[1].1, "distinct scratch dirs");
                 assert!(got.iter().all(|entry| entry.2), "both private");
+                assert_eq!(
+                    *gate.0.lock().unwrap_or_else(PoisonError::into_inner),
+                    Some(2),
+                    "both brokers live while both launch"
+                );
                 assert!(wired.broker.is_empty());
                 Ok(())
             }
