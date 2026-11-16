@@ -333,7 +333,7 @@ pub fn validate_judge(request: &SubmitJudgeRequest) -> Result<NewJob, JobInvalid
         target_job_id: Some(request.target_job_id.clone()),
         profile: None,
         environment: EnvRequest::Bare,
-        platform_off: false,
+        platform_off: true,
     })
 }
 
