@@ -598,4 +598,33 @@ These are fleet-server settings. `infra/README.md` carries the same rows.
 | `FLEET_UPDATE_POLL_SECS` | seconds between release feed polls. Default 900. A value below 60 or above 86400 stops startup. While a poll fails or the seq gate rejects its pair, the wait doubles up to one hour (or the interval, if that is longer), and returns to the interval after an accepted pair. |
 | `FLEET_MODEL_ALLOWLIST` | comma-separated list of exact, case-sensitive model ids a Job may use. Unset means the server applies no model restriction. An empty list, an empty entry, a duplicate, an over-long entry or a disallowed character stops startup. The server checks it at Profile save, Job submit, batch submit and when it serves the Profile blob to a leased Box (ADR-0054). Set `model_allowlist` on each Box too, see [fleetd settings](#fleetd-settings). |
 
-The ADR-0048 server switch for Profile `tools` is removed and stops startup if that variable is set, to any value. Profile `tools` need the `profile:tools` capability on the saving user (for `tools`, and for a selection that names a `tool` Catalog item), on the submitting user, and on the job owner when the server serves the blob to a leased Box. Tools are accepted only in TOML Profile content (`content_toml`). A Box still needs `[mise]`, see [Bundled mise](#bundled-mise-and-the-mise-section).
+The ADR-0048 server switch for Profile `tools` is removed and stops startup if that variable is set, to any value. Profile `tools` need the `profile:tools` capability on the saving user, on the submitting user, and on the job owner when the server serves the blob to a leased Box. Tools are accepted only in TOML Profile content (`content_toml`). A Box still needs `[mise]`, see [Bundled mise](#bundled-mise-and-the-mise-section).
+
+### Catalog conversion
+
+The server converts Catalog Selections into inline Profile content at startup, after the schema migrations and before it serves (ADR-0078). `crates/fleet-server/src/main.rs` calls `convert(pool, Mode::Apply)` on every start. A Profile converts once: a second start finds nothing left to convert. The log line `catalog conversion finished` carries counts only (`converted`, `unchanged`, `skipped`, `tools_dropped`), never a Profile or item name. A conversion error stops startup.
+
+Migrations for this release:
+
+| Migration | Change |
+| --- | --- |
+| 0051 | instruction layer tables: Platform layer and Box layer versions (ADR-0080) |
+| 0052 | `catalog_conversion` (one row per Profile: `converted`, `unchanged` or `skipped` with a reason) and `catalog_conversion_run` (counts per run) |
+| 0053 | `batch.with_box_layer`, off by default |
+
+Migration 0054, which drops `catalog_items`, has not shipped. Every skipped Profile needs resolving before it lands: its owner saves a fixed version, or an admin records the skip as accepted.
+
+Preview the conversion without writing, with `FLEET_DATABASE_URL` set to the server database:
+
+```sh
+fleet-server admin catalog-convert --dry-run
+```
+
+It prints the report to stdout. Any other argument list runs the other admin commands. Review the converted content as an admin with the CLI:
+
+```sh
+fleet admin inline list
+fleet admin inline show <owner> <profile> [--kind skill|context|subagent|tool] [--name <item>]
+```
+
+`list` prints one line per inline item of every Profile, without bodies. `show` prints the bodies of one Profile; `--name` needs `--kind`. Both exit 1 when the caller is not an admin and 5 when a reply breaks a size, page or shape check.
