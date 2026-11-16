@@ -588,6 +588,18 @@ message Job {
   // Set by the server alone: whether the job pins an Environment version. The server ignores it
   // on input.
   bool has_environment = 35;
+  // Set by the server alone: the layer pins the claim stored on the Job (ADR-0080). Unset when
+  // the server stored none. The server ignores it on input.
+  JobLayerPins layer_pins = 36;
+}
+
+// The layer pins of one Job. `platform` is unset when the Job pins no Platform layer;
+// `platform_off` is true when the Profile turned the Platform layer off, and then `platform` is
+// unset. `box_layer` is unset when the claim pinned no Box layer.
+message JobLayerPins {
+  LayerPin platform = 1;
+  bool platform_off = 2;
+  LayerPin box_layer = 3;
 }
 
 enum CiRetry {
@@ -1141,9 +1153,9 @@ message GetProfileRequest {
 }
 
 // A profile version. GetProfile fills owner, visibility, selection and authored_prompt for
-// the returned version: owner is the owner's display name, never the user id, selection holds
-// at most MAX_SELECTION switched-off entries and authored_prompt is empty when the version sets
-// none. CreateProfile leaves the four fields unset.
+// the returned version: owner is the owner's users.username, never the user id, selection
+// holds at most MAX_SELECTION switched-off entries and authored_prompt is empty when the version
+// sets none. CreateProfile leaves the four fields unset.
 message ProfileVersion {
   string name = 1;
   uint32 version = 2;
@@ -1161,7 +1173,7 @@ message ListProfilesRequest {
   optional string after_name = 2;
 }
 
-// owner is the owner's display name, never the user id. The reader sees a profile only when
+// owner is the owner's users.username, never the user id. The reader sees a profile only when
 // it is the reader's own or shared.
 message ProfileSummary {
   string name = 1;
@@ -1210,7 +1222,7 @@ message InlineContentItem {
   string version = 4;
 }
 
-// One latest Profile version with inline content. owner is the owner's display name.
+// One latest Profile version with inline content. owner is the owner's users.username.
 // bodies_withheld is set when bodies were asked for and this Profile's bodies alone exceed
 // the per-reply body cap.
 message InlineProfileContent {

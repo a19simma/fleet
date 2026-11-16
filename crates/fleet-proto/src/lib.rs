@@ -9,9 +9,10 @@ mod convert;
 mod notice;
 pub use classify::{Reason, classify};
 pub use convert::{
-    ConvertError, ProfileConvertError, ShellCommandRecord, TimingConvertError, TimingSpanRecord,
-    capability_from_text, capability_to_text, catalog_entry_from_wire, catalog_entry_to_wire,
-    catalog_kind_from_wire, catalog_kind_to_wire, model_allowlist_from_wire,
+    ConvertError, LayerPinConvertError, LayerPins, PinnedLayer, ProfileConvertError,
+    ShellCommandRecord, TimingConvertError, TimingSpanRecord, capability_from_text,
+    capability_to_text, catalog_entry_from_wire, catalog_entry_to_wire, catalog_kind_from_wire,
+    catalog_kind_to_wire, layer_pins_from_wire, layer_pins_to_wire, model_allowlist_from_wire,
     model_allowlist_to_wire, queued_event, selection_from_wire, selection_to_wire,
     shell_commands_from_wire, spans_from_wire, validate_box, visibility_from_wire,
     visibility_to_wire,
@@ -25,7 +26,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The only host of the first hop of a release download.
 pub const UPDATE_FIRST_HOP_HOST: &str = "github.com";
 
-/// The asset hosts a redirect may name, besides the first-hop host [`UPDATE_FIRST_HOP_HOST`]. Exact names only.
+/// The asset hosts a redirect may name, besides the first-hop host [`UPDATE_FIRST_HOP_HOST`].
+/// Exact names only.
 pub const UPDATE_REDIRECT_HOSTS: [&str; 2] = [
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
@@ -352,6 +354,22 @@ pub const ERR_ENV_NEEDS_USER_TOKEN: &str = "environments need a user token";
 
 pub use fleet_core::MAX_LAYER_TEXT_BYTES;
 
+/// Decode cap on one layer reply: the layer text cap plus room for the other fields.
+pub const MAX_LAYER_REPLY_BYTES: usize = MAX_LAYER_TEXT_BYTES + 1024;
+
+/// Decode cap on one `ListInlineContent` reply: the server's 1 MiB message cap, which bounds its
+/// 512 KiB of bodies plus the other fields.
+pub const MAX_INLINE_REPLY_BYTES: usize = 1024 * 1024;
+
+/// Most Jobs of one Batch a pull reads: the per-Batch Profile cap with one Job per Profile.
+pub const MAX_BATCH_JOBS: usize = 16;
+
+/// Profiles asked for per `ListProfiles` call of a full pull. A longer page is refused.
+pub const PULL_PAGE: u32 = 200;
+
+/// Most Profiles one full pull reads: 5000 pages of [`PULL_PAGE`].
+pub const MAX_PULL_PROFILES: usize = 5_000 * PULL_PAGE as usize;
+
 /// Most Platform layer versions one `ListPlatformLayerVersions` reply carries, newest first.
 pub const MAX_LAYER_VERSIONS_LISTED: usize = 500;
 
@@ -672,3 +690,65 @@ pub const MAX_IMPORT_TEXT_BYTES: usize = 524_288;
 
 /// Most bytes an export may hold in `tasks_json`. A larger project is refused.
 pub const MAX_EXPORT_TASKS_BYTES: usize = 3_145_728;
+
+#[cfg(test)]
+mod cap_tests {
+    use fleet_core::layer::MAX_LAYER_TEXT_BYTES as CORE_LAYER_TEXT_BYTES;
+
+    use super::*;
+
+    const CLI_ALL: &str = include_str!("../../fleet-cli/src/profile_sync/all.rs");
+    const CLI_BATCH: &str = include_str!("../../fleet-cli/src/profile_sync/batch.rs");
+    const CLI_INLINE: &str = include_str!("../../fleet-cli/src/inline_review.rs");
+    const SERVER_BATCHES: &str = include_str!("../../fleet-server/src/batches.rs");
+
+    fn value(source: &str, name: &str) -> Option<u64> {
+        let line = source
+            .lines()
+            .find(|l| l.contains(&format!("const {name}:")))?;
+        let expr = line.split_once('=')?.1.trim().trim_end_matches(';');
+        expr.split('*')
+            .map(|f| f.trim().replace('_', "").parse::<u64>().ok())
+            .try_fold(1_u64, |acc, f| f.map(|f| acc * f))
+    }
+
+    #[test]
+    fn max_batch_jobs_equals_server_batch_profile_cap() {
+        assert_eq!(
+            value(SERVER_BATCHES, "MAX_BATCH_PROFILES"),
+            Some(MAX_BATCH_JOBS as u64)
+        );
+        assert_eq!(
+            value(CLI_BATCH, "MAX_BATCH_JOBS"),
+            Some(MAX_BATCH_JOBS as u64)
+        );
+    }
+
+    #[test]
+    fn max_layer_reply_bytes_equals_core_text_cap_plus_framing() {
+        assert_eq!(MAX_LAYER_REPLY_BYTES, CORE_LAYER_TEXT_BYTES + 1024);
+    }
+
+    #[test]
+    fn max_inline_reply_bytes_equals_cli_cap() {
+        assert_eq!(
+            value(CLI_INLINE, "MAX_INLINE_REPLY_BYTES"),
+            Some(MAX_INLINE_REPLY_BYTES as u64)
+        );
+    }
+
+    #[test]
+    fn pull_page_equals_cli_page() {
+        assert_eq!(value(CLI_ALL, "PULL_PAGE"), Some(u64::from(PULL_PAGE)));
+    }
+
+    #[test]
+    fn max_pull_profiles_equals_cli_page_bound() {
+        let pages = value(CLI_ALL, "MAX_PULL_PAGES");
+        let page = value(CLI_ALL, "PULL_PAGE");
+        assert_eq!(
+            pages.zip(page).map(|(a, b)| a * b),
+            Some(MAX_PULL_PROFILES as u64)
+        );
+    }
+}

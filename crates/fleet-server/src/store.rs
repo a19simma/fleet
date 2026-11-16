@@ -787,6 +787,7 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
         phase: row.try_get("phase")?,
         summary: None,
         profile: profile_ref(row)?,
+        layer_pins: None,
         batch_id: row.try_get("batch_id")?,
         kind: job_kind(&row.try_get::<String, _>("kind")?)?.into(),
         target_job_id: row.try_get("target_job_id")?,
