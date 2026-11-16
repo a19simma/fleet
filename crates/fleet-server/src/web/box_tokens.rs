@@ -60,17 +60,62 @@ to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
 CASE WHEN revoked_at < expires_at THEN 'revoked' WHEN expires_at <= now() THEN 'expired' \
 ELSE 'active' END FROM box_tokens WHERE user_id = $1 ORDER BY id DESC";
 
-fn notice_text(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "revoked" => "Token revoked.",
-        "invalid_name" => "The Box name was refused. Use box- followed by digits.",
-        "invalid_label" => "The Label was refused. Use at most 64 printable characters.",
-        "invalid_days" => "The lifetime was refused. Days must be 1 to 365.",
-        "taken" => "An active token already holds that Box name.",
-        "limit" => "Too many active Box tokens. Revoke one first.",
-        "not_found" => "No such token.",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Label,
+    Days,
+}
+
+/// A fixed notice: its text, its ARIA role, and the issue field it refuses, if any.
+struct Notice {
+    text: &'static str,
+    role: &'static str,
+    field: Option<Field>,
+}
+
+fn notice_for(code: &str) -> Option<Notice> {
+    let (text, field) = match code {
+        "revoked" => {
+            return Some(Notice {
+                text: "Token revoked.",
+                role: "status",
+                field: None,
+            });
+        }
+        "invalid_name" => (
+            "The Box name was refused. Use box- followed by digits.",
+            Some(Field::Name),
+        ),
+        "invalid_label" => (
+            "The Label was refused. Use at most 64 printable characters.",
+            Some(Field::Label),
+        ),
+        "invalid_days" => (
+            "The lifetime was refused. Days must be 1 to 365.",
+            Some(Field::Days),
+        ),
+        "taken" => (
+            "An active token already holds that Box name.",
+            Some(Field::Name),
+        ),
+        "limit" => ("Too many active Box tokens. Revoke one first.", None),
+        "not_found" => ("No such token.", None),
         _ => return None,
+    };
+    Some(Notice {
+        text,
+        role: "alert",
+        field,
     })
+}
+
+fn field_aria(refused: Option<Field>, field: Field, hint: &str) -> (Option<&'static str>, String) {
+    if refused == Some(field) {
+        (Some("true"), format!("{hint} notice"))
+    } else {
+        (None, hint.to_owned())
+    }
 }
 
 fn back(code: &str) -> SeeOther {
@@ -134,7 +179,11 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
         .await
         .map_err(|_| fail(AuthError::Internal))?;
     let rows: Vec<Row> = listed.into_iter().map(Row::from).collect();
-    let notice = notice_code(cx).and_then(notice_text);
+    let notice = notice_code(cx).and_then(notice_for);
+    let refused = notice.as_ref().and_then(|notice| notice.field);
+    let (name_invalid, name_described) = field_aria(refused, Field::Name, "box-name-hint");
+    let (label_invalid, label_described) = field_aria(refused, Field::Label, "box-label-hint");
+    let (days_invalid, days_described) = field_aria(refused, Field::Days, "box-days-hint");
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
         shell(title: "fleet Box tokens", active: Nav::BoxTokens, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
@@ -143,8 +192,8 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <h1 class="text-sm font-bold">"Box tokens"</h1>
                     <a class="link link-hover ml-auto" href="/tokens">"API tokens"</a>
                 </header>
-                if let Some(text) = notice {
-                    <p id="notice" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
+                if let Some(notice) = notice {
+                    <p id="notice" role=(notice.role) class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(notice.text)</p>
                 }
                 <p class="mb-2 text-xs text-base-content/60">"Enroll a Box from a shell with " <code>(ENROLL_HINT)</code></p>
                 <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Box tokens">
@@ -191,16 +240,18 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <input type="hidden" name="csrf" value=(csrf.as_str())>
                     <fieldset class="fieldset">
                         <label class="label" for="box-name">"Box"</label>
-                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off" aria-describedby="box-name-hint">
+                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off" aria-invalid=(name_invalid) aria-describedby=(name_described.as_str())>
                         <p id="box-name-hint" class="text-xs text-base-content/60">"box- followed by digits"</p>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="box-label">"Label"</label>
-                        <input class="input input-sm" id="box-label" name="label" maxlength="64" autocomplete="off">
+                        <input class="input input-sm" id="box-label" name="label" maxlength="64" autocomplete="off" aria-invalid=(label_invalid) aria-describedby=(label_described.as_str())>
+                        <p id="box-label-hint" class="text-xs text-base-content/60">"optional, up to 64 characters"</p>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="box-days">"Days"</label>
-                        <input class="input input-sm" id="box-days" name="days" inputmode="numeric" maxlength="3" autocomplete="off">
+                        <input class="input input-sm" id="box-days" name="days" inputmode="numeric" maxlength="3" autocomplete="off" aria-invalid=(days_invalid) aria-describedby=(days_described.as_str())>
+                        <p id="box-days-hint" class="text-xs text-base-content/60">"1 to 365"</p>
                     </fieldset>
                     <button class="btn btn-sm btn-primary" type="submit">"Issue"</button>
                 </form>

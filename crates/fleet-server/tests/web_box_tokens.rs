@@ -348,7 +348,7 @@ async fn refused_with(h: &Harness, alice: &Session, body: &str, code: &str, text
     assert_eq!(count(h, "SELECT count(*) FROM box_tokens").await, 0);
     let page = h.get(alice, &made.location()).await;
     assert!(
-        page.body.contains(&format!("<p id=\"notice\" class=\"mb-2 border border-base-300 bg-base-200 p-2 text-xs\">{text}</p>")),
+        page.body.contains(&format!("<p id=\"notice\" role=\"alert\" class=\"mb-2 border border-base-300 bg-base-200 p-2 text-xs\">{text}</p>")),
         "{code}"
     );
     assert!(!page.body.contains("Box name, label or lifetime"), "{code}");
@@ -623,5 +623,117 @@ async fn a_token_closed_by_a_reissue_after_expiry_reads_expired_not_revoked(pool
     let page = h.get(&alice, "/box-tokens").await;
     assert!(page.body.contains("expired"));
     assert!(!page.body.contains("revoked"));
+    h.finish().await;
+}
+
+fn input_tag<'a>(body: &'a str, id: &str) -> &'a str {
+    let marker = format!("id=\"{id}\"");
+    let Some(at) = body.find(&marker) else {
+        return "";
+    };
+    let start = body[..at].rfind('<').unwrap_or(at);
+    let end = at + body[at..].find('>').unwrap_or(0);
+    &body[start..=end]
+}
+
+fn notice_tag(body: &str) -> Option<&str> {
+    let at = body.find("<p id=\"notice\"")?;
+    let end = at + body[at..].find('>')?;
+    Some(&body[at..=end])
+}
+
+const FIELDS: [(&str, &str); 3] = [
+    ("box-name", "box-name-hint"),
+    ("box-label", "box-label-hint"),
+    ("box-days", "box-days-hint"),
+];
+
+async fn assert_notice(h: &Harness, alice: &Session, code: &str, role: &str, field: Option<&str>) {
+    let page = h.get(alice, &format!("/box-tokens?notice={code}")).await;
+    let notice = notice_tag(&page.body).unwrap_or_default();
+    assert!(
+        notice.contains(&format!("role=\"{role}\"")),
+        "{code}: {notice}"
+    );
+    for (id, hint) in FIELDS {
+        let tag = input_tag(&page.body, id);
+        if Some(id) == field {
+            assert!(tag.contains("aria-invalid=\"true\""), "{code} {id}: {tag}");
+            assert!(
+                tag.contains(&format!("aria-describedby=\"{hint} notice\"")),
+                "{code} {id}: {tag}"
+            );
+        } else {
+            assert!(!tag.contains("aria-invalid"), "{code} {id}: {tag}");
+            assert!(
+                tag.contains(&format!("aria-describedby=\"{hint}\"")),
+                "{code} {id}: {tag}"
+            );
+        }
+    }
+}
+
+#[sqlx::test]
+async fn a_refused_box_name_alerts_and_marks_only_the_box_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "invalid_name", "alert", Some("box-name")).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_refused_label_alerts_and_marks_only_the_label_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "invalid_label", "alert", Some("box-label")).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_refused_lifetime_alerts_and_marks_only_the_days_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "invalid_days", "alert", Some("box-days")).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_taken_name_alerts_and_marks_only_the_box_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "taken", "alert", Some("box-name")).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn refusals_without_a_field_alert_and_mark_no_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "limit", "alert", None).await;
+    assert_notice(&h, &alice, "not_found", "alert", None).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_revoke_is_announced_as_status_and_marks_no_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    assert_notice(&h, &alice, "revoked", "status", None).await;
+    let plain = h.get(&alice, "/box-tokens").await;
+    assert!(notice_tag(&plain.body).is_none());
+    for (id, hint) in FIELDS {
+        let tag = input_tag(&plain.body, id);
+        assert!(!tag.contains("aria-invalid"), "{id}");
+        assert!(
+            tag.contains(&format!("aria-describedby=\"{hint}\"")),
+            "{id}"
+        );
+        assert!(
+            plain.body.contains(&format!(
+                "<p id=\"{hint}\" class=\"text-xs text-base-content/60\">"
+            )),
+            "{hint}"
+        );
+    }
     h.finish().await;
 }
