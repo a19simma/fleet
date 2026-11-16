@@ -5,7 +5,8 @@
 //! renames the old unit to `<T>/.fleet-aside-<txn>/` and the staged unit into place. It then
 //! writes `settings.json`, the Applied manifest and the active pointer, marks the journal
 //! committed and deletes the aside and stage directories. [`recover`] rolls a staged journal
-//! back and a committed one forward. Every path the engine moves or deletes in the Target comes
+//! back and a committed one forward. [`DriftMode`] says whether Drift refuses the switch, is
+//! captured into a new Local ref first, or is discarded. Every path the engine moves or deletes in the Target comes
 //! from the plan or the journal through [`LocalPath`]. Drift and the Baseline are checked and
 //! captured before the journal.
 
@@ -13,6 +14,8 @@ mod baseline;
 mod drift;
 mod fs;
 mod record;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -24,7 +27,7 @@ use fleet_core::profile::projection::{
     self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, Owned, PlanError, PlanInput, Prior, SKILLS_DIR,
     TargetKind, TargetSnapshot, Trust,
 };
-use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, ProfileHash};
+use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Profile, ProfileHash};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,9 +38,10 @@ use record::{Journal, Phase, Txn, Unit, active_json, parse_strict};
 
 use crate::CliError;
 use crate::profile::local::{
-    CAP, HOSTILE_PATH, MANAGED_BLOCK, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF, target_id,
+    CAP, HOSTILE_PATH, MANAGED_BLOCK, NAME_TAKEN, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF,
+    capture_refusal, scan_secrets, target_id,
 };
-use crate::profile_store::{RefName, Store, StoreError, StoreLock};
+use crate::profile_store::{RefEntry, RefName, Store, StoreError, StoreLock};
 
 /// Exit 4: the journal is malformed or names a path the guard refuses; it is kept.
 pub const JOURNAL_INVALID: &str =
@@ -55,6 +59,11 @@ pub const NEEDS_TRUST: &str =
     "refused: the profile imports a file outside the target: pass --trust";
 /// Exit 5: the Applied manifest is malformed.
 pub const STATE: &str = "refused: the applied manifest of the target is not valid";
+/// Exit 4: a dry run found a switch journal that [`recover`] has to finish first.
+pub const PENDING: &str = "refused: an interrupted switch is pending: run fleet profile recover";
+
+const CAPTURE_ORIGIN: &str = "local";
+const CAPTURE_PROVENANCE: &str = "capture-drift";
 
 const TARGETS_DIR: &str = "targets";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -76,6 +85,30 @@ pub struct Applied {
     /// The hash of the applied Profile.
     pub hash: ProfileHash,
     /// `allow` rules held back for lack of `--trust`.
+    pub withheld_allow: Vec<String>,
+}
+
+/// What a switch does when the Target has Drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriftMode {
+    /// Refuse the switch with [`DRIFT`]; the default.
+    Refuse,
+    /// Capture the live Target as a new Local ref of this name, then switch.
+    Capture(RefName),
+    /// Switch anyway: the Profile overwrites the drifted owned files and keys.
+    Discard,
+}
+
+/// What a dry run of a switch found. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// The hash of the Profile the switch would apply.
+    pub hash: ProfileHash,
+    /// The drifted paths, sorted, as [`drifted_paths`] reports them.
+    pub drift: Vec<String>,
+    /// Whether the switch would capture a Baseline first.
+    pub first: bool,
+    /// `allow` rules the switch would hold back for lack of `--trust`.
     pub withheld_allow: Vec<String>,
 }
 
@@ -343,46 +376,72 @@ fn write_settings(fs: &impl Fs, paths: &Paths, txn: &Txn, bytes: &[u8]) -> Resul
     Ok(result?)
 }
 
-/// Applies the Local ref `name` to `target`, finishing an interrupted switch first.
-///
-/// `target` is the canonical Target path. The switch refuses Drift against the Applied
-/// manifest and an unowned file with other bytes. Before the first switch on a Target it
-/// captures the Baseline, which holds every unowned unit the switch adopts or overwrites; an
-/// unowned skill directory with other content is then overwritten. On a failure the
-/// engine rolls the switch back before it returns; when that fails too, the journal stays and
-/// [`recover`] finishes the job. Once the switch commits it reports success, and a cleanup
-/// that fails after that point is left to [`recover`].
+/// The paths of `target` that drifted from its Applied manifest, sorted; empty before the
+/// first switch. Settings Drift is reported as `settings.json`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Conflict`] for Drift, an unowned collision, a Baseline that cannot be
-/// captured or an invalid journal,
-/// [`CliError::Content`] for a refused plan, a store failure or a cap, and
-/// [`CliError::Refused`] for an unknown ref.
-pub fn switch(
+/// Returns [`CliError::Content`] for a malformed manifest, a store failure, a symlink or a cap
+/// in the Target, or an I/O error.
+pub fn drifted_paths(fs: &impl Fs, store: &Store, target: &Path) -> Result<Vec<String>, CliError> {
+    let Some(applied) = read_manifest(fs, &Paths::new(store, target))? else {
+        return Ok(Vec::new());
+    };
+    let active = store.get(&applied.hash).map_err(store_error)?;
+    let snapshot = read_target(fs, target)?;
+    Ok(drift::drifted_paths(&applied, &active, &snapshot))
+}
+
+struct Prepared {
+    hash: ProfileHash,
+    previous: Option<Manifest>,
+    snapshot: TargetSnapshot,
+    plan: projection::Plan,
+    drift: Vec<String>,
+    captured: Option<Profile>,
+}
+
+fn capture_drift(snapshot: &TargetSnapshot) -> Result<Profile, CliError> {
+    let captured = projection::capture(TargetKind::User, snapshot).map_err(capture_refusal)?;
+    scan_secrets(&captured.profile)?;
+    Ok(captured.profile)
+}
+
+fn prepare(
     fs: &impl Fs,
     store: &Store,
-    lock: &StoreLock,
-    target: &Path,
+    paths: &Paths,
     name: &RefName,
     trust: Trust,
-) -> Result<Applied, CliError> {
-    recover(fs, store, lock, target)?;
-    let paths = Paths::new(store, target);
+    mode: &DriftMode,
+) -> Result<Prepared, CliError> {
     let refs = store.read_refs().map_err(store_error)?;
     let hash = refs.get(name).ok_or(CliError::Refused(UNKNOWN_REF))?.hash;
     let profile = store.get(&hash).map_err(store_error)?;
-    let previous = read_manifest(fs, &paths)?;
+    let previous = read_manifest(fs, paths)?;
     let owned = previous
         .as_ref()
         .map_or_else(Owned::default, |m| m.owned.clone());
-    let snapshot = read_target(fs, target)?;
-    if let Some(applied) = &previous {
-        let active = store.get(&applied.hash).map_err(store_error)?;
-        if drift::drifted(applied, &active, &snapshot) {
-            return Err(CliError::Conflict(DRIFT));
+    let snapshot = read_target(fs, &paths.target)?;
+    let drift = match &previous {
+        Some(applied) => {
+            let active = store.get(&applied.hash).map_err(store_error)?;
+            drift::drifted_paths(applied, &active, &snapshot)
         }
+        None => Vec::new(),
+    };
+    if !drift.is_empty() && *mode == DriftMode::Refuse {
+        return Err(CliError::Conflict(DRIFT));
     }
+    let captured = match mode {
+        DriftMode::Capture(new) => {
+            if refs.get(new).is_some() {
+                return Err(CliError::Conflict(NAME_TAKEN));
+            }
+            Some(capture_drift(&snapshot)?)
+        }
+        DriftMode::Refuse | DriftMode::Discard => None,
+    };
     let plan = projection::apply_plan(&PlanInput {
         kind: TargetKind::User,
         profile: &profile,
@@ -395,6 +454,123 @@ pub fn switch(
     .map_err(plan_error)?;
     if plan.writes.iter().any(|w| w.prior == Prior::Conflict) {
         return Err(CliError::Conflict(UNOWNED));
+    }
+    Ok(Prepared {
+        hash,
+        previous,
+        snapshot,
+        plan,
+        drift,
+        captured,
+    })
+}
+
+fn store_capture(
+    store: &Store,
+    lock: &StoreLock,
+    name: &RefName,
+    profile: &Profile,
+) -> Result<(), CliError> {
+    let mut refs = store.read_refs().map_err(store_error)?;
+    if refs.get(name).is_some() {
+        return Err(CliError::Conflict(NAME_TAKEN));
+    }
+    let hash = store.put(lock, profile).map_err(store_error)?;
+    refs.insert(
+        name.clone(),
+        RefEntry {
+            hash,
+            origin: CAPTURE_ORIGIN.to_owned(),
+            provenance: CAPTURE_PROVENANCE.to_owned(),
+        },
+    );
+    store.write_refs(lock, &refs).map_err(store_error)
+}
+
+/// Plans the switch of `target` to `name` with the checks of [`switch_with`] and writes
+/// nothing: no lock, no recovery, no capture, no Baseline.
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] with [`PENDING`] when a switch journal exists, and the
+/// refusals of [`switch_with`] otherwise.
+pub fn preview(
+    fs: &impl Fs,
+    store: &Store,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+    mode: &DriftMode,
+) -> Result<Preview, CliError> {
+    let paths = Paths::new(store, target);
+    if fs.entry(&paths.journal())? != Entry::Absent {
+        return Err(CliError::Conflict(PENDING));
+    }
+    let prepared = prepare(fs, store, &paths, name, trust, mode)?;
+    Ok(Preview {
+        hash: prepared.hash,
+        drift: prepared.drift,
+        first: prepared.previous.is_none(),
+        withheld_allow: prepared.plan.withheld_allow,
+    })
+}
+
+/// Applies the Local ref `name` to `target` and refuses Drift: [`switch_with`] under
+/// [`DriftMode::Refuse`].
+///
+/// # Errors
+///
+/// Returns the errors of [`switch_with`].
+pub fn switch(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+) -> Result<Applied, CliError> {
+    switch_with(fs, store, lock, target, name, trust, &DriftMode::Refuse)
+}
+
+/// Applies the Local ref `name` to `target`, finishing an interrupted switch first.
+///
+/// `target` is the canonical Target path. Drift against the Applied manifest is handled as
+/// `mode` says: refused, captured under a new Local ref first, or overwritten. With
+/// [`DriftMode::Capture`] the capture runs the secret scan, and the new ref is stored under the
+/// same lock before the journal is written. The switch refuses an unowned file with other bytes. Before the first switch on a Target it
+/// captures the Baseline, which holds every unowned unit the switch adopts or overwrites; an
+/// unowned skill directory with other content is then overwritten. On a failure the
+/// engine rolls the switch back before it returns; when that fails too, the journal stays and
+/// [`recover`] finishes the job. Once the switch commits it reports success, and a cleanup
+/// that fails after that point is left to [`recover`].
+///
+/// # Errors
+///
+/// Returns [`CliError::Conflict`] for refused Drift, an unowned collision, a Baseline that
+/// cannot be captured, a capture name that exists or an invalid journal,
+/// [`CliError::Content`] for a refused plan, a secret in a capture, a store failure or a cap,
+/// and [`CliError::Refused`] for an unknown ref.
+pub fn switch_with(
+    fs: &impl Fs,
+    store: &Store,
+    lock: &StoreLock,
+    target: &Path,
+    name: &RefName,
+    trust: Trust,
+    mode: &DriftMode,
+) -> Result<Applied, CliError> {
+    recover(fs, store, lock, target)?;
+    let paths = Paths::new(store, target);
+    let Prepared {
+        hash,
+        previous,
+        snapshot,
+        plan,
+        captured,
+        ..
+    } = prepare(fs, store, &paths, name, trust, mode)?;
+    if let (DriftMode::Capture(new), Some(profile)) = (mode, &captured) {
+        store_capture(store, lock, new, profile)?;
     }
     if previous.is_none() {
         baseline::capture(store, lock, target, &plan, &snapshot)?;

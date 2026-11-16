@@ -590,13 +590,15 @@ mod local_verbs {
 
     use clap::Parser;
     use fleet_cli::profile::local::{
-        ACTIVE_REF, BASELINE_REF, CAP, HOSTILE_PATH, INVALID, LOCK_HELD, MANAGED_BLOCK, NAME_TAKEN,
-        NO_ACTIVE, NOT_DIR, RESERVED, SECRET, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF,
-        active_path,
+        ACTIVE_REF, ALLOW_NEEDS_TRUST, BASELINE_REF, CAP, FOREIGN, HOSTILE_PATH, INVALID,
+        LOCK_HELD, MANAGED_BLOCK, NAME_TAKEN, NO_ACTIVE, NO_BASELINE, NOT_DIR, RESERVED, SECRET,
+        SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF, active_path,
     };
+    use fleet_cli::profile_apply::{DRIFT, Entry, Fs, RealFs, switch};
     use fleet_cli::profile_store::{RefEntry, RefName, Store, StoreRoot, resolve_store_root};
     use fleet_cli::{Cli, CliError, run};
     use fleet_core::Profile;
+    use fleet_core::profile::projection::Trust;
 
     async fn fleet_with(
         home: &Path,
@@ -1449,5 +1451,463 @@ mod local_verbs {
             assert_eq!(out.lines().count(), 1, "{out}");
             assert!(out.starts_with(&format!("captured {ref_name} ")), "{out}");
         }
+    }
+
+    fn snap(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    stack.push(path);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    async fn source(home: &Path, name: &str, text: &str) {
+        let dir = home.join(format!("src-{name}"));
+        put(&dir, "CLAUDE.md", text.as_bytes());
+        put(&dir, "skills/alpha/SKILL.md", b"alpha skill\n");
+        capture(home, name, &dir).await;
+    }
+
+    fn live(home: &Path) -> PathBuf {
+        let dir = home.join("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn use_ok(home: &Path, dir: &Path, extra: &[&str]) -> String {
+        let mut args = vec!["profile", "use"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--target", arg(dir)]);
+        let (result, out) = fleet(home, &args).await;
+        result.unwrap();
+        out
+    }
+
+    async fn applied_one(home: &Path) -> PathBuf {
+        source(home, "one", "one\n").await;
+        source(home, "two", "two\n").await;
+        let dir = live(home);
+        use_ok(home, &dir, &["one"]).await;
+        dir
+    }
+
+    fn read(dir: &Path, rel: &str) -> String {
+        std::fs::read_to_string(dir.join(rel)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn use_applies_a_clean_switch_and_current_reports_it() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        let out = use_ok(home.path(), &dir, &["two"]).await;
+        let hash = stored_hash(home.path(), "two");
+        assert_eq!(out, format!("using two {hash}\n"));
+        assert_eq!(read(&dir, "CLAUDE.md"), "two\n");
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!("ref: two\nhash: {hash}\norigin: local\nprovenance: capture\ndrift: none\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn current_lists_drifted_paths_and_never_their_content() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited-secret-words\n");
+        put(&dir, "skills/alpha/a\u{2028}b.md", b"x\n");
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.contains("drift: CLAUDE.md\n"), "{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("drift: ")).count(),
+            2,
+            "{out}"
+        );
+        assert!(!out.contains("edited-secret-words"), "{out}");
+        assert!(!out.contains('\u{2028}'), "{out}");
+    }
+
+    #[tokio::test]
+    async fn current_without_an_active_ref_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = live(home.path());
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        assert_refused(result, 1, NO_ACTIVE);
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn use_on_drift_exits_4_names_the_paths_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited\n");
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "use", "two", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 4, DRIFT);
+        assert_eq!(out, "drift: CLAUDE.md\n");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn capture_drift_stores_the_live_state_then_switches() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited\n");
+        let out = use_ok(home.path(), &dir, &["two", "--capture-drift", "kept"]).await;
+        let kept = stored(home.path(), "kept");
+        assert_eq!(kept.claude_md.as_deref(), Some("edited\n"));
+        assert_eq!(kept.skills.len(), 1);
+        assert_eq!(
+            out,
+            format!(
+                "captured kept {}\nusing two {}\n",
+                stored_hash(home.path(), "kept"),
+                stored_hash(home.path(), "two")
+            )
+        );
+        assert_eq!(read(&dir, "CLAUDE.md"), "two\n");
+    }
+
+    #[tokio::test]
+    async fn capture_drift_under_the_reserved_name_is_a_usage_error() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited\n");
+        let before = snap(home.path());
+        let (result, _) = fleet(
+            home.path(),
+            &[
+                "profile",
+                "use",
+                "two",
+                "--capture-drift",
+                "Baseline",
+                "--target",
+                arg(&dir),
+            ],
+        )
+        .await;
+        assert_refused(result, 2, RESERVED);
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn discard_drift_restores_the_target() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited\n");
+        put(&dir, "skills/alpha/extra.md", b"x\n");
+        use_ok(home.path(), &dir, &["one", "--discard-drift"]).await;
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+        assert!(!dir.join("skills/alpha/extra.md").exists());
+        let (result, out) =
+            fleet(home.path(), &["profile", "current", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.ends_with("drift: none\n"), "{out}");
+    }
+
+    #[test]
+    fn both_drift_flags_are_refused_by_the_parser() {
+        let err = Cli::try_parse_from([
+            "fleet",
+            "profile",
+            "use",
+            "two",
+            "--capture-drift",
+            "kept",
+            "--discard-drift",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[tokio::test]
+    async fn a_foreign_ref_needs_trust_and_without_it_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = live(home.path());
+        add_ref(home.path(), "theirs", "server=x owner=y name=z version=1");
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "use", "theirs", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 5, FOREIGN);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_foreign_ref_with_trust_is_shown_then_applied() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = live(home.path());
+        add_ref(home.path(), "theirs", "server=x owner=y name=z version=1");
+        let out = use_ok(home.path(), &dir, &["theirs", "--trust"]).await;
+        assert!(out.contains("+++ theirs"), "{out}");
+        assert!(
+            out.ends_with(&format!(
+                "using theirs {}\n",
+                stored_hash(home.path(), "theirs")
+            )),
+            "{out}"
+        );
+        assert_eq!(read(&dir, "CLAUDE.md"), "b");
+    }
+
+    #[tokio::test]
+    async fn allow_rules_need_trust_even_on_a_local_ref() {
+        let home = tempfile::tempdir().unwrap();
+        let src = home.path().join("src-allow");
+        put(&src, "CLAUDE.md", b"one\n");
+        put(
+            &src,
+            "settings.json",
+            br#"{"permissions":{"allow":["Bash(ls)"]}}"#,
+        );
+        capture(home.path(), "allowing", &src).await;
+        let dir = live(home.path());
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "use", "allowing", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 5, ALLOW_NEEDS_TRUST);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+        use_ok(home.path(), &dir, &["allowing", "--trust"]).await;
+        assert!(read(&dir, "settings.json").contains("Bash(ls)"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_writes_nothing_and_prints_the_plan() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(&dir, "CLAUDE.md", b"edited\n");
+        let before = snap(home.path());
+        let out = use_ok(
+            home.path(),
+            &dir,
+            &["two", "--dry-run", "--capture-drift", "kept"],
+        )
+        .await;
+        assert_eq!(
+            out,
+            format!(
+                "drift: CLAUDE.md\nwould capture kept\nwould use two {}\n",
+                stored_hash(home.path(), "two")
+            )
+        );
+        assert_eq!(snap(home.path()), before);
+        let fresh = home.path().join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        let before = snap(home.path());
+        let out = use_ok(home.path(), &fresh, &["one", "--dry-run"]).await;
+        assert!(out.starts_with("would capture a baseline\n"), "{out}");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn use_with_the_store_lock_held_exits_4_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        source(home.path(), "one", "one\n").await;
+        let dir = live(home.path());
+        let held = store(home.path());
+        let lock = held.lock().unwrap();
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &["profile", "use", "one", "--target", arg(&dir)],
+        )
+        .await;
+        assert_refused(result, 4, LOCK_HELD);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+        drop(lock);
+        use_ok(home.path(), &dir, &["one"]).await;
+    }
+
+    #[tokio::test]
+    async fn restore_applies_the_baseline() {
+        let home = tempfile::tempdir().unwrap();
+        source(home.path(), "one", "one\n").await;
+        let dir = live(home.path());
+        put(&dir, "CLAUDE.md", b"one\n");
+        put(&dir, "skills/alpha/SKILL.md", b"mine\n");
+        use_ok(home.path(), &dir, &["one"]).await;
+        assert_eq!(read(&dir, "skills/alpha/SKILL.md"), "alpha skill\n");
+        let (result, out) =
+            fleet(home.path(), &["profile", "restore", "--target", arg(&dir)]).await;
+        result.unwrap();
+        assert!(out.starts_with("using baseline "), "{out}");
+        assert_eq!(read(&dir, "skills/alpha/SKILL.md"), "mine\n");
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+    }
+
+    #[tokio::test]
+    async fn restore_without_a_baseline_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = live(home.path());
+        let (result, out) =
+            fleet(home.path(), &["profile", "restore", "--target", arg(&dir)]).await;
+        assert_refused(result, 1, NO_BASELINE);
+        assert_eq!(out, "");
+    }
+
+    struct CrashFs {
+        real: RealFs,
+        calls: std::cell::Cell<usize>,
+        crash_at: usize,
+    }
+
+    impl CrashFs {
+        fn step(&self) -> std::io::Result<()> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n >= self.crash_at {
+                return Err(std::io::Error::other("injected crash"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Fs for CrashFs {
+        fn entry(&self, path: &Path) -> std::io::Result<Entry> {
+            self.real.entry(path)
+        }
+        fn list(&self, path: &Path, cap: usize) -> std::io::Result<Vec<String>> {
+            self.real.list(path, cap)
+        }
+        fn read(&self, path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+            self.real.read(path, cap)
+        }
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.real.canonicalize(path)
+        }
+        fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.create_dir_all(path)
+        }
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.step()?;
+            self.real.write(path, bytes)
+        }
+        fn copy_mode(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.copy_mode(from, to)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.rename(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.remove_file(path)
+        }
+        fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.remove_dir_all(path)
+        }
+        fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+            self.step()?;
+            self.real.sync_dir(path)
+        }
+    }
+
+    const MAX_CRASH_STEPS: usize = 200;
+
+    async fn interrupted(committed: bool) -> Option<(tempfile::TempDir, PathBuf)> {
+        for crash_at in 0..MAX_CRASH_STEPS {
+            let home = tempfile::tempdir().unwrap();
+            let dir = applied_one(home.path()).await;
+            let target = std::fs::canonicalize(&dir).unwrap();
+            let opened = store(home.path());
+            let lock = opened.lock().unwrap();
+            let fs = CrashFs {
+                real: RealFs,
+                calls: std::cell::Cell::new(0),
+                crash_at,
+            };
+            let two = RefName::new("two").unwrap();
+            let result = switch(&fs, &opened, &lock, &target, &two, Trust::Untrusted);
+            let journal =
+                active_path(root(home.path()).path(), &target).with_file_name("journal.json");
+            let text = std::fs::read_to_string(&journal).unwrap_or_default();
+            let found = if committed {
+                result.is_ok() && text.contains("committed")
+            } else {
+                result.is_err() && text.contains("staged")
+            };
+            if found {
+                drop(lock);
+                return Some((home, dir));
+            }
+        }
+        None
+    }
+
+    async fn recover_out(home: &Path, dir: &Path) -> String {
+        let (result, out) = fleet(home, &["profile", "recover", "--target", arg(dir)]).await;
+        result.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn recover_with_no_journal_does_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        assert_eq!(recover_out(home.path(), &dir).await, "recovered: nothing\n");
+    }
+
+    #[tokio::test]
+    async fn recover_rolls_a_staged_switch_back() {
+        let (home, dir) = interrupted(false).await.unwrap();
+        assert_eq!(
+            recover_out(home.path(), &dir).await,
+            "recovered: rolled back\n"
+        );
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
+        assert_eq!(recover_out(home.path(), &dir).await, "recovered: nothing\n");
+    }
+
+    #[tokio::test]
+    async fn recover_rolls_a_committed_switch_forward() {
+        let (home, dir) = interrupted(true).await.unwrap();
+        assert_eq!(
+            recover_out(home.path(), &dir).await,
+            "recovered: rolled forward\n"
+        );
+        assert_eq!(read(&dir, "CLAUDE.md"), "two\n");
+        assert_eq!(recover_out(home.path(), &dir).await, "recovered: nothing\n");
+    }
+
+    #[tokio::test]
+    async fn recover_with_the_store_lock_held_exits_4() {
+        let (home, dir) = interrupted(false).await.unwrap();
+        let held = store(home.path());
+        let _lock = held.lock().unwrap();
+        let (result, out) =
+            fleet(home.path(), &["profile", "recover", "--target", arg(&dir)]).await;
+        assert_refused(result, 4, LOCK_HELD);
+        assert_eq!(out, "");
+        assert_eq!(read(&dir, "CLAUDE.md"), "one\n");
     }
 }
