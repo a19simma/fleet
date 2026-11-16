@@ -389,6 +389,29 @@ pub enum ProfileAction {
     /// bytes, hash and contents, and store it under a local name. Does not apply it; a refusal
     /// stores nothing.
     Pull(profile_sync::PullArgs),
+    /// Apply a local profile to the target. Refuses on drift unless told to capture or
+    /// discard it; a profile from another origin or with allow rules needs `--trust`.
+    Use(profile::local::UseArgs),
+    /// Print the active local profile, its hash, origin, provenance and drifted paths.
+    Current {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Apply the baseline captured before the first `use` on the target.
+    Restore(profile::local::RestoreArgs),
+    /// Finish or roll back an interrupted switch on the target.
+    Recover {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
     /// Delete store objects no local profile, active pointer or switch journal refers to.
     Gc {
         /// Store root; beats `FLEET_PROFILE_STORE`.
@@ -1286,6 +1309,14 @@ async fn run_profile(
         }
         ProfileAction::Gc { store, dry_run } => {
             profile::local::gc(store.as_deref(), dry_run, local, out)
+        }
+        ProfileAction::Use(args) => profile::local::use_ref(&args, local, out),
+        ProfileAction::Restore(args) => profile::local::restore(&args, local, out),
+        ProfileAction::Current { target, store } => {
+            profile::local::current(target.as_deref(), store.as_deref(), local, out)
+        }
+        ProfileAction::Recover { target, store } => {
+            profile::local::recover(target.as_deref(), store.as_deref(), local, out)
         }
         ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
         ProfileAction::Pull(args) => run_pull(&args, env, local, timeouts, out).await,

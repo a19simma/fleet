@@ -356,6 +356,7 @@ pub mod local {
 
     use fleet_core::profile::projection::{
         self, AGENTS_DIR, CLAUDE_MD, CTX_DIR, CaptureError, SKILLS_DIR, TargetKind, TargetSnapshot,
+        Trust,
     };
     use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
     use fleet_core::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, Profile, ProfileHash, ProfileInvalid};
@@ -366,6 +367,7 @@ pub mod local {
     use sha2::{Digest, Sha256};
 
     use crate::CliError;
+    use crate::profile_apply::{self, DriftMode, RealFs, Recovered};
     use crate::profile_store::{
         RefEntry, RefName, Refs, STORE_VAR, Store, StoreError, StoreRoot, resolve_store_root,
     };
@@ -409,6 +411,17 @@ pub mod local {
     pub const NOT_DIR: &str = "the target is not a directory";
     /// Exit 2: `HOME` is unset or relative.
     pub const NO_HOME: &str = "HOME must be set to an absolute path";
+    /// Exit 5: `use` of a ref whose origin is not this machine, without `--trust`.
+    pub const FOREIGN: &str =
+        "refused: the profile did not originate on this machine: pass --trust to apply it";
+    /// Exit 5: `use` of a Profile with `allow` rules, without `--trust`.
+    pub const ALLOW_NEEDS_TRUST: &str =
+        "refused: the profile holds allow rules: pass --trust to apply it";
+    /// Exit 1: `restore` on a Target that has no Baseline.
+    pub const NO_BASELINE: &str = "no baseline was captured for the target";
+
+    const LOCAL_ORIGIN: &str = "local";
+    const NONE: &str = "-";
 
     const BASELINE: &str = "baseline";
     const SETTINGS_FILE: &str = "settings.json";
@@ -514,7 +527,7 @@ pub mod local {
         }
     }
 
-    fn capture_refusal(e: CaptureError) -> CliError {
+    pub(crate) fn capture_refusal(e: CaptureError) -> CliError {
         CliError::Content(match e {
             CaptureError::SettingsShape => SETTINGS,
             CaptureError::ManagedBlock => MANAGED_BLOCK,
@@ -777,7 +790,7 @@ pub mod local {
         }
     }
 
-    fn scan_secrets(profile: &Profile) -> Result<(), CliError> {
+    pub(crate) fn scan_secrets(profile: &Profile) -> Result<(), CliError> {
         let scanner = secret_scanner();
         let value: Value = serde_json::from_slice(&profile.canonical_json())
             .map_err(|_| CliError::Content(INVALID))?;
@@ -1198,6 +1211,289 @@ pub mod local {
                 writeln!(out, "removed {hash}")?;
             }
         }
+        Ok(())
+    }
+
+    /// Arguments of `fleet profile use`.
+    #[derive(Debug, clap::Args)]
+    pub struct UseArgs {
+        /// Local profile name.
+        pub name: String,
+        /// Target directory; `~/.claude` when absent. A relative path is resolved once.
+        #[arg(long)]
+        pub target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        pub store: Option<PathBuf>,
+        /// Plan the switch and print it without writing anything.
+        #[arg(long)]
+        pub dry_run: bool,
+        /// On Drift, capture the live target as a new local profile of this name first.
+        #[arg(long, value_name = "NAME", conflicts_with = "discard_drift")]
+        pub capture_drift: Option<String>,
+        /// On Drift, overwrite the drifted files and keys.
+        #[arg(long)]
+        pub discard_drift: bool,
+        /// Apply a profile from another origin, its allow rules and imports outside the target.
+        #[arg(long)]
+        pub trust: bool,
+    }
+
+    /// Arguments of `fleet profile restore`.
+    #[derive(Debug, clap::Args)]
+    pub struct RestoreArgs {
+        /// Target directory; `~/.claude` when absent. A relative path is resolved once.
+        #[arg(long)]
+        pub target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        pub store: Option<PathBuf>,
+        /// Plan the switch and print it without writing anything.
+        #[arg(long)]
+        pub dry_run: bool,
+        /// Apply imports outside the target held in the baseline.
+        #[arg(long)]
+        pub trust: bool,
+    }
+
+    struct Apply<'a> {
+        store: &'a Store,
+        target: &'a Path,
+        name: &'a RefName,
+        mode: DriftMode,
+        trust: bool,
+        dry_run: bool,
+    }
+
+    fn has_allow(profile: &Profile) -> bool {
+        !profile.allow.is_empty()
+            || profile
+                .settings
+                .as_ref()
+                .and_then(|s| s.permissions.as_ref())
+                .is_some_and(|p| !p.allow.is_empty())
+    }
+
+    fn write_drift(report: &mut String, label: &str, drift: &[String]) {
+        for path in drift {
+            let _ = writeln!(report, "{label}: {}", one_line(path));
+        }
+    }
+
+    fn apply(job: &Apply<'_>, out: &mut impl Write) -> Result<(), CliError> {
+        let lock = if job.dry_run {
+            None
+        } else {
+            Some(job.store.lock().map_err(store_error)?)
+        };
+        let refs = job.store.read_refs().map_err(store_error)?;
+        let entry = refs.get(job.name).ok_or(CliError::Refused(UNKNOWN_REF))?;
+        let profile = checked(job.store, entry)?;
+        let foreign = entry.origin != LOCAL_ORIGIN && entry.origin != BASELINE;
+        if !job.trust && foreign {
+            return Err(CliError::Content(FOREIGN));
+        }
+        if !job.trust && has_allow(&profile) {
+            return Err(CliError::Content(ALLOW_NEEDS_TRUST));
+        }
+        let trust = if job.trust {
+            Trust::Trusted
+        } else {
+            Trust::Untrusted
+        };
+        let label = job.name.as_str();
+        let mut report = String::new();
+        if foreign {
+            report.push_str(&render_diff(
+                ("none", &Profile::default()),
+                (label, &profile),
+            ));
+        }
+        let Some(lock) = lock else {
+            let preview =
+                profile_apply::preview(&RealFs, job.store, job.target, job.name, trust, &job.mode)
+                    .inspect_err(|e| drift_refused(job, e, out))?;
+            write_drift(&mut report, "drift", &preview.drift);
+            if let DriftMode::Capture(new) = &job.mode {
+                let _ = writeln!(report, "would capture {}", new.as_str());
+            }
+            if preview.first {
+                let _ = writeln!(report, "would capture a baseline");
+            }
+            let _ = writeln!(report, "would use {label} {}", preview.hash);
+            out.write_all(report.as_bytes())?;
+            return Ok(());
+        };
+        let applied = profile_apply::switch_with(
+            &RealFs, job.store, &lock, job.target, job.name, trust, &job.mode,
+        )
+        .inspect_err(|e| drift_refused(job, e, out))?;
+        if let DriftMode::Capture(new) = &job.mode {
+            let refs = job.store.read_refs().map_err(store_error)?;
+            if let Some(entry) = refs.get(new) {
+                let _ = writeln!(report, "captured {} {}", new.as_str(), entry.hash);
+            }
+        }
+        let _ = writeln!(report, "using {label} {}", applied.hash);
+        out.write_all(report.as_bytes())?;
+        Ok(())
+    }
+
+    fn drift_refused(job: &Apply<'_>, e: &CliError, out: &mut impl Write) {
+        if !matches!(e, CliError::Conflict(m) if *m == profile_apply::DRIFT) {
+            return;
+        }
+        if let Ok(drift) = profile_apply::drifted_paths(&RealFs, job.store, job.target) {
+            let mut report = String::new();
+            write_drift(&mut report, "drift", &drift);
+            let _ = out.write_all(report.as_bytes());
+        }
+    }
+
+    /// `fleet profile use`: apply a Local ref to the Target through the journaled switch.
+    ///
+    /// A ref whose origin is not `local` or a Baseline, or a Profile with `allow` rules, needs
+    /// `trust`. A foreign Profile is printed in full, sanitised, before it is applied. On a
+    /// Drift refusal the drifted paths are printed, sanitised, never their content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Conflict`] for Drift, a held lock, an unowned collision, a taken
+    /// capture name or a pending journal on a dry run, [`CliError::Content`] for a missing
+    /// `--trust`, a secret, a cap or a refused plan, [`CliError::Refused`] for an unknown ref,
+    /// and [`CliError::Usage`] for a bad or reserved name.
+    pub fn use_ref(args: &UseArgs, env: &LocalEnv, out: &mut impl Write) -> Result<(), CliError> {
+        let name = ref_name(&args.name)?;
+        let mode = match (&args.capture_drift, args.discard_drift) {
+            (Some(raw), _) => {
+                let new = ref_name(raw)?;
+                if is_reserved(&new) {
+                    return Err(CliError::Usage(RESERVED.into()));
+                }
+                DriftMode::Capture(new)
+            }
+            (None, true) => DriftMode::Discard,
+            (None, false) => DriftMode::Refuse,
+        };
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, args.store.as_deref())?;
+        let target = paths.target(args.target.as_deref())?;
+        let store = Store::open(&root).map_err(store_error)?;
+        apply(
+            &Apply {
+                store: &store,
+                target: &target,
+                name: &name,
+                mode,
+                trust: args.trust,
+                dry_run: args.dry_run,
+            },
+            out,
+        )
+    }
+
+    /// `fleet profile restore`: `use` of the Baseline captured for the Target.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Refused`] with [`NO_BASELINE`] when the Target has none, and the
+    /// errors of [`use_ref`] otherwise.
+    pub fn restore(
+        args: &RestoreArgs,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, args.store.as_deref())?;
+        let target = paths.target(args.target.as_deref())?;
+        let store = Store::open(&root).map_err(store_error)?;
+        let id = target_id(&target);
+        let refs = store.read_refs().map_err(store_error)?;
+        let name = refs
+            .iter()
+            .find(|(_, e)| e.origin == BASELINE && e.provenance == id)
+            .map(|(n, _)| n.clone())
+            .ok_or(CliError::Refused(NO_BASELINE))?;
+        apply(
+            &Apply {
+                store: &store,
+                target: &target,
+                name: &name,
+                mode: DriftMode::Refuse,
+                trust: args.trust,
+                dry_run: args.dry_run,
+            },
+            out,
+        )
+    }
+
+    /// `fleet profile current`: the Active ref of the Target, its hash, origin and provenance,
+    /// and the drifted paths. Text is sanitised; file content is never printed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Refused`] with [`NO_ACTIVE`] when no ref is active, and
+    /// [`CliError::Content`] for a tampered pointer, manifest or store.
+    pub fn current(
+        target: Option<&Path>,
+        store: Option<&Path>,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let target = paths.target(target)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let (name, hash) =
+            read_active(&active_path(root.path(), &target))?.ok_or(CliError::Refused(NO_ACTIVE))?;
+        let refs = opened.read_refs().map_err(store_error)?;
+        let entry = refs.get(&name).filter(|e| e.hash == hash);
+        let drift = profile_apply::drifted_paths(&RealFs, &opened, &target)?;
+        let mut report = String::new();
+        let _ = writeln!(report, "ref: {}", name.as_str());
+        let _ = writeln!(report, "hash: {hash}");
+        let _ = writeln!(
+            report,
+            "origin: {}",
+            entry.map_or_else(|| NONE.to_owned(), |e| one_line(&e.origin))
+        );
+        let _ = writeln!(
+            report,
+            "provenance: {}",
+            entry.map_or_else(|| NONE.to_owned(), |e| one_line(&e.provenance))
+        );
+        if drift.is_empty() {
+            let _ = writeln!(report, "drift: none");
+        }
+        write_drift(&mut report, "drift", &drift);
+        out.write_all(report.as_bytes())?;
+        Ok(())
+    }
+
+    /// `fleet profile recover`: under the store lock, finish or roll back an interrupted
+    /// switch on the Target and print what happened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Conflict`] for a held lock or an invalid journal, which is kept.
+    pub fn recover(
+        target: Option<&Path>,
+        store: Option<&Path>,
+        env: &LocalEnv,
+        out: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let paths = Paths::new(env)?;
+        let root = paths.store_root(env, store)?;
+        let target = paths.target(target)?;
+        let opened = Store::open(&root).map_err(store_error)?;
+        let lock = opened.lock().map_err(store_error)?;
+        let done = profile_apply::recover(&RealFs, &opened, &lock, &target)?;
+        let word = match done {
+            Recovered::Nothing => "nothing",
+            Recovered::RolledBack => "rolled back",
+            Recovered::RolledForward => "rolled forward",
+        };
+        writeln!(out, "recovered: {word}")?;
         Ok(())
     }
 

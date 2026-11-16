@@ -5,33 +5,46 @@
 //! `permissions` entries the manifest does not own never count, so Claude Code adding an
 //! `allow` entry on approval is not Drift.
 
+use std::collections::BTreeSet;
+
 use fleet_core::Profile;
 use fleet_core::profile::projection::TargetSnapshot;
 use serde_json::Value;
 
 use super::record::Manifest;
-use super::sha256_hex;
+use super::{SETTINGS_FILE, sha256_hex};
 
-/// Whether `snapshot` differs from what `manifest` recorded for the applied `profile`.
-pub(super) fn drifted(manifest: &Manifest, profile: &Profile, snapshot: &TargetSnapshot) -> bool {
-    files_drifted(manifest, snapshot) || settings_drifted(manifest, profile, snapshot)
-}
-
-fn files_drifted(manifest: &Manifest, snapshot: &TargetSnapshot) -> bool {
-    let changed = manifest.files.iter().any(|(path, sha)| {
-        snapshot
+/// The Target-relative paths at which `snapshot` differs from what `manifest` recorded for the
+/// applied `profile`, sorted. Settings Drift is reported as `settings.json`.
+pub(super) fn drifted_paths(
+    manifest: &Manifest,
+    profile: &Profile,
+    snapshot: &TargetSnapshot,
+) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for (path, sha) in &manifest.files {
+        let changed = snapshot
             .files
             .get(path)
-            .is_none_or(|bytes| sha256_hex(bytes) != *sha)
-    });
-    let added = snapshot.files.keys().any(|path| {
-        !manifest.files.contains_key(path)
+            .is_none_or(|bytes| sha256_hex(bytes) != *sha);
+        if changed {
+            paths.insert(path.clone());
+        }
+    }
+    for path in snapshot.files.keys() {
+        let added = !manifest.files.contains_key(path)
             && manifest.owned.skill_dirs.iter().any(|dir| {
                 path.strip_prefix(dir.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
-            })
-    });
-    changed || added
+            });
+        if added {
+            paths.insert(path.clone());
+        }
+    }
+    if settings_drifted(manifest, profile, snapshot) {
+        paths.insert(SETTINGS_FILE.to_owned());
+    }
+    paths.into_iter().collect()
 }
 
 fn settings_drifted(manifest: &Manifest, profile: &Profile, snapshot: &TargetSnapshot) -> bool {

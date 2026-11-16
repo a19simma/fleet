@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use super::{BASELINE, store_error};
 use crate::CliError;
-use crate::profile::local::target_id;
+use crate::profile::local::{scan_secrets, target_id};
 use crate::profile_store::{RefEntry, RefName, Refs, Store, StoreLock};
 
 const ORIGIN: &str = "baseline";
@@ -75,7 +75,8 @@ fn name_for(refs: &Refs, id: &str) -> Result<RefName, CliError> {
 /// # Errors
 ///
 /// Returns [`CliError::Conflict`] with [`BASELINE`] when a colliding unit cannot be held
-/// without loss or no Baseline name is free, and a store error otherwise.
+/// without loss or no Baseline name is free, [`CliError::Content`] when a captured text looks
+/// like a secret, and a store error otherwise.
 pub(super) fn capture(
     store: &Store,
     lock: &StoreLock,
@@ -88,6 +89,7 @@ pub(super) fn capture(
     if !captured.dropped.is_empty() {
         return Err(CliError::Conflict(BASELINE));
     }
+    scan_secrets(&captured.profile)?;
     let hash = store.put(lock, &captured.profile).map_err(store_error)?;
     let id = target_id(target);
     let mut refs = store.read_refs().map_err(store_error)?;
