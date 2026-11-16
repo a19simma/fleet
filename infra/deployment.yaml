@@ -76,8 +76,10 @@ spec:
                   optional: true
             - name: FLEET_TRUSTED_PROXY_HOPS
               value: "1"
+            - name: FLEET_UPDATE_HOST
+              value: git.simonmalm.com
             - name: FLEET_UPDATE_REPO
-              value: a19simma/fleet
+              value: simon/fleet-releases
           volumeMounts:
             - name: master-key
               mountPath: /etc/fleet/master-key
