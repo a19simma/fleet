@@ -677,6 +677,28 @@ fn an_unowned_same_name_skill_is_overwritten_baseline_first() -> TestResult {
 }
 
 #[test]
+fn a_case_variant_skill_dir_with_an_invalid_file_is_baseline_first() -> TestResult {
+    let target = snapshot(&[("Skills/Review/notes.md.", "local\n")], None);
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "review".to_owned(),
+            files: vec![file("SKILL.md", "profile review\n")],
+        }],
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &target, Trust::Untrusted)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.prior, Prior::BaselineFirst);
+    assert!(
+        !plan
+            .apply_to(&target)
+            .files
+            .contains_key("Skills/Review/notes.md.")
+    );
+    Ok(())
+}
+
+#[test]
 fn skill_priors_cover_absent_identical_and_owned() -> TestResult {
     let profile = Profile {
         skills: vec![Skill {

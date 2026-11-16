@@ -2,19 +2,22 @@
 //!
 //! [`LocalPath::new`] and [`SkillName::new`] run the [`Profile::validate`] path rules and add
 //! the rules a local write needs on every OS: the ADR-0063 reject set, Windows device names,
-//! trailing dots and spaces, and the `:` stream separator. [`check_collisions`] refuses two
-//! paths that one file system could store as one file, by case or by Unicode normalization.
+//! trailing dots and spaces, and the `:` stream separator. [`LocalPath::key`] gives the
+//! [`PathKey`] a case-insensitive, normalizing file system stores a path under, and
+//! [`check_collisions`] refuses two paths whose keys are equal or where one key is a
+//! directory of the other.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use icu_casemap::CaseMapper;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::profile::{ContextFile, Profile, Skill};
 use crate::text::is_hostile_allowing_joiners;
 use crate::validate::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES, ProfileInvalid};
 
-const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+const DEVICE_NAMES: [&str; 7] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
+const PATH_EXTRA_HOSTILE: [char; 2] = ['\u{200E}', '\u{200F}'];
 const PORT_NAMES: [&str; 2] = ["COM", "LPT"];
 const PORT_DIGITS: [char; 13] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\u{b9}', '\u{b2}', '\u{b3}',
@@ -32,7 +35,7 @@ pub enum LocalPathRefusal {
     TooLong,
     /// A component is longer than [`MAX_COMPONENT_BYTES`] bytes.
     ComponentTooLong,
-    /// The path holds a character from the ADR-0063 reject set.
+    /// The path holds a character from the ADR-0063 reject set, or U+200E or U+200F.
     Hostile,
     /// The path is absolute, a drive path or a UNC path.
     Absolute,
@@ -64,6 +67,8 @@ pub enum LocalPathRefusal {
     NormalizationCollision,
     /// Two paths differ only in case.
     CaseCollision,
+    /// One path is a file and another path stores below it as a directory.
+    FileDirCollision,
 }
 
 impl LocalPathRefusal {
@@ -92,6 +97,7 @@ impl LocalPathRefusal {
                 "two profile paths differ only in unicode normalization"
             }
             Self::CaseCollision => "two profile paths differ only in case",
+            Self::FileDirCollision => "a profile path is both a file and a directory",
         }
     }
 }
@@ -121,7 +127,10 @@ impl LocalPath {
         if path.len() > MAX_PATH_BYTES {
             return Err(LocalPathRefusal::TooLong);
         }
-        if path.chars().any(is_hostile_allowing_joiners) {
+        if path
+            .chars()
+            .any(|c| is_hostile_allowing_joiners(c) || PATH_EXTRA_HOSTILE.contains(&c))
+        {
             return Err(LocalPathRefusal::Hostile);
         }
         if is_absolute(path) {
@@ -151,6 +160,47 @@ impl LocalPath {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The key a case-insensitive, normalizing file system stores this path under.
+    ///
+    /// Each component is decomposed, case folded with the full Unicode fold (`C` and `F`
+    /// rows of `CaseFolding.txt`) and composed to NFC.
+    #[must_use]
+    pub fn key(&self) -> PathKey {
+        PathKey::of_unchecked(&self.0)
+    }
+}
+
+/// The folded NFC components of a [`LocalPath`].
+///
+/// Two paths name one file when their keys are equal. A path lies inside a directory when its
+/// key starts with the directory's key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathKey(Vec<String>);
+
+impl PathKey {
+    /// Keys the `/`-separated components of `path` without checking them.
+    ///
+    /// The fold is the one [`LocalPath::key`] uses. A key built here only answers whether two
+    /// strings name one file or one directory; it never makes a path safe to write.
+    #[must_use]
+    pub fn of_unchecked(path: &str) -> Self {
+        let mapper = CaseMapper::new();
+        Self(
+            path.split('/')
+                .map(|component| {
+                    let decomposed: String = component.nfd().collect();
+                    mapper.fold_string(&decomposed).nfc().collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether `other` equals this key or is a directory above it.
+    #[must_use]
+    pub fn starts_with(&self, other: &Self) -> bool {
+        self.0.starts_with(&other.0)
     }
 }
 
@@ -191,43 +241,40 @@ impl SkillName {
     }
 }
 
-/// Refuses a set of paths in which two would land on one file.
+/// Refuses a set of paths in which two would land on one file or a file on a directory.
 ///
-/// Paths collide when they are equal, equal after NFC, or equal after case folding and NFC.
+/// The keys are sorted, so a key and every key it prefixes sit next to each other, and each
+/// neighbour pair is checked at every depth.
 ///
 /// # Errors
 ///
 /// Returns [`LocalPathRefusal::Duplicate`], [`LocalPathRefusal::NormalizationCollision`] or
-/// [`LocalPathRefusal::CaseCollision`] for the first colliding pair.
+/// [`LocalPathRefusal::CaseCollision`] for two equal keys, and
+/// [`LocalPathRefusal::FileDirCollision`] when one key is a directory of another.
 pub fn check_collisions(paths: &[LocalPath]) -> Result<(), LocalPathRefusal> {
-    let mut composed: HashMap<String, &str> = HashMap::with_capacity(paths.len());
-    let mut folded: HashSet<String> = HashSet::with_capacity(paths.len());
-    for path in paths {
-        let raw = path.as_str();
-        let nfc: String = raw.nfc().collect();
-        if let Some(seen) = composed.get(&nfc) {
-            return Err(if *seen == raw {
+    let mut keyed: Vec<(PathKey, &str)> = paths
+        .iter()
+        .map(|path| (path.key(), path.as_str()))
+        .collect();
+    keyed.sort_unstable();
+    for pair in keyed.windows(2) {
+        let [(key_a, raw_a), (key_b, raw_b)] = pair else {
+            continue;
+        };
+        if key_a == key_b {
+            return Err(if raw_a == raw_b {
                 LocalPathRefusal::Duplicate
-            } else {
+            } else if raw_a.nfc().eq(raw_b.nfc()) {
                 LocalPathRefusal::NormalizationCollision
+            } else {
+                LocalPathRefusal::CaseCollision
             });
         }
-        if !folded.insert(fold(raw)) {
-            return Err(LocalPathRefusal::CaseCollision);
+        if key_b.starts_with(key_a) {
+            return Err(LocalPathRefusal::FileDirCollision);
         }
-        composed.insert(nfc, raw);
     }
     Ok(())
-}
-
-fn fold(text: &str) -> String {
-    let decomposed: String = text.nfd().collect();
-    decomposed
-        .to_lowercase()
-        .to_uppercase()
-        .to_lowercase()
-        .nfc()
-        .collect()
 }
 
 fn is_absolute(path: &str) -> bool {

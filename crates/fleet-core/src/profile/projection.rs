@@ -13,7 +13,9 @@ use yaml_rust2::parser::{Event, Parser};
 
 use crate::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use crate::layer::{Composed, MAX_INSTRUCTION_BYTES};
-use crate::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
+use crate::profile::local_path::{
+    LocalPath, LocalPathRefusal, PathKey, SkillName, check_collisions,
+};
 use crate::profile::{Attribution, ContextFile, Profile, Settings, Skill, Subagent, SubagentError};
 use crate::redact::Redactor;
 use crate::text::{Cap, sanitise_text};
@@ -1276,19 +1278,11 @@ fn opens_import(before: Option<char>) -> bool {
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    match (LocalPath::new(a), LocalPath::new(b)) {
-        (Ok(a), Ok(b)) => check_collisions(&[a, b]).is_err(),
-        _ => false,
-    }
+    PathKey::of_unchecked(a) == PathKey::of_unchecked(b)
 }
 
 fn within(path: &str, unit: &str) -> bool {
-    let depth = unit.split('/').count();
-    let head: Vec<&str> = path.split('/').take(depth).collect();
-    head.len() == depth && same_path(&head.join("/"), unit)
+    PathKey::of_unchecked(path).starts_with(&PathKey::of_unchecked(unit))
 }
 
 fn plan_claude_md(
@@ -1509,4 +1503,24 @@ fn merge_rules(
         );
     }
     Ok(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within;
+
+    #[test]
+    fn within_folds_a_case_variant_head_over_a_trailing_dot_file() {
+        assert!(within("SKILL/x.md.", "skill"));
+    }
+
+    #[test]
+    fn within_folds_a_case_variant_head_over_a_bidi_mark_file() {
+        assert!(within("SKILL/a\u{200E}b", "skill"));
+    }
+
+    #[test]
+    fn within_refuses_a_longer_sibling_name() {
+        assert!(!within("skills/x", "skill"));
+    }
 }
