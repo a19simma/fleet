@@ -16,7 +16,9 @@ use fleet_core::{
     Skill,
 };
 use fleet_proto::v1::{self, GetProfileBlobReply, ProfileRef};
-use fleet_proto::{MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, catalog_kind_from_wire};
+use fleet_proto::{
+    LayerPins, MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, PinnedLayer, catalog_kind_from_wire,
+};
 use fleetd::agent_config::{Bundle, BundleError};
 use fleetd::floor::BoxCeilings;
 use fleetd::layers::{self, Instructions, LayerRefusal};
@@ -718,9 +720,28 @@ fn layer_reply(mode: CoreMode) -> Result<v1::GetJobLayersReply, Box<dyn std::err
     })
 }
 
+fn wire_pin(version: i32, hash: &str) -> Result<PinnedLayer, Box<dyn std::error::Error>> {
+    Ok(PinnedLayer::new(u32::try_from(version)?, hash)?)
+}
+
+fn reply_pins(reply: &v1::GetJobLayersReply) -> Result<LayerPins, Box<dyn std::error::Error>> {
+    let platform = reply
+        .platform
+        .as_ref()
+        .map(|l| wire_pin(l.version, &l.hash))
+        .transpose()?;
+    let box_layer = reply
+        .box_layer
+        .as_ref()
+        .map(|l| wire_pin(l.version, &l.hash))
+        .transpose()?;
+    Ok(LayerPins::new(platform, false, box_layer)?)
+}
+
 fn layered(mode: CoreMode, runner: RunnerKind) -> Result<Instructions, Box<dyn std::error::Error>> {
+    let reply = layer_reply(mode)?;
     Ok(Instructions {
-        layers: layers::verify(&layer_reply(mode)?)?,
+        layers: layers::verify(&reply, &reply_pins(&reply)?)?,
         runner,
     })
 }
@@ -783,13 +804,18 @@ fn golden_layers_v1_full_platform_off_kimi_replace() -> Result<(), Box<dyn std::
 
 #[test]
 fn golden_layers_no_profile_codex() -> Result<(), Box<dyn std::error::Error>> {
-    let bundle = layers::layered_default(
+    let bundle = apply_layered(
+        &Profile::default(),
+        &[],
         &Bundle::default(),
+        &ceilings(),
+        JOB_PROMPT,
         &layered(CoreMode::Append, RunnerKind::Codex)?,
-    )?;
+    )?
+    .bundle;
     assert_eq!(
         bundle.sha256(),
-        "8a7760359f374d4dc199df562c3b4e0ff60052cdb2662ab189d7a6f8bf57311b"
+        "0d82cdbb5e4869d76b7a83cb5b02b5f3ed751606fdf1efd88d5882a561f898e6"
     );
     Ok(())
 }

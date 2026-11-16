@@ -118,31 +118,41 @@ fn dollars(cents: u64) -> String {
     format!("{}.{:02}", cents / 100, cents % 100)
 }
 
-fn default_allow(default: &Bundle) -> Vec<String> {
+fn default_permission(default: &Bundle, key: &str) -> Vec<String> {
     default
         .files()
         .get(std::path::Path::new(SETTINGS))
         .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
-        .and_then(|value| value.pointer("/permissions/allow").cloned())
-        .and_then(|allow| serde_json::from_value(allow).ok())
+        .and_then(|value| value.get("permissions")?.get(key).cloned())
+        .and_then(|list| serde_json::from_value(list).ok())
         .unwrap_or_default()
 }
 
+fn default_allow(default: &Bundle) -> Vec<String> {
+    default_permission(default, "allow")
+}
+
+/// The `settings.json` bytes. With `keep_permissions` the bundle's other `permissions` keys
+/// stay and only `allow` and `deny` are set; without it `permissions` holds those two alone.
 fn settings_json(
     default: &Bundle,
     profile: &Profile,
     allow: &[String],
     deny: &[String],
+    keep_permissions: bool,
 ) -> Vec<u8> {
     let mut root: Map<String, Value> = default
         .files()
         .get(std::path::Path::new(SETTINGS))
         .and_then(|raw| serde_json::from_slice(raw).ok())
         .unwrap_or_default();
-    root.insert(
-        "permissions".to_owned(),
-        json!({ "allow": allow, "deny": deny }),
-    );
+    let mut permissions = match root.remove("permissions") {
+        Some(Value::Object(kept)) if keep_permissions => kept,
+        _ => Map::new(),
+    };
+    permissions.insert("allow".to_owned(), json!(allow));
+    permissions.insert("deny".to_owned(), json!(deny));
+    root.insert("permissions".to_owned(), Value::Object(permissions));
     if let Some(model) = &profile.model {
         root.insert("model".to_owned(), json!(model));
     }
@@ -431,6 +441,9 @@ pub fn apply_effective(
 /// The Platform layer applies only when it is present and the Profile toggle is on. A runner
 /// other than claude also gets `AGENTS.md`, the same bytes as `CLAUDE.md`.
 ///
+/// With [`Profile::default`] and no items, the no-profile case, the Floor applies to the
+/// bundle's own `allow` and `deny`, and every other `permissions` key of the bundle stays.
+///
 /// # Errors
 ///
 /// Returns [`ApplyError`] as [`apply_effective`] does.
@@ -448,7 +461,12 @@ pub fn apply_layered(
     if !tools.iter().all(|tool| names.insert(tool.name())) {
         return Err(ApplyError::Tool);
     }
+    let no_profile = *profile == Profile::default() && items.is_empty();
     let mut merged = profile.clone();
+    if no_profile {
+        merged.allow = default_permission(default, "allow");
+        merged.deny = default_permission(default, "deny");
+    }
     if let Some(perms) = profile
         .settings
         .as_ref()
@@ -458,11 +476,17 @@ pub fn apply_layered(
         merged.deny.extend(perms.deny.iter().cloned());
     }
     let mut effective = floor::apply(&merged, ceilings);
-    if effective.allow.is_empty() {
+    if effective.allow.is_empty() && !no_profile {
         effective.allow = default_allow(default);
     }
     let settings_allow = floor::with_floor_allow(&effective.allow);
-    let settings = settings_json(default, profile, &settings_allow, &effective.deny);
+    let settings = settings_json(
+        default,
+        profile,
+        &settings_allow,
+        &effective.deny,
+        no_profile,
+    );
     let bundle = Bundle::from_files(overlay(default, profile, items, settings, instructions)?)?;
     let mut argv = Vec::new();
     if let Some(model) = &effective.model {
