@@ -579,6 +579,7 @@ fn builder(
         .origin_policy(OriginPolicy::new().trust_origins(origins.iter().cloned()))
         .layer(BodyLimit::max(MAX_BODY_BYTES))
         .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::layers::PATH))
+        .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::box_tokens::LAYER_PATH))
         .app_context(AuthSlot(auth))
         .app_context(CredentialSlot(credentials))
         .app_context(ConsoleSlot(store))
