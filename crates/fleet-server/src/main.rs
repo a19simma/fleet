@@ -281,12 +281,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
 
     warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
-    let internal = match (config.internal_listen, client) {
-        (Some(addr), Some(client)) => {
-            Some((TcpIncoming::from(TcpListener::bind(addr).await?), client))
-        }
-        _ => None,
-    };
+    let internal = bind_internal(config.internal_listen, client).await?;
     let health = TcpListener::bind(config.health_listen).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -362,6 +357,20 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     result?;
     tracing::info!("fleet-server stopped");
     Ok(())
+}
+
+/// Binds the internal listener when both its address and the client verifier are configured.
+async fn bind_internal<C>(
+    addr: Option<std::net::SocketAddr>,
+    client: Option<C>,
+) -> Result<Option<(TcpIncoming, C)>, BoxError> {
+    match (addr, client) {
+        (Some(addr), Some(client)) => Ok(Some((
+            TcpIncoming::from(TcpListener::bind(addr).await?),
+            client,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Refused start: the internal listener is on and no client allowlist is configured.
