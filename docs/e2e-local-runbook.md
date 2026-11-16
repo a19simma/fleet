@@ -89,5 +89,6 @@ Inferred, not part of the design: the provoking inputs in step 6. The codes come
   - Job `01M7HXRB7HCKBGS3WCWY7BZV81` failed: the `claude` user has no GitHub credential. The GitHub repo test moves to follow-up e6g.
   - Jobs `01M7HXV01324G80ZZMA2WNY1TE` and `01M7JD23S4EJMREE13AX58EA5W` failed in about 1 s with the agent not executable, permission denied. The job unit runs as `fleet-job` with `ProtectHome=yes`, and `config.toml` lacked `claude_bin`. Commit `e274c572` fixed this on the hosts and in `install.sh`.
   - Job `01M7JDCFHT9F3CH9Q14M1ZJF4D` on a Forgejo repo succeeded: exit 0, 2 turns, claude 2.1.308, no changes.
+  - Job `01M7JG4FNE1B2JK4DWNWR7ZNV2` on a GitHub repo owned by the maintainer, submitted as the `claude` user with `--no-pr`, succeeded: exit 0, 2 turns, claude 2.1.308, model `claude-sonnet-5-5`, no changes and no pull request. This closes follow-up e6g.
   - Deferred to e6b: a box on 0.5.0, and the composed `CLAUDE.md` applied in the job logs.
   - Gap: job logs and `fleet status` do not name the box that claimed the job.
