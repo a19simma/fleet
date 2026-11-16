@@ -157,7 +157,7 @@ renders the `(app)` error page. Served by the `200.html` fallback.
 											tabindex="0"
 											role="region"
 											aria-label="Output of {e.id}"
-											class="mt-2 overflow-x-auto bg-sunken p-2 font-mono text-meta">{e.output}</pre>
+											class="mt-2 overflow-x-auto bg-sunken p-2 font-mono text-meta whitespace-pre-wrap">{e.output}</pre>
 									{/if}
 								</div>
 							</details>

@@ -5,8 +5,8 @@
 //! required absolute URLs: `--origin` http or https, `--grpc-url` and
 //! `--web-url` plain http with no path. HSTS is sent only
 //! under an https `--origin`. The log stream runs under
-//! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
-//! is built at startup and shared by every handler. Paths of the
+//! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One
+//! lazily connecting upstream channel to `--grpc-url` is built at startup and shared by every handler. Paths of the
 //! fleet-server web router are proxied to `--web-url`. The listener binds
 //! `0.0.0.0` so a container port mapping reaches it and speaks HTTP/1.1 and
 //! h2c prior knowledge through [`s4_prerender_stream::serve`].

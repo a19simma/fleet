@@ -20,7 +20,7 @@
 //! with a `Content-Length` or without one as HTTP/2 allows, is then read
 //! into memory before the upstream request starts: past [`MAX_PROXY_BODY`]
 //! bytes it is 413, not read whole within [`BODY_READ_TIMEOUT`] it is 408
-//! [`MESSAGE_BODY_TIMEOUT`], and a failed read is 400. A slow upload so
+//! [`MESSAGE_BODY_TIMEOUT`], and a failed read is 400. So a slow upload
 //! never eats into the head deadline. The web router gets
 //! [`RESPONSE_HEAD_TIMEOUT`] to send its response head; past it, or when
 //! the connection fails, the reply is 503 [`UPSTREAM_DOWN`]. The body then
@@ -351,6 +351,9 @@ impl fmt::Display for IdleTimeout {
 impl std::error::Error for IdleTimeout {}
 
 /// `body` as a stream that yields one error and ends once `idle` passes with no frame.
+///
+/// `into_data_stream` yields data frames only, so response trailers are
+/// dropped. The web router sends none.
 fn idle_bounded(body: Body, idle: Duration) -> Body {
     let frames = body.into_data_stream();
     Body::from_stream(futures::stream::unfold(

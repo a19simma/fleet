@@ -284,8 +284,8 @@ async fn serve_shell(uri: Uri) -> Response {
 /// `DeadlineExceeded` within the upstream's probe timeout, else 503
 /// `not ready`. The retired paths `/ws`, `/me` and `/stream` answer 404
 /// instead of the SPA fallback, and every method on the retired
-/// `/s4.v1.StreamService/*` demo stream is 404. `GET /login` validates the target like any
-/// shell path, then answers 303 to [`SIGNED_IN_HOME`] when fleet-server
+/// `/s4.v1.StreamService/*` demo stream is 404. `GET /login` validates
+/// the target like any shell path, then answers 303 to [`SIGNED_IN_HOME`] when fleet-server
 /// confirms the session cookie and the prerendered sign-in page otherwise,
 /// both `no-store`; `POST /login` is 400 [`MESSAGE_NEEDS_JS`].
 /// `/api/session`, `/api/boxes`, `/api/account`, `/api/jobs` and its detail

@@ -10,6 +10,10 @@
 //! U+FFFD and clips to [`TITLE_BYTES`]. fleet-ui clips only some titles and
 //! keeps control characters. Every body and tool output goes through
 //! [`clip`] alone, since bodies render in `<pre>` as text.
+//!
+//! A line holding a lone surrogate escape such as `\ud800` stays a Raw
+//! entry, since `serde_json` refuses it. fleet-ui `JSON.parse` accepts it
+//! and builds a typed entry.
 
 use std::collections::HashMap;
 

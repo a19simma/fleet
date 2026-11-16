@@ -1,10 +1,10 @@
 # S4 parity with fleet-ui
 
-Each row F1 to F25 of the parity table in the PoC parity plan (section 1) against the s4 stack: the prerendered SvelteKit SPA in `web/` and the Rust BFF in `src/`. The e2e column links the Playwright test in `tests/e2e/parity.spec.mjs` that drives the row in Chromium against the binary and the fake fleet-server (`examples/fake-fleet.rs`, built on `tests/fake/`). The unit column names the Rust or vitest files that cover the same row below the browser.
+Each row F1 to F25 of the parity table in the PoC parity plan (section 1) against the s4 stack: the prerendered SvelteKit SPA in `web/` and the Rust BFF in `src/`. The e2e column quotes the title of each Playwright test in `tests/e2e/parity.spec.mjs` that drives the row in Chromium against the binary and the fake fleet-server (`examples/fake-fleet.rs`, built on `tests/fake/`). The unit column names the Rust or vitest files that cover the same row below the browser.
 
 Status values:
 
-- **pass (fake)**: the e2e test passes against the fake upstream. Last recorded run: T31, 33 of 33 at ae9d543 in about 30 s.
+- **pass (fake)**: the e2e test passes against the fake upstream. Last recorded full run: 37 of 37 at commit a0b028b.
 - **pending live (L0)**: not yet run against the dev instance. The live smoke is T26 and waits on L0 being deployed.
 - **known loss**: s4 cannot match fleet-ui by design.
 - **not ported**: fleet-ui has it and s4 does not yet. See Open parity gaps.
@@ -13,39 +13,39 @@ Run the suite: `npm ci && npx playwright install chromium && npm test` in `tests
 
 ## Rows
 
-| # | Item | Fake | Live | e2e test | Unit tests |
+| # | Item | Fake | Live | e2e test titles | Unit tests |
 | --- | --- | --- | --- | --- | --- |
-| F1 | `/` 303 to `/jobs` | pass (fake) | pending live (L0) | [F1 / answers 303 to /jobs and the browser lands on the jobs page](tests/e2e/parity.spec.mjs#L39) | `tests/health.rs` |
-| F2 | `/healthz` | pass (fake) | pending live (L0) | [F2 /healthz answers 200 ok without an upstream call](tests/e2e/parity.spec.mjs#L49) | `tests/health.rs` |
-| F3 | `/readyz` | pass (fake) | pending live (L0) | [F3 /readyz is 200 on any answer but Unavailable and 503 on Unavailable or a slow upstream](tests/e2e/parity.spec.mjs#L57) | `tests/health.rs` |
-| F4 | `/tokens` 303 to `/account#tokens` | pass (fake) | pending live (L0) | [F4 /tokens answers 303 to /account#tokens](tests/e2e/parity.spec.mjs#L80) | `tests/health.rs` |
-| F5 | Session resolve | pass (fake) | pending live (L0) | [F5 session resolves from the cookie; signed out goes to /login?next=, unavailable shows 503 copy](tests/e2e/parity.spec.mjs#L90) | `tests/session.rs`, `tests/f22.rs`, `web/src/lib/session.test.ts` |
-| F6 | `(app)` layout and sidebar | pass (fake) | pending live (L0) | [F6 sidebar shows three groups, the user, a csrf sign-out form, Catalog for admins only](tests/e2e/parity.spec.mjs#L116) | `tests/session.rs`, `web/src/routes/shell.test.ts` |
-| F7 | Unported nav links proxied | pass (fake) | pending live (L0) | [F7 unported nav links proxy to the web router with forwarding headers replaced](tests/e2e/parity.spec.mjs#L131) | `tests/proxy.rs` |
-| F8 | `/login` | pass (fake) | pending live (L0) | [F8 /login renders the passkey form with passkey.js; signed in goes to /jobs; no-JS POST is 400](tests/e2e/parity.spec.mjs#L162) | `tests/login.rs` |
-| F9 | Passkey ceremonies proxied | pass (fake); `/passkey/add` not ported | pending live (L0) | [F9 passkey ceremonies proxy with Set-Cookie passed through and no CSRF header](tests/e2e/parity.spec.mjs#L192); [F9 /api writes without the x-csrf-token header are refused before any upstream call](tests/e2e/parity.spec.mjs#L514) | `tests/proxy.rs` |
-| F10 | Sign out `POST /logout` | pass (fake) | pending live (L0) | [F10 sign out posts the form csrf to the proxied /logout and lands on /login](tests/e2e/parity.spec.mjs#L217) | `tests/proxy.rs` |
-| F11 | `/enroll/<code>` proxied | pass (fake) | pending live (L0) | [F11 /enroll/<code> proxies to the web router](tests/e2e/parity.spec.mjs#L234) | `tests/proxy.rs` |
-| F12 | `/boxes` | pass (fake) | pending live (L0) | [F12 /boxes lists boxes by status rank then name with the needs-me count](tests/e2e/parity.spec.mjs#L242) | `tests/lists.rs`, `web/src/lib/lists.test.ts`, `web/src/routes/lists.test.ts` |
-| F13 | `/jobs` with filters | pass (fake) | pending live (L0) | [F13 /jobs lists jobs and applies status, box, repo and since filters from the URL](tests/e2e/parity.spec.mjs#L266); [F13 /jobs caps at 100 rows, honours archived and flags filtered; refusals never call upstream](tests/e2e/parity.spec.mjs#L291) | `tests/lists.rs`, `web/src/lib/lists.test.ts` |
-| F14 | `/jobs/<id>` detail | pass (fake); pretty transcript view not ported | pending live (L0) | [F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle](tests/e2e/parity.spec.mjs#L335); [F14 transcript paging stops at MAX_PAGES and on a page that does not advance seq](tests/e2e/parity.spec.mjs#L354) | `tests/job.rs`, `web/src/lib/job.test.ts`, `web/src/routes/jobs.test.ts` |
-| F15 | `/jobs/<id>/timing` | pass (fake) | pending live (L0) | [F15 /jobs/<id>/timing shows the summary, command rows and the ?task= log](tests/e2e/parity.spec.mjs#L379) | `tests/timing.rs`, `web/src/lib/timing.test.ts` |
-| F16 | Live shell log | pass (fake) | pending live (L0) | [F16 live log streams chunks of a running command and ends](tests/e2e/parity.spec.mjs#L393); [F16 log endpoint refuses a foreign Origin in the browser and never calls upstream](tests/e2e/parity.spec.mjs#L415) | `tests/log.rs`, `src/log.rs`, `web/src/lib/follow.test.ts`, `web/src/lib/log-transport.test.ts` |
-| F17 | `/account` lists | pass (fake) | pending live (L0) | [F17 /account lists tokens with state and passkeys](tests/e2e/parity.spec.mjs#L435) | `tests/account.rs`, `web/src/lib/account.test.ts` |
-| F18 | Create token | pass (fake) | pending live (L0) | [F18 create token sends csrf, shows the secret once and drops it on Done](tests/e2e/parity.spec.mjs#L461); [F18 csrf endpoint refuses a foreign Origin in the browser with no upstream write](tests/e2e/parity.spec.mjs#L478); [F18 label is trimmed, 1 to 64 chars and plain text; refusals never call upstream](tests/e2e/parity.spec.mjs#L493) | `tests/account_write.rs`, `tests/csrf.rs`, `web/src/lib/account.test.ts` |
-| F19 | Revoke token | pass (fake) | pending live (L0) | [F19 revoke token posts with csrf and calls RevokeApiToken](tests/e2e/parity.spec.mjs#L541); [F19 revoke id must match ^[1-9][0-9]{0,18}$ within i64; refusals never call upstream](tests/e2e/parity.spec.mjs#L525) | `tests/account_write.rs`, `tests/csrf.rs` |
-| F20 | Delete passkey | pass (fake) | pending live (L0) | [F20 delete passkey posts with csrf; only-passkey refusal shows the fixed message](tests/e2e/parity.spec.mjs#L553) | `tests/account_write.rs` |
-| F21 | Device code | pass (fake) | pending live (L0) | [F21 device code shows <origin>/enroll/<code> and its minutes once](tests/e2e/parity.spec.mjs#L572) | `tests/account_write.rs` |
-| F22 | gRPC error mapping | pass (fake) | pending live (L0) | [F22 gRPC codes map to fixed page copy and never leak upstream text](tests/e2e/parity.spec.mjs#L585) | `tests/f22.rs`, `tests/lists.rs` |
-| F23 | Error pages | pass (fake) | pending live (L0) | [F23 unknown routes render the fixed not-found error page](tests/e2e/parity.spec.mjs#L614) | none |
-| F24 | Cache headers | pass (fake) | pending live (L0) | [F24 cache headers: shell no-cache, assets immutable, login and api no-store](tests/e2e/parity.spec.mjs#L621) | `tests/cache.rs`, `tests/lookup.rs` |
-| F25 | No-JS behaviour | known loss | pending live (L0) | [F25 without JavaScript the shell renders the needs-JS notice on app pages and login](tests/e2e/parity.spec.mjs#L643) | `web/src/routes/shell.test.ts` |
+| F1 | `/` 303 to `/jobs` | pass (fake) | pending live (L0) | "F1 / answers 303 to /jobs and the browser lands on the jobs page"; "F1 the prerendered /index.html sends the browser on to /jobs" | `tests/health.rs` |
+| F2 | `/healthz` | pass (fake) | pending live (L0) | "F2 /healthz answers 200 ok without an upstream call" | `tests/health.rs` |
+| F3 | `/readyz` | pass (fake) | pending live (L0) | "F3 /readyz is 200 on any answer but Unavailable and 503 on Unavailable or a slow upstream" | `tests/health.rs` |
+| F4 | `/tokens` 303 to `/account#tokens` | pass (fake) | pending live (L0) | "F4 /tokens answers 303 to /account#tokens" | `tests/health.rs` |
+| F5 | Session resolve | pass (fake) | pending live (L0) | "F5 session resolves from the cookie; signed out goes to /login?next=, unavailable shows 503 copy" | `tests/session.rs`, `tests/f22.rs`, `web/src/lib/session.test.ts` |
+| F6 | `(app)` layout and sidebar | pass (fake) | pending live (L0) | "F6 sidebar shows three groups, the user, a csrf sign-out form, Catalog for admins only" | `tests/session.rs`, `web/src/routes/shell.test.ts` |
+| F7 | Unported nav links proxied | pass (fake) | pending live (L0) | "F7 unported nav links proxy to the web router with forwarding headers replaced" | `tests/proxy.rs` |
+| F8 | `/login` | pass (fake) | pending live (L0) | "F8 /login renders the passkey form with passkey.js; signed in goes to /jobs; no-JS POST is 400" | `tests/login.rs` |
+| F9 | Passkey ceremonies proxied | pass (fake) | pending live (L0) | "F9 passkey ceremonies proxy with Set-Cookie passed through and no CSRF header". `/passkey/add` is out of scope per plan F9. | `tests/proxy.rs` |
+| F10 | Sign out `POST /logout` | pass (fake) | pending live (L0) | "F10 sign out posts the form csrf to the proxied /logout and lands on /login" | `tests/proxy.rs` |
+| F11 | `/enroll/<code>` proxied | pass (fake) | pending live (L0) | "F11 /enroll/<code> proxies to the web router" | `tests/proxy.rs` |
+| F12 | `/boxes` | pass (fake) | pending live (L0) | "F12 /boxes lists boxes by status rank then name with the needs-me count" | `tests/lists.rs`, `web/src/lib/lists.test.ts`, `web/src/routes/lists.test.ts` |
+| F13 | `/jobs` with filters | pass (fake) | pending live (L0) | "F13 /jobs lists jobs and applies status, box, repo and since filters from the URL"; "F13 clicking the Archive tab loads the archived list"; "F13 /jobs caps at 100 rows, honours archived and flags filtered; refusals never call upstream" | `tests/lists.rs`, `web/src/lib/lists.test.ts` |
+| F14 | `/jobs/<id>` detail | pass (fake) | pending live (L0) | "F14 /jobs/<id> shows meta, https PR link, transcript and the raw toggle"; "F14 transcript paging stops at MAX_PAGES and on a page that does not advance seq"; "F14 pretty mode renders the transcript view built by the BFF" | `tests/job.rs`, `src/transcript.rs`, `web/src/lib/job.test.ts`, `web/src/routes/jobs.test.ts` |
+| F15 | `/jobs/<id>/timing` | pass (fake) | pending live (L0) | "F15 /jobs/<id>/timing shows the summary, command rows and the ?task= log" | `tests/timing.rs`, `web/src/lib/timing.test.ts` |
+| F16 | Live shell log | pass (fake) | pending live (L0) | "F16 live log streams chunks of a running command and ends"; "F16 log endpoint refuses a foreign Origin in the browser and never calls upstream". The heartbeat is fixed at 30 s: the binary refuses `--heartbeat-ms` as an unknown flag, and `tests/log.rs` shrinks it through `LogLimits::with_heartbeat`. | `tests/log.rs`, `src/log.rs`, `src/config.rs`, `web/src/lib/follow.test.ts`, `web/src/lib/log-transport.test.ts` |
+| F17 | `/account` lists | pass (fake) | pending live (L0) | "F17 /account lists tokens with state and passkeys" | `tests/account.rs`, `web/src/lib/account.test.ts` |
+| F18 | Create token | pass (fake) | pending live (L0) | "F18 create token sends csrf, shows the secret once and drops it on Done"; "F18 csrf endpoint refuses a foreign Origin in the browser with no upstream write"; "F18 label is trimmed, 1 to 64 chars and plain text; refusals never call upstream"; "F9 /api writes without the x-csrf-token header are refused before any upstream call" | `tests/account_write.rs`, `tests/csrf.rs`, `web/src/lib/account.test.ts` |
+| F19 | Revoke token | pass (fake) | pending live (L0) | "F19 revoke token posts with csrf and calls RevokeApiToken"; "F19 revoke id must match ^[1-9][0-9]{0,18}$ within i64; refusals never call upstream"; "F9 /api writes without the x-csrf-token header are refused before any upstream call" | `tests/account_write.rs`, `tests/csrf.rs` |
+| F20 | Delete passkey | pass (fake) | pending live (L0) | "F20 delete passkey posts with csrf; only-passkey refusal shows the fixed message" | `tests/account_write.rs` |
+| F21 | Device code | pass (fake) | pending live (L0) | "F21 device code shows <origin>/enroll/<code> and its minutes once" | `tests/account_write.rs` |
+| F22 | gRPC error mapping | pass (fake) | pending live (L0) | "F22 gRPC codes map to fixed page copy and never leak upstream text" | `tests/f22.rs`, `tests/lists.rs` |
+| F23 | Error pages | pass (fake) | pending live (L0) | "F23 unknown routes render the fixed not-found error page"; "F23 a 500 on a job read renders the (app) error page inside the shell" | none |
+| F24 | Cache headers | pass (fake) | pending live (L0) | "F24 cache headers: shell no-cache, assets immutable, login and api no-store" | `tests/cache.rs`, `tests/lookup.rs` |
+| F25 | No-JS behaviour | known loss | pending live (L0) | "F25 without JavaScript the shell renders the needs-JS notice on app pages and login" | `web/src/routes/shell.test.ts`, `web/src/csp.test.ts` |
 
-One more e2e test sits outside the rows: [CSP control: the violation listener sees an injected inline script](tests/e2e/parity.spec.mjs#L659). It proves the CSP violation listener used by every row fires, so a row with zero violations means something.
+One more e2e test sits outside the rows: "CSP control: the violation listener sees an injected inline script". It proves the CSP violation listener used by every row fires, so a row with zero violations means something.
 
 ## F25 known loss
 
-The F25 e2e test passes against the fake: it checks the notice, and the loss is the missing rows behind it.
+The F25 e2e test passes against the fake. It checks the notice; the loss is the missing rows behind it. `web/src/csp.test.ts` checks that the built fallback shell carries the needs-JS notice with the shared copy.
 
 fleet-ui renders every read page on the server and its forms work without JavaScript. s4 serves one prerendered shell per route and loads the data with JavaScript. With JavaScript off, `/boxes`, `/jobs` and `/account` show the notice `Fleet needs JavaScript in this browser to load this page.` and no rows, and `/login` shows `Passkey sign-in needs JavaScript in this browser.` A no-JS `POST /login` answers 400 (F8). Passkey sign-in needs JavaScript in fleet-ui too, so only the read pages and the account forms lose ground.
 
@@ -56,7 +56,7 @@ The T24 gate listed eleven partial rows. T31 closed each in the browser suite:
 - F3: a `DeadlineExceeded` reply is 503 and an `Internal` reply is 200; the slow upstream answers 503 between 1 s and 20 s; a cookie on `/readyz` is never forwarded.
 - F7: an off-allowlist root (`/settings`) gets the shell, an unknown ceremony path is 405 `Allow: GET,HEAD`, a hostile path is 400 `Bad request`, and the web router records none of them.
 - F8: the no-JS `POST /login` asserts the 400 status and the fixed body.
-- F9: a new test sends an `/api` write without `x-csrf-token` and gets 403 with the fixed forbidden body before any upstream call.
+- F9: a new test sends an `/api` write without `x-csrf-token` and gets 403 with the fixed forbidden body before any upstream call. It guards the F18 and F19 writes and is listed under those rows.
 - F12: the `asOfMs` value from upstream reaches `/api/boxes` unchanged.
 - F13: a new test covers the 100-row cap note, `archived`, the `filtered` flag and the closed-list and 200-byte refusals, each with no upstream call.
 - F14: a new test stops paging at `MAX_PAGES` and on a page whose last seq does not advance, and marks the transcript cut.
@@ -69,7 +69,7 @@ Closed in T43: the F3 `DeadlineExceeded` step asserts one `GetSession` call; the
 
 ## Open parity gaps
 
-- F9 and F17: fleet-ui shows an Add passkey button that runs the `/passkey/add/{start,finish}` ceremony. s4 does not port the button, and `/passkey/add` stays off the proxy allowlist (T29, F9 scope), so a direct request gets the shell.
+- F9 and F17: fleet-ui shows an Add passkey button that runs the `/passkey/add/{start,finish}` ceremony. Plan F9 puts it out of scope: s4 does not port the button, and `/passkey/add` stays off the proxy allowlist, so a direct request gets the shell.
 
 ## Known differences from fleet-ui
 
@@ -79,7 +79,7 @@ These rows pass, and s4 still differs from fleet-ui in the details below. Each i
 - F13: a filter value outside its closed list, an unknown or repeated key, or an over-long query is 400 with no upstream call; fleet-ui falls back to the default value.
 - F14: `src/transcript.rs` ports `buildTranscript`; the endpoint returns the built entries, the raw text, the cut flag and text, and the failure entry id. Caps count bytes (256 KiB raw, 160-byte titles, 16 KiB bodies); fleet-ui counts UTF-16 units. Every title is cut at its first line break (LF, CR, NEL, U+2028, U+2029) and has control characters replaced. A line with a lone surrogate escape or JSON nested deeper than 128 levels shows as a Raw entry. The cut notice states only the cut and no longer points at Raw mode.
 - F15: an invalid `?task=` is 400; fleet-ui drops it to no selection. The SPA sends the task id raw, never through `encodeURIComponent`.
-- F16: the BFF sends a heartbeat frame after 30 s of silence. fleet-ui streams plain text with no heartbeat.
+- F16: the BFF sends a heartbeat frame after 30 s of silence. fleet-ui streams plain text with no heartbeat. No flag or request field changes the interval.
 - F25: see above.
 
 Inferred, not part of the design: the live run in T26 reuses the same test names with a stack fixture pointed at the dev instance and skips the steps that script the fake, so rows that need a scripted upstream code (F3 Unavailable, F5 unavailable, F20 only passkey, F22) get their live check from a narrower case or stay fake-only.

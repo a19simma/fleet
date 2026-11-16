@@ -229,7 +229,8 @@ async fn session_json(session: Session) -> Response {
 /// validated query before the [`Session`], so a hostile request is 400
 /// before the session lookup reaches fleet-server. The account writes check
 /// their input in the handler, after the session. A method no route on a
-/// matched path takes resolves the session first, then answers 405.
+/// matched path takes resolves the session first, then answers 405, so
+/// its query is never checked and a hostile query there never gets 400.
 pub(crate) fn routes() -> Router<Upstream> {
     Router::new()
         .route("/api/session", get(session_json))
