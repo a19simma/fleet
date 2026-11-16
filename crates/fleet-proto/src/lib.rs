@@ -367,6 +367,14 @@ pub const ERR_LAYERS_NEED_USER_TOKEN: &str = "layers need a user token";
 /// `NOT_FOUND` text for a Box layer that is missing or not the caller's.
 pub const ERR_BOX_LAYER_NOT_FOUND: &str = "box layer not found";
 
+/// `NOT_FOUND` text for a user-scope Job read when the Job is unknown or not the caller's.
+///
+/// Another user's Job, an unknown Job and an invalid id all get it.
+pub const ERR_JOB_NOT_FOUND: &str = "job not found";
+
+/// `PERMISSION_DENIED` text for `GetJobPins` without a user caller.
+pub const ERR_JOB_PINS_NEED_USER_TOKEN: &str = "job pins need a user token";
+
 /// `NOT_FOUND` text for `GetJobLayers` when no running Job matches the lease and the Box.
 ///
 /// An unknown Job, an invalid id, another Box, a wrong attempt and an expired lease all get it.
