@@ -9,24 +9,17 @@ env:
   REGISTRY: harbor.simonmalm.com/fleet
 
 jobs:
-  build:
+  build-server:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        image:
-          - name: fleet-server
-            dockerfile: Dockerfile.fleet-server
-          - name: fleet-ui
-            dockerfile: Dockerfile.fleet-ui
     runs-on: docker
     env:
-      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
       DOCKER_BUILDKIT: '1'
       ARCH: ${{ matrix.arch }}
-      NAME: ${{ matrix.image.name }}
-      DOCKERFILE: ${{ matrix.image.dockerfile }}
+      NAME: fleet-server
+      DOCKERFILE: Dockerfile.fleet-server
       REF: ${{ github.ref_name }}
       REF_TYPE: ${{ github.ref_type }}
       SHA: ${{ github.sha }}
@@ -48,6 +41,9 @@ jobs:
           apt-get install -y -qq docker.io >/dev/null
           docker info >/dev/null
       - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
       - name: build and push
         working-directory: src
@@ -62,17 +58,68 @@ jobs:
             --build-arg REVISION="$SHA" \
             -t "$REGISTRY/$NAME:$version-$ARCH" .
           docker push "$REGISTRY/$NAME:$version-$ARCH"
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
 
-  publish:
-    needs: [build]
+  build-ui:
     strategy:
+      fail-fast: false
       matrix:
-        image: [fleet-server, fleet-ui]
+        arch: [amd64, arm64]
     runs-on: docker
     env:
-      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
-      NAME: ${{ matrix.image }}
+      DOCKER_BUILDKIT: '1'
+      ARCH: ${{ matrix.arch }}
+      NAME: fleet-ui
+      DOCKERFILE: Dockerfile.fleet-ui
+      REF: ${{ github.ref_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: checkout
+        run: |
+          if [ "$REF_TYPE" = tag ] && ! printf '%s\n' "$REF" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
+            echo "tag does not match vX.Y.Z[-pre]" >&2
+            exit 1
+          fi
+          git clone --depth 1 --branch "$REF" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io >/dev/null
+          docker info >/dev/null
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            version="${REF#v}"
+          else
+            version="ci-${SHA%"${SHA#???????}"}"
+          fi
+          docker build --platform "linux/$ARCH" -f "$DOCKERFILE" \
+            --build-arg VERSION="$version" \
+            --build-arg REVISION="$SHA" \
+            -t "$REGISTRY/$NAME:$version-$ARCH" .
+          docker push "$REGISTRY/$NAME:$version-$ARCH"
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
+
+  publish-server:
+    needs: [build-server]
+    runs-on: docker
+    env:
+      NAME: fleet-server
       REF: ${{ github.ref_name }}
       REF_TYPE: ${{ github.ref_type }}
       SHA: ${{ github.sha }}
@@ -82,6 +129,9 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq docker.io >/dev/null
       - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
       - name: manifest
         run: |
@@ -105,3 +155,50 @@ jobs:
             docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
             docker manifest push --purge "$image:$t"
           done
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
+
+  publish-ui:
+    needs: [build-ui]
+    runs-on: docker
+    env:
+      NAME: fleet-ui
+      REF: ${{ github.ref_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io >/dev/null
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: manifest
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            if ! printf '%s\n' "$REF" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
+              echo "tag does not match vX.Y.Z[-pre]" >&2
+              exit 1
+            fi
+            version="${REF#v}"
+            tags="$version"
+            case "$version" in
+              *-*) ;;
+              *) tags="$tags $(echo "$version" | cut -d. -f1,2) latest" ;;
+            esac
+          else
+            version="ci-${SHA%"${SHA#???????}"}"
+            tags="$version"
+          fi
+          image="$REGISTRY/$NAME"
+          for t in $tags; do
+            docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
+            docker manifest push --purge "$image:$t"
+          done
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
