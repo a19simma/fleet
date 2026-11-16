@@ -382,11 +382,12 @@ pub enum ProfileAction {
         #[arg(long)]
         force: bool,
     },
-    /// Upload a local profile, or every one but baselines, with the canonical JSON stored.
-    /// Re-runs the secret check first; a refusal sends nothing.
+    /// Upload a local profile, or every one but baselines and pulls, with the canonical JSON
+    /// stored. Re-runs the secret check first; a refusal of a named profile sends nothing.
     Push(profile_sync::PushArgs),
-    /// Download a server profile version, verify its bytes, hash and contents, and store it
-    /// under a local name. Does not apply it; a refusal stores nothing.
+    /// Download a server profile version, or the latest of every readable one, verify its
+    /// bytes, hash and contents, and store it under a local name. Does not apply it; a refusal
+    /// stores nothing.
     Pull(profile_sync::PullArgs),
     /// Delete store objects no local profile, active pointer or switch journal refers to.
     Gc {
@@ -1222,12 +1223,18 @@ async fn run_pull(
     timeouts: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let prepared = profile_sync::pull::prepare(args, local)?;
-    let session = session(env, timeouts).await?;
     let server = env
         .as_ref()
         .map(|r| r.config.server.clone())
         .unwrap_or_default();
+    if args.all {
+        let store = profile_sync::all::prepare(args, local)?;
+        let session = session(env, timeouts).await?;
+        return profile_sync::all::pull_all(session.profiles, &server, &store, args.dry_run, out)
+            .await;
+    }
+    let prepared = profile_sync::pull::prepare(args, local)?;
+    let session = session(env, timeouts).await?;
     profile_sync::pull::pull(session.profiles, &server, prepared, args.dry_run, out).await
 }
 

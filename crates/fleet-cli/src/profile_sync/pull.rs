@@ -68,9 +68,13 @@ pub const PROVENANCE: &str = "pull";
 #[derive(Debug, clap::Args)]
 pub struct PullArgs {
     /// Server profile name, with `@<version>` for one version; the latest when absent.
-    pub name: String,
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub name: Option<String>,
+    /// Pull the latest version of every server profile this token can read.
+    #[arg(long)]
+    pub all: bool,
     /// Local profile name; the server name when absent.
-    #[arg(long = "as", value_name = "LOCAL_NAME")]
+    #[arg(long = "as", value_name = "LOCAL_NAME", conflicts_with = "all")]
     pub as_name: Option<String>,
     /// Store root; beats `FLEET_PROFILE_STORE`.
     #[arg(long)]
@@ -96,9 +100,10 @@ pub struct Prepared {
 /// Returns [`CliError::Usage`] for an empty name, a bad version or a bad or reserved local
 /// name, and [`CliError::Content`] for a store that fails verification.
 pub fn prepare(args: &PullArgs, env: &LocalEnv) -> Result<Prepared, CliError> {
-    let (server, version) = match args.name.rsplit_once('@') {
+    let raw = args.name.as_deref().unwrap_or_default();
+    let (server, version) = match raw.rsplit_once('@') {
         Some((name, raw)) => (name, Some(parse_version(raw)?)),
-        None => (args.name.as_str(), None),
+        None => (raw, None),
     };
     if server.is_empty() {
         return Err(CliError::Usage(NO_NAME.into()));
@@ -180,7 +185,7 @@ impl ProfileSource for GetProfileSource {
     }
 }
 
-fn status_refusal(code: Code) -> CliError {
+pub(super) fn status_refusal(code: Code) -> CliError {
     match code {
         Code::ResourceExhausted | Code::OutOfRange => CliError::Content(REPLY_OVERSIZED),
         Code::NotFound => CliError::Refused(NOT_FOUND),
@@ -220,10 +225,16 @@ fn origin(server_url: &str, owner: &str, pulled: &Pulled) -> String {
     )
 }
 
-/// `fleet profile pull`: fetches the Profile with `GetProfile`, runs the shared pull with no
-/// snapshot allowed, checks the reply names the requested Profile and version, and stores the
-/// object under its Profile hash and the ref under the local name. Prints the result; with
-/// `dry_run` stores nothing.
+/// One Profile to pull and where it lands.
+#[derive(Debug)]
+pub(crate) struct Item<'a> {
+    pub(crate) server: &'a str,
+    pub(crate) version: Option<u32>,
+    pub(crate) local: &'a RefName,
+    pub(crate) store: &'a Store,
+}
+
+/// `fleet profile pull`: pulls the one Profile `prepared` names with [`fetch`].
 pub(crate) async fn pull(
     client: ProfilesClient,
     server_url: &str,
@@ -231,10 +242,30 @@ pub(crate) async fn pull(
     dry_run: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let item = Item {
+        server: &prepared.server,
+        version: prepared.version,
+        local: &prepared.local,
+        store: &prepared.store,
+    };
+    fetch(client, server_url, &item, dry_run, out).await
+}
+
+/// Fetches the Profile with `GetProfile`, runs the shared pull with no snapshot allowed,
+/// checks the reply names the requested Profile and version, and stores the object under its
+/// Profile hash and the ref under the local name. Prints the result; with `dry_run` stores
+/// nothing.
+pub(crate) async fn fetch(
+    client: ProfilesClient,
+    server_url: &str,
+    prepared: &Item<'_>,
+    dry_run: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     let source = GetProfileSource {
         client,
         request: GetProfileRequest {
-            name: prepared.server.clone(),
+            name: prepared.server.to_owned(),
             version: prepared.version,
         },
         code: Mutex::new(None),
@@ -266,7 +297,7 @@ pub(crate) async fn pull(
         origin: origin(server_url, &source.owner(), &pulled),
         provenance: PROVENANCE.into(),
     };
-    let stored = store(&prepared.store, prepared.local, &pulled, entry)?;
+    let stored = store(prepared.store, prepared.local.clone(), &pulled, entry)?;
     let _ = writeln!(text, "local: {label}");
     let _ = writeln!(text, "name: {}", local::one_line(&pulled.pin.name));
     let _ = writeln!(text, "version: {}", pulled.pin.version);

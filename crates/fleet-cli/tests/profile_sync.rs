@@ -1,7 +1,9 @@
 //! `fleet profile push` and `pull` against a fake `FleetProfiles` server: the requests they
 //! send, the checks before any call, `--dry-run`, `--as`, `--all`, `name@version`, the mapping of
 //! every reply state and hostile-table rows 13 to 19 for pull, each asserting the store is
-//! unchanged. The tests live in their own binary because each one binds a socket.
+//! unchanged, and `push --all` and `pull --all`: paging, the page cap, a repeated page and one
+//! failing item reported while the rest go on. The tests live in their own binary because each
+//! one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -12,6 +14,7 @@ use std::time::Duration;
 use clap::Parser;
 use fleet_cli::profile::local::{NAME_TAKEN, SECRET};
 use fleet_cli::profile_store::{RefEntry, RefName, Store, resolve_store_root};
+use fleet_cli::profile_sync::all::{LIST_REFUSED, MAX_PULL_PAGES, PARTIAL, PULL_NAME};
 use fleet_cli::profile_sync::pull::{
     BAD_VERSION, HASH_MISMATCH, MALFORMED, NOT_CANONICAL, NOT_FOUND, PULL_FAILED, PULL_INVALID,
     PULL_PATH, PULL_PERMISSION_DENIED, PULL_REJECTED, PULL_UNAVAILABLE, REPLY_OVERSIZED,
@@ -27,7 +30,8 @@ use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::{
     CreateProfileRequest, GetProfileRequest, ListProfilesReply, ListProfilesRequest,
-    Profile as WireProfile, ProfileVersion, ShareProfileRequest, UnshareProfileRequest,
+    Profile as WireProfile, ProfileSummary, ProfileVersion, ShareProfileRequest,
+    UnshareProfileRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -44,6 +48,7 @@ enum Reply {
     Status(Code),
     Huge,
     WrongHash,
+    DenyName(&'static str),
 }
 
 #[derive(Clone)]
@@ -71,6 +76,13 @@ impl Served {
             content: content.into(),
         }
     }
+
+    fn named(name: &str, json: &str) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::of(json)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -78,14 +90,26 @@ enum Get {
     Found(Served),
     Status(Code),
     Huge,
+    ByName(Vec<Served>),
+    Any(&'static str),
+}
+
+#[derive(Clone)]
+enum List {
+    Off,
+    Pages(Vec<Vec<&'static str>>),
+    Count(usize),
+    Repeat,
 }
 
 #[derive(Clone)]
 struct Fake {
     reply: Reply,
     get: Get,
+    list: List,
     calls: Arc<Mutex<Vec<CreateProfileRequest>>>,
     gets: Arc<Mutex<Vec<GetProfileRequest>>>,
+    lists: Arc<Mutex<Vec<ListProfilesRequest>>>,
     other: Arc<Mutex<usize>>,
 }
 
@@ -94,8 +118,10 @@ impl Fake {
         Self {
             reply,
             get: Get::Status(Code::Unimplemented),
+            list: List::Off,
             calls: Arc::default(),
             gets: Arc::default(),
+            lists: Arc::default(),
             other: Arc::default(),
         }
     }
@@ -105,6 +131,17 @@ impl Fake {
             get,
             ..Self::new(Reply::Status(Code::Unimplemented))
         }
+    }
+
+    fn listing(get: Get, list: List) -> Self {
+        Self {
+            list,
+            ..Self::serving(get)
+        }
+    }
+
+    fn lists(&self) -> Vec<ListProfilesRequest> {
+        self.lists.lock().unwrap().clone()
     }
 
     fn calls(&self) -> Vec<CreateProfileRequest> {
@@ -118,6 +155,7 @@ impl Fake {
     fn total(&self) -> usize {
         self.calls.lock().unwrap().len()
             + self.gets.lock().unwrap().len()
+            + self.lists.lock().unwrap().len()
             + *self.other.lock().unwrap()
     }
 
@@ -162,6 +200,10 @@ impl FleetProfiles for Fake {
                 "x".repeat(MAX_PROFILE_MESSAGE_BYTES + 1),
             ))),
             Reply::WrongHash => Ok(Response::new(version(true, "0".repeat(64), String::new()))),
+            Reply::DenyName(name) if request.name == name => {
+                Err(Status::permission_denied("server detail \u{1b}[31m leak"))
+            }
+            Reply::DenyName(_) => Ok(Response::new(version(true, hash, String::new()))),
         }
     }
 
@@ -169,10 +211,11 @@ impl FleetProfiles for Fake {
         &self,
         request: Request<GetProfileRequest>,
     ) -> Result<Response<ProfileVersion>, Status> {
+        let request = request.into_inner();
         self.gets
             .lock()
             .map_err(|_| Status::internal("poisoned"))?
-            .push(request.into_inner());
+            .push(request.clone());
         let found = |served: Served| ProfileVersion {
             name: served.name,
             version: served.version,
@@ -188,14 +231,49 @@ impl FleetProfiles for Fake {
                 &"x".repeat(MAX_PROFILE_MESSAGE_BYTES + 1),
                 &"0".repeat(64),
             )))),
+            Get::ByName(all) => all
+                .into_iter()
+                .find(|served| served.name == request.name)
+                .map(|served| Response::new(found(served)))
+                .ok_or_else(|| Status::not_found("fake")),
+            Get::Any(json) => Ok(Response::new(found(Served::named(&request.name, json)))),
         }
     }
 
     async fn list_profiles(
         &self,
-        _request: Request<ListProfilesRequest>,
+        request: Request<ListProfilesRequest>,
     ) -> Result<Response<ListProfilesReply>, Status> {
-        self.other()
+        if matches!(self.list, List::Off) {
+            return self.other();
+        }
+        let index = {
+            let mut lists = self
+                .lists
+                .lock()
+                .map_err(|_| Status::internal("poisoned"))?;
+            lists.push(request.into_inner());
+            lists.len() - 1
+        };
+        let names: Vec<String> = match &self.list {
+            List::Pages(pages) => pages
+                .get(index)
+                .map(|page| page.iter().map(|n| (*n).to_owned()).collect())
+                .unwrap_or_default(),
+            List::Count(count) if index < *count => vec![format!("p{index:05}")],
+            List::Off | List::Count(_) => Vec::new(),
+            List::Repeat => vec!["alpha".to_owned()],
+        };
+        Ok(Response::new(ListProfilesReply {
+            profiles: names
+                .into_iter()
+                .map(|name| ProfileSummary {
+                    name,
+                    latest_version: 3,
+                    ..ProfileSummary::default()
+                })
+                .collect(),
+        }))
     }
 
     async fn share_profile(
@@ -240,6 +318,10 @@ impl Home {
     }
 
     fn put(&self, name: &str, json: &str, origin: &str) -> String {
+        self.put_as(name, json, origin, "capture")
+    }
+
+    fn put_as(&self, name: &str, json: &str, origin: &str, provenance: &str) -> String {
         let root = resolve_store_root(
             Some(&self.store_path()),
             None,
@@ -258,7 +340,7 @@ impl Home {
             RefEntry {
                 hash,
                 origin: origin.into(),
-                provenance: "capture".into(),
+                provenance: provenance.into(),
             },
         );
         store.write_refs(&lock, &refs).unwrap();
@@ -405,15 +487,90 @@ async fn a_secret_in_dry_run_is_refused_too() {
 }
 
 #[tokio::test]
-async fn push_all_checks_every_ref_before_the_first_call() {
+async fn push_all_reports_a_refused_ref_and_pushes_the_rest() {
     let home = Home::new();
     home.put("alpha", ALPHA, "local");
-    home.put("zeta", r#"{"claude_md":"see github_pat_x"}"#, "local");
+    home.put("mid", r#"{"claude_md":"see github_pat_x"}"#, "local");
+    home.put("zeta", BETA, "local");
     let fake = Fake::new(Reply::Created(true));
     let addr = serve(fake.clone()).await;
-    let (result, _) = home.cli(addr, &["push", "--all"]).await;
-    assert_eq!(refusal(result), (5, SECRET.to_owned()));
+    let (result, out) = home.cli(addr, &["push", "--all"]).await;
+    assert_eq!(refusal(result), (5, PARTIAL.to_owned()));
+    let names: Vec<String> = fake.calls().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["alpha", "zeta"]);
+    assert!(out.contains(&format!("failed mid: {SECRET}\n")), "{out}");
+    assert!(!out.contains("github_pat"), "{out}");
+}
+
+#[tokio::test]
+async fn push_all_reports_a_server_failure_and_pushes_the_rest() {
+    let home = Home::new();
+    home.put("alpha", ALPHA, "local");
+    home.put("beta", BETA, "local");
+    home.put("gamma", r#"{"claude_md":"gamma"}"#, "local");
+    let fake = Fake::new(Reply::DenyName("beta"));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["push", "--all"]).await;
+    assert_eq!(refusal(result), (1, PARTIAL.to_owned()));
+    let names: Vec<String> = fake.calls().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["alpha", "beta", "gamma"]);
+    assert!(
+        out.contains(&format!("failed beta: {PERMISSION_DENIED}\n")),
+        "{out}"
+    );
+    assert!(out.contains("local: gamma\n"), "{out}");
+    assert!(!out.contains("leak"), "{out}");
+}
+
+#[tokio::test]
+async fn push_all_sends_local_and_changed_refs_and_skips_pulled_ones() {
+    let home = Home::new();
+    home.put("alpha", ALPHA, "local");
+    home.put("beta", BETA, "server=x owner=y name=beta version=1");
+    home.put_as(
+        "gamma",
+        r#"{"claude_md":"gamma"}"#,
+        "server=x owner=y name=gamma version=1",
+        "pull",
+    );
+    let fake = Fake::new(Reply::Created(true));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["push", "--all"]).await;
+    result.unwrap();
+    let names: Vec<String> = fake.calls().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["alpha", "beta"]);
+    assert!(out.contains("skipped gamma: pulled\n"), "{out}");
+}
+
+#[tokio::test]
+async fn push_all_dry_run_reports_and_sends_nothing() {
+    let home = Home::new();
+    let alpha = home.put("alpha", ALPHA, "local");
+    home.put("mid", r#"{"claude_md":"see github_pat_x"}"#, "local");
+    let before = store_state(&home);
+    let fake = Fake::new(Reply::Created(true));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["push", "--all", "--dry-run"]).await;
+    assert_eq!(refusal(result), (5, PARTIAL.to_owned()));
     assert_eq!(fake.total(), 0);
+    assert_eq!(store_state(&home), before);
+    assert!(
+        out.contains(&format!("would push alpha as alpha {alpha}\n")),
+        "{out}"
+    );
+    assert!(out.contains(&format!("failed mid: {SECRET}\n")), "{out}");
+}
+
+#[tokio::test]
+async fn push_all_dry_run_control_with_no_failure_exits_0() {
+    let home = Home::new();
+    home.put("alpha", ALPHA, "local");
+    let fake = Fake::new(Reply::Created(true));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["push", "--all", "--dry-run"]).await;
+    result.unwrap();
+    assert_eq!(fake.total(), 0);
+    assert!(out.starts_with("would push alpha as alpha "), "{out}");
 }
 
 #[tokio::test]
@@ -959,4 +1116,149 @@ async fn a_path_the_guard_refuses_is_exit_5() {
         .await,
         (5, PULL_PATH.to_owned())
     );
+}
+
+fn ref_names(home: &Home) -> Vec<String> {
+    let refs = std::fs::read(home.store_path().join("refs.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_slice(&refs).unwrap_or_default();
+    let mut names: Vec<String> = value
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn pull_all_follows_every_page_and_stores_every_profile() {
+    let home = Home::new();
+    let fake = Fake::listing(
+        Get::ByName(vec![
+            Served::named("alpha", ALPHA),
+            Served::named("beta", BETA),
+            Served::named("gamma", r#"{"claude_md":"gamma"}"#),
+        ]),
+        List::Pages(vec![vec!["alpha", "beta"], vec!["gamma"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    result.unwrap();
+    let after: Vec<Option<String>> = fake.lists().into_iter().map(|l| l.after_name).collect();
+    assert_eq!(after, [None, Some("beta".into()), Some("gamma".into())]);
+    let gets: Vec<String> = fake.gets().into_iter().map(|g| g.name).collect();
+    assert_eq!(gets, ["alpha", "beta", "gamma"]);
+    assert!(fake.gets().iter().all(|g| g.version.is_none()));
+    assert_eq!(ref_names(&home), ["alpha", "beta", "gamma"]);
+    assert!(out.contains("local: gamma\n"), "{out}");
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_hostile_item_and_stores_the_rest() {
+    let home = Home::new();
+    let fake = Fake::listing(
+        Get::ByName(vec![
+            Served::named("alpha", ALPHA),
+            Served::named("beta", BETA),
+            Served::named(
+                "gamma",
+                r#"{"context_files":[{"path":"Notes/A.md","text":"x"},{"path":"notes/a.md","text":"y"}]}"#,
+            ),
+        ]),
+        List::Pages(vec![vec!["alpha", "evil\u{1b}[31m/../x", "beta", "gamma"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (5, PARTIAL.to_owned()));
+    assert!(out.contains(&format!("failed #2: {PULL_NAME}\n")), "{out}");
+    assert!(
+        out.contains(&format!("failed gamma: {PULL_PATH}\n")),
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out}");
+    assert!(!out.contains("evil"), "{out}");
+    assert_eq!(ref_names(&home), ["alpha", "beta"]);
+    let gets: Vec<String> = fake.gets().into_iter().map(|g| g.name).collect();
+    assert_eq!(gets, ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_listed_baseline_name() {
+    let home = Home::new();
+    let fake = Fake::listing(
+        Get::ByName(vec![Served::named("alpha", ALPHA)]),
+        List::Pages(vec![vec!["Baseline", "alpha"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (5, PARTIAL.to_owned()));
+    assert!(out.contains(&format!("failed #1: {PULL_NAME}\n")), "{out}");
+    assert_eq!(ref_names(&home), ["alpha"]);
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_repeated_page_and_stores_nothing() {
+    let home = Home::new();
+    let fake = Fake::listing(Get::Any(ALPHA), List::Repeat);
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all"]).await;
+    assert_eq!(refusal(result), (5, LIST_REFUSED.to_owned()));
+    assert_eq!(fake.lists().len(), 2);
+    assert_eq!(fake.gets().len(), 0);
+    assert_eq!(store_state(&home), Vec::new());
+    assert_eq!(out, "");
+}
+
+#[tokio::test]
+async fn pull_all_refuses_a_list_past_the_page_cap() {
+    let home = Home::new();
+    let fake = Fake::listing(Get::Any(ALPHA), List::Count(MAX_PULL_PAGES));
+    let addr = serve(fake.clone()).await;
+    let (result, _) = home.cli(addr, &["pull", "--all", "--dry-run"]).await;
+    assert_eq!(refusal(result), (5, LIST_REFUSED.to_owned()));
+    assert_eq!(fake.lists().len(), MAX_PULL_PAGES);
+    assert_eq!(fake.gets().len(), 0);
+}
+
+#[tokio::test]
+async fn pull_all_control_a_list_one_page_under_the_cap_is_pulled() {
+    let home = Home::new();
+    let fake = Fake::listing(Get::Any(ALPHA), List::Count(MAX_PULL_PAGES - 1));
+    let addr = serve(fake.clone()).await;
+    let (result, _) = home.cli(addr, &["pull", "--all", "--dry-run"]).await;
+    result.unwrap();
+    assert_eq!(fake.lists().len(), MAX_PULL_PAGES);
+    assert_eq!(fake.gets().len(), MAX_PULL_PAGES - 1);
+}
+
+#[tokio::test]
+async fn pull_all_dry_run_verifies_and_stores_nothing() {
+    let home = Home::new();
+    let fake = Fake::listing(
+        Get::ByName(vec![
+            Served::named("alpha", ALPHA),
+            Served::named("beta", BETA),
+        ]),
+        List::Pages(vec![vec!["alpha", "beta"]]),
+    );
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "--all", "--dry-run"]).await;
+    result.unwrap();
+    assert!(out.contains("would pull alpha@3 as alpha "), "{out}");
+    assert!(out.contains("would pull beta@3 as beta "), "{out}");
+    assert_eq!(store_state(&home), Vec::new());
+    assert_eq!(fake.calls().len(), 0);
+}
+
+#[test]
+fn pull_needs_a_name_or_all_and_all_takes_no_as() {
+    let parse = |args: &[&str]| {
+        let mut full = vec!["fleet", "profile", "pull"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full).is_ok()
+    };
+    assert!(!parse(&[]));
+    assert!(!parse(&["alpha", "--all"]));
+    assert!(!parse(&["--all", "--as", "x"]));
+    assert!(parse(&["--all"]));
+    assert!(parse(&["alpha"]));
 }
