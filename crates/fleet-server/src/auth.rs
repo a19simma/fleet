@@ -25,6 +25,7 @@
 //! A browser session is the third credential (ADR-0072), accepted only on the internal listener
 //! built with [`BearerAuth::with_session_arm`]. See [`session`].
 
+pub mod client_verifier;
 mod session;
 
 pub use session::{

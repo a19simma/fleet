@@ -45,7 +45,7 @@ pub fn tls_config() -> Result<Arc<ClientConfig>, TlsError> {
 }
 
 /// A TLS client config over the given trust roots.
-pub(super) fn tls_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, TlsError> {
+pub(crate) fn tls_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, TlsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -57,7 +57,7 @@ pub(super) fn tls_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientCo
 }
 
 /// Aborts the connection driver task when dropped.
-pub(super) struct AbortOnDrop(pub(super) JoinHandle<Result<(), hyper::Error>>);
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<Result<(), hyper::Error>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -67,7 +67,7 @@ impl Drop for AbortOnDrop {
 
 /// Runs the HTTP/1.1 handshake on `io`, sends `request` and returns the response head with the
 /// body still unread. The driver task lives as long as the returned guard.
-pub(super) async fn send<Io>(
+pub(crate) async fn send<Io>(
     io: Io,
     request: Request<Empty<Bytes>>,
 ) -> Result<(Response<Incoming>, AbortOnDrop), hyper::Error>
