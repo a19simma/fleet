@@ -11,17 +11,19 @@
 )]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use fleet_proto::v1::fleet_account_client::FleetAccountClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
 use fleet_proto::v1::fleet_boxes_client::FleetBoxesClient;
+use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
 use fleet_proto::v1::fleet_session_client::FleetSessionClient;
 use fleet_proto::v1::{
     BoxPageState, CreateApiTokenRequest, CreateDeviceCodeRequest, DeletePasskeyRequest,
     EndSessionRequest, GetSessionRequest, IssueBoxTokenRequest, JobState, ListApiTokensRequest,
-    ListBoxesPageRequest, ListJobsPageRequest, ListPasskeysRequest, RevokeApiTokenRequest,
-    SubmitJobRequest,
+    ListBoxesPageRequest, ListEnvironmentsRequest, ListJobsPageRequest, ListPasskeysRequest,
+    RevokeApiTokenRequest, SubmitJobRequest,
 };
 use fleet_server::auth::{
     BearerAuth, CSRF_HEADER, CSRF_INVALID, CSRF_REQUIRED, SESSION_HEADER, SESSION_INVALID,
@@ -29,8 +31,10 @@ use fleet_server::auth::{
 };
 use fleet_server::config::Token;
 use fleet_server::cred::UserError;
+use fleet_server::cred::seal::FileSealer;
 use fleet_server::cred::users::{MAX_LIVE_API_TOKENS, Users};
-use fleet_server::service::{internal_router, router};
+use fleet_server::environments::{EnvironmentService, EnvironmentStore};
+use fleet_server::service::{UpdateRelay, internal_router, router};
 use fleet_server::store::Store;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
@@ -53,6 +57,23 @@ struct Rig {
     store: Store,
     alice: i64,
     bob: i64,
+}
+
+fn sealer() -> FileSealer {
+    let path = std::env::temp_dir().join(format!(
+        "fleet-web-api-{}-{}.keys",
+        std::process::id(),
+        next_key_file()
+    ));
+    std::fs::write(&path, format!("k1:{}\n", "ab".repeat(32))).unwrap();
+    let loaded = FileSealer::load(&path);
+    std::fs::remove_file(&path).unwrap();
+    loaded.unwrap()
+}
+
+fn next_key_file() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 async fn user(pool: &PgPool, name: &str) -> i64 {
@@ -100,7 +121,18 @@ async fn start(pool: PgPool) -> Rig {
     .with_users(users.clone());
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
-    tokio::spawn(internal_router(&store, &auth).serve_with_incoming(incoming));
+    let environments =
+        EnvironmentService::new(EnvironmentStore::new(pool.clone(), Arc::new(sealer())));
+    tokio::spawn(
+        internal_router(
+            &store,
+            &auth,
+            None,
+            Some(environments),
+            UpdateRelay::default(),
+        )
+        .serve_with_incoming(incoming),
+    );
     let outside = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let public = outside.local_addr().unwrap();
     tokio::spawn(router(&store, &auth).serve_with_incoming(outside));
@@ -168,6 +200,17 @@ fn job(key: &str) -> SubmitJobRequest {
         profile: String::new(),
         environment: String::new(),
     }
+}
+
+#[sqlx::test]
+async fn the_internal_listener_serves_the_environment_rpcs(pool: PgPool) {
+    let rig = start(pool).await;
+    let reply = FleetEnvironmentsClient::new(channel(rig.addr))
+        .list_environments(browser(ListEnvironmentsRequest {}, ALICE_COOKIE))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.environments.is_empty(), "{reply:?}");
 }
 
 #[sqlx::test]

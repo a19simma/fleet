@@ -19,7 +19,7 @@ use fleet_proto::v1::{CreateApiTokenReply, CreateApiTokenRequest, DeletePasskeyR
 use fleet_server::auth::{BearerAuth, CSRF_HEADER, SESSION_HEADER, SESSION_INVALID};
 use fleet_server::config::Token;
 use fleet_server::cred::users::Users;
-use fleet_server::service::internal_router;
+use fleet_server::service::{UpdateRelay, internal_router};
 use fleet_server::store::Store;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
@@ -82,7 +82,10 @@ async fn start(pool: PgPool) -> Rig {
     .with_users(Users::new(pool.clone()));
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
-    tokio::spawn(internal_router(&store, &auth).serve_with_incoming(incoming));
+    tokio::spawn(
+        internal_router(&store, &auth, None, None, UpdateRelay::default())
+            .serve_with_incoming(incoming),
+    );
     Rig { addr, pool }
 }
 

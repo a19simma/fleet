@@ -2017,20 +2017,26 @@ pub fn router_with_environments(
 }
 
 /// Builds the gRPC router of the internal listener: the services of [`router`] behind `auth`
-/// with the browser session arm on (ADR-0042). Only the UI server reaches this listener.
-pub fn internal_router(store: &Store, auth: &BearerAuth) -> Router<Stack<BearerAuth, Identity>> {
+/// with the browser session arm on (ADR-0042).
+///
+/// [`serve_internal`] serves this router. Its callers are the proof-of-concept frontends
+/// and fleet-ui, which is not deployed. The listener does not authenticate its callers; a
+/// request authenticates with a bearer token or a browser session.
+pub fn internal_router(
+    store: &Store,
+    auth: &BearerAuth,
+    credentials: Option<CredentialService>,
+    environments: Option<EnvironmentService>,
+    update: UpdateRelay,
+) -> Router<Stack<BearerAuth, Identity>> {
     let auth = auth.clone().with_session_arm();
-    server().layer(auth.clone()).add_routes(routes(
-        store,
-        &auth,
-        None,
-        None,
-        UpdateRelay::default(),
-    ))
+    server()
+        .layer(auth.clone())
+        .add_routes(routes(store, &auth, credentials, environments, update))
 }
 
-/// Serves the gRPC services on the internal listener until `shutdown` resolves, with the
-/// browser session arm on and no web pages. The routes match [`serve_with_environments`].
+/// Serves [`internal_router`] until `shutdown` resolves: the gRPC services with the browser
+/// session arm on and no web pages. The routes match [`serve_with_environments`].
 ///
 /// # Errors
 ///
@@ -2044,10 +2050,7 @@ pub async fn serve_internal(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    let auth = auth.clone().with_session_arm();
-    server()
-        .layer(auth.clone())
-        .add_routes(routes(store, &auth, credentials, environments, update))
+    internal_router(store, auth, credentials, environments, update)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
 }
