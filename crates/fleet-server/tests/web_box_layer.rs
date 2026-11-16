@@ -16,7 +16,9 @@ use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
 use fleet_server::cred::users::{BoxTokenLabel, BoxTokenTtl};
-use fleet_server::layers::{self, BoxLayerMode, MAX_LAYER_TEXT_BYTES};
+use fleet_server::layers::{
+    self, BoxLayerMode, ERR_BOX_LAYER_VERSIONS, MAX_BOX_LAYER_VERSIONS, MAX_LAYER_TEXT_BYTES,
+};
 use fleet_server::service::serve_with_web;
 use fleet_server::store::Store;
 use fleet_server::web::{MAX_LAYER_FORM_BYTES, SESSION_COOKIE, Web, WebAuth};
@@ -199,7 +201,7 @@ impl Harness {
             (reply.status, reply.location.as_str()),
             (303, format!("{PATH}?box={MINE}").as_str())
         );
-        let newest = layers::latest_box(&self.pool, who.user_id, MINE)
+        let newest = layers::latest_box(&self.pool, who.user_id, &named(MINE))
             .await
             .unwrap()
             .unwrap();
@@ -215,6 +217,10 @@ impl Harness {
             .unwrap()
             .unwrap();
     }
+}
+
+fn named(raw: &str) -> BoxName {
+    raw.parse().unwrap()
 }
 
 fn encode(value: &str) -> String {
@@ -246,9 +252,10 @@ async fn owner_with_layers(h: &Harness) -> (Session, Session) {
     layers::set_box(
         &h.pool,
         bob.user_id,
-        THEIRS,
+        &named(THEIRS),
         BoxLayerMode::Append,
         "bob secret rules",
+        MAX_BOX_LAYER_VERSIONS,
     )
     .await
     .unwrap();
@@ -256,9 +263,10 @@ async fn owner_with_layers(h: &Harness) -> (Session, Session) {
     layers::set_box(
         &h.pool,
         alice.user_id,
-        REVOKED,
+        &named(REVOKED),
         BoxLayerMode::Append,
         "old revoked rules",
+        MAX_BOX_LAYER_VERSIONS,
     )
     .await
     .unwrap();
@@ -270,9 +278,10 @@ async fn owner_with_layers(h: &Harness) -> (Session, Session) {
     layers::set_box(
         &h.pool,
         alice.user_id,
-        EXPIRED,
+        &named(EXPIRED),
         BoxLayerMode::Replace,
         "old expired rules",
+        MAX_BOX_LAYER_VERSIONS,
     )
     .await
     .unwrap();
@@ -334,9 +343,16 @@ async fn the_owner_sees_mode_hash_text_escaped_and_the_edit_form(pool: PgPool) {
     let h = Harness::start(pool).await;
     let (alice, _) = owner_with_layers(&h).await;
     let text = "<script>alert(1)</script> rules";
-    layers::set_box(&h.pool, alice.user_id, MINE, BoxLayerMode::Replace, text)
-        .await
-        .unwrap();
+    layers::set_box(
+        &h.pool,
+        alice.user_id,
+        &named(MINE),
+        BoxLayerMode::Replace,
+        text,
+        MAX_BOX_LAYER_VERSIONS,
+    )
+    .await
+    .unwrap();
     let reply = h.get(&alice, &format!("?box={MINE}")).await;
     assert_eq!(reply.status, 200);
     assert!(reply.body.contains("&lt;script&gt;alert(1)"));
@@ -582,5 +598,131 @@ async fn the_route_body_limit_admits_its_size_and_refuses_one_byte_more(pool: Pg
     let reply = h.refused(&alice, &over, 413).await;
     assert!(!reply.body.contains("qqqqqqqq"));
     h.control(&alice, "append", "control").await;
+    h.finish().await;
+}
+
+fn textarea_value(page: &str, id: &str) -> String {
+    let start = page.find(&format!("id=\"{id}\"")).unwrap();
+    let rest = &page[start..];
+    let rest = &rest[rest.find('>').unwrap() + 1..];
+    let raw = &rest[..rest.find("</textarea>").unwrap()];
+    raw.strip_prefix('\n').unwrap_or(raw).to_owned()
+}
+
+#[sqlx::test]
+async fn an_unedited_save_of_text_starting_with_a_newline_stores_nothing(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    let text = "\nline one\nline two";
+    h.control(&alice, "append", text).await;
+    let page = h.get(&alice, &format!("?box={MINE}")).await;
+    assert_eq!(page.status, 200);
+    let submitted = textarea_value(&page.body, "box-layer-edit");
+    assert_eq!(submitted, text);
+    let reply = h
+        .post(&alice, &edit(&alice.csrf, MINE, "append", &submitted))
+        .await;
+    assert_eq!(reply.status, 303);
+    assert_eq!(h.versions().await.len(), 1);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_get_percent_decodes_the_box_query(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    h.control(&alice, "append", "decoded rules").await;
+    let reply = h
+        .get(&alice, &format!("?box={}", MINE.replace('-', "%2D")))
+        .await;
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.contains("decoded rules"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_bad_box_name_gets_404_before_any_layer_query(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    let mut lock = h.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE box_tokens, box_layer_versions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let quick = Duration::from_secs(5);
+    for bad in [
+        String::new(),
+        "box-".to_owned(),
+        MINE.to_uppercase(),
+        format!("{MINE}x"),
+    ] {
+        let get = tokio::time::timeout(quick, h.get(&alice, &format!("?box={}", encode(&bad))))
+            .await
+            .unwrap();
+        assert_eq!(get.status, 404, "get {bad:?}");
+        let post = tokio::time::timeout(
+            quick,
+            h.post(&alice, &edit(&alice.csrf, &bad, "append", "x")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (post.status, post.location.as_str()),
+            (404, ""),
+            "post {bad:?}"
+        );
+    }
+    let query = format!("?box={MINE}");
+    {
+        let control = h.get(&alice, &query);
+        tokio::pin!(control);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut control)
+                .await
+                .is_err()
+        );
+        lock.rollback().await.unwrap();
+        let control = tokio::time::timeout(quick, control).await.unwrap();
+        assert_eq!(control.status, 200);
+    }
+    assert_eq!(h.versions().await, Vec::new());
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_post_past_the_version_cap_is_refused_and_writes_nothing(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    h.hold(&alice, MINE).await;
+    sqlx::query(
+        "INSERT INTO box_layer_versions (user_id, box_name, version, mode, text, hash) \
+         SELECT $1, $2, g, 'append', 'seed ' || g, \
+         encode(sha256(convert_to('seed ' || g, 'UTF8')), 'hex') \
+         FROM generate_series(1, $3) g",
+    )
+    .bind(alice.user_id)
+    .bind(MINE)
+    .bind(MAX_BOX_LAYER_VERSIONS - 1)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.control(&alice, "append", "the last allowed version")
+        .await;
+    assert_eq!(
+        i64::try_from(h.versions().await.len()).unwrap(),
+        MAX_BOX_LAYER_VERSIONS
+    );
+    let reply = h
+        .refused(
+            &alice,
+            &edit(&alice.csrf, MINE, "append", "echo-me-not"),
+            400,
+        )
+        .await;
+    assert!(reply.body.contains(ERR_BOX_LAYER_VERSIONS));
+    assert!(!reply.body.contains("echo-me-not"));
     h.finish().await;
 }

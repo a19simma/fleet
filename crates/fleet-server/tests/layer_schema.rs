@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use fleet_core::BoxName;
 use fleet_proto::v1::SubmitJobRequest;
 use fleet_server::layers::{self, BoxLayerMode, LayerError, MAX_LAYER_TEXT_BYTES, layer_hash};
 use fleet_server::store::Store;
@@ -460,7 +461,12 @@ async fn box_versions_count_per_user_and_box(pool: PgPool) {
     let bob = user(&pool, "bob").await;
     let one = box_name(1);
     let two = box_name(2);
-    assert_eq!(layers::latest_box(&pool, alice, &one).await.unwrap(), None);
+    let one_name = one.parse::<BoxName>().unwrap();
+    let two_name = two.parse::<BoxName>().unwrap();
+    assert_eq!(
+        layers::latest_box(&pool, alice, &one_name).await.unwrap(),
+        None
+    );
     let a1 = layers::insert_box(&pool, alice, &one, BoxLayerMode::Append, "a")
         .await
         .unwrap();
@@ -480,22 +486,27 @@ async fn box_versions_count_per_user_and_box(pool: PgPool) {
     assert_eq!(a2.mode, BoxLayerMode::Replace);
     assert_eq!(a2.hash, layer_hash("b"));
     assert_eq!(
-        layers::latest_box(&pool, alice, &one).await.unwrap(),
+        layers::latest_box(&pool, alice, &one_name).await.unwrap(),
         Some(a2)
     );
     assert_eq!(
-        layers::box_version(&pool, alice, &one, 1).await.unwrap(),
+        layers::box_version(&pool, alice, &one_name, 1)
+            .await
+            .unwrap(),
         Some(a1)
     );
     assert_eq!(
-        layers::latest_box(&pool, bob, &one).await.unwrap(),
+        layers::latest_box(&pool, bob, &one_name).await.unwrap(),
         Some(b1)
     );
     assert_eq!(
-        layers::box_version(&pool, bob, &one, 2).await.unwrap(),
+        layers::box_version(&pool, bob, &one_name, 2).await.unwrap(),
         None
     );
-    assert_eq!(layers::latest_box(&pool, bob, &two).await.unwrap(), None);
+    assert_eq!(
+        layers::latest_box(&pool, bob, &two_name).await.unwrap(),
+        None
+    );
 }
 
 #[sqlx::test]
@@ -512,7 +523,12 @@ async fn box_insert_over_the_cap_stores_nothing(pool: PgPool) {
     .await
     .unwrap_err();
     assert!(matches!(err, LayerError::TooLarge), "{err:?}");
-    assert_eq!(layers::latest_box(&pool, alice, &one).await.unwrap(), None);
+    assert_eq!(
+        layers::latest_box(&pool, alice, &one.parse::<BoxName>().unwrap())
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[sqlx::test]

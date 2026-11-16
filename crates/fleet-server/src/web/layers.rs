@@ -34,7 +34,7 @@ use super::pages::{auth, current, fail};
 use crate::layers::{self, LayerError};
 
 pub(super) const PATH: &str = "/layers/platform";
-const HISTORY_LIMIT: usize = 50;
+const HISTORY_LIMIT: u16 = 50;
 const ERR_TEXT_MISSING: &str = "the layer text is missing";
 
 #[page("/layers/platform")]
@@ -76,7 +76,7 @@ async fn platform_layer_page(cx: &Cx) -> Result<impl View> {
                     <form class="mb-3 max-w-3xl text-xs" method="post" action=(PATH)>
                         <input type="hidden" name="csrf" value=(csrf.as_str())>
                         <label class="mb-1 block" for="platform-layer-edit">"Edit the Platform layer"</label>
-                        <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="platform-layer-edit" name="text" rows="16">(current_text.as_str())</textarea>
+                        <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="platform-layer-edit" name="text" rows="16">("\n")(current_text.as_str())</textarea>
                         <button class="btn btn-primary btn-xs" type="submit">"Save new version"</button>
                     </form>
                 }

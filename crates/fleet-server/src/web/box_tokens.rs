@@ -10,11 +10,16 @@
 //! the `box` form field. Every read goes through [`layers::owns_box`] and every write through
 //! [`layers::set_box`], both scoped to an unrevoked, unexpired per-Box token the signed-in User
 //! holds for the name. An invalid name, an unknown name, another User's name and a revoked or
-//! expired token all answer the same 404 after one store round trip. The POST checks CSRF like
+//! expired token all answer the same 404. The POST checks CSRF like
 //! the other forms, accepts the mode `append` or `replace` only, and refuses anything else with
-//! the fixed [`ERR_BOX_LAYER_MODE`]. A browser textarea submits CRLF line ends, so the POST
-//! turns each CRLF into LF before the store hashes the text. The router gives this route the
-//! layer form body limit. No refusal echoes the submitted name, mode or text.
+//! the fixed [`ERR_BOX_LAYER_MODE`]. A name that fails the Box name check answers the 404
+//! before any store call. The GET percent-decodes the query string before it reads `box`. The
+//! textarea starts with a newline, because an HTML parser drops the first newline after the
+//! opening tag and would otherwise strip a leading newline from the stored text. A browser
+//! textarea submits CRLF line ends, so the POST turns each CRLF into LF before the store hashes
+//! the text. A set past [`layers::MAX_BOX_LAYER_VERSIONS`] answers 400 with the fixed
+//! [`layers::ERR_BOX_LAYER_VERSIONS`]. The router gives this route the layer form body limit.
+//! No refusal echoes the submitted name, mode or text.
 
 use std::collections::HashMap;
 
@@ -261,19 +266,15 @@ fn named(raw: Option<&str>) -> Option<BoxName> {
 }
 
 fn query_box(cx: &Cx) -> Option<BoxName> {
-    named(
-        uri(cx)
-            .query()
-            .and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("box="))),
-    )
+    let query = uri(cx).query()?;
+    let (_, raw) = url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "box")?;
+    named(Some(&raw))
 }
 
 fn parse_mode(raw: Option<&str>) -> Result<BoxLayerMode> {
-    match raw {
-        Some("append") => Ok(BoxLayerMode::Append),
-        Some("replace") => Ok(BoxLayerMode::Replace),
-        _ => Err(bad_request(ERR_BOX_LAYER_MODE).into()),
-    }
+    raw.unwrap_or_default()
+        .parse()
+        .map_err(|_| bad_request(ERR_BOX_LAYER_MODE).into())
 }
 
 fn store_failure(err: &LayerError) -> topcoat::Error {
@@ -288,18 +289,16 @@ async fn box_layer_page(cx: &Cx) -> Result<impl View> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    let name = query_box(cx);
-    let held = layers::owns_box(
-        &tokens.pool,
-        session.user_id,
-        name.as_ref().map_or("", BoxName::as_str),
-    )
-    .await
-    .map_err(|err| store_failure(&err))?;
-    let Some(name) = name.filter(|_| held) else {
+    let Some(name) = query_box(cx) else {
         return Err(not_found().into());
     };
-    let latest = layers::latest_box(&tokens.pool, session.user_id, name.as_str())
+    if !layers::owns_box(&tokens.pool, session.user_id, &name)
+        .await
+        .map_err(|err| store_failure(&err))?
+    {
+        return Err(not_found().into());
+    }
+    let latest = layers::latest_box(&tokens.pool, session.user_id, &name)
         .await
         .map_err(|err| store_failure(&err))?;
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
@@ -342,7 +341,7 @@ async fn box_layer_page(cx: &Cx) -> Result<impl View> {
                         }
                     </select>
                     <label class="mb-1 block" for="box-layer-edit">"Edit the Box layer"</label>
-                    <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="box-layer-edit" name="text" rows="16">(current_text.as_str())</textarea>
+                    <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="box-layer-edit" name="text" rows="16">("\n")(current_text.as_str())</textarea>
                     <button class="btn btn-primary btn-xs" type="submit">"Save new version"</button>
                 </form>
             )
@@ -352,24 +351,28 @@ async fn box_layer_page(cx: &Cx) -> Result<impl View> {
 #[route(POST "/box-tokens/layer")]
 async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let (session, tokens) = gate(cx, &form).await?;
-    let name = named(form.get("box").map(String::as_str));
+    let Some(name) = named(form.get("box").map(String::as_str)) else {
+        return Err(not_found().into());
+    };
     let mode = parse_mode(form.get("mode").map(String::as_str))?;
     let text = form
         .get("text")
         .ok_or_else(|| bad_request(ERR_TEXT_MISSING))?
         .replace("\r\n", "\n");
-    let set = layers::set_box(
+    match layers::set_box(
         &tokens.pool,
         session.user_id,
-        name.as_ref().map_or("", BoxName::as_str),
+        &name,
         mode,
         &text,
+        layers::MAX_BOX_LAYER_VERSIONS,
     )
-    .await;
-    match (set, name) {
-        (Ok(_), Some(name)) => Ok(see_other(layer_href(name.as_str()))),
-        (Ok(_) | Err(LayerError::NotOwner), _) => Err(not_found().into()),
-        (Err(LayerError::TooLarge), _) => Err(bad_request(ERR_LAYER_TOO_LARGE).into()),
-        (Err(err), _) => Err(store_failure(&err)),
+    .await
+    {
+        Ok(_) => Ok(see_other(layer_href(name.as_str()))),
+        Err(LayerError::NotOwner) => Err(not_found().into()),
+        Err(LayerError::TooLarge) => Err(bad_request(ERR_LAYER_TOO_LARGE).into()),
+        Err(LayerError::TooManyVersions) => Err(bad_request(layers::ERR_BOX_LAYER_VERSIONS).into()),
+        Err(err) => Err(store_failure(&err)),
     }
 }
