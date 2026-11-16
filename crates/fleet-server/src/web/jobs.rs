@@ -820,6 +820,10 @@ fn row(job: &Job) -> JobRow {
     }
 }
 
+fn pin_text(pin: &fleet_proto::v1::LayerPin) -> String {
+    format!("v{} {}", pin.version, pin.hash)
+}
+
 fn badge_class(state: &str) -> &'static str {
     match state {
         "JOB_STATE_RUNNING" => "badge badge-sm badge-warning",
@@ -901,6 +905,13 @@ async fn job_page(cx: &Cx) -> Result<impl View> {
         Err(StoreError::NotFound | StoreError::InvalidJob(_)) => return Err(not_found().into()),
         Err(err) => return Err(internal(&err)),
     };
+    let pins = match store.get_job_pins_for(session.user_id, id).await {
+        Ok(pins) => pins,
+        Err(StoreError::NotFound) => return Err(not_found().into()),
+        Err(err) => return Err(internal(&err)),
+    };
+    let platform_pin = pins.platform.as_ref().map(pin_text);
+    let box_pin = pins.box_layer.as_ref().map(pin_text);
     let raw = wants_raw(cx);
     let transcript = load(store, owner, id, raw, Ceilings::DEFAULT)
         .await
@@ -938,6 +949,29 @@ async fn job_page(cx: &Cx) -> Result<impl View> {
                                     <a class="link link-primary" href=(pr_url.as_str())>(pr_url.as_str())</a>
                                 } else {
                                     (pr_url.as_str())
+                                }
+                            </dd>
+                        </dl>
+                        <dl id="job-layers" class="grid grid-cols-[6rem_1fr] gap-y-1 border border-base-300 p-2 text-xs">
+                            <dt class="text-base-content/60">"Platform"</dt>
+                            <dd class="min-w-0 break-all">
+                                if pins.platform_off {
+                                    <span id="platform-off" class="text-warning">"platform layer off"</span>
+                                } else if let Some(text) = platform_pin.as_deref() {
+                                    (text)
+                                } else {
+                                    <span id="platform-none" class="text-base-content/60">"none"</span>
+                                }
+                            </dd>
+                            <dt class="text-base-content/60">"Box layer"</dt>
+                            <dd class="min-w-0 break-all">
+                                if let Some(text) = box_pin.as_deref() {
+                                    (text)
+                                } else {
+                                    <span id="box-layer-none" class="text-base-content/60">"none"</span>
+                                }
+                                if pins.box_layer_mismatch {
+                                    <span id="box-layer-mismatch" class="block text-warning">"differs from the first Job in this Batch"</span>
                                 }
                             </dd>
                         </dl>
