@@ -6,9 +6,9 @@ use std::error::Error;
 use fleet_core::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal};
 use fleet_core::profile::projection::{
-    BLOCK_BEGIN, BLOCK_END, CaptureError, Captured, ClaudeMdOwnership, DropReason, Dropped, Owned,
-    PermissionIntent, Plan, PlanError, PlanInput, Prior, TargetKind, TargetSnapshot, Trust,
-    apply_plan, capture,
+    BLOCK_BEGIN, BLOCK_END, CaptureError, Captured, ClaudeMd, ClaudeMdOwnership, DropReason,
+    Dropped, Newline, Owned, PermissionIntent, Plan, PlanError, PlanInput, Prior, TargetKind,
+    TargetSnapshot, Trust, apply_plan, capture,
 };
 use fleet_core::text::is_hostile;
 use fleet_core::tools::ToolSpec;
@@ -1622,4 +1622,263 @@ fn capture_refuses_a_job_bundle_target() {
         ),
         Err(CaptureError::KindMismatch)
     );
+}
+
+fn block_owned() -> Owned {
+    Owned {
+        files: BTreeSet::from(["fleet-ctx/a.md".to_owned()]),
+        claude_md: Some(ClaudeMdOwnership::Block),
+        ..Owned::default()
+    }
+}
+
+#[test]
+fn switching_from_block_to_whole_with_user_text_is_a_conflict() -> TestResult {
+    let text = format!("user text\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\nbelow\n");
+    let target = snapshot(&[("CLAUDE.md", text.as_str())], None);
+    let profile = Profile {
+        claude_md: Some("profile text\n".to_owned()),
+        ..ctx_profile(&["a.md"])
+    };
+    let plan = plan_with(&profile, &target, &block_owned(), Trust::Untrusted, None)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.unit, "CLAUDE.md");
+    assert_eq!(write.prior, Prior::Conflict);
+    Ok(())
+}
+
+#[test]
+fn switching_from_block_to_whole_without_user_text_stays_owned() -> TestResult {
+    let text = format!("{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\n");
+    let target = snapshot(&[("CLAUDE.md", text.as_str())], None);
+    let profile = Profile {
+        claude_md: Some("profile text\n".to_owned()),
+        ..ctx_profile(&["a.md"])
+    };
+    let plan = plan_with(&profile, &target, &block_owned(), Trust::Untrusted, None)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.prior, Prior::Owned);
+    assert_eq!(plan.owned.claude_md, Some(ClaudeMdOwnership::Whole));
+    Ok(())
+}
+
+#[test]
+fn removing_the_block_keeps_the_line_break_between_user_lines() -> TestResult {
+    let text = format!("A\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\nB");
+    let target = snapshot(
+        &[("CLAUDE.md", text.as_str()), ("fleet-ctx/a.md", "ctx\n")],
+        None,
+    );
+    let plan = plan_with(
+        &Profile::default(),
+        &target,
+        &block_owned(),
+        Trust::Untrusted,
+        None,
+    )?;
+    assert_eq!(text_of(&plan.apply_to(&target), "CLAUDE.md")?, "A\nB");
+    Ok(())
+}
+
+#[test]
+fn capture_keeps_the_line_break_between_user_lines_around_the_block() -> TestResult {
+    let text = format!("A\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\nB\n");
+    let captured = capture_user(&snapshot(&[("CLAUDE.md", text.as_str())], None))?;
+    assert_eq!(captured.profile.claude_md.as_deref(), Some("A\nB\n"));
+    Ok(())
+}
+
+#[test]
+fn an_import_token_with_trailing_punctuation_stays_inside_the_target() {
+    for text in [
+        "ask @alice.\n",
+        "ask @alice, then @bob.\n",
+        "ping @alice!\n",
+        "(see @fleet-ctx/notes.md).\n",
+        "ask @alice?\n",
+    ] {
+        let profile = Profile {
+            claude_md: Some(text.to_owned()),
+            ..Profile::default()
+        };
+        assert_eq!(import_verdict(&profile, None), Ok(()), "{text:?}");
+    }
+    for text in ["@~/x.\n", "@../x,\n", "@/etc/passwd.\n", "@.\n"] {
+        let profile = Profile {
+            claude_md: Some(text.to_owned()),
+            ..Profile::default()
+        };
+        assert_eq!(
+            import_verdict(&profile, None),
+            Err(PlanError::ImportNeedsTrust),
+            "{text:?}"
+        );
+    }
+}
+
+fn claude_md_inputs() -> Vec<(String, ClaudeMd)> {
+    let befores = ["", "A\n", "A\n\n", "# T\n\nbody\n"];
+    let bodies = [None, Some(""), Some("@fleet-ctx/a.md\n"), Some("l1\nl2\n")];
+    let afters = ["", "B", "B\n", "\nB\n"];
+    let mut out = Vec::new();
+    for newline in [Newline::Lf, Newline::CrLf] {
+        let eol = |t: &str| t.replace('\n', newline.as_str());
+        for before in befores.iter().chain(&["no newline"]) {
+            for body in bodies {
+                for after in afters {
+                    if body.is_none() && !after.is_empty() {
+                        continue;
+                    }
+                    let text = body.map_or_else(
+                        || eol(before),
+                        |body| {
+                            format!(
+                                "{}{BLOCK_BEGIN}{n}{}{BLOCK_END}{n}{}",
+                                eol(before),
+                                eol(body),
+                                eol(after),
+                                n = newline.as_str()
+                            )
+                        },
+                    );
+                    if body.is_some() && *before == "no newline" {
+                        continue;
+                    }
+                    let first = text.find('\n').map(|at| text[..at].ends_with('\r'));
+                    let expected = ClaudeMd {
+                        before: eol(before),
+                        block: body.map(eol),
+                        after: eol(after),
+                        newline: match (body, first) {
+                            (Some(_), _) | (None, Some(_)) => newline,
+                            (None, None) => Newline::Lf,
+                        },
+                    };
+                    out.push((text, expected));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn claude_md_render_of_parse_is_the_input() -> TestResult {
+    let inputs = claude_md_inputs();
+    assert!(inputs.len() > 50);
+    assert!(
+        inputs
+            .iter()
+            .any(|(t, d)| t.contains("\r\n") && d.block.is_some())
+    );
+    assert!(inputs.iter().any(|(_, d)| d.block.is_none()));
+    for (text, expected) in inputs {
+        let parsed = ClaudeMd::parse(&text).map_err(|e| format!("{text:?}: {e}"))?;
+        assert_eq!(parsed, expected, "{text:?}");
+        assert_eq!(parsed.render(), text, "{text:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_md_parse_refuses_a_malformed_block() {
+    for text in [
+        format!("x\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n"),
+        format!("x\n{BLOCK_END}\n"),
+        format!("{BLOCK_END}\n{BLOCK_BEGIN}\n"),
+        format!("{BLOCK_BEGIN}\n{BLOCK_END}\n{BLOCK_BEGIN}\n{BLOCK_END}\n"),
+    ] {
+        assert!(ClaudeMd::parse(&text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn removing_a_crlf_block_keeps_the_line_break_between_user_lines() -> TestResult {
+    let text = format!("A\r\n{BLOCK_BEGIN}\r\n@fleet-ctx/a.md\r\n{BLOCK_END}\r\nB");
+    let doc = ClaudeMd::parse(&text)?;
+    assert_eq!(doc.newline, Newline::CrLf);
+    assert_eq!(doc.with_block(None).render(), "A\r\nB");
+    Ok(())
+}
+
+#[test]
+fn adding_a_block_separates_it_from_user_text_with_one_line_ending() -> TestResult {
+    for (user, expected) in [
+        ("", format!("{BLOCK_BEGIN}\nx\n{BLOCK_END}\n")),
+        ("u", format!("u\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\n")),
+        ("u\n", format!("u\n\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\n")),
+        (
+            "u\r\n",
+            format!("u\r\n\r\n{BLOCK_BEGIN}\r\nx\n{BLOCK_END}\r\n"),
+        ),
+    ] {
+        let doc = ClaudeMd::parse(user)?.with_block(Some("x\n".to_owned()));
+        assert_eq!(doc.render(), expected, "{user:?}");
+        assert_eq!(doc.outside(), user, "{user:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn switching_from_block_to_whole_with_the_same_bytes_is_identical() -> TestResult {
+    let text = format!("profile text\n\n{BLOCK_BEGIN}\n@fleet-ctx/a.md\n{BLOCK_END}\n");
+    let target = snapshot(&[("CLAUDE.md", text.as_str())], None);
+    let profile = Profile {
+        claude_md: Some("profile text\n".to_owned()),
+        ..ctx_profile(&["a.md"])
+    };
+    let plan = plan_with(&profile, &target, &block_owned(), Trust::Untrusted, None)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.prior, Prior::Identical);
+    Ok(())
+}
+
+#[test]
+fn outside_drops_only_the_separator_line_ending() -> TestResult {
+    for (text, expected) in [
+        (
+            format!("above\n\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\nbelow\n"),
+            "above\nbelow\n",
+        ),
+        (format!("A\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\nB\n"), "A\nB\n"),
+        (format!("A\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\n"), "A"),
+        (format!("{BLOCK_BEGIN}\nx\n{BLOCK_END}\nB\n"), "B\n"),
+    ] {
+        assert_eq!(ClaudeMd::parse(&text)?.outside(), expected, "{text:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unowned_claude_md_with_a_malformed_block_is_a_conflict_for_whole_text() -> TestResult {
+    let text = format!("user\n{BLOCK_BEGIN}\n");
+    let target = snapshot(&[("CLAUDE.md", text.as_str())], None);
+    let profile = Profile {
+        claude_md: Some("profile text\n".to_owned()),
+        ..Profile::default()
+    };
+    let plan = plan(&profile, &target, Trust::Untrusted)?;
+    let write = plan.writes.first().ok_or("no write")?;
+    assert_eq!(write.prior, Prior::Conflict);
+    Ok(())
+}
+
+#[test]
+fn claude_md_newline_follows_the_opening_marker_line() -> TestResult {
+    let text = format!("a\n{BLOCK_BEGIN}\r\nx\r\n{BLOCK_END}\r\n");
+    let doc = ClaudeMd::parse(&text)?;
+    assert_eq!(doc.newline, Newline::CrLf);
+    assert_eq!(doc.render(), text);
+    Ok(())
+}
+
+#[test]
+fn claude_md_render_puts_the_opening_marker_on_its_own_line() {
+    let doc = ClaudeMd {
+        before: "u".to_owned(),
+        block: Some("x".to_owned()),
+        after: String::new(),
+        newline: Newline::Lf,
+    };
+    assert_eq!(doc.render(), format!("u\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\n"));
 }

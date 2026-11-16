@@ -232,6 +232,193 @@ pub enum ClaudeMdOwnership {
     Block,
 }
 
+/// The line ending of a `CLAUDE.md`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Newline {
+    /// `\n`.
+    #[default]
+    Lf,
+    /// `\r\n`.
+    CrLf,
+}
+
+impl Newline {
+    /// The line ending as text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+        }
+    }
+
+    fn of(line: &str) -> Option<Self> {
+        let head = line.strip_suffix('\n')?;
+        Some(if head.ends_with('\r') {
+            Self::CrLf
+        } else {
+            Self::Lf
+        })
+    }
+}
+
+/// `CLAUDE.md` holds a marker line outside one well-formed managed block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalformedBlock;
+
+impl fmt::Display for MalformedBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CLAUDE.md holds a malformed managed block")
+    }
+}
+
+impl std::error::Error for MalformedBlock {}
+
+/// A `CLAUDE.md` split into the user text before the managed block, the block body and the
+/// user text after it (ADR-0076).
+///
+/// A marker line is a line that equals [`BLOCK_BEGIN`] or [`BLOCK_END`] after trimming.
+/// [`ClaudeMd::render`] of [`ClaudeMd::parse`] gives back the input byte for byte when the
+/// text has no block, or one block whose marker lines are exactly [`BLOCK_BEGIN`] and
+/// [`BLOCK_END`] and both end in the line ending of [`ClaudeMd::newline`]. Other marker lines
+/// are rewritten to that form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeMd {
+    /// The text before the opening marker line, or the whole text when there is no block.
+    pub before: String,
+    /// The text between the marker lines; `None` when there is no block.
+    pub block: Option<String>,
+    /// The text after the closing marker line.
+    pub after: String,
+    /// The line ending of the marker lines: that of the opening marker line, else of the first
+    /// line, else [`Newline::Lf`].
+    pub newline: Newline,
+}
+
+impl ClaudeMd {
+    /// Splits `text` around its managed block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MalformedBlock`] when a marker line sits outside one opening line followed by
+    /// one closing line.
+    pub fn parse(text: &str) -> Result<Self, MalformedBlock> {
+        let mut offset = 0;
+        let mut begin: Option<(usize, usize, Option<Newline>)> = None;
+        let mut end: Option<(usize, usize)> = None;
+        for line in text.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            if !is_marker(line) {
+                continue;
+            }
+            match (line.trim() == BLOCK_BEGIN, begin, end) {
+                (true, None, None) => begin = Some((start, offset, Newline::of(line))),
+                (false, Some(_), None) => end = Some((start, offset)),
+                _ => return Err(MalformedBlock),
+            }
+        }
+        let first_line = text.split_inclusive('\n').next().and_then(Newline::of);
+        match (begin, end) {
+            (None, None) => Ok(Self {
+                before: text.to_owned(),
+                block: None,
+                after: String::new(),
+                newline: first_line.unwrap_or_default(),
+            }),
+            (Some((open, body, newline)), Some((close, rest))) => Ok(Self {
+                before: text.get(..open).ok_or(MalformedBlock)?.to_owned(),
+                block: Some(text.get(body..close).ok_or(MalformedBlock)?.to_owned()),
+                after: text.get(rest..).ok_or(MalformedBlock)?.to_owned(),
+                newline: newline.or(first_line).unwrap_or_default(),
+            }),
+            _ => Err(MalformedBlock),
+        }
+    }
+
+    /// The text with the managed block written between canonical marker lines.
+    ///
+    /// A line ending is added after a non-empty `before` that lacks one and after a non-empty
+    /// block body that lacks one, so each marker stays on its own line.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let newline = self.newline.as_str();
+        let mut out = self.before.clone();
+        if let Some(body) = &self.block {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(newline);
+            }
+            out.push_str(BLOCK_BEGIN);
+            out.push_str(newline);
+            out.push_str(body);
+            if !body.is_empty() && !body.ends_with('\n') {
+                out.push_str(newline);
+            }
+            out.push_str(BLOCK_END);
+            out.push_str(newline);
+        }
+        out.push_str(&self.after);
+        out
+    }
+
+    /// The user text without the block.
+    ///
+    /// One line ending at the end of `before` counts as the separator [`ClaudeMd::with_block`]
+    /// inserts and is dropped, unless dropping it would join the last line of `before` to the
+    /// first line of `after`.
+    #[must_use]
+    pub fn outside(&self) -> String {
+        if self.block.is_none() {
+            return format!("{}{}", self.before, self.after);
+        }
+        let trimmed = self
+            .before
+            .strip_suffix(self.newline.as_str())
+            .or_else(|| self.before.strip_suffix('\n'))
+            .unwrap_or(&self.before);
+        let before = if self.after.is_empty() || trimmed.is_empty() || trimmed.ends_with('\n') {
+            trimmed
+        } else {
+            self.before.as_str()
+        };
+        format!("{before}{}", self.after)
+    }
+
+    /// The same user text with `block` as the managed block.
+    ///
+    /// Replacing a block keeps `before` and `after`. Adding a block where there was none puts
+    /// one line ending between a non-empty user text and the opening marker line. Removing the
+    /// block leaves [`ClaudeMd::outside`].
+    #[must_use]
+    pub fn with_block(self, block: Option<String>) -> Self {
+        match (&self.block, block) {
+            (Some(_), Some(body)) => Self {
+                block: Some(body),
+                ..self
+            },
+            (None, Some(body)) => {
+                let mut before = self.before;
+                before.push_str(&self.after);
+                if !before.is_empty() {
+                    before.push_str(self.newline.as_str());
+                }
+                Self {
+                    before,
+                    block: Some(body),
+                    after: String::new(),
+                    newline: self.newline,
+                }
+            }
+            (_, None) => Self {
+                before: self.outside(),
+                block: None,
+                after: String::new(),
+                newline: self.newline,
+            },
+        }
+    }
+}
+
 /// The units an applied Profile owns in a Target; the caller keeps it in the manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -393,8 +580,9 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
         };
         match area {
             Area::ClaudeMd => {
-                let split = split_block(text).ok_or(CaptureError::ManagedBlock)?;
-                let outside = format!("{}{}", split.before, split.after);
+                let outside = ClaudeMd::parse(text)
+                    .map_err(|_| CaptureError::ManagedBlock)?
+                    .outside();
                 if !outside.is_empty() {
                     profile.claude_md = Some(outside);
                 }
@@ -437,8 +625,10 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 
 /// Builds the apply plan of a Profile for a Target.
 ///
-/// Every Profile-supplied path segment and legacy item name passes [`LocalPath::new`] or
-/// [`SkillName::new`]; the fixed area prefixes do not. [`check_collisions`] then runs over the
+/// Every Profile-supplied path segment passes [`LocalPath::new`]. Skill names, inline and
+/// legacy, pass [`SkillName::new`]; legacy subagent and context names are checked only as part
+/// of their area key; legacy tool names are not checked, since tools write nothing. The fixed
+/// area prefixes are not checked on their own. [`check_collisions`] then runs over the
 /// area keys of every written file (`CLAUDE.md`, `AGENTS.md`, `fleet-ctx/<path>`,
 /// `skills/<name>/<path>`, `agents/<name>.md`) and over the skill directories. Every manifest
 /// path in [`PlanInput::owned`] passes [`LocalPath::new`] too. Target files are matched to
@@ -453,7 +643,9 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 /// Without [`Trust::Trusted`], an `@<path>` token anywhere in the Profile `CLAUDE.md`, the
 /// Composed text or a context file refuses the plan when the path starts with `~` or fails
 /// [`LocalPath::new`]. A token starts at `@` after the line start, whitespace or punctuation
-/// other than `.`, `_`, `%`, `+` and `-`; code spans and fences are scanned too.
+/// other than `.`, `_`, `%`, `+` and `-`, and runs to the next whitespace; trailing sentence
+/// punctuation is cut off unless the token is only punctuation. Code spans and fences are
+/// scanned too.
 /// Permission entries are owned per entry: the user's entries stay, `deny` always applies and
 /// `allow` applies only with [`Trust::Trusted`]. `tools` and the batch-only fields are never
 /// written.
@@ -873,8 +1065,14 @@ fn imports_outside(text: &str) -> bool {
     text.char_indices()
         .filter(|&(at, c)| c == '@' && opens_import(text.get(..at).and_then(|h| h.chars().last())))
         .filter_map(|(at, _)| text.get(at + 1..)?.split(char::is_whitespace).next())
+        .map(|token| match token.trim_end_matches(TRAILING_PUNCTUATION) {
+            "" => token,
+            path => path,
+        })
         .any(|path| !path.is_empty() && (path.starts_with('~') || LocalPath::new(path).is_err()))
 }
+
+const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\''];
 
 fn opens_import(before: Option<char>) -> bool {
     before.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '.' | '_' | '%' | '+' | '-'))
@@ -896,63 +1094,6 @@ fn within(path: &str, unit: &str) -> bool {
     head.len() == depth && same_path(&head.join("/"), unit)
 }
 
-struct Split<'a> {
-    before: &'a str,
-    after: &'a str,
-}
-
-fn split_block(text: &str) -> Option<Split<'_>> {
-    let mut offset = 0;
-    let mut begin = None;
-    let mut end = None;
-    for line in text.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        if !is_marker(line) {
-            continue;
-        }
-        match (line.trim() == BLOCK_BEGIN, begin, end) {
-            (true, None, None) => begin = Some(start),
-            (false, Some(_), None) => end = Some(offset),
-            _ => return None,
-        }
-    }
-    match (begin, end) {
-        (None, None) => Some(Split {
-            before: text,
-            after: "",
-        }),
-        (Some(begin), Some(end)) => {
-            let head = text.get(..begin)?;
-            let before = head.strip_suffix('\n').unwrap_or(head);
-            Some(Split {
-                before,
-                after: text.get(end..)?,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn render(prefix: &str, block: Option<&str>, after: &str) -> String {
-    let mut out = prefix.to_owned();
-    if let Some(body) = block {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(BLOCK_BEGIN);
-        out.push('\n');
-        out.push_str(body);
-        if !body.is_empty() && !body.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(BLOCK_END);
-        out.push('\n');
-    }
-    out.push_str(after);
-    out
-}
-
 fn plan_claude_md(
     input: &PlanInput<'_>,
     claude_md: Option<&str>,
@@ -970,39 +1111,47 @@ fn plan_claude_md(
         .or_else(|| (!imports.is_empty()).then_some(imports));
     let current = input.target.files.get(CLAUDE_MD);
     let was = input.owned.claude_md;
-    let (text, ownership) = match (claude_md, input.composed) {
-        (Some(_), Some(_)) => (render("", block.as_deref(), ""), ClaudeMdOwnership::Whole),
-        (Some(prefix), None) => (
-            render(prefix, block.as_deref(), ""),
-            ClaudeMdOwnership::Whole,
+    let kept = match (was, current) {
+        (Some(ClaudeMdOwnership::Whole), _) | (_, None) => None,
+        (None, Some(_)) if claude_md.is_some() => None,
+        (_, Some(bytes)) => Some(
+            std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| ClaudeMd::parse(text).ok())
+                .ok_or(PlanError::ManagedBlock)?,
         ),
-        (None, _) => {
-            let (before, after) = match (was, current) {
-                (Some(ClaudeMdOwnership::Whole), _) | (_, None) => ("", ""),
-                (_, Some(bytes)) => {
-                    let text = std::str::from_utf8(bytes).map_err(|_| PlanError::ManagedBlock)?;
-                    let split = split_block(text).ok_or(PlanError::ManagedBlock)?;
-                    (split.before, split.after)
-                }
-            };
-            if block.is_none() {
-                if was == Some(ClaudeMdOwnership::Block) && current.is_some() {
-                    return Ok(Some(claude_write(
-                        format!("{before}{after}"),
-                        Prior::BlockEdit,
-                    )));
-                }
-                return Ok(None);
-            }
-            (
-                render(before, block.as_deref(), after),
-                ClaudeMdOwnership::Block,
-            )
-        }
     };
+    let (doc, ownership) = if let Some(prefix) = claude_md {
+        let user = if input.composed.is_some() { "" } else { prefix };
+        let doc = ClaudeMd::parse(user).map_err(|_| PlanError::MarkerInText)?;
+        (doc.with_block(block), ClaudeMdOwnership::Whole)
+    } else {
+        let base = kept.clone().unwrap_or_default();
+        if block.is_none() {
+            if was == Some(ClaudeMdOwnership::Block) && current.is_some() {
+                return Ok(Some(claude_write(
+                    base.with_block(None).render(),
+                    Prior::BlockEdit,
+                )));
+            }
+            return Ok(None);
+        }
+        (base.with_block(block), ClaudeMdOwnership::Block)
+    };
+    let text = doc.render();
     owned.claude_md = Some(ownership);
     let prior = match (ownership, was, current) {
         (_, _, None) => Prior::Absent,
+        (ClaudeMdOwnership::Whole, Some(ClaudeMdOwnership::Block), Some(bytes)) => {
+            let outside = kept.as_ref().map(ClaudeMd::outside).unwrap_or_default();
+            if outside.is_empty() {
+                Prior::Owned
+            } else if bytes == text.as_bytes() {
+                Prior::Identical
+            } else {
+                Prior::Conflict
+            }
+        }
         (_, Some(_), Some(_)) => Prior::Owned,
         (ClaudeMdOwnership::Block, None, Some(_)) => Prior::BlockEdit,
         (ClaudeMdOwnership::Whole, None, Some(bytes)) if bytes == text.as_bytes() => {
