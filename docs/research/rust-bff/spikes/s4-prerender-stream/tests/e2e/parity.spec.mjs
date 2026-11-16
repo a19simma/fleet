@@ -148,7 +148,7 @@ test('F7 unported nav links proxy to the web router with forwarding headers repl
 
   const offFrom = (await control.web()).length;
   const shell = await raw(`${stack.origin}/settings`);
-  expect(shell.status).toBe(200);
+  expect(shell.status).toBe(404);
   expect(shell.headers.get('content-type')).toMatch(/^text\/html/);
   expect(shell.body).not.toContain('Topcoat page');
   const notCeremony = await raw(`${stack.origin}/passkey/other/start`, { method: 'POST' });
@@ -707,8 +707,16 @@ test('F22 gRPC codes map to fixed page copy and never leak upstream text', async
   await idle(page);
 });
 
-test('F23 unknown routes render the fixed not-found error page', async ({ page, stack }) => {
-  await page.goto(`${stack.origin}/no/such/route`);
+test('F23 unknown routes answer 404 and render the fixed not-found error page', async ({ page, stack, guard }) => {
+  guard.allow(failedLoad(404));
+  const known = await raw(`${stack.origin}/jobs/42/timing`);
+  expect(known.status).toBe(200);
+  const res = await page.goto(`${stack.origin}/no/such/route`);
+  expect(res?.status()).toBe(404);
+  expect(await res?.text()).toBe(known.body);
+  expect(res?.headers()['cache-control']).toBe('no-cache');
+  expect(res?.headers()['x-content-type-options']).toBe('nosniff');
+  expect(res?.headers()['content-security-policy']).toBe(known.headers.get('content-security-policy'));
   await page.waitForLoadState('networkidle');
   await expect(page.getByRole('heading', { name: 'Not found' })).toBeVisible();
   await expect(page.getByText('This page does not exist or was moved.')).toBeVisible();

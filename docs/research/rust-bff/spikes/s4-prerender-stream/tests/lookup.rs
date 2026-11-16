@@ -103,7 +103,7 @@ fn resolve_empty_path_is_index() {
 #[test]
 fn resolve_extensionless_falls_back() {
     let found = resolve("a/b", set(&["200.html"]));
-    assert_eq!(found, Resolution::File("200.html".to_owned()));
+    assert_eq!(found, Resolution::Shell);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn resolve_missing_with_extension_is_not_found() {
 #[test]
 fn resolve_dot_in_directory_name_still_falls_back() {
     let found = resolve("v1.2/page", set(&["200.html"]));
-    assert_eq!(found, Resolution::File("200.html".to_owned()));
+    assert_eq!(found, Resolution::Shell);
 }
 
 #[test]
@@ -151,12 +151,62 @@ async fn html_extension_path_serves_file() {
 }
 
 #[tokio::test]
-async fn unknown_route_serves_spa_fallback() {
+async fn unknown_route_is_404_with_the_shell_and_its_headers() {
+    let shell = get("/jobs/42").await;
+    assert_eq!(shell.status(), StatusCode::OK);
+    let want_csp = header_of(&shell, header::CONTENT_SECURITY_POLICY).to_owned();
+    let want_type = header_of(&shell, header::CONTENT_TYPE).to_owned();
+    let want_body = text(shell).await;
+    assert!(want_csp.contains("frame-ancestors 'none'"), "{want_csp}");
+    for path in [
+        "/no/such/route",
+        "/settings",
+        "/Jobs",
+        "/jobs/0",
+        "/jobs/01",
+        "/jobs/abc",
+        "/jobs/%34%32",
+        "/jobs/9223372036854775808",
+        "/jobs/42/other",
+        "/jobs/42/timing/x",
+        "/login/x",
+    ] {
+        let res = get(path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache", "{path}");
+        assert_eq!(header_of(&res, header::CONTENT_TYPE), want_type, "{path}");
+        assert_eq!(
+            header_of(&res, header::CONTENT_SECURITY_POLICY),
+            want_csp,
+            "{path}"
+        );
+        assert_eq!(text(res).await, want_body, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn known_spa_routes_answer_200() {
+    for path in [
+        "/account",
+        "/boxes",
+        "/jobs",
+        "/jobs/",
+        "/jobs/42",
+        "/jobs/42?x=1",
+        "/jobs/9223372036854775807",
+        "/jobs/42/timing",
+        "/jobs/42/timing?task=t1",
+        "/account?tab=1/x",
+    ] {
+        assert_eq!(get(path).await.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_route_404_keeps_nosniff() {
     let res = get("/no/such/route").await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(header_of(&res, header::CACHE_CONTROL), "no-cache");
-    let fallback = text(get("/200.html").await).await;
-    assert_eq!(text(res).await, fallback);
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(header_of(&res, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
 }
 
 #[tokio::test]
@@ -243,7 +293,7 @@ async fn removed_routes_are_404() {
     for path in ["/ws", "/api/me", "/me", "/stream", "/me/", "/stream/"] {
         assert_eq!(get(path).await.status(), StatusCode::NOT_FOUND, "{path}");
     }
-    assert_eq!(get("/no/such/route").await.status(), StatusCode::OK);
+    assert_eq!(get("/jobs").await.status(), StatusCode::OK);
 }
 
 #[tokio::test]

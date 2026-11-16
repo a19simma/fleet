@@ -38,6 +38,7 @@ mod record_id;
 mod security_headers;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod session;
+mod spa_route;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod timing;
 #[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
@@ -91,6 +92,7 @@ pub use proxy::{
 };
 
 pub use session::{SESSION_COOKIE, Session, session_cookie};
+pub use spa_route::{SPA_ROUTES, is_spa_route};
 
 /// Generated Connect and message types for `poc.v1`.
 #[expect(
@@ -154,6 +156,8 @@ struct Build;
 pub enum Resolution {
     /// Serve this embedded file.
     File(String),
+    /// No file matches an extension-less path: the SPA fallback shell decides.
+    Shell,
     /// Nothing matches.
     NotFound,
 }
@@ -166,9 +170,9 @@ fn has_extension(path: &str) -> bool {
 
 /// Resolve `path` against the files `exists` reports.
 ///
-/// Order: exact path, `<path>.html`, `<path>/index.html`, then the SPA
-/// fallback for extension-less paths. A missing file with an extension is
-/// [`Resolution::NotFound`].
+/// Order: exact path, `<path>.html`, `<path>/index.html`, then
+/// [`Resolution::Shell`] for extension-less paths when the SPA fallback file
+/// exists. A missing file with an extension is [`Resolution::NotFound`].
 pub fn resolve(path: &str, exists: impl Fn(&str) -> bool) -> Resolution {
     let path = path.trim_start_matches('/');
     let trimmed = path.trim_end_matches('/');
@@ -187,7 +191,7 @@ pub fn resolve(path: &str, exists: impl Fn(&str) -> bool) -> Resolution {
         return Resolution::File(found);
     }
     if !has_extension(trimmed) && exists(FALLBACK) {
-        return Resolution::File(FALLBACK.to_owned());
+        return Resolution::Shell;
     }
     Resolution::NotFound
 }
@@ -248,8 +252,11 @@ async fn serve_shell(uri: Uri) -> Response {
     if path.starts_with(API_PREFIX) || REMOVED.contains(&path.trim_end_matches('/')) {
         return not_found();
     }
-    let Resolution::File(name) = resolve(path, |p| Build::get(p).is_some()) else {
-        return not_found();
+    let (name, status) = match resolve(path, |p| Build::get(p).is_some()) {
+        Resolution::File(name) => (name, StatusCode::OK),
+        Resolution::Shell if is_spa_route(uri.path()) => (FALLBACK.to_owned(), StatusCode::OK),
+        Resolution::Shell => (FALLBACK.to_owned(), StatusCode::NOT_FOUND),
+        Resolution::NotFound => return not_found(),
     };
     let Some(file) = Build::get(&name) else {
         return not_found();
@@ -265,6 +272,7 @@ async fn serve_shell(uri: Uri) -> Response {
         .then(|| csp_for(&String::from_utf8_lossy(&file.data)));
     let mime = file.metadata.mimetype().to_owned();
     let mut res = Response::new(axum::body::Body::from(file.data.into_owned()));
+    *res.status_mut() = status;
     let headers = res.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     if let Ok(v) = HeaderValue::from_str(&mime) {
@@ -296,7 +304,9 @@ async fn serve_shell(uri: Uri) -> Response {
 ///
 /// Every other path is validated first (400 when hostile), then the
 /// fleet-server web router paths go through `proxy` with any method and the
-/// rest get the shell on `GET` or `HEAD` (405 otherwise). A body over
+/// rest get the shell on `GET` or `HEAD` (405 otherwise): 200 when the path
+/// names a page in [`SPA_ROUTES`] or a built file, else 404 with the same
+/// shell body and headers. A body over
 /// [`MAX_API_BODY`] bytes on `/api/*` or the log stream route is 413 before any
 /// handler runs; proxied paths keep [`MAX_PROXY_BODY`]. On every route a
 /// body not read whole within [`BODY_READ_TIMEOUT`] is 408

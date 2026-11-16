@@ -41,7 +41,7 @@ Served by the binary (`src/lib.rs`, `src/session.rs`):
 - `/s4.v1.StreamService/*`: 404 on every method. T36 removed the `Watch` demo stream.
 - Embedded build files: built pages and `200.html` `no-cache`, `/_app/immutable/*` immutable.
 
-Proxied to `--web-url`: the ten unported nav roots and paths under them, `/passkey/{login,setup,enroll}/{start,finish}`, `/static/passkey.js`, `/logout` and `/enroll/<code>`. Any other extension-less path gets `200.html`. Request bodies cap at 4 KiB on `/api/*` and `/poc.v1.LogService/*` (`MAX_API_BODY`, `src/body_cap.rs`), 64 KiB on proxied paths (`MAX_PROXY_BODY`, `src/proxy.rs`).
+Proxied to `--web-url`: the ten unported nav roots and paths under them, `/passkey/{login,setup,enroll}/{start,finish}`, `/static/passkey.js`, `/logout` and `/enroll/<code>`. Any other extension-less path gets `200.html`: status 200 for a page in `SPA_ROUTES`, 404 otherwise. Request bodies cap at 4 KiB on `/api/*` and `/poc.v1.LogService/*` (`MAX_API_BODY`, `src/body_cap.rs`), 64 KiB on proxied paths (`MAX_PROXY_BODY`, `src/proxy.rs`).
 
 Proxy admission (`src/proxy.rs`):
 

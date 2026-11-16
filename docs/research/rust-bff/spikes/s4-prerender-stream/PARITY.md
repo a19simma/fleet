@@ -37,7 +37,7 @@ Run the suite: `npm ci && npx playwright install chromium && npm test` in `tests
 | F20 | Delete passkey | pass (fake) | pending live (L0) | "F20 delete passkey posts with csrf; only-passkey refusal shows the fixed message" | `tests/account_write.rs` |
 | F21 | Device code | pass (fake) | pending live (L0) | "F21 device code shows <origin>/enroll/<code> and its minutes once" | `tests/account_write.rs` |
 | F22 | gRPC error mapping | pass (fake) | pending live (L0) | "F22 gRPC codes map to fixed page copy and never leak upstream text" | `tests/f22.rs`, `tests/lists.rs` |
-| F23 | Error pages | pass (fake) | pending live (L0) | "F23 unknown routes render the fixed not-found error page"; "F23 a 500 on a job read renders the (app) error page inside the shell" | none |
+| F23 | Error pages | pass (fake) | pending live (L0) | "F23 unknown routes answer 404 and render the fixed not-found error page"; "F23 a 500 on a job read renders the (app) error page inside the shell" | none |
 | F24 | Cache headers | pass (fake) | pending live (L0) | "F24 cache headers: shell no-cache, assets immutable, login and api no-store" | `tests/cache.rs`, `tests/lookup.rs` |
 | F25 | No-JS behaviour | known loss | pending live (L0) | "F25 without JavaScript the shell renders the needs-JS notice on app pages and login" | `web/src/routes/shell.test.ts`, `web/src/csp.test.ts` |
 
@@ -54,7 +54,7 @@ fleet-ui renders every read page on the server and its forms work without JavaSc
 The T24 gate listed eleven partial rows. T31 closed each in the browser suite:
 
 - F3: a `DeadlineExceeded` reply is 503 and an `Internal` reply is 200; the slow upstream answers 503 between 1 s and 20 s; a cookie on `/readyz` is never forwarded.
-- F7: an off-allowlist root (`/settings`) gets the shell, an unknown ceremony path is 405 `Allow: GET,HEAD`, a hostile path is 400 `Bad request`, and the web router records none of them.
+- F7: an off-allowlist root (`/settings`) gets the shell with status 404, an unknown ceremony path is 405 `Allow: GET,HEAD`, a hostile path is 400 `Bad request`, and the web router records none of them.
 - F8: the no-JS `POST /login` asserts the 400 status and the fixed body.
 - F9: a new test sends an `/api` write without `x-csrf-token` and gets 403 with the fixed forbidden body before any upstream call. It guards the F18 and F19 writes and is listed under those rows.
 - F12: the `asOfMs` value from upstream reaches `/api/boxes` unchanged.
@@ -69,7 +69,7 @@ Closed in T43: the F3 `DeadlineExceeded` step asserts one `GetSession` call; the
 
 ## Open parity gaps
 
-- F9 and F17: fleet-ui shows an Add passkey button that runs the `/passkey/add/{start,finish}` ceremony. Plan F9 puts it out of scope: s4 does not port the button, and `/passkey/add` stays off the proxy allowlist, so a direct request gets the shell.
+- F9 and F17: fleet-ui shows an Add passkey button that runs the `/passkey/add/{start,finish}` ceremony. Plan F9 puts it out of scope: s4 does not port the button, and `/passkey/add` stays off the proxy allowlist, so a direct request gets the shell with status 404.
 
 ## Known differences from fleet-ui
 
