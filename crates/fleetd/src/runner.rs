@@ -50,14 +50,15 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use fleet_core::Redactor;
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
-    GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
-    Job, JobCi, JobKind, JobState, JobVerdict, ReportJobReply, ReportJobRequest, TranscriptChunk,
+    GetJobLayersReply, GetJobLayersRequest, GetJobTranscriptReply, GetJobTranscriptRequest,
+    GetProfileBlobReply, GetProfileBlobRequest, Job, JobCi, JobKind, JobState, JobVerdict,
+    ReportJobReply, ReportJobRequest, TranscriptChunk,
 };
 use fleet_proto::{
     MAX_CHUNKS_PER_REPORT, MAX_MODEL_BYTES, MAX_TRANSCRIPT_BYTES, MAX_VERDICT_REASON_BYTES,
@@ -78,6 +79,7 @@ use crate::fetch_service::FeedBook;
 use crate::floor::{BoxCeilings, PERMISSION_MODE};
 use crate::group::GroupGuard;
 use crate::jobsock::{PerJob, ServiceName};
+use crate::layers::{self, Instructions, LayerRefusal};
 use crate::now_ms;
 use crate::phase::{Clock, Phases, SystemClock, elapsed_ms};
 use crate::poller::{RunError, Shutdown};
@@ -86,8 +88,10 @@ use crate::profile_apply::{self, Applied, LoadError};
 use crate::publish::{GH_CONFIG_DIR, HOME_DIR, JobPublish, Published};
 use crate::telemetry::Terminal as Ending;
 use crate::toolhook::HookHub;
+use fleet_core::catalog::RunnerKind;
 use fleet_core::host::HostKind;
 use fleet_core::model_allowlist::ModelAllowlist;
+use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceError, pull};
 mod ci;
 mod codex;
 mod kimi;
@@ -286,6 +290,33 @@ pub fn env_forbidden(name: &str) -> bool {
         || crate::jobenv::reserved_telemetry_name(name)
 }
 
+/// A [`ProfileSource`] over one `GetProfileBlob` call of a [`Reporter`].
+///
+/// It keeps the blob it read, so a refusal can tell a bad `tools` entry from other malformed
+/// bytes.
+struct BlobSource<'a, R> {
+    reporter: &'a R,
+    request: GetProfileBlobRequest,
+    content: OnceLock<Vec<u8>>,
+}
+
+impl<R: Reporter> ProfileSource for BlobSource<'_, R> {
+    type Body = io::Cursor<Vec<u8>>;
+
+    async fn fetch(&self) -> Result<Fetched<Self::Body>, SourceError> {
+        let reply = self
+            .reporter
+            .profile_blob(self.request.clone())
+            .await
+            .map_err(|status| {
+                tracing::warn!(code = ?status.code(), "profile blob fetch failed");
+                profile_apply::source_error(&status)
+            })?;
+        self.content.get_or_init(|| reply.content.clone());
+        profile_apply::fetched(reply)
+    }
+}
+
 /// Sends one `ReportJob` call. The seam lets tests run without a server.
 pub trait Reporter: Send + Sync {
     /// Delivers `request`.
@@ -311,6 +342,21 @@ pub trait Reporter: Send + Sync {
         _request: GetProfileBlobRequest,
     ) -> impl Future<Output = Result<GetProfileBlobReply, Status>> + Send {
         std::future::ready(Err(Status::unimplemented("profile blobs are not served")))
+    }
+
+    /// Fetches the instruction layers the job in `request` pins over `GetJobLayers`.
+    ///
+    /// The default refuses, so a reporter that cannot reach the server never yields layers and
+    /// every Job fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the gRPC status when the call fails.
+    fn job_layers(
+        &self,
+        _request: GetJobLayersRequest,
+    ) -> impl Future<Output = Result<GetJobLayersReply, Status>> + Send {
+        std::future::ready(Err(Status::unimplemented("job layers are not served")))
     }
 
     /// Fetches the stored transcript a judge job grades over `GetJobTranscript`.
@@ -789,6 +835,15 @@ impl<R: Reporter> Drop for JobEndGuard<'_, R> {
     }
 }
 
+/// What [`AgentRunner::load_profile`] kept for one job: the [`Applied`] bundle and whether a
+/// Profile produced it. A job without a Profile, and every judge job, keeps the box bundle laid
+/// out by [`profile_apply::apply_layered`] under [`fleet_core::Profile::default`].
+#[derive(Debug, Clone)]
+struct Loaded {
+    applied: Arc<Applied>,
+    from_profile: bool,
+}
+
 /// Runs the agent for claimed jobs.
 #[derive(Debug)]
 pub struct AgentRunner<R> {
@@ -802,7 +857,7 @@ pub struct AgentRunner<R> {
     kimi_homes: Mutex<HashMap<String, crate::agent::kimi::KimiHome>>,
     carries: Mutex<HashMap<String, Carry>>,
     phases: Mutex<HashMap<String, Phases>>,
-    profiles: Mutex<HashMap<String, Arc<Applied>>>,
+    profiles: Mutex<HashMap<String, Loaded>>,
     notes: Mutex<HashMap<String, Vec<pb::JobEvent>>>,
     tool_paths: Mutex<HashMap<String, String>>,
     tool_preflight: Option<ToolPreflight>,
@@ -990,7 +1045,7 @@ impl<R: Reporter> AgentRunner<R> {
         }
     }
 
-    fn profile_for(&self, job: &Job) -> Option<Arc<Applied>> {
+    fn loaded_for(&self, job: &Job) -> Option<Loaded> {
         self.profiles
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -998,9 +1053,79 @@ impl<R: Reporter> AgentRunner<R> {
             .cloned()
     }
 
-    /// Fetches the Profile blob of `job` as box `box_name`, checks it against the job's
-    /// `ProfileRef`, applies the Floor and the box ceilings and keeps the result for
-    /// [`AgentRunner::run`]. A job without a Profile keeps the box bundle and gets `Ok`.
+    fn profile_for(&self, job: &Job) -> Option<Arc<Applied>> {
+        self.loaded_for(job)
+            .filter(|loaded| loaded.from_profile)
+            .map(|loaded| loaded.applied)
+    }
+
+    fn keep_loaded(&self, job: &Job, applied: Applied, from_profile: bool) {
+        self.profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                Self::carry_key(job),
+                Loaded {
+                    applied: Arc::new(applied),
+                    from_profile,
+                },
+            );
+    }
+
+    /// The runner kind whose instruction files `job` gets. A judge job runs under claude.
+    fn runner_kind(job: &Job) -> RunnerKind {
+        if Self::is_codex(job) {
+            RunnerKind::Codex
+        } else if Self::is_kimi(job) {
+            RunnerKind::Kimi
+        } else {
+            RunnerKind::Claude
+        }
+    }
+
+    /// Calls `f` with the bundle `job` runs with: the bundle [`AgentRunner::load_profile`]
+    /// kept, else the box bundle.
+    fn with_bundle<T>(&self, job: &Job, f: impl FnOnce(&Bundle) -> T) -> T {
+        match self.loaded_for(job) {
+            Some(loaded) => f(&loaded.applied.bundle),
+            None => f(&self.config.bundle),
+        }
+    }
+
+    /// The [`Bundle::sha256`] of the bundle `job` runs with.
+    pub(crate) fn bundle_sha(&self, job: &Job) -> String {
+        self.with_bundle(job, Bundle::sha256)
+    }
+
+    async fn load_layers(&self, job: &Job, box_name: &str) -> Result<Instructions, LayerRefusal> {
+        let request = GetJobLayersRequest {
+            job_id: job.job_id.clone(),
+            attempt: job.attempt,
+            r#box: box_name.to_owned(),
+        };
+        let pins = layers::job_pins(job)?;
+        let outcome = self.reporter.job_layers(request).await;
+        if let Err(status) = &outcome {
+            tracing::warn!(code = ?status.code(), "job layers fetch failed");
+        }
+        Ok(Instructions {
+            layers: layers::fetched(outcome, &pins)?,
+            runner: Self::runner_kind(job),
+        })
+    }
+
+    /// Fetches the instruction layers of `job` and its Profile blob as box `box_name`, checks
+    /// them against the job's pins, applies the Floor and the box ceilings and keeps one
+    /// [`Applied`] per job for [`AgentRunner::run`].
+    ///
+    /// The layers must match `Job.layer_pins` through [`layers::fetched`]. Every job fetches
+    /// its layers, a judge job included, and a judge job that carries a Profile is refused
+    /// with [`LayerRefusal::JudgeProfile`] before any fetch. A job without a Profile, and every
+    /// judge job, keeps the box bundle laid out by [`profile_apply::apply_layered`] under
+    /// [`fleet_core::Profile::default`]: its `CLAUDE.md` composed with the layers, and an
+    /// `AGENTS.md` of the Composed text with the context inline under a runner other than
+    /// claude. Only a Profile bundle
+    /// changes the agent argv and prompt.
     ///
     /// The ceilings are [`RunConfig::max_turns`] and [`RunConfig::max_budget_usd`]. Call
     /// [`AgentRunner::clear_profile`] when the job ends.
@@ -1010,7 +1135,24 @@ impl<R: Reporter> AgentRunner<R> {
     /// Returns the [`LoadError`] of a failed fetch or check. The caller must end the job with
     /// [`LoadError::reason`] and must not run the agent: nothing falls back to the box bundle.
     pub async fn load_profile(&self, job: &Job, box_name: &str) -> Result<(), LoadError> {
+        if job.kind() == JobKind::Judge && job.profile.is_some() {
+            return Err(LoadError::Layers(LayerRefusal::JudgeProfile));
+        }
+        let instructions = self
+            .load_layers(job, box_name)
+            .await
+            .map_err(LoadError::Layers)?;
         let Some(reference) = job.profile.as_ref() else {
+            let applied = profile_apply::apply_layered(
+                &fleet_core::Profile::default(),
+                &[],
+                &self.config.bundle,
+                &self.ceilings(),
+                &job.prompt,
+                &instructions,
+            )
+            .map_err(|_| LoadError::Layers(LayerRefusal::Compose))?;
+            self.keep_loaded(job, applied, false);
             return Ok(());
         };
         let request = GetProfileBlobRequest {
@@ -1018,22 +1160,25 @@ impl<R: Reporter> AgentRunner<R> {
             attempt: job.attempt,
             r#box: box_name.to_owned(),
         };
-        let reply = self
-            .reporter
-            .profile_blob(request)
+        let source = BlobSource {
+            reporter: &self.reporter,
+            request,
+            content: OnceLock::new(),
+        };
+        let pin = profile_apply::job_pin(reference);
+        let pulled = pull(&source, Some(&pin), SnapshotPolicy::Verify)
             .await
-            .map_err(|status| {
-                tracing::warn!(code = ?status.code(), "profile blob fetch failed");
-                LoadError::Fetch
+            .map_err(|err| {
+                LoadError::from_pull(err, source.content.get().map_or(&[], Vec::as_slice))
             })?;
-        let applied = profile_apply::load_stamped(
-            reference,
-            &reply,
+        let applied = profile_apply::apply_pulled(
+            &pulled,
             &self.config.bundle,
             &self.ceilings(),
             self.config.model_allowlist.as_ref(),
             job.profile_tools_granted,
             &job.prompt,
+            &instructions,
         )?;
         if !applied.dropped_allows.is_empty() {
             tracing::info!(
@@ -1041,31 +1186,28 @@ impl<R: Reporter> AgentRunner<R> {
                 "profile allow rules dropped by the floor"
             );
         }
-        self.queue_dropped_notes(job, &reply);
-        self.profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(Self::carry_key(job), Arc::new(applied));
+        self.queue_dropped_notes(job, &pulled.profile, &pulled.snapshot);
+        self.keep_loaded(job, applied, true);
         Ok(())
     }
 
-    /// Keeps a note for each subagent the job's runner drops, collapsed past `MAX_DROPPED_NOTES`,
-    /// for the first stream of the job.
+    /// Keeps a note for each subagent the job's runner drops, for the first stream of the job.
     ///
-    /// The catalog comes from the blob [`profile_apply::load_stamped`] just validated, and the
-    /// selection from its Profile. A catalog or selection that does not resolve, or a runner
-    /// that drops no subagent, keeps nothing.
-    fn queue_dropped_notes(&self, job: &Job, reply: &GetProfileBlobReply) {
-        let Ok(profile) = fleet_core::Profile::from_stored_json(&reply.content) else {
-            return;
-        };
-        let Ok(catalog) = profile_apply::validated_catalog(&reply.catalog) else {
-            return;
-        };
+    /// `catalog` is the legacy `GetProfileBlobReply.catalog` snapshot the core pull verified,
+    /// and the selection comes from the pulled Profile. A Job submitted after the ADR-0078
+    /// conversion has an empty snapshot and gets no note. At most `MAX_DROPPED_NOTES` items are
+    /// named and the rest collapse into one summary note. A runner that drops no subagent keeps
+    /// nothing, and a selection that does not resolve logs a warning and keeps nothing.
+    fn queue_dropped_notes(
+        &self,
+        job: &Job,
+        profile: &fleet_core::Profile,
+        catalog: &[fleet_core::catalog::CatalogEntry],
+    ) {
         let notes = crate::agent::notes::dropped_subagent_events(
             &job.agent,
             &profile.selection,
-            &catalog,
+            catalog,
             &self.job_redactor(&job.job_id),
             0,
             0,
@@ -1233,7 +1375,7 @@ impl<R: Reporter> AgentRunner<R> {
         self.profile_for(job).is_some()
     }
 
-    /// Forgets the Profile [`AgentRunner::load_profile`] kept for `job`.
+    /// Forgets the [`Applied`] bundle [`AgentRunner::load_profile`] kept for `job`.
     pub fn clear_profile(&self, job: &Job) {
         self.profiles
             .lock()
@@ -1288,9 +1430,10 @@ impl<R: Reporter> AgentRunner<R> {
     /// The stream forgets the feed when the agent run ends, and `finish` resumes it from a
     /// carry, so the job is over only after both. This drops a carry that nothing resumed,
     /// the phases and publish state kept for the job, forgets the feed, and fires the
-    /// [`JobEnd`] hooks (fetch and proxy counters, registry entries). The job id keys all of
-    /// it, and a retry attempt of the same id starts from nothing, because each attempt ends
-    /// here. Safe to call twice and for an unknown job.
+    /// [`JobEnd`] hooks (fetch and proxy counters, registry entries). The carry, phases,
+    /// notes and Codex or Kimi home are keyed by job id and attempt, so a late call for an
+    /// old attempt leaves a retry's home in place; the rest is keyed by job id, and a retry
+    /// attempt of the same id starts from nothing, because each attempt ends here. Safe to call twice and for an unknown job.
     pub fn end_job(&self, job: &Job) {
         let key = Self::carry_key(job);
         self.carries
@@ -1311,8 +1454,8 @@ impl<R: Reporter> AgentRunner<R> {
             .remove(&job.job_id);
         self.forget_publish(&job.job_id);
         self.forget_job_redactor(&job.job_id);
-        self.forget_codex_home(&job.job_id);
-        self.forget_kimi_home(&job.job_id);
+        self.forget_codex_home(job);
+        self.forget_kimi_home(job);
         if let Some(feeds) = &self.feeds {
             feeds.forget(&job.job_id);
         }
@@ -1499,17 +1642,10 @@ impl<R: Reporter> AgentRunner<R> {
             return Ok(stream.fail(None, refusal).await);
         }
         let root = self.jobs_root(cwd);
-        let applied = self.profile_for(job);
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
-        let job_dir = match JobDir::create_shared(
-            root,
-            &job.job_id,
-            bundle,
-            self.config.job_gid,
-            Some(cwd),
-        ) {
+        let created = self.with_bundle(job, |bundle| {
+            JobDir::create_shared(root, &job.job_id, bundle, self.config.job_gid, Some(cwd))
+        });
+        let job_dir = match created {
             Ok(dir) => dir,
             Err(err) => {
                 tracing::warn!(kind = ?err.kind(), "agent config dir could not be created");
@@ -1829,7 +1965,7 @@ impl<R: Reporter> AgentRunner<R> {
 
     async fn stop_capture(&self, job: &Job, capture: Option<Capture>) {
         let Some(capture) = capture else { return };
-        let kimi_home = self.kimi_home_path(&job.job_id);
+        let kimi_home = self.kimi_home_path(job);
         let gathered = capture.stop(kimi_home.as_deref()).await;
         self.gathered
             .lock()
@@ -2255,9 +2391,6 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
         let mut env: BTreeMap<OsString, OsString> = self
             .config
             .base_env
@@ -2286,7 +2419,7 @@ impl<R: Reporter> AgentRunner<R> {
             env,
             cwd: cwd.to_path_buf(),
             stamp: VersionStamp {
-                bundle_sha: bundle.sha256(),
+                bundle_sha: self.bundle_sha(job),
                 ..VersionStamp::default()
             },
             otel: !judge,
@@ -3031,6 +3164,13 @@ mod tests {
     }
 
     impl Reporter for Replies {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -3305,6 +3445,13 @@ mod tests {
     struct Served(GetProfileBlobReply);
 
     impl Reporter for Served {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -3466,6 +3613,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_tool_entry_in_a_fetched_blob_keeps_its_own_reason() {
+        let (job, mut reply) = profile_job(&Profile::default());
+        reply.content = br#"{"tools":[{"name":"emacs","version":"1"}]}"#.to_vec();
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::ToolEntry)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetched_context_path_with_a_leading_dot_is_refused() {
+        let profile = Profile {
+            context_files: vec![fleet_core::ContextFile {
+                path: ".github/x.md".to_owned(),
+                text: "x".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        let (job, reply) = profile_job(&profile);
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::Invalid(fleet_core::ProfileInvalid::Path))
+        );
+        assert!(!runner.has_profile(&job));
+    }
+
+    #[tokio::test]
+    async fn a_fetched_windows_device_name_path_is_refused() {
+        let profile = Profile {
+            context_files: vec![fleet_core::ContextFile {
+                path: "notes/CON.md".to_owned(),
+                text: "x".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        let (job, reply) = profile_job(&profile);
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(
+            runner.load_profile(&job, "b").await,
+            Err(LoadError::Invalid(fleet_core::ProfileInvalid::Path))
+        );
+        assert!(!runner.has_profile(&job));
+    }
+
+    #[tokio::test]
     async fn clearing_forgets_the_loaded_profile() -> Result<(), LoadError> {
         let (job, reply) = profile_job(&Profile::default());
         let runner = AgentRunner::new(
@@ -3590,7 +3796,7 @@ mod tests {
             .clone();
         assert_eq!(spec.argv.first(), Some(&OsString::from("codex-fake")));
         assert_eq!(spec.argv.get(1), Some(&OsString::from("exec")));
-        let home = dir.path().join(".codex").join("job1");
+        let home = dir.path().join(".codex").join("job1.0");
         assert!(home.is_dir());
         runner.end_job(&job);
         assert!(!home.exists());
@@ -3656,7 +3862,7 @@ mod tests {
             ["kimi-fake", "-p", "do it", "--output-format", "stream-json"]
         );
         assert_eq!(spec.cwd, dir.path());
-        let home = dir.path().join(".kimi").join("job1");
+        let home = dir.path().join(".kimi").join("job1.0");
         assert!(home.is_dir());
         runner.end_job(&job);
         assert!(!home.exists());
@@ -3668,6 +3874,13 @@ mod tests {
     }
 
     impl Reporter for Recording {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             request: ReportJobRequest,
@@ -3822,14 +4035,7 @@ mod tests {
             agent: "kimi".into(),
             ..test_job()
         };
-        runner
-            .profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                AgentRunner::<Replies>::carry_key(&job),
-                Arc::new(applied_with_model("kimi-k2.5")),
-            );
+        runner.keep_loaded(&job, applied_with_model("kimi-k2.5"), true);
         let (_trigger, shutdown) = Shutdown::channel();
         let outcome = runner.run(&job, dir.path(), shutdown).await;
         assert_eq!(outcome.ok(), Some(AgentOutcome::Succeeded));
@@ -3858,14 +4064,7 @@ mod tests {
                 agent: "kimi".into(),
                 ..test_job()
             };
-            runner
-                .profiles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
-                    AgentRunner::<Replies>::carry_key(&job),
-                    Arc::new(applied_with_model(model)),
-                );
+            runner.keep_loaded(&job, applied_with_model(model), true);
             let (_trigger, shutdown) = Shutdown::channel();
             let outcome = runner.run(&job, dir.path(), shutdown).await;
             assert_eq!(
@@ -3899,14 +4098,7 @@ mod tests {
             agent: "kimi".into(),
             ..test_job()
         };
-        runner
-            .profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                AgentRunner::<Replies>::carry_key(&job),
-                Arc::new(applied_with_model("a\nb=c")),
-            );
+        runner.keep_loaded(&job, applied_with_model("a\nb=c"), true);
         let spec = runner.agent_spec(&job, dir.path(), &dir.path().join("home"));
         assert!(!spec.argv.iter().any(|arg| arg == "-m"));
         assert_eq!(
@@ -4130,6 +4322,13 @@ mod tests {
     struct LeaseLost;
 
     impl Reporter for LeaseLost {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl std::future::Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _request: ReportJobRequest,
@@ -4505,5 +4704,124 @@ mod tests {
             *seen.lock().unwrap_or_else(PoisonError::into_inner),
             ["job1", "job1"]
         );
+    }
+
+    fn bundle_with_agents_md(
+        text: &str,
+    ) -> Result<crate::agent_config::Bundle, Box<dyn std::error::Error>> {
+        let mut files = crate::agent_config::Bundle::default().files().clone();
+        files.insert(
+            PathBuf::from(crate::agent_config::AGENTS_MD),
+            text.as_bytes().to_vec(),
+        );
+        Ok(crate::agent_config::Bundle::from_files(files)?)
+    }
+
+    fn attempt_of(agent: &str, attempt: u32) -> Job {
+        Job {
+            agent: agent.into(),
+            attempt,
+            ..test_job()
+        }
+    }
+
+    fn home_of(runner: &AgentRunner<Replies>, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
+        if job.agent == "codex" {
+            runner.codex_home(job, cwd)
+        } else {
+            runner.kimi_home(job, cwd)
+        }
+    }
+
+    #[test]
+    fn a_retry_attempt_gets_a_fresh_home_with_its_own_agents_md()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let mut runner = AgentRunner::new(
+                test_config(dir.path()),
+                Replies { cancel: false },
+                Redactor::default(),
+            );
+            runner.config.bundle = bundle_with_agents_md("first attempt\n")?;
+            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
+            runner.config.bundle = bundle_with_agents_md("second attempt\n")?;
+            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
+            assert_ne!(first, second, "{agent}");
+            assert_eq!(
+                std::fs::read_to_string(second.join("AGENTS.md"))?,
+                "second attempt\n",
+                "{agent}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(first.join("AGENTS.md"))?,
+                "first attempt\n",
+                "{agent}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_end_job_for_an_old_attempt_leaves_the_retry_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let mut runner = AgentRunner::new(
+                test_config(dir.path()),
+                Replies { cancel: false },
+                Redactor::default(),
+            );
+            runner.config.bundle = bundle_with_agents_md("rules\n")?;
+            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
+            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
+            runner.end_job(&attempt_of(agent, 1));
+            assert!(!first.exists(), "{agent}");
+            assert!(second.join("AGENTS.md").is_file(), "{agent}");
+            assert_eq!(home_of(&runner, &attempt_of(agent, 2), &cwd)?, second);
+            runner.end_job(&attempt_of(agent, 2));
+            assert!(!second.exists(), "{agent}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codex_and_kimi_agents_md_inline_the_context_with_no_import_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = Profile {
+            claude_md: Some("rules\n".to_owned()),
+            context_files: vec![fleet_core::ContextFile {
+                path: "notes/a.md".to_owned(),
+                text: "alpha context".to_owned(),
+            }],
+            ..Profile::default()
+        };
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path().join("work");
+            let (base, reply) = profile_job(&profile);
+            let job = Job {
+                agent: agent.into(),
+                ..base
+            };
+            let runner =
+                AgentRunner::new(test_config(dir.path()), Served(reply), Redactor::default());
+            runner.load_profile(&job, "b").await?;
+            let home = if agent == "codex" {
+                runner.codex_home(&job, &cwd)?
+            } else {
+                runner.kimi_home(&job, &cwd)?
+            };
+            let text = std::fs::read_to_string(home.join("AGENTS.md"))?;
+            assert!(text.contains("alpha context"), "{agent}: {text:?}");
+            assert!(
+                text.lines().all(|line| !line.starts_with('@')),
+                "{agent}: {text:?}"
+            );
+            runner.end_job(&job);
+        }
+        Ok(())
     }
 }

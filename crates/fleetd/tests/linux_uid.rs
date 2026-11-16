@@ -263,6 +263,12 @@ fn outside_container() -> bool {
 struct Sink(mpsc::UnboundedSender<ReportJobRequest>);
 
 impl Reporter for Sink {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         request: ReportJobRequest,
@@ -432,7 +438,7 @@ fn control_old_0700_kimi_home_is_eacces() -> TestResult {
     if outside_container() {
         return Ok(());
     }
-    let home = KimiHome::create(Path::new(JOBS), "kimi_control")?;
+    let home = KimiHome::create(Path::new(JOBS), "kimi_control", 0, None, None)?;
     let out = Command::new("sudo")
         .args(["-n", "setpriv"])
         .arg(format!("--reuid={JOB_UID}"))

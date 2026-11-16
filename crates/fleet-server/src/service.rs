@@ -13,8 +13,6 @@ use fleet_proto::v1::fleet_box_tokens_server::{FleetBoxTokens, FleetBoxTokensSer
 use fleet_proto::v1::fleet_capability_admin_server::{
     FleetCapabilityAdmin, FleetCapabilityAdminServer,
 };
-use fleet_proto::v1::fleet_catalog_admin_server::{FleetCatalogAdmin, FleetCatalogAdminServer};
-use fleet_proto::v1::fleet_catalog_server::{FleetCatalog, FleetCatalogServer};
 use fleet_proto::v1::fleet_credentials_server::{FleetCredentials, FleetCredentialsServer};
 use fleet_proto::v1::fleet_edit_server::{FleetEdit, FleetEditServer};
 use fleet_proto::v1::fleet_environments_server::{FleetEnvironments, FleetEnvironmentsServer};
@@ -22,6 +20,7 @@ use fleet_proto::v1::fleet_hosts_server::{FleetHosts, FleetHostsServer};
 use fleet_proto::v1::fleet_ingest_server::{FleetIngest, FleetIngestServer};
 use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
 use fleet_proto::v1::fleet_judge_server::{FleetJudge, FleetJudgeServer};
+use fleet_proto::v1::fleet_layers_server::{FleetLayers, FleetLayersServer};
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::fleet_query_server::{FleetQuery, FleetQueryServer};
 use fleet_proto::v1::fleet_repos_server::{FleetRepos, FleetReposServer};
@@ -30,31 +29,30 @@ use fleet_proto::v1::fleet_work_server::{FleetWork, FleetWorkServer};
 use fleet_proto::v1::fleet_worker_server::{FleetWorker, FleetWorkerServer};
 use fleet_proto::v1::{
     AddHostRequest, AddRepoRequest, AddWorkDepRequest, AddWorkItemRequest, AddWorkNoteRequest,
-    ApproveHostPrivateRequest, CancelJobRequest, CancelWorkRequest, CatalogItem, ClaimJobReply,
-    ClaimJobRequest, ClaimWorkRequest, CreateProfileRequest, CreateWorkProjectRequest,
-    CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetBatchReply, GetBatchRequest,
+    ApproveHostPrivateRequest, CancelJobRequest, CancelWorkRequest, ClaimJobReply, ClaimJobRequest,
+    ClaimWorkRequest, CreateProfileRequest, CreateWorkProjectRequest, CredentialInfo,
+    DeleteCredentialReply, DeleteCredentialRequest, GetBatchReply, GetBatchRequest,
     GetJobCredentialsReply, GetJobCredentialsRequest, GetJobEnvironmentReply,
     GetJobEnvironmentRequest, GetJobRequest, GetJobTimingReply, GetJobTimingRequest,
     GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
     GetProfileRequest, GetStatsReply, GetStatsRequest, GetWorkItemReply, GetWorkItemRequest,
     GrantCapabilityRequest, HeartbeatReply, HeartbeatRequest, HostInfo, Job, ListCapabilitiesReply,
-    ListCapabilitiesRequest, ListCatalogReply, ListCatalogRequest, ListCredentialsReply,
-    ListCredentialsRequest, ListFleetReply, ListFleetRequest, ListHostRequestsReply,
-    ListHostRequestsRequest, ListHostsReply, ListHostsRequest, ListJobsReply, ListJobsRequest,
-    ListProfilesReply, ListProfilesRequest, ListReposReply, ListReposRequest, ListWorkDefersReply,
-    ListWorkDefersRequest, ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply,
-    ListWorkProjectsRequest, NextWorkReply, NextWorkRequest, Profile, ProfileVersion,
-    PushEventsReply, PushEventsRequest, PutCredentialRequest, QueuedEvent, ReadJobEventsReply,
-    ReadJobEventsRequest, ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest,
-    Rejection, RemoveHostReply, RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest,
-    RemoveWorkDepRequest, RenewLeaseRequest, RepoInfo, ReportAttemptRequest, ReportJobReply,
-    ReportJobRequest, ReportShellLogReply, ReportShellLogRequest, ReportTimingReply,
-    ReportTimingRequest, ResolveWorkDeferRequest, RevokeCapabilityReply, RevokeCapabilityRequest,
-    RevokeHostPrivateRequest, SetCatalogItemEnabledRequest, SetWorkSlicesRequest,
+    ListCapabilitiesRequest, ListCredentialsReply, ListCredentialsRequest, ListFleetReply,
+    ListFleetRequest, ListHostRequestsReply, ListHostRequestsRequest, ListHostsReply,
+    ListHostsRequest, ListJobsReply, ListJobsRequest, ListProfilesReply, ListProfilesRequest,
+    ListReposReply, ListReposRequest, ListWorkDefersReply, ListWorkDefersRequest,
+    ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply, ListWorkProjectsRequest,
+    NextWorkReply, NextWorkRequest, Profile, ProfileVersion, PushEventsReply, PushEventsRequest,
+    PutCredentialRequest, QueuedEvent, ReadJobEventsReply, ReadJobEventsRequest,
+    ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest, Rejection, RemoveHostReply,
+    RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest, RemoveWorkDepRequest, RenewLeaseRequest,
+    RepoInfo, ReportAttemptRequest, ReportJobReply, ReportJobRequest, ReportShellLogReply,
+    ReportShellLogRequest, ReportTimingReply, ReportTimingRequest, ResolveWorkDeferRequest,
+    RevokeCapabilityReply, RevokeCapabilityRequest, RevokeHostPrivateRequest, SetWorkSlicesRequest,
     ShareProfileRequest, StreamShellLogChunk, StreamShellLogRequest, SubmitBatchReply,
     SubmitBatchRequest, SubmitJobRequest, SubmitJudgeRequest, UnblockWorkRequest,
-    UnshareProfileRequest, UpsertCatalogItemRequest, UserCapability, VerifyCredentialReply,
-    VerifyCredentialRequest, WorkAttempt, WorkDefer, WorkEvent, WorkItem, WorkProject,
+    UnshareProfileRequest, UserCapability, VerifyCredentialReply, VerifyCredentialRequest,
+    WorkAttempt, WorkDefer, WorkEvent, WorkItem, WorkProject,
 };
 use fleet_proto::v1::{
     BoxTokenInfo, IssueBoxTokenReply, IssueBoxTokenRequest, ListBoxTokensReply,
@@ -91,8 +89,6 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
-use crate::catalog;
-
 mod web_api;
 use crate::config::Config;
 use crate::cred::capability::{self, Capabilities};
@@ -102,6 +98,7 @@ use crate::cred::users::{BoxTokenLabel, BoxTokenTtl, UserError};
 use crate::cred::{CredentialService, RepoService, Users};
 use crate::environments::EnvironmentService;
 use crate::hosts::HostService;
+use crate::inline_review;
 use crate::jobs::validate_job_id;
 use crate::profiles::{self, ProfileContent, ProfileFault, Viewer};
 use crate::store::{Store, StoreError, WorkFault};
@@ -593,6 +590,104 @@ fn worker_error(err: &StoreError) -> Status {
     }
 }
 
+const SELECT_LEASED_LAYER_PINS: &str = "SELECT user_id, platform_layer_version, \
+     platform_layer_hash, box_layer_version, box_layer_hash FROM jobs \
+     WHERE job_id = $1 AND attempt = $2 AND box = $3 AND state = 'RUNNING' \
+     AND lease_expires_at > now() AND ($4::bigint IS NULL OR user_id = $4)";
+
+type LayerPins = (
+    Option<i64>,
+    Option<i32>,
+    Option<String>,
+    Option<i32>,
+    Option<String>,
+);
+
+fn job_layers_not_found() -> Status {
+    Status::not_found(fleet_proto::ERR_JOB_LAYERS_NOT_FOUND)
+}
+
+fn job_layer_pin_mismatch() -> Status {
+    Status::failed_precondition(fleet_proto::ERR_JOB_LAYER_PIN_MISMATCH)
+}
+
+fn job_layers_unavailable(err: &dyn std::fmt::Display) -> Status {
+    tracing::error!(%err, "job layer read failed");
+    Status::unavailable("storage unavailable")
+}
+
+fn pinned_text_matches(version: i32, hash: &str, text: &str, pin: (i32, &str)) -> bool {
+    version == pin.0 && hash == pin.1 && crate::layers::layer_hash(text) == pin.1
+}
+
+/// Reads the Platform and Box layer versions pinned on the Job `request` names, authorised
+/// against its lease the way `GetProfileBlob` is.
+///
+/// The Job must be `RUNNING` at the attempt on `box_name` with an unexpired lease and, for a
+/// per-Box token, owned by the token's User. Any miss, including an invalid or unknown id,
+/// answers `NOT_FOUND` with [`fleet_proto::ERR_JOB_LAYERS_NOT_FOUND`]. A pinned version whose
+/// stored row is missing or hashes differently from the pin answers `FAILED_PRECONDITION`
+/// with [`fleet_proto::ERR_JOB_LAYER_PIN_MISMATCH`]. A layer the Job does not pin, as with the
+/// Platform layer off, is left unset.
+async fn job_layers(
+    pool: &sqlx::PgPool,
+    request: &fleet_proto::v1::GetJobLayersRequest,
+    box_name: &str,
+    owner: Option<i64>,
+) -> Result<fleet_proto::v1::GetJobLayersReply, Status> {
+    validate_job_id(&request.job_id).map_err(|_| job_layers_not_found())?;
+    let attempt = i32::try_from(request.attempt).map_err(|_| job_layers_not_found())?;
+    let (user_id, platform_version, platform_hash, box_version, box_hash) =
+        sqlx::query_as::<_, LayerPins>(SELECT_LEASED_LAYER_PINS)
+            .bind(&request.job_id)
+            .bind(attempt)
+            .bind(box_name)
+            .bind(owner)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| job_layers_unavailable(&err))?
+            .ok_or_else(job_layers_not_found)?;
+    let platform = match (platform_version, platform_hash) {
+        (None, None) => None,
+        (Some(version), Some(hash)) => {
+            let layer = crate::layers::platform_version(pool, version)
+                .await
+                .map_err(|err| job_layers_unavailable(&err))?
+                .ok_or_else(job_layer_pin_mismatch)?;
+            if !pinned_text_matches(layer.version, &layer.hash, &layer.text, (version, &hash)) {
+                return Err(job_layer_pin_mismatch());
+            }
+            Some(fleet_proto::v1::PlatformLayer {
+                version: layer.version,
+                text: layer.text,
+                hash: layer.hash,
+            })
+        }
+        _ => return Err(job_layer_pin_mismatch()),
+    };
+    let box_layer = match (box_version, box_hash, user_id) {
+        (None, None, _) => None,
+        (Some(version), Some(hash), Some(user_id)) => {
+            let name = box_name
+                .parse::<fleet_core::BoxName>()
+                .map_err(|_| job_layers_not_found())?;
+            let layer = crate::layers::box_version(pool, user_id, &name, version)
+                .await
+                .map_err(|err| job_layers_unavailable(&err))?
+                .ok_or_else(job_layer_pin_mismatch)?;
+            if !pinned_text_matches(layer.version, &layer.hash, &layer.text, (version, &hash)) {
+                return Err(job_layer_pin_mismatch());
+            }
+            Some(crate::layers::box_reply(layer))
+        }
+        _ => return Err(job_layer_pin_mismatch()),
+    };
+    Ok(fleet_proto::v1::GetJobLayersReply {
+        platform,
+        box_layer,
+    })
+}
+
 #[tonic::async_trait]
 impl FleetWorker for FleetService {
     async fn claim_job(
@@ -636,6 +731,20 @@ impl FleetWorker for FleetService {
             .await
             .map_err(|err| worker_error(&err))?;
         Ok(Response::new(reply))
+    }
+
+    async fn get_job_layers(
+        &self,
+        request: Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+        bound_box(&request, &request.get_ref().r#box)?;
+        let owner = bound_user(&request);
+        let request = request.into_inner();
+        let name = validate_box(&request.r#box)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        job_layers(self.store.pool(), &request, name.as_str(), owner)
+            .await
+            .map(Response::new)
     }
 
     async fn get_job_transcript(
@@ -864,6 +973,64 @@ impl FleetBoxTokens for FleetService {
             .await
             .map_err(|err| box_token_error(&err))?;
         Ok(Response::new(RevokeBoxTokenReply {}))
+    }
+}
+
+fn layer_user<T>(request: &Request<T>) -> Result<i64, Status> {
+    caller_of(request)
+        .ok_or_else(|| Status::permission_denied(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN))
+}
+
+#[tonic::async_trait]
+impl FleetLayers for FleetService {
+    async fn get_platform_layer(
+        &self,
+        request: Request<fleet_proto::v1::GetPlatformLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::PlatformLayer>, Status> {
+        layer_user(&request)?;
+        crate::layers::get_platform_rpc(self.store.pool(), request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn list_platform_layer_versions(
+        &self,
+        request: Request<fleet_proto::v1::ListPlatformLayerVersionsRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListPlatformLayerVersionsReply>, Status> {
+        layer_user(&request)?;
+        crate::layers::list_platform_rpc(self.store.pool())
+            .await
+            .map(Response::new)
+    }
+
+    async fn set_platform_layer(
+        &self,
+        request: Request<fleet_proto::v1::SetPlatformLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::SetPlatformLayerReply>, Status> {
+        let actor = admin_of(&request)?;
+        crate::layers::set_platform_rpc(self.store.pool(), actor, request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn get_box_layer(
+        &self,
+        request: Request<fleet_proto::v1::GetBoxLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::BoxLayer>, Status> {
+        let user_id = layer_user(&request)?;
+        crate::layers::get_box_rpc(self.store.pool(), user_id, request.get_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn set_box_layer(
+        &self,
+        request: Request<fleet_proto::v1::SetBoxLayerRequest>,
+    ) -> Result<Response<fleet_proto::v1::SetBoxLayerReply>, Status> {
+        let user_id = layer_user(&request)?;
+        crate::layers::set_box_rpc(self.store.pool(), user_id, request.get_ref())
+            .await
+            .map(Response::new)
     }
 }
 
@@ -1599,7 +1766,7 @@ fn jobs_error(err: &StoreError) -> Status {
         StoreError::KeyConflict => {
             Status::already_exists("idempotency key already used with other parameters")
         }
-        StoreError::NotFound => Status::not_found("job not found"),
+        StoreError::NotFound => Status::not_found(fleet_proto::ERR_JOB_NOT_FOUND),
         StoreError::UnknownProfile => Status::not_found("profile not found"),
         StoreError::UnknownEnvironment => Status::not_found(fleet_proto::ERR_ENV_NOT_FOUND),
         StoreError::EnvironmentWithoutVersion => {
@@ -1765,39 +1932,13 @@ impl FleetProfiles for FleetService {
             .map(Response::new)
             .map_err(|err| profiles_error(&err))
     }
-}
 
-#[tonic::async_trait]
-impl FleetCatalog for FleetService {
-    async fn list_catalog(
+    async fn list_inline_content(
         &self,
-        request: Request<ListCatalogRequest>,
-    ) -> Result<Response<ListCatalogReply>, Status> {
-        admin_of(&request)?;
-        catalog::list_catalog(self.store.pool(), request.get_ref())
-            .await
-            .map(Response::new)
-    }
-}
-
-#[tonic::async_trait]
-impl FleetCatalogAdmin for FleetService {
-    async fn upsert_catalog_item(
-        &self,
-        request: Request<UpsertCatalogItemRequest>,
-    ) -> Result<Response<CatalogItem>, Status> {
-        let actor = admin_of(&request)?;
-        catalog::upsert_item(self.store.pool(), actor, request.get_ref())
-            .await
-            .map(Response::new)
-    }
-
-    async fn set_catalog_item_enabled(
-        &self,
-        request: Request<SetCatalogItemEnabledRequest>,
-    ) -> Result<Response<CatalogItem>, Status> {
-        let actor = admin_of(&request)?;
-        catalog::set_enabled(self.store.pool(), actor, request.get_ref())
+        request: Request<fleet_proto::v1::ListInlineContentRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListInlineContentReply>, Status> {
+        let caller = caller_of(&request);
+        inline_review::list(self.store.pool(), caller, request.get_ref())
             .await
             .map(Response::new)
     }
@@ -1981,6 +2122,19 @@ impl FleetJobs for FleetService {
         timing::stream_shell_log(self.store.pool(), &request, timing::StreamLimits::default())
             .map(Response::new)
     }
+
+    async fn get_job_pins(
+        &self,
+        request: Request<fleet_proto::v1::GetJobPinsRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobPinsReply>, Status> {
+        let user_id = caller_of(&request)
+            .ok_or_else(|| Status::permission_denied(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN))?;
+        self.store
+            .get_job_pins_for(user_id, &request.get_ref().job_id)
+            .await
+            .map(Response::new)
+            .map_err(|err| jobs_error(&err))
+    }
 }
 
 /// Builds the gRPC router with `auth` applied once as a layer over every service.
@@ -2018,7 +2172,7 @@ pub fn router_with_environments(
 }
 
 /// Builds the gRPC router of the internal listener: the services of [`router`] behind `client`,
-/// then `auth` with the browser session arm on (ADR-0042, ADR-0073).
+/// then `auth` with the browser session arm on (ADR-0042, ADR-0082).
 ///
 /// [`serve_internal`] serves this router. Its callers are the proof-of-concept frontends and
 /// fleet-ui. `client` is the outer layer: a request without a verified `x-fleet-client` token
@@ -2279,9 +2433,8 @@ fn routes(
         FleetEnvironmentsServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts = FleetHostsServer::new(service.clone());
     let box_tokens = FleetBoxTokensServer::new(service.clone());
-    let catalog = FleetCatalogServer::new(service.clone());
-    let catalog_admin = FleetCatalogAdminServer::new(service.clone())
-        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
+    let layers =
+        FleetLayersServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let capability_admin = FleetCapabilityAdminServer::new(service.clone());
     let session = fleet_proto::v1::fleet_session_server::FleetSessionServer::new(service.clone());
     let boxes = fleet_proto::v1::fleet_boxes_server::FleetBoxesServer::new(service.clone());
@@ -2303,8 +2456,7 @@ fn routes(
         .add_service(environments)
         .add_service(hosts)
         .add_service(box_tokens)
-        .add_service(catalog)
-        .add_service(catalog_admin)
+        .add_service(layers)
         .add_service(capability_admin)
         .add_service(session)
         .add_service(boxes)

@@ -6,13 +6,13 @@
 
 use topcoat::{
     Result,
-    context::Cx,
     view::{Child, View, component, view},
 };
 
-use super::pages::{STYLE_PATH, auth, current, fail};
+use super::pages::STYLE_PATH;
 
-/// The sidebar entry a page marks as current.
+/// The sidebar entry a page marks as current. [`Nav::Admin`] has no entry, so an admin page
+/// marks none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Nav {
     Jobs,
@@ -24,8 +24,9 @@ pub(super) enum Nav {
     Repos,
     Work,
     Pitfalls,
-    Catalog,
+    Layers,
     Account,
+    Admin,
 }
 
 /// A sidebar group: its label and its entries as variant, path and link text.
@@ -48,7 +49,7 @@ const SETUP: Group = (
         (Nav::Repos, "/repos", "Repositories"),
         (Nav::Remotes, "/remotes", "Remotes"),
         (Nav::Credentials, "/credentials", "Credentials"),
-        (Nav::Catalog, "/catalog", "Catalog"),
+        (Nav::Layers, "/layers/platform", "Platform layer"),
     ],
 );
 
@@ -56,30 +57,18 @@ const ACCESS: Group = ("Access", &[(Nav::Tokens, "/tokens", "Tokens")]);
 
 const GROUPS: [Group; 3] = [RUN, SETUP, ACCESS];
 
-/// Whether the viewer is an admin right now: a live `users.is_admin` read, never cached on the
-/// session, so a demoted admin loses the Catalog entry on the next request.
-async fn viewer_is_admin(cx: &Cx) -> Result<bool> {
-    let auth = auth(cx)?;
-    match current(cx, auth).await? {
-        Some(session) => auth.users().is_admin(session.user_id).await.map_err(fail),
-        None => Ok(false),
-    }
-}
-
-/// The grouped links, shared by the sidebar and the mobile menu. Catalog shows for admins only.
+/// The grouped links, shared by the sidebar and the mobile menu.
 #[component]
-async fn nav_groups(active: Nav, admin: bool) -> Result<impl View> {
+async fn nav_groups(active: Nav) -> Result<impl View> {
     Ok(view! {
         for group in GROUPS {
             <div class="sidebar-group">
                 <span class="sidebar-group-label">(group.0)</span>
                 for item in group.1 {
-                    if admin || item.0 != Nav::Catalog {
-                        if item.0 == active {
-                            <a class="sidebar-link" href=(item.1) aria-current="page">(item.2)</a>
-                        } else {
-                            <a class="sidebar-link" href=(item.1)>(item.2)</a>
-                        }
+                    if item.0 == active {
+                        <a class="sidebar-link" href=(item.1) aria-current="page">(item.2)</a>
+                    } else {
+                        <a class="sidebar-link" href=(item.1)>(item.2)</a>
                     }
                 }
             </div>
@@ -121,7 +110,6 @@ pub(super) async fn page_header(title: &str, action: Option<(&str, &str)>) -> Re
 
 #[component]
 pub(super) async fn shell(
-    cx: &Cx,
     title: &str,
     active: Nav,
     user: &str,
@@ -129,7 +117,6 @@ pub(super) async fn shell(
     mode: &str,
     child: Child<'_>,
 ) -> Result<impl View> {
-    let admin = viewer_is_admin(cx).await?;
     Ok(view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -144,13 +131,13 @@ pub(super) async fn shell(
                 <div class="flex min-h-screen flex-col lg:flex-row">
                     <nav class="sidebar shrink-0 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto" aria-label="Main">
                         <span class="px-3 font-bold">"fleet"</span>
-                        nav_groups(active: active, admin: admin)
+                        nav_groups(active: active)
                         nav_footer(active: active, user: user, csrf: csrf)
                     </nav>
                     <details class="mobile-menu">
                         <summary>"fleet"</summary>
                         <nav class="mobile-menu-body" aria-label="Main mobile">
-                            nav_groups(active: active, admin: admin)
+                            nav_groups(active: active)
                             nav_footer(active: active, user: user, csrf: csrf)
                         </nav>
                     </details>

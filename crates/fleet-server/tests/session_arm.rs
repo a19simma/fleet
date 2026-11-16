@@ -462,9 +462,9 @@ async fn a_non_admin_session_is_refused_on_admin_rpcs(pool: PgPool) {
     let auth = auth(&pool);
     for path in [
         "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
-        "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
+        "/fleet.v1.FleetLayers/SetPlatformLayer",
         "/fleet.v1.FleetHosts/RemoveHost",
-        "/fleet.v1.FleetCatalogAdmin/Unknown",
+        "/fleet.v1.FleetCapabilityAdmin/Unknown",
     ] {
         let result = auth
             .resolve_request(
@@ -485,6 +485,8 @@ async fn person_only_rpcs_accept_a_session(pool: PgPool) {
         "/fleet.v1.FleetWork/ImportWork",
         "/fleet.v1.FleetEnvironments/CreateEnvironment",
         "/fleet.v1.FleetBoxTokens/IssueBoxToken",
+        "/fleet.v1.FleetJobs/GetJobPins",
+        "/fleet.v1.FleetLayers/GetPlatformLayer",
         "/fleet.v1.FleetAccount/CreateDeviceCode",
         END_SESSION,
     ] {

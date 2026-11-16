@@ -1,0 +1,30 @@
+{
+	"version": "console-kit@0.0.0",
+	"source": "docs/research/rust-bff/spikes/console-kit/src/lib",
+	"files": {
+		"components/Button.svelte": "a5fecf151f4e1af77ee0af559d1b9b2af4b966e95a0b789febf58cfc7a5f7397",
+		"components/CopyOnce.svelte": "3c505405205746ab904ae994a2864de36ccfc120c0da0f7a9f1c7ee689a4b39f",
+		"components/EmptyState.svelte": "20c23406dc0ba9b6754c037e26cb0b2185ce99f459dfccdcc8226bad249ff194",
+		"components/ErrorState.svelte": "c3fdfb3a525e21dd8b6c00bd73097e6c6b68411488eca4f90e548a2335225b01",
+		"components/Field.svelte": "1e89061bfce9becf3ddb1e2ab8e5568a8e75a83c88fd203c9710be5a36f477de",
+		"components/MetaGrid.svelte": "398012d8193277f9bb92d115b4d7bc43cfb033bfd6377bd9dea2c8b2c559179b",
+		"components/NeedsJs.svelte": "51744c31bb88a192426627482a5a66b63383d452a17c4ce5498805a51a1faa9c",
+		"components/Notice.svelte": "8059170e85c13bd6ed58b0000ba70e413ac3b9b6ff856c850a81fcbc8a948047",
+		"components/PageHeader.svelte": "e401ad8c06e84c115621e0ca5b49377a447adc9984e78ed3cde0cac34bed3f92",
+		"components/Select.svelte": "59fe13cbadd8e5479ff63f23e9411fd501dbf418568933ed5869af4fa80ab565",
+		"components/Sidebar.svelte": "8233638449e4caa12e9d594fcf5ec172fe8fade015414b912d500cd0090e6755",
+		"components/StatusBadge.svelte": "cf04a5fedbf60e18f5810308ff40628ff77599901e974185071de6c76ec17cde",
+		"components/Table.svelte": "e3546365dc9709e946098a743ee8b6521ae5e147aa7fdd0f2c5bed73c2f3d778",
+		"components/Tabs.svelte": "ab64b882e9b5da2d5bc9a2bbfbc6de2f6160d1d554e9c2fa7fceee0c948cd7e6",
+		"components/Time.svelte": "7496fe1c3181c18af8a6e134608cab1051cdbf4214b62822e246a960a2e7ff1b",
+		"console.css": "30769674f879aec264d711a342c2569a463ec92c4b7e259a9d06726b3fe22caf",
+		"hostile-ranges.ts": "7f395133ed2fadbc172ca2a13c167fbf0ba6a14766e8d6de40ee5d24715973f2",
+		"index.ts": "3e2127a07ae98e755cbd429bd7aae654daec2f930c5c3d5791dfe8cdd8a7a5c1",
+		"page-messages.ts": "b9143d1c9e7737d8aa32a5a63a1bd81fd3a9b09f839c20b485a330c1118e4be5",
+		"safe-href.ts": "18207f332ba411d37d1fd75c3f00e1bd6100ce63d91c6dcda90c01c83dcc374e",
+		"status.ts": "d377906e4450a068f7ced2f61772f0f95c3265b33890d4fb0ece7a8848097962",
+		"text.ts": "d808cae422f54c8f00f6344f5ecd838e11f62b9e0cb08b93420041a5254f2f8b",
+		"time.ts": "cc5edaff70aa378673bb9378ae98f55121a03410fca09473bae86500f094f390",
+		"tokens.css": "88e87b4020c2fd80861605fa1e532c75d714206b61f96efc756775b777339a42"
+	}
+}

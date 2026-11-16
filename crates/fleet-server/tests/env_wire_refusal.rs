@@ -136,6 +136,7 @@ fn job(key: &str, profile: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: profile.to_owned(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -149,6 +150,7 @@ fn batch(key: &str, profile: &str) -> SubmitBatchRequest {
         profiles: vec![profile.to_owned()],
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     }
 }
 

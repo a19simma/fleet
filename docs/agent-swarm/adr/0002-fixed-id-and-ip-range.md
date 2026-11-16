@@ -1,5 +1,7 @@
 # Fixed VM ID range, static template IP
 
+Status: Superseded in part by [ADR 0073](../../adr/0073-remove-tailscale.md): Boxes reached by Tailscale hostname, the tailnet join with `--hostname`, and "ssh and the peer check use Tailscale names".
+
 The bpg provider allocates VM IDs under a lock that does not span provider instances. Two roots applying near each other can pick the same ID. `pve` is shared with paas, which owns 171-173 and 180.
 
 ## Decision

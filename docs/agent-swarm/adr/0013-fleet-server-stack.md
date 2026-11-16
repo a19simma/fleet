@@ -11,7 +11,7 @@ The Fleet server is a long-running service in Rust, with gRPC through tonic and 
 - **Services.** `FleetIngest` for Boxes (events, heartbeat, job claim and lease). `FleetQuery` for the laptop (fleet view, preview, events, watch stream). `FleetJobs` for submit, cancel, queue depth and drain (ADR-0016). One proto package, `fleet.v1`, shared with fleetd and the CLI as a crate.
 - **Storage.** Postgres. `events` partitioned monthly on `received_at`. Projections (`boxes`, `sessions`, `jobs`) update in the same transaction as the event insert. `LISTEN/NOTIFY` drives the `Watch` stream so replicas stay possible.
 - **Retention.** `events` 30 days, tool events 7 days, by dropping partitions. `jobs` and `job_attempts` 1 year.
-- **Location.** A hosted service reachable over a VPN. Today the tailnet, possibly netbird later. The server address is plain config, `FLEET_SERVER_URL` in `/etc/swarm/box.env`, transport-agnostic: any routable network path, TLS optional by deployment. The server and proto read no VPN state, so a VPN switch is a config change plus a note here. Box auth is a bearer token (ADR-0014). The deploy target is not fixed by this ADR.
+- **Location.** A hosted service reachable over a VPN. The server address is plain config, `FLEET_SERVER_URL` in `/etc/swarm/box.env`, transport-agnostic: any routable network path, TLS optional by deployment. The server and proto read no VPN state, so a VPN switch is a config change plus a note here. Box auth is a bearer token (ADR-0014). The deploy target is not fixed by this ADR.
 - **No transcripts.** The server stores prompts and last messages, never transcripts or raw pueue logs.
 
 ## Consequences
@@ -19,7 +19,7 @@ The Fleet server is a long-running service in Rust, with gRPC through tonic and 
 - One language and one proto crate across fleetd, server and CLI.
 - A database to back up. Losing it loses fleet history. Results still live on git remotes (CONTEXT.md).
 - The server is a new availability dependency. Boxes queue events while it is away (ADR-0012).
-- Tailscale stays in the repo for ssh access and template provisioning, outside fleet traffic.
+- Tailscale is removed from the template and the Boxes (ADR-0073 in `docs/adr/`). It was outside fleet traffic.
 - Prompts are sensitive data at rest. The database follows the same care as Box credentials.
 
 ## Considered and rejected

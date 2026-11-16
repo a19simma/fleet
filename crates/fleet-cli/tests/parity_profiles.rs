@@ -1,4 +1,4 @@
-//! Parity of profiles, catalog and capabilities between the `fleet` CLI (gRPC) and the web
+//! Parity of profiles and capabilities between the `fleet` CLI (gRPC) and the web
 //! console, both served by one in-process server on Postgres.
 //!
 //! `ROWS` is the operation table: one row per operation and scenario, each with exactly one
@@ -6,8 +6,7 @@
 //! the same observed set, or both refused with the same refusal class and, where the web
 //! renders a reason, the same text. `Differs` names a documented gap and passes only while
 //! the two surfaces still disagree, so closing a gap turns its row red until the entry is
-//! changed to `Same`. `Absent` on a surface means the web form cannot express the request.
-//! Every row also asserts its guarded side effect against the database on each surface.
+//! changed to `Same`. Every row also asserts its guarded side effect against the database on each surface.
 //!
 //! The web renders no reason text for a 403 or a 404, only the status, so for those the two
 //! surfaces are compared by refusal class: `PermissionDenied` is 403, `NotFound` is 404 and
@@ -20,13 +19,12 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::collections::BTreeSet;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
-use fleet_core::Profile;
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::Users;
@@ -47,32 +45,9 @@ const ORIGIN: &str = "https://fleet.example.com";
 const BOX_TOKEN: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT_TOKEN: &str = "client-token-0123456789abcdef012345";
 const MARKER: &str = "secret-marker";
-const ON: &str = "sk-a";
-const SECOND: &str = "sk-b";
-const GONE: &str = "sk-gone";
 const BASE_JSON: &str = r#"{"claude_md":"secret-marker"}"#;
-const OFF_JSON: &str =
-    r#"{"claude_md":"secret-marker","selection":[{"item_id":"sk-a","enabled":false}]}"#;
-const PROMPT: &str = "be brief";
-const NEW_ITEM: &str = "new-one";
-const NEW_BODY: &str = "fresh body";
-const CHANGED_BODY: &str = "changed body";
-const SEED_BODY: &str = "body";
 
-const REQUIRED_OPERATIONS: &[&str] = &[
-    "list",
-    "show",
-    "share",
-    "unshare",
-    "item-on",
-    "item-off",
-    "set-prompt",
-    "catalog-list",
-    "admin-upsert",
-    "admin-disable",
-    "grant",
-    "revoke",
-];
+const REQUIRED_OPERATIONS: &[&str] = &["list", "show", "share", "unshare", "grant", "revoke"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
@@ -100,7 +75,6 @@ enum Refusal {
 enum Outcome {
     Done(Vec<String>),
     Refused(Refusal, String),
-    Absent,
     Unexpected(String),
 }
 
@@ -119,14 +93,12 @@ fn agree(cli: &Outcome, web: &Outcome) -> bool {
 enum Shape {
     Done,
     Refused(Refusal),
-    Absent,
 }
 
 fn shape(outcome: &Outcome) -> Option<Shape> {
     match outcome {
         Outcome::Done(_) => Some(Shape::Done),
         Outcome::Refused(kind, _) => Some(Shape::Refused(*kind)),
-        Outcome::Absent => Some(Shape::Absent),
         Outcome::Unexpected(_) => None,
     }
 }
@@ -143,11 +115,6 @@ struct Row {
     class: Class,
 }
 
-const D_UPSERT_EXISTING: &str = "the CLI upsert replaces the content of an existing id; the web add form refuses an existing id";
-const D_UNKNOWN_ITEM: &str = "the CLI can name any item id and the server refuses an unknown one; the web form only offers catalog rows, so an unknown id cannot be sent";
-const D_DISABLED_ITEM: &str = "the CLI can name an admin-disabled item; the web form renders it without a toggle so it cannot be switched";
-const D_HOSTILE_PROMPT: &str =
-    "both refuse a control character in the prompt, with different message text";
 const D_UNKNOWN_CAP: &str = "both refuse the unknown capability as invalid, with different text";
 
 const ROWS: &[Row] = &[
@@ -202,112 +169,6 @@ const ROWS: &[Row] = &[
         class: Class::Same,
     },
     Row {
-        name: "item-off/owner",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/non-owner-shared",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/non-owner-private",
-        op: "item-off",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-off/unknown-item",
-        op: "item-off",
-        class: Class::Differs(
-            D_UNKNOWN_ITEM,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Absent,
-        ),
-    },
-    Row {
-        name: "item-off/admin-disabled",
-        op: "item-off",
-        class: Class::Differs(
-            D_DISABLED_ITEM,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Absent,
-        ),
-    },
-    Row {
-        name: "item-on/owner",
-        op: "item-on",
-        class: Class::Same,
-    },
-    Row {
-        name: "item-on/no-change",
-        op: "item-on",
-        class: Class::Same,
-    },
-    Row {
-        name: "set-prompt/owner",
-        op: "set-prompt",
-        class: Class::Same,
-    },
-    Row {
-        name: "set-prompt/non-owner-shared",
-        op: "set-prompt",
-        class: Class::Same,
-    },
-    Row {
-        name: "set-prompt/hostile",
-        op: "set-prompt",
-        class: Class::Differs(
-            D_HOSTILE_PROMPT,
-            Shape::Refused(Refusal::Invalid),
-            Shape::Refused(Refusal::Invalid),
-        ),
-    },
-    Row {
-        name: "catalog-list/admin",
-        op: "catalog-list",
-        class: Class::Same,
-    },
-    Row {
-        name: "catalog-list/non-admin",
-        op: "catalog-list",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/admin",
-        op: "admin-upsert",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/non-admin",
-        op: "admin-upsert",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-upsert/existing-id",
-        op: "admin-upsert",
-        class: Class::Differs(
-            D_UPSERT_EXISTING,
-            Shape::Done,
-            Shape::Refused(Refusal::Invalid),
-        ),
-    },
-    Row {
-        name: "admin-disable/admin",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-disable/non-admin",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
-        name: "admin-disable/unknown-item",
-        op: "admin-disable",
-        class: Class::Same,
-    },
-    Row {
         name: "grant/admin",
         op: "grant",
         class: Class::Same,
@@ -357,23 +218,15 @@ const ROWS: &[Row] = &[
     },
 ];
 
-const REASON_NOT_OWNER: &str = "only the owner can change this profile";
-const REASON_ADMIN_REQUIRED: &str = "admin required";
 const REASON_NO_SUCH_USER: &str = "no such user";
 
 /// The exact refusal the CLI must give on a row closed by the stricter policy.
 fn pinned(name: &str) -> Option<(Refusal, &'static str)> {
     match name {
-        "item-off/non-owner-shared" | "set-prompt/non-owner-shared" => {
-            Some((Refusal::Forbidden, REASON_NOT_OWNER))
-        }
-        "catalog-list/non-admin" => Some((Refusal::Forbidden, REASON_ADMIN_REQUIRED)),
         "revoke/unknown-user" => Some((Refusal::NotFound, REASON_NO_SUCH_USER)),
         _ => None,
     }
 }
-
-type State = (Vec<String>, Option<String>);
 
 struct Persona {
     id: i64,
@@ -394,18 +247,6 @@ struct Rig {
     owner: Persona,
     other: Persona,
     admin: Persona,
-}
-
-fn enc(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 impl Rig {
@@ -572,65 +413,10 @@ impl Rig {
         .unwrap()
     }
 
-    async fn item(&self, id: &str, enabled: bool) {
-        sqlx::query(
-            "INSERT INTO catalog_items (id, kind, name, content, digest, admin_enabled) \
-             VALUES ($1, 'skill', $1, $3, sha256($2::bytea), $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(SEED_BODY.as_bytes())
-        .bind(SEED_BODY)
-        .bind(enabled)
-        .execute(&self.pool)
-        .await
-        .unwrap();
-    }
-
-    async fn catalog(&self) {
-        self.item(ON, true).await;
-        self.item(SECOND, true).await;
-        self.item(GONE, false).await;
-    }
-
-    async fn latest(&self, id: i64) -> (i32, State) {
-        let (version, content): (i32, Vec<u8>) = sqlx::query_as(
-            "SELECT v.version, b.content FROM profile p \
-             JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
-             JOIN profile_blob b ON b.hash = v.hash WHERE p.id = $1",
-        )
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
-        let profile = Profile::from_stored_json(&content).unwrap();
-        let off = profile
-            .selection
-            .ids()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let prompt = profile.authored_prompt.map(|text| text.as_str().to_owned());
-        (version, (off, prompt))
-    }
-
     async fn visibility(&self, id: i64) -> String {
         sqlx::query_scalar("SELECT visibility FROM profile WHERE id = $1")
             .bind(id)
             .fetch_one(&self.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn profile_count(&self) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM profile")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn item_row(&self, id: &str) -> Option<(String, bool)> {
-        sqlx::query_as("SELECT content, admin_enabled FROM catalog_items WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
             .await
             .unwrap()
     }
@@ -644,13 +430,6 @@ impl Rig {
         .fetch_one(&self.pool)
         .await
         .unwrap()
-    }
-
-    async fn enabled_items(&self) -> Vec<String> {
-        sqlx::query_scalar("SELECT id FROM catalog_items WHERE admin_enabled ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .unwrap()
     }
 }
 
@@ -687,16 +466,13 @@ fn web_outcome(reply: &Reply, observed: Vec<String>) -> Outcome {
         200 | 303 => Outcome::Done(observed),
         403 => Outcome::Refused(Refusal::Forbidden, String::new()),
         404 => Outcome::Refused(Refusal::NotFound, String::new()),
-        400 => Outcome::Refused(Refusal::Invalid, reply.body.trim().to_owned()),
+        400 => {
+            let body = reply.body.trim();
+            let text = body.strip_prefix("bad request: ").unwrap_or(body);
+            Outcome::Refused(Refusal::Invalid, text.to_owned())
+        }
         other => Outcome::Unexpected(format!("{other}: {}", reply.body)),
     }
-}
-
-fn between<'a>(text: &'a str, open: &str, close: char) -> Vec<&'a str> {
-    text.split(open)
-        .skip(1)
-        .filter_map(|rest| rest.split(close).next())
-        .collect()
 }
 
 fn web_profile_names(page: &str) -> Vec<String> {
@@ -727,7 +503,6 @@ fn named(base: &str, surface: Surface) -> String {
 }
 
 async fn list_row(rig: &Rig, surface: Surface, as_owner: bool) -> Outcome {
-    rig.catalog().await;
     rig.profile(&rig.owner, "hidden", BASE_JSON, false).await;
     rig.profile(&rig.owner, "open", BASE_JSON, true).await;
     rig.profile(&rig.other, "otto-own", BASE_JSON, false).await;
@@ -820,260 +595,6 @@ async fn visibility_row(
         if want_shared { "shared" } else { "private" },
         "{surface} {outcome:?}"
     );
-    outcome
-}
-
-#[derive(Clone, Copy)]
-enum Edit {
-    ItemOff(&'static str),
-    ItemOn(&'static str),
-    Prompt(&'static str),
-}
-
-impl Edit {
-    fn expected(self) -> (Vec<String>, Option<&'static str>) {
-        match self {
-            Self::ItemOff(id) => (vec![id.to_owned()], None),
-            Self::ItemOn(_) => (Vec::new(), None),
-            Self::Prompt(text) => (Vec::new(), Some(text)),
-        }
-    }
-}
-
-async fn web_edit(rig: &Rig, who: &Persona, id: i64, off: &[&str], prompt: &str) -> Reply {
-    let mut fields = String::new();
-    for item in rig.enabled_items().await {
-        if !off.contains(&item.as_str()) {
-            let _ = write!(fields, "on_{item}=1&");
-        }
-    }
-    let _ = write!(fields, "prompt={}", enc(prompt));
-    rig.post(who, &format!("/profiles/{id}/selection"), &fields)
-        .await
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Plain,
-    Hostile,
-    WebAbsent,
-}
-
-struct EditCase {
-    as_owner: bool,
-    shared: bool,
-    start: &'static str,
-    edit: Edit,
-    mode: Mode,
-}
-
-async fn edit_row(rig: &Rig, surface: Surface, case: EditCase) -> Outcome {
-    rig.catalog().await;
-    let name = named("prof", surface);
-    let id = rig
-        .profile(&rig.owner, &name, case.start, case.shared)
-        .await;
-    let before = rig.latest(id).await;
-    let count = rig.profile_count().await;
-    let who = if case.as_owner {
-        &rig.owner
-    } else {
-        &rig.other
-    };
-    let start_off = before.1.0.clone();
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = match case.edit {
-                Edit::ItemOff(item) => {
-                    rig.cli(who, &["profile", "item", &name, "skill", item, "off"], b"")
-                        .await
-                }
-                Edit::ItemOn(item) => {
-                    rig.cli(who, &["profile", "item", &name, "skill", item, "on"], b"")
-                        .await
-                }
-                Edit::Prompt(text) => {
-                    let text = if case.mode == Mode::Hostile {
-                        "a\rb"
-                    } else {
-                        text
-                    };
-                    rig.cli(
-                        who,
-                        &["profile", "prompt", &name, "--file", "-"],
-                        text.as_bytes(),
-                    )
-                    .await
-                }
-            };
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web if case.mode == Mode::WebAbsent => Outcome::Absent,
-        Surface::Web => {
-            let reply = match case.edit {
-                Edit::ItemOff(item) => {
-                    let mut off: Vec<&str> = start_off.iter().map(String::as_str).collect();
-                    off.push(item);
-                    web_edit(rig, who, id, &off, "").await
-                }
-                Edit::ItemOn(item) => {
-                    let off: Vec<&str> = start_off
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|kept| *kept != item)
-                        .collect();
-                    web_edit(rig, who, id, &off, "").await
-                }
-                Edit::Prompt(text) => {
-                    let text = if case.mode == Mode::Hostile {
-                        "a\rb"
-                    } else {
-                        text
-                    };
-                    let off: Vec<&str> = start_off.iter().map(String::as_str).collect();
-                    web_edit(rig, who, id, &off, text).await
-                }
-            };
-            web_outcome(&reply, Vec::new())
-        }
-    };
-    let after = rig.latest(id).await;
-    effect(rig, surface, &case, (&before, &after), count, &outcome).await;
-    outcome
-}
-
-async fn effect(
-    rig: &Rig,
-    surface: Surface,
-    case: &EditCase,
-    (before, after): (&(i32, State), &(i32, State)),
-    count: i64,
-    outcome: &Outcome,
-) {
-    if case.as_owner && matches!(outcome, Outcome::Done(_)) {
-        let (mut off, prompt) = case.edit.expected();
-        if let Edit::ItemOff(_) = case.edit {
-            off.extend(before.1.0.iter().cloned());
-            off.sort();
-        }
-        let unchanged =
-            matches!(case.edit, Edit::ItemOn(id) if !before.1.0.iter().any(|kept| kept == id));
-        if unchanged {
-            assert_eq!(after, before, "{surface} no-op changed the profile");
-        } else {
-            assert_eq!(after.0, before.0 + 1, "{surface}");
-            assert_eq!(after.1.0, off, "{surface}");
-            assert_eq!(after.1.1.as_deref(), prompt, "{surface}");
-        }
-    } else {
-        assert_eq!(
-            after, before,
-            "{surface} wrote to the owner's profile: {outcome:?}"
-        );
-        if !case.as_owner {
-            assert!(
-                matches!(outcome, Outcome::Refused(..)),
-                "{surface} {outcome:?}"
-            );
-            assert_eq!(rig.profile_count().await, count, "{surface} forked a copy");
-        }
-    }
-}
-
-async fn catalog_list_row(rig: &Rig, surface: Surface, as_admin: bool) -> Outcome {
-    rig.catalog().await;
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    match surface {
-        Surface::Cli => {
-            let (result, out) = rig.cli(who, &["catalog", "list"], b"").await;
-            let ids = cli_first_column(&out);
-            if as_admin {
-                assert_eq!(ids, [ON, SECOND, GONE], "every item");
-            } else {
-                assert!(ids.is_empty(), "{ids:?}");
-            }
-            cli_outcome(&result, ids)
-        }
-        Surface::Web => {
-            let reply = rig.get(who, "/catalog").await;
-            let mut ids: Vec<String> = between(&reply.body, "href=\"/catalog/", '"')
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
-            ids.sort();
-            ids.dedup();
-            if as_admin {
-                assert_eq!(ids, [ON, SECOND, GONE], "every item");
-            } else {
-                assert!(ids.is_empty(), "{ids:?}");
-            }
-            web_outcome(&reply, ids)
-        }
-    }
-}
-
-async fn upsert_row(rig: &Rig, surface: Surface, as_admin: bool, existing: bool) -> Outcome {
-    let id = named(if existing { "sk-up" } else { NEW_ITEM }, surface);
-    let id = id.as_str();
-    if existing {
-        rig.item(id, true).await;
-    }
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    let body = if existing { CHANGED_BODY } else { NEW_BODY };
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = rig
-                .cli(
-                    who,
-                    &["catalog", "upsert", "skill", id, id, "--file", "-"],
-                    body.as_bytes(),
-                )
-                .await;
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web => {
-            let fields = format!(
-                "kind=skill&id={}&name={}&content={}",
-                enc(id),
-                enc(id),
-                enc(body)
-            );
-            web_outcome(&rig.post(who, "/catalog", &fields).await, Vec::new())
-        }
-    };
-    let stored = rig.item_row(id).await;
-    match (&outcome, existing) {
-        (Outcome::Done(_), _) => assert_eq!(stored.unwrap().0, body, "{surface}"),
-        (_, true) => assert_eq!(stored.unwrap().0, SEED_BODY, "{surface}"),
-        (_, false) => assert_eq!(stored, None, "{surface}"),
-    }
-    outcome
-}
-
-async fn disable_row(rig: &Rig, surface: Surface, as_admin: bool, known: bool) -> Outcome {
-    let id = named("sk", surface);
-    rig.item(&id, true).await;
-    let who = if as_admin { &rig.admin } else { &rig.other };
-    let target = if known { id.as_str() } else { "no-such" };
-    let outcome = match surface {
-        Surface::Cli => {
-            let (result, _) = rig.cli(who, &["catalog", "disable", target], b"").await;
-            cli_outcome(&result, Vec::new())
-        }
-        Surface::Web => {
-            let reply = rig
-                .post(who, &format!("/catalog/{target}/disable"), "")
-                .await;
-            web_outcome(&reply, Vec::new())
-        }
-    };
-    let enabled = matches!(outcome, Outcome::Refused(..));
-    assert_eq!(
-        rig.item_row(&id).await.unwrap().1,
-        enabled,
-        "{surface} {outcome:?}"
-    );
-    assert_eq!(rig.item_row("no-such").await, None, "{surface}");
     outcome
 }
 
@@ -1197,16 +718,6 @@ macro_rules! rows {
     };
 }
 
-fn edit(as_owner: bool, shared: bool, start: &'static str, edit: Edit) -> EditCase {
-    EditCase {
-        as_owner,
-        shared,
-        start,
-        edit,
-        mode: Mode::Plain,
-    }
-}
-
 rows! {
     list_owner: "list/owner" => async |r, s| list_row(r, s, true).await;
     list_other: "list/other" => async |r, s| list_row(r, s, false).await;
@@ -1218,24 +729,6 @@ rows! {
     unshare_owner: "unshare/owner" => async |r, s| visibility_row(r, s, true, true, false).await;
     unshare_foreign_shared: "unshare/non-owner-shared" => async |r, s| visibility_row(r, s, false, true, false).await;
     unshare_foreign_private: "unshare/non-owner-private" => async |r, s| visibility_row(r, s, false, false, false).await;
-    off_owner: "item-off/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_foreign_shared: "item-off/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_foreign_private: "item-off/non-owner-private" => async |r, s| edit_row(r, s, edit(false, false, BASE_JSON, Edit::ItemOff(ON))).await;
-    off_unknown: "item-off/unknown-item" => async |r, s| edit_row(r, s, EditCase { mode: Mode::WebAbsent, ..edit(true, false, BASE_JSON, Edit::ItemOff("nope")) }).await;
-    off_disabled: "item-off/admin-disabled" => async |r, s| edit_row(r, s, EditCase { mode: Mode::WebAbsent, ..edit(true, false, BASE_JSON, Edit::ItemOff(GONE)) }).await;
-    on_owner: "item-on/owner" => async |r, s| edit_row(r, s, edit(true, false, OFF_JSON, Edit::ItemOn(ON))).await;
-    on_no_change: "item-on/no-change" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::ItemOn(ON))).await;
-    prompt_owner: "set-prompt/owner" => async |r, s| edit_row(r, s, edit(true, false, BASE_JSON, Edit::Prompt(PROMPT))).await;
-    prompt_foreign_shared: "set-prompt/non-owner-shared" => async |r, s| edit_row(r, s, edit(false, true, BASE_JSON, Edit::Prompt(PROMPT))).await;
-    prompt_hostile: "set-prompt/hostile" => async |r, s| edit_row(r, s, EditCase { mode: Mode::Hostile, ..edit(true, false, BASE_JSON, Edit::Prompt(PROMPT)) }).await;
-    catalog_admin: "catalog-list/admin" => async |r, s| catalog_list_row(r, s, true).await;
-    catalog_other: "catalog-list/non-admin" => async |r, s| catalog_list_row(r, s, false).await;
-    upsert_admin: "admin-upsert/admin" => async |r, s| upsert_row(r, s, true, false).await;
-    upsert_other: "admin-upsert/non-admin" => async |r, s| upsert_row(r, s, false, false).await;
-    upsert_existing: "admin-upsert/existing-id" => async |r, s| upsert_row(r, s, true, true).await;
-    disable_admin: "admin-disable/admin" => async |r, s| disable_row(r, s, true, true).await;
-    disable_other: "admin-disable/non-admin" => async |r, s| disable_row(r, s, false, true).await;
-    disable_unknown: "admin-disable/unknown-item" => async |r, s| disable_row(r, s, true, false).await;
     grant_admin: "grant/admin" => async |r, s| capability_row(r, s, true, true, Subject::Known).await;
     grant_other: "grant/non-admin" => async |r, s| capability_row(r, s, true, false, Subject::Known).await;
     grant_unknown_user: "grant/unknown-user" => async |r, s| capability_row(r, s, true, true, Subject::Unknown).await;
@@ -1291,7 +784,6 @@ fn agreement_compares_the_class_and_the_text() {
         &Outcome::Done(Vec::new()),
         &refused(Refusal::Forbidden, "")
     ));
-    assert!(!agree(&Outcome::Absent, &Outcome::Absent));
     assert!(!agree(
         &Outcome::Done(vec!["a".to_owned()]),
         &Outcome::Done(Vec::new())

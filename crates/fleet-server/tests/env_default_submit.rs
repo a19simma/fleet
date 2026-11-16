@@ -136,6 +136,7 @@ fn job(key: &str, profile: &str, environment: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: profile.to_owned(),
         environment: environment.to_owned(),
+        platform_off: false,
     }
 }
 
@@ -149,6 +150,7 @@ fn batch(key: &str, profiles: &[&str], environment: &str) -> SubmitBatchRequest 
         profiles: profiles.iter().map(|name| (*name).to_owned()).collect(),
         agent: String::new(),
         environment: environment.to_owned(),
+        with_box_layer: false,
     }
 }
 

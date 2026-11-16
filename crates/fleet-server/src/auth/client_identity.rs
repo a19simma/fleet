@@ -1,4 +1,4 @@
-//! The client identity layer of the internal listener (ADR-0073).
+//! The client identity layer of the internal listener (ADR-0082).
 //!
 //! [`ClientIdentity`] wraps the internal router outside [`super::BearerAuth`]. It verifies
 //! [`CLIENT_HEADER`](super::client_verifier::CLIENT_HEADER) first, so a refused caller gets `UNAUTHENTICATED` with

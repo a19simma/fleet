@@ -6,6 +6,15 @@
 //! grant again under a row lock, and the POST maps a refusal to a fixed notice. The idempotency
 //! key is minted when the form renders and travels as a hidden field, so a double post stores
 //! one job. Outcomes travel as fixed notice codes in the query string.
+//!
+//! A checkbox beside a warning turns the Platform layer off for the job (ADR-0080). A missing
+//! field keeps it on; any value other than the checkbox's own is refused with a fixed notice and
+//! stores no job.
+//!
+//! A post refused for its Platform field renders the form again with the fixed notice, the
+//! entered prompt, repository, base ref, environment and pull request choice, a fresh
+//! idempotency key and the Platform checkbox unchecked. A store refusal redirects to the empty
+//! form with its notice code.
 
 use std::collections::HashMap;
 
@@ -18,12 +27,11 @@ use topcoat::{
     context::Cx,
     router::{
         content::Form,
-        error::{SeeOther, forbidden, see_other},
+        error::{forbidden, see_other},
         page,
         request::uri,
-        route,
     },
-    view::{View, view},
+    view::{View, component, view},
 };
 
 use super::catalog::pool;
@@ -32,6 +40,7 @@ use super::jobs::store;
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
+use super::profiles::{PLATFORM_OFF_FIELD, platform_off_field};
 use crate::cred::capability::{Capabilities, ENV_SCRIPTS};
 use crate::store::StoreError;
 
@@ -53,6 +62,7 @@ fn notice_text(code: &str) -> Option<&'static str> {
         "env_empty" => "That environment has no version yet.",
         "env_scripts" => "That environment runs scripts and needs the env:scripts capability.",
         "conflict" => "That submission conflicts with an earlier one.",
+        "platform" => "The Platform layer field was not understood.",
         "failed" => "The request failed.",
         _ => return None,
     })
@@ -122,6 +132,38 @@ async fn choices(cx: &Cx, user_id: i64) -> Result<Vec<Choice>> {
     Ok(out)
 }
 
+struct Entered {
+    prompt: String,
+    repo: String,
+    base_ref: String,
+    environment: String,
+    open_pr: bool,
+}
+
+impl Default for Entered {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            repo: String::new(),
+            base_ref: "main".to_owned(),
+            environment: String::new(),
+            open_pr: false,
+        }
+    }
+}
+
+impl Entered {
+    fn take(form: &mut HashMap<String, String>) -> Self {
+        Self {
+            prompt: form.remove("prompt").unwrap_or_default(),
+            repo: form.remove("repo").unwrap_or_default(),
+            base_ref: form.remove("base_ref").unwrap_or_default(),
+            environment: form.remove("environment").unwrap_or_default(),
+            open_pr: form.remove("open_pr").is_some(),
+        }
+    }
+}
+
 #[page("/submit")]
 async fn submit_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
@@ -129,10 +171,6 @@ async fn submit_page(cx: &Cx) -> Result<impl View> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    let options = choices(cx, session.user_id).await?;
-    let any_disabled = options.iter().any(|choice| choice.disabled);
-    let none_owned = options.is_empty();
-    let plain_hint = !any_disabled && !none_owned;
     let notice = uri(cx)
         .query()
         .and_then(|query| {
@@ -141,10 +179,29 @@ async fn submit_page(cx: &Cx) -> Result<impl View> {
                 .find_map(|pair| pair.strip_prefix("notice="))
         })
         .and_then(notice_text);
-    let key = EventId::generate().to_string();
+    let options = choices(cx, session.user_id).await?;
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
-        shell(title: "fleet submit", active: Nav::Jobs, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
+        submit_form(options: options, entered: Entered::default(), notice: notice, csrf: csrf, username: session.username.clone())
+    })
+}
+
+#[component]
+async fn submit_form(
+    options: Vec<Choice>,
+    entered: Entered,
+    notice: Option<&'static str>,
+    csrf: String,
+    username: String,
+) -> Result<impl View> {
+    let any_disabled = options.iter().any(|choice| choice.disabled);
+    let none_owned = options.is_empty();
+    let plain_hint = !any_disabled && !none_owned;
+    let default_env = entered.environment.is_empty();
+    let none_env = entered.environment == ENV_NONE;
+    let key = EventId::generate().to_string();
+    Ok(view! {
+        shell(title: "fleet submit", active: Nav::Jobs, user: username.as_str(), csrf: csrf.as_str(), mode: "",
                 <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
                     <span class="text-primary">"$"</span>
                     <h1 class="text-sm font-bold">"Submit a job"</h1>
@@ -158,24 +215,34 @@ async fn submit_page(cx: &Cx) -> Result<impl View> {
                     <input type="hidden" name="key" value=(key.as_str())>
                     <fieldset class="fieldset">
                         <label class="label" for="job-prompt">"Prompt"</label>
-                        <textarea class="textarea textarea-sm w-full" id="job-prompt" name="prompt" rows="6" required=""></textarea>
+                        <textarea class="textarea textarea-sm w-full" id="job-prompt" name="prompt" rows="6" required="">(entered.prompt.as_str())</textarea>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="job-repo">"Repository URL"</label>
-                        <input class="input input-sm w-full" id="job-repo" type="text" name="repo" placeholder="https://github.com/owner/name" required="">
+                        <input class="input input-sm w-full" id="job-repo" type="text" name="repo" value=(entered.repo.as_str()) placeholder="https://github.com/owner/name" required="">
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="job-base">"Base ref"</label>
-                        <input class="input input-sm w-full" id="job-base" type="text" name="base_ref" value="main" required="">
+                        <input class="input input-sm w-full" id="job-base" type="text" name="base_ref" value=(entered.base_ref.as_str()) required="">
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="job-environment">"Environment"</label>
                         <select class="select select-sm w-full" id="job-environment" name="environment" aria-describedby="job-environment-hint">
-                            <option value="" selected="">"Default"</option>
-                            <option value=(ENV_NONE)>"None"</option>
+                            if default_env {
+                                <option value="" selected="">"Default"</option>
+                            } else {
+                                <option value="">"Default"</option>
+                            }
+                            if none_env {
+                                <option value=(ENV_NONE) selected="">"None"</option>
+                            } else {
+                                <option value=(ENV_NONE)>"None"</option>
+                            }
                             for choice in options {
                                 if choice.disabled {
                                     <option value=(choice.name.as_str()) disabled="">(choice.label.as_str())</option>
+                                } else if choice.name == entered.environment {
+                                    <option value=(choice.name.as_str()) selected="">(choice.label.as_str())</option>
                                 } else {
                                     <option value=(choice.name.as_str())>(choice.label.as_str())</option>
                                 }
@@ -192,41 +259,63 @@ async fn submit_page(cx: &Cx) -> Result<impl View> {
                         }
                     </fieldset>
                     <label class="label flex items-center gap-2" for="job-pr">
-                        <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1">
+                        if entered.open_pr {
+                            <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1" checked="">
+                        } else {
+                            <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1">
+                        }
                         "Open a pull request"
                     </label>
+                    <fieldset class="fieldset">
+                        <label class="label flex items-center gap-2" for="job-platform-off">
+                            <input class="checkbox checkbox-sm" id="job-platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" aria-describedby="job-platform-warning">
+                            "Turn the Platform layer off for this job"
+                        </label>
+                        <p id="job-platform-warning" class="label text-warning">"Not recommended: with the Platform layer off, the job misses the instructions the admin sets for every job."</p>
+                    </fieldset>
                     <div><button class="btn btn-sm btn-primary" type="submit">"Submit"</button></div>
                 </form>
             )
     })
 }
 
-#[route(POST "/submit")]
-async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Result<SeeOther> {
+#[page(POST "/submit")]
+async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Result<impl View> {
     let auth = auth(cx)?;
     let store = store(cx)?;
     let session = signed_in(cx, auth).await?;
     if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {
         return Err(forbidden().into());
     }
+    let platform_off = platform_off_field(&form);
+    let key = form.remove("key").unwrap_or_default();
+    let entered = Entered::take(&mut form);
+    let Some(platform_off) = platform_off else {
+        let options = choices(cx, session.user_id).await?;
+        let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
+        return Ok(view! {
+            submit_form(options: options, entered: entered, notice: notice_text("platform"), csrf: csrf, username: session.username.clone())
+        });
+    };
     let request = SubmitJobRequest {
-        idempotency_key: form.remove("key").unwrap_or_default(),
-        prompt: form.remove("prompt").unwrap_or_default(),
-        repo: form.remove("repo").unwrap_or_default(),
-        base_ref: form.remove("base_ref").unwrap_or_default(),
-        open_pr: form.remove("open_pr").is_some(),
+        idempotency_key: key,
+        prompt: entered.prompt,
+        repo: entered.repo,
+        base_ref: entered.base_ref,
+        open_pr: entered.open_pr,
         agent: String::new(),
         profile: String::new(),
-        environment: form.remove("environment").unwrap_or_default(),
+        environment: entered.environment,
+        platform_off,
     };
     match store.submit_job_for(Some(session.user_id), &request).await {
-        Ok(job) => Ok(see_other(format!("/jobs/{}", job.job_id))),
+        Ok(job) => Err(see_other(format!("/jobs/{}", job.job_id)).into()),
         Err(err) => {
             let code = code_for(&err);
             if code == "failed" {
                 tracing::error!(error = %err, "web submit failed");
             }
-            Ok(see_other(format!("/submit?notice={code}")))
+            Err(see_other(format!("/submit?notice={code}")).into())
         }
     }
 }

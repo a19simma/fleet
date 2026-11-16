@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
-use fleet_core::catalog::RunnerKind;
 use fleet_core::model_allowlist::{ModelAllowlist, ModelDenied};
 use fleet_core::{BoxName, Envelope, EventId, SCHEMA_VERSION};
 use fleet_proto::v1::{
@@ -15,6 +14,7 @@ use fleet_proto::v1::{
     SubmitJudgeRequest, TranscriptChunk,
 };
 use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES};
+use fleet_proto::{layer_pins_from_wire, layer_pins_to_wire};
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -23,15 +23,55 @@ use crate::batches::{self, BatchInvalid};
 use crate::environments::{self, EnvPin, EnvRequest, PinRefusal};
 use crate::jobs::{
     JobInvalid, MAX_CHUNKS_PER_REPORT, MAX_PHASE_CHARS, MAX_PROGRESS_CHARS, MAX_TRANSCRIPT_BYTES,
-    MAX_TRANSCRIPT_ROWS, MIN_CHUNK_COST_BYTES, NewJob, runner_kind, validate_ci, validate_job_id,
+    MAX_TRANSCRIPT_ROWS, MIN_CHUNK_COST_BYTES, NewJob, validate_ci, validate_job_id,
     validate_judge, validate_submit, validate_terminal, validate_verdict,
 };
+use crate::layers;
 use crate::profiles::{self, ProfileContent, ProfileFault, Viewer};
 use crate::projection::{Projection, State, project};
 use crate::stats;
 use crate::telemetry;
 
 pub mod boxes_page;
+
+/// The Platform pin columns of a Job insert, in the order [`platform_pin!`] fills them.
+macro_rules! platform_pin_columns {
+    () => {
+        "platform_off, platform_layer_version, platform_layer_hash"
+    };
+}
+
+/// The values for [`platform_pin_columns!`]: the shared Platform pin rule of every Job insert.
+///
+/// `off` is a SQL boolean that records `platform_off`; when it holds nothing is pinned.
+/// Otherwise the newest Platform layer version at or below the SQL integer `upto` is pinned,
+/// and with none stored the pin stays unset (ADR-0080). A new Job passes the largest `integer` and
+/// a CI fix Job passes its parent's pinned version, so it copies the parent's pin. A judge Job
+/// passes `true` for `off` and pins nothing.
+macro_rules! platform_pin {
+    ($off:literal, $upto:literal) => {
+        concat!(
+            "(",
+            $off,
+            "), ",
+            "(SELECT v.version FROM platform_layer_versions v WHERE NOT (",
+            $off,
+            ") \
+AND v.version <= (",
+            $upto,
+            ") ORDER BY v.version DESC LIMIT 1), ",
+            "(SELECT v.hash FROM platform_layer_versions v WHERE NOT (",
+            $off,
+            ") \
+AND v.version <= (",
+            $upto,
+            ") ORDER BY v.version DESC LIMIT 1)"
+        )
+    };
+}
+
+pub(crate) use {platform_pin, platform_pin_columns};
+
 mod ci_retry;
 pub mod jobs_page;
 mod work;
@@ -54,6 +94,7 @@ macro_rules! job_columns {
         "job_id, idempotency_key, prompt, repo, base_ref, open_pr, state, box, attempt, \
 progress, phase, branch, pr_url, error, exit_code, cancel_requested, batch_id, \
 kind, user_id, agent, profile_tools_granted, (environment_id IS NOT NULL) AS has_environment, target_job_id, parent_job_id, ci_retry_attempt, ci_retry, ci_state, ci_url, profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
+platform_layer_version, platform_layer_hash, platform_off, box_layer_version, box_layer_hash, \
 (EXTRACT(EPOCH FROM lease_expires_at) * 1000)::bigint AS lease_ms, \
 (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_ms, \
 (EXTRACT(EPOCH FROM claimed_at) * 1000)::bigint AS claimed_ms, \
@@ -160,30 +201,39 @@ const SELECT_JOB_BY_KEY: &str = concat!(
     " FROM jobs WHERE idempotency_key = $1"
 );
 
-const INSERT_JOB: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, agent, \
-environment_id, environment_version) \
-VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10) \
-ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+const INSERT_JOB: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
+agent, environment_id, environment_version, ",
+    platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, ",
+    platform_pin!("$11::boolean", "2147483647"),
+    ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
+);
 
-const STORED_PIN: &str =
-    "SELECT environment_id, environment_version, profile_id FROM jobs WHERE idempotency_key = $1";
+const STORED_PIN: &str = "SELECT environment_id, environment_version, profile_id, profile_hash, \
+platform_off FROM jobs WHERE idempotency_key = $1";
+
+type StoredPin = (Option<i64>, Option<i32>, Option<i64>, Option<Vec<u8>>, bool);
 
 const KEY_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_key = $1)";
 
-const INSERT_JOB_WITH_PROFILE: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, agent, \
-profile_name, profile_id, profile_version, profile_hash, snapshot_catalog, snapshot_notes, snapshot_hash, \
-profile_tools_granted, environment_id, environment_version) \
-VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13::text::jsonb, $14::text::jsonb, $15, $16, $17, $18) \
-ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+const INSERT_JOB_WITH_PROFILE: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
+agent, profile_name, profile_id, profile_version, profile_hash, profile_tools_granted, \
+environment_id, environment_version, ",
+    platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ",
+    platform_pin!("$16::boolean", "2147483647"),
+    ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
+);
 
-const INSERT_JUDGE: &str = "\
-INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, kind, target_job_id, \
-user_id, agent) \
-SELECT $1, $2, $3, '', '', '', false, 'judge', t.job_id, COALESCE(t.user_id, $5), $6 FROM jobs t \
+const INSERT_JUDGE: &str = concat!(
+    "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, kind, \
+target_job_id, user_id, agent, ",
+    platform_pin_columns!(),
+    ") SELECT $1, $2, $3, '', '', '', false, 'judge', t.job_id, COALESCE(t.user_id, $5), $6, ",
+    platform_pin!("true", "2147483647"),
+    " FROM jobs t \
 WHERE t.job_id = $4 AND t.kind = 'agent' \
 AND t.state IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'LOST') \
 AND NOT EXISTS (\
@@ -191,7 +241,8 @@ SELECT 1 FROM jobs d WHERE d.target_job_id = t.job_id AND d.kind = 'judge' \
 AND (d.state IN ('QUEUED', 'RUNNING') \
 OR EXISTS (SELECT 1 FROM job_verdict v WHERE v.job_id = d.job_id))) \
 ON CONFLICT (idempotency_key) DO NOTHING \
-RETURNING job_id";
+RETURNING job_id"
+);
 
 const SELECT_BOOTSTRAP_USER: &str = "SELECT bootstrap_user_id()";
 
@@ -221,6 +272,12 @@ const SELECT_JOB_BY_ID: &str = concat!(
 
 const SELECT_OWNED_JOB: &str = "SELECT 1 FROM jobs WHERE job_id = $1 AND user_id = $2";
 
+const SELECT_JOB_PINS: &str = "\
+SELECT profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
+platform_layer_version, platform_layer_hash, platform_off, \
+box_layer_version, box_layer_hash, box_layer_mismatch \
+FROM jobs WHERE job_id = $1 AND user_id = $2";
+
 const LIST_JOBS: &str = concat!(
     "SELECT ",
     job_columns!(),
@@ -234,13 +291,106 @@ WHERE job_id = $1 AND seq > $2 ORDER BY seq LIMIT $3";
 
 const CLAIM_JOB: &str = concat!(
     "UPDATE jobs SET state = 'RUNNING', box = $1, attempt = attempt + 1, \
-claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2) \
+claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
+box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
     job_columns!()
 );
+
+const SELECT_PROFILE_BLOB: &str = "SELECT content FROM profile_blob WHERE hash = $1";
+
+const LOCK_LATEST_BOX_LAYER: &str = "SELECT version, hash FROM box_layer_versions \
+WHERE user_id = $1 AND box_name = $2 ORDER BY version DESC LIMIT 1 FOR SHARE";
+
+const PIN_BOX_LAYER: &str = "UPDATE jobs SET box_layer_version = $3, box_layer_hash = $4 \
+WHERE job_id = $1 AND user_id = $2 AND (batch_id IS NULL OR EXISTS ( \
+SELECT 1 FROM batch b WHERE b.batch_id = jobs.batch_id AND b.with_box_layer))";
+
+const LOCK_CLAIM_BATCH: &str = "SELECT b.batch_id FROM batch b JOIN jobs j ON j.batch_id = b.batch_id \
+WHERE j.job_id = $1 AND b.with_box_layer FOR UPDATE OF b";
+
+const SET_BATCH_BOX_LAYER_REF: &str = "UPDATE batch b SET box_layer_ref_set = true, \
+box_layer_ref_hash = j.box_layer_hash FROM jobs j \
+WHERE b.batch_id = $1 AND j.job_id = $2 AND NOT b.box_layer_ref_set";
+
+const MARK_BOX_LAYER_MISMATCH: &str = "UPDATE jobs j SET box_layer_mismatch = true FROM batch b \
+WHERE j.job_id = $2 AND b.batch_id = $1 AND j.box_layer_hash IS NOT NULL \
+AND b.box_layer_ref_hash IS DISTINCT FROM j.box_layer_hash";
+
+/// Reads whether the stored Profile blob `hash` turns the Platform layer off, for a replayed
+/// submit whose stored `platform_off` differs from the request.
+async fn profile_platform_off(
+    conn: &mut sqlx::PgConnection,
+    hash: &[u8],
+) -> Result<bool, StoreError> {
+    let content: Vec<u8> = sqlx::query_scalar(SELECT_PROFILE_BLOB)
+        .bind(hash)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::UnknownProfile)?;
+    let profile = fleet_core::Profile::from_stored_json(&content)
+        .map_err(|_| profiles::blob_refusal(&content, "profile blob"))?;
+    Ok(!profile.platform_layer.is_on())
+}
+
+async fn pin_box_layer(
+    conn: &mut sqlx::PgConnection,
+    job_id: &str,
+    owner: i64,
+    box_name: &BoxName,
+) -> Result<(), StoreError> {
+    let token: Option<i64> = sqlx::query_scalar(layers::LOCK_BOX_TOKEN)
+        .bind(owner)
+        .bind(box_name.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    if token.is_none() {
+        return Ok(());
+    }
+    let latest: Option<(i32, String)> = sqlx::query_as(LOCK_LATEST_BOX_LAYER)
+        .bind(owner)
+        .bind(box_name.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some((version, hash)) = latest else {
+        return Ok(());
+    };
+    sqlx::query(PIN_BOX_LAYER)
+        .bind(job_id)
+        .bind(owner)
+        .bind(version)
+        .bind(hash)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn mark_batch_box_layer(
+    conn: &mut sqlx::PgConnection,
+    job_id: &str,
+) -> Result<(), StoreError> {
+    let batch_id: Option<String> = sqlx::query_scalar(LOCK_CLAIM_BATCH)
+        .bind(job_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(batch_id) = batch_id else {
+        return Ok(());
+    };
+    sqlx::query(SET_BATCH_BOX_LAYER_REF)
+        .bind(&batch_id)
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(MARK_BOX_LAYER_MISMATCH)
+        .bind(&batch_id)
+        .bind(job_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
 
 const CANCEL_JOB: &str = concat!(
     "UPDATE jobs SET \
@@ -619,6 +769,38 @@ pub(crate) fn ms(value: Option<i64>, field: &'static str) -> Result<Option<u64>,
     value.map(|v| count(v, field)).transpose()
 }
 
+fn layer_pin(
+    row: &PgRow,
+    version: &'static str,
+    hash: &'static str,
+) -> Result<Option<fleet_proto::v1::LayerPin>, StoreError> {
+    let version: Option<i32> = row.try_get(version)?;
+    let hash: Option<String> = row.try_get(hash)?;
+    match (version, hash) {
+        (None, None) => Ok(None),
+        (Some(version), Some(hash)) => Ok(Some(fleet_proto::v1::LayerPin {
+            version: u32::try_from(version).map_err(|_| StoreError::OutOfRange("layer version"))?,
+            hash,
+        })),
+        _ => Err(StoreError::OutOfRange("job layer pin")),
+    }
+}
+
+fn job_layer_pins(row: &PgRow) -> Result<fleet_proto::v1::JobLayerPins, StoreError> {
+    Ok(fleet_proto::v1::JobLayerPins {
+        platform: layer_pin(row, "platform_layer_version", "platform_layer_hash")?,
+        platform_off: row.try_get("platform_off")?,
+        box_layer: layer_pin(row, "box_layer_version", "box_layer_hash")?,
+    })
+}
+
+fn checked_layer_pins(job: &mut Job) -> Result<(), StoreError> {
+    let wire = job.layer_pins.take().unwrap_or_default();
+    let pins = layer_pins_from_wire(&wire).map_err(|_| StoreError::OutOfRange("job layer pin"))?;
+    job.layer_pins = Some(layer_pins_to_wire(&pins));
+    Ok(())
+}
+
 fn profile_ref(row: &PgRow) -> Result<Option<ProfileRef>, StoreError> {
     let Some(name) = row.try_get::<Option<String>, _>("profile_name")? else {
         return Ok(None);
@@ -663,6 +845,7 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
         phase: row.try_get("phase")?,
         summary: None,
         profile: profile_ref(row)?,
+        layer_pins: Some(job_layer_pins(row)?),
         batch_id: row.try_get("batch_id")?,
         kind: job_kind(&row.try_get::<String, _>("kind")?)?.into(),
         target_job_id: row.try_get("target_job_id")?,
@@ -1070,13 +1253,12 @@ impl Store {
 
     /// Queues a job, or returns the one already stored under the same idempotency key.
     ///
-    /// A request that names a profile needs a user: the profile is read as that user, its
-    /// effective catalog set is resolved for the job's runner, and the set, its notes and
-    /// its hash are stored on the job in the insert transaction under `FOR SHARE` locks on the
-    /// profile and catalog rows. The same transaction re-reads the owner's `profile:tools`
-    /// grant under `FOR SHARE` on the owner row and on the grant row when one exists, and
-    /// stamps the result on the job. Later catalog edits never change a stored job. A repeat
-    /// under the same key skips the resolution and returns the stored job.
+    /// A request that names a profile needs a user: the profile is read as that user and its
+    /// version is pinned on the job in the insert transaction under a `FOR SHARE` lock on the
+    /// profile row. No catalog snapshot is stored. The same transaction re-reads the owner's
+    /// `profile:tools` grant under `FOR SHARE` on the owner row and on the grant row when one
+    /// exists, and stamps the result on the job. A repeat under the same key skips the pin and
+    /// returns the stored job.
     ///
     /// The request is validated once, by [`validate_submit`]. The job id is a fresh
     /// ULID-shaped [`EventId`]. The insert uses `ON CONFLICT (idempotency_key) DO NOTHING`,
@@ -1155,9 +1337,8 @@ impl Store {
         tx: &mut sqlx::PgConnection,
         caller: i64,
         name: &str,
-        runner: RunnerKind,
     ) -> Result<profiles::Pinned, StoreError> {
-        profiles::pin_for_submit(tx, caller, self.model_allowlist.as_ref(), name, runner).await
+        profiles::pin_for_submit(tx, caller, self.model_allowlist.as_ref(), name).await
     }
 
     async fn insert_pinned(
@@ -1174,10 +1355,7 @@ impl Store {
             .await?;
         if !stored {
             let profile = match &job.profile {
-                Some(name) => {
-                    let runner = runner_kind(job.agent).ok_or(JobInvalid::Agent)?;
-                    Some((name, self.pin_profile(&mut tx, caller, name, runner).await?))
-                }
+                Some(name) => Some((name, self.pin_profile(&mut tx, caller, name).await?)),
                 None => None,
             };
             let keys = environments::DefaultKeys {
@@ -1191,9 +1369,13 @@ impl Store {
             let (environment_id, version) = pin.map_or((None, None), |pin| {
                 (Some(pin.environment_id), Some(pin.version))
             });
+            let platform_off = job.platform_off
+                || profile
+                    .as_ref()
+                    .is_some_and(|(_, pinned)| pinned.platform_off);
             if let Some((name, pinned)) = profile {
                 sqlx::query(INSERT_JOB_WITH_PROFILE)
-                    .bind(id)
+                    .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
                     .bind(&job.repo)
@@ -1205,17 +1387,15 @@ impl Store {
                     .bind(pinned.profile_id)
                     .bind(pinned.version)
                     .bind(pinned.hash)
-                    .bind(pinned.snapshot.catalog_json())
-                    .bind(pinned.snapshot.notes_json())
-                    .bind(pinned.snapshot.hash().as_slice())
                     .bind(pinned.tools_granted)
                     .bind(environment_id)
                     .bind(version)
-                    .fetch_optional(&mut *tx)
+                    .bind(platform_off)
+                    .execute(&mut *tx)
                     .await?;
             } else {
                 sqlx::query(INSERT_JOB)
-                    .bind(id)
+                    .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
                     .bind(&job.repo)
@@ -1225,7 +1405,8 @@ impl Store {
                     .bind(job.agent)
                     .bind(environment_id)
                     .bind(version)
-                    .fetch_optional(&mut *tx)
+                    .bind(platform_off)
+                    .execute(&mut *tx)
                     .await?;
             }
         }
@@ -1234,7 +1415,7 @@ impl Store {
     }
 
     async fn check_stored_pin(&self, owner: i64, job: &NewJob) -> Result<(), StoreError> {
-        let (environment_id, version, profile_id): (Option<i64>, Option<i32>, Option<i64>) =
+        let (environment_id, version, profile_id, profile_hash, platform_off): StoredPin =
             sqlx::query_as(STORED_PIN)
                 .bind(&job.key)
                 .fetch_one(&self.pool)
@@ -1246,6 +1427,15 @@ impl Store {
                 version,
             });
         let mut conn = self.pool.acquire().await?;
+        if platform_off != job.platform_off {
+            let from_profile = match &profile_hash {
+                Some(hash) if !job.platform_off => profile_platform_off(&mut conn, hash).await?,
+                _ => false,
+            };
+            if !from_profile {
+                return Err(StoreError::KeyConflict);
+            }
+        }
         let matches = if matches!(job.environment, EnvRequest::Default) {
             default_pin_matches(&mut conn, owner, &job.repo, profile_id, held).await?
         } else {
@@ -1313,7 +1503,8 @@ impl Store {
                 .bind(job.agent)
                 .bind(None::<i64>)
                 .bind(None::<i32>)
-                .fetch_optional(&self.pool)
+                .bind(job.platform_off)
+                .execute(&self.pool)
                 .await?;
         }
         let row = sqlx::query(SELECT_JOB_BY_KEY)
@@ -1346,7 +1537,8 @@ impl Store {
     /// `FOR UPDATE SKIP LOCKED`, so concurrent claimers never take the same job. The job
     /// becomes `RUNNING` with the box, the attempt incremented, `claimed_at` set and the
     /// lease expiry one store lease after the claim. Cancelled and other non-queued jobs
-    /// are skipped. An empty queue returns `None`.
+    /// are skipped. An empty queue returns `None`. The claim clears any Box layer pin of an
+    /// earlier attempt, and a static claim pins no Box layer.
     ///
     /// # Errors
     ///
@@ -1360,6 +1552,18 @@ impl Store {
     /// `Some(user)` is a per-Box token (ADR-0069). `None` is a static box token, the shared
     /// pool, and claims any job.
     ///
+    /// With `Some(user)` the claim transaction also pins the newest Box layer of `user` for
+    /// `box_name` on a Job outside a Batch or in a Batch submitted with `with_box_layer`
+    /// (ADR-0080). It reads the user's unrevoked, unexpired token row for that name and the
+    /// newest layer row `FOR SHARE`; with no such token or no layer the Job pins no Box layer.
+    /// A claim of a Job in a Batch submitted with `with_box_layer`, by either token kind, then
+    /// locks the batch row `FOR UPDATE`. The first such claim to take that lock stores its Box
+    /// hash, or none, as the Batch reference. A Job that pinned a Box layer gets
+    /// `box_layer_mismatch` when its hash differs from the stored reference, so the flags follow
+    /// the lock order alone and never the `claimed_at` order. The returned Job carries the
+    /// stored layer pins in `layer_pins`, checked through [`fleet_proto::LayerPins`]: a stored
+    /// pin that fails the check rolls the claim back with [`StoreError::OutOfRange`].
+    ///
     /// # Errors
     ///
     /// The errors of [`Store::claim_job`].
@@ -1368,13 +1572,31 @@ impl Store {
         box_name: &BoxName,
         owner: Option<i64>,
     ) -> Result<Option<Job>, StoreError> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(CLAIM_JOB)
             .bind(box_name.as_str())
             .bind(self.lease.as_secs_f64())
             .bind(owner)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        row.as_ref().map(job_from_row).transpose()
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let job_id: String = row.try_get("job_id")?;
+        if let Some(owner) = owner {
+            pin_box_layer(&mut tx, &job_id, owner, box_name).await?;
+        }
+        mark_batch_box_layer(&mut tx, &job_id).await?;
+        let row = sqlx::query(SELECT_JOB_BY_ID)
+            .bind(&job_id)
+            .bind(None::<i64>)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut job = job_from_row(&row)?;
+        checked_layer_pins(&mut job)?;
+        tx.commit().await?;
+        Ok(Some(job))
     }
 
     /// Whether `user_id` owns the job `job_id`.
@@ -1423,6 +1645,37 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         job_from_row(&row)
+    }
+
+    /// Reads the Profile, Platform layer and Box layer pins of a Job for `user_id`.
+    ///
+    /// The query returns the row only when `user_id` owns the Job. An admin who does not own the
+    /// Job gets the same answer as any other user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] for an invalid id, an unknown Job and another user's
+    /// Job alike, admin or not, [`StoreError::OutOfRange`] for a stored pin that does not fit the reply, and
+    /// [`StoreError::Database`] when the query fails.
+    pub async fn get_job_pins_for(
+        &self,
+        user_id: i64,
+        job_id: &str,
+    ) -> Result<fleet_proto::v1::GetJobPinsReply, StoreError> {
+        validate_job_id(job_id).map_err(|_| StoreError::NotFound)?;
+        let row = sqlx::query(SELECT_JOB_PINS)
+            .bind(job_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(fleet_proto::v1::GetJobPinsReply {
+            profile: profile_ref(&row)?,
+            platform: layer_pin(&row, "platform_layer_version", "platform_layer_hash")?,
+            platform_off: row.try_get("platform_off")?,
+            box_layer: layer_pin(&row, "box_layer_version", "box_layer_hash")?,
+            box_layer_mismatch: row.try_get("box_layer_mismatch")?,
+        })
     }
 
     /// Lists jobs newest first, optionally only those in `state`.
@@ -1641,15 +1894,13 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::InvalidProfile`] when the name or content fails validation or
-    /// `caller` is `None` or not a stored user ([`ProfileFault::Unowned`]), or when a selection
-    /// id is absent from the catalog or admin-disabled,
+    /// Returns [`StoreError::InvalidProfile`] when the name or content fails validation, when a
+    /// path fails the strict path guard, when the content carries any selection
+    /// ([`ProfileFault::Selection`], refused before the store is queried), or when `caller` is
+    /// `None` or not a stored user ([`ProfileFault::Unowned`]),
     /// [`StoreError::ToolsNotGranted`] when the content has tools and `caller` does not hold
-    /// `profile:tools` (checked first, by `require_tools_grant`) or when the selection names a
-    /// `tool` item and `caller` lacks it (the selection faults come in the order `UnknownItem`,
-    /// `ItemDisabled`, `ToolsNotGranted`), [`StoreError::ModelDenied`] when the store has an
-    /// allowlist and the profile model is outside it, and [`StoreError::Database`] when a query
-    /// fails.
+    /// `profile:tools`, [`StoreError::ModelDenied`] when the store has an allowlist and the
+    /// profile model is outside it, and [`StoreError::Database`] when a query fails.
     pub async fn create_profile(
         &self,
         caller: Option<i64>,
@@ -1666,10 +1917,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Same as [`Store::create_profile`], including an invalid selection id,
-    /// [`StoreError::ToolsNotGranted`] when tools are present or the selection names a `tool`
-    /// item and `caller` does not hold the capability, and [`StoreError::ModelDenied`] when
-    /// the store has an allowlist and the profile model is outside it.
+    /// Same as [`Store::create_profile`]: [`ProfileFault::Selection`] for any selection, a
+    /// path that fails the strict guard, [`StoreError::ToolsNotGranted`] when tools are present
+    /// and `caller` does not hold the capability, and [`StoreError::ModelDenied`] when the
+    /// store has an allowlist and the profile model is outside it.
     pub async fn create_profile_content(
         &self,
         caller: Option<i64>,
@@ -1830,7 +2081,8 @@ impl Store {
     }
 
     /// Reads the profile blob a running job pins, authorised against its lease. The reply catalog
-    /// is the snapshot frozen on the job at submit, never the live catalog.
+    /// is the snapshot stored on a job queued by an earlier release, or empty, never the live
+    /// catalog.
     ///
     /// The job must be `RUNNING` at `attempt` on `box_name` with an unexpired lease. A job
     /// that does not exist gives the same error as a lease mismatch. The model allowlist is

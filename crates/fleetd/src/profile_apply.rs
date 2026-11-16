@@ -7,24 +7,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Cursor;
 use std::path::PathBuf;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
-use fleet_core::catalog::{CatalogEntry, CatalogError, CatalogItem, CatalogKind};
+use fleet_core::Profile;
+use fleet_core::ProfileInvalid;
+use fleet_core::catalog::{CatalogEntry, CatalogItem, CatalogKind};
+use fleet_core::layer::compose;
 use fleet_core::model_allowlist::ModelAllowlist;
-use fleet_core::tools::ToolSpec;
-use fleet_core::{Profile, ProfileHash, ProfileInvalid};
-use fleet_proto::v1::{GetProfileBlobReply, ProfileRef};
-use fleet_proto::{
-    MAX_PROFILE_JSON_BYTES, ProfileConvertError, catalog_entry_from_wire, validate_blob_catalog,
+use fleet_core::profile::local_path::LocalPathRefusal;
+use fleet_core::profile::projection::{
+    JOB_CTX_DIR, Owned, PlanError, PlanInput, TargetKind, TargetSnapshot, Trust, apply_plan,
 };
+use fleet_core::profile::pull::{
+    Fetched, ProfilePin, ProfileSource, PullError, Pulled, SnapshotItem, SnapshotPolicy,
+    SourceError, pull,
+};
+use fleet_core::tools::ToolSpec;
+use fleet_proto::catalog_kind_from_wire;
+use fleet_proto::v1::{GetProfileBlobReply, ProfileRef};
 use serde_json::{Map, Value, json};
+use tonic::{Code, Status};
 
 use crate::agent_config::{Bundle, BundleError};
 use crate::floor::{self, BoxCeilings};
+use crate::layers::{Instructions, LayerRefusal};
 
 const CLAUDE_MD: &str = "CLAUDE.md";
 const SETTINGS: &str = "settings.json";
-const CTX_DIR: &str = ".claude/ctx";
 const SKILLS_DIR: &str = "skills";
 const AGENTS_DIR: &str = "agents";
 const SKILL_FILE: &str = "SKILL.md";
@@ -34,8 +46,12 @@ const PLACEHOLDER: &str = "{prompt}";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyError {
-    /// Two overlay paths are equal when compared without case.
+    /// Two overlay paths are equal, or equal after case folding or Unicode normalization.
     Collision,
+    /// An overlay path or legacy item name is refused by the strict path guard.
+    Path,
+    /// The core apply plan refused the composed input.
+    Plan,
     /// A context file path holds whitespace, which an `@` import line cannot carry.
     ImportPath,
     /// A catalog item would overwrite a file of the default bundle.
@@ -53,6 +69,8 @@ impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Collision => f.write_str("profile paths collide when compared without case"),
+            Self::Path => f.write_str("profile path or item name is refused by the path guard"),
+            Self::Plan => f.write_str("profile could not be planned"),
             Self::ImportPath => f.write_str("profile context file path holds whitespace"),
             Self::DefaultPath => f.write_str("catalog item path collides with the default bundle"),
             Self::Subagent => f.write_str("catalog subagent loosens the floor"),
@@ -100,31 +118,41 @@ fn dollars(cents: u64) -> String {
     format!("{}.{:02}", cents / 100, cents % 100)
 }
 
-fn default_allow(default: &Bundle) -> Vec<String> {
+fn default_permission(default: &Bundle, key: &str) -> Vec<String> {
     default
         .files()
         .get(std::path::Path::new(SETTINGS))
         .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
-        .and_then(|value| value.pointer("/permissions/allow").cloned())
-        .and_then(|allow| serde_json::from_value(allow).ok())
+        .and_then(|value| value.get("permissions")?.get(key).cloned())
+        .and_then(|list| serde_json::from_value(list).ok())
         .unwrap_or_default()
 }
 
+fn default_allow(default: &Bundle) -> Vec<String> {
+    default_permission(default, "allow")
+}
+
+/// The `settings.json` bytes. With `keep_permissions` the bundle's other `permissions` keys
+/// stay and only `allow` and `deny` are set; without it `permissions` holds those two alone.
 fn settings_json(
     default: &Bundle,
     profile: &Profile,
     allow: &[String],
     deny: &[String],
+    keep_permissions: bool,
 ) -> Vec<u8> {
     let mut root: Map<String, Value> = default
         .files()
         .get(std::path::Path::new(SETTINGS))
         .and_then(|raw| serde_json::from_slice(raw).ok())
         .unwrap_or_default();
-    root.insert(
-        "permissions".to_owned(),
-        json!({ "allow": allow, "deny": deny }),
-    );
+    let mut permissions = match root.remove("permissions") {
+        Some(Value::Object(kept)) if keep_permissions => kept,
+        _ => Map::new(),
+    };
+    permissions.insert("allow".to_owned(), json!(allow));
+    permissions.insert("deny".to_owned(), json!(deny));
+    root.insert("permissions".to_owned(), Value::Object(permissions));
     if let Some(model) = &profile.model {
         root.insert("model".to_owned(), json!(model));
     }
@@ -147,7 +175,7 @@ fn item_path(item: &CatalogItem) -> Option<PathBuf> {
             item.name()
         ))),
         CatalogKind::Subagent => Some(PathBuf::from(format!("{AGENTS_DIR}/{}.md", item.name()))),
-        CatalogKind::Context => Some(PathBuf::from(format!("{CTX_DIR}/{}.md", item.name()))),
+        CatalogKind::Context => Some(PathBuf::from(format!("{JOB_CTX_DIR}/{}.md", item.name()))),
         CatalogKind::Tool => None,
     }
 }
@@ -239,34 +267,17 @@ fn catalog_tools(items: &[CatalogItem]) -> Result<Vec<ToolSpec>, ApplyError> {
         .collect()
 }
 
-fn claude_md(default: &Bundle, profile: &Profile, items: &[CatalogItem]) -> Vec<u8> {
-    let mut text = profile.claude_md.clone().unwrap_or_else(|| {
-        default
-            .files()
-            .get(std::path::Path::new(CLAUDE_MD))
-            .map(|raw| String::from_utf8_lossy(raw).into_owned())
-            .unwrap_or_default()
-    });
-    let has_imports =
-        !profile.context_files.is_empty() || items.iter().any(|i| i.kind() == CatalogKind::Context);
-    if has_imports && !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+fn plan_error(err: PlanError) -> ApplyError {
+    match err {
+        PlanError::Path(
+            LocalPathRefusal::CaseCollision
+            | LocalPathRefusal::NormalizationCollision
+            | LocalPathRefusal::Duplicate,
+        ) => ApplyError::Collision,
+        PlanError::Path(_) => ApplyError::Path,
+        PlanError::ComposedTooLarge => ApplyError::Bundle(BundleError::TooLarge),
+        _ => ApplyError::Plan,
     }
-    for file in &profile.context_files {
-        text.push('@');
-        text.push_str(CTX_DIR);
-        text.push('/');
-        text.push_str(&file.path);
-        text.push('\n');
-    }
-    for item in items.iter().filter(|i| i.kind() == CatalogKind::Context) {
-        text.push('@');
-        text.push_str(CTX_DIR);
-        text.push('/');
-        text.push_str(item.name());
-        text.push_str(".md\n");
-    }
-    text.into_bytes()
 }
 
 fn overlay(
@@ -274,6 +285,7 @@ fn overlay(
     profile: &Profile,
     items: &[CatalogItem],
     settings: Vec<u8>,
+    instructions: &Instructions,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, ApplyError> {
     if profile
         .context_files
@@ -282,75 +294,104 @@ fn overlay(
     {
         return Err(ApplyError::ImportPath);
     }
-    let mut added: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for file in &profile.context_files {
-        added.push((
-            PathBuf::from(format!("{CTX_DIR}/{}", file.path)),
-            file.text.clone().into_bytes(),
-        ));
-    }
-    for skill in &profile.skills {
-        for file in &skill.files {
-            added.push((
-                PathBuf::from(format!("{SKILLS_DIR}/{}/{}", skill.name, file.path)),
-                file.text.clone().into_bytes(),
-            ));
-        }
-    }
     let taken: BTreeSet<String> = default
         .files()
         .keys()
         .map(|path| path.to_string_lossy().to_lowercase())
         .collect();
-    for item in items {
-        if item.kind() == CatalogKind::Subagent && !subagent_within_floor(item.body()) {
+    let subagents = profile
+        .subagents
+        .iter()
+        .map(fleet_core::Subagent::body)
+        .chain(
+            items
+                .iter()
+                .filter(|i| i.kind() == CatalogKind::Subagent)
+                .map(CatalogItem::body),
+        );
+    for body in subagents {
+        if !subagent_within_floor(body) {
             return Err(ApplyError::Subagent);
         }
-        if let Some(path) = item_path(item) {
-            if taken.contains(&path.to_string_lossy().to_lowercase()) {
-                return Err(ApplyError::DefaultPath);
-            }
-            added.push((path, item.body().as_bytes().to_vec()));
+    }
+    for path in items.iter().filter_map(item_path) {
+        if taken.contains(&path.to_string_lossy().to_lowercase()) {
+            return Err(ApplyError::DefaultPath);
         }
     }
-    let mut seen = BTreeSet::new();
-    for (path, _) in &added {
-        if !seen.insert(path.to_string_lossy().to_lowercase()) {
-            return Err(ApplyError::Collision);
-        }
-    }
+    let default_md = default
+        .files()
+        .get(std::path::Path::new(CLAUDE_MD))
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .unwrap_or_default();
+    let legacy: Vec<(String, &str)> = items
+        .iter()
+        .filter(|i| i.kind() == CatalogKind::Context)
+        .map(|i| (format!("{}.md", i.name()), i.body()))
+        .collect();
+    let context: Vec<(&str, &str)> = profile
+        .context_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.text.as_str()))
+        .chain(legacy.iter().map(|(path, body)| (path.as_str(), *body)))
+        .collect();
+    let composed = compose(
+        instructions.layers.platform(),
+        profile.platform_layer,
+        profile.claude_md.as_deref().unwrap_or(&default_md),
+        instructions.layers.box_layer(),
+        JOB_CTX_DIR,
+        &context,
+    )
+    .map_err(|_| ApplyError::Bundle(BundleError::TooLarge))?;
+    let plan = apply_plan(&PlanInput {
+        kind: TargetKind::JobBundle {
+            runner: instructions.runner,
+        },
+        profile,
+        target: &TargetSnapshot::default(),
+        owned: &Owned::default(),
+        trust: Trust::Trusted,
+        composed: Some(&composed),
+        legacy: items,
+    })
+    .map_err(plan_error)?;
     let mut files: BTreeMap<PathBuf, Vec<u8>> = default
         .files()
         .iter()
         .map(|(path, data)| (path.clone(), data.clone()))
         .collect();
-    files.insert(PathBuf::from(CLAUDE_MD), claude_md(default, profile, items));
     files.insert(PathBuf::from(SETTINGS), settings);
-    files.extend(added);
+    for write in plan.writes {
+        for file in write.files {
+            files.insert(PathBuf::from(file.path), file.bytes);
+        }
+    }
     Ok(files)
 }
 
 /// Lays `profile` over `default` and derives the argv pieces and the prompt for `job_prompt`.
 ///
-/// `CLAUDE.md` is replaced by the Profile text when present, then one `@.claude/ctx/<path>`
-/// line per context file is appended. Context files land at `.claude/ctx/<path>` and skill
-/// files at `skills/<name>/<path>`, both inside the bundle root, so the import resolves from
-/// `CLAUDE.md`. `settings.json` is generated: permissions from [`floor::apply`], the Profile
-/// model and attribution. Rules in `settings.permissions` join `allow` and `deny` before the
-/// Floor. A Profile with no allow rules left after the Floor drops its own keeps the default
+/// The files come from the core apply plan for a [`TargetKind::JobBundle`]: `CLAUDE.md` is the
+/// [`compose`] text of the Profile text, or the default bundle's when absent, followed by one
+/// `@.claude/ctx/<path>` line per context file. Context files land at `.claude/ctx/<path>`,
+/// skill files at `skills/<name>/<path>` and inline subagents at `agents/<name>.md`, all inside
+/// the bundle root. `settings.json` is generated here: permissions from [`floor::apply`], the
+/// Profile model and attribution. Rules in `settings.permissions` join `allow` and `deny` before
+/// the Floor. A Profile with no allow rules left after the Floor drops its own keeps the default
 /// bundle's allow list, which includes bare `Bash`.
 ///
-/// The returned [`Applied`] carries no permission mode: the runner adds `dontAsk` itself. The
-/// collision check compares whole lowercased paths, so directories that differ only in case, a
-/// file against a directory and NFC against NFD forms are not detected. A `claude_md` that ends
-/// inside a code fence also fences the appended `@` imports, and it may carry its own `@`
-/// lines; nothing here rejects either. Skill discovery under `CLAUDE_CONFIG_DIR` and the
+/// The plan runs with [`Trust::Trusted`], so `@` imports outside the bundle in Profile text
+/// land as written. Every path passes the strict path guard, which also refuses case-fold and
+/// NFC collisions and Windows device names. The returned [`Applied`] carries no permission
+/// mode: the runner adds `dontAsk` itself. Skill discovery under `CLAUDE_CONFIG_DIR` and the
 /// relative `@.claude/ctx` import are unverified against a live `claude`.
 ///
 /// # Errors
 ///
-/// Returns [`ApplyError`] when two overlay paths collide without case, a context path holds
-/// whitespace, or [`Bundle::from_files`] rejects the files.
+/// Returns [`ApplyError`] when two paths collide, the path guard refuses a path, a context path
+/// holds whitespace, an inline subagent loosens the Floor, or [`Bundle::from_files`] rejects
+/// the files.
 pub fn apply_profile(
     profile: &Profile,
     default: &Bundle,
@@ -371,7 +412,8 @@ pub fn apply_profile(
 /// # Errors
 ///
 /// Returns [`ApplyError`] as [`apply_profile`] does, [`ApplyError::DefaultPath`] when an item
-/// would overwrite a default bundle file, [`ApplyError::Subagent`] for a subagent whose
+/// would overwrite a default bundle file, [`ApplyError::Path`] for an item name the path guard
+/// refuses, such as a Windows device name, [`ApplyError::Subagent`] for a subagent whose
 /// frontmatter is not the strict allowlist of `name`, `description`, `color` and `tools`
 /// plain-scalar lines, sets `model` (only the Profile model is checked against the box
 /// allowlist), or lists a tool in [`floor::FLOOR_DENY`], and [`ApplyError::Tool`] for a
@@ -383,13 +425,49 @@ pub fn apply_effective(
     ceilings: &BoxCeilings,
     job_prompt: &str,
 ) -> Result<Applied, ApplyError> {
+    apply_layered(
+        profile,
+        items,
+        default,
+        ceilings,
+        job_prompt,
+        &Instructions::default(),
+    )
+}
+
+/// Lays `profile` and `items` over `default` as [`apply_effective`] does, with `CLAUDE.md`
+/// composed from the Platform layer, the Profile text and the Box layer of `instructions`.
+///
+/// The Platform layer applies only when it is present and the Profile toggle is on. A runner
+/// other than claude also gets `AGENTS.md`: the Composed text with the context files inline,
+/// where `CLAUDE.md` imports them with `@` lines.
+///
+/// With [`Profile::default`] and no items, the no-profile case, the Floor applies to the
+/// bundle's own `allow` and `deny`, and every other `permissions` key of the bundle stays.
+///
+/// # Errors
+///
+/// Returns [`ApplyError`] as [`apply_effective`] does.
+pub fn apply_layered(
+    profile: &Profile,
+    items: &[CatalogItem],
+    default: &Bundle,
+    ceilings: &BoxCeilings,
+    job_prompt: &str,
+    instructions: &Instructions,
+) -> Result<Applied, ApplyError> {
     let mut tools = profile.tools.clone();
     tools.extend(catalog_tools(items)?);
     let mut names = BTreeSet::new();
     if !tools.iter().all(|tool| names.insert(tool.name())) {
         return Err(ApplyError::Tool);
     }
+    let no_profile = *profile == Profile::default() && items.is_empty();
     let mut merged = profile.clone();
+    if no_profile {
+        merged.allow = default_permission(default, "allow");
+        merged.deny = default_permission(default, "deny");
+    }
     if let Some(perms) = profile
         .settings
         .as_ref()
@@ -399,12 +477,18 @@ pub fn apply_effective(
         merged.deny.extend(perms.deny.iter().cloned());
     }
     let mut effective = floor::apply(&merged, ceilings);
-    if effective.allow.is_empty() {
+    if effective.allow.is_empty() && !no_profile {
         effective.allow = default_allow(default);
     }
     let settings_allow = floor::with_floor_allow(&effective.allow);
-    let settings = settings_json(default, profile, &settings_allow, &effective.deny);
-    let bundle = Bundle::from_files(overlay(default, profile, items, settings)?)?;
+    let settings = settings_json(
+        default,
+        profile,
+        &settings_allow,
+        &effective.deny,
+        no_profile,
+    );
+    let bundle = Bundle::from_files(overlay(default, profile, items, settings, instructions)?)?;
     let mut argv = Vec::new();
     if let Some(model) = &effective.model {
         argv.extend(["--model".to_owned(), model.clone()]);
@@ -451,8 +535,9 @@ pub enum LoadError {
     /// The catalog snapshot holds an item the core rules refuse, other than a name or body.
     Catalog,
     /// The catalog snapshot holds more than
-    /// [`MAX_BLOB_CATALOG_ITEMS`](fleet_proto::MAX_BLOB_CATALOG_ITEMS) items or more than
-    /// [`MAX_BLOB_CATALOG_BYTES`](fleet_proto::MAX_BLOB_CATALOG_BYTES) content bytes.
+    /// [`MAX_BLOB_CATALOG_ITEMS`](fleet_core::profile::pull::MAX_BLOB_CATALOG_ITEMS) items or
+    /// more than [`MAX_BLOB_CATALOG_BYTES`](fleet_core::profile::pull::MAX_BLOB_CATALOG_BYTES)
+    /// content bytes.
     CatalogTooLarge,
     /// The catalog snapshot names one item id twice.
     CatalogDuplicate,
@@ -462,7 +547,8 @@ pub enum LoadError {
     CatalogName,
     /// An item body is empty or over-long.
     CatalogBody,
-    /// The blob is longer than [`MAX_PROFILE_JSON_BYTES`].
+    /// The blob is longer than
+    /// [`MAX_PROFILE_JSON_BYTES`](fleet_core::profile::pull::MAX_PROFILE_JSON_BYTES).
     TooLarge,
     /// A `tools` entry names a tool outside the registry, has a version that is not an exact
     /// pin, or is not a `{name, version}` pair.
@@ -482,6 +568,8 @@ pub enum LoadError {
     ToolsNotGranted,
     /// The Profile could not be laid over the bundle.
     Apply(ApplyError),
+    /// The instruction layers of the Job were refused.
+    Layers(LayerRefusal),
 }
 
 const TOOL_ENTRY_REASON: &str =
@@ -556,7 +644,9 @@ impl LoadError {
             Self::Apply(ApplyError::ImportPath) => {
                 "profile invalid: profile context file path holds whitespace"
             }
+            Self::Apply(ApplyError::Path) => invalid_reason(ProfileInvalid::Path),
             Self::Apply(_) => "profile invalid: profile could not be laid over the bundle",
+            Self::Layers(refusal) => refusal.reason(),
         }
     }
 }
@@ -569,49 +659,109 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Checks the catalog snapshot of a blob reply and returns its entries in wire order.
+impl LoadError {
+    /// Maps a refused [`pull`] to the load error whose reason fleetd reports.
+    ///
+    /// `content` is the blob the source read, empty when none arrived. A blob the pull calls
+    /// malformed is [`LoadError::ToolEntry`] when its `tools` list holds an entry outside the
+    /// registry. A path the strict guard refuses keeps the reason the validator or the overlay
+    /// gave it: a case or normalization collision is [`ApplyError::Collision`], a repeat is
+    /// [`ProfileInvalid::Duplicate`], a credential location is
+    /// [`ProfileInvalid::CredentialPath`] and any other refusal is [`ProfileInvalid::Path`].
+    #[must_use]
+    pub fn from_pull(err: PullError, content: &[u8]) -> Self {
+        match err {
+            PullError::NotFound
+            | PullError::PermissionDenied
+            | PullError::Unavailable
+            | PullError::Read => Self::Fetch,
+            PullError::TooLarge => Self::TooLarge,
+            PullError::RefHash => Self::RefHash,
+            PullError::Malformed if tool_entry_refused(content) => Self::ToolEntry,
+            PullError::Malformed => Self::Malformed,
+            PullError::NotCanonical => Self::NotCanonical,
+            PullError::HashMismatch => Self::HashMismatch,
+            PullError::PinMismatch => Self::Mismatch,
+            PullError::Invalid(invalid) => Self::Invalid(invalid),
+            PullError::Path(
+                LocalPathRefusal::CaseCollision | LocalPathRefusal::NormalizationCollision,
+            ) => Self::Apply(ApplyError::Collision),
+            PullError::Path(LocalPathRefusal::Duplicate) => {
+                Self::Invalid(ProfileInvalid::Duplicate)
+            }
+            PullError::Path(LocalPathRefusal::Credential) => {
+                Self::Invalid(ProfileInvalid::CredentialPath)
+            }
+            PullError::Path(_) => Self::Invalid(ProfileInvalid::Path),
+            PullError::CatalogTooLarge => Self::CatalogTooLarge,
+            PullError::CatalogDuplicate => Self::CatalogDuplicate,
+            PullError::CatalogDigest => Self::CatalogDigest,
+            PullError::CatalogName => Self::CatalogName,
+            PullError::CatalogBody => Self::CatalogBody,
+            _ => Self::Catalog,
+        }
+    }
+}
+
+/// The pin a Job's `ProfileRef` names.
+#[must_use]
+pub fn job_pin(reference: &ProfileRef) -> ProfilePin {
+    ProfilePin {
+        name: reference.name.clone(),
+        version: reference.version,
+        hash: reference.hash.clone(),
+    }
+}
+
+/// The [`SourceError`] of a failed `GetProfileBlob` call.
 ///
-/// The snapshot must fit `MAX_BLOB_CATALOG_ITEMS` items and `MAX_BLOB_CATALOG_BYTES` content
-/// bytes, checked before any item is read. Every item goes through the core rules, its digest
-/// must equal the digest of its fields, and no id may repeat.
+/// `NOT_FOUND` and `PERMISSION_DENIED` keep their meaning; every other code is
+/// [`SourceError::Unavailable`].
+#[must_use]
+pub fn source_error(status: &Status) -> SourceError {
+    match status.code() {
+        Code::NotFound => SourceError::NotFound,
+        Code::PermissionDenied => SourceError::PermissionDenied,
+        _ => SourceError::Unavailable,
+    }
+}
+
+/// Turns a `GetProfileBlob` reply into what a [`ProfileSource`] returns.
+///
+/// A wire kind the core does not know becomes a [`SnapshotItem`] without a kind, which the
+/// pull refuses as [`PullError::Catalog`].
 ///
 /// # Errors
 ///
-/// Returns [`LoadError::CatalogTooLarge`] over either cap, [`LoadError::CatalogName`] and
-/// [`LoadError::CatalogBody`] for a refused name or body, [`LoadError::CatalogDigest`] for a
-/// digest that does not match, [`LoadError::CatalogDuplicate`] for a repeated id and
-/// [`LoadError::Catalog`] for any other refused item.
-pub fn validated_catalog(
-    wire: &[fleet_proto::v1::CatalogItem],
-) -> Result<Vec<CatalogEntry>, LoadError> {
-    if !validate_blob_catalog(wire) {
-        return Err(LoadError::CatalogTooLarge);
-    }
-    let mut seen = BTreeSet::new();
-    let mut entries = Vec::with_capacity(wire.len());
-    for raw in wire {
-        let entry = catalog_entry_from_wire(raw).map_err(|err| match err {
-            ProfileConvertError::Catalog(CatalogError::InvalidName) => LoadError::CatalogName,
-            ProfileConvertError::Catalog(CatalogError::InvalidBody) => LoadError::CatalogBody,
-            _ => LoadError::Catalog,
-        })?;
-        if raw.digest.as_slice() != entry.item().digest().as_slice() {
-            return Err(LoadError::CatalogDigest);
-        }
-        if !seen.insert(entry.item().id().clone()) {
-            return Err(LoadError::CatalogDuplicate);
-        }
-        entries.push(entry);
-    }
-    Ok(entries)
+/// Returns [`SourceError::NotFound`] for a reply that names no Profile.
+pub fn fetched(reply: GetProfileBlobReply) -> Result<Fetched<Cursor<Vec<u8>>>, SourceError> {
+    let reference = reply.profile.ok_or(SourceError::NotFound)?;
+    let snapshot = reply
+        .catalog
+        .into_iter()
+        .map(|raw| SnapshotItem {
+            kind: catalog_kind_from_wire(raw.kind).ok(),
+            id: raw.id,
+            name: raw.name,
+            content: raw.content,
+            digest: raw.digest,
+            admin_enabled: raw.admin_enabled,
+        })
+        .collect();
+    Ok(Fetched {
+        pin: ProfilePin {
+            name: reference.name,
+            version: reference.version,
+            hash: reference.hash,
+        },
+        body: Cursor::new(reply.content),
+        snapshot,
+    })
 }
 
-fn effective_items(
-    profile: &Profile,
-    wire: &[fleet_proto::v1::CatalogItem],
-) -> Result<Vec<CatalogItem>, LoadError> {
+fn effective_items(profile: &Profile, snapshot: &[CatalogEntry]) -> Vec<CatalogItem> {
     let mut kept = Vec::new();
-    for entry in validated_catalog(wire)? {
+    for entry in snapshot {
         let item = entry.item();
         let off = profile.selection.ids().any(|id| id == item.id());
         if entry.enabled() && !off {
@@ -619,64 +769,36 @@ fn effective_items(
         }
     }
     kept.sort_by(|a, b| (a.kind(), a.name(), a.id()).cmp(&(b.kind(), b.name(), b.id())));
-    Ok(kept)
+    kept
 }
 
-/// Checks the blob `reply` against the Job's `expected` reference, then lays the Profile over
-/// `default` with [`apply_profile`].
+/// Lays a Profile the core [`pull`] verified over `default` with [`apply_effective`].
 ///
-/// The reply must name `expected` exactly. The blob must fit [`MAX_PROFILE_JSON_BYTES`], parse
-/// as a Profile, equal that Profile's canonical JSON and hash to the hash in `expected`. The
-/// shared validator runs next, so fleetd does not trust the server's check. Then `allowlist`
-/// re-checks the Profile model with [`floor::check_model`], before the overlay is built, so a
-/// refused model leaves no bundle, argv or prompt behind (ADR-0054).
-///
-/// The catalog snapshot in `reply` is the effective set frozen at submit and is applied as
-/// sent, with [`apply_effective`]. An item that is not admin-enabled or that the Profile
-/// selection switched off is left out again here, so a snapshot cannot carry one in. An item
-/// the core rules refuse, a digest that does not match, a repeated id or a snapshot over the
-/// caps is refused by [`validated_catalog`]. A tool item needs the tools stamp like a Profile
-/// tool.
+/// The legacy snapshot in `pulled` is the effective set frozen at submit and is applied as
+/// sent. An item that is not admin-enabled or that the Profile selection switched off is left
+/// out again here, so a snapshot cannot carry one in. A tool item needs the tools stamp like a
+/// Profile tool.
 ///
 /// `tools_granted` is the Job's `profile_tools_granted`. A Profile with tools and `false` is
-/// refused with [`LoadError::ToolsNotGranted`] after the validator and before the model check,
-/// the overlay or any install.
+/// refused with [`LoadError::ToolsNotGranted`] before the model check, the overlay or any
+/// install. Then `allowlist` re-checks the Profile model with [`floor::check_model`] before the
+/// overlay is built, so a refused model leaves no bundle, argv or prompt behind (ADR-0054).
 ///
 /// # Errors
 ///
-/// Returns the [`LoadError`] of the first check that fails, [`LoadError::ToolsNotGranted`] for
-/// unstamped tools and [`LoadError::ModelDenied`] for a model outside `allowlist`.
-pub fn load_stamped(
-    expected: &ProfileRef,
-    reply: &GetProfileBlobReply,
+/// Returns [`LoadError::ToolsNotGranted`] for unstamped tools, [`LoadError::ModelDenied`] for
+/// a model outside `allowlist` and [`LoadError::Apply`] when the overlay fails.
+pub fn apply_pulled(
+    pulled: &Pulled,
     default: &Bundle,
     ceilings: &BoxCeilings,
     allowlist: Option<&ModelAllowlist>,
     tools_granted: bool,
     job_prompt: &str,
+    instructions: &Instructions,
 ) -> Result<Applied, LoadError> {
-    if reply.profile.as_ref() != Some(expected) {
-        return Err(LoadError::Mismatch);
-    }
-    let want = ProfileHash::from_hex(&expected.hash).map_err(|_| LoadError::RefHash)?;
-    if reply.content.len() > MAX_PROFILE_JSON_BYTES {
-        return Err(LoadError::TooLarge);
-    }
-    let profile = Profile::from_stored_json(&reply.content).map_err(|_| {
-        if tool_entry_refused(&reply.content) {
-            LoadError::ToolEntry
-        } else {
-            LoadError::Malformed
-        }
-    })?;
-    if profile.canonical_json() != reply.content {
-        return Err(LoadError::NotCanonical);
-    }
-    if profile.hash() != want {
-        return Err(LoadError::HashMismatch);
-    }
-    profile.validate().map_err(LoadError::Invalid)?;
-    let items = effective_items(&profile, &reply.catalog)?;
+    let profile = &pulled.profile;
+    let items = effective_items(profile, &pulled.snapshot);
     let has_tools =
         !profile.tools.is_empty() || items.iter().any(|item| item.kind() == CatalogKind::Tool);
     floor::check_tools_stamp(has_tools, tools_granted).map_err(|_| {
@@ -690,17 +812,190 @@ pub fn load_stamped(
         );
         LoadError::ModelDenied
     })?;
-    apply_effective(&profile, &items, default, ceilings, job_prompt).map_err(LoadError::Apply)
+    apply_layered(profile, &items, default, ceilings, job_prompt, instructions)
+        .map_err(LoadError::Apply)
+}
+
+struct Reply<'a>(&'a GetProfileBlobReply);
+
+impl ProfileSource for Reply<'_> {
+    type Body = Cursor<Vec<u8>>;
+
+    fn fetch(&self) -> impl Future<Output = Result<Fetched<Self::Body>, SourceError>> + Send {
+        std::future::ready(fetched(self.0.clone()))
+    }
+}
+
+fn settle<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(out) => Some(out),
+        Poll::Pending => None,
+    }
+}
+
+/// Verifies a blob `reply` the caller already holds against the Job's `expected` reference
+/// with the core [`pull`], then lays it over `default` with [`apply_pulled`].
+///
+/// The pull refuses a malformed pin hash, a blob over the cap, bytes that are not the
+/// canonical JSON of a Profile or that hash to another value, a reply that names another
+/// Profile than `expected`, a Profile the shared validator or the strict path guard refuses,
+/// and a legacy snapshot that fails its caps, ids or digests. [`LoadError::from_pull`] keeps
+/// the reason fleetd reported before the pull moved to the core.
+///
+/// The pull runs over the reply in hand and must finish on its first poll. A pull that
+/// returns `Pending` there maps to [`LoadError::Fetch`].
+///
+/// # Errors
+///
+/// Returns the [`LoadError`] of the first check that fails, and [`LoadError::Fetch`] when the
+/// pull returns `Pending`.
+pub fn load_stamped(
+    expected: &ProfileRef,
+    reply: &GetProfileBlobReply,
+    default: &Bundle,
+    ceilings: &BoxCeilings,
+    allowlist: Option<&ModelAllowlist>,
+    tools_granted: bool,
+    job_prompt: &str,
+) -> Result<Applied, LoadError> {
+    let pin = job_pin(expected);
+    let pulled = settle(pull(&Reply(reply), Some(&pin), SnapshotPolicy::Verify))
+        .ok_or(LoadError::Fetch)?
+        .map_err(|err| LoadError::from_pull(err, &reply.content))?;
+    apply_pulled(
+        &pulled,
+        default,
+        ceilings,
+        allowlist,
+        tools_granted,
+        job_prompt,
+        &Instructions::default(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use fleet_core::{ContextFile, Selection, Skill};
-    use fleet_proto::{MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, catalog_kind_from_wire, v1};
+    use fleet_core::profile::pull::{
+        MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, verify_snapshot,
+    };
+    use fleet_core::{ContextFile, Selection, Skill, Subagent};
+    use fleet_proto::v1;
 
     use super::*;
+
+    fn validated_catalog(wire: &[v1::CatalogItem]) -> Result<Vec<CatalogEntry>, LoadError> {
+        let reply = GetProfileBlobReply {
+            profile: Some(ProfileRef::default()),
+            content: Vec::new(),
+            catalog: wire.to_vec(),
+        };
+        let snapshot = fetched(reply)
+            .map_err(|err| LoadError::from_pull(err.into(), &[]))?
+            .snapshot;
+        verify_snapshot(&snapshot).map_err(|err| LoadError::from_pull(err, &[]))
+    }
+
+    macro_rules! maps {
+        ($($name:ident: $err:expr, $content:expr => $want:expr;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    assert_eq!(LoadError::from_pull($err, $content), $want);
+                }
+            )*
+        };
+    }
+
+    const TOOL_BLOB: &[u8] = br#"{"tools":[{"name":"emacs","version":"1"}]}"#;
+
+    maps! {
+        pull_not_found_is_fetch: PullError::NotFound, b"" => LoadError::Fetch;
+        pull_permission_denied_is_fetch: PullError::PermissionDenied, b"" => LoadError::Fetch;
+        pull_unavailable_is_fetch: PullError::Unavailable, b"" => LoadError::Fetch;
+        pull_read_is_fetch: PullError::Read, b"" => LoadError::Fetch;
+        pull_too_large_is_too_large: PullError::TooLarge, b"" => LoadError::TooLarge;
+        pull_ref_hash_is_ref_hash: PullError::RefHash, b"" => LoadError::RefHash;
+        pull_malformed_tool_entry_is_tool_entry:
+            PullError::Malformed, TOOL_BLOB => LoadError::ToolEntry;
+        pull_malformed_is_malformed: PullError::Malformed, b"not json" => LoadError::Malformed;
+        pull_not_canonical_is_not_canonical:
+            PullError::NotCanonical, b"" => LoadError::NotCanonical;
+        pull_hash_mismatch_is_hash_mismatch:
+            PullError::HashMismatch, b"" => LoadError::HashMismatch;
+        pull_pin_mismatch_is_mismatch: PullError::PinMismatch, b"" => LoadError::Mismatch;
+        pull_invalid_keeps_its_cause: PullError::Invalid(ProfileInvalid::MaxTurns), b""
+            => LoadError::Invalid(ProfileInvalid::MaxTurns);
+        pull_case_collision_is_apply_collision:
+            PullError::Path(LocalPathRefusal::CaseCollision), b""
+            => LoadError::Apply(ApplyError::Collision);
+        pull_normalization_collision_is_apply_collision:
+            PullError::Path(LocalPathRefusal::NormalizationCollision), b""
+            => LoadError::Apply(ApplyError::Collision);
+        pull_duplicate_path_is_invalid_duplicate:
+            PullError::Path(LocalPathRefusal::Duplicate), b""
+            => LoadError::Invalid(ProfileInvalid::Duplicate);
+        pull_credential_path_is_invalid_credential_path:
+            PullError::Path(LocalPathRefusal::Credential), b""
+            => LoadError::Invalid(ProfileInvalid::CredentialPath);
+        pull_leading_dot_path_is_invalid_path:
+            PullError::Path(LocalPathRefusal::LeadingDot), b""
+            => LoadError::Invalid(ProfileInvalid::Path);
+        pull_catalog_too_large_is_catalog_too_large:
+            PullError::CatalogTooLarge, b"" => LoadError::CatalogTooLarge;
+        pull_catalog_duplicate_is_catalog_duplicate:
+            PullError::CatalogDuplicate, b"" => LoadError::CatalogDuplicate;
+        pull_catalog_digest_is_catalog_digest:
+            PullError::CatalogDigest, b"" => LoadError::CatalogDigest;
+        pull_catalog_name_is_catalog_name: PullError::CatalogName, b"" => LoadError::CatalogName;
+        pull_catalog_body_is_catalog_body: PullError::CatalogBody, b"" => LoadError::CatalogBody;
+        pull_catalog_is_catalog: PullError::Catalog, b"" => LoadError::Catalog;
+        pull_snapshot_not_allowed_is_catalog:
+            PullError::SnapshotNotAllowed, b"" => LoadError::Catalog;
+    }
+
+    #[test]
+    fn grpc_codes_map_to_source_errors() {
+        for (code, want) in [
+            (Code::NotFound, SourceError::NotFound),
+            (Code::PermissionDenied, SourceError::PermissionDenied),
+            (Code::Unavailable, SourceError::Unavailable),
+            (Code::Unimplemented, SourceError::Unavailable),
+        ] {
+            assert_eq!(source_error(&Status::new(code, "x")), want, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_context_path_with_a_leading_dot_is_refused_at_the_pull() {
+        let profile = Profile {
+            context_files: vec![file(".github/x.md", "x")],
+            ..Profile::default()
+        };
+        let (reference, reply) = blob(&profile);
+        assert_eq!(
+            loaded(&reference, &reply),
+            Err(LoadError::Invalid(ProfileInvalid::Path))
+        );
+    }
+
+    #[test]
+    fn a_windows_device_name_only_the_strict_guard_refuses_fails_the_load() {
+        let profile = Profile {
+            context_files: vec![file("notes/CON.md", "x")],
+            ..Profile::default()
+        };
+        let (reference, reply) = blob(&profile);
+        assert_eq!(
+            loaded(&reference, &reply),
+            Err(LoadError::Invalid(ProfileInvalid::Path))
+        );
+    }
 
     fn stamped(
         reference: &ProfileRef,
@@ -941,6 +1236,21 @@ mod tests {
     }
 
     #[test]
+    fn a_no_profile_bundle_allow_only_the_floor_covers_keeps_the_floor_allow_alone()
+    -> Result<(), ApplyError> {
+        let default =
+            Bundle::from_files([(SETTINGS, br#"{"permissions":{"allow":["Edit"]}}"#.to_vec())])?;
+        let applied = apply_profile(&Profile::default(), &default, &ceilings(), "fix it")?;
+        let raw = body(&applied, SETTINGS).unwrap_or_default();
+        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let want: Vec<Value> = floor::FLOOR_ALLOW.iter().map(|a| json!(a)).collect();
+        assert_eq!(value["permissions"]["allow"], Value::Array(want));
+        assert!(!applied.argv.iter().any(|arg| arg == "--allowedTools"));
+        assert_eq!(applied.dropped_allows, vec!["Edit".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
     fn dropped_allows_have_no_repeats() -> Result<(), ApplyError> {
         let profile = Profile {
             allow: vec!["Edit".to_owned(), "Edit".to_owned()],
@@ -1084,12 +1394,12 @@ mod tests {
     fn the_model_check_runs_before_the_overlay_is_built() {
         let profile = Profile {
             model: Some("claude-haiku-4-5".to_owned()),
-            context_files: vec![file("A.md", "x"), file("a.md", "y")],
             ..Profile::default()
         };
-        let (reference, reply) = blob(&profile);
+        let (reference, mut reply) = blob(&profile);
+        reply.catalog = vec![wire(SKILL, "a", "fetch", "x", true)];
         let open = loaded_with(&reference, &reply, None);
-        assert_eq!(open, Err(LoadError::Apply(ApplyError::Collision)));
+        assert_eq!(open, Err(LoadError::Apply(ApplyError::DefaultPath)));
         let list = allow(&["claude-opus-4-1"]);
         let shut = loaded_with(&reference, &reply, Some(&list));
         assert_eq!(shut, Err(LoadError::ModelDenied));
@@ -1158,7 +1468,7 @@ mod tests {
         }
         let mut bare = reply;
         bare.profile = None;
-        assert_eq!(loaded(&reference, &bare), Err(LoadError::Mismatch));
+        assert_eq!(loaded(&reference, &bare), Err(LoadError::Fetch));
     }
 
     #[test]
@@ -2009,5 +2319,78 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_inline_subagent_lands_in_the_agents_directory() -> Result<(), ApplyError> {
+        let profile = Profile {
+            subagents: vec![
+                Subagent::new("review", "---\nname: review\n---\nrev")
+                    .map_err(|_| ApplyError::Subagent)?,
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(
+            body(&run(&profile)?, "agents/review.md").as_deref(),
+            Some("---\nname: review\n---\nrev")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_inline_subagent_cannot_loosen_the_floor() -> Result<(), ApplyError> {
+        let profile = Profile {
+            subagents: vec![
+                Subagent::new("bad", "---\nname: bad\ntools: Edit\n---\nx")
+                    .map_err(|_| ApplyError::Bundle(BundleError::Entry))?,
+            ],
+            ..Profile::default()
+        };
+        assert_eq!(run(&profile), Err(ApplyError::Subagent));
+        Ok(())
+    }
+
+    #[test]
+    fn an_outside_import_in_profile_text_lands_as_today() -> Result<(), ApplyError> {
+        let profile = Profile {
+            claude_md: Some("see @~/notes.md and @../up.md".to_owned()),
+            context_files: vec![file("y.md", "read @/etc/hosts")],
+            ..Profile::default()
+        };
+        let applied = run(&profile)?;
+        assert_eq!(
+            body(&applied, "CLAUDE.md").as_deref(),
+            Some("see @~/notes.md and @../up.md\n@.claude/ctx/y.md\n")
+        );
+        assert_eq!(
+            body(&applied, ".claude/ctx/y.md").as_deref(),
+            Some("read @/etc/hosts")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_plan_refusal_maps_to_its_apply_error() {
+        for (err, want) in [
+            (
+                PlanError::Path(LocalPathRefusal::CaseCollision),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::NormalizationCollision),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::Duplicate),
+                ApplyError::Collision,
+            ),
+            (
+                PlanError::Path(LocalPathRefusal::WindowsReserved),
+                ApplyError::Path,
+            ),
+            (PlanError::KindMismatch, ApplyError::Plan),
+        ] {
+            assert_eq!(plan_error(err), want, "{err:?}");
+        }
     }
 }

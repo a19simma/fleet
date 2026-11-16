@@ -103,7 +103,7 @@ async fn a_box_token_is_denied_outside_the_box_scope(pool: PgPool) {
         "/fleet.v1.FleetEnvironments/ListEnvironments",
         "/fleet.v1.FleetEdit/DecideEdit",
         "/fleet.v1.FleetWork/ImportWork",
-        "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
+        "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
         "/fleet.v1.FleetHosts/AddHost",
         "/fleet.v1.Unknown/Method",
     ] {
@@ -330,7 +330,7 @@ async fn a_denied_path_does_not_move_last_used_at(pool: PgPool) {
     };
     for path in [
         "/fleet.v1.FleetJobs/ListJobs",
-        "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
+        "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
         "/fleet.v1.Unknown/Method",
     ] {
         let err = auth(&users)
@@ -338,7 +338,7 @@ async fn a_denied_path_does_not_move_last_used_at(pool: PgPool) {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied, "{path}");
-        let want = if path.contains("CatalogAdmin") {
+        let want = if path.contains("CapabilityAdmin") {
             ADMIN_REQUIRED
         } else {
             "bearer token not valid for this service"

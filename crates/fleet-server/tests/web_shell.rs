@@ -38,7 +38,7 @@ const WAIT: Duration = Duration::from_secs(20);
 const HOSTS: &str = "host=github.com,forge=github,api=https://api.github.com";
 const ORIGIN: &str = "https://fleet.example.com";
 const CSRF: &str = "csrf-alice-token";
-const NAV: [(&str, &str); 11] = [
+const NAV: [(&str, &str); 12] = [
     ("/jobs", "/jobs"),
     ("/work", "/work"),
     ("/pitfalls", "/pitfalls"),
@@ -47,6 +47,7 @@ const NAV: [(&str, &str); 11] = [
     ("/repos", "/repos"),
     ("/remotes", "/remotes"),
     ("/credentials", "/credentials"),
+    ("/layers/platform", "/layers/platform"),
     ("/tokens", "/tokens"),
     ("/box-tokens", "/tokens"),
     ("/account", "/account"),
@@ -62,6 +63,7 @@ const GROUPS: [(&str, &[&str]); 3] = [
             "Repositories",
             "Remotes",
             "Credentials",
+            "Platform layer",
         ],
     ),
     ("Access", &["Tokens"]),
@@ -660,25 +662,21 @@ async fn the_sidebar_has_three_labelled_groups_in_order(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn catalog_appears_only_for_a_live_admin(pool: PgPool) {
+async fn no_viewer_sees_a_catalog_link(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
-    let page = h.get("/jobs", Some(&cookie)).await;
-    assert!(!page.body.contains("href=\"/catalog\""));
-    h.set_admin(true).await;
-    let page = h.get("/jobs", Some(&cookie)).await;
-    let setup = &groups(sidebar(&page.body))[1];
-    assert_eq!(setup.0, "Setup");
-    assert_eq!(setup.1.last().map(String::as_str), Some("Catalog"));
-    assert_eq!(page.body.matches("href=\"/catalog\"").count(), 2);
-    let catalog = h.get("/catalog", Some(&cookie)).await;
-    assert_eq!(catalog.status, 200);
-    let marked = current(sidebar(&catalog.body));
-    assert_eq!(marked.len(), 1);
-    assert_eq!(attr(marked[0], "href"), Some("/catalog"));
-    h.set_admin(false).await;
-    let page = h.get("/jobs", Some(&cookie)).await;
-    assert!(!page.body.contains("href=\"/catalog\""));
+    for admin in [false, true] {
+        h.set_admin(admin).await;
+        let page = h.get("/jobs", Some(&cookie)).await;
+        assert!(!page.body.contains("href=\"/catalog\""), "{admin}");
+        assert_eq!(
+            page.body.matches("href=\"/layers/platform\"").count(),
+            2,
+            "{admin}"
+        );
+        let catalog = h.get("/catalog", Some(&cookie)).await;
+        assert_eq!(catalog.status, 404, "{admin}");
+    }
     h.finish().await;
 }
 
@@ -881,6 +879,7 @@ async fn the_job_transcript_page_has_no_inline_style_and_known_classes(pool: PgP
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     };
     let id = h
         .store

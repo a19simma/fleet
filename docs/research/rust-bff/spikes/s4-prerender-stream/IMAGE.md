@@ -1,0 +1,51 @@
+# s4 deploy image
+
+A `FROM scratch` image holding one static x86-64 musl binary. No shell, no environment variables, no writes: run it with a read-only root filesystem.
+
+## Build
+
+1. In `web/`: `npm ci && npx vite build`. The binary embeds `web/build` at compile time, so this runs first.
+2. In the spike dir: `mise exec protoc@36.0 -- cargo zigbuild --release --locked --target x86_64-unknown-linux-musl`. The toolchain matches Fleet: cargo-zigbuild 0.24.0, zig, target `x86_64-unknown-linux-musl`. `connectrpc-build` needs `protoc`.
+3. Make a fresh scratch directory. Copy `Dockerfile`, `.dockerignore` and the binary into it as `bin/s4-prerender-stream`.
+4. In the scratch directory: `docker build --platform linux/amd64 -t <registry>/fleet/fleet-poc:s4-<shortsha> .`
+
+`<shortsha>` is `git rev-parse --short HEAD` of the commit that holds the Dockerfile. The build context carries nothing else, so the image carries nothing else.
+
+## Run
+
+`docker run --rm --read-only --user 65532:65532 -p 8080:8080 <tag> --port 8080 --origin https://poc.example.test --grpc-url http://fleet.example.test:7071 --web-url http://fleet.example.test:7070`
+
+The image sets no default arguments, so pass all four flags after the tag. Without `--origin`, `--grpc-url` and `--web-url` the binary exits with an error.
+
+Flags:
+
+- `--port <n>`: listen port, default 3000. Pass `--port 8080` to match the exposed port.
+- `--origin <url>`: required. Public origin of the PoC, an absolute http or https URL with no path, query, fragment or userinfo.
+- `--grpc-url <url>`: required. fleet-server internal gRPC listener (7071, h2c), absolute plain http with no path, query, fragment or userinfo.
+- `--web-url <url>`: required. fleet-server web listener (7070), same rules as `--grpc-url`.
+
+Each flag may appear once. Unknown flags are refused. The `Follow` log stream sends a heartbeat after 30000 ms of silence (`HEARTBEAT_MS`). No flag changes it: `--heartbeat-ms` is refused as an unknown flag.
+
+The server binds `0.0.0.0` on the container port 8080. The image runs as user 65532:65532. The root filesystem stays read-only.
+
+## Endpoints
+
+Served by the binary (`src/lib.rs`, `src/session.rs`):
+
+- `GET /`: 303 to `/jobs`. `GET /tokens`: 303 to `/account#tokens`.
+- `GET /healthz`: 200 `ok`. `GET /readyz`: 200 `ready` unless an anonymous `GetSession` answers Unavailable or exceeds its timeout, then 503.
+- `GET /login`: the login page, 303 to `/jobs` when signed in. `POST /login`: 400, the page needs JavaScript.
+- `GET /api/session`, `/api/boxes`, `/api/jobs`, `/api/jobs/{id}`, `/api/jobs/{id}/timing`, `/api/account`: JSON reads behind the session lookup, `no-store`.
+- `POST /api/tokens`, `/api/tokens/{id}/revoke`, `/api/passkeys/{id}/delete`, `/api/device-codes`: account writes behind the CSRF guard (exact `Origin`, `content-type: application/json`, `x-csrf-token`).
+- `POST /poc.v1.LogService/Follow`: Connect server stream bridging `FleetJobs.StreamShellLog`, at most 16 open streams and 4 per session, each ended after 1 h.
+- `/s4.v1.StreamService/*`: 404 on every method. T36 removed the `Watch` demo stream.
+- Embedded build files: built pages and `200.html` `no-cache`, `/_app/immutable/*` immutable.
+
+Proxied to `--web-url`: the ten unported nav roots and paths under them, `/passkey/{login,setup,enroll}/{start,finish}`, `/static/passkey.js`, `/logout` and `/enroll/<code>`. Any other extension-less path gets `200.html`: status 200 for a page in `SPA_ROUTES`, 404 otherwise. Request bodies cap at 4 KiB on `/api/*` and `/poc.v1.LogService/*` (`MAX_API_BODY`, `src/body_cap.rs`), 64 KiB on proxied paths (`MAX_PROXY_BODY`, `src/proxy.rs`).
+
+Proxy admission (`src/proxy.rs`):
+
+- HTTP/1 in absolute form is 400. HTTP/2 (h2c) is accepted when the request authority is absent or equals the `--origin` host and port, with scheme `http` or `https`. The host compares ignoring ASCII case, an authority with userinfo is 400, and a missing port reads as the default port of the origin scheme.
+- `Transfer-Encoding` is 411. A `Content-Length` over 64 KiB is 413. A body with no length, which HTTP/2 allows, is buffered up to 64 KiB; over that it is 413, and a failed read is 400.
+- The upstream gets `RESPONSE_HEAD_TIMEOUT` (30 s) to send its response head.
+- `/passkey/add/{start,finish}` is off the allowlist (F9 scope); s4 does not port the Add passkey button.

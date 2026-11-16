@@ -18,10 +18,10 @@ use crate::store::StoreError;
 /// Most profiles one batch may name.
 pub const MAX_BATCH_PROFILES: usize = 16;
 
-const INSERT_BATCH: &str = "INSERT INTO batch (batch_id, idempotency_key, prompt, repo, base_sha, repeats) \
-     VALUES ($1, $2, $3, $4, $5, 1) ON CONFLICT (idempotency_key) DO NOTHING RETURNING batch_id";
+const INSERT_BATCH: &str = "INSERT INTO batch (batch_id, idempotency_key, prompt, repo, base_sha, repeats, \
+     with_box_layer) VALUES ($1, $2, $3, $4, $5, 1, $6) ON CONFLICT (idempotency_key) DO NOTHING RETURNING batch_id";
 const SELECT_BATCH_BY_KEY: &str =
-    "SELECT batch_id, prompt, repo, base_sha FROM batch WHERE idempotency_key = $1";
+    "SELECT batch_id, prompt, repo, base_sha, with_box_layer FROM batch WHERE idempotency_key = $1";
 const SELECT_BATCH_JOBS: &str = "SELECT job_id, profile_name, profile_id, user_id, agent, environment_id, environment_version FROM jobs WHERE batch_id = $1 ORDER BY batch_pos LIMIT $2";
 const SELECT_BATCH_BY_ID: &str = "SELECT prompt, repo, base_sha, repeats, \
      (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms FROM batch WHERE batch_id = $1";
@@ -35,10 +35,16 @@ const LOCK_PROFILE_ID: &str = "SELECT pg_advisory_xact_lock($1)";
 const SELECT_LATEST: &str = "SELECT v.version, v.hash, b.content FROM profile p \
      JOIN profile_version v ON v.profile_id = p.id AND v.version = p.latest_version \
      JOIN profile_blob b ON b.hash = v.hash WHERE p.id = $1";
-const INSERT_BATCH_JOB: &str = "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, \
+const INSERT_BATCH_JOB: &str = concat!(
+    "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, \
      batch_id, repeat_idx, batch_pos, profile_name, profile_id, profile_version, profile_hash, \
-     user_id, agent, profile_tools_granted, environment_id, environment_version) \
-     VALUES ($1, $2, $3, $4, 'swarm/' || $1, false, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)";
+     user_id, agent, profile_tools_granted, environment_id, environment_version, ",
+    crate::store::platform_pin_columns!(),
+    ") VALUES ($1, $2, $3, $4, 'swarm/' || $1, false, $5, 0, $6, $7, $8, $9, $10, $11, $12, $13, \
+     $14, $15, ",
+    crate::store::platform_pin!("$16::boolean", "2147483647"),
+    ")"
+);
 const SELECT_BOOTSTRAP_USER: &str = "SELECT bootstrap_user_id()";
 
 /// Why a batch request was refused. The variants carry no client input.
@@ -84,6 +90,7 @@ pub struct NewBatch {
     profiles: Vec<String>,
     agent: &'static str,
     environment: EnvRequest,
+    with_box_layer: bool,
 }
 
 fn is_sha(text: &str) -> bool {
@@ -123,6 +130,7 @@ pub fn validate_batch(request: &SubmitBatchRequest) -> Result<NewBatch, StoreErr
         agent: request.agent.clone(),
         profile: String::new(),
         environment: request.environment.clone(),
+        platform_off: false,
     })?;
     Ok(NewBatch {
         key: job.key,
@@ -132,6 +140,7 @@ pub fn validate_batch(request: &SubmitBatchRequest) -> Result<NewBatch, StoreErr
         profiles: request.profiles.clone(),
         agent: job.agent,
         environment: job.environment,
+        with_box_layer: request.with_box_layer,
     })
 }
 
@@ -184,6 +193,7 @@ struct Pin {
     version: i32,
     hash: Vec<u8>,
     tools_granted: bool,
+    platform_off: bool,
 }
 
 /// Locks and pins the latest version of each named profile as `viewer`, in the caller's
@@ -256,6 +266,7 @@ async fn pin_profiles(
             version: row.try_get("version")?,
             hash: row.try_get("hash")?,
             tools_granted,
+            platform_off: !profile.platform_layer.is_on(),
         });
     }
     Ok(pins)
@@ -345,8 +356,8 @@ async fn replay_pins_equal(
 /// # Errors
 ///
 /// [`StoreError::InvalidBatch`], [`StoreError::InvalidProfile`] or [`StoreError::InvalidJob`] for
-/// a bad request, [`StoreError::KeyConflict`] when the key exists with other parameters, owner, agent
-/// profile list or Environment, every error of `pin_profiles` including
+/// a bad request, [`StoreError::KeyConflict`] when the key exists with other parameters, owner,
+/// agent, profile list or Environment, every error of `pin_profiles` including
 /// [`StoreError::ToolsNotGranted`], the Environment refusals of single submit, and a database
 /// error.
 pub(crate) async fn submit(
@@ -376,6 +387,7 @@ pub(crate) async fn submit(
         .bind(&batch.prompt)
         .bind(&batch.repo)
         .bind(&batch.base_sha)
+        .bind(batch.with_box_layer)
         .fetch_optional(&mut *tx)
         .await?;
     if inserted.is_none() {
@@ -386,7 +398,8 @@ pub(crate) async fn submit(
         let stored_id: String = stored.try_get("batch_id")?;
         let same = stored.try_get::<String, _>("prompt")? == batch.prompt
             && stored.try_get::<String, _>("repo")? == batch.repo
-            && stored.try_get::<String, _>("base_sha")? == batch.base_sha;
+            && stored.try_get::<String, _>("base_sha")? == batch.base_sha
+            && stored.try_get::<bool, _>("with_box_layer")? == batch.with_box_layer;
         let rows = sqlx::query(SELECT_BATCH_JOBS)
             .bind(&stored_id)
             .bind(i64::try_from(MAX_BATCH_PROFILES).unwrap_or(i64::MAX))
@@ -440,6 +453,7 @@ pub(crate) async fn submit(
             .bind(pin.tools_granted)
             .bind(environment_id)
             .bind(environment_version)
+            .bind(pin.platform_off)
             .execute(&mut *tx)
             .await?;
         job_ids.push(job_id);
@@ -469,6 +483,7 @@ mod tests {
             profiles: vec!["a".to_owned(), "b".to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         }
     }
 

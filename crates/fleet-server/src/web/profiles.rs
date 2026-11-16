@@ -7,17 +7,19 @@
 //! 403 with nothing written. Every stored string is passed to the view as text, which
 //! escapes it.
 //!
-//! The owner's page also holds the selection editor: per catalog kind, one checkbox per item
-//! (checked means on), admin-disabled items greyed and not togglable, a note on items a Kimi
-//! job drops, and a textarea for the authored prompt. The save posts to
-//! `/profiles/{id}/selection` and writes a new version through
-//! [`profiles::update_owned`], which re-checks the selection against the catalog.
+//! The detail page lists the profile's inline subagents (ADR-0078), name and body, for the
+//! owner and for readers of a shared profile. The web console edits one profile field: the
+//! owner's Platform layer toggle (ADR-0080), shown beside a warning and saved as a new version
+//! through [`profiles::set_platform_layer_owned`]. The form carries the version the page showed
+//! in a hidden field, and a toggle posted after another save answers 409 with a fixed message
+//! and writes nothing. There is no selection editor and no prompt editor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use fleet_core::catalog::{CatalogKind, RunnerKind};
-use fleet_core::{Profile, PromptText, Selection};
+use fleet_core::{PlatformLayer, Profile};
 use sqlx::{PgPool, Row as _};
+use topcoat::router::StatusCode;
+use topcoat::router::response::{IntoResponse as _, Response};
 use topcoat::{
     Result,
     context::{Cx, app_context},
@@ -33,21 +35,10 @@ use super::jobs::ConsoleSlot;
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
-use crate::profiles::{self, ProfileContent, ProfileFault};
+use crate::profiles::{self, ProfileFault};
 use crate::store::StoreError;
 
 const LIST_LIMIT: i64 = 200;
-const ITEM_LIMIT: i64 = 2000;
-const ITEMS: &str = "SELECT id, kind, name, admin_enabled FROM catalog_items \
-     ORDER BY kind, name, id LIMIT $1";
-const KIND_ORDER: [CatalogKind; 4] = [
-    CatalogKind::Skill,
-    CatalogKind::Subagent,
-    CatalogKind::Tool,
-    CatalogKind::Context,
-];
-const KIMI_NOTE: &str = "A Kimi job drops this item: Kimi has no subagent mechanism.";
-
 const LIST: &str = "SELECT p.id, p.name, u.username, p.owner_user_id = $1 AS mine, \
      p.visibility = 'shared' AS shared, \
      p.latest_version AS latest \
@@ -62,6 +53,26 @@ const DETAIL: &str = "SELECT p.id, p.name, u.username, p.owner_user_id = $1 AS m
      WHERE p.id = $2 AND (p.owner_user_id = $1 OR p.visibility = 'shared')";
 
 path_param!(profile_id);
+
+/// The form field that turns the Platform layer off, on the profile page and the submit form.
+pub(super) const PLATFORM_OFF_FIELD: &str = "platform_off";
+
+const ERR_PLATFORM_FIELD: &str = "the platform layer field is invalid";
+const ERR_NOT_EDITABLE: &str = "this profile cannot be edited here";
+const ERR_VERSION_FIELD: &str = "the profile version field is invalid";
+const VERSION_FIELD: &str = "version";
+
+/// Reads the Platform opt-out checkbox of `form`.
+///
+/// A missing field keeps the layer on. Only the checkbox value `1` turns it off. Any other
+/// value returns `None`, and the caller refuses the post without echoing it.
+pub(super) fn platform_off_field(form: &HashMap<String, String>) -> Option<bool> {
+    match form.get(PLATFORM_OFF_FIELD).map(String::as_str) {
+        None => Some(false),
+        Some("1") => Some(true),
+        Some(_) => None,
+    }
+}
 
 struct Entry {
     id: i64,
@@ -93,65 +104,28 @@ fn entry(row: &sqlx::postgres::PgRow, with_content: bool) -> Result<Entry, sqlx:
     })
 }
 
-struct Row {
-    id: String,
+struct Agent {
     name: String,
-    admin_enabled: bool,
-    on: bool,
-    note: Option<&'static str>,
+    body: String,
 }
 
-struct Group {
-    kind: &'static str,
-    rows: Vec<Row>,
+fn platform_is_off(content: &str) -> bool {
+    Profile::from_json(content.as_bytes()).is_ok_and(|profile| !profile.platform_layer.is_on())
 }
 
-fn editor_state(content: &str) -> Option<(HashSet<String>, String)> {
-    let profile = Profile::from_json(content.as_bytes()).ok()?;
-    let off = profile.selection.ids().map(ToString::to_string).collect();
-    let prompt = profile
-        .authored_prompt
-        .map(|text| text.as_str().to_owned())
-        .unwrap_or_default();
-    Some((off, prompt))
-}
-
-async fn groups(pool: &PgPool, off: &HashSet<String>) -> Result<Vec<Group>> {
-    let rows = sqlx::query(ITEMS)
-        .bind(ITEM_LIMIT)
-        .fetch_all(pool)
-        .await
-        .map_err(|err| internal(&err))?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let kind: String = row.try_get("kind").map_err(|err| internal(&err))?;
-        let id: String = row.try_get("id").map_err(|err| internal(&err))?;
-        let name: String = row.try_get("name").map_err(|err| internal(&err))?;
-        let admin_enabled: bool = row.try_get("admin_enabled").map_err(|err| internal(&err))?;
-        items.push((kind, id, name, admin_enabled));
-    }
-    let mut out = Vec::new();
-    for kind in KIND_ORDER {
-        let note = (!RunnerKind::Kimi.supports(kind)).then_some(KIMI_NOTE);
-        let rows: Vec<Row> = items
-            .iter()
-            .filter(|(word, ..)| word == kind.as_str())
-            .map(|(_, id, name, admin_enabled)| Row {
-                on: !off.contains(id),
-                id: id.clone(),
-                name: name.clone(),
-                admin_enabled: *admin_enabled,
-                note,
-            })
-            .collect();
-        if !rows.is_empty() {
-            out.push(Group {
-                kind: kind.as_str(),
-                rows,
-            });
-        }
-    }
-    Ok(out)
+fn subagents(content: &str) -> Vec<Agent> {
+    Profile::from_json(content.as_bytes())
+        .map(|profile| {
+            profile
+                .subagents
+                .iter()
+                .map(|agent| Agent {
+                    name: agent.name().to_owned(),
+                    body: agent.body().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn pool(cx: &Cx) -> Result<&PgPool> {
@@ -261,15 +235,9 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
         .map_err(|_| topcoat::Error::from(not_found()))?;
     let found = load(pool, session.user_id, id).await?;
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
-    let editor = if found.mine {
-        match editor_state(&found.content) {
-            Some((off, prompt)) => Some((groups(pool, &off).await?, prompt)),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let selection_action = format!("/profiles/{}/selection", found.id);
+    let agents = subagents(&found.content);
+    let platform_off = platform_is_off(&found.content);
+    let platform_action = format!("/profiles/{}/platform", found.id);
     let share_action = format!("/profiles/{}/share", found.id);
     let unshare_action = format!("/profiles/{}/unshare", found.id);
     Ok(view! {
@@ -297,42 +265,33 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
                             <button id="share" class="btn btn-primary btn-xs" type="submit">"Share"</button>
                         </form>
                     }
+                    <form method="post" action=(platform_action.as_str()) class="mb-3 max-w-xl text-xs">
+                        <input type="hidden" name="csrf" value=(csrf.as_str())>
+                        <input type="hidden" name=(VERSION_FIELD) value=(found.latest.as_str())>
+                        <label class="label flex items-center gap-2" for="platform-off">
+                            if platform_off {
+                                <input class="checkbox checkbox-sm" id="platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" checked="" aria-describedby="platform-warning">
+                            } else {
+                                <input class="checkbox checkbox-sm" id="platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" aria-describedby="platform-warning">
+                            }
+                            "Turn the Platform layer off for jobs of this profile"
+                        </label>
+                        <p id="platform-warning" class="text-warning">"Not recommended: with the Platform layer off, jobs of this profile miss the instructions the admin sets for every job."</p>
+                        <button id="platform-save" class="btn btn-outline btn-xs mt-1" type="submit">"Save"</button>
+                    </form>
                 } else {
                     <p id="read-only" class="mb-3 text-xs text-base-content/60">"Read-only: shared by its owner."</p>
                 }
-                if let Some((groups, prompt)) = editor {
-                    <form id="selection" method="post" action=(selection_action.as_str()) class="mb-3 max-w-xl text-xs">
-                        <input type="hidden" name="csrf" value=(csrf.as_str())>
-                        for group in groups {
-                            <fieldset id=(format!("kind-{}", group.kind)) class="mb-2 border border-base-300 p-2">
-                                <legend class="px-1 font-bold uppercase text-base-content/60">(group.kind)</legend>
-                                for row in group.rows {
-                                    if row.admin_enabled {
-                                        <label class="flex items-center gap-2">
-                                            if row.on {
-                                                <input type="checkbox" class="toggle toggle-xs" name=(format!("on_{}", row.id)) value="1" checked="checked">
-                                            } else {
-                                                <input type="checkbox" class="toggle toggle-xs" name=(format!("on_{}", row.id)) value="1">
-                                            }
-                                            <span>(row.name.as_str())</span>
-                                        </label>
-                                    } else {
-                                        <label class="flex items-center gap-2 opacity-50">
-                                            <input type="checkbox" class="toggle toggle-xs" name=(format!("on_{}", row.id)) value="1" disabled="disabled">
-                                            <span>(row.name.as_str())</span>
-                                            <span class="badge badge-sm badge-ghost">"disabled by admin"</span>
-                                        </label>
-                                    }
-                                    if let Some(note) = row.note {
-                                        <p id=(format!("note-{}", row.id)) class="ml-8 text-base-content/60">(note)</p>
-                                    }
-                                }
-                            </fieldset>
+                if !agents.is_empty() {
+                    <section id="subagents" class="mb-3 max-w-xl text-xs">
+                        <h2 class="mb-1 font-bold uppercase text-base-content/60">"Subagents"</h2>
+                        for agent in agents {
+                            <details id=(format!("subagent-{}", agent.name)) class="mb-1 border border-base-300 p-2">
+                                <summary class="cursor-pointer font-bold">(agent.name.as_str())</summary>
+                                <pre class="mt-1 overflow-auto whitespace-pre-wrap bg-base-200 p-2">(agent.body.as_str())</pre>
+                            </details>
                         }
-                        <label class="mb-1 block font-bold uppercase text-base-content/60" for="prompt">"Authored prompt"</label>
-                        <textarea id="prompt" class="textarea textarea-bordered w-full text-xs" name="prompt" rows="8">(prompt.as_str())</textarea>
-                        <button id="save-selection" class="btn btn-primary btn-xs mt-2" type="submit">"Save"</button>
-                    </form>
+                    </section>
                 }
                 <h2 class="mb-1 text-xs font-bold uppercase text-base-content/60">"Content"</h2>
                 <pre id="content" class="overflow-auto whitespace-pre-wrap border border-base-300 bg-base-200 p-2 text-xs">(found.content.as_str())</pre>
@@ -368,6 +327,56 @@ async fn change(cx: &Cx, form: &HashMap<String, String>, share: bool) -> Result<
     }
 }
 
+#[route(POST "/profiles/{profile_id}/platform")]
+async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<Response> {
+    let auth = auth(cx)?;
+    let pool = pool(cx)?;
+    let session = signed_in(cx, auth).await?;
+    if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {
+        return Err(forbidden().into());
+    }
+    let off = platform_off_field(&form)
+        .ok_or_else(|| topcoat::Error::from(bad_request(ERR_PLATFORM_FIELD)))?;
+    let expected = form
+        .get(VERSION_FIELD)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| topcoat::Error::from(bad_request(ERR_VERSION_FIELD)))?;
+    let id = path_param::<ProfileId>(cx)
+        .parse::<i64>()
+        .map_err(|_| topcoat::Error::from(not_found()))?;
+    let layer = if off {
+        PlatformLayer::Off
+    } else {
+        PlatformLayer::On
+    };
+    let store = app_context::<ConsoleSlot>(cx).0.as_deref();
+    let allowlist = store.and_then(crate::store::Store::model_allowlist);
+    match profiles::set_platform_layer_owned(
+        pool,
+        Some(session.user_id),
+        allowlist,
+        id,
+        expected,
+        layer,
+    )
+    .await
+    {
+        Ok(_) => see_other(format!("/profiles/{id}")).into_response(cx),
+        Err(StoreError::InvalidProfile(ProfileFault::StaleVersion)) => {
+            (StatusCode::CONFLICT, profiles::ERR_PROFILE_STALE_VERSION).into_response(cx)
+        }
+        Err(StoreError::NotFound) => Err(not_found().into()),
+        Err(
+            StoreError::InvalidProfile(ProfileFault::NotOwner)
+            | StoreError::ToolsNotGranted
+            | StoreError::ModelDenied(_),
+        ) => Err(forbidden().into()),
+        Err(StoreError::InvalidProfile(_)) => Err(bad_request(ERR_NOT_EDITABLE).into()),
+        Err(err) => Err(internal(&err)),
+    }
+}
+
 #[route(POST "/profiles/{profile_id}/share")]
 async fn share_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     change(cx, &form, true).await
@@ -376,72 +385,4 @@ async fn share_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Resul
 #[route(POST "/profiles/{profile_id}/unshare")]
 async fn unshare_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     change(cx, &form, false).await
-}
-
-/// Rebuilds the profile text from the stored one: `off` are the switched-off ids and `prompt`
-/// is the authored prompt, where empty text removes it.
-fn rebuilt(stored: &str, off: &[String], prompt: &str) -> Result<String> {
-    let mut profile = Profile::from_json(stored.as_bytes())
-        .map_err(|_| topcoat::Error::from(bad_request("this profile cannot be edited here")))?;
-    let entries: Vec<_> = off
-        .iter()
-        .map(|id| serde_json::json!({ "item_id": id, "enabled": false }))
-        .collect();
-    let raw = serde_json::to_vec(&entries).map_err(|err| internal(&err))?;
-    profile.selection = Selection::from_json(&raw)
-        .map_err(|err| topcoat::Error::from(bad_request(err.to_string())))?;
-    profile.authored_prompt = PromptText::new(prompt)
-        .map_err(|err| topcoat::Error::from(bad_request(err.to_string())))?;
-    String::from_utf8(profile.canonical_json()).map_err(|err| internal(&err))
-}
-
-#[route(POST "/profiles/{profile_id}/selection")]
-async fn selection_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
-    let auth = auth(cx)?;
-    let pool = pool(cx)?;
-    let session = signed_in(cx, auth).await?;
-    if !csrf_matches(&session, form.get("csrf").map(String::as_str)) {
-        return Err(forbidden().into());
-    }
-    let id = path_param::<ProfileId>(cx)
-        .parse::<i64>()
-        .map_err(|_| topcoat::Error::from(not_found()))?;
-    let found = load(pool, session.user_id, id).await?;
-    let rows = sqlx::query(ITEMS)
-        .bind(ITEM_LIMIT)
-        .fetch_all(pool)
-        .await
-        .map_err(|err| internal(&err))?;
-    let mut off = Vec::new();
-    for row in &rows {
-        let item: String = row.try_get("id").map_err(|err| internal(&err))?;
-        let enabled: bool = row.try_get("admin_enabled").map_err(|err| internal(&err))?;
-        if enabled && !form.contains_key(&format!("on_{item}")) {
-            off.push(item);
-        }
-    }
-    let prompt = form
-        .get("prompt")
-        .map(|text| text.replace("\r\n", "\n"))
-        .unwrap_or_default();
-    let text = rebuilt(&found.content, &off, &prompt)?;
-    let store = app_context::<ConsoleSlot>(cx).0.as_deref();
-    let allowlist = store.and_then(crate::store::Store::model_allowlist);
-    match profiles::update_owned(
-        pool,
-        Some(session.user_id),
-        allowlist,
-        found.id,
-        ProfileContent::Json(&text),
-    )
-    .await
-    {
-        Ok(_) => Ok(see_other(format!("/profiles/{}", found.id))),
-        Err(
-            StoreError::InvalidProfile(ProfileFault::NotOwner)
-            | StoreError::ToolsNotGranted
-            | StoreError::ModelDenied(_),
-        ) => Err(forbidden().into()),
-        Err(err) => Err(internal(&err)),
-    }
 }

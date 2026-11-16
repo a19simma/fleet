@@ -1,0 +1,75 @@
+[workspace]
+
+[package]
+name = "s4-prerender-stream"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", features = ["http1", "http2", "tokio"] }
+buffa = "=0.9.1"
+buffa-types = "=0.9.1"
+connectrpc = { version = "=0.9.1", features = ["axum", "client"] }
+futures = "0.3"
+http-body-util = "0.1.5"
+mime = "0.3.18"
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+percent-encoding = "2.3.2"
+url = "2.5.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+prost = "0.14"
+tonic = { version = "0.14.6", default-features = false, features = ["codegen", "transport", "router"] }
+tonic-prost = "0.14.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+trivial_casts = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+mem_forget = "deny"
+indexing_slicing = "warn"
+unwrap_in_result = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_const_for_fn = "allow"
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"
+
+[[example]]
+name = "fake-fleet"
+test = true
+
+[build-dependencies]
+connectrpc-build = "=0.9.0"
+tonic-prost-build = "0.14.6"
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+sha2 = "0.10"
+base64 = "0.22"
+tokio = { version = "1.54.1", features = ["io-std", "io-util"] }
+hyper = "1.12.0"
+hyper-util = { version = "0.1.21", features = ["http2"] }

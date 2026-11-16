@@ -2,7 +2,7 @@
 
 Status: Accepted 2026-10-27. Migration 0011, migration 0012 and the `FleetProfiles` and `FleetBatches.SubmitBatch` client RPCs and the server side of `FleetWorker.GetProfileBlob` are built, and fleetd materialises the Profile of each Job before the clone. Amends ADR-0021 and ADR-0023. Implements the storage and delivery of ADR-0034.
 
-Amended by ADR-0057: version streams and the Job pin key on the profile id.
+Amended by ADR-0057: version streams and the Job pin key on the profile id. Amended by ADR-0079 (built): the fetch, verify and apply plan steps live in one `fleet_core` pull, which the fleetd runner and the `fleet profile pull` command both call.
 
 ADR-0034 defines the Profile. The server holds Profiles and fleetd applies them, so a Box needs the Profile content for a leased Job without holding a client credential.
 
@@ -34,6 +34,10 @@ Per Job, fleetd:
 5. Applies the fixed Floor and the Box ceilings last.
 
 fleetd fails closed with `profile invalid: <reason>`. The Job fails before the clone and fleetd never falls back to the default Bundle. The reply must name the Job's `ProfileRef` exactly, the blob must fit `MAX_PROFILE_JSON_BYTES`, equal the canonical JSON of its Profile and hash to the `ProfileRef` hash. A failed fetch fails the Job the same way. The catalog snapshot in the reply is checked too: the item and byte caps, duplicate ids, each item's digest against its fields, and the core rules for names and bodies. fleetd derives the ceilings from its `max_turns` and `max_budget_usd` settings, and keeps `dontAsk` from the Effective settings, so a Profile Job never skips permissions, even on a disposable box. Each reason is a fixed message and never echoes the blob. A **Bundle** is the on-disk file set fleetd installs for the agent; the Profile overlays it for one Job.
+
+## Amendment (ADR-0079)
+
+Built. Steps 1 to 3 of Materialisation and the Catalog snapshot check run through the shared `fleet_core` pull, with `GetProfileBlob` as fleetd's source and the Job's `ProfileRef` as the expected pin. The overlay runs through the apply plan with `TargetKind::JobBundle`. fleetd keeps `GetProfileBlob`, the Floor and the Box ceilings. The snapshot check stays only for Jobs submitted before the Catalog conversion (ADR-0078).
 
 ## Consequences
 

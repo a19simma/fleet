@@ -116,6 +116,7 @@ async fn batch_job(store: &Store, profile: &str) -> String {
             profiles: vec![profile.to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         })
         .await
         .unwrap();
@@ -178,6 +179,7 @@ async fn a_job_without_a_profile_carries_none_and_has_no_blob(pool: PgPool) {
             agent: String::new(),
             profile: String::new(),
             environment: String::new(),
+            platform_off: false,
         })
         .await
         .unwrap();
@@ -403,6 +405,7 @@ async fn the_blob_follows_the_pin_of_either_owner(pool: PgPool) {
             profiles: vec!["alpha".to_owned()],
             agent: String::new(),
             environment: String::new(),
+            with_box_layer: false,
         };
         let id = store
             .submit_batch_for(Some(owner), &request)
@@ -425,6 +428,65 @@ async fn the_blob_follows_the_pin_of_either_owner(pool: PgPool) {
     }
 }
 
+async fn legacy_profile(pool: &PgPool, owner: i64, name: &str, json: &str) {
+    let profile = fleet_core::Profile::from_json(json.as_bytes()).unwrap();
+    let canonical = profile.canonical_json();
+    let hash = profile.hash();
+    sqlx::query(
+        "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
+         ON CONFLICT (hash) DO NOTHING",
+    )
+    .bind(hash.as_bytes().as_slice())
+    .bind(canonical.as_slice())
+    .bind(i32::try_from(canonical.len()).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
+         ON CONFLICT (owner_user_id, name) DO NOTHING",
+    )
+    .bind(owner)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM profile WHERE owner_user_id = $1 AND name = $2")
+            .bind(owner)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let existing: Option<i32> = sqlx::query_scalar(
+        "SELECT version FROM profile_version WHERE profile_id = $1 AND hash = $2",
+    )
+    .bind(id)
+    .bind(hash.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    if let Some(version) = existing {
+        sqlx::query("UPDATE profile SET latest_version = $2 WHERE id = $1")
+            .bind(id)
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query(
+            "INSERT INTO profile_version (profile_id, version, hash) \
+             SELECT $1, COALESCE(MAX(version), 0) + 1, $2 FROM profile_version \
+             WHERE profile_id = $1",
+        )
+        .bind(id)
+        .bind(hash.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1::CatalogItem) {
     let user: i64 = sqlx::query_scalar("INSERT INTO users (username) VALUES ('ann') RETURNING id")
         .fetch_one(pool)
@@ -441,15 +503,13 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
         .await
         .unwrap();
     }
-    fleet_server::profiles::create_owned(
+    legacy_profile(
         pool,
-        Some(user),
-        None,
+        user,
         "alpha",
-        ProfileContent::Json(r#"{"claude_md":"one","selection":[{"item_id":"s2"}]}"#),
+        r#"{"claude_md":"one","selection":[{"item_id":"s2"}]}"#,
     )
-    .await
-    .unwrap();
+    .await;
     let job = store
         .submit_job_for(
             Some(user),
@@ -462,6 +522,7 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
                 agent: String::new(),
                 profile: "alpha".to_owned(),
                 environment: String::new(),
+                platform_off: false,
             },
         )
         .await
@@ -473,6 +534,11 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
         "skill one",
     )
     .unwrap();
+    freeze_into(
+        pool,
+        &[fleet_core::catalog::CatalogEntry::new(item.clone(), true)],
+    )
+    .await;
     let expected = fleet_proto::v1::CatalogItem {
         id: "s1".to_owned(),
         kind: fleet_proto::v1::CatalogKind::Skill as i32,
@@ -552,24 +618,57 @@ fn entries(count: usize, body_len: usize) -> Vec<fleet_core::catalog::CatalogEnt
         .collect()
 }
 
-async fn freeze_into(pool: &PgPool, items: &[fleet_core::catalog::CatalogEntry]) {
-    let set = fleet_core::catalog::resolve(
-        fleet_core::catalog::RunnerKind::Claude,
-        &fleet_core::Selection::default(),
-        items,
-    )
-    .unwrap();
-    let snapshot = fleet_server::jobs::Snapshot::freeze(&set).unwrap();
+async fn freeze_into(pool: &PgPool, entries: &[fleet_core::catalog::CatalogEntry]) {
+    let items: Vec<_> = entries.iter().map(|e| e.item().clone()).collect();
+    let (catalog, notes, hash) = stored_columns(&items);
     sqlx::query(
         "UPDATE jobs SET snapshot_catalog = $1::jsonb, snapshot_notes = $2::jsonb, \
          snapshot_hash = $3",
     )
-    .bind(snapshot.catalog_json())
-    .bind(snapshot.notes_json())
-    .bind(snapshot.hash().as_slice())
+    .bind(catalog)
+    .bind(notes)
+    .bind(hash)
     .execute(pool)
     .await
     .unwrap();
+}
+
+fn stored_columns(items: &[fleet_core::catalog::CatalogItem]) -> (String, String, Vec<u8>) {
+    use sha2::{Digest, Sha256};
+    let len = |n: usize| u64::try_from(n).unwrap().to_be_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(b"fleet-job-snapshot-v1");
+    hasher.update(len(items.len()));
+    for item in items {
+        for field in [
+            item.kind().as_str(),
+            item.id().as_str(),
+            item.name(),
+            item.body(),
+        ] {
+            hasher.update(len(field.len()));
+            hasher.update(field.as_bytes());
+        }
+    }
+    hasher.update(len(0));
+    let catalog = serde_json::Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id().as_str(),
+                    "kind": item.kind().as_str(),
+                    "name": item.name(),
+                    "content": item.body(),
+                })
+            })
+            .collect(),
+    );
+    (
+        catalog.to_string(),
+        "[]".to_owned(),
+        hasher.finalize().to_vec(),
+    )
 }
 
 async fn raw_snapshot(pool: &PgPool, count: usize, body_len: usize) {
@@ -736,6 +835,7 @@ async fn tools_job(store: &Store, submitter: i64) -> String {
         profiles: vec!["alpha".to_owned()],
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     };
     store
         .submit_batch_for(Some(submitter), &request)

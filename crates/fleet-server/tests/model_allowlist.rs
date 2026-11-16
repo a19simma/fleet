@@ -87,6 +87,7 @@ fn submit(key: &str, profile: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: profile.to_owned(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -100,6 +101,7 @@ fn batch(key: &str, profiles: &[&str]) -> SubmitBatchRequest {
         profiles: profiles.iter().map(|p| (*p).to_owned()).collect(),
         agent: String::new(),
         environment: String::new(),
+        with_box_layer: false,
     }
 }
 

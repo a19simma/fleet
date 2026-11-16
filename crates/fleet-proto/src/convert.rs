@@ -576,6 +576,154 @@ pub fn model_allowlist_to_wire(allowlist: &ModelAllowlist) -> Vec<String> {
     allowlist.entries().to_vec()
 }
 
+/// Why a wire layer pin could not become a [`PinnedLayer`] or [`LayerPins`]. No variant keeps the
+/// input, so an error message never echoes client text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LayerPinConvertError {
+    /// The pinned version is 0.
+    InvalidVersion,
+    /// The pinned hash is not 64 lowercase hex characters.
+    InvalidHash,
+    /// The pins turn the Platform layer off and also pin a Platform version.
+    PlatformOffWithPin,
+}
+
+impl fmt::Display for LayerPinConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidVersion => "layer pin version must be positive",
+            Self::InvalidHash => "layer pin hash must be 64 lowercase hex characters",
+            Self::PlatformOffWithPin => "layer pins turn the platform layer off and pin it",
+        })
+    }
+}
+
+impl std::error::Error for LayerPinConvertError {}
+
+/// One pinned layer version: a positive version and its 64 lowercase hex SHA-256 hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedLayer {
+    version: u32,
+    hash: String,
+}
+
+impl PinnedLayer {
+    /// Checks a version and hash.
+    ///
+    /// # Errors
+    ///
+    /// [`LayerPinConvertError::InvalidVersion`] for version 0 and
+    /// [`LayerPinConvertError::InvalidHash`] for a hash that is not 64 lowercase hex characters.
+    pub fn new(version: u32, hash: &str) -> Result<Self, LayerPinConvertError> {
+        if version == 0 {
+            return Err(LayerPinConvertError::InvalidVersion);
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(LayerPinConvertError::InvalidHash);
+        }
+        Ok(Self {
+            version,
+            hash: hash.to_owned(),
+        })
+    }
+
+    /// The pinned version.
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The pinned hash as 64 lowercase hex characters.
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// Whether `hash` is the pinned hash.
+    pub fn matches(&self, hash: &fleet_core::layer::LayerHash) -> bool {
+        hash.to_string() == self.hash
+    }
+}
+
+/// The checked layer pins of one Job: the wire `JobLayerPins`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayerPins {
+    platform: Option<PinnedLayer>,
+    platform_off: bool,
+    box_layer: Option<PinnedLayer>,
+}
+
+impl LayerPins {
+    /// Builds pins. A Platform pin and `platform_off` exclude each other.
+    ///
+    /// # Errors
+    ///
+    /// [`LayerPinConvertError::PlatformOffWithPin`] when `platform_off` is set with a Platform pin.
+    pub fn new(
+        platform: Option<PinnedLayer>,
+        platform_off: bool,
+        box_layer: Option<PinnedLayer>,
+    ) -> Result<Self, LayerPinConvertError> {
+        if platform_off && platform.is_some() {
+            return Err(LayerPinConvertError::PlatformOffWithPin);
+        }
+        Ok(Self {
+            platform,
+            platform_off,
+            box_layer,
+        })
+    }
+
+    /// The pinned Platform layer, if any.
+    pub const fn platform(&self) -> Option<&PinnedLayer> {
+        self.platform.as_ref()
+    }
+
+    /// Whether the Profile turned the Platform layer off.
+    pub const fn platform_off(&self) -> bool {
+        self.platform_off
+    }
+
+    /// The pinned Box layer, if any.
+    pub const fn box_layer(&self) -> Option<&PinnedLayer> {
+        self.box_layer.as_ref()
+    }
+}
+
+fn pin_from_wire(wire: Option<&v1::LayerPin>) -> Result<Option<PinnedLayer>, LayerPinConvertError> {
+    wire.map(|p| PinnedLayer::new(p.version, &p.hash))
+        .transpose()
+}
+
+fn pin_to_wire(pin: &PinnedLayer) -> v1::LayerPin {
+    v1::LayerPin {
+        version: pin.version,
+        hash: pin.hash.clone(),
+    }
+}
+
+/// Reads the layer pins of a wire Job.
+///
+/// # Errors
+///
+/// Returns a [`LayerPinConvertError`] for a zero version, a malformed hash, or a Platform pin
+/// beside `platform_off`.
+pub fn layer_pins_from_wire(wire: &v1::JobLayerPins) -> Result<LayerPins, LayerPinConvertError> {
+    LayerPins::new(
+        pin_from_wire(wire.platform.as_ref())?,
+        wire.platform_off,
+        pin_from_wire(wire.box_layer.as_ref())?,
+    )
+}
+
+/// Writes layer pins as the wire `JobLayerPins`.
+pub fn layer_pins_to_wire(pins: &LayerPins) -> v1::JobLayerPins {
+    v1::JobLayerPins {
+        platform: pins.platform().map(pin_to_wire),
+        platform_off: pins.platform_off,
+        box_layer: pins.box_layer().map(pin_to_wire),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fleet_core::Identity;

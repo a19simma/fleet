@@ -90,6 +90,13 @@ impl FleetWorker for Stub {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn get_job_layers(
+        &self,
+        _: Request<fleet_proto::v1::GetJobLayersRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+        Ok(Response::new(fleet_proto::v1::GetJobLayersReply::default()))
+    }
+
     async fn get_job_transcript(
         &self,
         _: Request<GetJobTranscriptRequest>,
@@ -731,6 +738,12 @@ async fn a_second_fetch_replaces_the_first_and_forget_is_idempotent() -> TestRes
 struct Silent;
 
 impl Reporter for Silent {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         _: ReportJobRequest,
@@ -870,6 +883,12 @@ struct Scripted {
 }
 
 impl Reporter for Scripted {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         request: ReportJobRequest,
@@ -1077,7 +1096,11 @@ async fn run_loads_the_profile_before_it_fetches_credentials() -> TestResult {
     let mut lane = lane(Ok(good()), Renew::Quiet, None).await?;
     let (_trigger, shutdown) = Shutdown::channel();
     let job = Job {
-        profile: Some(ProfileRef::default()),
+        profile: Some(ProfileRef {
+            name: "p".to_owned(),
+            version: 1,
+            hash: "a".repeat(64),
+        }),
         ..repo_job()
     };
     let result = bounded(Box::pin(lane.runner.run(job, shutdown))).await?;

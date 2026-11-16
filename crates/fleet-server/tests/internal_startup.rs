@@ -1,5 +1,5 @@
 //! fleet-server refuses to start when the internal listener is on without a client allowlist
-//! (ADR-0073), through the real binary and its configuration path. No test needs Postgres: the
+//! (ADR-0082), through the real binary and its configuration path. No test needs Postgres: the
 //! database URL points at a closed port, and the positive control fails only there.
 
 #![expect(

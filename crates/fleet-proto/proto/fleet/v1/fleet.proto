@@ -22,6 +22,7 @@ service FleetJobs {
   rpc GetStats(GetStatsRequest) returns (GetStatsReply);
   rpc GetJobTiming(GetJobTimingRequest) returns (GetJobTimingReply);
   rpc StreamShellLog(StreamShellLogRequest) returns (stream StreamShellLogChunk);
+  rpc GetJobPins(GetJobPinsRequest) returns (GetJobPinsReply);
 }
 
 service FleetProfiles {
@@ -30,18 +31,7 @@ service FleetProfiles {
   rpc ListProfiles(ListProfilesRequest) returns (ListProfilesReply);
   rpc ShareProfile(ShareProfileRequest) returns (Profile);
   rpc UnshareProfile(UnshareProfileRequest) returns (Profile);
-}
-
-// Read side of the global catalog (ADR-0053). Passes the client scope, then the handler admits only an admin user and lists every item, admin-disabled ones included.
-service FleetCatalog {
-  rpc ListCatalog(ListCatalogRequest) returns (ListCatalogReply);
-}
-
-// Write side of the global catalog (ADR-0053). Admin scope only: no bearer token scope
-// reaches this service until an admin scope exists, so every call is denied.
-service FleetCatalogAdmin {
-  rpc UpsertCatalogItem(UpsertCatalogItemRequest) returns (CatalogItem);
-  rpc SetCatalogItemEnabled(SetCatalogItemEnabledRequest) returns (CatalogItem);
+  rpc ListInlineContent(ListInlineContentRequest) returns (ListInlineContentReply);
 }
 
 // Per-user capability grants (ADR-0054). Admin scope only: no bearer token scope reaches this
@@ -212,6 +202,84 @@ message CreateDeviceCodeReply {
   uint32 expires_in_minutes = 2;
 }
 
+// Instruction layers (ADR-0080, ADR-0081). Client scope, per-user API token only. Every
+// signed-in User reads the Platform layer; only an admin sets it. A Box layer is read and set
+// only by the User holding an active per-Box token for that Box name; any other caller gets
+// NOT_FOUND. A set stores a new version only when the hash (or Box layer mode) changes.
+service FleetLayers {
+  rpc GetPlatformLayer(GetPlatformLayerRequest) returns (PlatformLayer);
+  rpc ListPlatformLayerVersions(ListPlatformLayerVersionsRequest) returns (ListPlatformLayerVersionsReply);
+  rpc SetPlatformLayer(SetPlatformLayerRequest) returns (SetPlatformLayerReply);
+  rpc GetBoxLayer(GetBoxLayerRequest) returns (BoxLayer);
+  rpc SetBoxLayer(SetBoxLayerRequest) returns (SetBoxLayerReply);
+}
+
+message PlatformLayer {
+  int32 version = 1;
+  string text = 2;
+  // Lowercase hex sha256 of text.
+  string hash = 3;
+}
+
+// Absent version means the newest. NOT_FOUND when no such version exists.
+message GetPlatformLayerRequest {
+  optional int32 version = 1;
+}
+
+message ListPlatformLayerVersionsRequest {}
+
+message PlatformLayerVersionInfo {
+  int32 version = 1;
+  string hash = 2;
+  string created_at = 3;
+}
+
+// Newest first, at most MAX_LAYER_VERSIONS_LISTED entries.
+message ListPlatformLayerVersionsReply {
+  repeated PlatformLayerVersionInfo versions = 1;
+}
+
+// text is at most MAX_LAYER_TEXT_BYTES bytes.
+message SetPlatformLayerRequest {
+  string text = 1;
+}
+
+message SetPlatformLayerReply {
+  PlatformLayer layer = 1;
+  // False when the text matched the newest version and nothing was stored.
+  bool created = 2;
+}
+
+enum BoxLayerMode {
+  BOX_LAYER_MODE_UNSPECIFIED = 0;
+  BOX_LAYER_MODE_APPEND = 1;
+  BOX_LAYER_MODE_REPLACE = 2;
+}
+
+message BoxLayer {
+  int32 version = 1;
+  BoxLayerMode mode = 2;
+  string text = 3;
+  string hash = 4;
+}
+
+// Absent version means the newest.
+message GetBoxLayerRequest {
+  string box = 1;
+  optional int32 version = 2;
+}
+
+message SetBoxLayerRequest {
+  string box = 1;
+  BoxLayerMode mode = 2;
+  string text = 3;
+}
+
+message SetBoxLayerReply {
+  BoxLayer layer = 1;
+  bool created = 2;
+}
+
 // Per-Box tokens (ADR-0069). Client scope, per-user API token only: the static client token is
 // refused. Every RPC is owner scoped. A token binds to one Box name and the issuing user.
 service FleetBoxTokens {
@@ -326,6 +394,7 @@ service FleetWorker {
   rpc ClaimJob(ClaimJobRequest) returns (ClaimJobReply);
   rpc ReportJob(ReportJobRequest) returns (ReportJobReply);
   rpc GetProfileBlob(GetProfileBlobRequest) returns (GetProfileBlobReply);
+  rpc GetJobLayers(GetJobLayersRequest) returns (GetJobLayersReply);
   rpc GetJobTranscript(GetJobTranscriptRequest) returns (GetJobTranscriptReply);
   rpc GetJobCredentials(GetJobCredentialsRequest) returns (GetJobCredentialsReply);
   rpc GetJobEnvironment(GetJobEnvironmentRequest) returns (GetJobEnvironmentReply);
@@ -647,6 +716,18 @@ message Job {
   // Set by the server alone: whether the job pins an Environment version. The server ignores it
   // on input.
   bool has_environment = 35;
+  // Set by the server alone: the layer pins the claim stored on the Job (ADR-0080). Unset when
+  // the server stored none. The server ignores it on input.
+  JobLayerPins layer_pins = 36;
+}
+
+// The layer pins of one Job. `platform` is unset when the Job pins no Platform layer;
+// `platform_off` is true when the Profile turned the Platform layer off, and then `platform` is
+// unset. `box_layer` is unset when the claim pinned no Box layer.
+message JobLayerPins {
+  LayerPin platform = 1;
+  bool platform_off = 2;
+  LayerPin box_layer = 3;
 }
 
 enum CiRetry {
@@ -696,6 +777,30 @@ message ProfileRef {
   string hash = 3;
 }
 
+// The Job owner or an admin reads the pins of a Job (ADR-0080, ADR-0081). Any other caller, an
+// unknown Job and an invalid id get NOT_FOUND with one fixed message.
+message GetJobPinsRequest {
+  string job_id = 1;
+}
+
+// One pinned layer version and its lowercase hex SHA-256 hash.
+message LayerPin {
+  uint32 version = 1;
+  string hash = 2;
+}
+
+// The pins stored on a Job. `platform` is unset when the Job pins no Platform layer;
+// `platform_off` is true when the Profile turned the Platform layer off. `box_layer` is unset
+// when the claim pinned no Box layer. `box_layer_mismatch` is true when the Box layer pin did not
+// match at claim.
+message GetJobPinsReply {
+  ProfileRef profile = 1;
+  LayerPin platform = 2;
+  bool platform_off = 3;
+  LayerPin box_layer = 4;
+  bool box_layer_mismatch = 5;
+}
+
 message GetProfileBlobRequest {
   string job_id = 1;
   uint32 attempt = 2;
@@ -711,6 +816,19 @@ message GetProfileBlobReply {
   repeated CatalogItem catalog = 3;
 }
 
+message GetJobLayersRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+}
+
+// The layer versions pinned on the leased Job (ADR-0080, ADR-0081). A layer is unset when the
+// Job pins none, as for a Job with the Platform layer off. Each hash equals the Job pin.
+message GetJobLayersReply {
+  PlatformLayer platform = 1;
+  BoxLayer box_layer = 2;
+}
+
 message SubmitJobRequest {
   string idempotency_key = 1;
   string prompt = 2;
@@ -722,6 +840,9 @@ message SubmitJobRequest {
   // Environment name (ADR-0067). Empty means the default behaviour, "-" means none, any other
   // value must pass the Environment name rule.
   string environment = 8;
+  // Turns the Platform layer off for this Job (ADR-0080). False keeps the Profile's choice: it
+  // never turns on a layer the Profile turned off.
+  bool platform_off = 9;
 }
 
 message SubmitJudgeRequest {
@@ -741,6 +862,9 @@ message SubmitBatchRequest {
   // Environment name (ADR-0067), pinned once for every child. Empty means the default
   // behaviour, "-" means none.
   string environment = 8;
+  // Applies the Box layer to every Job of the Batch (ADR-0080). Each Job pins its own Box layer
+  // at claim and records a mismatch when it differs from the first claim in the Batch.
+  bool with_box_layer = 9;
 }
 
 message SubmitBatchReply {
@@ -1183,9 +1307,9 @@ message GetProfileRequest {
 }
 
 // A profile version. GetProfile fills owner, visibility, selection and authored_prompt for
-// the returned version: owner is the owner's display name, never the user id, selection holds
-// at most MAX_SELECTION switched-off entries and authored_prompt is empty when the version sets
-// none. CreateProfile leaves the four fields unset.
+// the returned version: owner is the owner's users.username, never the user id, selection
+// holds at most MAX_SELECTION switched-off entries and authored_prompt is empty when the version
+// sets none. CreateProfile leaves the four fields unset.
 message ProfileVersion {
   string name = 1;
   uint32 version = 2;
@@ -1203,7 +1327,7 @@ message ListProfilesRequest {
   optional string after_name = 2;
 }
 
-// owner is the owner's display name, never the user id. The reader sees a profile only when
+// owner is the owner's users.username, never the user id. The reader sees a profile only when
 // it is the reader's own or shared.
 message ProfileSummary {
   string name = 1;
@@ -1215,6 +1339,62 @@ message ProfileSummary {
 
 message ListProfilesReply {
   repeated ProfileSummary profiles = 1;
+}
+
+// Admin review of inline content (ADR-0078). limit counts Profiles per page: 0 means the
+// server default and a larger value is cut to the server cap. page_token is empty for the
+// first page and otherwise the next_page_token of the previous reply. Bodies come back only
+// when include_bodies is set.
+message ListInlineContentRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+  bool include_bodies = 3;
+}
+
+enum InlineContentKind {
+  INLINE_CONTENT_KIND_UNSPECIFIED = 0;
+  INLINE_CONTENT_KIND_SKILL = 1;
+  INLINE_CONTENT_KIND_CONTEXT = 2;
+  INLINE_CONTENT_KIND_SUBAGENT = 3;
+  INLINE_CONTENT_KIND_TOOL = 4;
+}
+
+// size is the body length in bytes. body is set only when the request asked for bodies and
+// the reply had room for them.
+message InlineContentFile {
+  string path = 1;
+  uint64 size = 2;
+  optional string body = 3;
+}
+
+// name is the skill name, context file path, subagent name or tool name. A tool has no
+// files and carries its pinned version.
+message InlineContentItem {
+  InlineContentKind kind = 1;
+  string name = 2;
+  repeated InlineContentFile files = 3;
+  string version = 4;
+}
+
+// One latest Profile version with inline content. owner is the owner's users.username.
+// bodies_withheld is set when bodies were asked for and this Profile's bodies alone exceed
+// the per-reply body cap.
+message InlineProfileContent {
+  string owner = 1;
+  string profile = 2;
+  uint32 version = 3;
+  string hash = 4;
+  repeated InlineContentItem items = 5;
+  bool bodies_withheld = 6;
+  // Set when the server set owner, profile, version and hash but could not decode the
+  // stored content; items is then empty.
+  bool unreadable = 7;
+}
+
+// An empty next_page_token means the listing is complete.
+message ListInlineContentReply {
+  repeated InlineProfileContent profiles = 1;
+  string next_page_token = 2;
 }
 
 // Who besides the owner may see a Profile (ADR-0052). A new Profile is PRIVATE.
@@ -1276,37 +1456,6 @@ message CatalogItem {
   string content = 4;
   bytes digest = 5;
   bool admin_enabled = 6;
-}
-
-// kind filters by CatalogKind: UNSPECIFIED lists every kind, any value outside 0 to 4 is
-// refused. page_size 0 means DEFAULT_CATALOG_PAGE and larger values are cut to
-// MAX_CATALOG_PAGE. after_id is an exclusive cursor: empty starts at the first item, else it is
-// at most MAX_CATALOG_CURSOR_BYTES bytes of [a-z0-9_-]. A non-admin caller gets PERMISSION_DENIED.
-message ListCatalogRequest {
-  CatalogKind kind = 1;
-  uint32 page_size = 2;
-  string after_id = 3;
-}
-
-// next_id is the id of the last item returned, else the request after_id. A client keeps it as
-// the next after_id and stops on an empty page.
-message ListCatalogReply {
-  repeated CatalogItem items = 1;
-  string next_id = 2;
-}
-
-// Creates the item, or replaces the content of the item with this id. kind and name of an
-// existing id cannot change. A request never sets admin_enabled.
-message UpsertCatalogItemRequest {
-  string id = 1;
-  CatalogKind kind = 2;
-  string name = 3;
-  string content = 4;
-}
-
-message SetCatalogItemEnabledRequest {
-  string id = 1;
-  bool enabled = 2;
 }
 
 message GetStatsReply {

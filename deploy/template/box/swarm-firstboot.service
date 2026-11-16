@@ -1,5 +1,5 @@
 [Unit]
-Description=Join the tailnet and refresh dotfiles on first boot of a swarm box
+Description=Refresh dotfiles on first boot of a swarm box
 After=network-online.target cloud-init.service
 Wants=network-online.target
 

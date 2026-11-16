@@ -25,7 +25,7 @@ ADR-0062 section 3 says the job page stays server-rendered with no new JS. That 
 The sidebar has three groups:
 
 - **Run**: Jobs, Boxes, Work, Pitfalls.
-- **Setup**: Profiles, Environments, Repositories, Remotes, Credentials, and Catalog for admins.
+- **Setup**: Profiles, Environments, Repositories, Remotes, Credentials and Platform layer. The admin-only Catalog entry left with the Catalog (ADR-0078).
 - **Access**: Tokens.
 
 Account and Sign out sit in the sidebar footer.

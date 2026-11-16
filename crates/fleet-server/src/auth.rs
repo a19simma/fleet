@@ -4,17 +4,18 @@
 //! [`BearerAuth::resolve`] and the session arm all read it. The box token and a per-Box `fbx_`
 //! token (a [`BoxCaller`], ADR-0069) reach `FleetIngest` and `FleetWorker` only. The client scope
 //! covers `FleetQuery`, `FleetJobs`, `FleetJudge`, `FleetProfiles`, `FleetBatches`,
-//! `FleetCredentials`, `FleetRepos`, `FleetCatalog`, `FleetWork`, `FleetRetro`, `FleetEdit`,
-//! `FleetEnvironments`, `FleetHosts`, `FleetBoxTokens`, `FleetBoxes` and `FleetAccount`. Any other
-//! path is denied.
+//! `FleetCredentials`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`,
+//! `FleetHosts`, `FleetBoxTokens`, `FleetBoxes`, `FleetAccount` and `FleetLayers`. Any other path
+//! is denied.
 //!
 //! Some client-scope paths need a person: `DecideEdit` (ADR-0066), `ImportWork`,
-//! `FleetEnvironments` (ADR-0067), `FleetBoxTokens` and `FleetAccount`. The static client token
+//! `FleetEnvironments` (ADR-0067), `GetJobPins` (ADR-0079), `FleetBoxTokens`, `FleetLayers`
+//! (ADR-0081) and `FleetAccount`. The static client token
 //! acts as the `bootstrap` user and names no person, so it gets a fixed refusal there. The
 //! session-only paths, `FleetSession`, `CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken` and
 //! `DeletePasskey`, refuse every bearer token with [`SESSION_REQUIRED`].
 //!
-//! The admin RPCs in [`ADMIN_RPCS`] and [`HOST_ADMIN_RPCS`] pass only for a caller whose
+//! The admin RPCs in [`ADMIN_RPCS`], [`HOST_ADMIN_RPCS`] and [`LAYER_ADMIN_RPCS`] pass only for a caller whose
 //! `users.is_admin` is set, read on every request with no cache, so a demotion bites on the next
 //! call. Everyone else, and any admin-service path outside the list, gets [`ADMIN_REQUIRED`]. A
 //! bad or revoked token is `UNAUTHENTICATED` before the path is looked at.
@@ -26,7 +27,7 @@
 //! built with [`BearerAuth::with_session_arm`]. See [`session`].
 //!
 //! The internal listener checks the caller's workload identity in [`client_identity`] before
-//! this layer runs (ADR-0073).
+//! this layer runs (ADR-0082).
 
 pub mod client_identity;
 pub mod client_verifier;
@@ -61,7 +62,10 @@ const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
 const SESSION: &str = "/fleet.v1.FleetSession/";
 const ACCOUNT: &str = "/fleet.v1.FleetAccount/";
-const CATALOG_ADMIN: &str = "/fleet.v1.FleetCatalogAdmin/";
+const LAYERS: &str = fleet_proto::LAYERS_PATH;
+
+/// The Job pins read, which needs a signed-in user: the shared client token names no owner.
+pub const JOB_PINS: &str = "/fleet.v1.FleetJobs/GetJobPins";
 
 const CLIENT_SERVICES: [&str; 16] = [
     "/fleet.v1.FleetQuery/",
@@ -71,7 +75,6 @@ const CLIENT_SERVICES: [&str; 16] = [
     "/fleet.v1.FleetBatches/",
     "/fleet.v1.FleetCredentials/",
     "/fleet.v1.FleetRepos/",
-    "/fleet.v1.FleetCatalog/",
     "/fleet.v1.FleetWork/",
     "/fleet.v1.FleetRetro/",
     "/fleet.v1.FleetEdit/",
@@ -80,6 +83,7 @@ const CLIENT_SERVICES: [&str; 16] = [
     BOX_TOKENS,
     "/fleet.v1.FleetBoxes/",
     ACCOUNT,
+    LAYERS,
 ];
 
 /// The one account RPC that enrols a new passkey: session only.
@@ -127,10 +131,8 @@ pub const OUT_OF_SCOPE: &str = "bearer token not valid for this service";
 /// The fixed `UNAUTHENTICATED` reason for a missing, unknown or revoked bearer token.
 pub const BEARER_INVALID: &str = "missing or invalid bearer token";
 
-/// The five admin RPC paths. An admin-service path outside this list is denied to everyone.
-pub const ADMIN_RPCS: [&str; 5] = [
-    "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
-    "/fleet.v1.FleetCatalogAdmin/SetCatalogItemEnabled",
+/// The three admin RPC paths. An admin-service path outside this list is denied to everyone.
+pub const ADMIN_RPCS: [&str; 3] = [
     "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
     "/fleet.v1.FleetCapabilityAdmin/RevokeCapability",
     "/fleet.v1.FleetCapabilityAdmin/ListCapabilities",
@@ -143,6 +145,10 @@ pub const HOST_ADMIN_RPCS: [&str; 4] = [
     "/fleet.v1.FleetHosts/RevokeHostPrivate",
     "/fleet.v1.FleetHosts/ListHostRequests",
 ];
+
+/// The one `FleetLayers` RPC that needs an admin (ADR-0081). The other layer RPCs need a
+/// per-user API token.
+pub const LAYER_ADMIN_RPCS: [&str; 1] = [fleet_proto::SET_PLATFORM_LAYER_PATH];
 
 /// The credential a gRPC path needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,11 +181,12 @@ impl Requirement {
 fn requirement(path: &str) -> Requirement {
     if path.starts_with(INGEST) || path.starts_with(WORKER) {
         Requirement::Box
-    } else if ADMIN_RPCS.contains(&path) || HOST_ADMIN_RPCS.contains(&path) {
-        Requirement::Admin
-    } else if path.starts_with(CATALOG_ADMIN)
-        || path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH)
+    } else if ADMIN_RPCS.contains(&path)
+        || HOST_ADMIN_RPCS.contains(&path)
+        || LAYER_ADMIN_RPCS.contains(&path)
     {
+        Requirement::Admin
+    } else if path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH) {
         Requirement::AdminUnknown
     } else if path.starts_with(SESSION) || SESSION_ONLY_RPCS.contains(&path) {
         Requirement::Session
@@ -187,10 +194,14 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(USER_TOKEN_REQUIRED)
     } else if path == IMPORT_WORK {
         Requirement::Person(IMPORT_USER_TOKEN_REQUIRED)
+    } else if path == JOB_PINS {
+        Requirement::Person(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN)
     } else if path.starts_with(ENVIRONMENTS) {
         Requirement::Person(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
     } else if path.starts_with(BOX_TOKENS) {
         Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(LAYERS) {
+        Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
     } else if path.starts_with(ACCOUNT) {
         Requirement::Person(ACCOUNT_NEEDS_USER)
     } else if CLIENT_SERVICES

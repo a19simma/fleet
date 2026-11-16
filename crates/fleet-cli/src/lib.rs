@@ -8,11 +8,16 @@ pub mod credential;
 pub mod edit;
 pub mod env;
 pub mod host;
+pub mod inline_review;
+pub mod layer;
 pub mod list;
 pub mod logs;
 pub mod patch;
 mod pretty;
 pub mod profile;
+pub mod profile_apply;
+pub mod profile_store;
+pub mod profile_sync;
 pub mod repo;
 pub mod retro;
 pub mod stats;
@@ -23,6 +28,7 @@ pub mod work;
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -35,6 +41,7 @@ use fleet_proto::v1::fleet_edit_client::FleetEditClient;
 use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
 use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
+use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::fleet_query_client::FleetQueryClient;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -87,6 +94,10 @@ pub struct Cli {
 /// Agent names `--agent` accepts.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "kimi"];
 
+/// The line `fleet submit --no-platform-layer` prints to stderr once the server accepted the Job.
+pub const PLATFORM_OFF_WARNING: &str = "fleet: warning: the Platform layer is off for this Job. \
+It runs without the shared Platform instructions, and the Job records platform=off.";
+
 /// A subcommand.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -120,6 +131,9 @@ pub enum Command {
         /// Attach no environment, even when a default binding exists.
         #[arg(long)]
         no_env: bool,
+        /// Run the job without the Platform layer. Discouraged: prints a warning.
+        #[arg(long)]
+        no_platform_layer: bool,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -196,12 +210,6 @@ pub enum Command {
         #[command(subcommand)]
         action: BatchAction,
     },
-    /// List the global catalog and, as an admin, add and switch items.
-    Catalog {
-        /// The catalog action.
-        #[command(subcommand)]
-        action: catalog::CatalogAction,
-    },
     /// Manage the capabilities of users.
     #[command(name = "user")]
     UserCap {
@@ -214,6 +222,18 @@ pub enum Command {
         /// The profile action.
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Admin review commands.
+    Admin {
+        /// The admin action.
+        #[command(subcommand)]
+        action: inline_review::AdminAction,
+    },
+    /// Show and pull the Platform layer and your Box layers.
+    Layer {
+        /// The layer action.
+        #[command(subcommand)]
+        action: layer::LayerAction,
     },
     /// Store, list, delete and verify credentials. Secrets are read from stdin.
     Credential {
@@ -292,6 +312,9 @@ pub enum BatchAction {
             help = "Agent that runs every job [default: claude]"
         )]
         agent: Option<String>,
+        /// Apply each claiming Box's Box layer to the jobs. Off by default.
+        #[arg(long)]
+        with_box_layer: bool,
     },
 }
 
@@ -309,7 +332,7 @@ pub enum ProfileAction {
     },
     /// List every profile with its latest version, hash, owner and visibility.
     List,
-    /// Show a profile: owner, visibility, selection, authored prompt, content, version and hash.
+    /// Show a profile: owner, visibility, authored prompt, content, version and hash.
     Show {
         /// Profile name, or `name@version` for a pinned version.
         target: String,
@@ -324,21 +347,6 @@ pub enum ProfileAction {
         /// Profile name.
         name: String,
     },
-    /// Switch one catalog item on or off in a profile. Saves a new version, or keeps the
-    /// current one when nothing changes. The server refuses an id it does not know.
-    Item {
-        /// Profile name.
-        profile: String,
-        /// Item kind: skill, subagent, tool or context. Checked for spelling only; the server
-        /// matches the id alone, so the same id under another kind is also switched off.
-        #[arg(value_parser = ["skill", "subagent", "tool", "context"])]
-        kind: String,
-        /// Catalog item id: 1 to 64 characters of lowercase letters, digits, `_` and `-`.
-        id: String,
-        /// `off` stores the item as switched off; `on` removes it from the stored selection.
-        #[arg(value_parser = ["on", "off"])]
-        state: String,
-    },
     /// Set the authored prompt of a profile from a file or stdin. Saves a new version, or
     /// keeps the current one when nothing changes. Empty input clears the prompt.
     Prompt {
@@ -348,6 +356,101 @@ pub enum ProfileAction {
         /// `MAX_PROMPT_TEXT_BYTES` bytes, no control characters but newline and tab.
         #[arg(long)]
         file: String,
+    },
+    /// Capture a Claude Code config directory into a new local profile. Prints dropped items.
+    Capture {
+        /// Local profile name: 1 to 64 of letters, digits, `.`, `_` and `-`.
+        name: String,
+        /// Target directory; `~/.claude` when absent. A relative path is resolved once.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print dropped items and the hash without storing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List local profiles with `*` on the one active on the target.
+    Local {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff two local profiles, one against the live target, or the active one against it.
+    Diff {
+        /// Left local profile; the active one when absent.
+        a: Option<String>,
+        /// Right local profile; the live target when absent.
+        b: Option<String>,
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Remove a local profile. The active one and a baseline need `--force`.
+    Rm {
+        /// Local profile name.
+        name: String,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Remove even the active profile or a baseline.
+        #[arg(long)]
+        force: bool,
+        /// Print what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Upload a local profile, or every one but baselines and pulls, with the canonical JSON
+    /// stored. Re-runs the secret check first; a refusal of a named profile sends nothing.
+    Push(profile_sync::PushArgs),
+    /// Download a server profile version, the latest of every readable one, or the version a
+    /// Batch Job pins, verify its bytes, hash and contents, and store it under a local name.
+    /// Does not apply it or any layer; a refusal stores nothing.
+    Pull(profile_sync::PullArgs),
+    /// Apply a local profile to the target. Refuses on drift unless told to capture or
+    /// discard it; a profile from another origin or with allow rules needs `--trust`.
+    Use(profile::local::UseArgs),
+    /// Print the active local profile, its hash, origin, provenance and drifted paths.
+    Current {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Apply the baseline captured before the first `use` on the target.
+    Restore(profile::local::RestoreArgs),
+    /// Finish or roll back an interrupted switch on the target.
+    Recover {
+        /// Target directory; `~/.claude` when absent.
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Print what recovery would do and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete store objects no local profile, active pointer or switch journal refers to.
+    Gc {
+        /// Store root; beats `FLEET_PROFILE_STORE`.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// List the objects gc would delete and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -391,6 +494,12 @@ pub enum CliError {
     Credential(CredentialNotice),
     /// A command was refused with fixed text that is not a credential notice.
     Refused(&'static str),
+    /// A local conflict with fixed text: a held store lock, an existing name, the active ref
+    /// or a Baseline.
+    Conflict(&'static str),
+    /// Refused content with fixed text: a secret, a cap, a symlink, a hostile path or a failed
+    /// verification.
+    Content(&'static str),
     /// `edit apply` refused or failed. The message is fixed text and scrubbed git output.
     Apply(String),
     /// The server issued a per-Box token and writing it to the output failed. The token is lost,
@@ -414,11 +523,13 @@ impl CliError {
     }
 
     /// Process exit code: 2 for usage and configuration errors, 3 for a job with no timing
-    /// report, 1 for everything else.
+    /// report, 4 for a local conflict, 5 for refused content, 1 for everything else.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(_) | Self::Usage(_) => 2,
             Self::NoTimingReport => 3,
+            Self::Conflict(_) => 4,
+            Self::Content(_) => 5,
             Self::Connect(_)
             | Self::Rpc(_)
             | Self::Io(_)
@@ -618,7 +729,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Config(e) => write!(f, "{e}"),
             Self::Usage(m) | Self::Apply(m) => write!(f, "{m}"),
-            Self::Refused(m) => f.write_str(m),
+            Self::Refused(m) | Self::Conflict(m) | Self::Content(m) => f.write_str(m),
             Self::Connect(m) => write!(f, "cannot connect: {m}"),
             Self::Rpc(s) => write!(
                 f,
@@ -674,6 +785,8 @@ struct Session {
     retro: retro::RetroClient,
     edit: edit::EditClient,
     environments: env::EnvironmentsClient,
+    layers: layer::LayersClient,
+    inline: inline_review::InlineClient,
     scrub: Scrub,
 }
 
@@ -860,6 +973,10 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(MAX_DECODE_BYTES),
         edit: FleetEditClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
+        layers: FleetLayersClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
+        inline: FleetProfilesClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(fleet_proto::MAX_INLINE_REPLY_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })
@@ -927,6 +1044,7 @@ async fn run_batch(
             profiles,
             idempotency_key,
             agent,
+            with_box_layer,
         } => {
             let request = batch::prepare(
                 batch::Submit {
@@ -936,6 +1054,7 @@ async fn run_batch(
                     profiles,
                     idempotency_key,
                     agent: agent.unwrap_or_default(),
+                    with_box_layer,
                 },
                 stdin,
             )?;
@@ -1143,14 +1262,167 @@ async fn run_family(
     retro::execute(call, &mut session.retro, &session.scrub, out).await
 }
 
+async fn run_push(
+    args: &profile_sync::PushArgs,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let plan = profile_sync::prepare(args, local)?;
+    if args.dry_run {
+        return profile_sync::print_dry_run(&plan, out);
+    }
+    let session = session(env, timeouts).await?;
+    let mut client = session.profiles;
+    profile_sync::push(&mut client, &session.scrub, plan, out).await
+}
+
+async fn run_pull(
+    args: &profile_sync::PullArgs,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let server = env
+        .as_ref()
+        .map(|r| r.config.server.clone())
+        .unwrap_or_default();
+    if args.all {
+        let store = profile_sync::all::prepare(args, local)?;
+        let session = session(env, timeouts).await?;
+        return profile_sync::all::pull_all(session.profiles, &server, &store, args.dry_run, out)
+            .await;
+    }
+    if args.from_batch.is_some() {
+        let prepared = profile_sync::batch::prepare(args, local)?;
+        let mut session = session(env, timeouts).await?;
+        return profile_sync::batch::pull(
+            session.profiles,
+            &mut session.batches,
+            &mut session.jobs,
+            &server,
+            prepared,
+            args.dry_run,
+            out,
+        )
+        .await;
+    }
+    let prepared = profile_sync::pull::prepare(args, local)?;
+    let session = session(env, timeouts).await?;
+    profile_sync::pull::pull(session.profiles, &server, prepared, args.dry_run, out).await
+}
+
+async fn run_layer(
+    action: layer::LayerAction,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match action {
+        layer::LayerAction::Show(args) => {
+            let request = layer::request(&args.which)?;
+            let mut session = session(env, timeouts).await?;
+            layer::show(&mut session.layers, &session.scrub, &request, out).await
+        }
+        layer::LayerAction::Pull(args) => {
+            let prepared = layer::prepare(&args, local)?;
+            let server = env
+                .as_ref()
+                .map(|r| r.config.server.clone())
+                .unwrap_or_default();
+            let mut session = session(env, timeouts).await?;
+            layer::pull(&mut session.layers, &server, prepared, out).await
+        }
+    }
+}
+
+async fn run_admin(
+    action: inline_review::AdminAction,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let inline_review::AdminAction::Inline(action) = action;
+    inline_review::check(&action)?;
+    let mut session = session(env, timeouts).await?;
+    match action {
+        inline_review::InlineAction::List => {
+            inline_review::list(&mut session.inline, &session.scrub, out).await
+        }
+        inline_review::InlineAction::Show(args) => {
+            inline_review::show(&mut session.inline, &session.scrub, &args, out).await
+        }
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one dispatch arm per profile verb")]
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
+    local: &profile::local::LocalEnv,
     timeouts: bool,
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     match action {
+        ProfileAction::Capture {
+            name,
+            target,
+            store,
+            dry_run,
+        } => {
+            let args = profile::local::CaptureArgs {
+                name,
+                target,
+                store,
+                dry_run,
+            };
+            profile::local::capture(&args, local, out)
+        }
+        ProfileAction::Local {
+            target,
+            store,
+            json,
+        } => profile::local::local(target.as_deref(), store.as_deref(), json, local, out),
+        ProfileAction::Diff {
+            a,
+            b,
+            target,
+            store,
+        } => profile::local::diff(
+            &profile::local::DiffArgs {
+                a,
+                b,
+                target,
+                store,
+            },
+            local,
+            out,
+        ),
+        ProfileAction::Rm {
+            name,
+            store,
+            force,
+            dry_run,
+        } => profile::local::rm(&name, store.as_deref(), force, dry_run, local, out),
+        ProfileAction::Gc { store, dry_run } => {
+            profile::local::gc(store.as_deref(), dry_run, local, out)
+        }
+        ProfileAction::Use(args) => profile::local::use_ref(&args, local, out),
+        ProfileAction::Restore(args) => profile::local::restore(&args, local, out),
+        ProfileAction::Current { target, store } => {
+            profile::local::current(target.as_deref(), store.as_deref(), local, out)
+        }
+        ProfileAction::Recover {
+            target,
+            store,
+            dry_run,
+        } => profile::local::recover(target.as_deref(), store.as_deref(), dry_run, local, out),
+        ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
+        ProfileAction::Pull(args) => run_pull(&args, env, local, timeouts, out).await,
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;
@@ -1177,24 +1449,6 @@ async fn run_profile(
             let session = session(env, timeouts).await?;
             let mut client = session.profiles;
             profile::set_shared(&mut client, &session.scrub, name, false, out).await
-        }
-        ProfileAction::Item {
-            profile: name,
-            kind: _,
-            id,
-            state,
-        } => {
-            let id = profile::item_id(&id)?;
-            let session = session(env, timeouts).await?;
-            let mut client = session.profiles;
-            profile::edit(
-                &mut client,
-                &session.scrub,
-                name,
-                |content| profile::set_item(content, &id, state == "on"),
-                out,
-            )
-            .await
         }
         ProfileAction::Prompt {
             profile: name,
@@ -1317,8 +1571,14 @@ pub async fn run_with_tty(
         insecure,
         command,
     } = cli;
+    let local = profile::local::LocalEnv::from_lookup(&lookup);
     let env = resolve(server, insecure, lookup);
-    Box::pin(dispatch(command, &env, timeouts, color, tty, stdin, out))
+    let flags = Flags {
+        timeouts,
+        color,
+        tty,
+    };
+    Box::pin(dispatch(command, &env, &local, flags, stdin, out))
         .await
         .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
 }
@@ -1335,6 +1595,13 @@ async fn run_logs(
     logs::logs(&session.jobs, &session.scrub, id, follow, view, out).await
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Flags {
+    timeouts: bool,
+    color: bool,
+    tty: bool,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per command; each arm only routes to its module"
@@ -1342,12 +1609,16 @@ async fn run_logs(
 async fn dispatch(
     command: Command,
     env: &Resolution,
-    timeouts: bool,
-    color: bool,
-    tty: bool,
+    local: &profile::local::LocalEnv,
+    flags: Flags,
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let Flags {
+        timeouts,
+        color,
+        tty,
+    } = flags;
     match command {
         Command::List => {
             let mut session = session(env, timeouts).await?;
@@ -1365,6 +1636,7 @@ async fn dispatch(
             agent,
             env: environment,
             no_env,
+            no_platform_layer,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
@@ -1382,9 +1654,13 @@ async fn dispatch(
                     agent: agent.unwrap_or_default(),
                     profile: String::new(),
                     environment,
+                    platform_off: no_platform_layer,
                 })
                 .await?
                 .into_inner();
+            if no_platform_layer {
+                let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
+            }
             writeln!(out, "{}", scrub.ident(&job.job_id))?;
         }
         Command::Jobs { state, limit } => {
@@ -1429,9 +1705,6 @@ async fn dispatch(
         } => {
             run_timing(&job, commands, follow, json, env, timeouts, out).await?;
         }
-        Command::Catalog { action } => {
-            Box::pin(catalog::run(action, env, timeouts, stdin, out)).await?;
-        }
         Command::UserCap { area } => {
             Box::pin(catalog::run_user(area, env, timeouts, out)).await?;
         }
@@ -1439,8 +1712,10 @@ async fn dispatch(
             run_batch(action, env, timeouts, stdin, out).await?;
         }
         Command::Profile { action } => {
-            Box::pin(run_profile(action, env, timeouts, stdin, out)).await?;
+            Box::pin(run_profile(action, env, local, timeouts, stdin, out)).await?;
         }
+        Command::Layer { action } => run_layer(action, env, local, timeouts, out).await?,
+        Command::Admin { action } => run_admin(action, env, timeouts, out).await?,
         Command::Credential { action } => run_credential(action, env, timeouts, stdin, out).await?,
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,

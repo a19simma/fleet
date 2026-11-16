@@ -112,6 +112,7 @@ fn submit(key: &str, environment: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: environment.to_owned(),
+        platform_off: false,
     }
 }
 

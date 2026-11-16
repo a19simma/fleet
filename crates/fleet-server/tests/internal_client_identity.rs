@@ -1,4 +1,4 @@
-//! The client identity layer on the internal listener (ADR-0073) over a real tonic server.
+//! The client identity layer on the internal listener (ADR-0082) over a real tonic server.
 //! `x-fleet-client` is checked before the bearer token or session, so a refused caller never
 //! reaches the user store; the public listener ignores the header. The tests need a Postgres
 //! superuser URL in `DATABASE_URL` and live in their own binary because each binds sockets.
@@ -229,6 +229,7 @@ fn job() -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 

@@ -81,6 +81,7 @@ fn submit_request(key: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -954,6 +955,65 @@ async fn profile(pool: &PgPool, owner: i64, name: &str, json: &str) {
         .unwrap();
 }
 
+async fn legacy_profile(pool: &PgPool, owner: i64, name: &str, json: &str) {
+    let profile = fleet_core::Profile::from_json(json.as_bytes()).unwrap();
+    let canonical = profile.canonical_json();
+    let hash = profile.hash();
+    sqlx::query(
+        "INSERT INTO profile_blob (hash, content, size) VALUES ($1, $2, $3) \
+         ON CONFLICT (hash) DO NOTHING",
+    )
+    .bind(hash.as_bytes().as_slice())
+    .bind(canonical.as_slice())
+    .bind(i32::try_from(canonical.len()).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO profile (owner_user_id, name, visibility) VALUES ($1, $2, 'private') \
+         ON CONFLICT (owner_user_id, name) DO NOTHING",
+    )
+    .bind(owner)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM profile WHERE owner_user_id = $1 AND name = $2")
+            .bind(owner)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let existing: Option<i32> = sqlx::query_scalar(
+        "SELECT version FROM profile_version WHERE profile_id = $1 AND hash = $2",
+    )
+    .bind(id)
+    .bind(hash.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    if let Some(version) = existing {
+        sqlx::query("UPDATE profile SET latest_version = $2 WHERE id = $1")
+            .bind(id)
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query(
+            "INSERT INTO profile_version (profile_id, version, hash) \
+             SELECT $1, COALESCE(MAX(version), 0) + 1, $2 FROM profile_version \
+             WHERE profile_id = $1",
+        )
+        .bind(id)
+        .bind(hash.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn seed(pool: &PgPool) {
     item(pool, "s1", "skill", "skill one", true).await;
     item(pool, "s2", "skill", "skill two", true).await;
@@ -987,11 +1047,11 @@ async fn stored(pool: &PgPool, job_id: &str) -> (String, String, String) {
 const SELECT_S2_OFF: &str = r#"{"claude_md":"x","selection":[{"item_id":"s2","enabled":false}]}"#;
 
 #[sqlx::test]
-async fn submit_with_a_profile_stores_the_frozen_set(pool: PgPool) {
+async fn a_new_job_with_a_profile_stores_no_snapshot(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -999,19 +1059,12 @@ async fn submit_with_a_profile_stores_the_frozen_set(pool: PgPool) {
         .unwrap()
         .into_inner();
     assert_eq!(job.profile.as_ref().unwrap().name, "alpha");
-    let (catalog, notes, hash) = stored(&pool, &job.job_id).await;
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&catalog).unwrap(),
-        serde_json::json!([
-            {"id": "s1", "kind": "skill", "name": "s1", "content": "skill one"},
-            {"id": "sub1", "kind": "subagent", "name": "sub1", "content": "agent one"},
-        ])
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&notes).unwrap(),
-        serde_json::json!([{"id": "d1", "kind": "skill", "reason": "admin_disabled"}])
-    );
-    assert_eq!(hash.len(), 64);
+    let none: bool = sqlx::query_scalar(NO_SNAPSHOT)
+        .bind(&job.job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(none);
     let pinned: (Option<i64>, Option<i32>) =
         sqlx::query_as("SELECT profile_id, profile_version FROM jobs WHERE job_id = $1")
             .bind(&job.job_id)
@@ -1022,14 +1075,126 @@ async fn submit_with_a_profile_stores_the_frozen_set(pool: PgPool) {
     assert!(pinned.0.is_some());
 }
 
+fn legacy_items() -> Vec<fleet_core::catalog::CatalogItem> {
+    [("gone", "removed since"), ("s1", "skill \u{e9}t\u{e9}\r\n")]
+        .into_iter()
+        .map(|(id, body)| {
+            fleet_core::catalog::CatalogItem::new(
+                fleet_core::catalog::CatalogKind::Skill,
+                id,
+                id,
+                body,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+fn stored_columns(items: &[fleet_core::catalog::CatalogItem]) -> (String, String, Vec<u8>) {
+    use sha2::{Digest, Sha256};
+    let len = |n: usize| u64::try_from(n).unwrap().to_be_bytes();
+    let mut hasher = Sha256::new();
+    hasher.update(b"fleet-job-snapshot-v1");
+    hasher.update(len(items.len()));
+    for item in items {
+        for field in [
+            item.kind().as_str(),
+            item.id().as_str(),
+            item.name(),
+            item.body(),
+        ] {
+            hasher.update(len(field.len()));
+            hasher.update(field.as_bytes());
+        }
+    }
+    hasher.update(len(0));
+    let catalog = serde_json::Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "id": item.id().as_str(),
+                    "kind": item.kind().as_str(),
+                    "name": item.name(),
+                    "content": item.body(),
+                })
+            })
+            .collect(),
+    );
+    (
+        catalog.to_string(),
+        "[]".to_owned(),
+        hasher.finalize().to_vec(),
+    )
+}
+
+#[sqlx::test]
+async fn a_job_with_a_stored_snapshot_gets_it_back_byte_equal(pool: PgPool) {
+    let store = store(pool.clone()).await;
+    seed(&pool).await;
+    item(&pool, "gone", "skill", "soon removed", true).await;
+    let (user, token) = user_with_token(&pool, "ann").await;
+    legacy_profile(
+        &pool,
+        user,
+        "alpha",
+        r#"{"claude_md":"x","selection":[{"item_id":"gone","enabled":false}]}"#,
+    )
+    .await;
+    sqlx::query("DELETE FROM catalog_items WHERE id = 'gone'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut jobs = client(serve_users(&pool, &store), &token);
+    let job = jobs
+        .submit_job(with_profile("k1", "alpha", ""))
+        .await
+        .unwrap()
+        .into_inner();
+    let items = legacy_items();
+    let (catalog, notes, hash) = stored_columns(&items);
+    sqlx::query(
+        "UPDATE jobs SET snapshot_catalog = $2::jsonb, snapshot_notes = $3::jsonb, \
+         snapshot_hash = $4 WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .bind(catalog)
+    .bind(notes)
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = stored(&pool, &job.job_id).await;
+    let claimed = store.claim_job(&boxed(1)).await.unwrap().unwrap();
+    let reply = store
+        .get_profile_blob(&job.job_id, claimed.attempt, &boxed(1))
+        .await
+        .unwrap();
+    let expected: Vec<_> = items
+        .iter()
+        .map(|item| fleet_proto::v1::CatalogItem {
+            id: item.id().as_str().to_owned(),
+            kind: fleet_proto::v1::CatalogKind::Skill as i32,
+            name: item.name().to_owned(),
+            content: item.body().to_owned(),
+            digest: item.digest().to_vec(),
+            admin_enabled: true,
+        })
+        .collect();
+    assert_eq!(reply.catalog, expected);
+    let bodies: Vec<&str> = reply.catalog.iter().map(|i| i.content.as_str()).collect();
+    assert_eq!(bodies, vec!["removed since", "skill \u{e9}t\u{e9}\r\n"]);
+    assert_eq!(stored(&pool, &job.job_id).await, before);
+}
+
 #[sqlx::test]
 async fn submit_pins_the_version_a_re_save_moved_latest_to(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     profile(&pool, user, "alpha", r#"{"claude_md":"other"}"#).await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let job = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1043,74 +1208,6 @@ async fn submit_pins_the_version_a_re_save_moved_latest_to(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(pinned, Some(1));
-}
-
-#[sqlx::test]
-async fn the_runner_kind_decides_what_is_dropped(pool: PgPool) {
-    let store = store(pool.clone()).await;
-    seed(&pool).await;
-    let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
-    let mut jobs = client(serve_users(&pool, &store), &token);
-    let job = jobs
-        .submit_job(with_profile("k1", "alpha", "kimi"))
-        .await
-        .unwrap()
-        .into_inner();
-    let (catalog, notes, _) = stored(&pool, &job.job_id).await;
-    let ids = |text: &str| -> Vec<(String, Option<String>)> {
-        serde_json::from_str::<Vec<serde_json::Value>>(text)
-            .unwrap()
-            .iter()
-            .map(|v| {
-                (
-                    v["id"].as_str().unwrap().to_owned(),
-                    v["reason"].as_str().map(str::to_owned),
-                )
-            })
-            .collect()
-    };
-    assert_eq!(ids(&catalog), vec![("s1".to_owned(), None)]);
-    assert_eq!(
-        ids(&notes),
-        vec![
-            ("d1".to_owned(), Some("admin_disabled".to_owned())),
-            ("sub1".to_owned(), Some("runner_unsupported".to_owned())),
-        ]
-    );
-}
-
-#[sqlx::test]
-async fn later_catalog_edits_do_not_change_a_queued_job(pool: PgPool) {
-    let store = store(pool.clone()).await;
-    seed(&pool).await;
-    let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
-    let mut jobs = client(serve_users(&pool, &store), &token);
-    let job = jobs
-        .submit_job(with_profile("k1", "alpha", ""))
-        .await
-        .unwrap()
-        .into_inner();
-    let before = stored(&pool, &job.job_id).await;
-    sqlx::query("UPDATE catalog_items SET content = 'edited', admin_enabled = NOT admin_enabled")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(stored(&pool, &job.job_id).await, before);
-    let again = jobs
-        .submit_job(with_profile("k1", "alpha", ""))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(again.job_id, job.job_id);
-    assert_eq!(stored(&pool, &job.job_id).await, before);
-    let fresh = jobs
-        .submit_job(with_profile("k2", "alpha", ""))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_ne!(stored(&pool, &fresh.job_id).await, before);
 }
 
 #[sqlx::test]
@@ -1144,7 +1241,7 @@ async fn a_repeat_key_with_another_profile_is_a_conflict(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     profile(&pool, user, "beta", r#"{"claude_md":"y"}"#).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     jobs.submit_job(with_profile("k1", "alpha", ""))
@@ -1169,7 +1266,7 @@ async fn a_private_profile_of_another_user_looks_like_an_absent_one(pool: PgPool
     seed(&pool).await;
     let (ann, _) = user_with_token(&pool, "ann").await;
     let (_, bob) = user_with_token(&pool, "bob").await;
-    profile(&pool, ann, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, ann, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &bob);
     let private = jobs
         .submit_job(with_profile("k1", "alpha", ""))
@@ -1205,7 +1302,7 @@ async fn a_caller_without_a_user_cannot_submit_a_profile(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, _) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     sqlx::query("UPDATE profile SET visibility = 'shared'")
         .execute(&pool)
         .await
@@ -1226,7 +1323,7 @@ async fn hostile_profile_names_are_refused_before_any_write(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let mut jobs = client(serve_users(&pool, &store), &token);
     let hostile = [
         "a\r".to_owned(),
@@ -1271,86 +1368,6 @@ async fn hostile_profile_names_are_refused_before_any_write(pool: PgPool) {
     assert_eq!(job_count(&pool).await, 1);
 }
 
-async fn bulk(pool: &PgPool, count: usize, each: usize) {
-    for n in 0..count {
-        item(pool, &format!("b{n:03}"), "skill", &"x".repeat(each), true).await;
-    }
-}
-
-#[sqlx::test]
-async fn a_set_past_the_item_cap_is_refused_and_the_cap_itself_passes(pool: PgPool) {
-    let store = store(pool.clone()).await;
-    let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", r#"{"claude_md":"x"}"#).await;
-    bulk(&pool, fleet_proto::MAX_BLOB_CATALOG_ITEMS, 1).await;
-    let mut jobs = client(serve_users(&pool, &store), &token);
-    let job = jobs
-        .submit_job(with_profile("k1", "alpha", ""))
-        .await
-        .unwrap()
-        .into_inner();
-    let (catalog, _, _) = stored(&pool, &job.job_id).await;
-    assert_eq!(
-        serde_json::from_str::<Vec<serde_json::Value>>(&catalog)
-            .unwrap()
-            .len(),
-        fleet_proto::MAX_BLOB_CATALOG_ITEMS
-    );
-    item(&pool, "zzz", "skill", "one more", true).await;
-    let err = jobs
-        .submit_job(with_profile("k2", "alpha", ""))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument);
-    assert_eq!(job_count(&pool).await, 1);
-}
-
-#[sqlx::test]
-async fn a_set_past_the_byte_cap_is_refused_and_the_cap_itself_passes(pool: PgPool) {
-    let store = store(pool.clone()).await;
-    let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", r#"{"claude_md":"x"}"#).await;
-    let each = 256 * 1024;
-    bulk(&pool, fleet_proto::MAX_BLOB_CATALOG_BYTES / each, each).await;
-    let mut jobs = client(serve_users(&pool, &store), &token);
-    jobs.submit_job(with_profile("k1", "alpha", ""))
-        .await
-        .unwrap();
-    item(&pool, "zzz", "skill", "x", true).await;
-    let err = jobs
-        .submit_job(with_profile("k2", "alpha", ""))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument);
-    assert_eq!(job_count(&pool).await, 1);
-}
-
-#[sqlx::test]
-async fn a_selection_naming_a_missing_item_is_refused(pool: PgPool) {
-    let store = store(pool.clone()).await;
-    seed(&pool).await;
-    item(&pool, "gone", "skill", "soon removed", true).await;
-    let (user, token) = user_with_token(&pool, "ann").await;
-    profile(
-        &pool,
-        user,
-        "alpha",
-        r#"{"claude_md":"x","selection":[{"item_id":"gone","enabled":false}]}"#,
-    )
-    .await;
-    sqlx::query("DELETE FROM catalog_items WHERE id = 'gone'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut jobs = client(serve_users(&pool, &store), &token);
-    let err = jobs
-        .submit_job(with_profile("k1", "alpha", ""))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::InvalidArgument);
-    assert_eq!(job_count(&pool).await, 0);
-}
-
 async fn wait_for_lock(pool: &PgPool, needle: &str) {
     let deadline = std::time::Instant::now() + WAIT;
     loop {
@@ -1374,45 +1391,24 @@ async fn wait_for_lock(pool: &PgPool, needle: &str) {
 }
 
 #[sqlx::test]
-async fn submit_waits_on_the_catalog_and_profile_rows(pool: PgPool) {
+async fn submit_waits_on_the_profile_row(pool: PgPool) {
     let store = store(pool.clone()).await;
     seed(&pool).await;
     let (user, token) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let addr = serve_users(&pool, &store);
-    for (n, (hold, needle)) in [
-        (
-            "UPDATE catalog_items SET content = 'held' WHERE id = 's1'",
-            "FROM catalog_items",
-        ),
-        (
-            "UPDATE profile SET visibility = 'private'",
-            "FROM profile WHERE name",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query(hold).execute(&mut *tx).await.unwrap();
-        let mut jobs = client(addr, &token);
-        let key = format!("k{n}");
-        let pending =
-            tokio::spawn(async move { jobs.submit_job(with_profile(&key, "alpha", "")).await });
-        wait_for_lock(&pool, needle).await;
-        assert!(!pending.is_finished());
-        tx.commit().await.unwrap();
-        let job = timeout(WAIT, pending)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_inner();
-        if n == 0 {
-            let (catalog, _, _) = stored(&pool, &job.job_id).await;
-            assert!(catalog.contains("held"));
-        }
-    }
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE profile SET visibility = 'private'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut jobs = client(addr, &token);
+    let pending =
+        tokio::spawn(async move { jobs.submit_job(with_profile("k0", "alpha", "")).await });
+    wait_for_lock(&pool, "FROM profile WHERE name").await;
+    assert!(!pending.is_finished());
+    tx.commit().await.unwrap();
+    timeout(WAIT, pending).await.unwrap().unwrap().unwrap();
 }
 
 #[sqlx::test]
@@ -1420,7 +1416,7 @@ async fn the_pin_and_snapshot_columns_keep_their_all_or_none_rules(pool: PgPool)
     store(pool.clone()).await;
     seed(&pool).await;
     let (user, _) = user_with_token(&pool, "ann").await;
-    profile(&pool, user, "alpha", SELECT_S2_OFF).await;
+    legacy_profile(&pool, user, "alpha", SELECT_S2_OFF).await;
     let pid: i64 = sqlx::query_scalar("SELECT id FROM profile")
         .fetch_one(&pool)
         .await

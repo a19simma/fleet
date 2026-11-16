@@ -23,7 +23,7 @@ Two files configure a box: a systemd unit for the daemon and a Claude Code manag
 
 ## Install from a release
 
-`deploy/box/install.sh` installs `fleetd` and the systemd-launcher files from the assets of a release in a public Forgejo repo, so a box downloads with no credentials. The source repo stays private. The `release` workflow in `.forgejo/workflows/release.yml` builds on every `vX.Y.Z` tag and uploads to `<source repo>-releases` (or the `RELEASES_REPO` variable): `fleetd-<target>.tar.gz`, `fleet-cli-<target>.tar.gz` (musl, `x86_64` and `aarch64`), `fleet-deploy.tar.gz` (this directory), `install.sh` and `SHA256SUMS`. The script checks the sums, writes the units, sysusers and tmpfiles files, the polkit rule, the managed settings and `/etc/fleetd/config.toml` (`agent_launcher = "systemd"`), and enables `fleetd` without starting it. Enrolling the box writes its token and starts it.
+`deploy/box/install.sh` installs `fleetd` and the systemd-launcher files from the assets of a release in a public Forgejo repo, so a box downloads with no credentials. The source repo stays private. The `release` workflow in `.forgejo/workflows/release.yml` builds on every `vX.Y.Z` tag and uploads to `<source repo>-releases` (or the `RELEASES_REPO` variable): `fleetd-<target>.tar.gz`, `fleet-cli-<target>.tar.gz` (musl, `x86_64` and `aarch64`), `fleet-deploy.tar.gz` (this directory), `install.sh` and `SHA256SUMS`. The script checks the sums, writes the units, sysusers and tmpfiles files, the polkit rule, the managed settings and `/etc/fleetd/config.toml` (`agent_launcher = "systemd"`), and enables `fleetd` without starting it. Enrolling the box writes its token and starts it. `--root <dir>` prefixes every destination path, for the test in `deploy/box/test-install.sh`. The script leaves `/etc/swarm/secrets.env` alone: its owner and mode are the operator's (step 5 of the install order).
 
 ```sh
 curl -fsSL "$FORGEJO/$REPO/releases/download/$TAG/install.sh" | sudo sh -s -- --base-url "$FORGEJO" --repo "$REPO" --tag "$TAG"
@@ -331,7 +331,7 @@ Requirements outside the box: `FLEET_UPDATE_REPO` set on the server, server egre
 2. `sudo systemd-sysusers` and `sudo systemd-tmpfiles --create`.
 3. Install the polkit rule. polkit reloads rules on its own. Reinstall it on a Box that has an older copy: the old rule on the dev box allowed only `fleet-agent@`, and with it `fleetd` was refused (exit 4) when it started `fleet-env@` (see [Forwarder relay and polkit rule runs](#forwarder-relay-and-polkit-rule-runs)).
 4. Install `fleet-agent@.service` and `fleetd-systemd.service` (as `fleetd.service`), then `sudo systemctl daemon-reload`.
-5. Change the ownership of the secrets file: `sudo chown fleetd:fleetd /etc/swarm/secrets.env && sudo chmod 0600 /etc/swarm/secrets.env`. `/etc/swarm/box.env` stays root-owned and world-readable, with no secrets in it. A host with a legacy reader of `secrets.env` can use the group-read route instead: `sudo chown fleetd:agent /etc/swarm/secrets.env && sudo chmod 0640 /etc/swarm/secrets.env`, where `agent` is the reader's group.
+5. Change the ownership of the secrets file (`install.sh` does not): `sudo chown fleetd:fleetd /etc/swarm/secrets.env && sudo chmod 0600 /etc/swarm/secrets.env`. `/etc/swarm/box.env` stays root-owned and world-readable, with no secrets in it. A host with a legacy reader of `secrets.env` can use the group-read route instead: `sudo chown fleetd:agent /etc/swarm/secrets.env && sudo chmod 0640 /etc/swarm/secrets.env`, where `agent` is the reader's group.
 6. Write `/etc/fleetd/config.toml` (below) with `sudo install -m 0644 -o root -g root <file> /etc/fleetd/config.toml`, so the writer never owns it. The file must be root-owned, mode 0644, not writable by `fleetd` or `fleet-job`, because the hook client trusts `hook_socket_uid` from this file. The hook process runs as the job uid and reads this file, so the job uid must be able to read it.
 7. `sudo systemctl restart fleetd`, then `curl http://127.0.0.1:7071/healthz`.
 8. Run the canary (below).
@@ -598,4 +598,12 @@ These are fleet-server settings. `infra/README.md` carries the same rows.
 | `FLEET_UPDATE_POLL_SECS` | seconds between release feed polls. Default 900. A value below 60 or above 86400 stops startup. While a poll fails or the seq gate rejects its pair, the wait doubles up to one hour (or the interval, if that is longer), and returns to the interval after an accepted pair. |
 | `FLEET_MODEL_ALLOWLIST` | comma-separated list of exact, case-sensitive model ids a Job may use. Unset means the server applies no model restriction. An empty list, an empty entry, a duplicate, an over-long entry or a disallowed character stops startup. The server checks it at Profile save, Job submit, batch submit and when it serves the Profile blob to a leased Box (ADR-0054). Set `model_allowlist` on each Box too, see [fleetd settings](#fleetd-settings). |
 
-The ADR-0048 server switch for Profile `tools` is removed and stops startup if that variable is set, to any value. Profile `tools` need the `profile:tools` capability on the saving user (for `tools`, and for a selection that names a `tool` Catalog item), on the submitting user, and on the job owner when the server serves the blob to a leased Box. Tools are accepted only in TOML Profile content (`content_toml`). A Box still needs `[mise]`, see [Bundled mise](#bundled-mise-and-the-mise-section).
+The ADR-0048 server switch for Profile `tools` is removed and stops startup if that variable is set, to any value. Profile `tools` need the `profile:tools` capability on the saving user, on the submitting user, and on the job owner when the server serves the blob to a leased Box. Tools are accepted only in TOML Profile content (`content_toml`). A Box still needs `[mise]`, see [Bundled mise](#bundled-mise-and-the-mise-section).
+
+### Catalog conversion
+
+The startup conversion, its migrations, the dry run and the admin review commands are in [infra/README.md](../infra/README.md#catalog-conversion).
+
+### Upgrade order for instruction layers
+
+Deploy the server before fleetd. A fleetd with layer support treats a server without `GetJobLayers` (`UNIMPLEMENTED`) as no layers only for a Job that carries no Layer pins; a Job with pins fails with `pinned instruction layer is missing` (ADR-0080).

@@ -1,6 +1,6 @@
 # Admin is a user flag
 
-Status: Proposed 2026-11-04. Built: migration 0028 adds `users.is_admin`, `auth.rs` gates the two admin services on it, and the catalog, capability and `fleet-server admin` paths read it. Amends ADR-0023, ADR-0042 and ADR-0054.
+Status: Proposed 2026-11-04. Built: migration 0028 adds `users.is_admin`, `auth.rs` gates the admin paths on it, and the capability, `SetPlatformLayer`, `ListInlineContent` and `fleet-server admin` paths read it. ADR-0078 removed `FleetCatalogAdmin` and the catalog paths that read it. Amends ADR-0023, ADR-0042 and ADR-0054.
 
 ADR-0042 creates "the admin" at setup but stores no admin concept: the first user is a user like any other, and recovery runs as a database operator. ADR-0054 needs admin grants and the catalog and capability RPC services need a caller they can trust. The static client token carries no identity, and the capability table cannot hold an admin role. This ADR stores admin as one flag on the user and fixes who can set it.
 
@@ -22,7 +22,7 @@ ADR-0042 creates "the admin" at setup but stores no admin concept: the first use
 
 ### RPC
 
-- The `FleetCatalogAdmin` and `FleetCapabilityAdmin` services are open only to a Client-scope per-user API token whose user is admin. The server reads `is_admin` live on every request from one joined token query. There is no cache.
+- The `FleetCatalogAdmin` (removed by ADR-0078) and `FleetCapabilityAdmin` services are open only to a Client-scope per-user API token whose user is admin. The server reads `is_admin` live on every request from one joined token query. There is no cache.
 - The box token, `FLEET_CLIENT_TOKEN` (the bootstrap user) and non-admin tokens get `PERMISSION_DENIED` with the fixed reason `admin required`.
 - Handlers re-check with `Caller::require_admin`. Write transactions run `SELECT is_admin FROM users WHERE id=$1 FOR SHARE` on the actor row.
 - `granted_by` and the audit actor come from the `Caller`, never from the request body.

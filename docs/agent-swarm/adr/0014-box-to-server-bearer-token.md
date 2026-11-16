@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-fleetd must prove to the Fleet server that it is a Box of this swarm. The server is a hosted service reached over a VPN. Today that VPN is the tailnet and netbird may replace it. The mechanism must work on any routable network path and must not read identity from the VPN.
+fleetd must prove to the Fleet server that it is a Box of this swarm. The server is a hosted service reached over a VPN. The mechanism must work on any routable network path and must not read identity from the VPN.
 
 ## Decision
 
@@ -13,7 +13,7 @@ A shared bearer token, for the proof of concept.
 - **Server address.** `FLEET_SERVER_URL` in `/etc/swarm/box.env`. Plain config, any routable address or name. TLS is optional and set by the deployment. The proto, fleetd and the server read no VPN state.
 - **Box identity.** The envelope `box` is the configured box name, sent beside the hostname, the machine-id and the boot id (ADR-0012). The server stores them as claimed. It rejects a `box` that does not match `box-<n>`. A valid token proves membership in the swarm, not which Box.
 - **Authorization.** A valid token allows ingest, heartbeat and claim of Jobs addressed to the sending `box`, and also every `FleetQuery` and `FleetJobs` call: any holder can read all Boxes and submit or cancel Jobs. Server-side checks still reject a `box` that does not match `box-<n>` on ingest and claim.
-- **Not in scope.** Tailscale remains in the repo for ssh access to Boxes and for template provisioning (ADR-0005, ADR-0006). That is separate from fleet traffic. Changing the VPN is a change to `FLEET_SERVER_URL` and a note in this ADR.
+- **Not in scope.** Tailscale is removed from the template and the Boxes (ADR-0073 in `docs/adr/`). It was separate from fleet traffic. Changing the VPN is a change to `FLEET_SERVER_URL` and a note in this ADR.
 
 ## Phase 0 result (T7)
 
@@ -23,7 +23,7 @@ Notes that refine it:
 
 - The interceptor must wrap every service. It also blocks gRPC reflection, so `grpcurl` without a proto needs the token. Behind the interceptor, reflection leaks nothing.
 - Redaction matches exact values. It misses base64, URL-encoded and split forms, so "the token cannot leak through an event" holds for literal occurrences only.
-- Not run: a tonic client, TLS, and the tailnet path. A Phase 1 pre-check confirms the tonic `MetadataValue` for `Bearer <token>` parses as ASCII with no newline.
+- Not run: a tonic client, TLS, and a routed path. A Phase 1 pre-check confirms the tonic `MetadataValue` for `Bearer <token>` parses as ASCII with no newline.
 - The `FLEET_TOKEN` entry does not exist in `/etc/swarm/secrets.env` yet. T7 used a throwaway file with the same mode and ownership.
 
 ## Downsides

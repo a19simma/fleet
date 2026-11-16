@@ -15,9 +15,11 @@ pub mod forge;
 pub mod graph;
 pub mod host;
 mod id;
+pub mod layer;
 pub mod model_allowlist;
 mod normalize;
-mod profile;
+/// Profile content, its hash, and the local-write path guard in [`profile::local_path`].
+pub mod profile;
 mod redact;
 pub mod repo;
 pub mod stamp;
@@ -33,12 +35,17 @@ pub use ct::constant_time_eq;
 pub use envelope::{Envelope, Identity, Priority, SCHEMA_VERSION, Source, kind};
 pub use error::Error;
 pub use id::EventId;
+pub use layer::{
+    BoxLayer, BoxLayerMode, Composed, LayerError, LayerHash, MAX_INSTRUCTION_BYTES,
+    MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
+};
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use profile::{
     Attribution, ContextFile, EnvFlag, ItemId, MAX_PROMPT_TEXT_BYTES, MAX_SELECTION, OwnerId,
-    OwnerIdError, PROFILE_HASH_DOMAIN, PROFILE_HASH_DOMAIN_V2, PROFILE_HASH_DOMAIN_V3, Profile,
-    ProfileError, ProfileHash, PromptText, PromptTextError, Selection, SelectionError, Settings,
-    SettingsPermissions, Skill, Visibility, VisibilityError,
+    OwnerIdError, PROFILE_HASH_DOMAIN, PROFILE_HASH_DOMAIN_V2, PROFILE_HASH_DOMAIN_V3,
+    PROFILE_HASH_DOMAIN_V4, PlatformLayer, Profile, ProfileError, ProfileHash, PromptText,
+    PromptTextError, Selection, SelectionError, Settings, SettingsPermissions, Skill, Subagent,
+    SubagentError, Visibility, VisibilityError,
 };
 pub use redact::{
     BOX_TOKEN_HEX_LEN, BOX_TOKEN_PREFIX, INSTALLATION_TOKEN_MIN_BODY, MIN_SECRET_LEN, PLACEHOLDER,

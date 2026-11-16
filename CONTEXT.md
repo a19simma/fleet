@@ -22,7 +22,7 @@ One of `repeat_action_observation`, `repeat_error`, `alternating` and `monologue
 _Avoid_: loop detector, watchdog
 
 **Profile**:
-A named, versioned, immutable config that overlays a **Bundle** for one Job: `claude_md`, context files, prompt template, skills, allow and deny rules, model, caps and settings. It holds no MCP, hooks or secrets (ADR-0034). It can also carry a **Selection** of **Catalog items** to switch off (ADR-0053, Proposed and partly built).
+A named, versioned, immutable config that overlays a **Bundle** for one Job: `claude_md`, context files, prompt template, skills, allow and deny rules, model, caps and settings. It holds no MCP, hooks or secrets (ADR-0034). It also carries inline `subagents` (ADR-0078). A **Selection** of **Catalog items** was part of a Profile until ADR-0078 removed the Catalog; save refuses a non-empty one.
 _Avoid_: preset, template
 
 **Profile identity**:
@@ -38,7 +38,7 @@ One numbered entry of a **Profile** (by **Profile identity**), pointing at one *
 _Avoid_: revision
 
 **Profile hash**:
-The `sha256("fleet-profile-v1\0" + canonical JSON)` content hash of a **Profile**, recorded on each Job. A Profile with a **Selection** or an authored prompt hashes under the `fleet-profile-v3\0` prefix (ADR-0053, Proposed and partly built).
+The `sha256("fleet-profile-v1\0" + canonical JSON)` content hash of a **Profile**, recorded on each Job. A Profile with an authored prompt hashes under the `fleet-profile-v3\0` prefix (ADR-0053), as stored Profiles with a **Selection** did. A Profile with `subagents` or the Platform layer off hashes under `fleet-profile-v4\0` (ADR-0078, ADR-0080).
 _Avoid_: etag
 
 **Batch**:
@@ -302,15 +302,15 @@ _Avoid_: skin, dark mode
 _Avoid_: style.css, build output
 
 **Catalog**:
-The admin-curated global set of **Catalog items** that **Profiles** inherit from and switch off through a **Selection** (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. The admin-curated global set of **Catalog items** that **Profiles** inherit from and switch off through a **Selection** (ADR-0053).
 _Avoid_: library, registry
 
 **Catalog item**:
-One entry of the admin-curated global Catalog: a kind (`skill`, `subagent`, `tool` or `context`), an id, a body and an `enabled` flag only an Admin sets. Items are insert-only and versioned; an Admin disables one by clearing `enabled`, never by deleting it (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. One entry of the admin-curated global Catalog: a kind (`skill`, `subagent`, `tool` or `context`), an id, a body and an `enabled` flag only an Admin sets. Items are insert-only and versioned; an Admin disables one by clearing `enabled`, never by deleting it (ADR-0053).
 _Avoid_: plugin, library entry
 
 **Selection**:
-The sorted, duplicate-free list of **Catalog item** ids a **Profile** switches off (`disabled`). A Profile inherits every enabled item it does not list, and the list holds at most `MAX_SELECTION` (256) ids (ADR-0053).
+Retired by ADR-0078; _Avoid_ in new text. Save refuses a non-empty one. The sorted, duplicate-free list of **Catalog item** ids a **Profile** switches off (`disabled`). A Profile inherits every enabled item it does not list, and the list holds at most `MAX_SELECTION` (256) ids (ADR-0053).
 _Avoid_: opt-in list, enabled list
 
 **Visibility**:
@@ -318,7 +318,7 @@ The `private` or `shared` setting of a **Profile**. A new Profile is `private`, 
 _Avoid_: access level, sharing mode
 
 **Capability**:
-A grant an **Admin** gives a **User**. `profile:tools` is needed to save or submit a **Profile** that lists `tools` or selects a `tool` **Catalog item**. `forge:github_app` gates the `github_app` credential kind (ADR-0058). `env:scripts` is needed to save an **Environment** script (ADR-0067). A request under the **Client token** acts as the **Bootstrap user**, which holds the Capability only if an Admin grants it (ADR-0054).
+A grant an **Admin** gives a **User**. `profile:tools` is needed to save or submit a **Profile** that lists `tools`. `forge:github_app` gates the `github_app` credential kind (ADR-0058). `env:scripts` is needed to save an **Environment** script (ADR-0067). A request under the **Client token** acts as the **Bootstrap user**, which holds the Capability only if an Admin grants it (ADR-0054).
 _Avoid_: role, permission
 
 **Model allowlist**:
@@ -461,6 +461,57 @@ _Avoid_: exposed, public
 The default way an agent-visible **Environment secret** reaches the agent: one file under `/run/fleet/<job id>/envd/`, directory 0700 and file 0400, removed when the Job ends (ADR-0067).
 _Avoid_: secret file, mounted secret
 
+**Local profile store**:
+The per-machine store of **Profile versions** kept by the `fleet` CLI, keyed by **Profile hash** (ADR-0075, Proposed).
+_Avoid_: cache, profile dir
+
+**Local ref**:
+A name in the **Local profile store** pointing at one **Profile hash**, with its origin (ADR-0075, Proposed).
+
+**Target**:
+A config root a **Profile** applies into. In v1 it is the Claude Code user config dir (ADR-0075, Proposed).
+
+**Target kind**:
+`User` for the Claude Code user config dir on a laptop, `JobBundle` for a Job's `CLAUDE_CONFIG_DIR` on a Box (ADR-0079, Proposed).
+
+**Shared pull**:
+The one `fleet_core` fetch, verify and apply plan path that both the `fleet` CLI and fleetd call for a **Profile** (ADR-0079, Proposed).
+
+**Active profile**:
+The **Local ref** applied to a **Target** (ADR-0075, Proposed).
+_Avoid_: current version, selected profile
+
+**Applied manifest**:
+The files and settings keys an **Active profile** wrote into a **Target**, with their hashes (ADR-0075, Proposed).
+
+**Drift**:
+A difference between a **Target** and its **Applied manifest** (ADR-0075, Proposed).
+
+**Capture**:
+The direction of the Projection that reads a **Target** into a **Profile** (ADR-0076, Proposed).
+
+**Apply**:
+The direction of the Projection that writes a **Profile** into a **Target**. A Profile skill overwrites an unowned local skill of the same name (ADR-0076 and ADR-0078, Proposed).
+
+**Baseline**:
+The **Local ref** captured before the first **Apply** to a **Target**. Restoring it brings back what Apply overwrote (ADR-0075 and ADR-0078, Proposed).
+
+**Instruction layer**:
+Instruction text for `CLAUDE.md` and `AGENTS.md` that fleetd composes with a **Profile** for a Job: the **Platform layer** or a **Box layer** (ADR-0080, Proposed).
+_Avoid_: overlay
+
+**Platform layer**:
+The one global, admin-edited **Instruction layer**, placed before the **Profile** text. A User may turn it off per Profile or per Job; the Job records `platform=off` (ADR-0080 and ADR-0081, Proposed).
+
+**Box layer**:
+A per-User **Instruction layer** for one Box name, mode `append` or `replace` on the **Profile** text, edited and read only by the User holding that name's per-Box token (ADR-0069, ADR-0080 and ADR-0081, Proposed).
+
+**Layer pin**:
+The version and hash of one **Instruction layer** recorded on a Job: Platform at submit, Box at claim (ADR-0080, Proposed).
+
+**Composed instructions**:
+The Platform layer, Profile and Box layer text in that order, that fleetd writes as `CLAUDE.md` with context import lines last, or as `AGENTS.md` with the context text inline (ADR-0080, Proposed).
+
 ## Relationships
 
 - A **Job** has many **Job Events** and at most one **Job Summary**.
@@ -476,3 +527,4 @@ _Avoid_: secret file, mounted secret
 - "token" now means **Box token**, **Client token**, **API token**, **Web session** or **Credential**. Always use the qualified term.
 - "egress" and "fixture" appear in planning notes only. No product code defines them, and ADR-0030 lists them as out of scope.
 - "bundle" and "profile" overlap. A **Bundle** is the on-disk files; a **Profile** is the named config overlaying it for one Job (ADR-0034, ADR-0035).
+- A **Target** is not a **Bundle**. A Bundle is fleetd's per-Job file set; a Target is a config root on a user's machine (ADR-0075, Proposed).

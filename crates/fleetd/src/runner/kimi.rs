@@ -55,43 +55,52 @@ impl<R: Reporter> AgentRunner<R> {
     /// Builds the per-job home of a Codex or Kimi job before its spec is made.
     pub(crate) fn agent_home(&self, job: &Job, cwd: &Path) -> io::Result<()> {
         if Self::is_codex(job) {
-            self.codex_home(&job.job_id, cwd)?;
+            self.codex_home(job, cwd)?;
         } else if Self::is_kimi(job) {
-            self.kimi_home(&job.job_id, cwd)?;
+            self.kimi_home(job, cwd)?;
         }
         Ok(())
     }
 
-    /// The per-job `KIMI_CODE_HOME` of `job_id`, built under the jobs root on the first call and
-    /// kept until [`AgentRunner::end_job`].
-    pub(crate) fn kimi_home(&self, job_id: &str, cwd: &Path) -> io::Result<PathBuf> {
+    /// The per-attempt `KIMI_CODE_HOME` of `job`, built under the jobs root on the first call
+    /// with the `AGENTS.md` of the attempt's bundle and kept until [`AgentRunner::end_job`] for
+    /// the same attempt.
+    pub(crate) fn kimi_home(&self, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
+        let agents_md = self.with_bundle(job, |bundle| bundle.agents_md().map(<[u8]>::to_vec));
         let mut homes = self
             .kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(home) = homes.get(job_id) {
+        let key = Self::carry_key(job);
+        if let Some(home) = homes.get(&key) {
             return Ok(home.path().to_path_buf());
         }
-        let home = KimiHome::create_shared(self.jobs_root(cwd), job_id, self.config.job_gid)?;
+        let home = KimiHome::create(
+            self.jobs_root(cwd),
+            &job.job_id,
+            job.attempt,
+            self.config.job_gid,
+            agents_md.as_deref(),
+        )?;
         let path = home.path().to_path_buf();
-        homes.insert(job_id.to_owned(), home);
+        homes.insert(key, home);
         drop(homes);
         Ok(path)
     }
 
-    pub(crate) fn kimi_home_path(&self, job_id: &str) -> Option<PathBuf> {
+    pub(crate) fn kimi_home_path(&self, job: &Job) -> Option<PathBuf> {
         self.kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(job_id)
+            .get(&Self::carry_key(job))
             .map(|home| home.path().to_path_buf())
     }
 
-    pub(crate) fn forget_kimi_home(&self, job_id: &str) {
+    pub(crate) fn forget_kimi_home(&self, job: &Job) {
         self.kimi_homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(job_id);
+            .remove(&Self::carry_key(job));
     }
 
     fn kimi_api_key(&self, job_id: &str) -> Option<String> {
@@ -123,7 +132,7 @@ impl<R: Reporter> AgentRunner<R> {
             },
         );
         let kimi_home = self
-            .kimi_home(&job.job_id, cwd)
+            .kimi_home(job, cwd)
             .unwrap_or_else(|_| self.jobs_root(cwd).join(".kimi").join(&job.job_id));
         let key = self.kimi_api_key(&job.job_id);
         let mut env = kimi::env(
@@ -138,15 +147,12 @@ impl<R: Reporter> AgentRunner<R> {
             env.remove(&OsString::from(kimi::API_KEY_ENV));
         }
         env.extend(self.git_env(&job.job_id));
-        let bundle = applied
-            .as_deref()
-            .map_or(&self.config.bundle, |applied| &applied.bundle);
         AgentSpec {
             argv,
             env,
             cwd: cwd.to_path_buf(),
             stamp: VersionStamp {
-                bundle_sha: bundle.sha256(),
+                bundle_sha: self.bundle_sha(job),
                 ..VersionStamp::default()
             },
             otel: false,

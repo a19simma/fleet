@@ -95,6 +95,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: infra/check-kinds.sh
       - run: infra/test-check-kinds.sh
+      - run: sh deploy/box/test-install.sh
 
   scan:
     runs-on: ubuntu-latest

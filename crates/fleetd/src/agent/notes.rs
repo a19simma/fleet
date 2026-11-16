@@ -3,7 +3,8 @@
 //! [`dropped_subagent_events`] resolves the Profile selection against the catalog for the
 //! job's runner and returns one phase event per subagent item the runner dropped. Only Kimi
 //! drops subagents, so a Claude or Codex job gets none. Items an admin disabled get no note
-//! here: the runner did not drop them.
+//! here: the runner did not drop them. Only a Job with a legacy Catalog snapshot (ADR-0078)
+//! gets Catalog notes; a Job without one gets none.
 
 use fleet_core::catalog::{
     CatalogEntry, CatalogKind, NoteReason, ResolveError, RunnerKind, resolve,
@@ -41,14 +42,15 @@ pub fn sanitise_note(text: &str, redactor: &Redactor) -> String {
 /// One phase event per subagent item `agent` cannot load.
 ///
 /// Events take `first_seq`, `first_seq + 1` and so on, all stamped `ts_ms`, and their
-/// `detail` goes through [`sanitise_note`]. An unknown agent gets none. At most
+/// `detail` goes through [`sanitise_note`]. An unknown agent gets none, and so does a Job
+/// whose legacy snapshot `catalog` is empty, whatever its selection names. At most
 /// [`MAX_DROPPED_NOTES`] items are named; the rest collapse into one "and N more dropped" note.
 /// No event takes a `seq` of [`MAX_EVENTS_PER_JOB`] or more, the server drops those, and the
 /// sequence stops instead of wrapping or repeating at `u32::MAX`.
 ///
 /// # Errors
 ///
-/// Returns the [`ResolveError`] of a selection or catalog that does not resolve.
+/// Returns the [`ResolveError`] of a selection or non-empty catalog that does not resolve.
 pub fn dropped_subagent_events(
     agent: &str,
     selection: &Selection,
@@ -57,6 +59,9 @@ pub fn dropped_subagent_events(
     first_seq: u32,
     ts_ms: u64,
 ) -> Result<Vec<pb::JobEvent>, ResolveError> {
+    if catalog.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some(kind) = runner_kind(agent) else {
         return Ok(Vec::new());
     };
@@ -95,4 +100,60 @@ pub fn dropped_subagent_events(
         seq = current.checked_add(1);
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_core::catalog::CatalogItem;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn snapshot(ids: &[&str]) -> Result<Vec<CatalogEntry>, Box<dyn std::error::Error>> {
+        ids.iter()
+            .map(|id| {
+                Ok(CatalogEntry::new(
+                    CatalogItem::new(CatalogKind::Subagent, id, id, "body")?,
+                    true,
+                ))
+            })
+            .collect()
+    }
+
+    fn kimi_notes(
+        selection: &Selection,
+        catalog: &[CatalogEntry],
+    ) -> Result<Vec<pb::JobEvent>, ResolveError> {
+        dropped_subagent_events(
+            kimi::NAME,
+            selection,
+            catalog,
+            &Redactor::new(Vec::<String>::new()),
+            0,
+            0,
+        )
+    }
+
+    #[test]
+    fn a_job_without_a_snapshot_gets_no_catalog_note_whatever_its_selection_names() -> TestResult {
+        let selection = Selection::from_json(br#"[{"item_id":"agent-0"}]"#)?;
+        assert_eq!(kimi_notes(&selection, &[])?, Vec::new());
+        assert_eq!(kimi_notes(&Selection::default(), &[])?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_with_a_legacy_snapshot_gets_a_catalog_note_per_dropped_subagent() -> TestResult {
+        let events = kimi_notes(&Selection::default(), &snapshot(&["agent-0", "agent-1"])?)?;
+        let details: Vec<_> = events.iter().filter_map(|e| e.detail.clone()).collect();
+        assert_eq!(
+            details,
+            [
+                "kimi has no subagents: dropped agent-0",
+                "kimi has no subagents: dropped agent-1"
+            ]
+        );
+        Ok(())
+    }
 }

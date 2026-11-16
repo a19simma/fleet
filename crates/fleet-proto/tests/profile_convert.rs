@@ -7,8 +7,9 @@ use fleet_core::model_allowlist::ModelAllowlistError;
 use fleet_core::{ItemId, MAX_SELECTION, Selection, SelectionError, Visibility};
 use fleet_proto::v1::{self, CatalogKind as WireKind, ProfileVisibility, SelectionEntry};
 use fleet_proto::{
-    ProfileConvertError, capability_from_text, capability_to_text, catalog_entry_from_wire,
-    catalog_entry_to_wire, catalog_kind_from_wire, catalog_kind_to_wire, model_allowlist_from_wire,
+    LayerPinConvertError, LayerPins, PinnedLayer, ProfileConvertError, capability_from_text,
+    capability_to_text, catalog_entry_from_wire, catalog_entry_to_wire, catalog_kind_from_wire,
+    catalog_kind_to_wire, layer_pins_from_wire, layer_pins_to_wire, model_allowlist_from_wire,
     model_allowlist_to_wire, selection_from_wire, selection_to_wire, visibility_from_wire,
     visibility_to_wire,
 };
@@ -411,4 +412,105 @@ fn a_blob_reply_catalog_round_trips_through_encode_and_convert() {
         .collect();
     assert_eq!(back, Ok(entries));
     assert!(fleet_proto::validate_blob_catalog(&decoded.catalog));
+}
+
+fn pin(version: u32, fill: char) -> v1::LayerPin {
+    v1::LayerPin {
+        version,
+        hash: fill.to_string().repeat(64),
+    }
+}
+
+#[test]
+fn job_layer_pins_round_trip_through_the_job_message() {
+    use prost::Message;
+    let wire = v1::JobLayerPins {
+        platform: Some(pin(3, 'a')),
+        platform_off: false,
+        box_layer: Some(pin(7, '0')),
+    };
+    let job = v1::Job {
+        layer_pins: Some(wire.clone()),
+        ..v1::Job::default()
+    };
+    let decoded = v1::Job::decode(job.encode_to_vec().as_slice()).ok();
+    assert_eq!(decoded.and_then(|j| j.layer_pins), Some(wire.clone()));
+    let core = layer_pins_from_wire(&wire);
+    assert_eq!(core.as_ref().map(layer_pins_to_wire), Ok(wire));
+    let platform = core.ok().and_then(|p| p.platform().cloned());
+    assert_eq!(platform.as_ref().map(PinnedLayer::version), Some(3));
+    assert_eq!(
+        platform.as_ref().map(PinnedLayer::hash),
+        Some("a".repeat(64).as_str())
+    );
+}
+
+#[test]
+fn job_layer_pins_off_and_absent_round_trip() {
+    for wire in [
+        v1::JobLayerPins {
+            platform: None,
+            platform_off: true,
+            box_layer: None,
+        },
+        v1::JobLayerPins::default(),
+    ] {
+        let core = layer_pins_from_wire(&wire);
+        assert_eq!(
+            core.as_ref().map(LayerPins::platform_off),
+            Ok(wire.platform_off)
+        );
+        assert_eq!(core.as_ref().map(layer_pins_to_wire), Ok(wire));
+    }
+}
+
+#[test]
+fn job_layer_pins_refuse_bad_values() {
+    let cases = [
+        (pin(0, 'a'), LayerPinConvertError::InvalidVersion),
+        (pin(1, 'A'), LayerPinConvertError::InvalidHash),
+        (pin(1, 'g'), LayerPinConvertError::InvalidHash),
+        (
+            v1::LayerPin {
+                version: 1,
+                hash: "a".repeat(63),
+            },
+            LayerPinConvertError::InvalidHash,
+        ),
+        (
+            v1::LayerPin {
+                version: 1,
+                hash: "a".repeat(65),
+            },
+            LayerPinConvertError::InvalidHash,
+        ),
+        (
+            v1::LayerPin {
+                version: 1,
+                hash: format!("{}\u{e9}", "a".repeat(62)),
+            },
+            LayerPinConvertError::InvalidHash,
+        ),
+    ];
+    for (bad, want) in cases {
+        let as_platform = v1::JobLayerPins {
+            platform: Some(bad.clone()),
+            ..v1::JobLayerPins::default()
+        };
+        let as_box = v1::JobLayerPins {
+            box_layer: Some(bad),
+            ..v1::JobLayerPins::default()
+        };
+        assert_eq!(layer_pins_from_wire(&as_platform).err(), Some(want));
+        assert_eq!(layer_pins_from_wire(&as_box).err(), Some(want));
+    }
+    let both = v1::JobLayerPins {
+        platform: Some(pin(1, 'a')),
+        platform_off: true,
+        box_layer: None,
+    };
+    assert_eq!(
+        layer_pins_from_wire(&both).err(),
+        Some(LayerPinConvertError::PlatformOffWithPin)
+    );
 }

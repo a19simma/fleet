@@ -9,9 +9,10 @@ mod convert;
 mod notice;
 pub use classify::{Reason, classify};
 pub use convert::{
-    ConvertError, ProfileConvertError, ShellCommandRecord, TimingConvertError, TimingSpanRecord,
-    capability_from_text, capability_to_text, catalog_entry_from_wire, catalog_entry_to_wire,
-    catalog_kind_from_wire, catalog_kind_to_wire, model_allowlist_from_wire,
+    ConvertError, LayerPinConvertError, LayerPins, PinnedLayer, ProfileConvertError,
+    ShellCommandRecord, TimingConvertError, TimingSpanRecord, capability_from_text,
+    capability_to_text, catalog_entry_from_wire, catalog_entry_to_wire, catalog_kind_from_wire,
+    catalog_kind_to_wire, layer_pins_from_wire, layer_pins_to_wire, model_allowlist_from_wire,
     model_allowlist_to_wire, queued_event, selection_from_wire, selection_to_wire,
     shell_commands_from_wire, spans_from_wire, validate_box, visibility_from_wire,
     visibility_to_wire,
@@ -25,7 +26,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The only host of the first hop of a release download.
 pub const UPDATE_FIRST_HOP_HOST: &str = "github.com";
 
-/// The asset hosts a redirect may name, besides the first-hop host [`UPDATE_FIRST_HOP_HOST`]. Exact names only.
+/// The asset hosts a redirect may name, besides the first-hop host [`UPDATE_FIRST_HOP_HOST`].
+/// Exact names only.
 pub const UPDATE_REDIRECT_HOSTS: [&str; 2] = [
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
@@ -149,30 +151,6 @@ pub fn user_id_from_wire(raw: u64) -> Option<i64> {
 /// Longest catalog item content in bytes. The `catalog_items.content` CHECK of migration 0024
 /// carries the same number, and a test pins the two equal.
 pub const MAX_CATALOG_CONTENT_BYTES: usize = fleet_core::catalog::MAX_BODY_BYTES;
-
-/// Whether `content` is a legal catalog item content length: 1 to [`MAX_CATALOG_CONTENT_BYTES`]
-/// bytes.
-pub fn validate_catalog_content(content: &str) -> bool {
-    (1..=MAX_CATALOG_CONTENT_BYTES).contains(&content.len())
-}
-
-/// Page size a catalog list uses when the request asks for 0.
-pub const DEFAULT_CATALOG_PAGE: u32 = 50;
-
-/// Largest catalog list page. The server cuts a larger `page_size` to this.
-pub const MAX_CATALOG_PAGE: u32 = 200;
-
-/// Longest catalog list cursor in bytes: the longest item id.
-pub const MAX_CATALOG_CURSOR_BYTES: usize = fleet_core::ItemId::MAX_LEN;
-
-/// Whether `after_id` is a legal catalog list cursor: empty, or at most
-/// [`MAX_CATALOG_CURSOR_BYTES`] bytes of ASCII lowercase letters, digits, `_` and `-`.
-pub fn validate_catalog_cursor(after_id: &str) -> bool {
-    after_id.len() <= MAX_CATALOG_CURSOR_BYTES
-        && after_id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-}
 
 /// Most catalog items a `GetProfileBlobReply` snapshot carries.
 pub const MAX_BLOB_CATALOG_ITEMS: usize = 256;
@@ -373,6 +351,71 @@ pub const ERR_NEEDS_USER_TOKEN: &str = "credentials need a user token";
 /// `PERMISSION_DENIED` message: an Environment RPC needs a per-user token. The shared client
 /// token acts as the bootstrap user and names no person.
 pub const ERR_ENV_NEEDS_USER_TOKEN: &str = "environments need a user token";
+
+pub use fleet_core::MAX_LAYER_TEXT_BYTES;
+
+/// Decode cap on one layer reply: the layer text cap plus room for the other fields.
+pub const MAX_LAYER_REPLY_BYTES: usize = MAX_LAYER_TEXT_BYTES + 1024;
+
+/// Decode cap on one `ListInlineContent` reply: the server's 1 MiB message cap, which bounds its
+/// 512 KiB of bodies plus the other fields.
+pub const MAX_INLINE_REPLY_BYTES: usize = 1024 * 1024;
+
+/// Most Jobs of one Batch a pull reads: the per-Batch Profile cap with one Job per Profile.
+pub const MAX_BATCH_JOBS: usize = 16;
+
+/// Profiles asked for per `ListProfiles` call of a full pull. A longer page is refused.
+pub const PULL_PAGE: u32 = 200;
+
+/// Most Profiles one full pull reads: 5000 pages of [`PULL_PAGE`].
+pub const MAX_PULL_PROFILES: usize = 5_000 * PULL_PAGE as usize;
+
+/// Most Platform layer versions one `ListPlatformLayerVersions` reply carries, newest first.
+pub const MAX_LAYER_VERSIONS_LISTED: usize = 500;
+
+/// gRPC path prefix of the `FleetLayers` service.
+pub const LAYERS_PATH: &str = "/fleet.v1.FleetLayers/";
+
+/// gRPC path of `SetPlatformLayer`, the one admin-only layer RPC.
+pub const SET_PLATFORM_LAYER_PATH: &str = "/fleet.v1.FleetLayers/SetPlatformLayer";
+
+/// `PERMISSION_DENIED` text for a layer RPC called without a per-user API token.
+pub const ERR_LAYERS_NEED_USER_TOKEN: &str = "layers need a user token";
+
+/// `NOT_FOUND` text for a Box layer that is missing or not the caller's.
+pub const ERR_BOX_LAYER_NOT_FOUND: &str = "box layer not found";
+
+/// `NOT_FOUND` text for a user-scope Job read when the Job is unknown or not the caller's.
+///
+/// Another user's Job, an unknown Job and an invalid id all get it.
+pub const ERR_JOB_NOT_FOUND: &str = "job not found";
+
+/// `PERMISSION_DENIED` text for `ListInlineContent` from any caller but a stored admin.
+pub const ERR_INLINE_CONTENT_ADMIN_ONLY: &str = "inline content review needs an admin";
+
+/// `INVALID_ARGUMENT` text for a `ListInlineContent` page token the server did not issue.
+pub const ERR_INLINE_CONTENT_PAGE_TOKEN: &str = "invalid page token";
+
+/// `PERMISSION_DENIED` text for `GetJobPins` without a user caller.
+pub const ERR_JOB_PINS_NEED_USER_TOKEN: &str = "job pins need a user token";
+
+/// `NOT_FOUND` text for `GetJobLayers` when no running Job matches the lease and the Box.
+///
+/// An unknown Job, an invalid id, another Box, a wrong attempt and an expired lease all get it.
+pub const ERR_JOB_LAYERS_NOT_FOUND: &str = "job layers not found";
+
+/// `FAILED_PRECONDITION` text for `GetJobLayers` when a stored layer row does not match the Job
+/// pin.
+pub const ERR_JOB_LAYER_PIN_MISMATCH: &str = "job layer does not match its pin";
+
+/// `NOT_FOUND` text for a missing Platform layer version.
+pub const ERR_PLATFORM_LAYER_NOT_FOUND: &str = "platform layer not found";
+
+/// `INVALID_ARGUMENT` text for layer text over [`MAX_LAYER_TEXT_BYTES`].
+pub const ERR_LAYER_TOO_LARGE: &str = "layer text is too large";
+
+/// `INVALID_ARGUMENT` text for a Box layer set without an append or replace mode.
+pub const ERR_BOX_LAYER_MODE: &str = "box layer mode must be append or replace";
 
 /// The `SubmitJobRequest.environment` value that asks for no Environment (ADR-0067 decision 10).
 /// No Environment name can equal it, since a name starts with a letter or a digit.
@@ -687,3 +730,56 @@ pub const MAX_IMPORT_TEXT_BYTES: usize = 524_288;
 
 /// Most bytes an export may hold in `tasks_json`. A larger project is refused.
 pub const MAX_EXPORT_TASKS_BYTES: usize = 3_145_728;
+
+#[cfg(test)]
+mod cap_tests {
+    use fleet_core::layer::MAX_LAYER_TEXT_BYTES as CORE_LAYER_TEXT_BYTES;
+
+    use super::*;
+
+    const CLI_ALL: &str = include_str!("../../fleet-cli/src/profile_sync/all.rs");
+    const CLI_BATCH: &str = include_str!("../../fleet-cli/src/profile_sync/batch.rs");
+    const SERVER_BATCHES: &str = include_str!("../../fleet-server/src/batches.rs");
+
+    fn value(source: &str, name: &str) -> Option<u64> {
+        let line = source
+            .lines()
+            .find(|l| l.contains(&format!("const {name}:")))?;
+        let expr = line.split_once('=')?.1.trim().trim_end_matches(';');
+        expr.split('*')
+            .map(|f| f.trim().replace('_', "").parse::<u64>().ok())
+            .try_fold(1_u64, |acc, f| f.map(|f| acc * f))
+    }
+
+    #[test]
+    fn max_batch_jobs_equals_server_batch_profile_cap() {
+        assert_eq!(
+            value(SERVER_BATCHES, "MAX_BATCH_PROFILES"),
+            Some(MAX_BATCH_JOBS as u64)
+        );
+        assert_eq!(
+            value(CLI_BATCH, "MAX_BATCH_JOBS"),
+            Some(MAX_BATCH_JOBS as u64)
+        );
+    }
+
+    #[test]
+    fn max_layer_reply_bytes_equals_core_text_cap_plus_framing() {
+        assert_eq!(MAX_LAYER_REPLY_BYTES, CORE_LAYER_TEXT_BYTES + 1024);
+    }
+
+    #[test]
+    fn pull_page_equals_cli_page() {
+        assert_eq!(value(CLI_ALL, "PULL_PAGE"), Some(u64::from(PULL_PAGE)));
+    }
+
+    #[test]
+    fn max_pull_profiles_equals_cli_page_bound() {
+        let pages = value(CLI_ALL, "MAX_PULL_PAGES");
+        let page = value(CLI_ALL, "PULL_PAGE");
+        assert_eq!(
+            pages.zip(page).map(|(a, b)| a * b),
+            Some(MAX_PULL_PROFILES as u64)
+        );
+    }
+}

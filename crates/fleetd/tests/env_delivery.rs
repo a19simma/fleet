@@ -620,6 +620,12 @@ fn a_group_shared_tree_stays_with_the_process_uid_and_is_0750_dir_0440_files() -
 struct Silent;
 
 impl Reporter for Silent {
+    fn job_layers(
+        &self,
+        _request: fleet_proto::v1::GetJobLayersRequest,
+    ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send {
+        std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+    }
     fn report(
         &self,
         _: ReportJobRequest,

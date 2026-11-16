@@ -9,7 +9,7 @@ Kubernetes manifests for fleet-server. fleet-ui is not deployed: `deployment-ui.
 - `deployment-ui.yaml`: not deployed, kept for later. The fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
 - `service-ui.yaml`: not deployed, kept for later. A ClusterIP Service `fleet-ui` on port 3000, named `http`.
 - `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`; ports 7070 and 7072 stay open. On fleet-ui, port 3000 stays open. With fleet-ui not deployed, no pod in this directory matches `app: fleet-ui`; the PoC frontends reach 7071 through an operator-repo policy. See NetworkPolicy below.
-- `kustomization.yaml`: lists the deployed manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag `0.5.0-rc.1`. That tag is a baseline floor. It lists neither the fleet-ui manifests nor the fleet-ui image.
+- `kustomization.yaml`: lists the deployed manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag `0.5.0`. That tag is a baseline floor. It lists neither the fleet-ui manifests nor the fleet-ui image.
 - `master-key-generator.yaml` and `master-key-externalsecret.yaml`: an external-secrets Password generator and an ExternalSecret that create Secret `fleet-master-key` once. See Master key. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` do the same for the bootstrap password. See Bootstrap password.
 - `check-master-key-kind.sh`: creates a uniquely named kind cluster, installs external-secrets, applies both objects, and proves a restricted pod reads the key ring file, the mount is read-only, and the key survives a forced sync, a controller restart and an ExternalSecret recreate. It deletes only its own cluster. Needs `kind`, `kubectl`, `helm` and network access.
 - `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, NetworkPolicy, ServiceAccount, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
@@ -17,7 +17,7 @@ Kubernetes manifests for fleet-server. fleet-ui is not deployed: `deployment-ui.
 
 ## Allowed kinds
 
-Deployment, Service, ExternalSecret, Password (the external-secrets generator), NetworkPolicy, ServiceAccount, in namespace `fleet-server`. The operator adds NetworkPolicy and ServiceAccount to the Argo CD project's allowed kinds before syncing this change. `serviceaccount.yaml` defines `fleet-server` with `automountServiceAccountToken: false`. The Deployment mounts a projected volume at `/var/run/secrets/kubernetes.io/serviceaccount` with a token for the API server audience and `ca.crt` from `kube-root-ca.crt`, so fleet-server fetches the cluster JWKS with its own token (ADR-0073). No subPath, so the kubelet rotates the token. ClusterRoleBinding and CiliumNetworkPolicy stay out of `infra/`; the operator's repo owns the CNP. The Argo CD project that owns the Application allows nothing else, and CI runs `check-kinds.sh` so a change outside that set fails before merge. The check also rejects Service shapes `NodePort`, `LoadBalancer`, `ExternalName` and `externalIPs`.
+Deployment, Service, ExternalSecret, Password (the external-secrets generator), NetworkPolicy, ServiceAccount, in namespace `fleet-server`. The operator adds NetworkPolicy and ServiceAccount to the Argo CD project's allowed kinds before syncing this change. `serviceaccount.yaml` defines `fleet-server` with `automountServiceAccountToken: false`. The Deployment mounts a projected volume at `/var/run/secrets/kubernetes.io/serviceaccount` with a token for the API server audience and `ca.crt` from `kube-root-ca.crt`, so fleet-server fetches the cluster JWKS with its own token (ADR-0082). No subPath, so the kubelet rotates the token. ClusterRoleBinding and CiliumNetworkPolicy stay out of `infra/`; the operator's repo owns the CNP. The Argo CD project that owns the Application allows nothing else, and CI runs `check-kinds.sh` so a change outside that set fails before merge. The check also rejects Service shapes `NodePort`, `LoadBalancer`, `ExternalName` and `externalIPs`.
 
 The check does not cover `runAsUser`, `capabilities.add` or `serviceAccountName`. Pod Security `restricted` and the operator cover those.
 
@@ -124,10 +124,46 @@ The root filesystem is read-only. An `emptyDir` at `/tmp` gives Node a writable 
 
 ## NetworkPolicy
 
-`networkpolicy.yaml` limits port 7071 on fleet-server to pods labelled `app: fleet-ui`. NetworkPolicies add to each other, so a policy in the operator's repo widens this one. Its callers are the two PoC frontends, s4 (`fleet-poc`) and s5 (`fleet-poc-kit`), which run in the `fleet-poc` namespace of the operator's homelab cluster and reach 7071 through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`, and `fleet-ui`, which is built and not deployed (excluded from `infra/kustomization.yaml`). ADR-0073 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. Operator items:
+`networkpolicy.yaml` limits port 7071 on fleet-server to pods labelled `app: fleet-ui`. NetworkPolicies add to each other, so a policy in the operator's repo widens this one. Its callers are the two PoC frontends, s4 (`fleet-poc`) and s5 (`fleet-poc-kit`), which run in the `fleet-poc` namespace of the operator's homelab cluster and reach 7071 through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`, and `fleet-ui`, which is built and not deployed (excluded from `infra/kustomization.yaml`). ADR-0082 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. Operator items:
 
 - The cluster CNI must enforce NetworkPolicy. Without enforcement the policy is a no-op and any pod in the cluster reaches 7071.
 - fleet-ui port 3000 admits ingress from anywhere, because this repo does not know the gateway's namespace. The operator narrows it to the gateway namespace in its own repo.
+
+## Catalog conversion
+
+The server converts Catalog Selections into inline Profile content at startup, after the schema migrations and before it serves (ADR-0078). `crates/fleet-server/src/main.rs` calls `convert(pool, Mode::Apply)` on every start. One `catalog_conversion_run` row ends the conversion: once it exists, a later start converts nothing, so a Profile saved after the first run keeps its content. A Catalog row that fails to decode is skipped and counted, and an ungranted tool is dropped and counted in `tools_dropped`. The log line `catalog conversion finished` carries counts only (`converted`, `unchanged`, `skipped`, `tools_dropped`), never a Profile or item name. A conversion error stops startup.
+
+Migrations for this release:
+
+| Migration | Change |
+| --- | --- |
+| 0051 | instruction layer tables: Platform layer and Box layer versions (ADR-0080) |
+| 0052 | `catalog_conversion` (one row per Profile: `converted`, `unchanged` or `skipped` with a reason) and `catalog_conversion_run` (counts per run) |
+| 0053 | `batch.with_box_layer`, off by default |
+| 0054 | `batch.box_layer_ref_set` and `batch.box_layer_ref_hash`, the Box layer reference of a Batch (ADR-0080) |
+
+Migration 0055, which drops `catalog_items`, has not shipped. Every skipped Profile needs resolving before it lands: its owner saves a fixed version, or an admin records the skip as accepted.
+
+Preview the conversion without writing. The pod already has `FLEET_DATABASE_URL`. Inferred, not part of the design: the exec target `deploy/fleet-server` and the binary on the image `PATH`.
+
+```sh
+kubectl -n fleet-server exec deploy/fleet-server -- fleet-server admin catalog-convert --dry-run
+```
+
+The bare form, with `FLEET_DATABASE_URL` set:
+
+```sh
+fleet-server admin catalog-convert --dry-run
+```
+
+It prints the report to stdout. Any other argument list runs the other admin commands. Review the converted content as an admin with the CLI:
+
+```sh
+fleet admin inline list
+fleet admin inline show <owner> <profile> [--kind skill|context|subagent|tool] [--name <item>]
+```
+
+`list` prints one line per inline item of every Profile, without bodies. `show` prints the bodies of one Profile; `--name` needs `--kind`. Both exit 1 when the caller is not an admin and 5 when a reply breaks a size, page or shape check.
 
 ## Image tag
 
@@ -137,7 +173,7 @@ The Argo CD Image Updater with the `argocd` write-back method overrides the kust
 
 A push to `main` here deploys code into the `fleet-server` namespace. A Deployment can read the namespace Secret and connect to the database. Protect `main`: require review and passing checks, and restrict who can push.
 
-Pod Security `restricted`, the quota and any network policy beyond `networkpolicy.yaml` sit in the operator's repo to limit what a bad Deployment can do. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
+Pod Security `restricted`, the quota and the network policy sit in the operator's repo to limit what a bad Deployment can do. The Deployment rolls with `maxSurge: 0`: the quota leaves no room for a second fleet-server pod beside the running one, so an upgrade stops the old pod before the new one starts and the server is down for the length of one pod start. The pod spec here already meets `restricted`: non-root, seccomp `RuntimeDefault`, no privilege escalation, all capabilities dropped, read-only root filesystem and no service account token.
 
 ## Local check
 

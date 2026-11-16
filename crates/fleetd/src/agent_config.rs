@@ -24,6 +24,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::jobenv::{share_dir, share_tree};
+
+/// The instruction file name of runners other than claude.
+pub const AGENTS_MD: &str = "AGENTS.md";
 use crate::jobsock::ServiceName;
 use crate::workspace::validate_job_id;
 
@@ -156,6 +159,15 @@ impl Bundle {
 
     pub(crate) fn files(&self) -> &BTreeMap<PathBuf, Vec<u8>> {
         &self.files
+    }
+
+    /// The `AGENTS.md` bytes of the bundle, the Composed text with the context files inline.
+    ///
+    /// fleetd copies them into the per-attempt `CODEX_HOME` or `KIMI_CODE_HOME`, where Codex
+    /// and Kimi Code read them; neither runner expands an `@` import line.
+    #[must_use]
+    pub fn agents_md(&self) -> Option<&[u8]> {
+        self.files.get(Path::new(AGENTS_MD)).map(Vec::as_slice)
     }
 
     /// Copies and checks the directory at `dir` over the embedded defaults.

@@ -1,6 +1,6 @@
 # Users and auth
 
-Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Service authentication on the internal listener (SEC-001) is decided in ADR-0073, built and wired on 7071; `infra/` ships the env, so it closes on the dev instance at the next deploy. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069, ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`), ADR-0073 (workload identity on the internal listener, built and wired), and by the 2026-11-15 amendment below (extra trusted passkey origins, built and wired, removed by 2026-11-29). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
+Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Service authentication on the internal listener (SEC-001) is decided in ADR-0082, built and wired on 7071; `infra/` ships the env, so it closes on the dev instance at the next deploy. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069, ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`), ADR-0078, ADR-0080, ADR-0081, ADR-0082 (workload identity on the internal listener, built and wired), and by the 2026-11-15 amendment below (extra trusted passkey origins, built and wired, removed by 2026-11-29). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
 
 Credentials and the web UI make Fleet multi-user. The shared client token cannot say whose a Job or a credential is. This ADR adds users, browser login, per-user API tokens and Job ownership.
 
@@ -88,7 +88,7 @@ Postgres also holds users, passkeys, sessions and API tokens. Auth on `FleetQuer
 
 ## Amendment (ADR-0072): the session arm on gRPC
 
-The SvelteKit server forwards the browser's session cookie value as `x-fleet-session` and the session's CSRF token as `x-fleet-csrf` gRPC metadata. Only the internal listener reads them. `fleet-server` binds it at `FLEET_INTERNAL_LISTEN` (unset: no internal listener; the image and the Deployment use `0.0.0.0:7071`) and serves the same services there with the session arm on. No route targets it. Its callers are the two PoC frontends, s4 (`fleet-poc`) and s5 (`fleet-poc-kit`), which run in the `fleet-poc` namespace of the operator's homelab cluster and reach 7071 through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`, and `fleet-ui`, which is built and not deployed (excluded from `infra/kustomization.yaml`). ADR-0073 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. The public listener refuses any request that carries `x-fleet-session` with `UNAUTHENTICATED` "a session is not valid on this listener".
+The SvelteKit server forwards the browser's session cookie value as `x-fleet-session` and the session's CSRF token as `x-fleet-csrf` gRPC metadata. Only the internal listener reads them. `fleet-server` binds it at `FLEET_INTERNAL_LISTEN` (unset: no internal listener; the image and the Deployment use `0.0.0.0:7071`) and serves the same services there with the session arm on. No route targets it. Its callers are the two PoC frontends, s4 (`fleet-poc`) and s5 (`fleet-poc-kit`), which run in the `fleet-poc` namespace of the operator's homelab cluster and reach 7071 through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`, and `fleet-ui`, which is built and not deployed (excluded from `infra/kustomization.yaml`). ADR-0082 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. The public listener refuses any request that carries `x-fleet-session` with `UNAUTHENTICATED` "a session is not valid on this listener".
 
 On the internal listener `BearerAuth` resolves the session through `web_sessions` and `users` with the same 12 hour absolute and 30 minute idle limits and yields the same `Caller {user_id, is_admin}` the API token path yields. `is_admin` is read in that lookup, on every request. The lookup writes nothing. Once the admin and CSRF checks pass, `BearerAuth` moves `last_seen` to now, and only when the stored value is over 60 seconds old, so a refused request never extends the idle window.
 
@@ -102,13 +102,13 @@ On the internal listener `BearerAuth` resolves the session through `web_sessions
 
 | Service or RPC | Static Client token | Per-user API token | Browser session (internal listener only) | Box tokens |
 | --- | --- | --- | --- | --- |
-| `FleetQuery`, `FleetJobs`, `FleetBatches`, `FleetJudge`, `FleetProfiles`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetCatalog`, `FleetHosts` (user RPCs) | yes | yes | yes | no |
+| `FleetQuery`, `FleetJobs`, `FleetBatches`, `FleetJudge`, `FleetProfiles`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetHosts` (user RPCs) | yes | yes | yes | no |
 | `FleetEdit` (`DecideEdit` excepted), `FleetCredentials` | yes | yes | yes | no |
-| `DecideEdit`, `FleetEnvironments`, `FleetBoxTokens` | no | yes | yes | no |
+| `DecideEdit`, `GetJobPins`, `FleetEnvironments`, `FleetBoxTokens`, `FleetLayers` (`SetPlatformLayer` excepted) | no | yes | yes | no |
 | `FleetBoxes` (`ListBoxesPage`) | yes, as the Bootstrap user | yes | yes | no |
 | `FleetAccount.ListApiTokens`, `ListPasskeys` | no | yes | yes | no |
 | `FleetSession`, `FleetAccount.CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken`, `DeletePasskey` | no | no | yes | no |
-| Admin services | no | admin user | admin user | no |
+| Admin services, `FleetLayers.SetPlatformLayer` | no | admin user | admin user | no |
 | `FleetIngest`, `FleetWorker` | no | no | no | yes |
 
 Inferred, not part of the design: the rows for `FleetCredentials`, `FleetProfiles` and the other pre-existing client services follow the client scope in `requirement` (`CLIENT_SERVICES` in `crates/fleet-server/src/auth.rs`); ADR-0072 names only the person-only and admin rows.
@@ -161,3 +161,18 @@ Status: built and wired. A deployment can let passkeys registered for the primar
 ### Removal
 
 `FLEET_WEB_EXTRA_ORIGINS` is removed by 2026-11-29 (maintainer decision, 2026-11-15). When the PoC comparison ends, and no later than that date, the operator removes `FLEET_WEB_EXTRA_ORIGINS` from its patch and the placeholder entry from `infra/deployment.yaml`, and redeploys. The well-known route then answers 404, the extra origins lose trust on the next start, and sessions minted on the PoC hosts stay valid on those hosts only until they expire or an admin ends them. Inferred, not part of the design: deleting the `web_sessions` rows created through a PoC host ends them at once; the server records no origin per session, so this needs a sign-out on that host or a `reset-passkeys` for the user.
+
+## Amendment (ADR-0078, ADR-0080, ADR-0081)
+
+The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
+
+| Service | RPC | Scope | Caller rule |
+|---|---|---|---|
+| `FleetLayers` | `GetPlatformLayer` | Client | Per-user API token; every signed-in User reads it. The static Client token is refused. |
+| `FleetLayers` | `ListPlatformLayerVersions` | Client | Per-user API token; every signed-in User reads it. The static Client token is refused. |
+| `FleetLayers` | `SetPlatformLayer` | Client | Admin user API token only. |
+| `FleetLayers` | `GetBoxLayer` | Client | Per-user API token of the User holding an active per-Box token for that Box name; any other caller gets `NOT_FOUND`. |
+| `FleetLayers` | `SetBoxLayer` | Client | Same rule as `GetBoxLayer`. A per-Box token never writes a layer. |
+| `FleetJobs` | `GetJobPins` | Client | Per-user API token of the Job owner. The static client token is refused with `PERMISSION_DENIED` and `job pins need a user token` before it maps to the bootstrap user. An admin who does not own the Job, any other caller, an unknown Job and an invalid id get `NOT_FOUND` with `job not found`. |
+| `FleetProfiles` | `ListInlineContent` | Client | Admin user API token only (ADR-0078). |
+| `FleetWorker` | `GetJobLayers` | Box | Box token or per-Box token. A per-Box token naming another Box gets `PERMISSION_DENIED`; no running Job for the lease and Box gives `NOT_FOUND`. |

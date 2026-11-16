@@ -347,6 +347,13 @@ mod tests {
     struct Quiet;
 
     impl Reporter for Quiet {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
         fn report(
             &self,
             _: ReportJobRequest,
@@ -393,6 +400,13 @@ mod tests {
             _: Request<GetProfileBlobRequest>,
         ) -> Result<Response<GetProfileBlobReply>, Status> {
             Err(Status::unimplemented("unused"))
+        }
+
+        async fn get_job_layers(
+            &self,
+            _: Request<fleet_proto::v1::GetJobLayersRequest>,
+        ) -> Result<Response<fleet_proto::v1::GetJobLayersReply>, Status> {
+            Ok(Response::new(fleet_proto::v1::GetJobLayersReply::default()))
         }
 
         async fn get_job_transcript(
@@ -1012,7 +1026,7 @@ mod tests {
                 .get(std::ffi::OsStr::new("CODEX_HOME"))
                 .ok_or("CODEX_HOME")?,
         );
-        assert_eq!(home, dir.path().join(".codex").join("job1"));
+        assert_eq!(home, dir.path().join(".codex").join("job1.0"));
         assert!(home.join("config.toml").is_file());
         assert_eq!(codex_spec(&runner, dir.path(), "job1"), spec);
         runner.end_job(&codex_job("job1"));
@@ -1068,6 +1082,14 @@ mod tests {
         runner.agent_spec(&job, &dir.join("work"), &dir.join("home"))
     }
 
+    fn kimi_job() -> Job {
+        Job {
+            job_id: "job1".into(),
+            agent: "kimi".into(),
+            ..Job::default()
+        }
+    }
+
     #[tokio::test]
     async fn the_kimi_home_is_shared_with_the_job_group_like_the_claude_home()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1075,7 +1097,7 @@ mod tests {
         let (mut runner, _book, dir) = fixture_kind(true, "kimi_membership_key").await?;
         let gid = std::fs::metadata(dir.path())?.gid();
         runner.config.job_gid = Some(gid);
-        let home = runner.kimi_home("job1", &dir.path().join("work"))?;
+        let home = runner.kimi_home(&kimi_job(), &dir.path().join("work"))?;
         for path in [home.parent().ok_or("parent")?, home.as_path()] {
             let meta = std::fs::metadata(path)?;
             assert_eq!(
@@ -1098,7 +1120,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         let (runner, _book, dir) = fixture_kind(true, "kimi_membership_key").await?;
-        let home = runner.kimi_home("job1", &dir.path().join("work"))?;
+        let home = runner.kimi_home(&kimi_job(), &dir.path().join("work"))?;
         assert_eq!(
             std::fs::metadata(&home)?.permissions().mode() & 0o777,
             0o700
@@ -1177,7 +1199,7 @@ mod tests {
                 .get(std::ffi::OsStr::new("KIMI_CODE_HOME"))
                 .ok_or("KIMI_CODE_HOME")?,
         );
-        assert_eq!(home, dir.path().join(".kimi").join("job1"));
+        assert_eq!(home, dir.path().join(".kimi").join("job1.0"));
         assert_eq!(
             std::fs::metadata(&home)?.permissions().mode() & 0o777,
             0o700

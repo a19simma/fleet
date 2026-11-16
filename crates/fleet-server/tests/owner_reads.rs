@@ -52,6 +52,7 @@ fn job_request(key: &str) -> SubmitJobRequest {
         agent: String::new(),
         profile: String::new(),
         environment: String::new(),
+        platform_off: false,
     }
 }
 
@@ -119,6 +120,7 @@ async fn world(pool: PgPool) -> World {
                 profiles: vec!["alpha".to_owned()],
                 agent: String::new(),
                 environment: String::new(),
+                with_box_layer: false,
             },
         )
         .await
@@ -308,6 +310,7 @@ async fn a_batch_lists_only_the_callers_jobs(pool: PgPool) {
                 profiles: vec!["alpha".to_owned(), "beta".to_owned()],
                 agent: String::new(),
                 environment: String::new(),
+                with_box_layer: false,
             },
         )
         .await
@@ -558,11 +561,13 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetJobs", "GetStats:scoped"),
     ("FleetJobs", "GetJobTiming:scoped"),
     ("FleetJobs", "StreamShellLog:scoped"),
+    ("FleetJobs", "GetJobPins:scoped"),
     ("FleetProfiles", "CreateProfile:global"),
     ("FleetProfiles", "GetProfile:global"),
     ("FleetProfiles", "ListProfiles:global"),
     ("FleetProfiles", "ShareProfile:global"),
     ("FleetProfiles", "UnshareProfile:global"),
+    ("FleetProfiles", "ListInlineContent:admin-only"),
     ("FleetEnvironments", "CreateEnvironment:scoped"),
     ("FleetEnvironments", "ListEnvironments:scoped"),
     ("FleetEnvironments", "GetEnvironment:scoped"),
@@ -575,9 +580,6 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetEnvironments", "SetEnvironmentDefault:scoped"),
     ("FleetEnvironments", "GetEnvironmentDefault:scoped"),
     ("FleetEnvironments", "ClearEnvironmentDefault:scoped"),
-    ("FleetCatalog", "ListCatalog:admin-only"),
-    ("FleetCatalogAdmin", "UpsertCatalogItem:admin-only"),
-    ("FleetCatalogAdmin", "SetCatalogItemEnabled:admin-only"),
     ("FleetCapabilityAdmin", "GrantCapability:admin-only"),
     ("FleetCapabilityAdmin", "RevokeCapability:admin-only"),
     ("FleetCapabilityAdmin", "ListCapabilities:admin-only"),
@@ -600,6 +602,11 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetBoxTokens", "IssueBoxToken:scoped"),
     ("FleetBoxTokens", "ListBoxTokens:scoped"),
     ("FleetBoxTokens", "RevokeBoxToken:scoped"),
+    ("FleetLayers", "GetPlatformLayer:global"),
+    ("FleetLayers", "ListPlatformLayerVersions:global"),
+    ("FleetLayers", "SetPlatformLayer:admin-only"),
+    ("FleetLayers", "GetBoxLayer:scoped"),
+    ("FleetLayers", "SetBoxLayer:scoped"),
     ("FleetWork", "CreateWorkProject:scoped"),
     ("FleetWork", "ListWorkProjects:scoped"),
     ("FleetWork", "SetWorkSlices:scoped"),
@@ -636,6 +643,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetWorker", "ClaimJob:box-only"),
     ("FleetWorker", "ReportJob:box-only"),
     ("FleetWorker", "GetProfileBlob:box-only"),
+    ("FleetWorker", "GetJobLayers:box-only"),
     ("FleetWorker", "GetJobTranscript:box-only"),
     ("FleetWorker", "GetJobCredentials:box-only"),
     ("FleetWorker", "GetJobEnvironment:box-only"),

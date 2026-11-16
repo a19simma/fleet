@@ -7,6 +7,11 @@ metadata:
     app: fleet-server
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: fleet-server
@@ -43,7 +48,7 @@ spec:
                       path: ca.crt
       containers:
         - name: fleet-server
-          image: harbor.simonmalm.com/fleet/fleet-server:0.5.0-rc.1
+          image: harbor.simonmalm.com/fleet/fleet-server:0.5.0
           ports:
             - name: grpc
               containerPort: 7070

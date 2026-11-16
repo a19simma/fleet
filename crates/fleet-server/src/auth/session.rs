@@ -55,7 +55,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 ///
 /// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 39] = [
+pub const READ_RPCS: [&str; 43] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -67,7 +67,11 @@ pub const READ_RPCS: [&str; 39] = [
     "/fleet.v1.FleetJobs/StreamShellLog",
     "/fleet.v1.FleetProfiles/GetProfile",
     "/fleet.v1.FleetProfiles/ListProfiles",
-    "/fleet.v1.FleetCatalog/ListCatalog",
+    "/fleet.v1.FleetJobs/GetJobPins",
+    "/fleet.v1.FleetProfiles/ListInlineContent",
+    "/fleet.v1.FleetLayers/GetPlatformLayer",
+    "/fleet.v1.FleetLayers/ListPlatformLayerVersions",
+    "/fleet.v1.FleetLayers/GetBoxLayer",
     "/fleet.v1.FleetCapabilityAdmin/ListCapabilities",
     "/fleet.v1.FleetBatches/GetBatch",
     "/fleet.v1.FleetCredentials/ListCredentials",
@@ -105,8 +109,8 @@ pub const WRITE_RPCS: [&str; 56] = [
     "/fleet.v1.FleetProfiles/CreateProfile",
     "/fleet.v1.FleetProfiles/ShareProfile",
     "/fleet.v1.FleetProfiles/UnshareProfile",
-    "/fleet.v1.FleetCatalogAdmin/UpsertCatalogItem",
-    "/fleet.v1.FleetCatalogAdmin/SetCatalogItemEnabled",
+    "/fleet.v1.FleetLayers/SetPlatformLayer",
+    "/fleet.v1.FleetLayers/SetBoxLayer",
     "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
     "/fleet.v1.FleetCapabilityAdmin/RevokeCapability",
     "/fleet.v1.FleetJudge/SubmitJudge",

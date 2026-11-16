@@ -205,7 +205,7 @@ Existing coverage is from `fleet.proto` at this commit. "Verify" means the resea
 | Passkey ceremonies (login, setup, enroll, add) | none, stay HTTP routes proxied through Node | stay | public or session |
 | Box tokens | `IssueBoxToken`, `ListBoxTokens`, `RevokeBoxToken` | exist (the earlier page map listed no list RPC; the proto has `ListBoxTokens`) | scoped |
 | Profile detail and selection | `FleetProfiles.GetProfile`, `ListProfiles`; selection | deferred: the Profiles pages stay proxied Topcoat pages, no selection RPC yet | global |
-| Catalog detail | `FleetCatalog.GetCatalogItem` | deferred: the Catalog pages stay proxied Topcoat pages | global |
+| Catalog detail | none | dropped: ADR-0078 removed the Catalog and its pages | global |
 | Capabilities | `ListCapabilities`, `GrantCapability`, `RevokeCapability` | exist | admin |
 | Work project, items, graph, locks, defers | `FleetWork` (20 RPCs) | verify that graph and lock views need no new RPC | scoped |
 | Retro, pitfalls, edits | `FleetRetro`, `FleetEdit` | exist | scoped |
@@ -271,9 +271,9 @@ Working defaults: option one of ADR 0072 decisions 2 to 8 until the user answers
 | FleetAccount.DeletePasskey | session only, own, last passkey refused |
 | FleetAccount.CreateDeviceCode | session only |
 | FleetProfiles.SetProfileSelection | deferred, not built: Profiles stay proxied Topcoat pages |
-| FleetCatalog.GetCatalogItem | deferred, not built: Catalog stays proxied Topcoat pages |
+| FleetCatalog.GetCatalogItem | dropped: ADR-0078 removed the Catalog |
 
-Existing RPCs that change reach: `FleetCapabilityAdmin.*`, `FleetCatalogAdmin.*` and the host admin RPCs become reachable by an admin session. `DecideEdit`, `FleetEnvironments.*` and `FleetBoxTokens.*` become reachable by a person session.
+Existing RPCs that change reach: `FleetCapabilityAdmin.*`, `FleetLayers.SetPlatformLayer` and the host admin RPCs become reachable by an admin session. `DecideEdit`, `GetJobPins`, `FleetEnvironments.*`, `FleetBoxTokens.*` and `FleetLayers.*` become reachable by a person session.
 
 ## Spike results
 
@@ -332,7 +332,7 @@ The image sets `PORT=3000` and `HOST=0.0.0.0`; the Deployment does not repeat th
 
 Readiness couples `fleet-ui` to `fleet-server`: `/readyz` passes only while `fleet-server` answers. This is accepted: a `fleet-server` restart makes the UI return 503 until `fleet-server` is ready.
 
-`infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. The PoC frontends s4 and s5 reach 7071 from the `fleet-poc` namespace through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`. ADR-0073 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
+`infra/networkpolicy.yaml` admits ingress to port 7071 only from pods labelled `app: fleet-ui`. The PoC frontends s4 and s5 reach 7071 from the `fleet-poc` namespace through the operator-repo CiliumNetworkPolicy `fleet-server-poc-internal`. ADR-0082 adds service authentication (security finding SEC-001): each caller sends a projected ServiceAccount token in `x-fleet-client`, and 7071 checks it before the bearer token or session. A refused token gets `UNAUTHENTICATED` with "client identity refused", and the public listener ignores the header. The check is built and wired on 7071. SEC-001 is closed in code. `infra/` ships the fleet-server ServiceAccount, its projected token and CA volume, and the `FLEET_INTERNAL_*` env, so it closes on the dev instance at the next deploy. Ports 7070, 7072 and `fleet-ui` 3000 stay open. The policy takes effect only on a CNI that enforces NetworkPolicy.
 
 `fleet-ui` is not deployed today (see `infra/README.md`). It holds no secret. It forwards the user's session cookie to `fleet-server` on each call. `fleet-server` keeps its current environment, including `FLEET_WEB_ORIGIN` and `FLEET_WEB_RP_ID`.
 

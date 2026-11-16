@@ -4,7 +4,7 @@ Status: draft. Phase 1 is in: the listeners, the SQLite queue and the hook norma
 
 v1 cut and recovery design added 2026-10-24 (see v1 cut). ADRs 0011 to 0017 flipped to Accepted on 2026-10-24. ADR-0018 (ingest protocol) and ADR-0019 (events storage) were added and Accepted the same day. They supersede the stream and ack parts of ADR-0012, the monthly-partition line of ADR-0013 and the forwarder section below.
 
-Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. In the existing setup a VPN carries only ssh access to Boxes and Template provisioning, which are separate from fleet traffic.
+Network stance: the Fleet server is a hosted service reached over a VPN or any routable path, for example Tailscale or netbird. Tailscale is not a hard dependency. Nothing in fleetd, the server, the proto, the CLI or the ADRs depends on one VPN product. The server address is plain config and a VPN switch is a config change plus an ADR note. Tailscale is removed from the Box template and the Boxes (ADR-0073); ssh to a Box uses its LAN address.
 
 ## Background
 
@@ -433,7 +433,30 @@ Projections update in the same transaction as the event insert. The change feed 
 | `fleet watch` | none | v1: the client polls `ListFleet` and prints transitions: a session going idle, a Box going stale. Later: the `Watch` stream of `FleetUpdate`, which also covers a Job finishing with cost |
 | `fleet drain box-N` | manual | `SetDrain`, then show readiness: pueue idle, queue empty, no unpushed commits, fleetd queue pending zero |
 
-The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no VPN call, identity lookup or MagicDNS assumption. The ssh fallback and attach are the only paths that need the VPN, as ssh access. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_CLIENT_TOKEN"` for `FleetQuery` and `FleetJobs` (the box token for `FleetIngest` and `FleetWorker`): reflection sits behind the same auth interceptor, so even listing services needs the token.
+The laptop can sleep. On wake the CLI reads current state, and `ListEvents --since` replays what it missed. If the server is unreachable the CLI falls back to the ssh poll for `list` for one release, then drops it. Decided (decision 7): `fleet` is a Rust binary sharing the proto crate with the server. It reads the server address from config (`FLEET_SERVER_URL`) and makes no VPN call, identity lookup or MagicDNS assumption. The ssh fallback and attach reach a Box by its LAN address. The nushell script stays as that fallback. To debug the server with `grpcurl`, pass `-H "authorization: Bearer $FLEET_CLIENT_TOKEN"` for `FleetQuery` and `FleetJobs` (the box token for `FleetIngest` and `FleetWorker`): reflection sits behind the same auth interceptor, so even listing services needs the token.
+
+### Profile, layer and admin commands
+
+The commands below are built in the `fleet` CLI. ADRs 0075 to 0081 hold the design.
+
+| Command | What it does |
+|---|---|
+| `fleet profile capture <name>` | Capture `~/.claude`, or `--target`, into a new local profile. `--dry-run` prints dropped items and the hash only |
+| `fleet profile local`, `diff`, `rm` | List, compare and remove local profiles. `rm` needs `--force` for the active profile or a Baseline; `rm --dry-run` changes nothing |
+| `fleet profile use <name>` | Apply a local profile by a journaled switch. Refuses on Drift unless `--capture-drift <name>`, which captures only when there is Drift, or `--discard-drift`; another origin or allow rules need `--trust`. `--with-layer [<box>]` composes the pulled Platform layer, and the pulled Box layer when named, into `CLAUDE.md`; off by default |
+| `fleet profile current` | Print the active local profile, its hash, origin, provenance and drifted paths |
+| `fleet profile restore` | Apply the Baseline captured before the first `use` |
+| `fleet profile recover` | Finish or roll back an interrupted switch. `capture`, `rm`, `gc` and `use` run it first. `--dry-run` prints what it would do |
+| `fleet profile push <name>`, `push --all` | Upload a local profile. `--all` skips Baselines and refs with pull or Batch provenance. `--as` names the server profile |
+| `fleet profile pull <name>[@<version>]`, `pull --all`, `pull --from-batch <batch>` | Download, verify and store a server version under a local name. `--from-batch` needs `--job` or `--profile`. Applies nothing |
+| `fleet profile gc` | Delete store objects no ref, active pointer or journal names |
+| `fleet layer show platform\|box <name>` | Print one layer version; `--version` picks one |
+| `fleet layer pull platform\|box <name>` | Store one layer version in the local store, under `--as` or `platform` or the Box name |
+| `fleet submit --no-platform-layer` | Run a Job without the Platform layer; prints a warning |
+| `fleet batch submit --with-box-layer` | Apply each claiming Box's Box layer to the Batch Jobs |
+| `fleet admin inline list`, `show <owner> <profile>` | Admin review of inline Profile content; `show` takes `--kind` and `--name` |
+
+Every local command takes `--store`, which beats `FLEET_PROFILE_STORE`. Exit code 4 is a local conflict and 5 is refused content; each cause prints one fixed message.
 
 ## Job queue seam
 

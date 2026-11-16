@@ -148,6 +148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "asn1-rs"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1046,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "clap",
  "fleet-core",
@@ -1054,6 +1060,10 @@ dependencies = [
  "fleet-server",
  "openssl",
  "rcgen",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",
@@ -1064,20 +1074,23 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
+ "icu_casemap",
  "idna",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "toml",
  "unicode-general-category",
+ "unicode-normalization",
+ "yaml-rust2",
  "zeroize",
 ]
 
 [[package]]
 name = "fleet-forge"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "fleet-core",
  "serde_json",
@@ -1088,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "fleet-core",
  "prost",
@@ -1101,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "axum",
@@ -1143,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",
@@ -1460,6 +1473,9 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "hashlink"
@@ -1468,6 +1484,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
 dependencies = [
  "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+dependencies = [
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -1642,6 +1667,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1649,6 +1696,7 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -3191,7 +3239,7 @@ dependencies = [
  "futures-io",
  "futures-util",
  "hashbrown 0.16.1",
- "hashlink",
+ "hashlink 0.11.1",
  "indexmap",
  "log",
  "memchr",
@@ -4691,6 +4739,16 @@ dependencies = [
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",
+]
+
+[[package]]
+name = "yaml-rust2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57e5b818a27a4cd30884ea380857a5e56f7ec3ba24a3990a3cc0b95af3238e18"
+dependencies = [
+ "arraydeque",
+ "hashlink 0.12.2",
 ]
 
 [[package]]
