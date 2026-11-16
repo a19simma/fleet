@@ -29,7 +29,8 @@ ADR-0075 stores Profiles locally and applies them to a Target. Something has to 
 - **Profile layer only.** Apply writes the Profile and nothing else. The Platform and Box layers (ADR-0080) apply on the laptop only behind `fleet profile use --with-layer [<box>]`, default off. Capture never reads a layer back into a Profile.
 - **Subagents.** The `subagents` field is part of the v4 Profile hash domain. Capture reads each `<T>/agents/<name>.md` as one subagent, under the same path, cap and secret checks as skills.
 - **Secrets.** Capture runs `Profile::validate` and a CLI scan with the `fleet_core::redact` patterns over every captured text. A hit refuses the capture with exit 5 naming the file and field, never the value. Nothing is redacted, since a redacted file differs from what the user tested. Both checks are best-effort lints (ADR-0034).
-- **Managed block.** A `claude_md` that contains a marker line is refused, so a Profile cannot forge block boundaries.
+- **Managed block.** A `claude_md` that contains a marker line is refused, so a Profile cannot forge block boundaries. Apply parses `CLAUDE.md` into the text before the block, the block and the text after it, and renders the three back byte for byte. Removing the block joins the text around it with one newline. A switch from a Profile that owns only the block to one that owns the whole file, while user text sits outside the block, is refused as a conflict unless the Baseline captures that text first.
+- **`AGENTS.md`.** For runners other than claude, the plan writes `AGENTS.md` with the context text inline and no import lines (ADR-0080). The instruction cap applies to `AGENTS.md` only for a Target kind that writes it.
 
 ## Consequences
 

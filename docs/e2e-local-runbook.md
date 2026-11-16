@@ -62,13 +62,13 @@ Run these against the dev box's server. `<url>` is the server, `<box>` a Box nam
    - `fleet profile use e2e-a --target <scratch-target> --store <store-b> --with-layer` composes the pulled Platform layer into `CLAUDE.md`. `--with-layer <box>` adds that Box layer. Without the flag no layer applies.
 4. Layer opt-outs on submit.
    - `fleet --server <url> submit --repo <https-url> --base <ref> --no-pr --no-platform-layer "<prompt>"` runs the job without the Platform layer and prints a warning.
-   - `fleet --server <url> batch submit ... --with-box-layer` applies each claiming Box's Box layer to the jobs. It is off by default.
+   - `fleet --server <url> batch submit --repo <https-url> --base <40-char-sha> ... --with-box-layer` applies each claiming Box's Box layer to the jobs. It is off by default. `--base` takes a full commit id of 40 lowercase hex characters; a branch name or a short sha exits 2.
 5. Pull a pinned Profile from a Batch.
    - `fleet --server <url> profile pull --from-batch <batch-id> --job <job-id> --store <store-b>`, or `--profile <name>` in place of `--job`. `--from-batch` needs one of them and conflicts with `--all`.
 6. Exit codes. Check each with `echo $env.LAST_EXIT_CODE` in nushell.
    - 4: a local conflict: a held store lock, an existing local name, the active ref or a Baseline. Provoke it by pulling `e2e-a` into `<store-b>` a second time without `--as`.
    - 5: refused content: a secret, a cap, a symlink, a hostile path or a failed verification. Provoke it by capturing a scratch target whose `settings.json` holds a fake token-shaped value, then pushing it.
-   - 2: usage and configuration errors, for example `--from-batch` without `--job` or `--profile`.
+   - 2: usage and configuration errors. `CliError::Usage` example: `profile pull --from-batch <batch-id> --profile <name>` when the Batch Jobs pin different versions of that Profile. clap also exits 2 on a bad command line, for example `--from-batch` without `--job` or `--profile`.
 
 Inferred, not part of the design: the provoking inputs in step 6. The codes come from `CliError::exit_code` in `crates/fleet-cli/src/lib.rs`.
 

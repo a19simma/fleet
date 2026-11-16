@@ -493,7 +493,7 @@ A per-User **Instruction layer** for one Box name, mode `append` or `replace` on
 The version and hash of one **Instruction layer** recorded on a Job: Platform at submit, Box at claim (ADR-0080, Proposed).
 
 **Composed instructions**:
-The Platform layer, Profile and Box layer text in that order, with context import lines last, that fleetd writes as `CLAUDE.md` or `AGENTS.md` (ADR-0080, Proposed).
+The Platform layer, Profile and Box layer text in that order, that fleetd writes as `CLAUDE.md` with context import lines last, or as `AGENTS.md` with the context text inline (ADR-0080, Proposed).
 
 ## Relationships
 

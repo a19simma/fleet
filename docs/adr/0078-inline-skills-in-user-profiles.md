@@ -1,6 +1,6 @@
 # Remove the Catalog: Profile content is inline only
 
-Status: Proposed 2026-11-15. Built: inline `subagents`, the v4 hash domain, the Selection refusal on save, the conversion at server startup (`main.rs`) and `fleet-server admin catalog-convert --dry-run`, the removal of the Catalog RPCs, pages and `fleet profile item`, migrations 0051 to 0053, `ListInlineContent` and `fleet admin inline list` and `show`. Not built: migration 0054, which drops `catalog_items`. Supersedes ADR-0053. Amends ADR-0034 (what a Profile holds) and ADR-0035 (hash domains). Builds on ADR-0052, ADR-0054, ADR-0063 and ADRs 0075, 0076 and 0077.
+Status: Proposed 2026-11-15. Built: inline `subagents`, the v4 hash domain, the Selection refusal on save, the conversion at server startup (`main.rs`) and `fleet-server admin catalog-convert --dry-run`, the removal of the Catalog RPCs, pages and `fleet profile item`, migrations 0051 to 0054, the one-shot conversion run row, `ListInlineContent` and `fleet admin inline list` and `show`. Not built: migration 0055, which drops `catalog_items`. Supersedes ADR-0053. Amends ADR-0034 (what a Profile holds) and ADR-0035 (hash domains). Builds on ADR-0052, ADR-0054, ADR-0063 and ADRs 0075, 0076 and 0077.
 
 ADR-0053 moved skills, subagents, tools and context into an admin-curated Catalog and turned a Profile into a Selection over it. A user who captures a local Claude Code config (ADR-0076) holds skills and context files that no Catalog item carries, and a Profile pushed from a laptop (ADR-0075) has to mean the same thing on a Box. The user decided to remove the Catalog. Every Profile holds its content inline.
 
@@ -31,10 +31,11 @@ A Profile save with a non-empty Selection is refused with one fixed message. The
 
 ### Conversion of existing Profiles
 
-The Selection is an opt-out list: every enabled Catalog item reaches every Profile, including v1 and v2 Profiles that never stored a Selection. Each existing Profile therefore gets one new Profile version that copies inline every enabled item it did not switch off, mapped by the kind table above.
+The Selection is an opt-out list: every enabled Catalog item reaches every Profile, including v1 and v2 Profiles that never stored a Selection. Each existing Profile therefore gets one new Profile version that copies inline every enabled item it did not switch off, mapped by the kind table above. A Profile whose converted content equals its latest version gets no new version. Each Profile ends with one outcome: `converted`, `unchanged`, or `skipped` with the reason `name_clash`, `path_guard` or `invalid`.
 
-- A `tool` item is copied only when the owner holds `profile:tools`. Otherwise it is dropped and the drop is reported.
-- Conversion runs at server startup under a Postgres advisory lock and is idempotent. A conversion marker (migration 0052) records which Profiles are done, so a restart repeats nothing.
+- A `tool` item is copied only when the owner holds `profile:tools`. Otherwise the tool is dropped, the rest of the Profile converts, and the drop is counted in `tools_dropped`. The migration 0052 CHECK still lists the reason `tools_not_granted`, which no run writes.
+- Conversion runs at server startup under a Postgres advisory lock. A marker row per Profile (migration 0052) records its outcome, and one `catalog_conversion_run` row ends the conversion: an applying run writes it, with zero Profiles too, and once it exists a later start converts nothing. A Profile saved with content after the run therefore keeps that content.
+- A Catalog row that fails to decode is skipped and counted, and startup goes on.
 - `fleet-server admin catalog-convert --dry-run` reports what conversion would write, skip and drop, and writes nothing.
 - A converted Profile that fails the strict path guard, or whose copied item clashes with an existing inline name, is skipped and reported. It is never half-written: the Profile keeps its old latest version.
 
@@ -55,9 +56,10 @@ Migrations are numbered up front:
 | 0051 | layer tables (ADRs 0080 and 0081) |
 | 0052 | conversion marker |
 | 0053 | `batch.with_box_layer` (ADR-0080) |
-| 0054 | drop `catalog_items` |
+| 0054 | `batch.box_layer_ref_set` and `batch.box_layer_ref_hash`, the Box layer reference of a Batch (ADR-0080) |
+| 0055 | drop `catalog_items` |
 
-Migration 0054 refuses to run while any skipped Profile is unresolved or any unfinished Job carries snapshot items. An operator resolves every skipped Profile before the drop: its owner saves a fixed version, or an admin records the skip as accepted.
+Migration 0054 took the number first planned for the drop, so the drop moved to 0055. Migration 0055 refuses to run while any skipped Profile is unresolved or any unfinished Job carries snapshot items. An operator resolves every skipped Profile before the drop: its owner saves a fixed version, or an admin records the skip as accepted.
 
 ### Skills sync with the Profile
 
@@ -65,7 +67,7 @@ Migration 0054 refuses to run while any skipped Profile is unresolved or any unf
 
 ### Admin review covers all inline content
 
-The Catalog was the admin review point for shared content. Its replacement is an admin-only RPC `ListInlineContent` that lists inline skills, context files, tools and subagents across user Profiles. The view is CLI-only. Any other caller gets `PERMISSION_DENIED`.
+The Catalog was the admin review point for shared content. Its replacement is an admin-only RPC `ListInlineContent` that lists inline skills, context files, tools and subagents across user Profiles. The view is CLI-only. Any other caller gets `PERMISSION_DENIED`. Built: the listing covers those four kinds and not `claude_md`. A Profile whose stored blob fails to decode is flagged `unreadable` in the reply, and the listing goes on past it.
 
 ## Consequences
 

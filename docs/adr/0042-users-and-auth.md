@@ -104,6 +104,6 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 | `FleetLayers` | `SetPlatformLayer` | Client | Admin user API token only. |
 | `FleetLayers` | `GetBoxLayer` | Client | Per-user API token of the User holding an active per-Box token for that Box name; any other caller gets `NOT_FOUND`. |
 | `FleetLayers` | `SetBoxLayer` | Client | Same rule as `GetBoxLayer`. A per-Box token never writes a layer. |
-| `FleetJobs` | `GetJobPins` | Client | Per-user API token. The Job owner or an admin reads the pins; any other caller, an unknown Job and an invalid id get `NOT_FOUND` with one fixed message. |
+| `FleetJobs` | `GetJobPins` | Client | Per-user API token of the Job owner. The static client token is refused with `PERMISSION_DENIED` and `job pins need a user token` before it maps to the bootstrap user. An admin who does not own the Job, any other caller, an unknown Job and an invalid id get `NOT_FOUND` with `job not found`. |
 | `FleetProfiles` | `ListInlineContent` | Client | Admin user API token only (ADR-0078). |
 | `FleetWorker` | `GetJobLayers` | Box | Box token or per-Box token. A per-Box token naming another Box gets `PERMISSION_DENIED`; no running Job for the lease and Box gives `NOT_FOUND`. |
