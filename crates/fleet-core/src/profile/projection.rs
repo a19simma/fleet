@@ -23,8 +23,10 @@ use crate::validate::{MAX_PATH_BYTES, ProfileInvalid};
 
 /// The instruction file at the Target root.
 pub const CLAUDE_MD: &str = "CLAUDE.md";
-/// The directory that holds Profile context files.
-pub const CTX_DIR: &str = "fleet-ctx";
+/// The directory that holds context files on the User Target.
+pub const USER_CTX_DIR: &str = "fleet-ctx";
+/// The former name of [`USER_CTX_DIR`], kept for callers outside this crate.
+pub const CTX_DIR: &str = USER_CTX_DIR;
 /// The directory that holds context files in a Job bundle.
 pub const JOB_CTX_DIR: &str = ".claude/ctx";
 /// The instruction file for runners other than claude, written in a Job bundle.
@@ -619,8 +621,12 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
     if let Some(settings) = &snapshot.settings {
         capture_settings(settings, &mut profile, &mut dropped)?;
     }
-    check_collisions(&profile_paths(&profile, &[], false).map_err(CaptureError::Path)?)
-        .map_err(CaptureError::Path)?;
+    guard_profile_paths(
+        &profile,
+        Some(USER_CTX_DIR),
+        fixed_paths(&[], false).map_err(CaptureError::Path)?,
+    )
+    .map_err(CaptureError::Path)?;
     profile.validate().map_err(CaptureError::Invalid)?;
     Ok(Captured { profile, dropped })
 }
@@ -661,8 +667,12 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     let layout = Layout::of(input)?;
     let profile = input.profile;
-    let keys = profile_paths(profile, input.legacy, layout.agents_md).map_err(PlanError::Path)?;
-    check_collisions(&keys).map_err(PlanError::Path)?;
+    guard_profile_paths(
+        profile,
+        Some(USER_CTX_DIR),
+        fixed_paths(input.legacy, layout.agents_md).map_err(PlanError::Path)?,
+    )
+    .map_err(PlanError::Path)?;
     check_collisions(&skill_units(profile, input.legacy)?).map_err(PlanError::Path)?;
     for path in input.owned.files.iter().chain(&input.owned.skill_dirs) {
         LocalPath::new(path).map_err(PlanError::Path)?;
@@ -796,7 +806,7 @@ fn unit_writes(
 
 /// The `CLAUDE.md` line that imports the context file at `path` under `ctx_dir`.
 ///
-/// The User Target imports from [`CTX_DIR`] and a Job bundle from [`JOB_CTX_DIR`].
+/// The User Target imports from [`USER_CTX_DIR`] and a Job bundle from [`JOB_CTX_DIR`].
 pub fn import_line(ctx_dir: &str, path: &str) -> String {
     format!("@{ctx_dir}/{path}\n")
 }
@@ -811,7 +821,7 @@ impl<'a> Layout<'a> {
     fn of(input: &PlanInput<'a>) -> Result<Self, PlanError> {
         match input.kind {
             TargetKind::User if input.legacy.is_empty() => Ok(Self {
-                ctx_dir: CTX_DIR,
+                ctx_dir: USER_CTX_DIR,
                 agents_md: false,
                 job: None,
             }),
@@ -1011,8 +1021,7 @@ fn string_list(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-fn profile_paths(
-    profile: &Profile,
+fn fixed_paths(
     legacy: &[CatalogItem],
     agents_md: bool,
 ) -> Result<Vec<LocalPath>, LocalPathRefusal> {
@@ -1024,28 +1033,52 @@ fn profile_paths(
         let key = match item.kind() {
             CatalogKind::Skill => format!("{SKILLS_DIR}/{}/{SKILL_FILE}", item.name()),
             CatalogKind::Subagent => agent_path(item.name()),
-            CatalogKind::Context => format!("{CTX_DIR}/{}.md", item.name()),
+            CatalogKind::Context => format!("{USER_CTX_DIR}/{}.md", item.name()),
             CatalogKind::Tool => continue,
         };
         paths.push(LocalPath::new(&key)?);
     }
+    Ok(paths)
+}
+
+/// Checks the composed path set of a Profile and returns it after `paths`.
+///
+/// Each context path passes [`LocalPath::new`] and is keyed under `ctx_dir`, or as-is when
+/// `ctx_dir` is `None`. Each skill name passes [`SkillName::new`], each skill file path passes
+/// [`LocalPath::new`] and is keyed `skills/<name>/<path>`, and each subagent is keyed
+/// `agents/<name>.md`. [`check_collisions`] then runs over `paths` and these keys. Pull and
+/// both projection entry points call this one guard.
+///
+/// # Errors
+///
+/// Returns the first [`LocalPathRefusal`] of a refused path, name or collision.
+pub(crate) fn guard_profile_paths(
+    profile: &Profile,
+    ctx_dir: Option<&str>,
+    mut paths: Vec<LocalPath>,
+) -> Result<Vec<LocalPath>, LocalPathRefusal> {
     for context in &profile.context_files {
-        LocalPath::new(&context.path)?;
-        paths.push(LocalPath::new(&format!("{CTX_DIR}/{}", context.path))?);
+        let path = LocalPath::new(&context.path)?;
+        paths.push(match ctx_dir {
+            Some(dir) => LocalPath::new(&format!("{dir}/{}", context.path))?,
+            None => path,
+        });
     }
     for skill in &profile.skills {
-        SkillName::new(&skill.name)?;
+        let name = SkillName::new(&skill.name)?;
         for file in &skill.files {
             LocalPath::new(&file.path)?;
             paths.push(LocalPath::new(&format!(
                 "{SKILLS_DIR}/{}/{}",
-                skill.name, file.path
+                name.as_str(),
+                file.path
             ))?);
         }
     }
     for subagent in &profile.subagents {
         paths.push(LocalPath::new(&agent_path(subagent.name()))?);
     }
+    check_collisions(&paths)?;
     Ok(paths)
 }
 

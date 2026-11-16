@@ -921,6 +921,46 @@ fn composed_paths_that_collide_are_refused() -> TestResult {
 }
 
 #[test]
+fn skill_files_that_fold_onto_one_file_are_refused() -> TestResult {
+    let profile = Profile {
+        skills: vec![Skill {
+            name: "fmt".to_owned(),
+            files: vec![file("Notes.md", "1\n"), file("notes.md", "2\n")],
+        }],
+        ..Profile::default()
+    };
+    assert_eq!(
+        refused(&profile)?,
+        PlanError::Path(LocalPathRefusal::CaseCollision)
+    );
+    Ok(())
+}
+
+#[test]
+fn job_bundle_refuses_a_legacy_subagent_on_an_inline_subagent_file() -> TestResult {
+    let profile = Profile {
+        subagents: vec![Subagent::new("planner", "plan things\n")?],
+        ..Profile::default()
+    };
+    let legacy = vec![CatalogItem::new(
+        CatalogKind::Subagent,
+        "a1",
+        "planner",
+        "body",
+    )?];
+    assert_eq!(
+        job(
+            &profile,
+            RunnerKind::Claude,
+            Some(&empty_composed()),
+            &legacy
+        ),
+        Err(PlanError::Path(LocalPathRefusal::Duplicate))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_composed_path_over_the_byte_cap_is_refused() -> TestResult {
     let path = ["a", "b", "c", "d"].map(|c| c.repeat(61)).join("/");
     assert_eq!(path.len(), 247);

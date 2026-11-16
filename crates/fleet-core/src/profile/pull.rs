@@ -10,7 +10,8 @@ use std::future::Future;
 use std::io::Read;
 
 use crate::catalog::{CatalogEntry, CatalogError, CatalogItem, CatalogKind};
-use crate::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
+use crate::profile::local_path::LocalPathRefusal;
+use crate::profile::projection::guard_profile_paths;
 use crate::validate::ProfileInvalid;
 use crate::{Profile, ProfileHash};
 
@@ -222,7 +223,7 @@ where
         return Err(PullError::PinMismatch);
     }
     profile.validate().map_err(PullError::Invalid)?;
-    guard_paths(&profile).map_err(PullError::Path)?;
+    guard_profile_paths(&profile, None, Vec::new()).map_err(PullError::Path)?;
     let snapshot = match policy {
         SnapshotPolicy::Refuse if !fetched.snapshot.is_empty() => {
             return Err(PullError::SnapshotNotAllowed);
@@ -248,28 +249,6 @@ fn read_bounded<R: Read>(body: R) -> Result<Vec<u8>, PullError> {
         return Err(PullError::TooLarge);
     }
     Ok(bytes)
-}
-
-fn guard_paths(profile: &Profile) -> Result<(), LocalPathRefusal> {
-    let mut paths = Vec::new();
-    for file in &profile.context_files {
-        paths.push(LocalPath::new(&file.path)?);
-    }
-    for skill in &profile.skills {
-        let name = SkillName::new(&skill.name)?;
-        for file in &skill.files {
-            LocalPath::new(&file.path)?;
-            paths.push(LocalPath::new(&format!(
-                "skills/{}/{}",
-                name.as_str(),
-                file.path
-            ))?);
-        }
-    }
-    for subagent in &profile.subagents {
-        paths.push(LocalPath::new(&format!("agents/{}.md", subagent.name()))?);
-    }
-    check_collisions(&paths)
 }
 
 /// Checks a legacy Catalog snapshot and returns its entries in reply order.
