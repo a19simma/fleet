@@ -20,8 +20,8 @@ use tokio::{
 };
 use url::Url;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const MAX_READ: u64 = 1 << 20;

@@ -49,19 +49,25 @@ pub(crate) fn parse_task_id(raw: &str) -> Option<String> {
     shaped.then(|| raw.to_owned())
 }
 
-fn parse_task(query: Option<&str>) -> Option<Option<String>> {
+#[derive(Debug, PartialEq, Eq)]
+struct BadTask;
+
+fn parse_task(query: Option<&str>) -> Result<Option<String>, BadTask> {
     let query = query.unwrap_or_default();
     if query.len() > MAX_TIMING_QUERY {
-        return None;
+        return Err(BadTask);
     }
     let mut task = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let id = parse_task_id(pair.strip_prefix(TASK_PREFIX)?)?;
+        let id = pair
+            .strip_prefix(TASK_PREFIX)
+            .and_then(parse_task_id)
+            .ok_or(BadTask)?;
         if task.replace(id).is_some() {
-            return None;
+            return Err(BadTask);
         }
     }
-    Some(task)
+    Ok(task)
 }
 
 fn parse_request(path: &str, query: Option<&str>) -> Option<TimingQuery> {
@@ -70,7 +76,7 @@ fn parse_request(path: &str, query: Option<&str>) -> Option<TimingQuery> {
         .strip_suffix(TIMING_SUFFIX)?;
     Some(TimingQuery {
         id: RecordId::parse(id)?,
-        task: parse_task(query)?,
+        task: parse_task(query).ok()?,
     })
 }
 
@@ -80,13 +86,22 @@ fn parse_request(path: &str, query: Option<&str>) -> Option<TimingQuery> {
 impl<S: Send + Sync> FromRequestParts<S> for TimingQuery {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
-        parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request)
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        std::future::ready(
+            parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request),
+        )
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "field names are the fleet-ui JSON keys"
+)]
 struct SummaryView {
     wall_ms: u64,
     api_wait_ms: u64,
@@ -199,7 +214,7 @@ pub(crate) async fn timing(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TASK_ID, parse_task, parse_task_id};
+    use super::{BadTask, MAX_TASK_ID, parse_task, parse_task_id};
 
     #[test]
     fn task_id_rule_matches_fleet_ui() {
@@ -212,8 +227,8 @@ mod tests {
 
     #[test]
     fn task_is_optional_and_single() {
-        assert_eq!(parse_task(None), Some(None));
-        assert_eq!(parse_task(Some("task=a")), Some(Some("a".to_owned())));
-        assert_eq!(parse_task(Some("task=a&task=a")), None);
+        assert_eq!(parse_task(None), Ok(None));
+        assert_eq!(parse_task(Some("task=a")), Ok(Some("a".to_owned())));
+        assert_eq!(parse_task(Some("task=a&task=a")), Err(BadTask));
     }
 }

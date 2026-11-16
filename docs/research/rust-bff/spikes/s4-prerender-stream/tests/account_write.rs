@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -378,6 +378,10 @@ fn hostile_ids() -> Vec<(&'static str, &'static str)> {
 async fn assert_ids_refused(route: Route, template: &str) -> TestResult {
     for (name, id) in hostile_ids() {
         let fake = signed_in().await?;
+        #[expect(
+            clippy::literal_string_with_formatting_args,
+            reason = "{id} is the path template slot"
+        )]
         let path = template.replace("{id}", id);
         let got = post(&fake, &path, b"{}".to_vec()).await?;
         assert_eq!(got.status, StatusCode::BAD_REQUEST, "{name}");

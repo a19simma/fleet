@@ -18,8 +18,8 @@ use s4_prerender_stream::{LogLimits, MESSAGE_NEEDS_JS, SIGNED_IN_HOME, Upstream,
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -152,7 +152,7 @@ async fn signed_out_get_login_serves_prerendered_page_without_upstream_call() ->
     let fake = fake_with(signed_in()).await?;
     let a = send(Method::GET, "/login", None, &fake).await?;
     assert_login_page(&a);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     Ok(())
 }
 
@@ -185,7 +185,7 @@ async fn hostile_login_target_is_400_before_the_session_lookup() -> TestResult {
     assert_eq!(a.status, StatusCode::BAD_REQUEST);
     assert_eq!(a.body, s4_prerender_stream::BAD_REQUEST);
     assert!(!a.body.contains("aaaa"));
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     let control = format!(
         "/login?next={}",
         "a".repeat(s4_prerender_stream::MAX_PROXY_PATH - "/login?next=".len())
@@ -206,7 +206,7 @@ async fn native_post_login_is_400_needs_js() -> TestResult {
     assert_eq!(a.status, StatusCode::BAD_REQUEST);
     assert_eq!(a.body, MESSAGE_NEEDS_JS);
     assert_eq!(a.header(header::CACHE_CONTROL), Some("no-store"));
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     Ok(())
 }
 
@@ -229,6 +229,6 @@ async fn prerendered_shells_hold_no_user_data_and_call_no_upstream() -> TestResu
             assert!(!a.body.contains(secret), "{path} holds {secret}");
         }
     }
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     Ok(())
 }

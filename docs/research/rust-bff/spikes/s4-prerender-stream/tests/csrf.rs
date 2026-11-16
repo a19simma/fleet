@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const COOKIE: &str = "__Host-fleet_session=sid-abc123";
@@ -175,7 +175,7 @@ async fn good_request_reaches_the_rpc_and_forwards_the_token() -> TestResult {
         .iter()
         .find(|c| c.method == "GetSession")
         .ok_or("no GetSession call")?;
-    assert!(lookup.csrf.is_empty());
+    assert_eq!(lookup.csrf, Vec::<String>::new());
     Ok(())
 }
 

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const COOKIE: &str = "__Host-fleet_session";
@@ -42,13 +42,13 @@ impl Answer {
     }
 }
 
-fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error>> {
+fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error + Send + Sync>> {
     let origin = url::Url::parse("https://fleet.example")?;
     let web = url::Url::parse("http://127.0.0.1:1")?;
     Ok(s4_prerender_stream::WebProxy::new(&origin, &web)?)
 }
 
-fn to(fake: &Fake) -> Result<Upstream, Box<dyn std::error::Error>> {
+fn to(fake: &Fake) -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     Ok(Upstream::new(channel, READY_TIMEOUT))
 }
@@ -57,7 +57,7 @@ async fn send(
     path: &str,
     cookies: &[&[u8]],
     upstream: Upstream,
-) -> Result<Answer, Box<dyn std::error::Error>> {
+) -> Result<Answer, Box<dyn std::error::Error + Send + Sync>> {
     let stream = LogLimits::default();
     let mut req = Request::builder().uri(path);
     for cookie in cookies {
@@ -139,7 +139,7 @@ async fn missing_cookie_is_401_and_never_calls_upstream() -> TestResult {
     assert_eq!(res.cache(), Some("no-store"));
     let bare = send("/api/session", &[], to(&fake)?).await?;
     assert_eq!(bare.status, StatusCode::UNAUTHORIZED);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     Ok(())
 }
 
@@ -325,6 +325,6 @@ async fn html_shell_never_varies_by_cookie() -> TestResult {
         assert!(anon.headers.get(header::VARY).is_none(), "{path}");
         assert!(anon.headers.get(header::SET_COOKIE).is_none(), "{path}");
     }
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<fake::Call>::new());
     Ok(())
 }

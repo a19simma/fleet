@@ -17,7 +17,7 @@ use s4_prerender_stream::{MAX_TASK_ID, MAX_TIMING_QUERY, MESSAGE_NOT_FOUND};
 use serde_json::{Value, json};
 use tonic::Code;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -311,6 +311,6 @@ async fn signed_out_is_401_without_timing_calls() -> TestResult {
     fake.script("GetJobTiming", Reply::ok(&reply()))?;
     let res = send(TIMING, &fake).await?;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
-    assert!(calls_of(&fake, "GetJobTiming").is_empty());
+    assert_eq!(calls_of(&fake, "GetJobTiming"), Vec::<Call>::new());
     Ok(())
 }

@@ -14,7 +14,7 @@ use s4_prerender_stream::{CALL_TIMEOUT, LogLimits, READY_TIMEOUT, Upstream};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const SHRUNK: Duration = Duration::from_millis(200);
@@ -26,13 +26,16 @@ struct Answer {
     body: String,
 }
 
-fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error>> {
+fn idle_proxy() -> Result<s4_prerender_stream::WebProxy, Box<dyn std::error::Error + Send + Sync>> {
     let origin = url::Url::parse("https://fleet.example")?;
     let web = url::Url::parse("http://127.0.0.1:1")?;
     Ok(s4_prerender_stream::WebProxy::new(&origin, &web)?)
 }
 
-async fn get(path: &str, upstream: Upstream) -> Result<Answer, Box<dyn std::error::Error>> {
+async fn get(
+    path: &str,
+    upstream: Upstream,
+) -> Result<Answer, Box<dyn std::error::Error + Send + Sync>> {
     let stream = LogLimits::default();
     let req = Request::builder().uri(path).body(Body::empty())?;
     let res = tokio::time::timeout(
@@ -54,11 +57,14 @@ async fn get(path: &str, upstream: Upstream) -> Result<Answer, Box<dyn std::erro
     })
 }
 
-fn unused() -> Result<Upstream, Box<dyn std::error::Error>> {
+fn unused() -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
     Ok(Upstream::lazy("http://127.0.0.1:1")?)
 }
 
-fn to(fake: &Fake, ready_timeout: Duration) -> Result<Upstream, Box<dyn std::error::Error>> {
+fn to(
+    fake: &Fake,
+    ready_timeout: Duration,
+) -> Result<Upstream, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::from_shared(fake.uri())?.connect_lazy();
     Ok(Upstream::new(channel, CALL_TIMEOUT).with_ready_timeout(ready_timeout))
 }
@@ -66,16 +72,18 @@ fn to(fake: &Fake, ready_timeout: Duration) -> Result<Upstream, Box<dyn std::err
 async fn readyz(
     reply: Reply,
     ready_timeout: Duration,
-) -> Result<Answer, Box<dyn std::error::Error>> {
+) -> Result<Answer, Box<dyn std::error::Error + Send + Sync>> {
     let fake = Fake::start().await?;
     fake.script("GetSession", reply)
         .map_err(|_| "GetSession is a fake method")?;
     let answer = get("/readyz", to(&fake, ready_timeout)?).await?;
     let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].method, "GetSession");
-    assert!(calls[0].session.is_empty(), "probe must be anonymous");
-    assert!(calls[0].csrf.is_empty(), "probe must be anonymous");
+    let [call] = calls.as_slice() else {
+        return Err("readyz must make exactly one call".into());
+    };
+    assert_eq!(call.method, "GetSession");
+    assert!(call.session.is_empty(), "probe must be anonymous");
+    assert!(call.csrf.is_empty(), "probe must be anonymous");
     Ok(answer)
 }
 

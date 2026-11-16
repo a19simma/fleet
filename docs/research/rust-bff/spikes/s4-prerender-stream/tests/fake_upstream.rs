@@ -19,19 +19,19 @@ use s4_prerender_stream::fleet::v1::{
 use tokio::time::{Instant, timeout};
 use tonic::{Code, Request, Status, Streaming, transport::Channel};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const WAIT: Duration = Duration::from_secs(5);
 const NOT_YET: Duration = Duration::from_millis(500);
 const SILENCE: Duration = Duration::from_millis(1500);
 
-async fn channel(fake: &Fake) -> Result<Channel, Box<dyn std::error::Error>> {
+async fn channel(fake: &Fake) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
     Ok(Channel::from_shared(fake.uri())?.connect().await?)
 }
 
 async fn get_session(
     fake: &Fake,
-) -> Result<Result<GetSessionReply, Status>, Box<dyn std::error::Error>> {
+) -> Result<Result<GetSessionReply, Status>, Box<dyn std::error::Error + Send + Sync>> {
     let mut client = FleetSessionClient::new(channel(fake).await?);
     let reply = timeout(WAIT, client.get_session(GetSessionRequest {})).await?;
     Ok(reply.map(tonic::Response::into_inner))
@@ -277,7 +277,7 @@ fn chunk(seq: u32, text: &str, status: ShellStatus) -> StreamShellLogChunk {
 
 async fn open_log(
     fake: &Fake,
-) -> Result<Streaming<StreamShellLogChunk>, Box<dyn std::error::Error>> {
+) -> Result<Streaming<StreamShellLogChunk>, Box<dyn std::error::Error + Send + Sync>> {
     let mut jobs = FleetJobsClient::new(channel(fake).await?);
     let req = StreamShellLogRequest {
         job_id: "j".into(),

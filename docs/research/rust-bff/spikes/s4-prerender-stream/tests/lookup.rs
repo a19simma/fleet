@@ -9,12 +9,14 @@ use s4_prerender_stream::{LogLimits, Resolution, Upstream, csp_for, resolve};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
+#[expect(clippy::expect_used, reason = "fixture helper outside a #[test] fn")]
 fn idle_proxy() -> s4_prerender_stream::WebProxy {
     let origin = url::Url::parse("https://fleet.example").expect("origin");
     let web = url::Url::parse("http://127.0.0.1:1").expect("web");
     s4_prerender_stream::WebProxy::new(&origin, &web).expect("proxy")
 }
 
+#[expect(clippy::expect_used, reason = "fixture helper outside a #[test] fn")]
 async fn get(path: &str) -> Response<Body> {
     let req = Request::builder()
         .uri(path)
@@ -28,6 +30,7 @@ async fn get(path: &str) -> Response<Body> {
         .expect("infallible")
 }
 
+#[expect(clippy::expect_used, reason = "fixture helper outside a #[test] fn")]
 async fn text(res: Response<Body>) -> String {
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
@@ -46,6 +49,7 @@ fn set(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
     move |p| names.contains(&p)
 }
 
+#[expect(clippy::expect_used, reason = "fixture helper outside a #[test] fn")]
 async fn first_immutable() -> String {
     let html = text(get("/index.html").await).await;
     let start = html.find("_app/immutable/").expect("immutable link");

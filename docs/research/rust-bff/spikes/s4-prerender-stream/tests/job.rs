@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -603,7 +603,7 @@ async fn get_job_not_found_is_404_without_transcript_reads() -> TestResult {
         res.json()?,
         json!({"error": "not found", "message": MESSAGE_NOT_FOUND})
     );
-    assert!(calls_of(&fake, "ReadTranscript").is_empty());
+    assert_eq!(calls_of(&fake, "ReadTranscript"), Vec::<Call>::new());
     Ok(())
 }
 
@@ -634,6 +634,6 @@ async fn signed_out_is_401_without_job_calls() -> TestResult {
     fake.script("GetSession", Reply::Status(Code::Unauthenticated))?;
     let res = send(JOB, &fake).await?;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
-    assert!(calls_of(&fake, "GetJob").is_empty());
+    assert_eq!(calls_of(&fake, "GetJob"), Vec::<Call>::new());
     Ok(())
 }

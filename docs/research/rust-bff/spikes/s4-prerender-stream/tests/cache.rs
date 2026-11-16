@@ -26,7 +26,7 @@ use s4_prerender_stream::{LogLimits, MAX_PROXY_BODY, Upstream, WebProxy};
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
-type Error = Box<dyn std::error::Error>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), Error>;
 
 const OUTER: Duration = Duration::from_secs(10);
@@ -79,7 +79,11 @@ fn immutable_asset() -> Result<String, Error> {
     let name = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|n| n.ends_with(".js"))
+        .find(|n| {
+            std::path::Path::new(n)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        })
         .ok_or("no immutable entry chunk in web/build")?;
     Ok(format!("/_app/immutable/entry/{name}"))
 }
@@ -127,6 +131,7 @@ async fn run(rows: &[Row], fake: &Fake, web: &str) -> TestResult {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one table row per response class")]
 async fn every_response_class_gets_its_cache_control() -> TestResult {
     let signed_in = Fake::start().await?;
     signed_in.script(

@@ -9,7 +9,11 @@
 //! Control API, JSON bodies:
 //! - `POST /script` `{"method","reply"}` scripts a sticky reply, `POST /queue`
 //!   `{"method","replies":[..]}` queues one-shot replies. A reply is
-//!   `{"ok":{..}}`, `{"empty":true}`, `{"status":<grpc code>}` or `{"slowMs":n}`.
+//!   `{"ok":{..}}`, `{"empty":true}`, `{"status":<grpc code>}`, `{"slowMs":n}`
+//!   or `{"lateMs":n,"status":<grpc code>}`.
+//! - Every `*Ms` field is an integer from 0 to 600000 and every code is a
+//!   non-Ok gRPC code. A field out of range, a `lateMs` without `status`, or
+//!   two reply kinds in one object answer 400 `bad script`.
 //! - `POST /stream` `{"steps":[..]}` scripts `StreamShellLog`; a step is
 //!   `{"chunk":{"commandId","seq","text","status"}}`, `{"silenceMs":n}`,
 //!   `{"end":true}` or `{"error":<grpc code>}`.
@@ -48,6 +52,7 @@ use tonic::Code;
 const USAGE: &str = "usage: fake-fleet --port 0";
 const BAD_SCRIPT: &str = "bad script";
 const MAX_CONTROL_BODY: usize = 1 << 20;
+const MAX_SCRIPT_MS: u64 = 600_000;
 const PASSKEY_JS: &str = "document.documentElement.dataset.passkeyJs = 'loaded';\n";
 
 #[derive(Clone)]
@@ -56,7 +61,7 @@ struct Control {
     web: Arc<Mutex<Vec<Value>>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Bad;
 
 impl IntoResponse for Bad {
@@ -84,6 +89,17 @@ fn opt_num(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
 }
 
+fn millis(v: &Value, key: &str) -> Result<Option<Duration>, Bad> {
+    v.get(key)
+        .map(|ms| {
+            ms.as_u64()
+                .filter(|ms| *ms <= MAX_SCRIPT_MS)
+                .map(Duration::from_millis)
+                .ok_or(Bad)
+        })
+        .transpose()
+}
+
 fn int(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or_default()
 }
@@ -102,6 +118,7 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per scripted method")]
 fn ok_reply(method: &str, v: &Value) -> Result<Reply, Bad> {
     let reply = match method {
         "GetSession" => Reply::ok(&GetSessionReply {
@@ -243,13 +260,13 @@ fn reply(method: &str, v: &Value) -> Result<Reply, Bad> {
     if flag(v, "empty") {
         return Ok(Reply::Empty);
     }
-    if let Some(c) = v.get("status") {
-        return Ok(Reply::Status(code(c)?));
+    let status = v.get("status").map(code).transpose()?;
+    match (status, millis(v, "lateMs")?, millis(v, "slowMs")?) {
+        (Some(c), None, None) => Ok(Reply::Status(c)),
+        (Some(c), Some(wait), None) => Ok(Reply::Late(wait, c)),
+        (None, None, Some(wait)) => Ok(Reply::Slow(wait)),
+        _ => Err(Bad),
     }
-    if let Some(ms) = opt_num(v, "slowMs") {
-        return Ok(Reply::Slow(Duration::from_millis(ms)));
-    }
-    Err(Bad)
 }
 
 fn step(v: &Value) -> Result<Step, Bad> {
@@ -261,8 +278,8 @@ fn step(v: &Value) -> Result<Step, Bad> {
             status: small(c, "status"),
         }));
     }
-    if let Some(ms) = opt_num(v, "silenceMs") {
-        return Ok(Step::Silence(Duration::from_millis(ms)));
+    if let Some(wait) = millis(v, "silenceMs")? {
+        return Ok(Step::Silence(wait));
     }
     if flag(v, "end") {
         return Ok(Step::End);
@@ -385,22 +402,27 @@ fn parse(args: &[String]) -> Result<(), &'static str> {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let fake = Arc::new(Fake::start().await?);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (web_listener, web_port) = bind().await?;
-    let web_app = Router::new().fallback(web).with_state(Arc::clone(&seen));
-    let (control_listener, control_port) = bind().await?;
-    let control = Router::new()
+fn control_router(fake: Arc<Fake>, web: Arc<Mutex<Vec<Value>>>) -> Router {
+    Router::new()
         .route("/script", post(script))
         .route("/queue", post(queue))
         .route("/stream", post(stream))
         .route("/calls", get(calls))
         .route("/web", get(web_seen))
-        .with_state(Control {
-            fake: Arc::clone(&fake),
-            web: seen,
-        });
+        .with_state(Control { fake, web })
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "the e2e harness reads the ports from stdout"
+)]
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let fake = Arc::new(Fake::start().await?);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (web_listener, web_port) = bind().await?;
+    let web_app = Router::new().fallback(web).with_state(Arc::clone(&seen));
+    let (control_listener, control_port) = bind().await?;
+    let control = control_router(Arc::clone(&fake), seen);
     let web_task = tokio::spawn(async move { axum::serve(web_listener, web_app).await });
     let control_task = tokio::spawn(async move { axum::serve(control_listener, control).await });
     println!(
@@ -428,5 +450,224 @@ async fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::{body::Body, http::StatusCode};
+    use s4_prerender_stream::fleet::v1::{
+        GetSessionRequest, fleet_session_client::FleetSessionClient,
+    };
+    use serde_json::{Value, json};
+    use tonic::Code;
+    use tower::ServiceExt;
+
+    use super::{BAD_SCRIPT, Bad, Fake, MAX_SCRIPT_MS, Reply, Step, control_router, reply, step};
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    const DEADLINE_EXCEEDED: i32 = 4;
+    const NOT_FOUND: i32 = 5;
+
+    fn hostile_millis() -> Vec<(&'static str, Value)> {
+        vec![
+            ("negative", json!(-1)),
+            ("over max", json!(MAX_SCRIPT_MS + 1)),
+            ("ten times max", json!(MAX_SCRIPT_MS * 10)),
+            ("huge", json!(u64::MAX)),
+            ("huge float", json!(1e30)),
+            ("float", json!(1.5)),
+            ("non-numeric", json!("250")),
+            ("empty", json!("")),
+            ("null", Value::Null),
+            ("bool", json!(true)),
+        ]
+    }
+
+    fn hostile_codes() -> Vec<(&'static str, Value)> {
+        vec![
+            ("ok code", json!(0)),
+            ("negative", json!(-1)),
+            ("over max", json!(17)),
+            ("huge", json!(u64::MAX)),
+            ("float", json!(4.5)),
+            ("non-numeric", json!("4")),
+            ("empty", json!("")),
+            ("null", Value::Null),
+        ]
+    }
+
+    #[test]
+    fn late_ms_and_status_script_a_late_reply() {
+        assert_eq!(
+            reply(
+                "GetJob",
+                &json!({"lateMs": 250, "status": DEADLINE_EXCEEDED})
+            ),
+            Ok(Reply::Late(
+                Duration::from_millis(250),
+                Code::DeadlineExceeded
+            ))
+        );
+        assert_eq!(
+            reply("GetJob", &json!({"lateMs": 0, "status": 14})),
+            Ok(Reply::Late(Duration::ZERO, Code::Unavailable))
+        );
+        assert_eq!(
+            reply(
+                "GetJob",
+                &json!({"lateMs": MAX_SCRIPT_MS, "status": NOT_FOUND})
+            ),
+            Ok(Reply::Late(
+                Duration::from_millis(MAX_SCRIPT_MS),
+                Code::NotFound
+            ))
+        );
+    }
+
+    #[test]
+    fn late_ms_without_status_is_refused() {
+        assert_eq!(reply("GetJob", &json!({"lateMs": 250})), Err(Bad));
+    }
+
+    #[test]
+    fn late_ms_out_of_range_is_refused() {
+        for (name, ms) in hostile_millis() {
+            let got = reply(
+                "GetJob",
+                &json!({"lateMs": ms, "status": DEADLINE_EXCEEDED}),
+            );
+            assert_eq!(got, Err(Bad), "{name}");
+        }
+    }
+
+    #[test]
+    fn late_status_out_of_range_is_refused() {
+        for (name, code) in hostile_codes() {
+            let got = reply("GetJob", &json!({"lateMs": 250, "status": code}));
+            assert_eq!(got, Err(Bad), "{name}");
+        }
+    }
+
+    #[test]
+    fn status_alone_scripts_a_status() {
+        assert_eq!(
+            reply("GetJob", &json!({"status": NOT_FOUND})),
+            Ok(Reply::Status(Code::NotFound))
+        );
+    }
+
+    #[test]
+    fn status_out_of_range_is_refused() {
+        for (name, code) in hostile_codes() {
+            assert_eq!(
+                reply("GetJob", &json!({"status": code})),
+                Err(Bad),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_ms_in_range_scripts_a_slow_reply() {
+        assert_eq!(
+            reply("GetJob", &json!({"slowMs": 250})),
+            Ok(Reply::Slow(Duration::from_millis(250)))
+        );
+        assert_eq!(
+            reply("GetJob", &json!({"slowMs": MAX_SCRIPT_MS})),
+            Ok(Reply::Slow(Duration::from_millis(MAX_SCRIPT_MS)))
+        );
+    }
+
+    #[test]
+    fn slow_ms_out_of_range_is_refused() {
+        for (name, ms) in hostile_millis() {
+            assert_eq!(reply("GetJob", &json!({"slowMs": ms})), Err(Bad), "{name}");
+        }
+    }
+
+    #[test]
+    fn mixed_reply_kinds_are_refused() {
+        for body in [
+            json!({"slowMs": 250, "status": NOT_FOUND}),
+            json!({"slowMs": 250, "lateMs": 250, "status": NOT_FOUND}),
+            json!({"slowMs": 250, "lateMs": 250}),
+        ] {
+            assert_eq!(reply("GetJob", &body), Err(Bad), "{body}");
+        }
+    }
+
+    #[test]
+    fn silence_ms_in_range_scripts_silence() {
+        assert_eq!(
+            step(&json!({"silenceMs": MAX_SCRIPT_MS})),
+            Ok(Step::Silence(Duration::from_millis(MAX_SCRIPT_MS)))
+        );
+    }
+
+    #[test]
+    fn silence_ms_out_of_range_is_refused() {
+        for (name, ms) in hostile_millis() {
+            assert_eq!(step(&json!({"silenceMs": ms})), Err(Bad), "{name}");
+        }
+    }
+
+    #[test]
+    fn error_step_code_out_of_range_is_refused() {
+        assert_eq!(
+            step(&json!({"error": NOT_FOUND})),
+            Ok(Step::Error(Code::NotFound))
+        );
+        for (name, code) in hostile_codes() {
+            assert_eq!(step(&json!({"error": code})), Err(Bad), "{name}");
+        }
+    }
+
+    async fn post_script(
+        fake: &Arc<Fake>,
+        body: &Value,
+    ) -> Result<(StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
+        let req = axum::http::Request::post("/script")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))?;
+        let res = control_router(Arc::clone(fake), Arc::default())
+            .oneshot(req)
+            .await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await?;
+        Ok((status, String::from_utf8(bytes.to_vec())?))
+    }
+
+    #[tokio::test]
+    async fn refused_script_is_400_and_keeps_the_scripted_reply() -> TestResult {
+        let fake = Arc::new(Fake::start().await?);
+        let control = json!({"method": "GetSession", "reply": {"status": NOT_FOUND}});
+        assert_eq!(
+            post_script(&fake, &control).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        for body in [
+            json!({"reply": {"lateMs": 250, "status": DEADLINE_EXCEEDED}}),
+            json!({"method": "GetSession"}),
+            json!({"method": "GetSession", "reply": {"lateMs": 250}}),
+            json!({"method": "GetSession", "reply": {"lateMs": -1, "status": DEADLINE_EXCEEDED}}),
+            json!({"method": "GetSession", "reply": {"lateMs": MAX_SCRIPT_MS * 10, "status": DEADLINE_EXCEEDED}}),
+            json!({"method": "GetSession", "reply": {"lateMs": "250", "status": DEADLINE_EXCEEDED}}),
+        ] {
+            let got = post_script(&fake, &body).await?;
+            assert_eq!(
+                got,
+                (StatusCode::BAD_REQUEST, BAD_SCRIPT.to_owned()),
+                "{body}"
+            );
+        }
+        let mut client = FleetSessionClient::connect(fake.uri()).await?;
+        let kept = client.get_session(GetSessionRequest {}).await;
+        assert_eq!(kept.err().map(|s| s.code()), Some(Code::NotFound));
+        Ok(())
     }
 }

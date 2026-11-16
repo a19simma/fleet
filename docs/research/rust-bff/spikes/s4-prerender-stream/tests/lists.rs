@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -491,7 +491,13 @@ fn hostile() -> Vec<Hostile> {
         rows.push(Hostile {
             field,
             name: "key percent-encoded",
-            query: format!("%{:02X}{}={ok}", field.as_bytes()[0], &field[1..]),
+            query: {
+                let (first, rest) = field.split_at(1);
+                format!(
+                    "%{:02X}{rest}={ok}",
+                    first.bytes().next().unwrap_or_default()
+                )
+            },
         });
     }
     let closed = [

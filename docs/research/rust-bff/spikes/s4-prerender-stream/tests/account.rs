@@ -19,7 +19,7 @@ use s4_prerender_stream::{
 use serde_json::{Value, json};
 use tonic::Code;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -179,7 +179,7 @@ async fn token_rows_carry_only_public_fields() -> TestResult {
     let answer = send(&fake).await?;
     let body = answer.json()?;
     let rows = body["tokens"].as_array().ok_or("tokens not an array")?;
-    assert!(!rows.is_empty());
+    assert_ne!(rows.len(), 0);
     for row in rows {
         let mut keys: Vec<&str> = row
             .as_object()

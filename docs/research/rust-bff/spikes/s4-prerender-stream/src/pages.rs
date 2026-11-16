@@ -215,14 +215,11 @@ fn closed<T: Copy>(
     list: &[(&'static str, T)],
     raw: Option<&str>,
 ) -> Result<(&'static str, T), BadFilter> {
-    match raw {
-        None => list.first().copied().ok_or(BadFilter),
-        Some(v) => list
-            .iter()
-            .find(|(name, _)| *name == v)
-            .copied()
-            .ok_or(BadFilter),
-    }
+    raw.map_or_else(
+        || list.first().copied(),
+        |v| list.iter().find(|(name, _)| *name == v).copied(),
+    )
+    .ok_or(BadFilter)
 }
 
 fn plain_text(raw: Option<String>) -> Result<String, BadFilter> {
@@ -284,8 +281,11 @@ fn parse_filters(query: Option<&str>) -> Result<JobFilters, BadFilter> {
 impl<S: Send + Sync> FromRequestParts<S> for JobFilters {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
-        parse_filters(parts.uri.query()).map_err(|BadFilter| bad_request())
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        std::future::ready(parse_filters(parts.uri.query()).map_err(|BadFilter| bad_request()))
     }
 }
 

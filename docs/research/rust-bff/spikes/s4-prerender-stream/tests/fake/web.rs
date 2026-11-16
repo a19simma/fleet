@@ -4,6 +4,10 @@
 //! `127.0.0.1` port. Each request is recorded as a [`Seen`] and answered with
 //! the scripted [`Answer`]. A [`Answer::held`] reply sends its first chunk,
 //! then waits for [`FakeWeb::release`] before the rest.
+#![expect(
+    unreachable_pub,
+    reason = "each test binary mounts this module privately"
+)]
 
 use std::{
     net::{Ipv4Addr, SocketAddr},

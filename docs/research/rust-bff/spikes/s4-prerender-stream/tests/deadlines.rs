@@ -29,7 +29,7 @@ use tonic::transport::Channel;
 use tower::ServiceExt;
 use url::Url;
 
-type Error = Box<dyn std::error::Error>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), Error>;
 
 const OUTER: Duration = Duration::from_secs(5);

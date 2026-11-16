@@ -191,6 +191,7 @@ impl Sessions {
             return None;
         }
         *held += 1;
+        drop(open);
         Some(SessionSlot {
             sessions: Arc::clone(self),
             key,
@@ -380,6 +381,10 @@ async fn next_frame(mut f: Follow) -> Option<(Result<FollowResponse, ConnectErro
 }
 
 impl Handler for LogService {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the generated trait returns an opaque future"
+    )]
     async fn follow(
         &self,
         ctx: RequestContext,

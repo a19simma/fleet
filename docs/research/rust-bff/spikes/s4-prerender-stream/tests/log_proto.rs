@@ -1,4 +1,4 @@
-//! The `poc.v1` LogService proto compiles and its generated types construct.
+//! The `poc.v1` `LogService` proto compiles and its generated types construct.
 
 use s4_prerender_stream::proto::poc::v1::{
     Chunk, FollowRequest, FollowResponse, ShellStatus, follow_response,

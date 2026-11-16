@@ -3,7 +3,7 @@
 //! No environment variables are read. Flags: `--port <n>` (default 3000),
 //! `--origin <url>`, `--grpc-url <url>` and `--web-url <url>`, all three
 //! required absolute URLs: `--origin` http or https, `--grpc-url` and
-//! `--web-url` plain http, `--grpc-url` with no path. HSTS is sent only
+//! `--web-url` plain http with no path. HSTS is sent only
 //! under an https `--origin`. The log stream runs under
 //! [`LogLimits::default`], with a heartbeat every [`HEARTBEAT_MS`]. One lazily connecting upstream channel to `--grpc-url`
 //! is built at startup and shared by every handler. Paths of the
@@ -11,6 +11,7 @@
 //! `0.0.0.0` so a container port mapping reaches it and speaks HTTP/1.1 and
 //! h2c prior knowledge through [`s4_prerender_stream::serve`].
 
+#[expect(clippy::redundant_pub_crate, reason = "unreachable_pub conflicts")]
 mod config;
 
 use std::{net::SocketAddr, process::ExitCode};

@@ -10,6 +10,10 @@
 //!
 //! The e2e example includes this file with `#[path]`, so it never enters the
 //! shipped binary.
+#![expect(
+    unreachable_pub,
+    reason = "each test binary mounts this module privately"
+)]
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -116,7 +120,7 @@ impl Reply {
 }
 
 /// One step of the scripted `StreamShellLog` body.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Send this chunk.
     Chunk(StreamShellLogChunk),

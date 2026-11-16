@@ -1,8 +1,8 @@
 //! F22: map a failed fleet-server call to an HTTP status and a fixed JSON body.
 //!
 //! Copies the fleet-ui `raise()` and `pageStatus()` table: Unauthenticated is
-//! 401 (the SPA sends the user to `/login?next=`), NotFound 404,
-//! PermissionDenied 403, Unavailable and DeadlineExceeded 503, every other
+//! 401 (the SPA sends the user to `/login?next=`), `NotFound` 404,
+//! `PermissionDenied` 403, Unavailable and `DeadlineExceeded` 503, every other
 //! code 500. A call that outlives the upstream call timeout is 503. The body
 //! never carries RPC text.
 

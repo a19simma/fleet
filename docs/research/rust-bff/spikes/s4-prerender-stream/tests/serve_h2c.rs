@@ -10,7 +10,7 @@ use s4_prerender_stream::{LogLimits, Upstream, WebProxy};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(10);
 

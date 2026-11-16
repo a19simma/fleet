@@ -31,7 +31,7 @@ use tokio::{
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type Error = Box<dyn std::error::Error>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), Error>;
 type Client = LogServiceClient<HttpClient>;
 
@@ -529,6 +529,7 @@ async fn stream_cap_admits_exactly_the_cap_then_503() -> TestResult {
         let opened = timeout(OUTER, follow.follow(follow_request(0))).await?;
         open.push(opened.map_err(|e| format!("stream {n} under the cap refused: {e:?}"))?);
     }
+    assert_eq!(open.len(), cap);
     assert_eq!(shell_log_calls(&fake, cap).await.len(), cap);
     assert_eq!(
         raw_status(live.addr, Some(ORIGIN)).await?,
@@ -595,6 +596,7 @@ async fn session_cap_refuses_the_fifth_stream_but_not_another_session() -> TestR
         let opened = timeout(OUTER, mine.follow(follow_request(0))).await?;
         open.push(opened.map_err(|e| format!("stream {n} under the session cap refused: {e:?}"))?);
     }
+    assert_eq!(open.len(), MAX_SESSION_LOG_STREAMS);
     let want = MAX_SESSION_LOG_STREAMS;
     assert_eq!(shell_log_calls(&fake, want).await.len(), want);
     let refusal = raw_refusal(live.addr).await?;
@@ -681,7 +683,7 @@ async fn retired_watch_path_is_404() -> TestResult {
         let res = timeout(OUTER, app.oneshot(req)).await??;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method}");
     }
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<Call>::new());
     Ok(())
 }
 
@@ -700,6 +702,6 @@ async fn follow_body_over_4_kib_is_413() -> TestResult {
         .body(Body::from(vec![b' '; 4097]))?;
     let res = timeout(OUTER, app.oneshot(req)).await??;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<Call>::new());
     Ok(())
 }

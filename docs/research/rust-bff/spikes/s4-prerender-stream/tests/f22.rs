@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tonic::{Code, transport::Channel};
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,7 +130,7 @@ fn assert_fixed(res: &Answer, status: StatusCode, body: &Value, row: &str) -> Te
 #[test]
 fn code_list_covers_all_seventeen_and_the_marker_is_scripted() {
     let codes = every_code();
-    let mut distinct = codes.clone();
+    let mut distinct = codes;
     distinct.sort_by_key(|c| *c as i32);
     distinct.dedup();
     assert_eq!(distinct.len(), 17);

@@ -19,7 +19,7 @@ use tokio::{
 };
 use url::Url;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const OUTER: Duration = Duration::from_secs(5);
 const MAX_READ: u64 = 1 << 20;
@@ -36,11 +36,11 @@ impl Drop for Bff {
     }
 }
 
-async fn bff(web: &str) -> Result<Bff, Box<dyn std::error::Error>> {
+async fn bff(web: &str) -> Result<Bff, Box<dyn std::error::Error + Send + Sync>> {
     serve(WebProxy::new(&Url::parse(ORIGIN)?, &Url::parse(web)?)?).await
 }
 
-async fn serve(proxy: WebProxy) -> Result<Bff, Box<dyn std::error::Error>> {
+async fn serve(proxy: WebProxy) -> Result<Bff, Box<dyn std::error::Error + Send + Sync>> {
     let stream = LogLimits::default();
     let upstream = Upstream::lazy("http://127.0.0.1:1")?;
     let app = s4_prerender_stream::app(stream, upstream, proxy);
@@ -88,7 +88,10 @@ fn parse(bytes: &[u8]) -> Raw {
     }
 }
 
-async fn send(addr: SocketAddr, request: &[u8]) -> Result<Raw, Box<dyn std::error::Error>> {
+async fn send(
+    addr: SocketAddr,
+    request: &[u8],
+) -> Result<Raw, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(addr).await?;
     socket.write_all(request).await?;
     let mut out = Vec::new();
@@ -100,7 +103,7 @@ async fn get(
     addr: SocketAddr,
     target: &str,
     extra: &str,
-) -> Result<Raw, Box<dyn std::error::Error>> {
+) -> Result<Raw, Box<dyn std::error::Error + Send + Sync>> {
     let req =
         format!("GET {target} HTTP/1.1\r\nHost: fleet.example\r\n{extra}Connection: close\r\n\r\n");
     send(addr, req.as_bytes()).await
@@ -222,7 +225,10 @@ enum Outcome {
     Other(u16),
 }
 
-async fn outcome(addr: SocketAddr, raw: &[u8]) -> Result<Outcome, Box<dyn std::error::Error>> {
+async fn outcome(
+    addr: SocketAddr,
+    raw: &[u8],
+) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
     match send(addr, raw).await {
         Ok(res) if res.status == 400 && res.body == BAD_REQUEST => Ok(Outcome::Ours),
         Ok(res) if res.status == 0 || (res.status == 400 && res.body.is_empty()) => {
@@ -495,8 +501,8 @@ async fn response_headers_named_in_connection_are_dropped() -> TestResult {
     let bff = bff(&fake.url()).await?;
     let res = get(bff.addr, "/work", "").await?;
     assert_eq!(res.status, 200);
-    assert!(res.header("x-internal").is_empty());
-    assert!(res.header("proxy-authenticate").is_empty());
+    assert_eq!(res.header("x-internal"), Vec::<String>::new());
+    assert_eq!(res.header("proxy-authenticate"), Vec::<String>::new());
     assert_eq!(res.header("x-kept"), ["k"]);
     Ok(())
 }
@@ -658,7 +664,7 @@ async fn html_keeps_an_upstream_csp_and_non_html_keeps_its_cache_header() -> Tes
     ));
     let res = get(bff.addr, "/static/passkey.js", "").await?;
     assert_eq!(res.header("cache-control"), ["max-age=60"]);
-    assert!(res.header("content-security-policy").is_empty());
+    assert_eq!(res.header("content-security-policy"), Vec::<String>::new());
     Ok(())
 }
 
@@ -709,11 +715,12 @@ async fn unreachable_web_router_answers_503_fixed_text() -> TestResult {
 async fn web_router_that_never_sends_a_head_answers_503_after_the_head_timeout() -> TestResult {
     let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = silent.local_addr()?;
-    let held = tokio::spawn(async move {
+    let acceptor = tokio::spawn(async move {
         let mut open = Vec::new();
         while let Ok((socket, _)) = silent.accept().await {
             open.push(socket);
         }
+        open.len()
     });
     let head = Duration::from_millis(200);
     let proxy = WebProxy::new(
@@ -724,7 +731,7 @@ async fn web_router_that_never_sends_a_head_answers_503_after_the_head_timeout()
     let bff = serve(proxy).await?;
     let started = tokio::time::Instant::now();
     let res = get(bff.addr, "/work", "").await?;
-    held.abort();
+    acceptor.abort();
     assert!(started.elapsed() >= head);
     assert_eq!(res.status, 503);
     assert_eq!(res.body, UPSTREAM_DOWN);
@@ -741,7 +748,7 @@ struct H2Reply {
 async fn h2<B>(
     addr: SocketAddr,
     req: hyper::Request<B>,
-) -> Result<H2Reply, Box<dyn std::error::Error>>
+) -> Result<H2Reply, Box<dyn std::error::Error + Send + Sync>>
 where
     B: hyper::body::Body + Send + Unpin + 'static,
     B::Data: Send,

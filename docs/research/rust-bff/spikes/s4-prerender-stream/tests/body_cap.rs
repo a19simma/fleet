@@ -15,8 +15,8 @@ use s4_prerender_stream::{LogLimits, MAX_API_BODY, MAX_PROXY_BODY, Upstream, Web
 use tonic::transport::Channel;
 use tower::ServiceExt;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-type Error = Box<dyn std::error::Error>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const OUTER: Duration = Duration::from_secs(30);
 const COOKIE: &str = "__Host-fleet_session=sid-abc123";
@@ -80,7 +80,7 @@ async fn send(
         .method(method)
         .uri(path)
         .header(header::COOKIE, COOKIE);
-    if let Length::Declared = length {
+    if matches!(length, Length::Declared) {
         req = req.header(header::CONTENT_LENGTH, bytes.len());
     }
     if let Some(ct) = content_type {
@@ -190,7 +190,10 @@ async fn api_body_that_fails_mid_read_is_400_before_the_session_lookup() -> Test
     let cache = res.headers().get(header::CACHE_CONTROL).cloned();
     let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(cache.as_ref().map(|v| v.as_bytes()), Some(&b"no-store"[..]));
+    assert_eq!(
+        cache.as_ref().map(axum::http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..])
+    );
     assert_eq!(&body[..], br#"{"error":"bad request"}"#);
     assert_eq!(fake.calls().len(), 0);
     Ok(())

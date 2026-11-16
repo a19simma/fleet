@@ -37,7 +37,7 @@ pub(crate) enum ConfigError {
     QueryOrFragment(&'static str),
     OriginPath,
     NotPlainHttp(&'static str),
-    GrpcPath,
+    UpstreamPath(&'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -54,7 +54,7 @@ impl fmt::Display for ConfigError {
             Self::QueryOrFragment(flag) => write!(f, "{flag} must not carry a query or fragment"),
             Self::OriginPath => write!(f, "{ORIGIN} must be a bare origin with no path"),
             Self::NotPlainHttp(flag) => write!(f, "{flag} needs an http URL"),
-            Self::GrpcPath => write!(f, "{GRPC_URL} must have no path"),
+            Self::UpstreamPath(flag) => write!(f, "{flag} must have no path"),
         }
     }
 }
@@ -90,15 +90,11 @@ impl Config {
         if origin.path() != "/" {
             return Err(ConfigError::OriginPath);
         }
-        let grpc_url = plain_http(GRPC_URL, grpc_url)?;
-        if grpc_url.path() != "/" {
-            return Err(ConfigError::GrpcPath);
-        }
         Ok(Self {
             port,
             origin,
-            grpc_url,
-            web_url: plain_http(WEB_URL, web_url)?,
+            grpc_url: upstream_url(GRPC_URL, grpc_url)?,
+            web_url: upstream_url(WEB_URL, web_url)?,
         })
     }
 
@@ -129,6 +125,14 @@ fn plain_http(flag: &'static str, raw: Option<String>) -> Result<Url, ConfigErro
     let url = http_url(flag, raw)?;
     if url.scheme() != "http" {
         return Err(ConfigError::NotPlainHttp(flag));
+    }
+    Ok(url)
+}
+
+fn upstream_url(flag: &'static str, raw: Option<String>) -> Result<Url, ConfigError> {
+    let url = plain_http(flag, raw)?;
+    if url.path() != "/" {
+        return Err(ConfigError::UpstreamPath(flag));
     }
     Ok(url)
 }
@@ -280,10 +284,31 @@ mod tests {
     }
 
     #[test]
-    fn web_url_path_is_accepted_and_ignored_by_the_proxy() {
-        let config =
-            Config::parse(with(WEB_URL, "http://fleet.example.test/web").into_iter()).unwrap();
-        assert_eq!(config.web_url().path(), "/web");
+    fn web_url_with_a_path_is_refused_like_grpc_url() {
+        for value in [
+            "http://fleet.example.test/web",
+            "http://fleet.example.test:7070/web/",
+            "http://fleet.example.test//",
+            "http://fleet.example.test/%2F",
+            "http://fleet.example.test/;x",
+            "http://fleet.example.test/\u{e9}",
+        ] {
+            assert_eq!(
+                refusal(WEB_URL, value),
+                "--web-url must have no path",
+                "{value:?}"
+            );
+        }
+        for value in [
+            "http://fleet.example.test",
+            "http://fleet.example.test:7070/",
+            "http://fleet.example.test/.",
+        ] {
+            assert_eq!(
+                refusal(WEB_URL, value),
+                format!("accepted {WEB_URL} {value:?}")
+            );
+        }
     }
 
     #[test]
@@ -394,13 +419,12 @@ mod tests {
             (WEB_URL, "--web-url is required"),
         ] {
             let full = with(ORIGIN, GOOD_ORIGIN);
-            let list: Vec<String> = full
+            let list = full
                 .chunks(2)
                 .filter(|pair| pair[0] != missing)
                 .flatten()
-                .cloned()
-                .collect();
-            let got = Config::parse(list.into_iter()).err().map(|e| e.to_string());
+                .cloned();
+            let got = Config::parse(list).err().map(|e| e.to_string());
             assert_eq!(got.as_deref(), Some(want));
         }
         assert_eq!(

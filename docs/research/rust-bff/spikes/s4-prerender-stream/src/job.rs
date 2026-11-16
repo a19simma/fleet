@@ -91,8 +91,13 @@ fn parse_request(path: &str, query: Option<&str>) -> Option<JobQuery> {
 impl<S: Send + Sync> FromRequestParts<S> for JobQuery {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
-        parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request)
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        std::future::ready(
+            parse_request(parts.uri.path(), parts.uri.query()).ok_or_else(bad_request),
+        )
     }
 }
 

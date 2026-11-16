@@ -2,6 +2,10 @@
 //!
 //! A test binary includes this next to the fake as
 //! `#[path = "fake/app.rs"] mod app;` with `mod fake;` at the crate root.
+#![expect(
+    unreachable_pub,
+    reason = "each test binary mounts this module privately"
+)]
 
 use std::time::Duration;
 
@@ -17,7 +21,7 @@ use tower::ServiceExt;
 use crate::fake::{Fake, Reply};
 
 /// Boxed error every helper returns.
-pub type Error = Box<dyn std::error::Error>;
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Session cookie the signed-in fake accepts.
 pub const COOKIE: &str = "__Host-fleet_session=sid-abc123";

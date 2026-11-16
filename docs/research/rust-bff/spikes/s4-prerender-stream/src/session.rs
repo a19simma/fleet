@@ -4,7 +4,7 @@
 //! `__Host-fleet_session` cookie once, validates it into a [`SessionId`],
 //! and resolves it with `FleetSession.GetSession`.
 //! Replies on refusal are fixed JSON bodies that never echo the cookie.
-//! Like fleet-ui `getSession`, Unauthenticated, PermissionDenied and NotFound
+//! Like fleet-ui `getSession`, Unauthenticated, `PermissionDenied` and `NotFound`
 //! mean signed out (401); every other failure is 503 with the F22 body.
 
 use axum::{
@@ -120,10 +120,10 @@ pub fn session_cookie<'a>(
         for pair in value.split(|&b| b == b';') {
             let start = pair.iter().position(|&b| b != b' ').unwrap_or(pair.len());
             let pair = pair.get(start..).unwrap_or_default();
-            let (name, raw) = match pair.iter().position(|&b| b == b'=') {
-                Some(at) => pair.split_at(at),
-                None => (pair, b"=".as_slice()),
-            };
+            let (name, raw) = pair
+                .iter()
+                .position(|&b| b == b'=')
+                .map_or_else(|| (pair, b"=".as_slice()), |at| pair.split_at(at));
             if name != SESSION_COOKIE.as_bytes() {
                 continue;
             }

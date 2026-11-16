@@ -13,7 +13,7 @@ use s4_prerender_stream::{
 use tokio::time::timeout;
 use tonic::transport::Channel;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const WAIT: Duration = Duration::from_secs(5);
 const SESSION: &str = "sess-SECRET-0123456789abcdef";
@@ -22,7 +22,7 @@ const CSRF: &str = "csrf-SECRET-fedcba9876543210";
 async fn one_call(
     credentials: Credentials,
     mutate: bool,
-) -> Result<Call, Box<dyn std::error::Error>> {
+) -> Result<Call, Box<dyn std::error::Error + Send + Sync>> {
     let fake = Fake::start().await?;
     let channel = Channel::from_shared(fake.uri())?.connect().await?;
     let mut client = FleetSessionClient::with_interceptor(channel, credentials);
