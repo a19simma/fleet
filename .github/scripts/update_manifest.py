@@ -28,6 +28,12 @@ SEMVER = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(-[0-9A-Za-z.-]+)?"
 )
+MAX_HOST_BYTES = 253
+MAX_HOST_LABEL_BYTES = 63
+HOST_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+HOST_LABEL_BYTES = HOST_LETTERS | frozenset("0123456789-")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
+RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 
 
 class ManifestError(Exception):
@@ -49,6 +55,39 @@ def check_base_url(base_url):
         raise ManifestError("base url holds a character fleetd refuses")
     if base_url.endswith("/"):
         raise ManifestError("base url must not end with a slash")
+
+
+def check_release_host(host):
+    """Refuse `host` unless `UpdateHost::parse` in crates/fleet-proto/src/lib.rs accepts it.
+
+    Each rule is one line of that function: 1 to 253 bytes in all; labels split on `.` of 1 to
+    63 bytes, of lowercase ASCII letters, digits and `-`, neither starting nor ending with `-`;
+    the last label of lowercase letters only, so no IPv4 form passes.
+    """
+    labels = host.split(".")
+    if not (
+        0 < len(host.encode()) <= MAX_HOST_BYTES
+        and all(0 < len(label.encode()) <= MAX_HOST_LABEL_BYTES for label in labels)
+        and not any(label.startswith("-") for label in labels)
+        and not any(label.endswith("-") for label in labels)
+        and all(set(label) <= HOST_LABEL_BYTES for label in labels)
+        and set(labels[-1]) <= HOST_LETTERS
+    ):
+        raise ManifestError("releases host is not a lowercase DNS name")
+
+
+def release_base_url(host, repo, tag):
+    """Return the https download base for `tag` in the releases repo on `host`.
+
+    `host` is a bare lowercase DNS name, the value fleet-server allowlists as
+    `FLEET_UPDATE_HOST`: no scheme, port, userinfo, path or trailing dot.
+    """
+    check_release_host(host)
+    if not (REPO.fullmatch(repo) and repo.split("/")[1] not in (".", "..")):
+        raise ManifestError("releases repo is not owner/name")
+    if not RELEASE_TAG.fullmatch(tag):
+        raise ManifestError("tag is not of the form vX.Y.Z")
+    return f"https://{host}/{repo}/releases/download/{tag}"
 
 
 def hash_archive(path, max_archive_bytes):

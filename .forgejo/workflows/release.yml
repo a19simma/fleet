@@ -16,6 +16,7 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
       RELEASES_REPO: ${{ vars.RELEASES_REPO || format('{0}-releases', github.repository) }}
+      RELEASES_HOST: ${{ vars.RELEASES_HOST || 'git.simonmalm.com' }}
       DOCKER_BUILDKIT: '1'
     steps:
       - name: check tag
@@ -37,6 +38,8 @@ jobs:
           apt-get install -y -qq docker.io curl jq python3 >/dev/null
           docker info >/dev/null
           bash src/.github/scripts/install-minisign.sh
+      - name: manifest base
+        run: python3 src/.github/scripts/release_base_url.py "$RELEASES_HOST" "$RELEASES_REPO" "$TAG" >> "$GITHUB_ENV"
       - name: build
         working-directory: src
         run: |
@@ -59,8 +62,7 @@ jobs:
           sha256sum * > SHA256SUMS
       - name: write the manifest
         run: |
-          base="${{ github.server_url }}/$RELEASES_REPO/releases/download/$TAG"
-          src/.github/scripts/build_release_manifest.sh dist "$TAG" "$(date -u +%s)" "$base" dist/manifest.json
+          src/.github/scripts/build_release_manifest.sh dist "$TAG" "$(date -u +%s)" "$MANIFEST_BASE" dist/manifest.json
       - name: sign
         env:
           SIGNING_KEY: ${{ secrets.FLEET_UPDATE_SIGNING_KEY }}

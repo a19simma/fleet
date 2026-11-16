@@ -61,6 +61,7 @@ Forgejo has no `/releases/latest/download/` route. Its download route takes the 
 ### Manifest
 
 - The manifest asset URLs point at the Forgejo releases repository. `build_release_manifest.sh` takes the host and repository as inputs instead of hardcoding `github.com`. Built (rf3).
+- The Forgejo workflow takes the manifest host from the `RELEASES_HOST` Actions variable, default `git.simonmalm.com`, never from `github.server_url`: forgejo-runner sets `server_url` to the address the runner registered with, which on the v0.5.1 run was not https. `.github/scripts/release_base_url.py` refuses anything other than a bare lowercase DNS name before the build starts. The publish API calls stay on `github.server_url`. Built and wired (rfx).
 - `seq` stays above the last `seq` published on GitHub, so a Box that took a GitHub manifest accepts the first Forgejo one.
 - The minisign signing key is a Forgejo Actions secret. Which key goes there, the existing release key or a new one with a trust root rotation per ADR-0050, is a pending human decision. Built (rf3): the Forgejo workflow signs with the `FLEET_UPDATE_SIGNING_KEY` secret and verifies the result against the embedded trust root before it publishes.
 - fleetd verifies every manifest against `/etc/fleetd/update.pub` or the embedded key, as today.

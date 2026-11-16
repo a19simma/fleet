@@ -288,5 +288,197 @@ class Hostile(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
 
 
+class ReleasesHost(unittest.TestCase):
+    def test_public_host_builds_the_https_base(self):
+        self.assertEqual(
+            um.release_base_url("git.simonmalm.com", "simon/fleet-releases", "v0.5.1"),
+            "https://git.simonmalm.com/simon/fleet-releases/releases/download/v0.5.1",
+        )
+
+    def test_hostile_hosts(self):
+        bad = [
+            "",
+            " ",
+            "http://git.example.org",
+            "https://git.example.org",
+            "git.example.org/",
+            "git.example.org:443",
+            "git.example.org:8443",
+            "user@git.example.org",
+            "user:pw@git.example.org",
+            "git.example.org/simon",
+            " git.example.org",
+            "git.example.org ",
+            "git.example.org\t",
+            "git.example.org\r",
+            "git.example.org\n",
+            "git.example.org\r\nX: y",
+            "git.example.org\u2028",
+            "git.example.org\u0085",
+            "g\u00eet.example.org",
+            "GIT.example.org",
+            "git.example.org.",
+            ".example.org",
+            "git..example.org",
+            "-git.example.org",
+            "git-.example.org",
+            "git\\example.org",
+            "[::1]",
+            "a" * 64 + ".org",
+            ("a" * 63 + ".") * 4 + "org",
+        ]
+        for host in bad:
+            with self.subTest(host=host):
+                with self.assertRaisesRegex(um.ManifestError, "^releases host is not a lowercase DNS name$"):
+                    um.release_base_url(host, "simon/fleet-releases", "v0.5.1")
+
+    def test_host_length_boundary(self):
+        label = "a" * 63
+        um.release_base_url(label + ".org", "simon/fleet-releases", "v0.5.1")
+        longest = ".".join([label] * 3 + ["a" * 61])
+        self.assertEqual(len(longest), 253)
+        um.release_base_url(longest, "simon/fleet-releases", "v0.5.1")
+        with self.assertRaises(um.ManifestError):
+            um.release_base_url(longest + "a", "simon/fleet-releases", "v0.5.1")
+
+    def test_hostile_repos_and_tags(self):
+        for repo in ("", "simon", "simon/", "/x", "simon/a/b", "simon/a b", "simon/a\n", "simon/..", "simon/."):
+            with self.subTest(repo=repo):
+                with self.assertRaisesRegex(um.ManifestError, "^releases repo is not owner/name$"):
+                    um.release_base_url("git.example.org", repo, "v0.5.1")
+        for tag in ("", "0.5.1", "v0.5", "v0.5.1/x", "v0.5.1\n", "latest"):
+            with self.subTest(tag=tag):
+                with self.assertRaisesRegex(um.ManifestError, "^tag is not of the form vX.Y.Z$"):
+                    um.release_base_url("git.example.org", "simon/fleet-releases", tag)
+
+    def test_cli_prints_the_env_line_and_refuses_with_nonzero_exit(self):
+        def cli(host):
+            return subprocess.run(
+                [sys.executable, str(HERE / "release_base_url.py"), host, "simon/fleet-releases", "v0.5.1"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        ok = cli("git.simonmalm.com")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(
+            ok.stdout,
+            "MANIFEST_BASE=https://git.simonmalm.com/simon/fleet-releases/releases/download/v0.5.1\n",
+        )
+        bad = cli("git.example.org\nMANIFEST_BASE=https://evil.example")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, "")
+
+
+
+def label(n):
+    return "a" * n
+
+
+UPDATE_HOST_ACCEPTS = {
+    "update_host_accepts_rfc_1123_names": [
+        "forge.example",
+        "a.b",
+        "localhost",
+        "1forge.example",
+        "x-y.e-x.example",
+    ],
+    "update_host_name_cap_holds_at_the_cap_and_one_byte_over": [
+        ".".join([label(63)] * 3 + [label(61)]),
+    ],
+    "update_host_label_cap_holds_at_the_cap_and_one_byte_over": [
+        label(63) + ".example",
+    ],
+}
+
+UPDATE_HOST_REFUSES = {
+    "update_host_refuses_an_ipv4_literal": ["192.0.2.1", "3232235777"],
+    "update_host_refuses_an_ipv6_literal": ["[2001:db8::1]", "2001:db8::1"],
+    "update_host_refuses_a_trailing_dot": ["forge.example."],
+    "update_host_refuses_userinfo": ["user@forge.example"],
+    "update_host_refuses_a_port": ["forge.example:443"],
+    "update_host_refuses_uppercase": ["Forge.example"],
+    "update_host_refuses_idn_and_non_ascii": ["f\u00f6rge.example", "xn--frge-ira.\u00e9xample"],
+    "update_host_refuses_cr": ["forge.example\r"],
+    "update_host_refuses_lf": ["forge.example\n"],
+    "update_host_refuses_nel": ["forge.example\u0085"],
+    "update_host_refuses_u2028": ["forge.example\u2028"],
+    "update_host_refuses_whitespace": [" forge.example", "forge .example", "forge.example\t"],
+    "update_host_refuses_an_empty_label": ["forge..example", ".forge.example"],
+    "update_host_refuses_the_empty_string": [""],
+    "update_host_refuses_hyphen_edges_and_other_bytes": [
+        "-forge.example",
+        "forge-.example",
+        "forge_x.example",
+        "forge.example/x",
+        "forge\\x.example",
+        "forge.example\0",
+    ],
+    "update_host_name_cap_holds_at_the_cap_and_one_byte_over": [
+        ".".join([label(63)] * 3 + [label(62)]),
+        ".".join([label(63)] * 3 + [label(60) + "\u00e9"]),
+    ],
+    "update_host_label_cap_holds_at_the_cap_and_one_byte_over": [label(64) + ".example"],
+    "host_rs_ip_literals": [
+        "10.0.0.1",
+        "127.1",
+        "0x7f000001",
+        "2130706433",
+        "0x",
+        "[::1]",
+        "[::1",
+        "::1]",
+        "::1",
+    ],
+    "host_rs_userinfo": ["user:pw@git.example.com", "@git.example.com"],
+    "host_rs_port": ["git.example.com:8443", "git.example.com:"],
+    "host_rs_wildcard": ["*.example.com", "exa*mple.com", "*"],
+    "host_rs_empty": ["."],
+    "host_rs_trailing_dots": ["git.example.com.."],
+    "top_level_label_not_alphabetic": [
+        "10.0.0.1",
+        "127.0.0.1",
+        "git.example.123",
+        "git.example.1a",
+        "git.example.a1",
+        "git.ex-ample",
+    ],
+}
+
+
+class UpdateHostParity(unittest.TestCase):
+    """Rows of the Rust `UpdateHost::parse` tests in crates/fleet-proto/src/lib.rs, and the
+    refuse rows of crates/fleet-core/tests/host.rs that `UpdateHost::parse` also refuses."""
+
+    def test_rust_accept_rows(self):
+        for name, rows in UPDATE_HOST_ACCEPTS.items():
+            for host in rows:
+                with self.subTest(rust_test=name, host=host):
+                    self.assertEqual(
+                        um.release_base_url(host, "simon/fleet-releases", "v0.5.1"),
+                        f"https://{host}/simon/fleet-releases/releases/download/v0.5.1",
+                    )
+
+    def test_rust_refuse_rows(self):
+        for name, rows in UPDATE_HOST_REFUSES.items():
+            for host in rows:
+                with self.subTest(rust_test=name, host=host):
+                    with self.assertRaisesRegex(um.ManifestError, "^releases host is not a lowercase DNS name$"):
+                        um.release_base_url(host, "simon/fleet-releases", "v0.5.1")
+
+    def test_cap_rows_measure_bytes(self):
+        at = UPDATE_HOST_ACCEPTS["update_host_name_cap_holds_at_the_cap_and_one_byte_over"][0]
+        self.assertEqual(len(at.encode()), um.MAX_HOST_BYTES)
+        over, wide = UPDATE_HOST_REFUSES["update_host_name_cap_holds_at_the_cap_and_one_byte_over"]
+        self.assertEqual(len(over.encode()), um.MAX_HOST_BYTES + 1)
+        self.assertLessEqual(len(wide), um.MAX_HOST_BYTES)
+        self.assertGreater(len(wide.encode()), um.MAX_HOST_BYTES)
+
+    def test_limits_match_rust(self):
+        source = (HERE.parent.parent / "crates" / "fleet-proto" / "src" / "lib.rs").read_text()
+        self.assertIn(f"pub const MAX_UPDATE_HOST_BYTES: usize = {um.MAX_HOST_BYTES};", source)
+        self.assertIn(f"pub const MAX_UPDATE_HOST_LABEL_BYTES: usize = {um.MAX_HOST_LABEL_BYTES};", source)
+
+
 if __name__ == "__main__":
     unittest.main()
