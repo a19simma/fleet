@@ -361,6 +361,41 @@ fn a_windows_device_context_path_is_refused_by_the_path_guard() {
     );
 }
 
+#[test]
+fn context_paths_that_fold_onto_one_file_are_refused_by_the_path_guard() {
+    let ctx = |path: &str| ContextFile {
+        path: path.to_owned(),
+        text: "x".to_owned(),
+    };
+    let profile = Profile {
+        context_files: vec![ctx("Notes.md"), ctx("notes.md")],
+        ..Profile::default()
+    };
+    assert_eq!(profile.validate(), Ok(()));
+    assert_eq!(
+        refusal(ok_reply(&profile), None),
+        Some(PullError::Path(LocalPathRefusal::CaseCollision))
+    );
+}
+
+#[test]
+fn a_context_path_on_a_subagent_file_is_refused_by_the_path_guard() -> TestResult {
+    let profile = Profile {
+        context_files: vec![ContextFile {
+            path: "agents/Planner.md".to_owned(),
+            text: "x".to_owned(),
+        }],
+        subagents: vec![Subagent::new("planner", "plan things")?],
+        ..Profile::default()
+    };
+    assert_eq!(profile.validate(), Ok(()));
+    assert_eq!(
+        refusal(ok_reply(&profile), None),
+        Some(PullError::Path(LocalPathRefusal::CaseCollision))
+    );
+    Ok(())
+}
+
 fn assert_domain(profile: &Profile, domain: &[u8]) -> TestResult {
     let expected = pin_for(profile);
     let pulled = run(
