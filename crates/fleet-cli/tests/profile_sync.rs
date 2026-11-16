@@ -29,9 +29,9 @@ use fleet_core::profile::pull::MAX_PROFILE_JSON_BYTES;
 use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::{
-    CreateProfileRequest, GetProfileRequest, ListProfilesReply, ListProfilesRequest,
-    Profile as WireProfile, ProfileSummary, ProfileVersion, ShareProfileRequest,
-    UnshareProfileRequest,
+    CreateProfileRequest, GetProfileRequest, ListInlineContentReply, ListInlineContentRequest,
+    ListProfilesReply, ListProfilesRequest, Profile as WireProfile, ProfileSummary, ProfileVersion,
+    ShareProfileRequest, UnshareProfileRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -288,6 +288,13 @@ impl FleetProfiles for Fake {
         _request: Request<UnshareProfileRequest>,
     ) -> Result<Response<WireProfile>, Status> {
         self.other()
+    }
+
+    async fn list_inline_content(
+        &self,
+        _request: Request<ListInlineContentRequest>,
+    ) -> Result<Response<ListInlineContentReply>, Status> {
+        Err(Status::unimplemented("fake"))
     }
 }
 

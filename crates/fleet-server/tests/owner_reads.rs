@@ -557,6 +557,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetProfiles", "ListProfiles:global"),
     ("FleetProfiles", "ShareProfile:global"),
     ("FleetProfiles", "UnshareProfile:global"),
+    ("FleetProfiles", "ListInlineContent:admin-only"),
     ("FleetEnvironments", "CreateEnvironment:scoped"),
     ("FleetEnvironments", "ListEnvironments:scoped"),
     ("FleetEnvironments", "GetEnvironment:scoped"),

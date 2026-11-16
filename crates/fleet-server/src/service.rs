@@ -96,6 +96,7 @@ use crate::cred::users::{BoxTokenLabel, BoxTokenTtl, UserError};
 use crate::cred::{CredentialService, RepoService, Users};
 use crate::environments::EnvironmentService;
 use crate::hosts::HostService;
+use crate::inline_review;
 use crate::jobs::validate_job_id;
 use crate::profiles::{self, ProfileContent, ProfileFault, Viewer};
 use crate::store::{Store, StoreError, WorkFault};
@@ -1933,6 +1934,16 @@ impl FleetProfiles for FleetService {
             .await
             .map(Response::new)
             .map_err(|err| profiles_error(&err))
+    }
+
+    async fn list_inline_content(
+        &self,
+        request: Request<fleet_proto::v1::ListInlineContentRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListInlineContentReply>, Status> {
+        let caller = caller_of(&request);
+        inline_review::list(self.store.pool(), caller, request.get_ref())
+            .await
+            .map(Response::new)
     }
 }
 

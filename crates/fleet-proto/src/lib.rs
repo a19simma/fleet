@@ -372,6 +372,12 @@ pub const ERR_BOX_LAYER_NOT_FOUND: &str = "box layer not found";
 /// Another user's Job, an unknown Job and an invalid id all get it.
 pub const ERR_JOB_NOT_FOUND: &str = "job not found";
 
+/// `PERMISSION_DENIED` text for `ListInlineContent` from any caller but a stored admin.
+pub const ERR_INLINE_CONTENT_ADMIN_ONLY: &str = "inline content review needs an admin";
+
+/// `INVALID_ARGUMENT` text for a `ListInlineContent` page token the server did not issue.
+pub const ERR_INLINE_CONTENT_PAGE_TOKEN: &str = "invalid page token";
+
 /// `PERMISSION_DENIED` text for `GetJobPins` without a user caller.
 pub const ERR_JOB_PINS_NEED_USER_TOKEN: &str = "job pins need a user token";
 
