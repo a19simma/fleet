@@ -44,7 +44,7 @@ pub const BATCH_UNAVAILABLE: &str = "the server is unavailable or could not read
 pub const BATCH_FAILED: &str = "the server failed the batch read";
 /// Exit 5: the Batch lists more than [`MAX_BATCH_JOBS`] Jobs.
 pub const BATCH_TOO_LARGE: &str = "refused: the batch lists more jobs than the pull reads";
-/// Exit 5: Jobs of the Batch pin different versions or hashes under the `--profile` name.
+/// Exit 2: Jobs of the Batch pin different versions or hashes under the `--profile` name.
 pub const BATCH_AMBIGUOUS: &str =
     "refused: jobs in the batch pin different versions of this profile";
 /// Exit 5: the pin hash is malformed, or the pulled Profile differs from the pin.
@@ -164,7 +164,7 @@ async fn pinned(
                     continue;
                 };
                 if found.as_ref().is_some_and(|f| *f != pin) {
-                    return Err(CliError::Content(BATCH_AMBIGUOUS));
+                    return Err(CliError::Usage(BATCH_AMBIGUOUS.into()));
                 }
                 found = Some(pin);
                 matched.push((job.job_id.clone(), reply));

@@ -1799,7 +1799,7 @@ mod from_batch {
     }
 
     #[tokio::test]
-    async fn jobs_pinning_two_versions_of_the_name_are_exit_5() {
+    async fn jobs_pinning_two_versions_of_the_name_are_exit_2() {
         let batches = Batches::new(&["j1", "j2"])
             .pin("j1", "alpha", 3, &hash_of(ALPHA))
             .pin("j2", "alpha", 4, &hash_of(BETA));
@@ -1809,7 +1809,7 @@ mod from_batch {
             &["--from-batch", "b1", "--profile", "alpha"],
         )
         .await;
-        assert_eq!((code, message.as_str()), (5, BATCH_AMBIGUOUS));
+        assert_eq!((code, message.as_str()), (2, BATCH_AMBIGUOUS));
         assert_eq!(fake.total(), 0);
     }
 
