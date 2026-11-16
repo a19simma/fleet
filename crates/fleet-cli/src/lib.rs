@@ -8,6 +8,7 @@ pub mod credential;
 pub mod edit;
 pub mod env;
 pub mod host;
+pub mod inline_review;
 pub mod layer;
 pub mod list;
 pub mod logs;
@@ -221,6 +222,12 @@ pub enum Command {
         /// The profile action.
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Admin review commands.
+    Admin {
+        /// The admin action.
+        #[command(subcommand)]
+        action: inline_review::AdminAction,
     },
     /// Show and pull the Platform layer and your Box layers.
     Layer {
@@ -773,6 +780,7 @@ struct Session {
     edit: edit::EditClient,
     environments: env::EnvironmentsClient,
     layers: layer::LayersClient,
+    inline: inline_review::InlineClient,
     scrub: Scrub,
 }
 
@@ -961,6 +969,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(MAX_DECODE_BYTES),
         layers: FleetLayersClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
+        inline: FleetProfilesClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(inline_review::MAX_INLINE_REPLY_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })
@@ -1323,6 +1333,25 @@ async fn run_layer(
     }
 }
 
+async fn run_admin(
+    action: inline_review::AdminAction,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let inline_review::AdminAction::Inline(action) = action;
+    inline_review::check(&action)?;
+    let mut session = session(env, timeouts).await?;
+    match action {
+        inline_review::InlineAction::List => {
+            inline_review::list(&mut session.inline, &session.scrub, out).await
+        }
+        inline_review::InlineAction::Show(args) => {
+            inline_review::show(&mut session.inline, &session.scrub, &args, out).await
+        }
+    }
+}
+
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
@@ -1674,6 +1703,7 @@ async fn dispatch(
             Box::pin(run_profile(action, env, local, timeouts, stdin, out)).await?;
         }
         Command::Layer { action } => run_layer(action, env, local, timeouts, out).await?,
+        Command::Admin { action } => run_admin(action, env, timeouts, out).await?,
         Command::Credential { action } => run_credential(action, env, timeouts, stdin, out).await?,
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
