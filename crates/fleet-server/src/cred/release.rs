@@ -1,7 +1,7 @@
 //! The redirect-following fetcher of the release feed (ADR-0060, ADR-0061).
 //!
 //! [`ReleaseFetcher`] calls a [`ForgeTransport`] once per hop and decides whether to follow a
-//! redirect. The configured release host (ADR-0082) is the first-hop host and the only host a
+//! redirect. The configured release host (ADR-0083) is the first-hop host and the only host a
 //! redirect may name. Every `Location` is untrusted: it is scanned, parsed with the `url` crate
 //! and matched against that host before any request is made for it. No `Authorization` header is ever
 //! sent. A refusal is a [`ReleaseRefusal`], a closed enum that echoes none of the input, and a

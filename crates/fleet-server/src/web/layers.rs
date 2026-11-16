@@ -62,7 +62,7 @@ async fn platform_layer_page(cx: &Cx) -> Result<impl View> {
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
-    let admin = auth.is_admin(session.user_id).await.map_err(fail)?;
+    let admin = auth.users().is_admin(session.user_id).await.map_err(fail)?;
     render(cx, session, admin, None).await
 }
 

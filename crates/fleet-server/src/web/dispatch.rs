@@ -9,11 +9,11 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
     X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderName, HeaderValue, Request, Response};
+use axum::http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use tonic::body::Body;
 use tower::{Service, ServiceExt};
 
-use super::pages::Web;
+use super::pages::{WELL_KNOWN_CACHE_CONTROL, WELL_KNOWN_WEBAUTHN, Web};
 use super::panic::CatchPanic;
 
 /// Path prefix shared by every gRPC service the server registers.
@@ -34,7 +34,8 @@ const HEADERS: [(HeaderName, &str); 5] = [
 /// Sets the security headers on a web response, replacing any value a handler chose.
 ///
 /// Every web response is `no-store`, which covers the credential routes and keeps
-/// session pages out of shared caches.
+/// session pages out of shared caches. [`Dispatch`] then relaxes it for a served
+/// [`WELL_KNOWN_WEBAUTHN`] list only, to [`WELL_KNOWN_CACHE_CONTROL`].
 pub fn harden<B>(response: &mut Response<B>) {
     for (name, value) in HEADERS {
         response
@@ -121,10 +122,17 @@ where
             let mut grpc = std::mem::replace(&mut self.grpc, spare);
             return Box::pin(async move { grpc.call(request).await });
         }
+        let well_known = request.uri().path() == WELL_KNOWN_WEBAUTHN;
         let mut web = self.web.clone();
         Box::pin(async move {
             let mut response = web.ready().await?.call(request).await?;
             harden(&mut response);
+            if well_known && response.status() == StatusCode::OK {
+                response.headers_mut().insert(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static(WELL_KNOWN_CACHE_CONTROL),
+                );
+            }
             Ok(response)
         })
     }

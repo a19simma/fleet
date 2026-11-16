@@ -1,6 +1,6 @@
 # Public repo and mise distribution
 
-Status: Accepted. Amended by ADR-0082: the release source is Forgejo, with no GitHub push mirror. The GitHub install path below is the state before ADR-0082.
+Status: Accepted. Amended by ADR-0083: the release source is Forgejo, with no GitHub push mirror. The GitHub install path below is the state before ADR-0083.
 
 The fleet repo holds fleetd, the Fleet server and the `fleet` CLI. It is public on GitHub at github.com/a19simma/fleet with releases, and Boxes install the binaries through mise. The Template bakes software at a pinned, checksummed version, and this ADR says where that version comes from and what the repo may contain.
 

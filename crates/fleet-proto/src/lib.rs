@@ -46,7 +46,7 @@ impl std::fmt::Display for UpdateHostError {
 
 impl std::error::Error for UpdateHostError {}
 
-/// The host that serves release downloads (ADR-0082): the server's `FLEET_UPDATE_HOST` and each
+/// The host that serves release downloads (ADR-0083): the server's `FLEET_UPDATE_HOST` and each
 /// entry of fleetd's `update_hosts`. The field is private, so every value passed
 /// [`UpdateHost::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -720,6 +720,46 @@ impl std::fmt::Debug for v1::JobCredential {
             .field("value", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
             .field("git_identity", &self.git_identity)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::GetSessionReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetSessionReply")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("is_admin", &self.is_admin)
+            .field("csrf", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::CreateApiTokenReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateApiTokenReply")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::IssueBoxTokenReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssueBoxTokenReply")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("box", &self.r#box)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::CreateDeviceCodeReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateDeviceCodeReply")
+            .field("code", &"<redacted>")
+            .field("expires_in_minutes", &self.expires_in_minutes)
             .finish()
     }
 }

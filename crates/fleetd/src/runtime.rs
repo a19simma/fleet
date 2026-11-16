@@ -618,7 +618,7 @@ async fn run_with_hub(
 const UPDATE_HOSTS_UNSET: &str = "update_hosts names no release host";
 
 /// Runs `start` with `hosts`, or logs one warning and returns `None` without calling it when
-/// `hosts` is empty: with no release host configured no download is ever attempted (ADR-0082).
+/// `hosts` is empty: with no release host configured no download is ever attempted (ADR-0083).
 fn start_updater<T>(
     hosts: &[HostPattern],
     start: impl FnOnce(Vec<HostPattern>) -> Option<T>,

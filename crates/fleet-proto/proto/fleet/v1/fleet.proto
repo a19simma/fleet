@@ -14,6 +14,7 @@ service FleetQuery {
 service FleetJobs {
   rpc SubmitJob(SubmitJobRequest) returns (Job);
   rpc GetJob(GetJobRequest) returns (Job);
+  rpc ListJobsPage(ListJobsPageRequest) returns (ListJobsPageReply);
   rpc ListJobs(ListJobsRequest) returns (ListJobsReply);
   rpc CancelJob(CancelJobRequest) returns (Job);
   rpc ReadTranscript(ReadTranscriptRequest) returns (ReadTranscriptReply);
@@ -72,6 +73,133 @@ service FleetHosts {
   rpc ApproveHostPrivate(ApproveHostPrivateRequest) returns (HostInfo);
   rpc RevokeHostPrivate(RevokeHostPrivateRequest) returns (HostInfo);
   rpc ListHostRequests(ListHostRequestsRequest) returns (ListHostRequestsReply);
+}
+
+// Browser sessions for the web UI server (ADR-0072). The credential is the session cookie value in
+// metadata `x-fleet-session`; an `authorization` header on the same request is refused. GetSession
+// is a read and needs no CSRF token. EndSession needs `x-fleet-csrf`. A bearer token never reaches
+// this service.
+service FleetSession {
+  rpc GetSession(GetSessionRequest) returns (GetSessionReply);
+  rpc EndSession(EndSessionRequest) returns (EndSessionReply);
+}
+
+message GetSessionRequest {}
+
+// The CSRF token is the session's own; the web UI server echoes it into forms.
+message GetSessionReply {
+  int64 user_id = 1;
+  string username = 2;
+  bool is_admin = 3;
+  string csrf = 4;
+}
+
+message EndSessionRequest {}
+
+message EndSessionReply {}
+
+// The Boxes page read model (ADR-0071): the caller's own Boxes, named by the caller's active Box
+// tokens. Another user's job ids never appear.
+service FleetBoxes {
+  rpc ListBoxesPage(ListBoxesPageRequest) returns (ListBoxesPageReply);
+}
+
+message ListBoxesPageRequest {}
+
+enum BoxPageState {
+  BOX_PAGE_STATE_UNSPECIFIED = 0;
+  BOX_PAGE_STATE_LIVE = 1;
+  BOX_PAGE_STATE_STALE = 2;
+  BOX_PAGE_STATE_LOST = 3;
+  BOX_PAGE_STATE_NEVER = 4;
+}
+
+message BoxPageRow {
+  string name = 1;
+  BoxPageState state = 2;
+  // Empty when the Box never reported.
+  string fleetd_version = 3;
+  // Absent for BOX_PAGE_STATE_NEVER.
+  optional uint64 heartbeat_age_s = 4;
+  // A job of any owner runs on the Box.
+  bool busy = 5;
+  // The running job, present only when the caller owns it.
+  optional string running_job_id = 6;
+}
+
+message ListBoxesPageReply {
+  // Database time of the snapshot, milliseconds since the epoch.
+  uint64 as_of_ms = 1;
+  repeated BoxPageRow rows = 2;
+}
+
+// The account page (ADR-0072): the caller's API tokens and passkeys. Every RPC acts on the caller
+// only; the shared client token and the box token are refused. CreateDeviceCode needs a browser
+// session, because the code enrols a new passkey.
+service FleetAccount {
+  rpc ListApiTokens(ListApiTokensRequest) returns (ListApiTokensReply);
+  rpc CreateApiToken(CreateApiTokenRequest) returns (CreateApiTokenReply);
+  rpc RevokeApiToken(RevokeApiTokenRequest) returns (RevokeApiTokenReply);
+  rpc ListPasskeys(ListPasskeysRequest) returns (ListPasskeysReply);
+  rpc DeletePasskey(DeletePasskeyRequest) returns (DeletePasskeyReply);
+  rpc CreateDeviceCode(CreateDeviceCodeRequest) returns (CreateDeviceCodeReply);
+}
+
+message ListApiTokensRequest {}
+
+message ApiTokenInfo {
+  int64 id = 1;
+  string label = 2;
+  string created_at = 3;
+  bool revoked = 4;
+}
+
+message ListApiTokensReply {
+  repeated ApiTokenInfo tokens = 1;
+}
+
+// The label is at most 64 characters with no control characters.
+message CreateApiTokenRequest {
+  string label = 1;
+}
+
+// The only reply that carries the token value. It is not stored and cannot be read again.
+message CreateApiTokenReply {
+  int64 id = 1;
+  string token = 2;
+}
+
+message RevokeApiTokenRequest {
+  int64 id = 1;
+}
+
+message RevokeApiTokenReply {}
+
+message ListPasskeysRequest {}
+
+message PasskeyInfo {
+  int64 id = 1;
+  string created_at = 2;
+  optional string last_used_at = 3;
+}
+
+message ListPasskeysReply {
+  repeated PasskeyInfo passkeys = 1;
+}
+
+// The caller's last passkey is refused with FAILED_PRECONDITION.
+message DeletePasskeyRequest {
+  int64 id = 1;
+}
+
+message DeletePasskeyReply {}
+
+message CreateDeviceCodeRequest {}
+
+// A single-use code that enrols a passkey on a new device. It replaces the caller's open codes.
+message CreateDeviceCodeReply {
+  string code = 1;
+  uint32 expires_in_minutes = 2;
 }
 
 // Instruction layers (ADR-0080, ADR-0081). Client scope, per-user API token only. Every
@@ -770,6 +898,32 @@ message ListJobsRequest {
 
 message ListJobsReply {
   repeated Job jobs = 1;
+}
+
+// Filters of the jobs page. Every set filter must match. `archived` picks the archive tab: terminal
+// jobs finished over 7 days ago by the database clock. At most 100 rows, newest first.
+message ListJobsPageRequest {
+  optional JobState state = 1;
+  optional string box = 2;
+  optional string repo = 3;
+  optional int64 since_ms = 4;
+  bool archived = 5;
+}
+
+message JobPageRow {
+  string job_id = 1;
+  JobState state = 2;
+  // Empty before a claim.
+  string box = 3;
+  string repo = 4;
+  uint64 created_ms = 5;
+  optional uint64 finished_ms = 6;
+  // Seconds from claim, or creation when never claimed, to finish.
+  optional uint64 duration_s = 7;
+}
+
+message ListJobsPageReply {
+  repeated JobPageRow jobs = 1;
 }
 
 message CancelJobRequest {

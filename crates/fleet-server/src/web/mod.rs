@@ -27,17 +27,19 @@ mod profiles;
 mod repos;
 mod review;
 mod serve;
+mod status;
 mod submit;
 mod timing;
 mod tokens;
+mod ui;
 mod work;
 
 pub use clientip::{MAX_FORWARDED_BYTES, MAX_TRUSTED_HOPS, UNKNOWN, client_ip};
 pub use dispatch::{Dispatch, GRPC_PREFIX, harden};
 pub use jobs::MAX_RENDER_BYTES;
 pub use pages::{
-    HOME_MARKER, LAYER_FORM_FIELDS_BYTES, MAX_BODY_BYTES, MAX_LAYER_FORM_BYTES, PASSKEY_JS,
-    SCRIPT_PATH, STYLE_CSS, STYLE_PATH, Web,
+    EXTRA_ORIGIN_SCOPES, ExtraOriginScope, HOME_MARKER, LAYER_FORM_FIELDS_BYTES, MAX_BODY_BYTES,
+    MAX_LAYER_FORM_BYTES, PASSKEY_JS, SCRIPT_PATH, STYLE_CSS, STYLE_PATH, Web,
 };
 pub use panic::CatchPanic;
 pub use passkeys::{

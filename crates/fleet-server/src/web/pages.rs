@@ -14,8 +14,8 @@ use topcoat::{
     Result,
     context::{Cx, app_context},
     router::{
-        Body, BodyLimit, HeaderMap, HeaderValue, Layer, LayerFuture, Next, OriginPolicy, Path,
-        Router, RouterBuilderDiscoverExt,
+        Body, BodyLimit, HeaderMap, HeaderValue, IntoPath, Layer, LayerFuture, Next, OriginLayer,
+        OriginPolicy, Path, PathBuf, PathSegment, Router, RouterBuilder, RouterBuilderDiscoverExt,
         content::{Form, Json},
         error::{bad_request, forbidden, internal_server_error, not_found, see_other},
         header, page,
@@ -32,7 +32,7 @@ use super::credentials::{Backend, CredentialSlot};
 use super::env::EnvSlot;
 use super::hosts::HostSlot;
 use super::jobs::ConsoleSlot;
-use super::layout::{Nav, bare, shell};
+use super::layout::{Nav, bare, page_header, shell};
 use super::passkeys::{AuthError, SESSION_COOKIE, SESSION_TTL_SECS, SessionInfo, WebAuth};
 use super::tokens::{TokenSlot, Tokens};
 use crate::hosts::HostService;
@@ -55,6 +55,62 @@ pub const HOME_MARKER: &str = "fleet";
 /// The largest request body a web route reads, in bytes, except a layer edit route,
 /// which reads up to [`MAX_LAYER_FORM_BYTES`].
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// URL path of the related-origins list browsers fetch for `WebAuthn` (ADR-0042).
+pub(super) const WELL_KNOWN_WEBAUTHN: &str = "/.well-known/webauthn";
+
+/// `Cache-Control` of a served [`WELL_KNOWN_WEBAUTHN`] list; every other web response is
+/// `no-store`.
+pub(super) const WELL_KNOWN_CACHE_CONTROL: &str = "public, max-age=300";
+
+/// The routes whose posts also trust the extra origins: the passkey ceremonies and
+/// `/logout`. Every other route trusts the primary origin only.
+pub const EXTRA_ORIGIN_SCOPES: [ExtraOriginScope; 2] = [
+    ExtraOriginScope::Below("/passkey"),
+    ExtraOriginScope::Exact("/logout"),
+];
+
+/// A route scope that trusts the extra origins.
+///
+/// The router-wide [`OriginPolicy`] exemption and the [`ScopedOrigins`] layer that replaces
+/// it both come from one value, so an exemption cannot exist without its check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraOriginScope {
+    /// Every route below the prefix, such as `/passkey/login/start` below `/passkey`.
+    Below(&'static str),
+    /// The one route at the path.
+    Exact(&'static str),
+}
+
+impl ExtraOriginScope {
+    /// The path the router-wide policy exempts.
+    fn exempt_path(self) -> PathBuf {
+        match self {
+            Self::Below(prefix) => {
+                let mut path = prefix.into_path().into_owned();
+                path += PathSegment::CatchAll("rest");
+                path
+            }
+            Self::Exact(path) => path.into_path().into_owned(),
+        }
+    }
+
+    /// Whether the router-wide policy exempts the request path `path`.
+    #[must_use]
+    pub fn covers(self, path: &str) -> bool {
+        self.exempt_path().matches(path)
+    }
+
+    fn layer(self, check: OriginLayer) -> ScopedOrigins {
+        let path = match self {
+            Self::Below(path) | Self::Exact(path) => path,
+        };
+        ScopedOrigins {
+            path: path.into_path().into_owned(),
+            check,
+        }
+    }
+}
 
 /// Bytes a layer form reserves for every field other than the layer text, the CSRF token included.
 pub const LAYER_FORM_FIELDS_BYTES: usize = 1024;
@@ -79,7 +135,8 @@ pub(super) fn auth(cx: &Cx) -> Result<&WebAuth> {
         .ok_or_else(|| not_found().into())
 }
 
-pub(super) fn fail(err: AuthError) -> topcoat::Error {
+pub(super) fn fail(err: impl Into<AuthError>) -> topcoat::Error {
+    let err = err.into();
     match err {
         AuthError::Refused => bad_request("request refused").into(),
         AuthError::Internal => internal_server_error(err).into(),
@@ -266,6 +323,7 @@ async fn account(cx: &Cx) -> Result<impl View> {
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     let name = session.username;
     let rows: Vec<PasskeyView> = auth
+        .users()
         .list_passkeys(session.user_id)
         .await
         .map_err(fail)?
@@ -280,7 +338,7 @@ async fn account(cx: &Cx) -> Result<impl View> {
         .collect();
     Ok(view! {
         shell(title: "fleet account", active: Nav::Account, user: name.as_str(), csrf: csrf.as_str(), mode: "add",
-            <h1 class="mb-3 border-b border-base-300 pb-2 text-sm font-bold"><span class="text-primary">"$"</span> " "(name.as_str())</h1>
+            page_header(title: name.as_str(), action: None)
             <h2 class="mb-1 text-xs font-bold uppercase text-base-content/60">"Passkeys"</h2>
             <div class="overflow-x-auto">
                 <table class="table table-zebra table-xs">
@@ -346,7 +404,8 @@ async fn delete_passkey(
         .get("id")
         .and_then(|id| id.parse::<i64>().ok())
         .ok_or_else(|| fail(AuthError::Refused))?;
-    auth.delete_passkey(session.user_id, id)
+    auth.users()
+        .delete_passkey(session.user_id, id)
         .await
         .map_err(fail)?;
     Ok(see_other("/account"))
@@ -363,6 +422,7 @@ async fn device_code(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Resu
         return Err(forbidden().into());
     };
     let code = auth
+        .users()
         .new_device_code(session.user_id, cookie.as_bytes())
         .await
         .map_err(fail)?;
@@ -374,10 +434,9 @@ async fn device_code(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Resu
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
         shell(title: "fleet new device", active: Nav::Account, user: session.username.as_str(), csrf: csrf.as_str(), mode: "device",
-            <h1 class="mb-3 border-b border-base-300 pb-2 text-sm font-bold"><span class="text-primary">"$"</span> " New device code"</h1>
+            page_header(title: "New device code", action: None)
             <p class="mb-3 text-xs">"Open this address on the new device. It works once and expires in 10 minutes."</p>
             <pre class="overflow-x-auto border border-base-300 bg-base-200 p-2 text-xs" id="enroll-url">(url.as_str())</pre>
-            <p class="mt-3 text-xs"><a class="link link-primary" href="/account">"Account"</a></p>
         )
     })
 }
@@ -513,6 +572,15 @@ async fn add_finish(cx: &Cx, Json(body): Json<Value>) -> Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+#[route(GET "/.well-known/webauthn")]
+async fn well_known_webauthn(cx: &Cx) -> Result<Json<Value>> {
+    let auth = auth(cx)?;
+    if auth.extra_origins().is_empty() {
+        return Err(not_found().into());
+    }
+    Ok(Json(json!({ "origins": auth.extra_origins() })))
+}
+
 #[route(POST "/logout")]
 async fn logout(
     cx: &Cx,
@@ -524,7 +592,10 @@ async fn logout(
         return Err(forbidden().into());
     }
     if let Some(id) = session_cookie(headers(cx)) {
-        auth.logout(id.as_bytes()).await.map_err(fail)?;
+        auth.users()
+            .end_session(id.as_bytes())
+            .await
+            .map_err(fail)?;
     }
     set_cookie(cx, "", 0)?;
     Ok(see_other("/login"))
@@ -635,19 +706,62 @@ fn error_detail(reason: &str, message: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
+/// Origin verification for one route prefix, trusting the primary and the extra origins.
+///
+/// Topcoat 0.11 holds one router-wide [`OriginPolicy`]; this layer runs the same
+/// [`OriginLayer`] check on the routes under `path` only.
+struct ScopedOrigins {
+    path: PathBuf,
+    check: OriginLayer,
+}
+
+impl Layer for ScopedOrigins {
+    fn path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        self.check.handle(cx, body, next)
+    }
+}
+
+/// Builds the router. Browser posts trust the primary origin of `auth` everywhere; the extra
+/// origins of `auth` are trusted only on [`EXTRA_ORIGIN_SCOPES`], which the router-wide
+/// policy exempts and a [`ScopedOrigins`] layer checks instead. Without `auth` no origin is
+/// trusted.
 fn builder(
     auth: Option<Arc<WebAuth>>,
     credentials: Option<Arc<Backend>>,
     console: Option<(Arc<Store>, Arc<Tokens>)>,
     environments: Option<EnvironmentService>,
     hosts: Option<Arc<HostService>>,
-    origins: &[String],
 ) -> Router {
+    let primary: Vec<String> = auth.iter().map(|auth| auth.origin().to_owned()).collect();
+    let extra: Vec<String> = auth
+        .iter()
+        .flat_map(|auth| auth.extra_origins().iter().cloned())
+        .collect();
     let (store, tokens) = console.unzip();
-    Router::builder()
-        .discover()
-        .origin_policy(OriginPolicy::new().trust_origins(origins.iter().cloned()))
-        .layer(ErrorPages)
+    let scoped = EXTRA_ORIGIN_SCOPES.map(|scope| {
+        let check = OriginLayer::new(
+            OriginPolicy::new().trust_origins(primary.iter().chain(&extra).cloned()),
+        );
+        (scope.exempt_path(), scope.layer(check))
+    });
+    let (exempt, layers): (Vec<PathBuf>, Vec<ScopedOrigins>) = scoped.into_iter().unzip();
+    layers
+        .into_iter()
+        .fold(
+            Router::builder()
+                .discover()
+                .origin_policy(
+                    OriginPolicy::new()
+                        .trust_origins(primary)
+                        .exempt_paths(exempt),
+                )
+                .layer(ErrorPages),
+            RouterBuilder::layer,
+        )
         .layer(BodyLimit::max(MAX_BODY_BYTES))
         .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::layers::PATH))
         .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::box_tokens::LAYER_PATH))
@@ -665,23 +779,17 @@ impl Web {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            router: Arc::new(builder(None, None, None, None, None, &[])),
+            router: Arc::new(builder(None, None, None, None, None)),
         }
     }
 
-    /// Builds the router with passkey login, trusting the origin of `auth` for browser posts.
+    /// Builds the router with passkey login. Browser posts trust the primary origin of `auth`
+    /// on every route and its extra origins only on the passkey routes and `/logout`;
+    /// `/.well-known/webauthn` lists the extra origins when there are any.
     #[must_use]
     pub fn with_auth(auth: WebAuth) -> Self {
-        let origins = [auth.origin().to_owned()];
         Self {
-            router: Arc::new(builder(
-                Some(Arc::new(auth)),
-                None,
-                None,
-                None,
-                None,
-                &origins,
-            )),
+            router: Arc::new(builder(Some(Arc::new(auth)), None, None, None, None)),
         }
     }
 
@@ -716,7 +824,7 @@ impl Web {
     }
 
     /// Builds the router like [`Web::with_environments`] and serves the git remotes page from
-    /// `hosts` (ADR 0068). Without it `/hosts` answers 404.
+    /// `hosts` (ADR 0068). Without it `/remotes` answers 404.
     #[must_use]
     pub fn with_hosts(
         auth: WebAuth,
@@ -725,7 +833,6 @@ impl Web {
         hosts: Option<HostService>,
         store: Store,
     ) -> Self {
-        let origins = [auth.origin().to_owned()];
         let pool = auth.pool().clone();
         let backend = credentials.map(|service| {
             Arc::new(Backend {
@@ -734,8 +841,7 @@ impl Web {
             })
         });
         let tokens = Tokens {
-            users: Users::new(pool.clone()),
-            pool,
+            users: Users::new(pool),
         };
         Self {
             router: Arc::new(builder(
@@ -744,7 +850,6 @@ impl Web {
                 Some((Arc::new(store), Arc::new(tokens))),
                 environments,
                 hosts.map(Arc::new),
-                &origins,
             )),
         }
     }

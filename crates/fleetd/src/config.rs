@@ -259,7 +259,7 @@ pub struct Config {
     /// embedded key.
     pub update_trust_source: TrustSource,
     /// Hosts an update archive may be fetched from, the first URL and every redirect hop
-    /// (ADR-0082). Each entry is an exact lowercase host name that passes
+    /// (ADR-0083). Each entry is an exact lowercase host name that passes
     /// [`fleet_proto::UpdateHost::parse`]; wildcards are refused. There is no default: unset or
     /// empty leaves the list empty and self-update off. Config file only.
     pub update_hosts: Vec<HostPattern>,

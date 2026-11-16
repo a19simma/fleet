@@ -1,4 +1,4 @@
-//! The git remotes page over HTTP: session and CSRF gates, admin gating of remove and of the
+//! The remotes page over HTTP: session and CSRF gates, admin gating of remove and of the
 //! pending requests and approved addresses, the hostile host table, hostile stored strings in
 //! every markup position, the 404 without a host service and the shared repository table. The
 //! tests need a Postgres superuser URL in `DATABASE_URL` and live in their own binary because
@@ -95,7 +95,7 @@ impl Reply {
 
     fn notice(&self) -> String {
         self.location()
-            .strip_prefix("/hosts?notice=")
+            .strip_prefix("/remotes?notice=")
             .unwrap_or_default()
             .to_owned()
     }
@@ -355,21 +355,25 @@ fn refused_hosts() -> Vec<String> {
 #[sqlx::test]
 async fn the_page_needs_a_session_and_a_host_service(pool: PgPool) {
     let rig = start(pool.clone(), DEFAULT).await;
-    let anon = rig.http("GET", "/hosts", "", "").await;
+    let anon = rig.http("GET", "/remotes", "", "").await;
     assert_eq!(anon.status, 303);
     assert!(anon.head.contains("location: /login"), "{}", anon.head);
     let who = rig.persona("olive", 'a', false).await;
-    let page = rig.http("GET", "/hosts", &who.cookie, "").await;
+    let page = rig.http("GET", "/remotes", &who.cookie, "").await;
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("href=\"/hosts\" aria-current=\"page\""));
-    assert!(page.body.contains(">Git remotes</a>"), "{}", page.body);
-    assert!(page.body.contains("action=\"/hosts/add\""));
+    assert!(
+        page.body
+            .contains("href=\"/remotes\" aria-current=\"page\"")
+    );
+    assert!(page.body.contains(">Remotes</a>"), "{}", page.body);
+    assert!(page.body.contains("action=\"/remotes/add\""));
     assert!(page.body.contains("<td>github.com</td>"));
     assert!(
         page.body
             .contains("name=\"csrf\" value=\"csrf-olive-token\"")
     );
     assert!(!page.body.contains("<script>"));
+    assert!(!page.body.contains("/hosts"), "{}", page.body);
     let off = start(
         pool.clone(),
         Setup {
@@ -378,7 +382,7 @@ async fn the_page_needs_a_session_and_a_host_service(pool: PgPool) {
         },
     )
     .await;
-    let missing = off.http("GET", "/hosts", &who.cookie, "").await;
+    let missing = off.http("GET", "/remotes", &who.cookie, "").await;
     assert_eq!(missing.status, 404);
 }
 
@@ -386,7 +390,7 @@ async fn the_page_needs_a_session_and_a_host_service(pool: PgPool) {
 async fn form_controls_are_labelled_and_reachable(pool: PgPool) {
     let rig = start(pool, DEFAULT).await;
     let admin = rig.persona("root", 'b', true).await;
-    let page = rig.http("GET", "/hosts", &admin.cookie, "").await;
+    let page = rig.http("GET", "/remotes", &admin.cookie, "").await;
     let body = page.body;
     let mut controls = 0;
     for tag in body.split('<').skip(1) {
@@ -431,25 +435,25 @@ async fn only_an_admin_sees_requests_addresses_and_remove(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let seen_by_user = rig.http("GET", "/hosts", &user.cookie, "").await.body;
+    let seen_by_user = rig.http("GET", "/remotes", &user.cookie, "").await.body;
     assert!(seen_by_user.contains("<td>private.example.com</td>"));
     for needle in [
         PRIVATE_IP,
         "10.9.8.7",
         "wish.example.com",
         "Pending private requests",
-        "/hosts/remove",
+        "/remotes/remove",
         "Approved addresses",
     ] {
         assert!(!seen_by_user.contains(needle), "user page shows {needle}");
     }
-    let seen_by_admin = rig.http("GET", "/hosts", &admin.cookie, "").await.body;
+    let seen_by_admin = rig.http("GET", "/remotes", &admin.cookie, "").await.body;
     for needle in [
         PRIVATE_IP,
         "10.9.8.7",
         "wish.example.com",
         "Pending private requests",
-        "action=\"/hosts/remove\"",
+        "action=\"/remotes/remove\"",
         "Approved addresses",
     ] {
         assert!(seen_by_admin.contains(needle), "admin page lacks {needle}");
@@ -460,19 +464,19 @@ async fn only_an_admin_sees_requests_addresses_and_remove(pool: PgPool) {
 async fn add_goes_through_the_service_with_the_normalised_host(pool: PgPool) {
     let rig = start(pool, DEFAULT).await;
     let who = rig.persona("olive", 'a', false).await;
-    let done = rig.post(&who, "/hosts/add", FORGE).await;
+    let done = rig.post(&who, "/remotes/add", FORGE).await;
     assert_eq!(done.status, 303);
     assert_eq!(done.notice(), CredentialNotice::HostAdded.code());
     assert!(rig.hosts().await.contains(&FORGE.to_owned()));
-    let loud = rig.post(&who, "/hosts/add", "Code.EXAMPLE.org.").await;
+    let loud = rig.post(&who, "/remotes/add", "Code.EXAMPLE.org.").await;
     assert_eq!(loud.notice(), CredentialNotice::HostAdded.code());
-    let idn = rig.post(&who, "/hosts/add", "b\u{fc}cher.example").await;
+    let idn = rig.post(&who, "/remotes/add", "b\u{fc}cher.example").await;
     assert_eq!(idn.notice(), CredentialNotice::HostAdded.code());
     assert_eq!(
         rig.probed(),
         [FORGE, "code.example.org", "xn--bcher-kva.example"]
     );
-    let page = rig.http("GET", "/hosts?notice=host_added", &who.cookie, "");
+    let page = rig.http("GET", "/remotes?notice=host_added", &who.cookie, "");
     assert!(page.await.body.contains(CredentialNotice::HostAdded.text()));
 }
 
@@ -498,7 +502,7 @@ async fn a_refusal_cause_maps_to_its_own_fixed_notice_and_never_echoes_the_host(
                 false,
             )
             .await;
-        let reply = rig.post(&who, "/hosts/add", "nope.example.com").await;
+        let reply = rig.post(&who, "/remotes/add", "nope.example.com").await;
         assert_eq!(reply.notice(), notice.code());
         assert!(!reply.location().contains("nope"));
         assert_eq!(rig.hosts().await, ["github.com"]);
@@ -510,7 +514,7 @@ async fn a_hostile_host_is_refused_with_no_request_and_no_echo(pool: PgPool) {
     let rig = start(pool, DEFAULT).await;
     let who = rig.persona("olive", 'a', false).await;
     for host in refused_hosts() {
-        let reply = rig.post(&who, "/hosts/add", &host).await;
+        let reply = rig.post(&who, "/remotes/add", &host).await;
         assert_eq!(reply.status, 303, "{host:?}");
         assert_eq!(
             reply.notice(),
@@ -535,12 +539,12 @@ async fn posts_without_a_session_or_csrf_change_nothing(pool: PgPool) {
     let admin = rig.persona("root", 'b', true).await;
     rig.seed(FORGE).await;
     let body = format!("csrf=wrong&host={}", enc("new.example.com"));
-    let bad = rig.http("POST", "/hosts/add", &who.cookie, &body).await;
+    let bad = rig.http("POST", "/remotes/add", &who.cookie, &body).await;
     assert_eq!(bad.status, 403);
     let anon = rig
         .http(
             "POST",
-            "/hosts/add",
+            "/remotes/add",
             "",
             &format!("host={}", enc("new.example.com")),
         )
@@ -549,7 +553,7 @@ async fn posts_without_a_session_or_csrf_change_nothing(pool: PgPool) {
     let no_csrf = rig
         .http(
             "POST",
-            "/hosts/remove",
+            "/remotes/remove",
             &admin.cookie,
             &format!("host={FORGE}"),
         )
@@ -565,15 +569,15 @@ async fn remove_is_admin_only_on_the_server(pool: PgPool) {
     let user = rig.persona("olive", 'a', false).await;
     let admin = rig.persona("root", 'b', true).await;
     rig.seed(FORGE).await;
-    let denied = rig.post(&user, "/hosts/remove", FORGE).await;
+    let denied = rig.post(&user, "/remotes/remove", FORGE).await;
     assert_eq!(denied.status, 403);
     assert_eq!(rig.hosts().await, [FORGE, "github.com"]);
-    let gone = rig.post(&admin, "/hosts/remove", FORGE).await;
+    let gone = rig.post(&admin, "/remotes/remove", FORGE).await;
     assert_eq!(gone.notice(), CredentialNotice::HostRemoved.code());
     assert_eq!(rig.hosts().await, ["github.com"]);
-    let again = rig.post(&admin, "/hosts/remove", FORGE).await;
+    let again = rig.post(&admin, "/remotes/remove", FORGE).await;
     assert_eq!(again.notice(), CredentialNotice::HostMissing.code());
-    let builtin = rig.post(&admin, "/hosts/remove", "github.com").await;
+    let builtin = rig.post(&admin, "/remotes/remove", "github.com").await;
     assert_eq!(builtin.notice(), CredentialNotice::HostInUse.code());
     sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
         .bind(admin.id)
@@ -581,7 +585,7 @@ async fn remove_is_admin_only_on_the_server(pool: PgPool) {
         .await
         .unwrap();
     rig.seed(FORGE).await;
-    let demoted = rig.post(&admin, "/hosts/remove", FORGE).await;
+    let demoted = rig.post(&admin, "/remotes/remove", FORGE).await;
     assert_eq!(demoted.status, 403);
     assert_eq!(rig.hosts().await, [FORGE, "github.com"]);
 }
@@ -600,7 +604,7 @@ async fn a_host_in_use_is_not_removed(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let reply = rig.post(&admin, "/hosts/remove", FORGE).await;
+    let reply = rig.post(&admin, "/remotes/remove", FORGE).await;
     assert_eq!(reply.notice(), CredentialNotice::HostInUse.code());
     assert_eq!(rig.hosts().await, [FORGE, "github.com"]);
 }
@@ -612,7 +616,7 @@ async fn a_hostile_remove_value_is_refused_without_a_request(pool: PgPool) {
     rig.seed(FORGE).await;
     assert_eq!(rig.audited().await, 0);
     for host in refused_hosts() {
-        let reply = rig.post(&admin, "/hosts/remove", &host).await;
+        let reply = rig.post(&admin, "/remotes/remove", &host).await;
         assert_eq!(
             reply.notice(),
             CredentialNotice::HostMissing.code(),
@@ -625,7 +629,7 @@ async fn a_hostile_remove_value_is_refused_without_a_request(pool: PgPool) {
     assert_eq!(rig.probed(), Vec::<String>::new());
     assert_eq!(rig.hosts().await, [FORGE, "github.com"]);
     let control = rig
-        .post(&admin, "/hosts/remove", "absent.example.com")
+        .post(&admin, "/remotes/remove", "absent.example.com")
         .await;
     assert_eq!(control.notice(), CredentialNotice::HostMissing.code());
     assert_eq!(rig.audited().await, 1);
@@ -636,7 +640,7 @@ async fn an_unknown_notice_code_renders_no_notice_and_no_echo(pool: PgPool) {
     let rig = start(pool, DEFAULT).await;
     let admin = rig.persona("root", 'b', true).await;
     let control = rig
-        .http("GET", "/hosts?notice=host_added", &admin.cookie, "")
+        .http("GET", "/remotes?notice=host_added", &admin.cookie, "")
         .await
         .body;
     assert!(control.contains("id=\"notice\""));
@@ -658,7 +662,7 @@ async fn an_unknown_notice_code_renders_no_notice_and_no_echo(pool: PgPool) {
         let page = rig
             .http(
                 "GET",
-                &format!("/hosts?notice={}", enc(code)),
+                &format!("/remotes?notice={}", enc(code)),
                 &admin.cookie,
                 "",
             )
@@ -674,7 +678,7 @@ async fn an_unknown_notice_code_renders_no_notice_and_no_echo(pool: PgPool) {
         }
     }
     let raw = rig
-        .http("GET", "/hosts?notice=%3Cb%3Ezqxmark", &admin.cookie, "")
+        .http("GET", "/remotes?notice=%3Cb%3Ezqxmark", &admin.cookie, "")
         .await
         .body;
     assert!(!raw.contains("zqxmark"));
@@ -692,7 +696,7 @@ async fn hostile_stored_strings_are_escaped_in_every_position(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let page = rig.http("GET", "/hosts", &admin.cookie, "").await.body;
+    let page = rig.http("GET", "/remotes", &admin.cookie, "").await.body;
     assert!(!page.contains("\"><script>alert"), "{page}");
     assert!(page.contains("data-host=\"&quot;><script>"), "{page}");
     assert!(
@@ -724,7 +728,7 @@ async fn the_repository_table_is_the_repos_page_table(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let hosts = rig.http("GET", "/hosts", &who.cookie, "").await.body;
+    let hosts = rig.http("GET", "/remotes", &who.cookie, "").await.body;
     let repos = rig.http("GET", "/repos", &who.cookie, "").await.body;
     for page in [&hosts, &repos] {
         assert!(page.contains("<th>Runnable</th>"));
@@ -732,7 +736,7 @@ async fn the_repository_table_is_the_repos_page_table(pool: PgPool) {
         assert!(page.contains("action=\"/repos/remove\""));
     }
     let bare = start(pool, DEFAULT).await;
-    let page = bare.http("GET", "/hosts", &who.cookie, "").await.body;
+    let page = bare.http("GET", "/remotes", &who.cookie, "").await.body;
     assert!(!page.contains("<th>Runnable</th>"));
 }
 
@@ -784,17 +788,17 @@ async fn the_request_row_names_the_addresses_and_approve_revoke_call_the_service
     let admin = rig.persona("root", 'b', true).await;
     rig.seed(FORGE).await;
     rig.pend(FORGE, admin.id, PRIVATE_IP).await;
-    let page = rig.http("GET", "/hosts", &admin.cookie, "").await.body;
+    let page = rig.http("GET", "/remotes", &admin.cookie, "").await.body;
     for needle in [
-        "action=\"/hosts/approve\"",
+        "action=\"/remotes/approve\"",
         "name=\"addresses\" value=\"192.168.3.7\"",
         "Approve 192.168.3.7",
     ] {
         assert!(page.contains(needle), "page lacks {needle}");
     }
-    assert!(!page.contains("action=\"/hosts/revoke\""));
+    assert!(!page.contains("action=\"/remotes/revoke\""));
     let mismatch = rig
-        .post_form(&admin, "/hosts/approve", FORGE, "192.168.3.8")
+        .post_form(&admin, "/remotes/approve", FORGE, "192.168.3.8")
         .await;
     assert_eq!(
         mismatch.notice(),
@@ -803,7 +807,7 @@ async fn the_request_row_names_the_addresses_and_approve_revoke_call_the_service
     assert_eq!(rig.grant().await, (false, Vec::new()));
     let over_cap = [PRIVATE_IP; MAX_HOST_APPROVED_IPS + 1].join(",");
     let refused = rig
-        .post_form(&admin, "/hosts/approve", FORGE, &over_cap)
+        .post_form(&admin, "/remotes/approve", FORGE, &over_cap)
         .await;
     assert_eq!(refused.notice(), CredentialNotice::HostInvalid.code());
     let page = rig
@@ -815,15 +819,15 @@ async fn the_request_row_names_the_addresses_and_approve_revoke_call_the_service
     assert_eq!(rig.grant().await, (false, Vec::new()));
     let repeated = [PRIVATE_IP; MAX_HOST_APPROVED_IPS].join(",");
     let approved = rig
-        .post_form(&admin, "/hosts/approve", FORGE, &repeated)
+        .post_form(&admin, "/remotes/approve", FORGE, &repeated)
         .await;
     assert_eq!(approved.notice(), CredentialNotice::HostApproved.code());
     assert_eq!(rig.grant().await, (true, vec![PRIVATE_IP.to_owned()]));
-    let page = rig.http("GET", "/hosts", &admin.cookie, "").await.body;
-    for needle in ["action=\"/hosts/revoke\"", "Revoke 192.168.3.7"] {
+    let page = rig.http("GET", "/remotes", &admin.cookie, "").await.body;
+    for needle in ["action=\"/remotes/revoke\"", "Revoke 192.168.3.7"] {
         assert!(page.contains(needle), "page lacks {needle}");
     }
-    let revoked = rig.post_form(&admin, "/hosts/revoke", FORGE, "").await;
+    let revoked = rig.post_form(&admin, "/remotes/revoke", FORGE, "").await;
     assert_eq!(revoked.notice(), CredentialNotice::HostRevoked.code());
     assert_eq!(rig.grant().await, (false, Vec::new()));
 }
@@ -843,7 +847,7 @@ async fn approve_and_revoke_are_not_found_for_a_non_admin(pool: PgPool) {
         .unwrap();
     let want = (true, vec![PRIVATE_IP.to_owned()]);
     let control = rig
-        .post_form(&admin, "/hosts/approve", FORGE, "192.168.3.8")
+        .post_form(&admin, "/remotes/approve", FORGE, "192.168.3.8")
         .await;
     assert_eq!(
         control.notice(),
@@ -851,7 +855,7 @@ async fn approve_and_revoke_are_not_found_for_a_non_admin(pool: PgPool) {
     );
     let before = rig.calls();
     assert!(before > 0);
-    for path in ["/hosts/approve", "/hosts/revoke"] {
+    for path in ["/remotes/approve", "/remotes/revoke"] {
         let denied = rig.post_form(&user, path, FORGE, PRIVATE_IP).await;
         assert_eq!(denied.status, 404, "{path}");
     }
@@ -860,14 +864,14 @@ async fn approve_and_revoke_are_not_found_for_a_non_admin(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    for path in ["/hosts/approve", "/hosts/revoke"] {
+    for path in ["/remotes/approve", "/remotes/revoke"] {
         let demoted = rig.post_form(&admin, path, FORGE, PRIVATE_IP).await;
         assert_eq!(demoted.status, 404, "demoted {path}");
     }
     assert_eq!(rig.calls(), before);
     assert_eq!(rig.grant().await, want);
-    let page = rig.http("GET", "/hosts", &user.cookie, "").await.body;
-    assert!(!page.contains("/hosts/approve") && !page.contains("/hosts/revoke"));
+    let page = rig.http("GET", "/remotes", &user.cookie, "").await.body;
+    assert!(!page.contains("/remotes/approve") && !page.contains("/remotes/revoke"));
 }
 
 #[sqlx::test]
@@ -883,7 +887,7 @@ async fn approve_and_revoke_need_the_session_csrf_token(pool: PgPool) {
         format!("csrf=&host={FORGE}&addresses={PRIVATE_IP}"),
         format!("csrf={hostile_csrf}&host={FORGE}&addresses={PRIVATE_IP}"),
     ];
-    for path in ["/hosts/approve", "/hosts/revoke"] {
+    for path in ["/remotes/approve", "/remotes/revoke"] {
         for body in &bodies {
             let reply = rig.http("POST", path, &admin.cookie, body).await;
             assert_eq!(reply.status, 403, "{path} {body}");
@@ -909,7 +913,7 @@ async fn hostile_approve_and_revoke_input_is_refused_without_a_service_call(pool
     rig.seed(FORGE).await;
     rig.pend(FORGE, admin.id, PRIVATE_IP).await;
     for host in refused_hosts() {
-        for path in ["/hosts/approve", "/hosts/revoke"] {
+        for path in ["/remotes/approve", "/remotes/revoke"] {
             let reply = rig.post_form(&admin, path, &host, PRIVATE_IP).await;
             assert_eq!(reply.status, 303, "{path} {host:?}");
             assert_eq!(
@@ -921,7 +925,7 @@ async fn hostile_approve_and_revoke_input_is_refused_without_a_service_call(pool
     }
     for addresses in hostile_addresses() {
         let reply = rig
-            .post_form(&admin, "/hosts/approve", FORGE, &addresses)
+            .post_form(&admin, "/remotes/approve", FORGE, &addresses)
             .await;
         assert_eq!(reply.status, 303, "{addresses:?}");
         assert_eq!(
@@ -942,7 +946,7 @@ async fn hostile_approve_and_revoke_input_is_refused_without_a_service_call(pool
     let missing = rig
         .http(
             "POST",
-            "/hosts/approve",
+            "/remotes/approve",
             &admin.cookie,
             &format!("csrf={}&host={FORGE}", admin.csrf),
         )
@@ -960,9 +964,68 @@ async fn hostile_approve_and_revoke_input_is_refused_without_a_service_call(pool
         "x".repeat(2000).as_str(),
     ] {
         let page = rig
-            .http("GET", &format!("/hosts?notice={code}"), &admin.cookie, "")
+            .http("GET", &format!("/remotes?notice={code}"), &admin.cookie, "")
             .await
             .body;
         assert!(!page.contains("id=\"notice\""), "{code}");
     }
+}
+
+#[sqlx::test]
+async fn the_old_page_path_redirects_to_the_new_one(pool: PgPool) {
+    let rig = start(pool, DEFAULT).await;
+    let who = rig.persona("olive", 'a', false).await;
+    for cookie in ["", who.cookie.as_str()] {
+        let old = rig
+            .http("GET", "/hosts?notice=host_added", cookie, "")
+            .await;
+        assert!(
+            matches!(old.status, 301 | 302 | 303 | 307 | 308),
+            "{}",
+            old.head
+        );
+        assert_eq!(old.location(), "/remotes", "{}", old.head);
+    }
+}
+
+#[sqlx::test]
+async fn each_old_post_path_answers_308_to_its_new_path_and_acts_on_nothing(pool: PgPool) {
+    let rig = start(pool, DEFAULT).await;
+    let admin = rig.persona("root", 'b', true).await;
+    rig.seed(FORGE).await;
+    rig.pend(FORGE, admin.id, PRIVATE_IP).await;
+    let table = [
+        ("/hosts/add", "/remotes/add"),
+        ("/hosts/remove", "/remotes/remove"),
+        ("/hosts/approve", "/remotes/approve"),
+        ("/hosts/revoke", "/remotes/revoke"),
+    ];
+    for (old, new) in table {
+        let reply = rig.post_form(&admin, old, FORGE, PRIVATE_IP).await;
+        assert_eq!(reply.status, 308, "{old}: {}", reply.head);
+        assert_eq!(reply.location(), new, "{old}");
+    }
+    assert_eq!(rig.hosts().await, [FORGE, "github.com"]);
+    assert_eq!(rig.grant().await, (false, Vec::<String>::new()));
+    assert_eq!(rig.audited().await, 0);
+}
+
+#[sqlx::test]
+async fn the_remotes_page_marks_its_nav_item_and_signed_out_is_sent_to_login(pool: PgPool) {
+    let rig = start(pool, DEFAULT).await;
+    let who = rig.persona("olive", 'a', false).await;
+    let page = rig.http("GET", "/remotes", &who.cookie, "").await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("href=\"/remotes\" aria-current=\"page\"")
+    );
+    assert!(
+        page.body
+            .contains("<h1 class=\"text-sm font-bold\">Remotes</h1>")
+    );
+    assert!(!page.body.contains("Git remotes"));
+    let anon = rig.http("GET", "/remotes", "", "").await;
+    assert_eq!(anon.status, 303);
+    assert_eq!(anon.location(), "/login");
 }

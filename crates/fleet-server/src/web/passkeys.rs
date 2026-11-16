@@ -22,9 +22,10 @@ use webauthn_rs::prelude::{
 };
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::config::ExtraOrigins;
 use crate::cred::limiter::Limiter;
 use crate::cred::password::BootstrapPassword;
-use crate::cred::users::{UserError, Users, random_hex as code_hex, validate_username};
+use crate::cred::users::{LOCK_USER, UserError, Users, validate_username};
 
 /// Name of the session cookie. The `__Host-` prefix pins it to the host, `Path=/` and HTTPS.
 pub const SESSION_COOKIE: &str = "__Host-fleet_session";
@@ -39,9 +40,6 @@ const CEREMONY_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_PER_KIND: usize = 256;
 const RANDOM_BYTES: usize = 32;
 
-/// How long a code made on the account page stays valid, in minutes.
-pub(super) const NEW_DEVICE_CODE_TTL_MINUTES: i32 = 10;
-
 const USER_BY_NAME: &str = "SELECT id FROM users WHERE lower(username) = $1";
 const KEYS_FOR_USER: &str = "SELECT public_key FROM passkeys WHERE user_id = $1 ORDER BY id";
 const KEYS_LOCKED: &str =
@@ -49,18 +47,7 @@ const KEYS_LOCKED: &str =
 const UPDATE_KEY: &str = "UPDATE passkeys SET public_key = $2 WHERE credential_id = $1";
 const INSERT_KEY: &str =
     "INSERT INTO passkeys (user_id, credential_id, public_key) VALUES ($1, $2, $3)";
-const LIST_KEYS: &str = "\
-SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
-to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"') \
-FROM passkeys WHERE user_id = $1 ORDER BY id";
-const COUNT_KEYS: &str = "SELECT count(*) FROM passkeys WHERE user_id = $1";
-const DELETE_KEY: &str = "DELETE FROM passkeys WHERE id = $1 AND user_id = $2";
 const MARK_USED: &str = "UPDATE passkeys SET last_used_at = now() WHERE credential_id = $1";
-const DELETE_OPEN_CODES: &str = "DELETE FROM setup_codes WHERE user_id = $1 AND used_at IS NULL";
-const INSERT_CODE: &str = "\
-INSERT INTO setup_codes (user_id, hash, expires_at) \
-VALUES ($1, sha256($2::bytea), now() + make_interval(mins => $3))";
-const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const LIVE_SESSION: &str = "\
 SELECT 1 FROM web_sessions WHERE id_hash = sha256($1::bytea) AND user_id = $2 \
 AND expires_at > now() AND last_seen > now() - ($3::bigint * interval '1 second')";
@@ -71,11 +58,6 @@ VALUES (sha256($1::bytea), $2, $3, now() + ($4::bigint * interval '1 second'))";
 const PURGE_SESSIONS: &str = "\
 DELETE FROM web_sessions \
 WHERE expires_at <= now() OR last_seen <= now() - ($1::bigint * interval '1 second')";
-const FIND_SESSION: &str = "\
-UPDATE web_sessions s SET last_seen = now() FROM users u \
-WHERE u.id = s.user_id AND s.id_hash = sha256($1::bytea) AND s.expires_at > now() \
-AND s.last_seen > now() - ($2::bigint * interval '1 second') \
-RETURNING s.user_id, u.username, s.csrf";
 const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
 
 /// Why a web auth step failed. Messages are fixed text and never echo client input.
@@ -211,6 +193,7 @@ pub struct WebAuth {
     pool: PgPool,
     users: Users,
     origin: String,
+    extra_origins: Vec<String>,
     bootstrap: Bootstrap,
     pending: Mutex<HashMap<String, (Instant, Pending)>>,
 }
@@ -219,17 +202,6 @@ struct Bootstrap {
     password: BootstrapPassword,
     limiter: Arc<Limiter>,
     hops: usize,
-}
-
-/// One passkey as listed on the account page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PasskeyRow {
-    /// Row id, used to delete.
-    pub id: i64,
-    /// When it was created, in UTC.
-    pub created: String,
-    /// When it last signed in, in UTC, or `None` when it never has.
-    pub last_used: Option<String>,
 }
 
 impl Pending {
@@ -265,19 +237,50 @@ impl WebAuth {
         origin: &str,
         rp_id: Option<&str>,
     ) -> Result<Self, WebauthnError> {
+        Self::with_extra_origins(pool, users, origin, rp_id, &ExtraOrigins::default())
+    }
+
+    /// Builds the relying party like [`WebAuth::new`] and also accepts ceremonies whose client
+    /// data names one of `extra` (ADR-0042, related origins).
+    ///
+    /// Each extra origin goes to webauthn-rs `append_allowed_origin`; subdomain and any-port
+    /// matching stay off, so only the exact listed origins pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns the webauthn-rs error when the origin is not a URL with a host, or that host
+    /// is not within `rp_id`.
+    pub fn with_extra_origins(
+        pool: PgPool,
+        users: Users,
+        origin: &str,
+        rp_id: Option<&str>,
+        extra: &ExtraOrigins,
+    ) -> Result<Self, WebauthnError> {
         let origin = Url::parse(origin).map_err(|_| WebauthnError::Configuration)?;
         let rp_id = match rp_id {
             Some(id) => id,
             None => origin.host_str().ok_or(WebauthnError::Configuration)?,
         };
-        let webauthn = WebauthnBuilder::new(rp_id, &origin)?
+        let builder = WebauthnBuilder::new(rp_id, &origin)?
             .rp_name("fleet")
+            .allow_subdomains(false)
+            .allow_any_port(false);
+        let webauthn = extra
+            .urls()
+            .iter()
+            .fold(builder, WebauthnBuilder::append_allowed_origin)
             .build()?;
         Ok(Self {
             webauthn,
             pool,
             users,
             origin: origin.origin().ascii_serialization(),
+            extra_origins: extra
+                .urls()
+                .iter()
+                .map(|url| url.origin().ascii_serialization())
+                .collect(),
             bootstrap: Bootstrap {
                 password: BootstrapPassword::disarmed(),
                 limiter: Arc::new(Limiter::system()),
@@ -358,95 +361,8 @@ impl WebAuth {
         Ok((ceremony, challenge))
     }
 
-    /// Lists the user's passkeys in creation order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub async fn list_passkeys(&self, user_id: i64) -> Result<Vec<PasskeyRow>, AuthError> {
-        let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(LIST_KEYS)
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, created, last_used)| PasskeyRow {
-                id,
-                created: created.unwrap_or_default(),
-                last_used,
-            })
-            .collect())
-    }
-
-    /// Deletes one of the user's passkeys, never the last one.
-    ///
-    /// The user row is locked first, so two concurrent deletes cannot leave the user with
-    /// none.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Refused`] for an unknown id, another user's passkey, or the
-    /// user's only passkey.
-    pub async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<(), AuthError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(LOCK_USER)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        let held: i64 = sqlx::query_scalar(COUNT_KEYS)
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if held <= 1 {
-            return Err(AuthError::Refused);
-        }
-        let done = sqlx::query(DELETE_KEY)
-            .bind(passkey_id)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        if done.rows_affected() == 0 {
-            return Err(AuthError::Refused);
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Issues a single-use code for registering a passkey on a new device. It expires after
-    /// [`NEW_DEVICE_CODE_TTL_MINUTES`] and replaces the user's other open codes. `cookie`
-    /// must still name a live session of `user_id` under the user lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Refused`] for a missing user or an ended session.
-    pub async fn new_device_code(&self, user_id: i64, cookie: &[u8]) -> Result<Secret, AuthError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(LOCK_USER)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        sqlx::query(LIVE_SESSION)
-            .bind(cookie)
-            .bind(user_id)
-            .bind(SESSION_IDLE_SECS)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(AuthError::Refused)?;
-        sqlx::query(DELETE_OPEN_CODES)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        let code = Secret::new(code_hex());
-        sqlx::query(INSERT_CODE)
-            .bind(user_id)
-            .bind(code.expose())
-            .bind(NEW_DEVICE_CODE_TTL_MINUTES)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(code)
+    pub(super) const fn users(&self) -> &Users {
+        &self.users
     }
 
     pub(super) const fn pool(&self) -> &PgPool {
@@ -457,6 +373,12 @@ impl WebAuth {
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// The serialized extra origins trusted for passkey ceremonies and `/logout`, in list order.
+    #[must_use]
+    pub fn extra_origins(&self) -> &[String] {
+        &self.extra_origins
     }
 
     fn stash(&self, pending: Pending) -> String {
@@ -844,47 +766,25 @@ impl WebAuth {
         Ok(session)
     }
 
-    /// Resolves a session cookie value to its user, or `None` when unknown or expired.
+    /// Resolves a session cookie value to its user and moves its idle window, or `None` when
+    /// unknown, ended or expired, through [`Users::resolve_session`].
     ///
     /// # Errors
     ///
     /// Returns [`AuthError::Internal`] for a database failure.
     pub async fn session(&self, cookie: &[u8]) -> Result<Option<SessionInfo>, AuthError> {
-        let row: Option<(i64, String, String)> = sqlx::query_as(FIND_SESSION)
-            .bind(cookie)
-            .bind(SESSION_IDLE_SECS)
-            .fetch_optional(&self.pool)
+        let resolved = self
+            .users
+            .resolve_session(cookie, |_| Ok::<(), std::convert::Infallible>(()))
             .await?;
-        Ok(row.map(|(user_id, username, csrf)| SessionInfo {
-            user_id,
-            username,
-            csrf: Secret::new(csrf),
+        let Some(Ok(owner)) = resolved else {
+            return Ok(None);
+        };
+        Ok(Some(SessionInfo {
+            user_id: owner.user_id,
+            username: owner.username,
+            csrf: owner.csrf,
         }))
-    }
-
-    /// Reads the admin flag of `user_id` from the database, never from a session row.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub(super) async fn is_admin(&self, user_id: i64) -> Result<bool, AuthError> {
-        self.users
-            .is_admin(user_id)
-            .await
-            .map_err(|_| AuthError::Internal)
-    }
-
-    /// Deletes the session behind a cookie value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError::Internal`] for a database failure.
-    pub async fn logout(&self, cookie: &[u8]) -> Result<(), AuthError> {
-        sqlx::query(DELETE_SESSION)
-            .bind(cookie)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     async fn keys(&self, user_id: i64) -> Result<Vec<Passkey>, AuthError> {

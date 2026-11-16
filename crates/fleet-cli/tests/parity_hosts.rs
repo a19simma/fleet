@@ -744,13 +744,13 @@ impl Rig {
     async fn run_web(&self, row: &Row) -> Outcome {
         let who = if row.admin { &self.admin } else { &self.user };
         let (status, head, body) = match row.act {
-            Act::List | Act::Requests => self.http("GET", "/hosts", &who.1, "").await,
+            Act::List | Act::Requests => self.http("GET", "/remotes", &who.1, "").await,
             Act::Add(host) | Act::Remove(host) | Act::Revoke(host) | Act::Approve(host, _) => {
                 let path = match row.act {
-                    Act::Add(_) => "/hosts/add",
-                    Act::Remove(_) => "/hosts/remove",
-                    Act::Revoke(_) => "/hosts/revoke",
-                    _ => "/hosts/approve",
+                    Act::Add(_) => "/remotes/add",
+                    Act::Remove(_) => "/remotes/remove",
+                    Act::Revoke(_) => "/remotes/revoke",
+                    _ => "/remotes/approve",
                 };
                 let mut encoded = String::new();
                 for byte in host.bytes() {
@@ -770,7 +770,7 @@ impl Rig {
             200 => Outcome::Listed(listed(&body)),
             303 => head
                 .lines()
-                .find_map(|line| line.strip_prefix("location: /hosts?notice="))
+                .find_map(|line| line.strip_prefix("location: /remotes?notice="))
                 .map_or_else(
                     || Outcome::Unexpected(head.clone()),
                     |code| {
@@ -907,7 +907,7 @@ async fn no_surface_shows_an_approved_address_to_a_user(pool: PgPool) {
     .await
     .unwrap();
     let who = &rig.user;
-    let (_, _, body) = rig.http("GET", "/hosts", &who.1, "").await;
+    let (_, _, body) = rig.http("GET", "/remotes", &who.1, "").await;
     assert!(!body.contains(PRIVATE_IP));
     let cli = rig.run_cli(&row).await;
     assert_eq!(
@@ -917,6 +917,27 @@ async fn no_surface_shows_an_approved_address_to_a_user(pool: PgPool) {
             "github.com github no".to_owned(),
         ])
     );
+}
+
+#[sqlx::test]
+async fn the_old_hosts_paths_redirect_to_remotes_and_take_no_action(pool: PgPool) {
+    let rig = Rig::start(pool.clone()).await;
+    let row = row("list/user", "list", Act::List, true, Class::Same);
+    rig.reset(&row).await;
+    let who = &rig.admin;
+    let (status, head, _) = rig.http("GET", "/hosts", &who.1, "").await;
+    assert_eq!(status, 303);
+    assert!(head.lines().any(|line| line == "location: /remotes"));
+    let form = format!("csrf={}&host=old.example.com", who.2);
+    let (status, head, _) = rig.http("POST", "/hosts/add", &who.1, &form).await;
+    assert_eq!(status, 308);
+    assert!(head.lines().any(|line| line == "location: /remotes/add"));
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM git_hosts WHERE host = 'old.example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[sqlx::test]

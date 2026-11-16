@@ -188,7 +188,7 @@ pub trait FeedSource: Send + Sync {
     async fn fetch_pair(&self) -> Result<(Vec<u8>, Vec<u8>), ReleaseRefusal>;
 }
 
-/// The feed of the latest release of one Forgejo releases repository (ADR-0082).
+/// The feed of the latest release of one Forgejo releases repository (ADR-0083).
 ///
 /// It fetches through [`ReleaseFetcher`] from the release host the fetcher holds. The paths are
 /// `/{owner}/{repo}/releases/download/latest/manifest.json` and the same with `.minisig`:

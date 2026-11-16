@@ -20,6 +20,7 @@ spec:
       labels:
         app: fleet-server
     spec:
+      serviceAccountName: fleet-server
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -33,17 +34,41 @@ spec:
           secret:
             secretName: fleet-master-key
             defaultMode: 0440
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
       containers:
         - name: fleet-server
           image: harbor.simonmalm.com/fleet/fleet-server:0.5.0
           ports:
             - name: grpc
               containerPort: 7070
+            - name: internal
+              containerPort: 7071
             - name: health
               containerPort: 7072
           env:
             - name: FLEET_LISTEN
               value: "0.0.0.0:7070"
+            - name: FLEET_INTERNAL_LISTEN
+              value: "0.0.0.0:7071"
+            - name: FLEET_INTERNAL_CLIENTS
+              value: system:serviceaccount:fleet-poc:fleet-poc,system:serviceaccount:fleet-poc:fleet-poc-kit
+            - name: FLEET_INTERNAL_ISSUER
+              value: https://kubernetes.default.svc.cluster.local
+            - name: FLEET_INTERNAL_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: FLEET_INTERNAL_CA_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: FLEET_HEALTH_LISTEN
               value: "0.0.0.0:7072"
             - name: FLEET_DATABASE_URL
@@ -66,6 +91,8 @@ spec:
               value: fleet.example.com
             - name: FLEET_WEB_ORIGIN
               value: https://fleet.example.com
+            - name: FLEET_WEB_EXTRA_ORIGINS
+              value: https://poc.example.com,https://poc-kit.example.com
             - name: FLEET_MASTER_KEY_FILE
               value: /etc/fleet/master-key/keyring
             - name: FLEET_BOOTSTRAP_PASSWORD
@@ -83,6 +110,9 @@ spec:
           volumeMounts:
             - name: master-key
               mountPath: /etc/fleet/master-key
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
           readinessProbe:
             httpGet:

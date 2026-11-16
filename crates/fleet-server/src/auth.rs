@@ -1,42 +1,49 @@
-//! Bearer token check, applied once as a tower layer around the whole gRPC router.
+//! Bearer token and browser session check, applied once as a tower layer around the gRPC router.
 //!
-//! Two static tokens plus per-user API tokens, scoped by gRPC path. The box token covers
-//! `FleetIngest` and `FleetWorker`. The client scope covers `FleetQuery`, `FleetJobs`,
-//! `FleetJudge`, `FleetProfiles`, `FleetBatches`, `FleetCredentials`, `FleetRepos`,
-//! `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`, `FleetHosts` and
-//! `FleetBoxTokens`. Any other path is denied. `FleetBoxTokens` refuses the shared client token
-//! with [`BOX_TOKENS_NEED_USER_TOKEN`]. A per-Box `fbx_` token reaches only the box scope and
-//! rides the request as a [`BoxCaller`] (ADR-0069).
-//! `FleetEdit.DecideEdit` is the one client-scope path the shared client token cannot reach: it
-//! passes only for a per-user API token, because the client token acts as the bootstrap user and
-//! names no person (ADR-0066).
-//! `FleetRepos` passes the scope, then its handler requires a user caller: the box token never
-//! reaches it. `FleetEnvironments` is stricter: the shared client token is refused on every
-//! method with [`fleet_proto::ERR_ENV_NEEDS_USER_TOKEN`], because Environments belong to a
-//! person (ADR-0067). `FleetJobs.GetJobPins` refuses the shared client token with
-//! [`fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN`] before it is mapped to the bootstrap user, so
-//! only a Job owner reads its pins (ADR-0079, ADR-0081).
-//! `FleetWork` and `FleetRetro` are the same: its handlers scope every read and write to the caller.
+//! One table, [`requirement`], maps every gRPC path to the credential it needs; [`BearerAuth::check`],
+//! [`BearerAuth::resolve`] and the session arm all read it. The box token and a per-Box `fbx_`
+//! token (a [`BoxCaller`], ADR-0069) reach `FleetIngest` and `FleetWorker` only. The client scope
+//! covers `FleetQuery`, `FleetJobs`, `FleetJudge`, `FleetProfiles`, `FleetBatches`,
+//! `FleetCredentials`, `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`,
+//! `FleetHosts`, `FleetBoxTokens`, `FleetBoxes`, `FleetAccount` and `FleetLayers`. Any other path
+//! is denied.
 //!
-//! The admin service `FleetCapabilityAdmin` sits outside both static scopes. A request reaches
-//! one of its three RPCs only with a per-user API token whose
-//! user has `users.is_admin` set. The box token, `FLEET_CLIENT_TOKEN` (the `bootstrap` user,
-//! never admin) and a non-admin API token get `PERMISSION_DENIED` with the fixed reason
-//! [`ADMIN_REQUIRED`], and so does any admin-service path that names none of the three RPCs. A
+//! Some client-scope paths need a person: `DecideEdit` (ADR-0066), `ImportWork`,
+//! `FleetEnvironments` (ADR-0067), `GetJobPins` (ADR-0079), `FleetBoxTokens`, `FleetLayers`
+//! (ADR-0081) and `FleetAccount`. The static client token
+//! acts as the `bootstrap` user and names no person, so it gets a fixed refusal there. The
+//! session-only paths, `FleetSession`, `CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken` and
+//! `DeletePasskey`, refuse every bearer token with [`SESSION_REQUIRED`].
+//!
+//! The admin RPCs in [`ADMIN_RPCS`], [`HOST_ADMIN_RPCS`] and [`LAYER_ADMIN_RPCS`] pass only for a caller whose
+//! `users.is_admin` is set, read on every request with no cache, so a demotion bites on the next
+//! call. Everyone else, and any admin-service path outside the list, gets [`ADMIN_REQUIRED`]. A
 //! bad or revoked token is `UNAUTHENTICATED` before the path is looked at.
 //!
-//! With a [`Users`] store the layer resolves the caller: one joined query maps an API token to
-//! its user and that user's admin flag, read on every request with no cache, so a demotion bites
-//! on the next call. `FLEET_CLIENT_TOKEN` maps to the `bootstrap` user and the box token carries
-//! no user. The result rides the request as a [`Caller`] extension, and an admin handler
-//! re-checks it with [`Caller::require_admin`]; a request with no [`Caller`] is denied there.
+//! The resolved user rides the request as a [`Caller`] extension. `FLEET_CLIENT_TOKEN` maps to
+//! the `bootstrap` user and the box token carries no user.
+//!
+//! A browser session is the third credential (ADR-0072), accepted only on the internal listener
+//! built with [`BearerAuth::with_session_arm`]. See [`session`].
+//!
+//! The internal listener checks the caller's workload identity in [`client_identity`] before
+//! this layer runs (ADR-0082).
+
+pub mod client_identity;
+pub mod client_verifier;
+mod session;
+
+pub use session::{
+    Authorized, BrowserSession, CSRF_HEADER, CSRF_INVALID, CSRF_REQUIRED, Metadata, Presented,
+    READ_RPCS, SESSION_AND_BEARER, SESSION_HEADER, SESSION_INVALID, SESSION_NOT_FOR_SERVICE,
+    SESSION_NOT_ON_LISTENER, SESSION_VALUE_LEN, WRITE_RPCS, is_read,
+};
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
-
 use std::sync::Once;
+use std::task::{Context, Poll};
 
 use fleet_core::{BOX_TOKEN_PREFIX, Redactor, constant_time_eq};
 use tonic::Status;
@@ -51,23 +58,52 @@ use crate::cred::users::TokenOwner;
 
 const INGEST: &str = "/fleet.v1.FleetIngest/";
 const WORKER: &str = "/fleet.v1.FleetWorker/";
-const QUERY: &str = "/fleet.v1.FleetQuery/";
-const JOBS: &str = "/fleet.v1.FleetJobs/";
-const JUDGE: &str = "/fleet.v1.FleetJudge/";
-const PROFILES: &str = "/fleet.v1.FleetProfiles/";
-const BATCHES: &str = "/fleet.v1.FleetBatches/";
-const CREDENTIALS: &str = "/fleet.v1.FleetCredentials/";
-const REPOS: &str = "/fleet.v1.FleetRepos/";
-const WORK: &str = "/fleet.v1.FleetWork/";
-const RETRO: &str = "/fleet.v1.FleetRetro/";
-const EDIT: &str = "/fleet.v1.FleetEdit/";
 const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
-const HOSTS: &str = "/fleet.v1.FleetHosts/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
+const SESSION: &str = "/fleet.v1.FleetSession/";
+const ACCOUNT: &str = "/fleet.v1.FleetAccount/";
 const LAYERS: &str = fleet_proto::LAYERS_PATH;
 
 /// The Job pins read, which needs a signed-in user: the shared client token names no owner.
 pub const JOB_PINS: &str = "/fleet.v1.FleetJobs/GetJobPins";
+
+const CLIENT_SERVICES: [&str; 16] = [
+    "/fleet.v1.FleetQuery/",
+    "/fleet.v1.FleetJobs/",
+    "/fleet.v1.FleetJudge/",
+    "/fleet.v1.FleetProfiles/",
+    "/fleet.v1.FleetBatches/",
+    "/fleet.v1.FleetCredentials/",
+    "/fleet.v1.FleetRepos/",
+    "/fleet.v1.FleetWork/",
+    "/fleet.v1.FleetRetro/",
+    "/fleet.v1.FleetEdit/",
+    ENVIRONMENTS,
+    "/fleet.v1.FleetHosts/",
+    BOX_TOKENS,
+    "/fleet.v1.FleetBoxes/",
+    ACCOUNT,
+    LAYERS,
+];
+
+/// The one account RPC that enrols a new passkey: session only.
+pub const CREATE_DEVICE_CODE: &str = "/fleet.v1.FleetAccount/CreateDeviceCode";
+
+/// The account RPCs outside `FleetSession` that accept a browser session only: they mint or
+/// remove a credential, so a leaked API token cannot use them to persist or lock the owner out.
+pub const SESSION_ONLY_RPCS: [&str; 4] = [
+    CREATE_DEVICE_CODE,
+    "/fleet.v1.FleetAccount/CreateApiToken",
+    "/fleet.v1.FleetAccount/RevokeApiToken",
+    "/fleet.v1.FleetAccount/DeletePasskey",
+];
+
+/// The fixed `PERMISSION_DENIED` reason when a bearer token asks for a session-only RPC.
+pub const SESSION_REQUIRED: &str = "a browser session is required";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the account
+/// service.
+pub const ACCOUNT_NEEDS_USER: &str = "a per-user API token or a session is required";
 
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage
 /// per-Box tokens.
@@ -89,6 +125,12 @@ pub const USER_TOKEN_REQUIRED: &str = "a per-user API token is required to decid
 /// The fixed `PERMISSION_DENIED` reason for every refusal of an admin RPC.
 pub const ADMIN_REQUIRED: &str = "admin required";
 
+/// The fixed `PERMISSION_DENIED` reason when a token's scope does not cover the path.
+pub const OUT_OF_SCOPE: &str = "bearer token not valid for this service";
+
+/// The fixed `UNAUTHENTICATED` reason for a missing, unknown or revoked bearer token.
+pub const BEARER_INVALID: &str = "missing or invalid bearer token";
+
 /// The three admin RPC paths. An admin-service path outside this list is denied to everyone.
 pub const ADMIN_RPCS: [&str; 3] = [
     "/fleet.v1.FleetCapabilityAdmin/GrantCapability",
@@ -108,18 +150,72 @@ pub const HOST_ADMIN_RPCS: [&str; 4] = [
 /// per-user API token.
 pub const LAYER_ADMIN_RPCS: [&str; 1] = [fleet_proto::SET_PLATFORM_LAYER_PATH];
 
-fn is_admin_path(path: &str) -> bool {
-    path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH)
-        || HOST_ADMIN_RPCS.contains(&path)
-        || LAYER_ADMIN_RPCS.contains(&path)
+/// The credential a gRPC path needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Requirement {
+    /// The box scope: the box token or a per-Box token.
+    Box,
+    /// Any client-scope credential; the static client token acts as the `bootstrap` user.
+    Client,
+    /// A client-scope credential that names a person; the static client token gets the reason.
+    Person(&'static str),
+    /// A browser session only.
+    Session,
+    /// An admin user.
+    Admin,
+    /// An admin-service path outside [`ADMIN_RPCS`]: denied to everyone.
+    AdminUnknown,
+    /// No service this server grants.
+    Unknown,
 }
 
-fn out_of_scope(path: &str) -> Status {
-    if is_admin_path(path) {
-        Status::permission_denied(ADMIN_REQUIRED)
-    } else {
-        Status::permission_denied("bearer token not valid for this service")
+impl Requirement {
+    fn scope_refusal(self) -> Status {
+        match self {
+            Self::Admin | Self::AdminUnknown => Status::permission_denied(ADMIN_REQUIRED),
+            _ => Status::permission_denied(OUT_OF_SCOPE),
+        }
     }
+}
+
+fn requirement(path: &str) -> Requirement {
+    if path.starts_with(INGEST) || path.starts_with(WORKER) {
+        Requirement::Box
+    } else if ADMIN_RPCS.contains(&path)
+        || HOST_ADMIN_RPCS.contains(&path)
+        || LAYER_ADMIN_RPCS.contains(&path)
+    {
+        Requirement::Admin
+    } else if path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH) {
+        Requirement::AdminUnknown
+    } else if path.starts_with(SESSION) || SESSION_ONLY_RPCS.contains(&path) {
+        Requirement::Session
+    } else if path == DECIDE_EDIT {
+        Requirement::Person(USER_TOKEN_REQUIRED)
+    } else if path == IMPORT_WORK {
+        Requirement::Person(IMPORT_USER_TOKEN_REQUIRED)
+    } else if path == JOB_PINS {
+        Requirement::Person(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN)
+    } else if path.starts_with(ENVIRONMENTS) {
+        Requirement::Person(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
+    } else if path.starts_with(BOX_TOKENS) {
+        Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(LAYERS) {
+        Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
+    } else if path.starts_with(ACCOUNT) {
+        Requirement::Person(ACCOUNT_NEEDS_USER)
+    } else if CLIENT_SERVICES
+        .iter()
+        .any(|service| path.starts_with(service))
+    {
+        Requirement::Client
+    } else {
+        Requirement::Unknown
+    }
+}
+
+fn admin_allowed(caller: Option<Caller>) -> bool {
+    caller.is_some_and(|caller| caller.is_admin)
 }
 
 static SHARED_BOX_TOKEN_WARNING: Once = Once::new();
@@ -202,27 +298,28 @@ enum Scope {
     Client,
 }
 
-/// Requires `authorization: Bearer <token>` on every request, whatever the gRPC path.
+/// Requires a bearer token, or on the internal listener a browser session, on every request.
 ///
-/// The whole header value is compared with [`constant_time_eq`], so a wrong scheme, a
-/// wrong token and a header with non-ASCII bytes all fail the same way. A valid token
-/// that does not cover the path gets `PERMISSION_DENIED`. Without a client token,
-/// `FleetJobs`, `FleetProfiles` and `FleetBatches` are closed to everyone.
+/// The whole `authorization` value is compared with [`constant_time_eq`], so a wrong scheme, a
+/// wrong token and a header with non-ASCII bytes all fail the same way. A valid token that does
+/// not cover the path gets `PERMISSION_DENIED`.
 #[derive(Debug, Clone)]
 pub struct BearerAuth {
     box_token: Secret,
     client_token: Option<Secret>,
     users: Option<Users>,
+    session_arm: bool,
 }
 
 impl BearerAuth {
-    /// Builds a check for the box token and an optional client token.
+    /// Builds a check for the box token and an optional client token, with no session arm.
     pub fn new(box_token: &Token, client_token: Option<&Token>) -> Self {
         let header = |token: &Token| Secret::new(format!("Bearer {}", token.expose()));
         Self {
             box_token: header(box_token),
             client_token: client_token.map(header),
             users: None,
+            session_arm: false,
         }
     }
 
@@ -249,6 +346,14 @@ impl BearerAuth {
         self
     }
 
+    /// Accepts `x-fleet-session`. Only the internal listener is built with this; without it a
+    /// request that carries the header is refused with [`SESSION_NOT_ON_LISTENER`].
+    #[must_use]
+    pub const fn with_session_arm(mut self) -> Self {
+        self.session_arm = true;
+        self
+    }
+
     fn scope_of(&self, header: &[u8]) -> Option<Scope> {
         let is_box = constant_time_eq(header, self.box_token.expose().as_bytes());
         let is_client = self
@@ -264,71 +369,32 @@ impl BearerAuth {
         }
     }
 
-    /// Allow-lists paths per scope.
-    ///
-    /// The box token takes `FleetIngest` and `FleetWorker`. The client token takes `FleetQuery`,
-    /// `FleetJobs`, `FleetJudge`, `FleetProfiles`, `FleetBatches`, `FleetCredentials`,
-    /// `FleetRepos`, `FleetWork`, `FleetRetro`, `FleetEdit`, `FleetEnvironments`, `FleetHosts`,
-    /// `FleetBoxTokens` and `FleetLayers`. Every other path is denied.
-    fn allows(scope: Scope, path: &str) -> bool {
-        match scope {
-            Scope::Box => path.starts_with(INGEST) || path.starts_with(WORKER),
-            Scope::Client => {
-                path.starts_with(QUERY)
-                    || path.starts_with(JOBS)
-                    || path.starts_with(JUDGE)
-                    || path.starts_with(PROFILES)
-                    || path.starts_with(BATCHES)
-                    || path.starts_with(CREDENTIALS)
-                    || path.starts_with(REPOS)
-                    || path.starts_with(WORK)
-                    || path.starts_with(RETRO)
-                    || path.starts_with(EDIT)
-                    || path.starts_with(ENVIRONMENTS)
-                    || path.starts_with(HOSTS)
-                    || path.starts_with(BOX_TOKENS)
-                    || path.starts_with(LAYERS)
-            }
-        }
-    }
-
-    /// Checks the token first, then the path scope.
+    /// Checks a static token against [`requirement`], with no user lookup.
     ///
     /// # Errors
     ///
-    /// Returns `UNAUTHENTICATED` when the header is missing or matches no token, and
-    /// `PERMISSION_DENIED` when it matches a token whose scope excludes `path`. Without a user
-    /// store no token is an admin, so every admin path is denied with [`ADMIN_REQUIRED`].
+    /// Returns `UNAUTHENTICATED` when the header is missing or matches no static token, and
+    /// `PERMISSION_DENIED` when the token does not cover `path`. No static token is an admin or
+    /// a person, so admin, person and session paths are all refused.
     pub fn check(&self, path: &str, header: Option<&[u8]>) -> Result<(), Status> {
         let scope = self
             .scope_of(header.unwrap_or_default())
-            .ok_or_else(|| Status::unauthenticated("missing or invalid bearer token"))?;
-        if is_admin_path(path) {
-            return Err(Status::permission_denied(ADMIN_REQUIRED));
-        }
-        if Self::allows(scope, path) {
-            user_token_reason(path).map_or(Ok(()), |reason| Err(Status::permission_denied(reason)))
-        } else {
-            Err(Status::permission_denied(
-                "bearer token not valid for this service",
-            ))
+            .ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
+        match (requirement(path), scope) {
+            (Requirement::Box, Scope::Box) | (Requirement::Client, Scope::Client) => Ok(()),
+            (Requirement::Person(reason), Scope::Client) => Err(Status::permission_denied(reason)),
+            (Requirement::Session, Scope::Client) => {
+                Err(Status::permission_denied(SESSION_REQUIRED))
+            }
+            (needed, _) => Err(needed.scope_refusal()),
         }
     }
-}
 
-impl BearerAuth {
-    /// Authenticates a request and resolves its caller.
-    ///
-    /// A value that matches neither static token is looked up as an API token when a
-    /// [`Users`] store is set, together with its user's admin flag. The caller is `None` for the
-    /// box token and when no store is set. An admin RPC path passes only for an API token whose
-    /// user is an admin.
+    /// Authenticates a bearer request and resolves its caller.
     ///
     /// # Errors
     ///
-    /// Returns `UNAUTHENTICATED` for a missing, unknown or revoked token, `PERMISSION_DENIED`
-    /// when the scope excludes `path` (with [`ADMIN_REQUIRED`] on an admin path), and
-    /// `UNAVAILABLE` when the user lookup fails.
+    /// The errors of [`BearerAuth::resolve`].
     pub async fn authenticate(
         &self,
         path: &str,
@@ -337,18 +403,21 @@ impl BearerAuth {
         Ok(self.resolve(path, header).await?.caller)
     }
 
-    /// Like [`BearerAuth::authenticate`], and also resolves a per-Box token.
+    /// Authenticates an `authorization` header and resolves its caller or Box binding.
     ///
     /// The lookup order is the static Box token, the static client token, a per-Box token (the
-    /// `fbx_` prefix), then an API token. A per-Box token has the Box scope and yields a
-    /// [`BoxCaller`] and no [`Caller`].
+    /// `fbx_` prefix), then an API token with its user's admin flag. A per-Box token has the Box
+    /// scope and yields a [`BoxCaller`] and no [`Caller`]. The static client token yields the
+    /// `bootstrap` user when a [`Users`] store is set.
     ///
     /// # Errors
     ///
-    /// The same as [`BearerAuth::authenticate`]; an unknown, expired or revoked per-Box token is
-    /// `UNAUTHENTICATED` with the text of any bad token.
+    /// Returns `UNAUTHENTICATED` with [`BEARER_INVALID`] for a missing, unknown, expired or
+    /// revoked token, `PERMISSION_DENIED` when [`requirement`] refuses the credential, and
+    /// `UNAVAILABLE` when the user lookup fails.
     pub async fn resolve(&self, path: &str, header: Option<&[u8]>) -> Result<Resolved, Status> {
         let header = header.unwrap_or_default();
+        let needed = requirement(path);
         let unavailable = |_| Status::unavailable("user lookup unavailable");
         let mut box_caller = None;
         let (scope, caller) = match self.scope_of(header) {
@@ -363,17 +432,16 @@ impl BearerAuth {
             {
                 let token = header.strip_prefix(b"Bearer ").unwrap_or_default();
                 if !std::str::from_utf8(token).is_ok_and(fleet_core::box_token::is_token) {
-                    return Err(Status::unauthenticated("missing or invalid bearer token"));
+                    return Err(Status::unauthenticated(BEARER_INVALID));
                 }
-                if !Self::allows(Scope::Box, path) {
-                    return Err(out_of_scope(path));
+                if needed != Requirement::Box {
+                    return Err(needed.scope_refusal());
                 }
                 let found = match self.users.as_ref() {
                     Some(users) => users.resolve_box_token(token).await.map_err(unavailable)?,
                     None => None,
                 };
-                let owner = found
-                    .ok_or_else(|| Status::unauthenticated("missing or invalid bearer token"))?;
+                let owner = found.ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
                 box_caller = Some(BoxCaller {
                     token_id: owner.token_id,
                     user_id: owner.user_id,
@@ -382,75 +450,42 @@ impl BearerAuth {
                 (Scope::Box, None)
             }
             None => {
-                let users = self.users.as_ref();
-                let token = header.strip_prefix(b"Bearer ");
-                let found = match (users, token) {
+                let found = match (self.users.as_ref(), header.strip_prefix(b"Bearer ")) {
                     (Some(users), Some(token)) => {
                         users.resolve_token(token).await.map_err(unavailable)?
                     }
                     _ => None,
                 };
-                let TokenOwner { user_id, is_admin } = found
-                    .ok_or_else(|| Status::unauthenticated("missing or invalid bearer token"))?;
+                let TokenOwner { user_id, is_admin } =
+                    found.ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
                 (Scope::Client, Some(Caller { user_id, is_admin }))
             }
         };
-        if is_admin_path(path) {
-            return match caller {
-                Some(caller)
-                    if caller.is_admin
-                        && (ADMIN_RPCS.contains(&path)
-                            || HOST_ADMIN_RPCS.contains(&path)
-                            || LAYER_ADMIN_RPCS.contains(&path)) =>
-                {
-                    Ok(Resolved {
-                        caller: Some(caller),
-                        box_caller,
-                    })
+        match (needed, scope) {
+            (Requirement::Admin, _) if admin_allowed(caller) => {}
+            (Requirement::Box, Scope::Box) => {}
+            (Requirement::Person(_), Scope::Client) if caller.is_some() => {}
+            (Requirement::Person(reason), Scope::Client) => {
+                return Err(Status::permission_denied(reason));
+            }
+            (Requirement::Session, Scope::Client) => {
+                return Err(Status::permission_denied(SESSION_REQUIRED));
+            }
+            (Requirement::Client, Scope::Client) => {
+                if let (None, Some(users)) = (caller, self.users.as_ref()) {
+                    let user_id = users.bootstrap_user().await.map_err(unavailable)?;
+                    return Ok(Resolved {
+                        caller: Some(Caller {
+                            user_id,
+                            is_admin: false,
+                        }),
+                        box_caller: None,
+                    });
                 }
-                _ => Err(Status::permission_denied(ADMIN_REQUIRED)),
-            };
-        }
-        if !Self::allows(scope, path) {
-            return Err(out_of_scope(path));
-        }
-        if caller.is_none()
-            && let Some(reason) = user_token_reason(path)
-        {
-            return Err(Status::permission_denied(reason));
-        }
-        if let (Scope::Client, None, Some(users)) = (scope, caller, self.users.as_ref()) {
-            let user_id = users.bootstrap_user().await.map_err(unavailable)?;
-            return Ok(Resolved {
-                caller: Some(Caller {
-                    user_id,
-                    is_admin: false,
-                }),
-                box_caller: None,
-            });
+            }
+            (needed, _) => return Err(needed.scope_refusal()),
         }
         Ok(Resolved { caller, box_caller })
-    }
-}
-
-/// The fixed refusal for a client-scope `path` that a token naming no person may not call.
-///
-/// Returns `None` for every path the shared client token reaches as the bootstrap user.
-fn user_token_reason(path: &str) -> Option<&'static str> {
-    if path == DECIDE_EDIT {
-        Some(USER_TOKEN_REQUIRED)
-    } else if path == IMPORT_WORK {
-        Some(IMPORT_USER_TOKEN_REQUIRED)
-    } else if path == JOB_PINS {
-        Some(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN)
-    } else if path.starts_with(ENVIRONMENTS) {
-        Some(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
-    } else if path.starts_with(BOX_TOKENS) {
-        Some(BOX_TOKENS_NEED_USER_TOKEN)
-    } else if path.starts_with(LAYERS) {
-        Some(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
-    } else {
-        None
     }
 }
 
@@ -493,17 +528,28 @@ where
         let spare = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, spare);
         Box::pin(async move {
-            let header = request
-                .headers()
-                .get("authorization")
-                .map(HeaderValue::as_bytes);
-            match auth.resolve(request.uri().path(), header).await {
-                Ok(Resolved { caller, box_caller }) => {
+            let presented = Presented {
+                authorization: request
+                    .headers()
+                    .get("authorization")
+                    .map(HeaderValue::as_bytes),
+                session: Metadata::of(&request, SESSION_HEADER),
+                csrf: Metadata::of(&request, CSRF_HEADER),
+            };
+            let outcome = auth.resolve_request(request.uri().path(), &presented).await;
+            match outcome {
+                Ok(Authorized {
+                    resolved: Resolved { caller, box_caller },
+                    session,
+                }) => {
                     if let Some(caller) = caller {
                         request.extensions_mut().insert(caller);
                     }
                     if let Some(box_caller) = box_caller {
                         request.extensions_mut().insert(box_caller);
+                    }
+                    if let Some(session) = session {
+                        request.extensions_mut().insert(session);
                     }
                     inner.call(request).await
                 }

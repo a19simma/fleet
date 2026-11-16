@@ -1,6 +1,8 @@
 //! fleet-server: serves the Fleet gRPC API and a plain health endpoint.
 
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -9,9 +11,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use fleet_server::auth::BearerAuth;
+use fleet_server::auth::client_identity::ClientIdentity;
+use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks};
 use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
-    Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds, is_loopback,
+    Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds,
 };
 use fleet_server::cred::admin::{
     AdminError, AdminInvocation, SETUP_CODE_TTL_HOURS, parse, run as run_admin,
@@ -30,7 +34,7 @@ use fleet_server::cred::{CredentialService, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
-use fleet_server::service::{UpdateRelay, build_web, serve_with_environments};
+use fleet_server::service::{UpdateRelay, build_web, serve_internal, serve_with_environments};
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
 use fleet_server::update_feed::{FeedCache, FeedPoller, FeedSource, ReleaseFeed, SystemJitter};
@@ -281,6 +285,7 @@ async fn run() -> Result<(), BoxError> {
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
+    let client = internal_identity(&config)?;
     let github_app = load_github_app(&config).await?;
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
@@ -304,27 +309,15 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         password,
     )?;
 
-    if !is_loopback(&config.listen) {
-        tracing::warn!(
-            listen = %config.listen,
-            "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway"
-        );
-    }
-    if let Some((var, addr)) = exposed_binds(&config.listen, &config.health_listen)
-        .into_iter()
-        .find(|(var, _)| *var == "FLEET_HEALTH_LISTEN")
-    {
-        tracing::warn!(
-            listen = %addr,
-            "{var} is not a loopback address; the health listener is reachable off the host"
-        );
-    }
+    warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
+    let internal = bind_internal(config.internal_listen, client).await?;
     let health = TcpListener::bind(config.health_listen).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         grpc = %config.listen,
         health = %config.health_listen,
+        internal = ?config.internal_listen,
         "fleet-server started"
     );
 
@@ -352,6 +345,17 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     ));
     let (update, feed_task) = update_relay(&config, stop_rx.clone())?;
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
+    let internal_server = internal_server(
+        Internal {
+            store: store.clone(),
+            auth: auth.clone(),
+            credentials: credential_service.clone(),
+            environments: environment_service.clone(),
+            update: update.clone(),
+        },
+        internal,
+        stop_rx.clone(),
+    );
     let grpc_server = async {
         serve_with_environments(
             &store,
@@ -373,7 +377,8 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             .await
             .map_err(BoxError::from)
     };
-    let served = async { tokio::try_join!(grpc_server, health_server).map(|_| ()) };
+    let served =
+        async { tokio::try_join!(grpc_server, internal_server, health_server).map(|_| ()) };
     let result = supervise(served, reaper, &stop_tx).await;
     if let Err(err) = retention.await {
         tracing::error!(panicked = err.is_panic(), "retention task died");
@@ -382,6 +387,87 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     result?;
     tracing::info!("fleet-server stopped");
     Ok(())
+}
+
+/// Binds the internal listener when both its address and the client verifier are configured.
+async fn bind_internal<C>(
+    addr: Option<std::net::SocketAddr>,
+    client: Option<C>,
+) -> Result<Option<(TcpIncoming, C)>, BoxError> {
+    match (addr, client) {
+        (Some(addr), Some(client)) => Ok(Some((
+            TcpIncoming::from(TcpListener::bind(addr).await?),
+            client,
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Refused start: the internal listener is on and no client allowlist is configured.
+const INTERNAL_WITHOUT_CLIENTS: &str =
+    "FLEET_INTERNAL_LISTEN is set without FLEET_INTERNAL_CLIENTS: refusing to start";
+
+/// Builds the client identity check of the internal listener: a [`ClientVerifier`] over the API
+/// server JWKS for the configured issuer and allowlist. `None` when the listener is off.
+///
+/// # Errors
+///
+/// Refuses with [`INTERNAL_WITHOUT_CLIENTS`] when the listener is on without an allowlist.
+fn internal_identity(config: &Config) -> Result<Option<ClientIdentity>, BoxError> {
+    match (config.internal_listen, config.internal_client.as_ref()) {
+        (None, _) => Ok(None),
+        (Some(_), Some(identity)) => Ok(Some(ClientIdentity::new(ClientVerifier::new(
+            identity,
+            HttpsJwks::new(identity),
+        )))),
+        (Some(_), None) => Err(INTERNAL_WITHOUT_CLIENTS.into()),
+    }
+}
+
+/// Logs a warning for each listener bound off the loopback interface.
+fn warn_exposed(config: &Config) {
+    for bind in exposed_binds(
+        &config.listen,
+        &config.health_listen,
+        config.internal_listen,
+    ) {
+        tracing::warn!(listen = %bind.addr, "{}", bind.warning);
+    }
+}
+
+/// What the internal listener serves: the same services as the public one.
+struct Internal {
+    store: Store,
+    auth: BearerAuth,
+    credentials: Option<CredentialService>,
+    environments: Option<EnvironmentService>,
+    update: UpdateRelay,
+}
+
+/// Serves the internal gRPC listener behind its client identity check until `stop` flips, or
+/// resolves at once when `FLEET_INTERNAL_LISTEN` is unset.
+fn internal_server(
+    routes: Internal,
+    incoming: Option<(TcpIncoming, ClientIdentity)>,
+    stop: watch::Receiver<bool>,
+) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>> {
+    Box::pin(async move {
+        let Some((incoming, client)) = incoming else {
+            return Ok(());
+        };
+        serve_internal(
+            &routes.store,
+            &client,
+            &routes.auth,
+            routes.credentials,
+            routes.environments,
+            routes.update,
+            incoming,
+            stopped(stop),
+        )
+        .await
+        .map_err(BoxError::from)
+    })
 }
 
 async fn admin_pool() -> Result<sqlx::PgPool, AdminError> {
@@ -578,6 +664,42 @@ mod tests {
         assert!(line.contains("FLEET_REPO_HOSTS"), "{line}");
         assert!(line.contains("git_hosts rows replace it"), "{line}");
         assert_eq!(logged_by_warn(&config(None)), "");
+    }
+
+    fn internal_config(listen: bool) -> Config {
+        Config::from_lookup(|var| match var {
+            "FLEET_DATABASE_URL" => Some("postgres://127.0.0.1:1/db".to_owned()),
+            "FLEET_TOKEN" => Some(TOKEN.to_owned()),
+            "FLEET_INTERNAL_LISTEN" if listen => Some("127.0.0.1:0".to_owned()),
+            "FLEET_INTERNAL_CLIENTS" if listen => {
+                Some("system:serviceaccount:fleet:fleet-poc".to_owned())
+            }
+            "FLEET_INTERNAL_ISSUER" if listen => {
+                Some("https://kubernetes.default.svc.cluster.local".to_owned())
+            }
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn internal_identity_is_built_only_for_a_configured_listener() {
+        assert!(
+            internal_identity(&internal_config(false))
+                .unwrap()
+                .is_none()
+        );
+        assert!(internal_identity(&internal_config(true)).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_an_internal_listener_without_a_client_config() {
+        let mut config = internal_config(true);
+        config.internal_client = None;
+        let err = run_with(config).await.unwrap_err();
+        assert_eq!(err.to_string(), INTERNAL_WITHOUT_CLIENTS);
+        let configured = run_with(internal_config(true)).await.unwrap_err();
+        assert_ne!(configured.to_string(), INTERNAL_WITHOUT_CLIENTS);
     }
 
     fn unreachable_db(repo_hosts: Option<&'static str>) -> Config {

@@ -220,21 +220,26 @@ async fn pending_then_success_is_stored_on_the_job(pool: PgPool) {
 
 #[sqlx::test]
 async fn the_checked_at_stamp_moves_on_each_accepted_pending_report(pool: PgPool) {
-    let store = store(pool).await;
+    let store = store(pool.clone()).await;
     let mut holder = worker(serve(&store), as_box);
     let job = running(&store, &mut holder, "k", true).await;
     holder
         .report_job(with_ci(&job, ci(CiState::Pending, None, None)))
         .await
         .unwrap();
-    let first = store.get_job(&job.job_id).await.unwrap().ci_checked_at_ms;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    holder
-        .report_job(with_ci(&job, ci(CiState::Pending, None, None)))
-        .await
-        .unwrap();
-    let second = store.get_job(&job.job_id).await.unwrap().ci_checked_at_ms;
-    assert!(second > first, "{first:?} {second:?}");
+    for _ in 0..2 {
+        sqlx::query("UPDATE jobs SET ci_checked_at = to_timestamp(1) WHERE job_id = $1")
+            .bind(&job.job_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        holder
+            .report_job(with_ci(&job, ci(CiState::Pending, None, None)))
+            .await
+            .unwrap();
+        let stamp = store.get_job(&job.job_id).await.unwrap().ci_checked_at_ms;
+        assert!(stamp.is_some_and(|ms| ms > 1_000), "{stamp:?}");
+    }
 }
 
 #[sqlx::test]

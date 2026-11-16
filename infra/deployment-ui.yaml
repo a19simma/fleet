@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-ui
+  namespace: fleet-server
+  labels:
+    app: fleet-ui
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-ui
+  namespace: fleet-server
+  labels:
+    app: fleet-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fleet-ui
+  template:
+    metadata:
+      labels:
+        app: fleet-ui
+    spec:
+      serviceAccountName: fleet-ui
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: client-token
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  audience: fleet-server
+                  path: token
+                  expirationSeconds: 600
+      containers:
+        - name: fleet-ui
+          image: harbor.simonmalm.com/fleet/fleet-ui:0.5.0-rc.1
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: ORIGIN
+              value: https://fleet.example.com
+            - name: FLEET_GRPC_URL
+              value: http://fleet-server:7071
+            - name: FLEET_WEB_URL
+              value: http://fleet-server:7070
+            - name: PROTOCOL_HEADER
+              value: x-forwarded-proto
+            - name: ADDRESS_HEADER
+              value: x-forwarded-for
+            - name: XFF_DEPTH
+              value: "1"
+            - name: FLEET_CLIENT_TOKEN_FILE
+              value: /var/run/secrets/fleet/client/token
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: client-token
+              mountPath: /var/run/secrets/fleet/client
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+              ephemeral-storage: 64Mi
+            limits:
+              memory: 256Mi
+              ephemeral-storage: 128Mi

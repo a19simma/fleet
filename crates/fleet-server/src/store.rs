@@ -32,6 +32,8 @@ use crate::projection::{Projection, State, project};
 use crate::stats;
 use crate::telemetry;
 
+pub mod boxes_page;
+
 /// The Platform pin columns of a Job insert, in the order [`platform_pin!`] fills them.
 macro_rules! platform_pin_columns {
     () => {
@@ -71,6 +73,7 @@ AND v.version <= (",
 pub(crate) use {platform_pin, platform_pin_columns};
 
 mod ci_retry;
+pub mod jobs_page;
 mod work;
 
 pub use work::{BRIEF_TOKEN_BUDGET, BYTES_PER_TOKEN, MAX_BRIEF_CANDIDATES, MAX_OCCURRENCES};
@@ -738,7 +741,7 @@ fn plan_chunks<'a>(
     plan
 }
 
-fn job_state(text: &str) -> Result<JobState, StoreError> {
+pub(crate) fn job_state(text: &str) -> Result<JobState, StoreError> {
     Ok(match text {
         "QUEUED" => JobState::Queued,
         "RUNNING" => JobState::Running,
@@ -750,7 +753,7 @@ fn job_state(text: &str) -> Result<JobState, StoreError> {
     })
 }
 
-fn job_state_text(state: JobState) -> &'static str {
+pub(crate) fn job_state_text(state: JobState) -> &'static str {
     match state {
         JobState::Unspecified => "",
         JobState::Queued => "QUEUED",

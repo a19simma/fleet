@@ -59,8 +59,27 @@ Submit and batch pins follow ADR-0067 decisions 10 and 11. `environments::resolv
 
 `FleetRetro` lives in `store/work/{retro,pitfall,brief}.rs`. Filing an improvement locks the `work_project` row, then bumps `occurrences` and inserts the occurrence row in one transaction. `CloseRetro` is refused while an improvement of the retro has no disposition. A pitfall with no project is user-level and scoped to its owner. `GetWorkBrief` ranks pitfalls before improvements and caps the text at `BRIEF_TOKEN_BUDGET` tokens of `BYTES_PER_TOKEN` bytes.
 
-## Git remotes page
+## Remotes page
 
-`/hosts` lists hosts, adds through `HostService`, removes for admins only (`admin_post_gate`), and shows pending private requests and approved addresses to admins only. `Web::with_hosts` injects the service for tests. The registered-repositories table is `repos::repo_table`, shared with `/repos`. `/hosts/approve` and `/hosts/revoke` call `HostService::approve` and `revoke`, as the RPCs do. They use their own `admin_or_missing` gate, not `admin_post_gate`: a non-admin gets 404 (the remove route still gives 403), and the approve form posts back the addresses of the pending request so the service accepts only what it resolves now. The page has no deny button: a pending request stays listed until an admin approves it.
+`/remotes` lists hosts (it was `/hosts` before ADR 0070; `GET /hosts` answers 303 and the old POST paths answer 308 with no action taken), adds through `HostService`, removes for admins only (`admin_post_gate`), and shows pending private requests and approved addresses to admins only. `Web::with_hosts` injects the service for tests. The registered-repositories table is `repos::repo_table`, shared with `/repos`. `/remotes/approve` and `/remotes/revoke` call `HostService::approve` and `revoke`, as the RPCs do. They use their own `admin_or_missing` gate, not `admin_post_gate`: a non-admin gets 404 (the remove route still gives 403), and the approve form posts back the addresses of the pending request so the service accepts only what it resolves now. The page has no deny button: a pending request stays listed until an admin approves it.
 
 `GetJobCredentials` (`cred::store::release_for_job`, `job_host`) reads `git_hosts` live under `FOR SHARE`, so an approve or revoke in flight waits. A host with no row, a `github` row for any host but `github.com`, and a Forgejo host without `allow_private` whose registered repository for the Job owner has the epoch `verified_at` (a revoke) all fail with `PRECONDITION_HOST_NO_CREDENTIAL` before any credential is opened. A repository that does not parse, and is not a `file://` or absolute path with `with_file_repos` on, is refused the same way before any App mint, so it writes no `github_app_mint` row. A Forgejo host with no registered repository row is not detected as revoked: its PAT still releases with `allow_private` false and no approved addresses. The reply has one `hosts` entry: `github.com` repeats the forge credential, a Forgejo host carries only the `forgejo_pat`.
+
+## Web origins
+
+Topcoat 0.11 `OriginPolicy` is one router-wide list with no per-route trust. `pages.rs` `builder` trusts the primary origin router-wide and, for each entry of `EXTRA_ORIGIN_SCOPES` (`/passkey/{*rest}` and `/logout`), derives both the exemption and the `ScopedOrigins` layer from that one value. The layers wrap an `OriginLayer` trusting primary plus `FLEET_WEB_EXTRA_ORIGINS`. `harden` forces `no-store` on every web response; `Dispatch` relaxes it only for a 200 on `/.well-known/webauthn`. Route scan in `tests/web_extra_origins.rs` (topcoat keeps its route registry private):
+
+- `web_extra_origins` reads every `.rs` file under `src` and parses each with `syn::parse_file`. A file `syn` cannot parse is refused.
+- A `syn` visitor walks every outer and inner attribute on every item, nested ones included, and every `#[..]` in a macro body. It expands `cfg_attr` recursively.
+- Every identifier passes through `IdentExt::unraw` before a name check, so `r#route` and `as r#main` match their plain spelling.
+- Allowed attributes: a `route` or `page` (any path ending in that name, or a `use` alias, though the rename itself is also refused) whose arguments parse as a method set and one plain absolute string literal; a `path` whose literal is a relative `.rs` path of normal components only; another name on `NON_ROUTE_ATTRIBUTES`.
+- Fail closed: anything else, including arguments or macro-body attributes that do not parse, fails with a fixed reason.
+- Each `mod x;` must resolve, through `#[path]` when present, to a file under `src`.
+- Known gaps: routes produced by macro expansion (a macro that builds an attribute from fragments) and symlinks under `src`.
+- A new attribute in `src` goes on the allowlist only if it can never declare a route.
+
+Every method except GET and HEAD counts as mutating. `SoftPasskey` refuses to sign for an http or trailing-dot origin, so those variants are tested at the `Origin` check only.
+
+## Server main
+
+`run_with` in `src/main.rs` sits near clippy's `too_many_lines` cap (100) and its future near the `large_futures` limit. A new listener added inline tripped both. Put each extra server in a helper that returns `Pin<Box<dyn Future<..> + Send>>` (see `internal_server`); without `+ Send` the `run` future stops being `Send`.

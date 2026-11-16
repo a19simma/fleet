@@ -12,6 +12,10 @@ spec:
       port: 7070
       targetPort: grpc
       appProtocol: kubernetes.io/h2c
+    - name: internal
+      port: 7071
+      targetPort: internal
+      appProtocol: kubernetes.io/h2c
     - name: health
       port: 7072
       targetPort: health

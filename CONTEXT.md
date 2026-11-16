@@ -1,7 +1,7 @@
 # Fleet
 
 Fleet runs coding-agent Jobs on Boxes and records what each Job did. This file defines the terms of these ADRs:
-telemetry and metrics (0029, 0030); profiles (0034, 0035, 0052, 0053, 0057); capabilities and the model allowlist (0054); job timing (0055); the job socket, broker and registration (0036, 0037, 0039); fetch policy (0038); credentials and users (0040, 0042, 0043); the GitHub App lane (0058); agent runners and forges (0044, 0045); the mirror key (0046); the update trust root (0047, 0050); the release feed (0060, 0061); the transcript view (0062); the work tracker (0064, 0065, 0066); job environments (0067).
+telemetry and metrics (0029, 0030); profiles (0034, 0035, 0052, 0053, 0057); capabilities and the model allowlist (0054); job timing (0055); the job socket, broker and registration (0036, 0037, 0039); fetch policy (0038); credentials and users (0040, 0042, 0043); the GitHub App lane (0058); agent runners and forges (0044, 0045); the mirror key (0046); the update trust root (0047, 0050); the release feed (0060, 0061); the transcript view (0062); the work tracker (0064, 0065, 0066); job environments (0067); the web UI redesign and Boxes page visibility (0070, 0071).
 
 ## Language
 
@@ -244,6 +244,23 @@ _Avoid_: box key, worker token
 The static **Box token** `FLEET_TOKEN`, held by every Box that has no **Per-Box token**. It carries no Box or User binding (ADR-0014, ADR-0069).
 _Avoid_: global token
 
+**Needs me**:
+The **Status** of a thing that waits on a **User** act: a Job that needs input, or a Box with state **never** or no heartbeat (ADR-0070, ADR-0071).
+
+**Status**:
+One of a closed set of seven words shown with a glyph: Needs me, Failed, Lost, Running, Queued, Done, Inactive. An unknown state maps to Inactive. Sorting follows that order. `DESIGN.md` defines the glyphs (ADR-0070).
+_Avoid_: state, health
+
+**Box state "never"**:
+The state of a **User**'s active **Per-Box token** whose Box has sent no heartbeat. It maps to **Needs me** (ADR-0071).
+
+**Remote**:
+The web and CLI name for a **Git host**, at `/remotes`. It renames "Git remotes"; `/hosts` redirects (ADR-0070).
+_Avoid_: git remote, git host (in the UI)
+
+**As-of stamp**:
+The database-clock time shown on the Boxes page. The page does not auto-refresh; a Refresh link reloads it (ADR-0071).
+
 **Box owner**:
 The **User** a **Per-Box token** is issued to. A Box with that token claims only the Jobs of its Box owner (ADR-0069).
 _Avoid_: box admin
@@ -261,7 +278,7 @@ The default minisign public key embedded in the fleetd binary from `crates/fleet
 _Avoid_: update.pub, signing key
 
 **Release feed**:
-The feed is the signed `manifest.json` and `manifest.json.minisig` of the latest published release of `FLEET_UPDATE_REPO`, which the server fetches itself on a timer. The release source is Forgejo (ADR-0082): the server fetches `https://{FLEET_UPDATE_HOST}/{owner}/{repo}/releases/download/latest/manifest.json`, and the configured host is the first-hop host and the only redirect host. `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO` are set together or not at all. fleetd's `update_hosts` has no default, and self-update stays off until it names the release host. Fully built (ADR-0060): the redirect-following fetcher (`ReleaseFetcher`, ADR-0061), the cache, seq gate and poller (`update_feed`), and the relay wiring: `UpdateRelay::from_feed` serves the cache and `main.rs` spawns the poller only when both variables are set. The Deployment in `infra/deployment.yaml` sets both variables, to the Forgejo releases repository. File mode (`FLEET_UPDATE_MANIFEST`) stays as break-glass (ADR-0060, ADR-0061).
+The feed is the signed `manifest.json` and `manifest.json.minisig` of the latest published release of `FLEET_UPDATE_REPO`, which the server fetches itself on a timer. The release source is Forgejo (ADR-0083): the server fetches `https://{FLEET_UPDATE_HOST}/{owner}/{repo}/releases/download/latest/manifest.json`, and the configured host is the first-hop host and the only redirect host. `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO` are set together or not at all. fleetd's `update_hosts` has no default, and self-update stays off until it names the release host. Fully built (ADR-0060): the redirect-following fetcher (`ReleaseFetcher`, ADR-0061), the cache, seq gate and poller (`update_feed`), and the relay wiring: `UpdateRelay::from_feed` serves the cache and `main.rs` spawns the poller only when both variables are set. The Deployment in `infra/deployment.yaml` sets both variables, to the Forgejo releases repository. File mode (`FLEET_UPDATE_MANIFEST`) stays as break-glass (ADR-0060, ADR-0061).
 _Avoid_: update channel, manifest URL
 
 **Update relay**:

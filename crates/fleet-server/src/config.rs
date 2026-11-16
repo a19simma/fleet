@@ -9,6 +9,7 @@ use std::time::Duration;
 use fleet_core::credential::{BotIdentity, BotIdentityError};
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES, UpdateHost};
+use url::Url;
 
 use crate::cred::app_jwt::{AppKey, AppKeyError};
 use crate::cred::app_policy::{AppPolicy, PolicyError as AppPolicyError};
@@ -48,6 +49,26 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 use crate::web::MAX_TRUSTED_HOPS;
+
+mod internal_client;
+mod web_origins;
+
+pub use internal_client::{
+    ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, INTERNAL_AUDIENCE,
+    INTERNAL_CA_FILE_VAR, INTERNAL_CLIENTS_VAR, INTERNAL_ISSUER_VAR, INTERNAL_JWKS_URL_VAR,
+    INTERNAL_TOKEN_FILE_VAR, InternalClientConfig, InternalClientError, MAX_INTERNAL_CLIENTS,
+    MAX_INTERNAL_CLIENTS_VALUE_LEN, MAX_SUBJECT_LABEL_LEN, MAX_URL_LEN,
+};
+
+/// Why start was refused when `FLEET_WEB_RP_ID` is not the host of `FLEET_WEB_ORIGIN` while
+/// `FLEET_WEB_EXTRA_ORIGINS` is set.
+pub const RP_ID_NOT_ORIGIN_HOST: &str =
+    "must equal the host of FLEET_WEB_ORIGIN when FLEET_WEB_EXTRA_ORIGINS is set";
+
+pub use web_origins::{
+    EXTRA_ORIGINS_VAR, ExtraOrigins, ExtraOriginsError, MAX_EXTRA_ORIGIN_LEN,
+    MAX_EXTRA_ORIGINS_VALUE_LEN,
+};
 
 /// Shortest accepted bearer token, in characters.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -483,7 +504,7 @@ impl fmt::Display for UpdateRepoError {
 impl std::error::Error for UpdateRepoError {}
 
 /// The Forgejo releases repository whose latest release carries the update manifest, parsed
-/// from `FLEET_UPDATE_REPO` (ADR-0060, ADR-0082). The fields are private so every value passed
+/// from `FLEET_UPDATE_REPO` (ADR-0060, ADR-0083). The fields are private so every value passed
 /// the grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateRepo {
@@ -609,7 +630,7 @@ fn owner_ok(owner: &str) -> bool {
             .any(|pair| pair.iter().all(|b| separator(*b)))
 }
 
-/// The release feed source of ADR-0082.
+/// The release feed source of ADR-0083.
 ///
 /// It holds the Forgejo host from `FLEET_UPDATE_HOST` and the releases repository from
 /// `FLEET_UPDATE_REPO`. Both are validated, and the pair exists only when both variables are set.
@@ -643,6 +664,14 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Address of the health listener.
     pub health_listen: SocketAddr,
+    /// Address of the internal gRPC listener, from `FLEET_INTERNAL_LISTEN`. Only this listener
+    /// accepts a browser session (ADR-0042). `None` when unset or empty: no internal listener.
+    pub internal_listen: Option<SocketAddr>,
+    /// Who may call the internal listener (`FLEET_INTERNAL_CLIENTS`, `FLEET_INTERNAL_ISSUER`,
+    /// `FLEET_INTERNAL_JWKS_URL`, `FLEET_INTERNAL_CA_FILE`, `FLEET_INTERNAL_TOKEN_FILE`). `Some`
+    /// exactly when [`Self::internal_listen`] is: the listener without a non-empty allowlist and
+    /// an issuer refuses start, and so does any of these settings without the listener.
+    pub internal_client: Option<InternalClientConfig>,
     /// Postgres connection URL.
     pub database_url: Secret,
     /// Box bearer token: `FleetIngest` and `FleetWorker`.
@@ -676,7 +705,14 @@ pub struct Config {
     /// `https://fleet.example.com`). `None` when unset or empty, which turns web login off.
     pub web_origin: Option<String>,
     /// `WebAuthn` relying party id, from `FLEET_WEB_RP_ID`. `None` means the host of the origin.
+    /// With a non-empty [`Self::web_extra_origins`] a set value must equal that host exactly, or
+    /// start is refused with [`RP_ID_NOT_ORIGIN_HOST`].
     pub web_rp_id: Option<String>,
+    /// Further origins a passkey ceremony may come from, from `FLEET_WEB_EXTRA_ORIGINS`: a
+    /// comma-separated list of canonical `https` origins, checked once here by
+    /// [`ExtraOrigins::parse`]. Unset or empty gives an empty list. A value that does not parse,
+    /// or a non-empty list without `FLEET_WEB_ORIGIN`, refuses start without echoing it.
+    pub web_extra_origins: ExtraOrigins,
     /// Bootstrap password for the first admin, from `FLEET_BOOTSTRAP_PASSWORD`. `None` when
     /// unset or empty. The server hashes it at startup and ignores it once a user exists.
     pub bootstrap_password: Option<Secret>,
@@ -801,12 +837,46 @@ impl CredentialsState {
     }
 }
 
-/// Lists the listeners bound to a non-loopback address, as `(variable, address)`.
-pub fn exposed_binds(listen: &SocketAddr, health: &SocketAddr) -> Vec<(&'static str, SocketAddr)> {
-    [("FLEET_LISTEN", *listen), ("FLEET_HEALTH_LISTEN", *health)]
-        .into_iter()
-        .filter(|(_, addr)| !is_loopback(addr))
-        .collect()
+/// A listener bound to a non-loopback address, with the operator warning for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExposedBind {
+    /// The environment variable that set the address.
+    pub var: &'static str,
+    /// The bound address, taken from server config.
+    pub addr: SocketAddr,
+    /// The fixed warning text to log.
+    pub warning: &'static str,
+}
+
+/// Lists the listeners bound to a non-loopback address.
+///
+/// `internal` is the optional `FLEET_INTERNAL_LISTEN` address; `None` means the listener is off.
+pub fn exposed_binds(
+    listen: &SocketAddr,
+    health: &SocketAddr,
+    internal: Option<SocketAddr>,
+) -> Vec<ExposedBind> {
+    [
+        Some(ExposedBind {
+            var: "FLEET_LISTEN",
+            addr: *listen,
+            warning: "FLEET_LISTEN is not a loopback address and the gRPC listener is plaintext h2c; keep it behind a TLS-terminating gateway",
+        }),
+        Some(ExposedBind {
+            var: "FLEET_HEALTH_LISTEN",
+            addr: *health,
+            warning: "FLEET_HEALTH_LISTEN is not a loopback address; the health listener is reachable off the host",
+        }),
+        internal.map(|addr| ExposedBind {
+            var: "FLEET_INTERNAL_LISTEN",
+            addr,
+            warning: "FLEET_INTERNAL_LISTEN is not a loopback address and the internal listener is plaintext h2c that accepts browser sessions; keep it on a private network",
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|bind| !is_loopback(&bind.addr))
+    .collect()
 }
 
 /// Whether `addr` binds only the loopback interface, so nothing off the host can reach it.
@@ -827,6 +897,22 @@ fn address(
             var,
             reason: err.to_string(),
         })
+}
+
+fn optional_address(
+    lookup: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    lookup(var)
+        .filter(|v| !v.is_empty())
+        .map(|raw| {
+            raw.parse()
+                .map_err(|err: std::net::AddrParseError| ConfigError::Invalid {
+                    var,
+                    reason: err.to_string(),
+                })
+        })
+        .transpose()
 }
 
 fn whole(
@@ -1003,6 +1089,31 @@ fn ci_retries(lookup: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigErr
     })
 }
 
+/// Refuses a set `FLEET_WEB_RP_ID` that differs from the host of `FLEET_WEB_ORIGIN` while extra
+/// origins are listed. Browsers fetch the related origins from `https://<rp id>/.well-known/webauthn`,
+/// and the server answers that path only on the primary origin. The comparison is exact against
+/// the host as [`Url`] serializes it, so an upper-case or trailing-dot variant is refused.
+fn rp_id_serves_extra_origins(
+    extras: &ExtraOrigins,
+    origin: Option<&str>,
+    rp_id: Option<&str>,
+) -> Result<(), ConfigError> {
+    let Some(rp_id) = rp_id else {
+        return Ok(());
+    };
+    if extras.is_empty() {
+        return Ok(());
+    }
+    let host = origin.and_then(|o| Url::parse(o).ok()?.host_str().map(str::to_owned));
+    if host.as_deref() == Some(rp_id) {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid {
+        var: "FLEET_WEB_RP_ID",
+        reason: RP_ID_NOT_ORIGIN_HOST.to_owned(),
+    })
+}
+
 fn retention(lookup: &impl Fn(&str) -> Option<String>) -> Result<Policy, ConfigError> {
     let events = whole(
         lookup,
@@ -1045,7 +1156,9 @@ impl Config {
     /// made absolute against the working directory here. `FLEET_UPDATE_REPO` must pass
     /// [`UpdateRepo::parse`] and `FLEET_UPDATE_HOST` must pass [`UpdateHost::parse`]; the two are
     /// set together or not at all, must not be set with `FLEET_UPDATE_MANIFEST`, and
-    /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900.
+    /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900. `FLEET_INTERNAL_LISTEN`
+    /// requires a non-empty `FLEET_INTERNAL_CLIENTS` and an `https` `FLEET_INTERNAL_ISSUER`, and any
+    /// `FLEET_INTERNAL_*` identity setting without the listener refuses start.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|var| std::env::var(var).ok())
     }
@@ -1090,6 +1203,22 @@ impl Config {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let update_source = update_source(&lookup, update_manifest.is_some())?;
+        let web_origin = lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty());
+        let web_extra_origins = ExtraOrigins::parse(
+            &lookup(EXTRA_ORIGINS_VAR).unwrap_or_default(),
+            web_origin.as_deref(),
+        )
+        .map_err(|err| ConfigError::Invalid {
+            var: EXTRA_ORIGINS_VAR,
+            reason: err.to_string(),
+        })?;
+        let web_rp_id = lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty());
+        rp_id_serves_extra_origins(
+            &web_extra_origins,
+            web_origin.as_deref(),
+            web_rp_id.as_deref(),
+        )?;
+        let (internal_listen, internal_client) = internal_client::resolve(&lookup)?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1099,6 +1228,8 @@ impl Config {
         Ok(Self {
             listen: address(&lookup, "FLEET_LISTEN", DEFAULT_LISTEN)?,
             health_listen: address(&lookup, "FLEET_HEALTH_LISTEN", DEFAULT_HEALTH_LISTEN)?,
+            internal_listen,
+            internal_client,
             database_url: Secret::new(database_url),
             token,
             client_token,
@@ -1111,8 +1242,9 @@ impl Config {
             update_manifest,
             update_source,
             update_poll,
-            web_origin: lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty()),
-            web_rp_id: lookup("FLEET_WEB_RP_ID").filter(|v| !v.is_empty()),
+            web_origin,
+            web_extra_origins,
+            web_rp_id,
             bootstrap_password: lookup("FLEET_BOOTSTRAP_PASSWORD")
                 .filter(|v| !v.is_empty())
                 .map(Secret::new),
@@ -1158,6 +1290,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.to_string(), "127.0.0.1:7070");
         assert_eq!(config.health_listen.to_string(), "0.0.0.0:7072");
+        assert_eq!(config.internal_listen, None);
         assert_eq!(config.token.expose(), TOKEN);
         assert_eq!(config.model_allowlist, None);
     }
@@ -1688,15 +1821,31 @@ mod tests {
     fn exposed_binds_names_each_non_loopback_listener() {
         let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let open: SocketAddr = "0.0.0.0:2".parse().unwrap();
-        assert_eq!(exposed_binds(&local, &local), vec![]);
+        let vars =
+            |binds: Vec<ExposedBind>| binds.iter().map(|b| (b.var, b.addr)).collect::<Vec<_>>();
+        assert_eq!(vars(exposed_binds(&local, &local, None)), vec![]);
         assert_eq!(
-            exposed_binds(&local, &open),
+            vars(exposed_binds(&local, &open, None)),
             vec![("FLEET_HEALTH_LISTEN", open)]
         );
         assert_eq!(
-            exposed_binds(&open, &open),
+            vars(exposed_binds(&open, &open, None)),
             vec![("FLEET_LISTEN", open), ("FLEET_HEALTH_LISTEN", open)]
         );
+    }
+
+    #[test]
+    fn exposed_binds_warns_on_an_off_loopback_internal_listener() {
+        let local: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let open: SocketAddr = "0.0.0.0:3".parse().unwrap();
+        let binds = exposed_binds(&local, &local, Some(open));
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].var, "FLEET_INTERNAL_LISTEN");
+        assert_eq!(binds[0].addr, open);
+        assert!(binds[0].warning.contains("FLEET_INTERNAL_LISTEN"));
+        assert!(binds[0].warning.contains("plaintext h2c"));
+        assert_eq!(exposed_binds(&local, &local, Some(local)), vec![]);
+        assert_eq!(exposed_binds(&local, &local, None), vec![]);
     }
 
     #[test]
@@ -1727,6 +1876,40 @@ mod tests {
         .unwrap();
         assert_eq!(config.listen.port(), 9000);
         assert_eq!(config.health_listen.port(), 9001);
+    }
+
+    #[test]
+    fn internal_listen_is_off_when_empty_and_parsed_when_set() {
+        let with = |raw: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("FLEET_DATABASE_URL", "postgres://h/db"),
+                ("FLEET_TOKEN", TOKEN),
+                ("FLEET_INTERNAL_LISTEN", raw),
+                (INTERNAL_CLIENTS_VAR, "system:serviceaccount:ns:sa"),
+                (INTERNAL_ISSUER_VAR, "https://kubernetes.default.svc"),
+            ]))
+        };
+        let off = Config::from_lookup(lookup(&[
+            ("FLEET_DATABASE_URL", "postgres://h/db"),
+            ("FLEET_TOKEN", TOKEN),
+            ("FLEET_INTERNAL_LISTEN", ""),
+        ]))
+        .unwrap();
+        assert_eq!(off.internal_listen, None);
+        assert_eq!(
+            with("0.0.0.0:7071")
+                .unwrap()
+                .internal_listen
+                .map(|a| a.to_string()),
+            Some("0.0.0.0:7071".to_owned())
+        );
+        assert!(matches!(
+            with("not an address"),
+            Err(ConfigError::Invalid {
+                var: "FLEET_INTERNAL_LISTEN",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1828,6 +2011,65 @@ mod tests {
         let mut vars = base();
         vars.extend_from_slice(extra);
         Config::from_lookup(lookup(&vars))
+    }
+
+    const PRIMARY: &str = "https://fleet.example.com";
+    const EXTRA: &str = "https://poc.example.org";
+
+    fn with_rp_id(
+        extras: Option<&'static str>,
+        rp_id: Option<&'static str>,
+    ) -> Result<Config, ConfigError> {
+        let mut vars = vec![("FLEET_WEB_ORIGIN", PRIMARY)];
+        vars.extend(extras.map(|e| ("FLEET_WEB_EXTRA_ORIGINS", e)));
+        vars.extend(rp_id.map(|r| ("FLEET_WEB_RP_ID", r)));
+        with(&vars)
+    }
+
+    fn assert_rp_id_refused(result: Result<Config, ConfigError>) {
+        assert_eq!(
+            result.err(),
+            Some(ConfigError::Invalid {
+                var: "FLEET_WEB_RP_ID",
+                reason: RP_ID_NOT_ORIGIN_HOST.to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn extra_origins_with_rp_id_unset_start() {
+        assert!(with_rp_id(Some(EXTRA), None).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_rp_id_equal_to_the_primary_host_start() {
+        assert!(with_rp_id(Some(EXTRA), Some("fleet.example.com")).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_a_parent_domain_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("example.com")));
+    }
+
+    #[test]
+    fn extra_origins_with_an_unrelated_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("other.example.net")));
+    }
+
+    #[test]
+    fn a_differing_rp_id_without_extra_origins_starts() {
+        assert!(with_rp_id(None, Some("example.com")).is_ok());
+        assert!(with_rp_id(Some(""), Some("example.com")).is_ok());
+    }
+
+    #[test]
+    fn extra_origins_with_an_upper_case_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("FLEET.example.com")));
+    }
+
+    #[test]
+    fn extra_origins_with_a_trailing_dot_rp_id_refuse_start() {
+        assert_rp_id_refused(with_rp_id(Some(EXTRA), Some("fleet.example.com.")));
     }
 
     const BOT_NAME: &str = "fleet-bot[bot]";

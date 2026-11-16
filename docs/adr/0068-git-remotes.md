@@ -2,6 +2,8 @@
 
 Status: Proposed 2026-11-10, built on the integration branch (fleet-forge, hosts, credential delivery, CLI and web). Not done: the live Fleet-server end-to-end run (FGJ-28b) and release. The user decided every point below: any User adds any host, a private-address host needs an admin-approved per-host flag with `approved_ips` pinned at approval, GitHub goes through REST and not `gh`, `fleet-forge` is a new crate, a User-added host is Forgejo only in v1, and migration 0045 is the next free number. Builds on ADR-0033, ADR-0043, ADR-0045 and ADR-0059. Amends ADR-0059 (host source, credentials, Forgejo, runnable) and amends ADR-0045, ADR-0043, ADR-0040, ADR-0033, ADR-0024, ADR-0037, ADR-0038 and ADR-0054.
 
+ADR-0070 moved the web pages from `/hosts` to `/remotes`, with a redirect from `/hosts`.
+
 ADR-0059 lets a User register repositories on hosts the operator lists in `FLEET_REPO_HOSTS`. Only `github.com` is runnable. The motivation is cost: GitHub Actions minutes are paid, and a Forgejo host runs CI for free. This ADR makes Forgejo a second, fully supported forge: verify, clone, push, pull request and CI status. Any User may add a git host. Both forges sit behind one interface with one shared contract test suite, so feature parity is enforced by tests.
 
 Target host for the first slice: the dev Forgejo 17.0.1 on the Gitea 1.22 API, valid public certificate, port 443, root path, resolving to a private address.

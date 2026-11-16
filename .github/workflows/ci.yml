@@ -70,6 +70,25 @@ jobs:
       - run: mise run css
       - run: test -z "$(git status --porcelain)"
 
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - run: npm ci
+      - run: npm run gen:check
+      - run: npm run lint
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium firefox
+      - run: npm run test:e2e
+        env:
+          PW_FIREFOX: '1'
+
   infra:
     runs-on: ubuntu-latest
     steps:

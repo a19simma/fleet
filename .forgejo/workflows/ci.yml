@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  KUSTOMIZE_VERSION: v5.7.1
+
+jobs:
+  infra:
+    runs-on: docker
+    container:
+      image: node:24.22.3-bookworm
+    env:
+      REF: ${{ github.ref }}
+    steps:
+      - name: checkout
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" "$REF"
+          git -C src checkout -q FETCH_HEAD
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: kustomize
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) arch=amd64; sha=ea375e7372f9aa029129d4b2d16c66b7750b7f1213c4f66f910d981c895818d8 ;;
+            aarch64) arch=arm64; sha=4261a040217df3bd6896597c3986d1465925726e4f22a945304b5233a4dcdbda ;;
+            *) echo "unsupported arch" >&2; exit 1 ;;
+          esac
+          tarball="$(mktemp -d)/kustomize.tar.gz"
+          curl -fsSL -o "$tarball" "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_${arch}.tar.gz"
+          echo "${sha}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C /usr/local/bin kustomize
+          kustomize version
+      - run: src/infra/check-kinds.sh
+      - run: src/infra/test-check-kinds.sh
+
+  ui:
+    runs-on: docker
+    container:
+      image: node:24.22.3-bookworm
+    env:
+      REF: ${{ github.ref }}
+    steps:
+      - name: checkout
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" "$REF"
+          git -C src checkout -q FETCH_HEAD
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - run: npm ci
+        working-directory: src/ui
+      - run: npm run check
+        working-directory: src/ui
+      - run: npm test
+        working-directory: src/ui

@@ -169,13 +169,13 @@ async fn gate<'a>(cx: &'a Cx, form: &HashMap<String, String>) -> Result<(Session
 #[page("/box-tokens")]
 async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
-    let tokens = tokens(cx)?;
+    tokens(cx)?;
     let Some(session) = current(cx, auth).await? else {
         return Err(see_other("/login").into());
     };
     let listed: Vec<Listed> = sqlx::query_as(LIST)
         .bind(session.user_id)
-        .fetch_all(&tokens.pool)
+        .fetch_all(auth.pool())
         .await
         .map_err(|_| fail(AuthError::Internal))?;
     let rows: Vec<Row> = listed.into_iter().map(Row::from).collect();
@@ -363,7 +363,8 @@ async fn box_layer_page(cx: &Cx) -> Result<impl View> {
 
 #[page(POST "/box-tokens/layer")]
 async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<impl View> {
-    let (session, tokens) = gate(cx, &form).await?;
+    let (session, _) = gate(cx, &form).await?;
+    let pool = auth(cx)?.pool();
     let Some(name) = named(form.get("box").map(String::as_str)) else {
         return Err(not_found().into());
     };
@@ -373,7 +374,7 @@ async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> R
         .ok_or_else(|| bad_request(ERR_TEXT_MISSING))?
         .replace("\r\n", "\n");
     match layers::set_box(
-        &tokens.pool,
+        pool,
         session.user_id,
         &name,
         mode,
@@ -403,14 +404,14 @@ async fn render_box(
     name: BoxName,
     draft: Option<BoxDraft>,
 ) -> Result<impl View> {
-    let tokens = tokens(cx)?;
-    if !layers::owns_box(&tokens.pool, session.user_id, &name)
+    let pool = auth(cx)?.pool();
+    if !layers::owns_box(pool, session.user_id, &name)
         .await
         .map_err(|err| store_failure(&err))?
     {
         return Err(not_found().into());
     }
-    let latest = layers::latest_box(&tokens.pool, session.user_id, &name)
+    let latest = layers::latest_box(pool, session.user_id, &name)
         .await
         .map_err(|err| store_failure(&err))?;
     let saved = latest

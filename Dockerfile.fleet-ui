@@ -1,0 +1,26 @@
+FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS build
+WORKDIR /src
+COPY ui/package.json ui/package-lock.json ui/.npmrc ./ui/
+WORKDIR /src/ui
+RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci
+COPY ui ./
+RUN npm run build && npm prune --omit=dev
+
+FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:9fc11f6ee65993285c0fe3c4c9bbc4fd275fd4470572f58834ce490df91056e3
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/a19simma/fleet" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="fleet-ui" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+WORKDIR /app
+COPY --from=build /src/ui/node_modules ./node_modules
+COPY --from=build /src/ui/package.json ./package.json
+COPY --from=build /src/ui/build ./build
+ENV NODE_ENV=production \
+    PORT=3000 \
+    HOST=0.0.0.0
+EXPOSE 3000
+USER nonroot
+CMD ["build/index.js"]
