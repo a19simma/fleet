@@ -970,7 +970,7 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
         layers: FleetLayersClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
         inline: FleetProfilesClient::with_interceptor(channel.clone(), token.clone())
-            .max_decoding_message_size(inline_review::MAX_INLINE_REPLY_BYTES),
+            .max_decoding_message_size(fleet_proto::MAX_INLINE_REPLY_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })

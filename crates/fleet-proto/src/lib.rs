@@ -699,7 +699,6 @@ mod cap_tests {
 
     const CLI_ALL: &str = include_str!("../../fleet-cli/src/profile_sync/all.rs");
     const CLI_BATCH: &str = include_str!("../../fleet-cli/src/profile_sync/batch.rs");
-    const CLI_INLINE: &str = include_str!("../../fleet-cli/src/inline_review.rs");
     const SERVER_BATCHES: &str = include_str!("../../fleet-server/src/batches.rs");
 
     fn value(source: &str, name: &str) -> Option<u64> {
@@ -727,14 +726,6 @@ mod cap_tests {
     #[test]
     fn max_layer_reply_bytes_equals_core_text_cap_plus_framing() {
         assert_eq!(MAX_LAYER_REPLY_BYTES, CORE_LAYER_TEXT_BYTES + 1024);
-    }
-
-    #[test]
-    fn max_inline_reply_bytes_equals_cli_cap() {
-        assert_eq!(
-            value(CLI_INLINE, "MAX_INLINE_REPLY_BYTES"),
-            Some(MAX_INLINE_REPLY_BYTES as u64)
-        );
     }
 
     #[test]
