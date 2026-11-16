@@ -1,6 +1,7 @@
-//! `fleet profile push` against a fake `FleetProfiles` server: the request it sends, the secret
-//! check before any call, `--dry-run`, `--as`, `--all` and the mapping of every reply state. The
-//! tests live in their own binary because each one binds a socket.
+//! `fleet profile push` and `pull` against a fake `FleetProfiles` server: the requests they
+//! send, the checks before any call, `--dry-run`, `--as`, `--all`, `name@version`, the mapping of
+//! every reply state and hostile-table rows 13 to 19 for pull, each asserting the store is
+//! unchanged. The tests live in their own binary because each one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
@@ -9,13 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
-use fleet_cli::profile::local::SECRET;
+use fleet_cli::profile::local::{NAME_TAKEN, SECRET};
 use fleet_cli::profile_store::{RefEntry, RefName, Store, resolve_store_root};
+use fleet_cli::profile_sync::pull::{
+    BAD_VERSION, HASH_MISMATCH, MALFORMED, NOT_CANONICAL, NOT_FOUND, PULL_FAILED, PULL_INVALID,
+    PULL_PATH, PULL_PERMISSION_DENIED, PULL_REJECTED, PULL_UNAVAILABLE, REPLY_OVERSIZED,
+    WRONG_PROFILE,
+};
 use fleet_cli::profile_sync::{
     FAILED, MISMATCH, OVERSIZED, PERMISSION_DENIED, REJECTED, UNAUTHENTICATED, UNAVAILABLE,
 };
 use fleet_cli::{Cli, CliError, run};
 use fleet_core::Profile;
+use fleet_core::profile::pull::MAX_PROFILE_JSON_BYTES;
 use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
 use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
 use fleet_proto::v1::{
@@ -40,9 +47,45 @@ enum Reply {
 }
 
 #[derive(Clone)]
+struct Served {
+    name: String,
+    version: u32,
+    hash: String,
+    content: String,
+}
+
+impl Served {
+    fn of(json: &str) -> Self {
+        let hash = Profile::from_stored_json(json.as_bytes())
+            .unwrap()
+            .hash()
+            .to_string();
+        Self::raw(json, &hash)
+    }
+
+    fn raw(content: &str, hash: &str) -> Self {
+        Self {
+            name: "alpha".into(),
+            version: 3,
+            hash: hash.into(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Get {
+    Found(Served),
+    Status(Code),
+    Huge,
+}
+
+#[derive(Clone)]
 struct Fake {
     reply: Reply,
+    get: Get,
     calls: Arc<Mutex<Vec<CreateProfileRequest>>>,
+    gets: Arc<Mutex<Vec<GetProfileRequest>>>,
     other: Arc<Mutex<usize>>,
 }
 
@@ -50,8 +93,17 @@ impl Fake {
     fn new(reply: Reply) -> Self {
         Self {
             reply,
+            get: Get::Status(Code::Unimplemented),
             calls: Arc::default(),
+            gets: Arc::default(),
             other: Arc::default(),
+        }
+    }
+
+    fn serving(get: Get) -> Self {
+        Self {
+            get,
+            ..Self::new(Reply::Status(Code::Unimplemented))
         }
     }
 
@@ -59,8 +111,14 @@ impl Fake {
         self.calls.lock().unwrap().clone()
     }
 
+    fn gets(&self) -> Vec<GetProfileRequest> {
+        self.gets.lock().unwrap().clone()
+    }
+
     fn total(&self) -> usize {
-        self.calls.lock().unwrap().len() + *self.other.lock().unwrap()
+        self.calls.lock().unwrap().len()
+            + self.gets.lock().unwrap().len()
+            + *self.other.lock().unwrap()
     }
 
     fn other<T>(&self) -> Result<Response<T>, Status> {
@@ -109,9 +167,28 @@ impl FleetProfiles for Fake {
 
     async fn get_profile(
         &self,
-        _request: Request<GetProfileRequest>,
+        request: Request<GetProfileRequest>,
     ) -> Result<Response<ProfileVersion>, Status> {
-        self.other()
+        self.gets
+            .lock()
+            .map_err(|_| Status::internal("poisoned"))?
+            .push(request.into_inner());
+        let found = |served: Served| ProfileVersion {
+            name: served.name,
+            version: served.version,
+            hash: served.hash,
+            content_json: served.content,
+            owner: "Ada \u{1b}[31m Lovelace".into(),
+            ..ProfileVersion::default()
+        };
+        match self.get.clone() {
+            Get::Found(served) => Ok(Response::new(found(served))),
+            Get::Status(code) => Err(Status::new(code, "server detail \u{1b}[31m leak")),
+            Get::Huge => Ok(Response::new(found(Served::raw(
+                &"x".repeat(MAX_PROFILE_MESSAGE_BYTES + 1),
+                &"0".repeat(64),
+            )))),
+        }
     }
 
     async fn list_profiles(
@@ -469,4 +546,417 @@ fn push_needs_a_name_or_all_and_not_both() {
     assert!(Cli::try_parse_from(["fleet", "profile", "push", "a", "--all"]).is_err());
     assert!(Cli::try_parse_from(["fleet", "profile", "push", "--all", "--as", "b"]).is_err());
     assert!(Cli::try_parse_from(["fleet", "profile", "push", "--all"]).is_ok());
+}
+
+fn store_state(home: &Home) -> Vec<(String, Vec<u8>)> {
+    let root = home.store_path();
+    let mut state = Vec::new();
+    let refs = root.join("refs.json");
+    if let Ok(bytes) = std::fs::read(&refs) {
+        state.push(("refs.json".to_owned(), bytes));
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("objects")) {
+        for entry in entries {
+            let entry = entry.unwrap();
+            state.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            ));
+        }
+    }
+    state.sort();
+    state
+}
+
+async fn pull_refused(get: Get, args: &[&str]) -> (u8, String) {
+    let home = Home::new();
+    home.put("other", BETA, "local");
+    let before = store_state(&home);
+    let fake = Fake::serving(get);
+    let addr = serve(fake.clone()).await;
+    let mut full = vec!["pull"];
+    full.extend_from_slice(args);
+    let (result, out) = home.cli(addr, &full).await;
+    assert_eq!(out, "");
+    let (code, message) = refusal(result);
+    assert!(!message.contains("leak"), "{message}");
+    assert_eq!(store_state(&home), before, "the store changed on a refusal");
+    (code, message)
+}
+
+async fn pull_json(json: &str) -> (u8, String) {
+    pull_refused(Get::Found(Served::of(json)), &["alpha"]).await
+}
+
+async fn pull_raw(content: &str) -> (u8, String) {
+    pull_refused(
+        Get::Found(Served::raw(content, &"a".repeat(64))),
+        &["alpha"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pull_stores_the_object_under_its_hash_and_the_ref() {
+    let home = Home::new();
+    let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "alpha"]).await;
+    result.unwrap();
+    let hash = Profile::from_stored_json(ALPHA.as_bytes())
+        .unwrap()
+        .hash()
+        .to_string();
+    assert_eq!(
+        out,
+        format!("local: alpha\nname: alpha\nversion: 3\nhash: {hash}\nstored: yes\n")
+    );
+    let gets = fake.gets();
+    assert_eq!(gets.len(), 1);
+    assert_eq!(gets[0].name, "alpha");
+    assert_eq!(gets[0].version, None);
+    let objects: Vec<String> = store_state(&home)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "refs.json")
+        .collect();
+    assert_eq!(objects, [format!("{hash}.json")]);
+    let object = std::fs::read(
+        home.store_path()
+            .join("objects")
+            .join(format!("{hash}.json")),
+    )
+    .unwrap();
+    assert_eq!(object, canonical(ALPHA).into_bytes());
+    let store = Store::open(
+        &resolve_store_root(
+            Some(&home.store_path()),
+            None,
+            None,
+            home.dir.path(),
+            home.dir.path(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let refs = store.read_refs().unwrap();
+    let entry = refs.get(&RefName::new("alpha").unwrap()).unwrap();
+    assert_eq!(entry.hash.to_string(), hash);
+    assert_eq!(entry.provenance, "pull");
+    assert!(
+        entry.origin.starts_with("server=http://127.0.0.1:"),
+        "{}",
+        entry.origin
+    );
+    assert!(
+        entry.origin.ends_with(" name=alpha version=3"),
+        "{}",
+        entry.origin
+    );
+    assert!(!entry.origin.contains('\u{1b}'), "{}", entry.origin);
+}
+
+#[tokio::test]
+async fn pull_at_a_version_asks_for_it_and_as_names_the_ref() {
+    let home = Home::new();
+    let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "alpha@3", "--as", "mine"]).await;
+    result.unwrap();
+    assert_eq!(fake.gets()[0].version, Some(3));
+    assert!(
+        out.starts_with("local: mine\nname: alpha\nversion: 3\n"),
+        "{out}"
+    );
+    let state = store_state(&home);
+    let refs = String::from_utf8(state[state.len() - 1].1.clone()).unwrap();
+    assert!(refs.contains("\"mine\""), "{refs}");
+    assert!(!refs.contains("\"alpha\""), "{refs}");
+}
+
+#[tokio::test]
+async fn pull_dry_run_verifies_and_stores_nothing() {
+    let home = Home::new();
+    let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+    let addr = serve(fake.clone()).await;
+    let (result, out) = home.cli(addr, &["pull", "alpha", "--dry-run"]).await;
+    result.unwrap();
+    let hash = Profile::from_stored_json(ALPHA.as_bytes())
+        .unwrap()
+        .hash()
+        .to_string();
+    assert_eq!(out, format!("would pull alpha@3 as alpha {hash}\n"));
+    assert_eq!(store_state(&home), Vec::new());
+}
+
+#[tokio::test]
+async fn pull_of_the_same_version_again_stores_nothing_new() {
+    let home = Home::new();
+    let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+    let addr = serve(fake.clone()).await;
+    home.cli(addr, &["pull", "alpha"]).await.0.unwrap();
+    let before = store_state(&home);
+    let (result, out) = home.cli(addr, &["pull", "alpha"]).await;
+    result.unwrap();
+    assert!(out.ends_with("stored: no\n"), "{out}");
+    assert_eq!(store_state(&home), before);
+}
+
+#[tokio::test]
+async fn pull_onto_a_taken_name_is_exit_4_and_stores_nothing() {
+    let home = Home::new();
+    home.put("alpha", BETA, "local");
+    let before = store_state(&home);
+    let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+    let addr = serve(fake.clone()).await;
+    let (result, _) = home.cli(addr, &["pull", "alpha"]).await;
+    assert_eq!(refusal(result), (4, NAME_TAKEN.to_owned()));
+    assert_eq!(store_state(&home), before);
+}
+
+#[tokio::test]
+async fn pull_bad_arguments_send_nothing() {
+    let cases = [
+        (vec!["pull", "alpha@0"], BAD_VERSION),
+        (vec!["pull", "alpha@x"], BAD_VERSION),
+        (vec!["pull", "alpha@+3"], BAD_VERSION),
+        (vec!["pull", "alpha@"], BAD_VERSION),
+        (vec!["pull", "alpha@4294967296"], BAD_VERSION),
+    ];
+    for (args, want) in cases {
+        let home = Home::new();
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let addr = serve(fake.clone()).await;
+        let (result, _) = home.cli(addr, &args).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), want, "{args:?}");
+        assert_eq!(fake.total(), 0, "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn pull_as_a_reserved_or_invalid_local_name_sends_nothing() {
+    let cases: [&[&str]; 4] = [
+        &["pull", "alpha", "--as", "Baseline"],
+        &["pull", "baseline"],
+        &["pull", "@3"],
+        &["pull", "alpha", "--as", "a/b"],
+    ];
+    for args in cases {
+        let home = Home::new();
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let addr = serve(fake.clone()).await;
+        let (result, _) = home.cli(addr, args).await;
+        assert!(result.is_err(), "{args:?}");
+        assert_eq!(fake.total(), 0, "{args:?}");
+        assert_eq!(store_state(&home), Vec::new(), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn pull_not_found_is_a_fixed_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::NotFound), &["alpha"]).await,
+        (1, NOT_FOUND.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_permission_denied_is_a_fixed_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::PermissionDenied), &["alpha"]).await,
+        (1, PULL_PERMISSION_DENIED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_unavailable_is_a_fixed_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::Unavailable), &["alpha"]).await,
+        (1, PULL_UNAVAILABLE.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_invalid_argument_is_a_fixed_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::InvalidArgument), &["alpha"]).await,
+        (1, PULL_REJECTED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_unauthenticated_is_a_fixed_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::Unauthenticated), &["alpha"]).await,
+        (1, UNAUTHENTICATED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_any_other_status_is_the_generic_message() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::Internal), &["alpha"]).await,
+        (1, PULL_FAILED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_resource_exhausted_is_exit_5_oversized() {
+    assert_eq!(
+        pull_refused(Get::Status(Code::ResourceExhausted), &["alpha"]).await,
+        (5, REPLY_OVERSIZED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn pull_reply_over_the_message_cap_is_exit_5_oversized() {
+    assert_eq!(
+        pull_refused(Get::Huge, &["alpha"]).await,
+        (5, REPLY_OVERSIZED.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn row_13_a_duplicate_key_at_every_level_is_refused() {
+    let cases = [
+        r#"{"claude_md":"a","claude_md":"b"}"#,
+        r#"{"settings":{"model":"a","model":"b"}}"#,
+        r#"{"settings":{"permissions":{"allow":["Read"],"allow":["Edit"]}}}"#,
+        r#"{"skills":[{"files":[{"path":"SKILL.md","text":"x"}],"name":"s","name":"t"}]}"#,
+    ];
+    for json in cases {
+        assert_eq!(pull_raw(json).await, (5, MALFORMED.to_owned()), "{json}");
+    }
+}
+
+#[tokio::test]
+async fn row_14_an_unknown_field_anywhere_is_refused() {
+    let cases = [
+        r#"{"hooks":{}}"#,
+        r#"{"mcpServers":{}}"#,
+        r#"{"environment":"x"}"#,
+        r#"{"settings":{"hooks":{}}}"#,
+        r#"{"skills":[{"extra":1,"name":"s"}]}"#,
+    ];
+    for json in cases {
+        assert_eq!(pull_raw(json).await, (5, MALFORMED.to_owned()), "{json}");
+    }
+}
+
+#[tokio::test]
+async fn row_15_a_reply_hash_that_differs_is_exit_5() {
+    let mut served = Served::of(ALPHA);
+    served.hash = Profile::from_stored_json(BETA.as_bytes())
+        .unwrap()
+        .hash()
+        .to_string();
+    assert_eq!(
+        pull_refused(Get::Found(served), &["alpha"]).await,
+        (5, HASH_MISMATCH.to_owned())
+    );
+    let mut malformed = Served::of(ALPHA);
+    malformed.hash = "Z".repeat(64);
+    assert_eq!(
+        pull_refused(Get::Found(malformed), &["alpha"]).await,
+        (5, HASH_MISMATCH.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn row_16_non_canonical_bytes_are_exit_5() {
+    let json = r#"{"model":"m","claude_md":"alpha"}"#;
+    let hash = Profile::from_stored_json(json.as_bytes())
+        .unwrap()
+        .hash()
+        .to_string();
+    for content in [json, r#"{ "claude_md": "alpha" }"#] {
+        let mut served = Served::raw(content, &hash);
+        if content.contains(' ') {
+            served.hash = Profile::from_stored_json(ALPHA.as_bytes())
+                .unwrap()
+                .hash()
+                .to_string();
+        }
+        assert_eq!(
+            pull_refused(Get::Found(served), &["alpha"]).await,
+            (5, NOT_CANONICAL.to_owned()),
+            "{content}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_17_a_reply_for_another_version_or_name_is_exit_5() {
+    assert_eq!(
+        pull_refused(Get::Found(Served::of(ALPHA)), &["alpha@2"]).await,
+        (5, WRONG_PROFILE.to_owned())
+    );
+    let mut renamed = Served::of(ALPHA);
+    renamed.name = "beta".into();
+    assert_eq!(
+        pull_refused(Get::Found(renamed), &["alpha"]).await,
+        (5, WRONG_PROFILE.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn row_18_a_profile_one_byte_over_the_cap_is_exit_5() {
+    let filler = MAX_PROFILE_JSON_BYTES + 1 - r#"{"claude_md":""}"#.len();
+    let content = format!(r#"{{"claude_md":"{}"}}"#, "x".repeat(filler));
+    assert_eq!(content.len(), MAX_PROFILE_JSON_BYTES + 1);
+    assert_eq!(pull_raw(&content).await, (5, REPLY_OVERSIZED.to_owned()));
+}
+
+#[tokio::test]
+async fn row_18_control_a_profile_at_the_cap_passes_the_size_check() {
+    let filler = MAX_PROFILE_JSON_BYTES - r#"{"claude_md":""}"#.len();
+    let content = format!(r#"{{"claude_md":"{}"}}"#, "x".repeat(filler));
+    assert_eq!(pull_raw(&content).await, (5, HASH_MISMATCH.to_owned()));
+}
+
+fn context_files(count: usize, bytes: usize) -> String {
+    let files: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"path":"f{i:03}.md","text":"{}"}}"#, "x".repeat(bytes)))
+        .collect();
+    format!(r#"{{"context_files":[{}]}}"#, files.join(","))
+}
+
+#[tokio::test]
+async fn row_19_a_file_count_or_size_over_a_cap_is_refused() {
+    let cases = [
+        context_files(1, 256 * 1024 + 1),
+        context_files(65, 1),
+        context_files(17, 4 * 1024 * 1024 / 17 + 1),
+    ];
+    for json in &cases {
+        assert_eq!(pull_json(json).await, (5, PULL_INVALID.to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn row_19_control_files_at_the_caps_are_stored() {
+    let home = Home::new();
+    let fake = Fake::serving(Get::Found(Served::of(&context_files(64, 1))));
+    let addr = serve(fake.clone()).await;
+    home.cli(addr, &["pull", "alpha"]).await.0.unwrap();
+}
+
+#[tokio::test]
+async fn a_profile_the_validator_refuses_is_exit_5() {
+    assert_eq!(
+        pull_json(r#"{"claude_md":"see github_pat_x"}"#).await,
+        (5, PULL_INVALID.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_path_the_guard_refuses_is_exit_5() {
+    assert_eq!(
+        pull_json(
+            r#"{"context_files":[{"path":"Notes/A.md","text":"x"},{"path":"notes/a.md","text":"y"}]}"#
+        )
+        .await,
+        (5, PULL_PATH.to_owned())
+    );
 }

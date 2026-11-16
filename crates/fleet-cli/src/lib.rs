@@ -385,6 +385,9 @@ pub enum ProfileAction {
     /// Upload a local profile, or every one but baselines, with the canonical JSON stored.
     /// Re-runs the secret check first; a refusal sends nothing.
     Push(profile_sync::PushArgs),
+    /// Download a server profile version, verify its bytes, hash and contents, and store it
+    /// under a local name. Does not apply it; a refusal stores nothing.
+    Pull(profile_sync::PullArgs),
     /// Delete store objects no local profile, active pointer or switch journal refers to.
     Gc {
         /// Store root; beats `FLEET_PROFILE_STORE`.
@@ -1212,6 +1215,22 @@ async fn run_push(
     profile_sync::push(&mut client, &session.scrub, plan, out).await
 }
 
+async fn run_pull(
+    args: &profile_sync::PullArgs,
+    env: &Resolution,
+    local: &profile::local::LocalEnv,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let prepared = profile_sync::pull::prepare(args, local)?;
+    let session = session(env, timeouts).await?;
+    let server = env
+        .as_ref()
+        .map(|r| r.config.server.clone())
+        .unwrap_or_default();
+    profile_sync::pull::pull(session.profiles, &server, prepared, args.dry_run, out).await
+}
+
 async fn run_profile(
     action: ProfileAction,
     env: &Resolution,
@@ -1262,6 +1281,7 @@ async fn run_profile(
             profile::local::gc(store.as_deref(), dry_run, local, out)
         }
         ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
+        ProfileAction::Pull(args) => run_pull(&args, env, local, timeouts, out).await,
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;

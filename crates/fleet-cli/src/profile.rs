@@ -499,7 +499,7 @@ pub mod local {
         }
     }
 
-    fn store_error(e: StoreError) -> CliError {
+    pub(crate) fn store_error(e: StoreError) -> CliError {
         match e {
             StoreError::LockHeld => CliError::Conflict(LOCK_HELD),
             StoreError::Tampered
@@ -531,6 +531,10 @@ pub mod local {
 
     fn ref_name(raw: &str) -> Result<RefName, CliError> {
         RefName::new(raw).map_err(store_error)
+    }
+
+    pub(crate) fn is_reserved(name: &RefName) -> bool {
+        name.as_str().eq_ignore_ascii_case(BASELINE)
     }
 
     pub(crate) fn is_baseline(name: &RefName, entry: &RefEntry) -> bool {

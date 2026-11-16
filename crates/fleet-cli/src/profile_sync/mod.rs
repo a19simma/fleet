@@ -1,4 +1,5 @@
-//! `fleet profile push`: uploads Local refs to the server with `CreateProfile`.
+//! `fleet profile push`: uploads Local refs to the server with `CreateProfile`; `pull` (in
+//! [`pull`]) downloads one.
 //!
 //! Every ref is read hash-verified from the store and passes the capture checks again before
 //! the first call, so a refusal sends nothing. Server failures map to fixed messages that echo
@@ -13,8 +14,11 @@ use fleet_proto::v1::{CreateProfileRequest, ProfileVersion};
 use tonic::{Code, Status};
 
 use crate::profile::ProfilesClient;
+
+pub mod pull;
 use crate::profile::local::{self, INVALID, LocalEnv, UNKNOWN_REF};
 use crate::{CliError, Scrub};
+pub use pull::PullArgs;
 
 /// Exit 1: the server denied the caller this profile or its contents.
 pub const PERMISSION_DENIED: &str =
