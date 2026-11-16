@@ -50,7 +50,15 @@ impl std::error::Error for ConfigError {}
 
 use crate::web::MAX_TRUSTED_HOPS;
 
+mod internal_client;
 mod web_origins;
+
+pub use internal_client::{
+    ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, INTERNAL_AUDIENCE,
+    INTERNAL_CA_FILE_VAR, INTERNAL_CLIENTS_VAR, INTERNAL_ISSUER_VAR, INTERNAL_JWKS_URL_VAR,
+    INTERNAL_TOKEN_FILE_VAR, InternalClientConfig, InternalClientError, MAX_INTERNAL_CLIENTS,
+    MAX_INTERNAL_CLIENTS_VALUE_LEN, MAX_SUBJECT_LABEL_LEN, MAX_URL_LEN,
+};
 
 /// Why start was refused when `FLEET_WEB_RP_ID` is not the host of `FLEET_WEB_ORIGIN` while
 /// `FLEET_WEB_EXTRA_ORIGINS` is set.
@@ -556,6 +564,11 @@ pub struct Config {
     /// Address of the internal gRPC listener, from `FLEET_INTERNAL_LISTEN`. Only this listener
     /// accepts a browser session (ADR-0042). `None` when unset or empty: no internal listener.
     pub internal_listen: Option<SocketAddr>,
+    /// Who may call the internal listener (`FLEET_INTERNAL_CLIENTS`, `FLEET_INTERNAL_ISSUER`,
+    /// `FLEET_INTERNAL_JWKS_URL`, `FLEET_INTERNAL_CA_FILE`, `FLEET_INTERNAL_TOKEN_FILE`). `Some`
+    /// exactly when [`Self::internal_listen`] is: the listener without a non-empty allowlist and
+    /// an issuer refuses start, and so does any of these settings without the listener.
+    pub internal_client: Option<InternalClientConfig>,
     /// Postgres connection URL.
     pub database_url: Secret,
     /// Box bearer token: `FleetIngest` and `FleetWorker`.
@@ -1038,7 +1051,9 @@ impl Config {
     /// [`ConfigError::Invalid`] for that variable. The App key file and the master key file are
     /// made absolute against the working directory here. `FLEET_UPDATE_REPO` must pass
     /// [`UpdateRepo::parse`], must not be set with `FLEET_UPDATE_MANIFEST`, and
-    /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900.
+    /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900. `FLEET_INTERNAL_LISTEN`
+    /// requires a non-empty `FLEET_INTERNAL_CLIENTS` and an `https` `FLEET_INTERNAL_ISSUER`, and any
+    /// `FLEET_INTERNAL_*` identity setting without the listener refuses start.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|var| std::env::var(var).ok())
     }
@@ -1112,6 +1127,7 @@ impl Config {
             web_origin.as_deref(),
             web_rp_id.as_deref(),
         )?;
+        let (internal_listen, internal_client) = internal_client::resolve(&lookup)?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1121,7 +1137,8 @@ impl Config {
         Ok(Self {
             listen: address(&lookup, "FLEET_LISTEN", DEFAULT_LISTEN)?,
             health_listen: address(&lookup, "FLEET_HEALTH_LISTEN", DEFAULT_HEALTH_LISTEN)?,
-            internal_listen: optional_address(&lookup, "FLEET_INTERNAL_LISTEN")?,
+            internal_listen,
+            internal_client,
             database_url: Secret::new(database_url),
             token,
             client_token,
@@ -1663,9 +1680,17 @@ mod tests {
                 ("FLEET_DATABASE_URL", "postgres://h/db"),
                 ("FLEET_TOKEN", TOKEN),
                 ("FLEET_INTERNAL_LISTEN", raw),
+                (INTERNAL_CLIENTS_VAR, "system:serviceaccount:ns:sa"),
+                (INTERNAL_ISSUER_VAR, "https://kubernetes.default.svc"),
             ]))
         };
-        assert_eq!(with("").unwrap().internal_listen, None);
+        let off = Config::from_lookup(lookup(&[
+            ("FLEET_DATABASE_URL", "postgres://h/db"),
+            ("FLEET_TOKEN", TOKEN),
+            ("FLEET_INTERNAL_LISTEN", ""),
+        ]))
+        .unwrap();
+        assert_eq!(off.internal_listen, None);
         assert_eq!(
             with("0.0.0.0:7071")
                 .unwrap()
