@@ -18,6 +18,7 @@ pub(super) enum Nav {
     Jobs,
     Profiles,
     Tokens,
+    BoxTokens,
     Credentials,
     Environments,
     Remotes,
@@ -53,7 +54,13 @@ const SETUP: Group = (
     ],
 );
 
-const ACCESS: Group = ("Access", &[(Nav::Tokens, "/tokens", "Tokens")]);
+const ACCESS: Group = (
+    "Access",
+    &[
+        (Nav::Tokens, "/tokens", "Tokens"),
+        (Nav::BoxTokens, "/box-tokens", "Box tokens"),
+    ],
+);
 
 const GROUPS: [Group; 3] = [RUN, SETUP, ACCESS];
 

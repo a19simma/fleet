@@ -102,6 +102,48 @@ describe('clientIdentityInterceptor', () => {
 		expect(seen.map((h) => h.get(CLIENT_HEADER))).toEqual(['tok-1', 'tok-1', 'tok-2']);
 	});
 
+	it('keeps the cached token when a reread fails and retries after another window', async () => {
+		let clock = 0;
+		let fail = false;
+		const read = vi.fn(() => {
+			if (fail) throw new Error('gone');
+			return 'tok-a';
+		});
+		const seen: Headers[] = [];
+		const client = identityClient([clientIdentityInterceptor(read, () => clock)], seen);
+		await client.getSession({});
+		fail = true;
+		clock += CLIENT_TOKEN_TTL_MS;
+		await client.getSession({});
+		clock += 1;
+		await client.getSession({});
+		expect(read).toHaveBeenCalledTimes(2);
+		clock += CLIENT_TOKEN_TTL_MS - 1;
+		await client.getSession({});
+		expect(read).toHaveBeenCalledTimes(3);
+		expect(seen.map((h) => h.get(CLIENT_HEADER))).toEqual(['tok-a', 'tok-a', 'tok-a', 'tok-a']);
+	});
+
+	it('keeps the cached token when a reread is empty', async () => {
+		let clock = 0;
+		let token = 'tok-a';
+		const seen: Headers[] = [];
+		const client = identityClient(
+			[
+				clientIdentityInterceptor(
+					() => token,
+					() => clock
+				)
+			],
+			seen
+		);
+		await client.getSession({});
+		token = '  ';
+		clock += CLIENT_TOKEN_TTL_MS;
+		await client.getSession({});
+		expect(seen.map((h) => h.get(CLIENT_HEADER))).toEqual(['tok-a', 'tok-a']);
+	});
+
 	it('fails the call when the token cannot be read', async () => {
 		const seen: Headers[] = [];
 		const client = identityClient(

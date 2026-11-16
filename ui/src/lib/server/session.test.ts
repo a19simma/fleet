@@ -75,6 +75,14 @@ describe('grpcSessionClient', () => {
 		expect(await grpcSessionClient(url, identity).probe()).toBe(true);
 	});
 
+	it('probe is not ready when the client token cannot be read', async () => {
+		const url = await serve(() => undefined);
+		const broken = clientIdentityInterceptor(() => {
+			throw new Error('gone');
+		});
+		expect(await grpcSessionClient(url, broken).probe()).toBe(false);
+	});
+
 	it('probe is not ready when nothing listens', async () => {
 		const url = await serve(() => undefined);
 		const s = server;

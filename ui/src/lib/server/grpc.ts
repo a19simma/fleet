@@ -30,18 +30,28 @@ export function readClientTokenFile(path: string): string {
  *
  * `readToken` is called on the first call and again once
  * {@link CLIENT_TOKEN_TTL_MS} has passed on `now`, so a token the kubelet
- * rotated is picked up. A throw or an empty token fails the call before it is
- * sent. The token is never logged.
+ * rotated is picked up. When a reread throws or yields an empty token, the
+ * cached token is sent and the next reread waits another window. With nothing
+ * cached, a throw or an empty token fails the call before it is sent. The
+ * token is never logged.
  */
 export function clientIdentityInterceptor(readToken: () => string, now: () => number = Date.now): Interceptor {
 	let cached: { readonly token: string; readonly at: number } | undefined;
 	const token = (): string => {
 		const t = now();
-		if (cached === undefined || t - cached.at >= CLIENT_TOKEN_TTL_MS) {
-			const fresh = readToken().trim();
-			if (fresh === '') throw new Error('client token is empty');
-			cached = { token: fresh, at: t };
+		if (cached !== undefined && t - cached.at < CLIENT_TOKEN_TTL_MS) return cached.token;
+		let fresh = '';
+		try {
+			fresh = readToken().trim();
+		} catch (err) {
+			if (cached === undefined) throw err;
 		}
+		if (fresh === '') {
+			if (cached === undefined) throw new Error('client token is empty');
+			cached = { token: cached.token, at: t };
+			return cached.token;
+		}
+		cached = { token: fresh, at: t };
 		return cached.token;
 	};
 	return (next) => (req) => {

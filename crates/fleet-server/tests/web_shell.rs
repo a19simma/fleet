@@ -49,7 +49,7 @@ const NAV: [(&str, &str); 12] = [
     ("/credentials", "/credentials"),
     ("/layers/platform", "/layers/platform"),
     ("/tokens", "/tokens"),
-    ("/box-tokens", "/tokens"),
+    ("/box-tokens", "/box-tokens"),
     ("/account", "/account"),
 ];
 
@@ -66,7 +66,7 @@ const GROUPS: [(&str, &[&str]); 3] = [
             "Platform layer",
         ],
     ),
-    ("Access", &["Tokens"]),
+    ("Access", &["Tokens", "Box tokens"]),
 ];
 
 const PUBLIC: [&str; 5] = ["/", "/login", "/setup", "/setup/code", "/enroll/code"];
@@ -768,14 +768,17 @@ async fn sign_out_and_account_live_in_the_footer_only(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn both_token_pages_mark_the_tokens_item(pool: PgPool) {
+async fn each_token_page_marks_its_own_item(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;
     for path in ["/tokens", "/box-tokens"] {
         let page = h.get(path, Some(&cookie)).await;
-        let marked = current(sidebar(&page.body));
-        assert_eq!(marked.len(), 1, "{path}");
-        assert_eq!(attr(marked[0], "href"), Some("/tokens"), "{path}");
+        for part in [sidebar(&page.body), mobile_menu(&page.body)] {
+            assert!(part.contains("href=\"/box-tokens\""), "{path}");
+            let marked = current(part);
+            assert_eq!(marked.len(), 1, "{path}");
+            assert_eq!(attr(marked[0], "href"), Some(path), "{path}");
+        }
     }
     let issued = h
         .post(
@@ -788,7 +791,7 @@ async fn both_token_pages_mark_the_tokens_item(pool: PgPool) {
     assert!(issued.body.contains("Box token issued"));
     let marked = current(sidebar(&issued.body));
     assert_eq!(marked.len(), 1);
-    assert_eq!(attr(marked[0], "href"), Some("/tokens"));
+    assert_eq!(attr(marked[0], "href"), Some("/box-tokens"));
     h.finish().await;
 }
 

@@ -526,7 +526,7 @@ async fn boxes_running_lookup_uses_partial_index(pool: PgPool) {
     assert!(plan.contains("jobs_running_box_idx"), "plan:\n{plan}");
 
     let applied: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 51")
+        sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 56")
             .fetch_one(&pool)
             .await
             .unwrap();

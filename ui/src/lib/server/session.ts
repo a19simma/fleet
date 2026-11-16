@@ -63,7 +63,8 @@ export function grpcSessionClient(baseUrl: URL, identity: Interceptor): SessionC
 				await client.getSession({}, { timeoutMs: PROBE_TIMEOUT_MS });
 				return true;
 			} catch (err) {
-				const code = ConnectError.from(err).code;
+				if (!(err instanceof ConnectError)) return false;
+				const code = err.code;
 				return code !== Code.Unavailable && code !== Code.DeadlineExceeded;
 			}
 		}
