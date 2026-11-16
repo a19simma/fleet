@@ -63,7 +63,9 @@ ELSE 'active' END FROM box_tokens WHERE user_id = $1 ORDER BY id DESC";
 fn notice_text(code: &str) -> Option<&'static str> {
     Some(match code {
         "revoked" => "Token revoked.",
-        "invalid" => "The Box name, label or lifetime was refused.",
+        "invalid_name" => "The Box name was refused. Use box- followed by digits.",
+        "invalid_label" => "The Label was refused. Use at most 64 printable characters.",
+        "invalid_days" => "The lifetime was refused. Days must be 1 to 365.",
         "taken" => "An active token already holds that Box name.",
         "limit" => "Too many active Box tokens. Revoke one first.",
         "not_found" => "No such token.",
@@ -211,10 +213,10 @@ async fn issue(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<imp
     let (session, tokens) = gate(cx, &form).await?;
     let field = |key: &str| form.get(key).map_or("", |value| value.trim());
     let Ok(box_name) = field("box_name").parse::<BoxName>() else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_name").into());
     };
     let Ok(label) = BoxTokenLabel::new(field("label")) else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_label").into());
     };
     let ttl = match field("days") {
         "" => Ok(BoxTokenTtl::default()),
@@ -225,7 +227,7 @@ async fn issue(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<imp
         _ => Err(UserError::InvalidTtl),
     };
     let Ok(ttl) = ttl else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_days").into());
     };
     let made = match tokens
         .users

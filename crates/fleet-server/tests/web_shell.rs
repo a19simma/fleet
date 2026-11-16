@@ -444,6 +444,19 @@ fn shell_buttons_have_a_24px_minimum_target() {
 }
 
 #[sqlx::test]
+async fn the_skip_link_target_takes_focus_on_every_page(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    for (path, body) in h.pages().await {
+        assert!(body.contains("href=\"#app\""), "{path}");
+        let mains = tags(&body, "main");
+        assert_eq!(mains.len(), 1, "{path}");
+        assert_eq!(attr(mains[0], "id"), Some("app"), "{path}");
+        assert_eq!(attr(mains[0], "tabindex"), Some("-1"), "{path}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
 async fn the_top_bar_wraps_so_the_current_item_shows_without_script(pool: PgPool) {
     let h = Harness::start(pool).await;
     let cookie = h.cookie().await;

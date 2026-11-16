@@ -296,21 +296,21 @@ async fn hostile_box_names_and_labels_are_refused_and_nothing_is_made(pool: PgPo
     let long_label = "x".repeat(65);
     let long_name = "n".repeat(300);
     let ok = bx(7);
-    let cases: [(&str, &str); 12] = [
-        ("", "ok"),
-        ("a%20b", "ok"),
-        ("a%2Fb", "ok"),
-        ("a%0Ab", "ok"),
-        ("a%0D%0Ab", "ok"),
-        ("%E2%80%A8", "ok"),
-        ("..", "ok"),
-        ("a%5Cb", "ok"),
-        ("%C3%A9", "ok"),
-        (long_name.as_str(), "ok"),
-        (ok.as_str(), "a%0Ab"),
-        (ok.as_str(), long_label.as_str()),
+    let cases: [(&str, &str, &str); 12] = [
+        ("", "ok", "invalid_name"),
+        ("a%20b", "ok", "invalid_name"),
+        ("a%2Fb", "ok", "invalid_name"),
+        ("a%0Ab", "ok", "invalid_name"),
+        ("a%0D%0Ab", "ok", "invalid_name"),
+        ("%E2%80%A8", "ok", "invalid_name"),
+        ("..", "ok", "invalid_name"),
+        ("a%5Cb", "ok", "invalid_name"),
+        ("%C3%A9", "ok", "invalid_name"),
+        (long_name.as_str(), "ok", "invalid_name"),
+        (ok.as_str(), "a%0Ab", "invalid_label"),
+        (ok.as_str(), long_label.as_str(), "invalid_label"),
     ];
-    for (name, label) in cases {
+    for (name, label, code) in cases {
         let made = h
             .post(
                 &alice,
@@ -321,7 +321,7 @@ async fn hostile_box_names_and_labels_are_refused_and_nothing_is_made(pool: PgPo
         assert_eq!(made.status, 303, "{name} {label}");
         assert_eq!(
             made.location(),
-            "/box-tokens?notice=invalid",
+            format!("/box-tokens?notice={code}"),
             "{name} {label}"
         );
     }
@@ -332,8 +332,73 @@ async fn hostile_box_names_and_labels_are_refused_and_nothing_is_made(pool: PgPo
             &issue_body(&alice, &bx(7), "a%00b"),
         )
         .await;
-    assert_eq!(nul.location(), "/box-tokens?notice=invalid");
+    assert_eq!(nul.location(), "/box-tokens?notice=invalid_label");
     assert_eq!(count(&h, "SELECT count(*) FROM box_tokens").await, 0);
+    h.finish().await;
+}
+
+async fn refused_with(h: &Harness, alice: &Session, body: &str, code: &str, text: &str) {
+    let made = h.post(alice, "/box-tokens/issue", body).await;
+    assert_eq!(made.status, 303, "{body}");
+    assert_eq!(
+        made.location(),
+        format!("/box-tokens?notice={code}"),
+        "{body}"
+    );
+    assert_eq!(count(h, "SELECT count(*) FROM box_tokens").await, 0);
+    let page = h.get(alice, &made.location()).await;
+    assert!(
+        page.body.contains(&format!("<p id=\"notice\" class=\"mb-2 border border-base-300 bg-base-200 p-2 text-xs\">{text}</p>")),
+        "{code}"
+    );
+    assert!(!page.body.contains("Box name, label or lifetime"), "{code}");
+}
+
+#[sqlx::test]
+async fn a_refused_box_name_alone_names_the_box_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let body = format!("{}&days=30", issue_body(&alice, "laptop", "work"));
+    refused_with(
+        &h,
+        &alice,
+        &body,
+        "invalid_name",
+        "The Box name was refused. Use box- followed by digits.",
+    )
+    .await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_refused_label_alone_names_the_label_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let body = format!("{}&days=30", issue_body(&alice, &bx(4), &"x".repeat(65)));
+    refused_with(
+        &h,
+        &alice,
+        &body,
+        "invalid_label",
+        "The Label was refused. Use at most 64 printable characters.",
+    )
+    .await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_refused_lifetime_alone_names_the_days_field(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let body = format!("{}&days=366", issue_body(&alice, &bx(4), "work"));
+    refused_with(
+        &h,
+        &alice,
+        &body,
+        "invalid_days",
+        "The lifetime was refused. Days must be 1 to 365.",
+    )
+    .await;
     h.finish().await;
 }
 
@@ -348,7 +413,7 @@ async fn a_missing_box_name_is_refused(pool: PgPool) {
             &format!("csrf={}&label=x", alice.csrf),
         )
         .await;
-    assert_eq!(made.location(), "/box-tokens?notice=invalid");
+    assert_eq!(made.location(), "/box-tokens?notice=invalid_name");
     assert_eq!(count(&h, "SELECT count(*) FROM box_tokens").await, 0);
     h.finish().await;
 }
@@ -494,7 +559,7 @@ async fn the_lifetime_field_is_range_checked_and_defaults(pool: PgPool) {
     for days in hostile {
         let body = format!("{}&days={days}", issue_body(&alice, &bx(1), ""));
         let made = h.post(&alice, "/box-tokens/issue", &body).await;
-        assert_eq!(made.location(), "/box-tokens?notice=invalid", "{days}");
+        assert_eq!(made.location(), "/box-tokens?notice=invalid_days", "{days}");
     }
     assert_eq!(count(&h, "SELECT count(*) FROM box_tokens").await, 0);
     for (n, days) in [(1, ""), (2, "1"), (3, "365")] {

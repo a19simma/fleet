@@ -103,7 +103,7 @@ pub(super) async fn shell(
                             }
                         </ul>
                     </nav>
-                    <main id="app" class="min-w-0 flex-1 p-3" data-mode=(mode) data-csrf=(csrf)>
+                    <main id="app" tabindex="-1" class="min-w-0 flex-1 p-3" data-mode=(mode) data-csrf=(csrf)>
                         (child)
                     </main>
                 </div>
@@ -125,7 +125,7 @@ pub(super) async fn bare(title: &str, mode: &str, child: Child<'_>) -> Result<im
             </head>
             <body class="bg-base-100 text-base-content">
                 <a class="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-base-300 focus:p-2" href="#app">"Skip to content"</a>
-                <main id="app" class="flex min-h-screen items-center justify-center p-4" data-mode=(mode)>
+                <main id="app" tabindex="-1" class="flex min-h-screen items-center justify-center p-4" data-mode=(mode)>
                     <div class="w-full max-w-sm border border-base-300 bg-base-200 p-4">
                         (child)
                     </div>

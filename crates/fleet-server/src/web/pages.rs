@@ -550,9 +550,10 @@ pub(super) fn query_flag(cx: &Cx, key: &str, value: &str) -> bool {
 ///
 /// The page keeps the status and the response headers, and shows the status reason in
 /// sentence case, the status code and the server's fixed message. The message loses a
-/// leading copy of the reason and is left out when nothing else remains; the stylesheet
-/// capitalises its first letter. A message over
-/// [`MAX_ERROR_TEXT_BYTES`] is dropped. Redirects and non-text responses pass through unchanged.
+/// leading copy of the reason when the end of text, a colon or whitespace follows it, and
+/// is left out when nothing else remains; the stylesheet capitalises its first letter. A
+/// message over [`MAX_ERROR_TEXT_BYTES`] is dropped. Redirects and non-text responses pass
+/// through unchanged.
 struct ErrorPages;
 
 impl Layer for ErrorPages {
@@ -620,13 +621,17 @@ fn sentence(text: &str) -> String {
 }
 
 fn error_detail(reason: &str, message: &str) -> Option<String> {
-    let lower = reason.to_lowercase();
     let trimmed = message.trim();
     let rest = trimmed
-        .get(..lower.len())
-        .filter(|head| head.eq_ignore_ascii_case(&lower))
-        .map_or(trimmed, |_| &trimmed[lower.len()..]);
-    let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+        .get(..reason.len())
+        .filter(|head| head.eq_ignore_ascii_case(reason))
+        .and_then(|_| trimmed.get(reason.len()..))
+        .filter(|tail| {
+            tail.is_empty() || tail.starts_with(':') || tail.starts_with(char::is_whitespace)
+        })
+        .map_or(trimmed, |tail| {
+            tail.strip_prefix(':').unwrap_or(tail).trim()
+        });
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
@@ -758,6 +763,35 @@ impl Default for Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_prefix_is_stripped_before_a_colon() {
+        assert_eq!(
+            error_detail("Bad request", "bad request: X"),
+            Some("X".to_owned())
+        );
+        assert_eq!(error_detail("Bad request", "Bad request"), None);
+        assert_eq!(
+            error_detail("Bad request", "bad request missing csrf"),
+            Some("missing csrf".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_word_that_starts_with_the_reason_is_kept_whole() {
+        assert_eq!(
+            error_detail("Conflict", "conflicting edit, reload the page"),
+            Some("conflicting edit, reload the page".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reason_followed_by_a_full_stop_is_kept_whole() {
+        assert_eq!(
+            error_detail("Not found", "Not found."),
+            Some("Not found.".to_owned())
+        );
+    }
 
     #[test]
     fn hostile_cookie_values_are_refused() {
