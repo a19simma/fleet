@@ -385,9 +385,9 @@ pub enum ProfileAction {
     /// Upload a local profile, or every one but baselines and pulls, with the canonical JSON
     /// stored. Re-runs the secret check first; a refusal of a named profile sends nothing.
     Push(profile_sync::PushArgs),
-    /// Download a server profile version, or the latest of every readable one, verify its
-    /// bytes, hash and contents, and store it under a local name. Does not apply it; a refusal
-    /// stores nothing.
+    /// Download a server profile version, the latest of every readable one, or the version a
+    /// Batch Job pins, verify its bytes, hash and contents, and store it under a local name.
+    /// Does not apply it or any layer; a refusal stores nothing.
     Pull(profile_sync::PullArgs),
     /// Apply a local profile to the target. Refuses on drift unless told to capture or
     /// discard it; a profile from another origin or with allow rules needs `--trust`.
@@ -1255,6 +1255,20 @@ async fn run_pull(
         let session = session(env, timeouts).await?;
         return profile_sync::all::pull_all(session.profiles, &server, &store, args.dry_run, out)
             .await;
+    }
+    if args.from_batch.is_some() {
+        let prepared = profile_sync::batch::prepare(args, local)?;
+        let mut session = session(env, timeouts).await?;
+        return profile_sync::batch::pull(
+            session.profiles,
+            &mut session.batches,
+            &mut session.jobs,
+            &server,
+            prepared,
+            args.dry_run,
+            out,
+        )
+        .await;
     }
     let prepared = profile_sync::pull::prepare(args, local)?;
     let session = session(env, timeouts).await?;

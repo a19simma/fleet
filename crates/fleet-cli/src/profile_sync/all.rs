@@ -119,6 +119,8 @@ pub(crate) async fn pull_all(
             version: None,
             local: &local,
             store,
+            pin: None,
+            provenance: pull::PROVENANCE,
         };
         if let Err(error) = pull::fetch(client.clone(), server_url, &item, dry_run, out).await {
             failures.report(out, local.as_str(), &error)?;

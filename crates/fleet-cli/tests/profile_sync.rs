@@ -1269,3 +1269,597 @@ fn pull_needs_a_name_or_all_and_all_takes_no_as() {
     assert!(parse(&["--all"]));
     assert!(parse(&["alpha"]));
 }
+
+mod from_batch {
+    //! `fleet profile pull --from-batch` against fake `FleetBatches`, `FleetJobs` and
+    //! `FleetProfiles` servers.
+
+    use std::collections::HashMap;
+
+    use fleet_cli::profile_sync::all::PULL_NAME;
+    use fleet_cli::profile_sync::batch::{
+        BATCH_AMBIGUOUS, BATCH_NOT_FOUND, BATCH_TOO_LARGE, JOB_NOT_IN_BATCH, MAX_BATCH_JOBS,
+        NO_PROFILE_PIN, PIN_MISMATCH, PROFILE_NOT_IN_BATCH,
+    };
+    use fleet_proto::v1::fleet_batches_server::{FleetBatches, FleetBatchesServer};
+    use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
+    use fleet_proto::v1::{
+        CancelJobRequest, GetBatchReply, GetBatchRequest, GetJobPinsReply, GetJobPinsRequest,
+        GetJobRequest, Job, LayerPin, ListJobsReply, ListJobsRequest, ProfileRef,
+        ReadTranscriptReply, ReadTranscriptRequest, SubmitBatchReply, SubmitBatchRequest,
+        SubmitJobRequest,
+    };
+
+    use super::*;
+
+    const ESC: &str = "\u{1b}[31m";
+
+    #[derive(Clone, Default)]
+    struct Batches {
+        batch: Option<Vec<String>>,
+        pins: HashMap<String, GetJobPinsReply>,
+        batch_calls: Arc<Mutex<Vec<String>>>,
+        pin_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Batches {
+        fn new(jobs: &[&str]) -> Self {
+            Self {
+                batch: Some(jobs.iter().map(|j| (*j).to_owned()).collect()),
+                ..Self::default()
+            }
+        }
+
+        fn pin(mut self, job: &str, name: &str, version: u32, hash: &str) -> Self {
+            self.pins.insert(
+                job.to_owned(),
+                GetJobPinsReply {
+                    profile: Some(ProfileRef {
+                        name: name.into(),
+                        version,
+                        hash: hash.into(),
+                    }),
+                    ..GetJobPinsReply::default()
+                },
+            );
+            self
+        }
+
+        fn layers(mut self, job: &str, f: impl FnOnce(&mut GetJobPinsReply)) -> Self {
+            f(self.pins.get_mut(job).unwrap());
+            self
+        }
+
+        fn pin_calls(&self) -> Vec<String> {
+            self.pin_calls.lock().unwrap().clone()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl FleetBatches for Batches {
+        async fn submit_batch(
+            &self,
+            _: Request<SubmitBatchRequest>,
+        ) -> Result<Response<SubmitBatchReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_batch(
+            &self,
+            request: Request<GetBatchRequest>,
+        ) -> Result<Response<GetBatchReply>, Status> {
+            let id = request.into_inner().batch_id;
+            self.batch_calls
+                .lock()
+                .map_err(|_| Status::internal("poisoned"))?
+                .push(id.clone());
+            let jobs = self
+                .batch
+                .clone()
+                .ok_or_else(|| Status::not_found("server detail \u{1b}[31m leak"))?;
+            Ok(Response::new(GetBatchReply {
+                batch_id: id,
+                jobs: jobs
+                    .into_iter()
+                    .map(|job_id| Job {
+                        job_id,
+                        ..Job::default()
+                    })
+                    .collect(),
+                ..GetBatchReply::default()
+            }))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl FleetJobs for Batches {
+        async fn submit_job(&self, _: Request<SubmitJobRequest>) -> Result<Response<Job>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_job(&self, _: Request<GetJobRequest>) -> Result<Response<Job>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn list_jobs(
+            &self,
+            _: Request<ListJobsRequest>,
+        ) -> Result<Response<ListJobsReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn cancel_job(&self, _: Request<CancelJobRequest>) -> Result<Response<Job>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_stats(
+            &self,
+            _: Request<fleet_proto::v1::GetStatsRequest>,
+        ) -> Result<Response<fleet_proto::v1::GetStatsReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn read_job_events(
+            &self,
+            _: Request<fleet_proto::v1::ReadJobEventsRequest>,
+        ) -> Result<Response<fleet_proto::v1::ReadJobEventsReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn read_transcript(
+            &self,
+            _: Request<ReadTranscriptRequest>,
+        ) -> Result<Response<ReadTranscriptReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        type StreamShellLogStream = tonic::codegen::BoxStream<fleet_proto::v1::StreamShellLogChunk>;
+
+        async fn stream_shell_log(
+            &self,
+            _: Request<fleet_proto::v1::StreamShellLogRequest>,
+        ) -> Result<Response<Self::StreamShellLogStream>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn get_job_pins(
+            &self,
+            request: Request<GetJobPinsRequest>,
+        ) -> Result<Response<GetJobPinsReply>, Status> {
+            let id = request.into_inner().job_id;
+            self.pin_calls
+                .lock()
+                .map_err(|_| Status::internal("poisoned"))?
+                .push(id.clone());
+            self.pins
+                .get(&id)
+                .cloned()
+                .map(Response::new)
+                .ok_or_else(|| Status::not_found("server detail \u{1b}[31m leak"))
+        }
+
+        async fn get_job_timing(
+            &self,
+            _: Request<fleet_proto::v1::GetJobTimingRequest>,
+        ) -> Result<Response<fleet_proto::v1::GetJobTimingReply>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+    }
+
+    async fn serve_all(fake: Fake, batches: Batches) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FleetProfilesServer::new(fake))
+                .add_service(FleetBatchesServer::new(batches.clone()))
+                .add_service(FleetJobsServer::new(batches))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        addr
+    }
+
+    fn hash_of(json: &str) -> String {
+        Profile::from_stored_json(json.as_bytes())
+            .unwrap()
+            .hash()
+            .to_string()
+    }
+
+    fn entry(home: &Home, name: &str) -> RefEntry {
+        let root = resolve_store_root(
+            Some(&home.store_path()),
+            None,
+            None,
+            home.dir.path(),
+            home.dir.path(),
+        )
+        .unwrap();
+        let refs = Store::open(&root).unwrap().read_refs().unwrap();
+        refs.get(&RefName::new(name).unwrap()).unwrap().clone()
+    }
+
+    async fn refused(batches: Batches, get: Get, args: &[&str]) -> (u8, String, Fake) {
+        let home = Home::new();
+        home.put("other", BETA, "local");
+        let before = store_state(&home);
+        let fake = Fake::serving(get);
+        let addr = serve_all(fake.clone(), batches).await;
+        let mut full = vec!["pull"];
+        full.extend_from_slice(args);
+        let (result, out) = home.cli(addr, &full).await;
+        assert_eq!(out, "");
+        let (code, message) = refusal(result);
+        assert!(!message.contains("leak"), "{message}");
+        assert!(!message.contains('\u{1b}'), "{message}");
+        assert_eq!(store_state(&home), before, "the store changed on a refusal");
+        (code, message, fake)
+    }
+
+    #[tokio::test]
+    async fn job_pulls_the_pinned_name_and_version_and_records_the_batch() {
+        let home = Home::new();
+        let hash = hash_of(ALPHA);
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let batches = Batches::new(&["j1", "j2"]).pin("j1", "alpha", 3, &hash);
+        let addr = serve_all(fake.clone(), batches.clone()).await;
+        let (result, out) = home
+            .cli(addr, &["pull", "--from-batch", "b1", "--job", "j1"])
+            .await;
+        result.unwrap();
+        assert_eq!(batches.batch_calls.lock().unwrap().clone(), ["b1"]);
+        assert_eq!(batches.pin_calls(), ["j1"]);
+        let gets = fake.gets();
+        assert_eq!(gets.len(), 1);
+        assert_eq!(gets[0].name, "alpha");
+        assert_eq!(gets[0].version, Some(3));
+        assert_eq!(
+            out,
+            format!(
+                "job: j1\nplatform: none\nbox layer: none\nbox layer mismatch: no\n\
+                 local: alpha\nname: alpha\nversion: 3\nhash: {hash}\nstored: yes\n"
+            )
+        );
+        let stored = entry(&home, "alpha");
+        assert_eq!(stored.hash.to_string(), hash);
+        assert_eq!(stored.provenance, "batch=b1 job=j1");
+        assert!(
+            stored.origin.ends_with(" name=alpha version=3"),
+            "{}",
+            stored.origin
+        );
+    }
+
+    #[tokio::test]
+    async fn job_with_as_names_the_local_ref() {
+        let home = Home::new();
+        let hash = hash_of(ALPHA);
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let batches = Batches::new(&["j1"]).pin("j1", "alpha", 3, &hash);
+        let addr = serve_all(fake, batches).await;
+        let (result, _) = home
+            .cli(
+                addr,
+                &["pull", "--from-batch", "b1", "--job", "j1", "--as", "mine"],
+            )
+            .await;
+        result.unwrap();
+        assert_eq!(entry(&home, "mine").provenance, "batch=b1 job=j1");
+    }
+
+    #[tokio::test]
+    async fn profile_picks_the_job_that_pins_the_name() {
+        let home = Home::new();
+        let hash = hash_of(ALPHA);
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let batches = Batches::new(&["j1", "j2", "j3"])
+            .pin("j1", "beta", 7, &hash_of(BETA))
+            .pin("j2", "alpha", 3, &hash)
+            .pin("j3", "alpha", 3, &hash);
+        let addr = serve_all(fake.clone(), batches.clone()).await;
+        let (result, out) = home
+            .cli(addr, &["pull", "--from-batch", "b1", "--profile", "alpha"])
+            .await;
+        result.unwrap();
+        assert_eq!(batches.pin_calls(), ["j1", "j2", "j3"]);
+        assert_eq!(fake.gets()[0].version, Some(3));
+        assert_eq!(fake.gets()[0].name, "alpha");
+        assert!(out.starts_with("job: j2\n"), "{out}");
+        assert!(out.contains("\njob: j3\n"), "{out}");
+        assert!(!out.contains("j1"), "{out}");
+        assert_eq!(entry(&home, "alpha").provenance, "batch=b1 job=j2");
+    }
+
+    #[tokio::test]
+    async fn a_reply_hash_other_than_the_pin_is_exit_5_and_stores_nothing() {
+        let batches = Batches::new(&["j1"]).pin("j1", "alpha", 3, &hash_of(BETA));
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (5, PIN_MISMATCH));
+        assert_eq!(fake.gets().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_pin_hash_is_exit_5_before_get_profile() {
+        let batches = Batches::new(&["j1"]).pin("j1", "alpha", 3, "not-a-hash");
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (5, PIN_MISMATCH));
+        assert_eq!(fake.gets().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_foreign_batch_is_a_fixed_message() {
+        let batches = Batches {
+            batch: None,
+            ..Batches::default()
+        };
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (1, BATCH_NOT_FOUND));
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_the_server_hides_from_this_owner_is_a_fixed_message() {
+        let batches = Batches::new(&["j1"]);
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (1, JOB_NOT_IN_BATCH));
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_outside_the_batch_reads_no_pins() {
+        let batches = Batches::new(&["j1"]).pin("j9", "alpha", 3, &hash_of(ALPHA));
+        let probe = batches.clone();
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j9"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (1, JOB_NOT_IN_BATCH));
+        assert_eq!(probe.pin_calls(), Vec::<String>::new());
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_name_no_job_pins_is_a_fixed_message() {
+        let batches = Batches::new(&["j1"]).pin("j1", "beta", 3, &hash_of(BETA));
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--profile", "alpha"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (1, PROFILE_NOT_IN_BATCH));
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_job_without_a_profile_pin_is_a_fixed_message() {
+        let mut batches = Batches::new(&["j1"]);
+        batches.pins.insert("j1".into(), GetJobPinsReply::default());
+        let (code, message, _) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (1, NO_PROFILE_PIN));
+    }
+
+    #[tokio::test]
+    async fn jobs_pinning_two_versions_of_the_name_are_exit_5() {
+        let batches = Batches::new(&["j1", "j2"])
+            .pin("j1", "alpha", 3, &hash_of(ALPHA))
+            .pin("j2", "alpha", 4, &hash_of(BETA));
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--profile", "alpha"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (5, BATCH_AMBIGUOUS));
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_over_the_job_cap_reads_no_pins() {
+        let ids: Vec<String> = (0..=MAX_BATCH_JOBS).map(|i| format!("j{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut batches = Batches::new(&refs);
+        for id in &ids {
+            batches = batches.pin(id, "alpha", 3, &hash_of(ALPHA));
+        }
+        let probe = batches.clone();
+        let (code, message, fake) = refused(
+            batches,
+            Get::Found(Served::of(ALPHA)),
+            &["--from-batch", "b1", "--profile", "alpha"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (5, BATCH_TOO_LARGE));
+        assert_eq!(probe.pin_calls(), Vec::<String>::new());
+        assert_eq!(fake.total(), 0);
+    }
+
+    #[tokio::test]
+    async fn control_a_batch_at_the_job_cap_is_pulled() {
+        let home = Home::new();
+        let ids: Vec<String> = (0..MAX_BATCH_JOBS).map(|i| format!("j{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut batches = Batches::new(&refs);
+        for id in &ids {
+            batches = batches.pin(id, "alpha", 3, &hash_of(ALPHA));
+        }
+        let addr = serve_all(Fake::serving(Get::Found(Served::of(ALPHA))), batches).await;
+        let (result, _) = home
+            .cli(addr, &["pull", "--from-batch", "b1", "--profile", "alpha"])
+            .await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provenance_is_shown_by_profile_local() {
+        let home = Home::new();
+        let hash = hash_of(ALPHA);
+        let batches = Batches::new(&["j1"]).pin("j1", "alpha", 3, &hash);
+        let fake = Fake::serving(Get::Found(Served::of(ALPHA)));
+        let addr = serve_all(fake, batches).await;
+        home.cli(addr, &["pull", "--from-batch", "b1", "--job", "j1"])
+            .await
+            .0
+            .unwrap();
+        let (result, out) = home.cli(addr, &["local"]).await;
+        result.unwrap();
+        let line = out.lines().find(|l| l.contains(" alpha ")).unwrap();
+        assert!(line.ends_with(" batch=b1 job=j1"), "{line}");
+        let (result, out) = home.cli(addr, &["push", "--all", "--dry-run"]).await;
+        result.unwrap();
+        assert_eq!(out, "skipped alpha: pulled\n");
+    }
+
+    #[tokio::test]
+    async fn layer_pins_are_printed_and_nothing_is_written_to_the_target() {
+        let home = Home::new();
+        let target = home.dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("CLAUDE.md"), "mine\n").unwrap();
+        let hash = hash_of(ALPHA);
+        let platform = "a".repeat(64);
+        let boxed = "b".repeat(64);
+        let batches = Batches::new(&["j1"])
+            .pin("j1", "alpha", 3, &hash)
+            .layers("j1", |p| {
+                p.platform = Some(LayerPin {
+                    version: 2,
+                    hash: platform.clone(),
+                });
+                p.box_layer = Some(LayerPin {
+                    version: 5,
+                    hash: boxed.clone(),
+                });
+                p.box_layer_mismatch = true;
+            });
+        let addr = serve_all(Fake::serving(Get::Found(Served::of(ALPHA))), batches).await;
+        let (result, out) = home
+            .cli(addr, &["pull", "--from-batch", "b1", "--job", "j1"])
+            .await;
+        result.unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "job: j1\nplatform: 2 {platform}\nbox layer: 5 {boxed}\nbox layer mismatch: yes\n"
+            )),
+            "{out}"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&target).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(std::fs::read(target.join("CLAUDE.md")).unwrap(), b"mine\n");
+        assert!(!home.store_path().join("targets").exists());
+    }
+
+    #[tokio::test]
+    async fn a_platform_layer_turned_off_prints_off() {
+        let home = Home::new();
+        let batches = Batches::new(&["j1"])
+            .pin("j1", "alpha", 3, &hash_of(ALPHA))
+            .layers("j1", |p| p.platform_off = true);
+        let addr = serve_all(Fake::serving(Get::Found(Served::of(ALPHA))), batches).await;
+        let (result, out) = home
+            .cli(
+                addr,
+                &["pull", "--from-batch", "b1", "--job", "j1", "--dry-run"],
+            )
+            .await;
+        result.unwrap();
+        assert!(out.starts_with("job: j1\nplatform: off\n"), "{out}");
+        assert!(out.contains("would pull alpha@3 as alpha "), "{out}");
+        assert_eq!(store_state(&home), Vec::new());
+    }
+
+    #[test]
+    fn from_batch_needs_exactly_one_of_job_and_profile() {
+        let parse = |rest: &[&str]| {
+            let mut full = vec!["fleet", "profile", "pull"];
+            full.extend_from_slice(rest);
+            Cli::try_parse_from(full)
+        };
+        assert!(parse(&["--from-batch", "b", "--job", "j"]).is_ok());
+        assert!(parse(&["--from-batch", "b", "--profile", "p"]).is_ok());
+        assert!(parse(&["--from-batch", "b"]).is_err());
+        assert!(parse(&["--from-batch", "b", "--job", "j", "--profile", "p"]).is_err());
+        assert!(parse(&["--job", "j"]).is_err());
+        assert!(parse(&["--profile", "p"]).is_err());
+        assert!(parse(&["alpha", "--from-batch", "b", "--job", "j"]).is_err());
+        assert!(parse(&["--all", "--from-batch", "b", "--job", "j"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn hostile_server_strings_are_sanitised() {
+        let home = Home::new();
+        let hash = hash_of(ALPHA);
+        let job = format!("j1{ESC}\r\nplatform: forged");
+        let batches = Batches::new(&[job.as_str()])
+            .pin(&job, "alpha", 3, &hash)
+            .layers(&job, |p| {
+                p.platform = Some(LayerPin {
+                    version: 2,
+                    hash: format!("{ESC}evil\nbox layer: forged"),
+                });
+            });
+        let addr = serve_all(Fake::serving(Get::Found(Served::of(ALPHA))), batches).await;
+        let (result, out) = home
+            .cli(addr, &["pull", "--from-batch", "b1", "--profile", "alpha"])
+            .await;
+        result.unwrap();
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(!out.contains('\r'), "{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("platform:")).count(),
+            1
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("box layer:")).count(),
+            1
+        );
+        let stored = entry(&home, "alpha");
+        assert!(
+            !stored.provenance.contains('\u{1b}'),
+            "{}",
+            stored.provenance
+        );
+        assert!(!stored.provenance.contains('\n'), "{}", stored.provenance);
+        assert!(!stored.origin.contains('\u{1b}'), "{}", stored.origin);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_name_that_is_no_local_ref_name_is_exit_5() {
+        let batches = Batches::new(&["j1"]).pin("j1", "../evil\u{1b}", 3, &hash_of(ALPHA));
+        let (code, message, fake) = refused(
+            batches,
+            Get::Any(ALPHA),
+            &["--from-batch", "b1", "--job", "j1"],
+        )
+        .await;
+        assert_eq!((code, message.as_str()), (5, PULL_NAME));
+        assert_eq!(fake.total(), 0);
+    }
+}

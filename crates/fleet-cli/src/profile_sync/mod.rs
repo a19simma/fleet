@@ -1,5 +1,6 @@
 //! `fleet profile push`: uploads Local refs to the server with `CreateProfile`; `pull` (in
-//! [`pull`]) downloads one; [`all`] runs either over every Profile.
+//! [`pull`]) downloads one, [`batch`] the one a Batch Job pins; [`all`] runs either over every
+//! Profile.
 //!
 //! Every ref is read hash-verified from the store and passes the capture checks again before
 //! the first call, so a refusal of a named ref sends nothing. `--all` reports a refused ref and
@@ -16,6 +17,7 @@ use tonic::{Code, Status};
 use crate::profile::ProfilesClient;
 
 pub mod all;
+pub mod batch;
 pub mod pull;
 use crate::profile::local::{self, INVALID, LocalEnv, UNKNOWN_REF};
 use crate::{CliError, Scrub};
@@ -80,7 +82,8 @@ pub struct Plan {
 
 /// Reads and checks every ref `args` names. Nothing is sent.
 ///
-/// `--all` skips Baselines and refs with pull provenance, whose content is a server version,
+/// `--all` skips Baselines and refs with pull or Batch provenance, whose content is a server
+/// version,
 /// and records a refused ref in the plan instead of failing.
 ///
 /// # Errors
@@ -118,7 +121,9 @@ pub fn prepare(args: &PushArgs, env: &LocalEnv) -> Result<Plan, CliError> {
             for (name, entry) in refs.iter() {
                 if local::is_baseline(name, entry) {
                     skipped.push((name.as_str().to_owned(), "baseline"));
-                } else if entry.provenance == pull::PROVENANCE {
+                } else if entry.provenance == pull::PROVENANCE
+                    || entry.provenance.starts_with(batch::PROVENANCE_PREFIX)
+                {
                     skipped.push((name.as_str().to_owned(), "pulled"));
                 } else if let Err(error) = add(name.as_str(), entry) {
                     refused.push((name.as_str().to_owned(), error));

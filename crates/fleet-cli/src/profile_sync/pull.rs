@@ -66,13 +66,41 @@ pub const PROVENANCE: &str = "pull";
 
 /// Arguments of `fleet profile pull`.
 #[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("batch_pick").multiple(false)))]
 pub struct PullArgs {
     /// Server profile name, with `@<version>` for one version; the latest when absent.
-    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    #[arg(
+        required_unless_present_any = ["all", "from_batch"],
+        conflicts_with_all = ["all", "from_batch"]
+    )]
     pub name: Option<String>,
     /// Pull the latest version of every server profile this token can read.
     #[arg(long)]
     pub all: bool,
+    /// Pull the Profile a Job of this Batch pins; needs `--job` or `--profile`.
+    #[arg(
+        long,
+        value_name = "BATCH_ID",
+        conflicts_with = "all",
+        requires = "batch_pick"
+    )]
+    pub from_batch: Option<String>,
+    /// With `--from-batch`: the Job whose pinned Profile to pull.
+    #[arg(
+        long,
+        value_name = "JOB_ID",
+        group = "batch_pick",
+        requires = "from_batch"
+    )]
+    pub job: Option<String>,
+    /// With `--from-batch`: the pinned Profile name to pull.
+    #[arg(
+        long,
+        value_name = "NAME",
+        group = "batch_pick",
+        requires = "from_batch"
+    )]
+    pub profile: Option<String>,
     /// Local profile name; the server name when absent.
     #[arg(long = "as", value_name = "LOCAL_NAME", conflicts_with = "all")]
     pub as_name: Option<String>,
@@ -232,6 +260,10 @@ pub(crate) struct Item<'a> {
     pub(crate) version: Option<u32>,
     pub(crate) local: &'a RefName,
     pub(crate) store: &'a Store,
+    /// The pin the reply must equal, from a Batch Job; `None` takes any version served.
+    pub(crate) pin: Option<&'a ProfilePin>,
+    /// Provenance recorded on the ref.
+    pub(crate) provenance: &'a str,
 }
 
 /// `fleet profile pull`: pulls the one Profile `prepared` names with [`fetch`].
@@ -247,12 +279,14 @@ pub(crate) async fn pull(
         version: prepared.version,
         local: &prepared.local,
         store: &prepared.store,
+        pin: None,
+        provenance: PROVENANCE,
     };
     fetch(client, server_url, &item, dry_run, out).await
 }
 
-/// Fetches the Profile with `GetProfile`, runs the shared pull with no snapshot allowed,
-/// checks the reply names the requested Profile and version, and stores the object under its
+/// Fetches the Profile with `GetProfile`, runs the shared pull with no snapshot allowed and
+/// the item pin as the expected one, checks the reply names the requested Profile and version, and stores the object under its
 /// Profile hash and the ref under the local name. Prints the result; with `dry_run` stores
 /// nothing.
 pub(crate) async fn fetch(
@@ -271,9 +305,14 @@ pub(crate) async fn fetch(
         code: Mutex::new(None),
         owner: Mutex::new(String::new()),
     };
-    let pulled = core_pull::pull(&source, None, SnapshotPolicy::Refuse)
+    let pulled = core_pull::pull(&source, prepared.pin, SnapshotPolicy::Refuse)
         .await
-        .map_err(|e| pull_refusal(e, source.code()))?;
+        .map_err(|e| match (e, prepared.pin) {
+            (PullError::PinMismatch | PullError::RefHash, Some(_)) => {
+                CliError::Content(super::batch::PIN_MISMATCH)
+            }
+            (e, _) => pull_refusal(e, source.code()),
+        })?;
     if pulled.pin.name != prepared.server
         || prepared.version.is_some_and(|v| v != pulled.pin.version)
     {
@@ -295,7 +334,7 @@ pub(crate) async fn fetch(
     let entry = RefEntry {
         hash: pulled.hash,
         origin: origin(server_url, &source.owner(), &pulled),
-        provenance: PROVENANCE.into(),
+        provenance: prepared.provenance.into(),
     };
     let stored = store(prepared.store, prepared.local.clone(), &pulled, entry)?;
     let _ = writeln!(text, "local: {label}");
