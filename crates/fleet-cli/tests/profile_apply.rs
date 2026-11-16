@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use fleet_cli::CliError;
 use fleet_cli::profile::local::target_id;
 use fleet_cli::profile_apply::{
-    DRIFT, Entry, Fs, JOURNAL_INVALID, RealFs, Recovered, UNOWNED, manifest, recover, switch,
+    DRIFT, DriftMode, Entry, Fs, JOURNAL_INVALID, Layers, RealFs, Recovered, SwitchOptions,
+    UNOWNED, manifest, recover, switch, switch_layered,
 };
 use fleet_cli::profile_store::{RefEntry, RefName, Refs, Store, StoreLock, resolve_store_root};
 use fleet_core::profile::projection::Trust;
@@ -667,5 +668,43 @@ fn an_unowned_skill_dir_is_overwritten_and_the_baseline_restores_it_byte_equal()
     );
     fresh.switch("baseline", Trust::Untrusted)?;
     assert_eq!(tree(&fresh.target.join("skills/beta"))?, mine);
+    Ok(())
+}
+
+#[test]
+fn a_user_apply_with_context_over_the_instruction_cap_succeeds() -> TestResult {
+    let text = "c".repeat(200 * 1024);
+    let big = Profile {
+        context_files: vec![
+            ContextFile {
+                path: "a.md".to_owned(),
+                text: text.clone(),
+            },
+            ContextFile {
+                path: "b.md".to_owned(),
+                text,
+            },
+        ],
+        ..Profile::default()
+    };
+    let fresh = Fresh::new(&[("big", big)])?;
+    let options = SwitchOptions {
+        mode: DriftMode::Refuse,
+        layers: Some(Layers {
+            platform: None,
+            box_layer: None,
+        }),
+    };
+    switch_layered(
+        &RealFs,
+        &fresh.store,
+        &fresh.lock,
+        &fresh.target,
+        &RefName::new("big")?,
+        Trust::Trusted,
+        &options,
+    )?;
+    assert!(fresh.target.join("fleet-ctx/a.md").exists());
+    assert!(!fresh.target.join("AGENTS.md").exists());
     Ok(())
 }

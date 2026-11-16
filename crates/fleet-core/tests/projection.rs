@@ -7,8 +7,8 @@ use fleet_core::catalog::{CatalogItem, CatalogKind, RunnerKind};
 use fleet_core::profile::local_path::{LocalPath, LocalPathRefusal};
 use fleet_core::profile::projection::{
     BLOCK_BEGIN, BLOCK_END, CaptureError, Captured, ClaudeMd, ClaudeMdOwnership, DropReason,
-    Dropped, Newline, Owned, PermissionIntent, Plan, PlanError, PlanInput, Prior, TargetKind,
-    TargetSnapshot, Trust, apply_plan, capture,
+    Dropped, JOB_CTX_DIR, Newline, Owned, PermissionIntent, Plan, PlanError, PlanInput, Prior,
+    TargetKind, TargetSnapshot, Trust, apply_plan, capture,
 };
 use fleet_core::text::is_hostile;
 use fleet_core::tools::ToolSpec;
@@ -523,7 +523,14 @@ fn composed_text_without_profile_text_fills_the_block_and_keeps_user_text() -> T
     let profile = ctx_profile(&["a.md"]);
     let one = plan(&profile, &target, Trust::Untrusted)?;
     let applied = one.apply_to(&target);
-    let composed = compose(None, PlatformLayer::On, "layered text\n", None, &[])?;
+    let composed = compose(
+        None,
+        PlatformLayer::On,
+        "layered text\n",
+        None,
+        JOB_CTX_DIR,
+        &[],
+    )?;
     let two = plan_with(
         &profile,
         &applied,
@@ -732,7 +739,14 @@ fn composed_text_replaces_the_managed_block() -> TestResult {
         context_files: vec![file("a.md", "ctx\n")],
         ..Profile::default()
     };
-    let composed = compose(None, PlatformLayer::On, "layered text\n", None, &[])?;
+    let composed = compose(
+        None,
+        PlatformLayer::On,
+        "layered text\n",
+        None,
+        JOB_CTX_DIR,
+        &[],
+    )?;
     let target = TargetSnapshot::default();
     let plan = plan_with(
         &profile,
@@ -757,7 +771,7 @@ fn composed_text_replaces_the_managed_block() -> TestResult {
 
 #[test]
 fn composed_text_with_a_marker_line_is_refused() -> TestResult {
-    let composed = compose(None, PlatformLayer::On, BLOCK_END, None, &[])?;
+    let composed = compose(None, PlatformLayer::On, BLOCK_END, None, JOB_CTX_DIR, &[])?;
     assert_eq!(
         plan_with(
             &Profile::default(),
@@ -991,7 +1005,7 @@ fn ctx_profile_text(path: &str, text: &str) -> Profile {
 #[test]
 fn an_outside_import_in_composed_text_needs_trust() -> TestResult {
     for text in OUTSIDE_IMPORTS {
-        let composed = compose(None, PlatformLayer::On, text, None, &[])?;
+        let composed = compose(None, PlatformLayer::On, text, None, JOB_CTX_DIR, &[])?;
         assert_eq!(
             import_verdict(&Profile::default(), Some(&composed)),
             Err(PlanError::ImportNeedsTrust),
@@ -999,7 +1013,7 @@ fn an_outside_import_in_composed_text_needs_trust() -> TestResult {
         );
     }
     for text in INSIDE_IMPORTS {
-        let composed = compose(None, PlatformLayer::On, text, None, &[])?;
+        let composed = compose(None, PlatformLayer::On, text, None, JOB_CTX_DIR, &[])?;
         import_verdict(&Profile::default(), Some(&composed))?;
     }
     Ok(())
@@ -1170,18 +1184,24 @@ fn job_composed(profile: &Profile, legacy: &[CatalogItem]) -> Result<Composed, B
         .filter(|i| i.kind() == CatalogKind::Context)
         .map(|i| format!("{}.md", i.name()))
         .collect();
-    let imports: Vec<&str> = profile
+    let context: Vec<(&str, &str)> = profile
         .context_files
         .iter()
-        .map(|c| c.path.as_str())
-        .chain(legacy_ctx.iter().map(String::as_str))
+        .map(|c| (c.path.as_str(), c.text.as_str()))
+        .chain(
+            legacy_ctx
+                .iter()
+                .zip(legacy.iter().filter(|i| i.kind() == CatalogKind::Context))
+                .map(|(path, item)| (path.as_str(), item.body())),
+        )
         .collect();
     Ok(compose(
         None,
         PlatformLayer::On,
         profile.claude_md.as_deref().unwrap_or(""),
         None,
-        &imports,
+        JOB_CTX_DIR,
+        &context,
     )?)
 }
 
@@ -1386,25 +1406,6 @@ fn user_target_refuses_legacy_snapshot_items() -> TestResult {
         legacy: &legacy,
     });
     assert_eq!(got, Err(PlanError::KindMismatch));
-    Ok(())
-}
-
-#[test]
-fn job_bundle_refuses_composed_text_without_the_context_imports() -> TestResult {
-    let profile = golden_v1_full();
-    let missing = compose(None, PlatformLayer::On, "be brief", None, &["a/x.md"])?;
-    assert_eq!(
-        job(&profile, RunnerKind::Claude, Some(&missing), &[]),
-        Err(PlanError::ComposedImports)
-    );
-    let glued = Composed {
-        claude_md: "be brief@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n".to_owned(),
-        agents_md: String::new(),
-    };
-    assert_eq!(
-        job(&profile, RunnerKind::Claude, Some(&glued), &[]),
-        Err(PlanError::ComposedImports)
-    );
     Ok(())
 }
 
@@ -1881,4 +1882,24 @@ fn claude_md_render_puts_the_opening_marker_on_its_own_line() {
         newline: Newline::Lf,
     };
     assert_eq!(doc.render(), format!("u\n{BLOCK_BEGIN}\nx\n{BLOCK_END}\n"));
+}
+
+#[test]
+fn agents_md_over_the_instruction_cap_is_refused_only_where_written() -> Result<(), PlanError> {
+    let at_cap = Composed {
+        claude_md: "P\n".to_owned(),
+        agents_md: "a".repeat(fleet_core::layer::MAX_INSTRUCTION_BYTES),
+    };
+    let over = Composed {
+        agents_md: "a".repeat(fleet_core::layer::MAX_INSTRUCTION_BYTES + 1),
+        ..at_cap.clone()
+    };
+    let profile = Profile::default();
+    job(&profile, RunnerKind::Codex, Some(&at_cap), &[])?;
+    job(&profile, RunnerKind::Claude, Some(&over), &[])?;
+    assert_eq!(
+        job(&profile, RunnerKind::Codex, Some(&over), &[]),
+        Err(PlanError::ComposedTooLarge)
+    );
+    Ok(())
 }

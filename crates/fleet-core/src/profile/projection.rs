@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::catalog::{CatalogItem, CatalogKind, RunnerKind};
-use crate::layer::Composed;
+use crate::layer::{Composed, MAX_INSTRUCTION_BYTES};
 use crate::profile::local_path::{LocalPath, LocalPathRefusal, SkillName, check_collisions};
 use crate::profile::{Attribution, ContextFile, Profile, Settings, Skill, Subagent, SubagentError};
 use crate::redact::Redactor;
@@ -36,8 +36,6 @@ pub const BLOCK_BEGIN: &str = "<!-- fleet-profile:begin -->";
 pub const BLOCK_END: &str = "<!-- fleet-profile:end -->";
 
 const AGENT_SUFFIX: &str = ".md";
-const CTX_IMPORT: &str = "@fleet-ctx/";
-const JOB_CTX_IMPORT: &str = "@.claude/ctx/";
 const SKILL_FILE: &str = "SKILL.md";
 
 /// The Target an apply plan is built for (ADR-0079).
@@ -198,8 +196,9 @@ pub enum PlanError {
     /// The input does not fit the Target kind: legacy items for [`TargetKind::User`], or no
     /// Composed text or a non-empty manifest for [`TargetKind::JobBundle`].
     KindMismatch,
-    /// The Composed text of a Job bundle does not end in one import line per context file.
-    ComposedImports,
+    /// The Composed `agents_md` text exceeds [`MAX_INSTRUCTION_BYTES`] for a layout that writes
+    /// `AGENTS.md`.
+    ComposedTooLarge,
 }
 
 impl fmt::Display for PlanError {
@@ -213,8 +212,8 @@ impl fmt::Display for PlanError {
             }
             Self::SettingsShape => f.write_str("apply refused: settings.json has the wrong shape"),
             Self::KindMismatch => f.write_str("apply refused: the input does not fit the target"),
-            Self::ComposedImports => {
-                f.write_str("apply refused: the composed text lacks the context imports")
+            Self::ComposedTooLarge => {
+                f.write_str("apply refused: AGENTS.md exceeds the instruction size cap")
             }
         }
     }
@@ -654,8 +653,8 @@ pub fn capture(kind: TargetKind, snapshot: &TargetSnapshot) -> Result<Captured, 
 ///
 /// Returns [`PlanError`] for a refused path, a marker line in Profile or Composed text, a
 /// malformed managed block in the Target, an outside import without trust, a
-/// `settings.json` of the wrong shape, input that does not fit the kind, or Composed text
-/// without its import lines.
+/// `settings.json` of the wrong shape, input that does not fit the kind, or an `AGENTS.md`
+/// over [`MAX_INSTRUCTION_BYTES`].
 pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
     let layout = Layout::of(input)?;
     let profile = input.profile;
@@ -686,7 +685,12 @@ pub fn apply_plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
             layout.agents_md,
             &mut owned,
         )?),
-        None => writes.extend(plan_claude_md(input, claude_md, &mut owned)?),
+        None => writes.extend(plan_claude_md(
+            input,
+            claude_md,
+            layout.ctx_dir,
+            &mut owned,
+        )?),
     }
     unit_writes(input, layout.ctx_dir, &mut owned, &mut writes);
     let mut removes: Vec<String> = input
@@ -787,6 +791,13 @@ fn unit_writes(
     }
 }
 
+/// The `CLAUDE.md` line that imports the context file at `path` under `ctx_dir`.
+///
+/// The User Target imports from [`CTX_DIR`] and a Job bundle from [`JOB_CTX_DIR`].
+pub fn import_line(ctx_dir: &str, path: &str) -> String {
+    format!("@{ctx_dir}/{path}\n")
+}
+
 struct Layout<'a> {
     ctx_dir: &'static str,
     agents_md: bool,
@@ -837,27 +848,10 @@ fn job_instructions(
     agents_md: bool,
     owned: &mut Owned,
 ) -> Result<Vec<UnitWrite>, PlanError> {
-    let legacy_ctx =
-        legacy_of(input.legacy, CatalogKind::Context).map(|i| format!("{}.md", i.name()));
-    let mut imports = String::new();
-    for path in input
-        .profile
-        .context_files
-        .iter()
-        .map(|c| c.path.clone())
-        .chain(legacy_ctx)
-    {
-        imports.push_str(JOB_CTX_IMPORT);
-        imports.push_str(&path);
-        imports.push('\n');
+    if agents_md && composed.agents_md.len() > MAX_INSTRUCTION_BYTES {
+        return Err(PlanError::ComposedTooLarge);
     }
     let text = composed.claude_md.as_str();
-    let head = text
-        .strip_suffix(imports.as_str())
-        .ok_or(PlanError::ComposedImports)?;
-    if !imports.is_empty() && !head.is_empty() && !head.ends_with('\n') {
-        return Err(PlanError::ComposedImports);
-    }
     owned.claude_md = Some(ClaudeMdOwnership::Whole);
     let mut writes = vec![claude_write(
         text.to_owned(),
@@ -1097,14 +1091,15 @@ fn within(path: &str, unit: &str) -> bool {
 fn plan_claude_md(
     input: &PlanInput<'_>,
     claude_md: Option<&str>,
+    ctx_dir: &str,
     owned: &mut Owned,
 ) -> Result<Option<UnitWrite>, PlanError> {
-    let mut imports = String::new();
-    for context in &input.profile.context_files {
-        imports.push_str(CTX_IMPORT);
-        imports.push_str(&context.path);
-        imports.push('\n');
-    }
+    let imports: String = input
+        .profile
+        .context_files
+        .iter()
+        .map(|context| import_line(ctx_dir, &context.path))
+        .collect();
     let block = input
         .composed
         .map(|c| c.claude_md.clone())

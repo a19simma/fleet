@@ -16,7 +16,7 @@ use fleet_core::layer::{
 };
 use fleet_core::profile::PlatformLayer;
 use fleet_core::profile::projection::{
-    Owned, PlanInput, TargetKind, TargetSnapshot, Trust, apply_plan,
+    JOB_CTX_DIR, Owned, PlanInput, TargetKind, TargetSnapshot, Trust, apply_plan,
 };
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::GetJobLayersReply;
@@ -199,6 +199,7 @@ pub fn layered_default(
         PlatformLayer::On,
         &default_md,
         layers.box_layer(),
+        JOB_CTX_DIR,
         &[],
     )
     .map_err(|_| LayerRefusal::Compose)?;

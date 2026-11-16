@@ -1,5 +1,6 @@
 //! Instruction layer types, their text hash, and `compose` order and caps (ADR-0080).
 
+use fleet_core::profile::projection::JOB_CTX_DIR;
 use fleet_core::{
     BoxLayer, BoxLayerMode, Composed, LayerError, MAX_INSTRUCTION_BYTES, MAX_LAYER_TEXT_BYTES,
     PlatformLayer, PlatformLayerText, compose,
@@ -60,7 +61,7 @@ fn box_mode_does_not_change_hash() -> Result<(), LayerError> {
 
 #[test]
 fn compose_with_no_layers_is_the_profile_text() -> Result<(), LayerError> {
-    let composed = compose(None, PlatformLayer::On, "P", None, &[])?;
+    let composed = compose(None, PlatformLayer::On, "P", None, JOB_CTX_DIR, &[])?;
     assert_eq!(text_of(&composed), "P");
     Ok(())
 }
@@ -68,7 +69,7 @@ fn compose_with_no_layers_is_the_profile_text() -> Result<(), LayerError> {
 #[test]
 fn compose_platform_only_puts_platform_first() -> Result<(), LayerError> {
     let base = platform("A")?;
-    let composed = compose(Some(&base), PlatformLayer::On, "P", None, &[])?;
+    let composed = compose(Some(&base), PlatformLayer::On, "P", None, JOB_CTX_DIR, &[])?;
     assert_eq!(text_of(&composed), "A\nP");
     Ok(())
 }
@@ -76,7 +77,7 @@ fn compose_platform_only_puts_platform_first() -> Result<(), LayerError> {
 #[test]
 fn compose_platform_off_drops_platform() -> Result<(), LayerError> {
     let base = platform("A")?;
-    let composed = compose(Some(&base), PlatformLayer::Off, "P", None, &[])?;
+    let composed = compose(Some(&base), PlatformLayer::Off, "P", None, JOB_CTX_DIR, &[])?;
     assert_eq!(text_of(&composed), "P");
     Ok(())
 }
@@ -85,7 +86,14 @@ fn compose_platform_off_drops_platform() -> Result<(), LayerError> {
 fn compose_append_orders_platform_profile_box() -> Result<(), LayerError> {
     let base = platform("A\n")?;
     let layer = boxed(BoxLayerMode::Append, "B")?;
-    let composed = compose(Some(&base), PlatformLayer::On, "P", Some(&layer), &[])?;
+    let composed = compose(
+        Some(&base),
+        PlatformLayer::On,
+        "P",
+        Some(&layer),
+        JOB_CTX_DIR,
+        &[],
+    )?;
     assert_eq!(text_of(&composed), "A\nP\nB");
     Ok(())
 }
@@ -94,7 +102,14 @@ fn compose_append_orders_platform_profile_box() -> Result<(), LayerError> {
 fn compose_replace_swaps_only_the_profile_text() -> Result<(), LayerError> {
     let base = platform("A")?;
     let layer = boxed(BoxLayerMode::Replace, "B")?;
-    let composed = compose(Some(&base), PlatformLayer::On, "P", Some(&layer), &[])?;
+    let composed = compose(
+        Some(&base),
+        PlatformLayer::On,
+        "P",
+        Some(&layer),
+        JOB_CTX_DIR,
+        &[],
+    )?;
     assert_eq!(text_of(&composed), "A\nB");
     Ok(())
 }
@@ -108,12 +123,14 @@ fn compose_keeps_ctx_imports_last() -> Result<(), LayerError> {
         PlatformLayer::On,
         "P",
         Some(&layer),
-        &["a/x.md", "y.md"],
+        JOB_CTX_DIR,
+        &[("a/x.md", "X\n"), ("y.md", "Y")],
     )?;
     assert_eq!(
-        text_of(&composed),
+        composed.claude_md,
         "A\nP\nB\n@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n"
     );
+    assert_eq!(composed.agents_md, "A\nP\nB\nX\nY");
     Ok(())
 }
 
@@ -156,12 +173,51 @@ fn layer_text_cap_is_counted_in_bytes() {
 fn composed_cap_refuses_one_byte_over() -> Result<(), LayerError> {
     let base = platform("a")?;
     let fits_md = "x".repeat(MAX_INSTRUCTION_BYTES - 2);
-    let fits = compose(Some(&base), PlatformLayer::On, &fits_md, None, &[])?;
+    let fits = compose(
+        Some(&base),
+        PlatformLayer::On,
+        &fits_md,
+        None,
+        JOB_CTX_DIR,
+        &[],
+    )?;
     assert_eq!(fits.claude_md.len(), MAX_INSTRUCTION_BYTES);
     let over_md = "x".repeat(MAX_INSTRUCTION_BYTES - 1);
     assert_eq!(
-        compose(Some(&base), PlatformLayer::On, &over_md, None, &[]),
+        compose(
+            Some(&base),
+            PlatformLayer::On,
+            &over_md,
+            None,
+            JOB_CTX_DIR,
+            &[]
+        ),
         Err(LayerError::ComposedTooLarge)
     );
     Ok(())
+}
+
+#[test]
+fn agents_md_inlines_the_context_and_has_no_import_line() -> Result<(), LayerError> {
+    let context = "context bytes \u{e9}\n";
+    let composed = compose(
+        None,
+        PlatformLayer::On,
+        "P",
+        None,
+        JOB_CTX_DIR,
+        &[("a/x.md", context)],
+    )?;
+    assert!(!composed.agents_md.lines().any(|l| l.starts_with('@')));
+    assert!(composed.agents_md.contains(context));
+    assert!(composed.claude_md.contains("@.claude/ctx/a/x.md\n"));
+    Ok(())
+}
+
+#[test]
+fn layer_too_large_names_the_layer_size_cap() {
+    assert_eq!(
+        LayerError::LayerTooLarge.to_string(),
+        "layer text exceeds the layer size cap"
+    );
 }

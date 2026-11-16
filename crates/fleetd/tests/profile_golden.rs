@@ -763,7 +763,7 @@ fn golden_layers_v1_full_claude_platform_and_append_box() -> Result<(), Box<dyn 
 fn golden_layers_v1_full_codex_agents_md() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         layered_sha(&v1_full(), &layered(CoreMode::Append, RunnerKind::Codex)?)?,
-        "9d4b32ef52d79934375f0e615397b84db0b36382b25f9801d8cdbc08616616a9"
+        "4dea663ce712b0c9e68f815b68a46b8167641940767d20a7054d57dd535eff27"
     );
     Ok(())
 }
@@ -776,7 +776,7 @@ fn golden_layers_v1_full_platform_off_kimi_replace() -> Result<(), Box<dyn std::
     };
     assert_eq!(
         layered_sha(&profile, &layered(CoreMode::Replace, RunnerKind::Kimi)?)?,
-        "c3778b6d10db7d59d31122e3cbb4d526c8ed41cb7043066611d02986a5b1b498"
+        "da25f259ca0c520930a8ef0492e7164117e8566c293c9e917989e3d3c1750d09"
     );
     Ok(())
 }
@@ -817,4 +817,44 @@ fn golden_layers_refusal_reasons() {
     for (refusal, reason) in rows {
         assert_eq!(LoadError::Layers(refusal).reason(), reason);
     }
+}
+
+fn big_context() -> Profile {
+    let text = "c".repeat(200 * 1024);
+    Profile {
+        context_files: vec![file("a.md", &text), file("b.md", &text)],
+        ..Profile::default()
+    }
+}
+
+#[test]
+fn claude_job_with_context_over_the_instruction_cap_applies()
+-> Result<(), Box<dyn std::error::Error>> {
+    apply_layered(
+        &big_context(),
+        &[],
+        &Bundle::default(),
+        &ceilings(),
+        JOB_PROMPT,
+        &layered(CoreMode::Append, RunnerKind::Claude)?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn codex_job_with_context_over_the_instruction_cap_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let result = apply_layered(
+        &big_context(),
+        &[],
+        &Bundle::default(),
+        &ceilings(),
+        JOB_PROMPT,
+        &layered(CoreMode::Append, RunnerKind::Codex)?,
+    );
+    assert!(matches!(
+        result,
+        Err(ApplyError::Bundle(BundleError::TooLarge))
+    ));
+    Ok(())
 }

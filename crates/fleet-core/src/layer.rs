@@ -1,14 +1,15 @@
 //! Instruction layers and their composition (ADR-0080).
 //!
 //! A layer acts on the instruction files only: `CLAUDE.md`, and `AGENTS.md` for other runners.
-//! The composed text is the Platform layer, then the Profile text, then the Box layer, then one
-//! `@.claude/ctx/<path>` import line per context file.
+//! The composed text is the Platform layer, then the Profile text, then the Box layer. `CLAUDE.md`
+//! then gets one import line per context file; `AGENTS.md` gets each context text inlined.
 
 use std::fmt;
 
 use sha2::{Digest, Sha256};
 
 use crate::profile::PlatformLayer;
+use crate::profile::projection::import_line;
 use crate::validate::MAX_FILE_BYTES;
 
 /// The byte cap on one Platform or Box layer text.
@@ -16,8 +17,6 @@ pub const MAX_LAYER_TEXT_BYTES: usize = 65_536;
 
 /// The byte cap on the composed instructions, equal to [`MAX_FILE_BYTES`].
 pub const MAX_INSTRUCTION_BYTES: usize = MAX_FILE_BYTES;
-
-const CTX_IMPORT_PREFIX: &str = "@.claude/ctx/";
 
 /// Failure from building a layer or composing instructions. Messages never echo input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +30,7 @@ pub enum LayerError {
 impl fmt::Display for LayerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::LayerTooLarge => "layer text exceeds the instruction size cap",
+            Self::LayerTooLarge => "layer text exceeds the layer size cap",
             Self::ComposedTooLarge => "composed instructions exceed the instruction size cap",
         })
     }
@@ -39,7 +38,8 @@ impl fmt::Display for LayerError {
 
 impl std::error::Error for LayerError {}
 
-/// The sha256 of one layer version's UTF-8 text; displays as 64 lowercase hex characters.
+/// The sha256 of one layer version's UTF-8 text bytes alone, with no domain prefix and no
+/// trailing NUL; displays as 64 lowercase hex characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LayerHash([u8; 32]);
 
@@ -159,7 +159,8 @@ impl BoxLayer {
 pub struct Composed {
     /// The `CLAUDE.md` text.
     pub claude_md: String,
-    /// The `AGENTS.md` text for runners other than claude, the same bytes as `claude_md`.
+    /// The `AGENTS.md` text for runners other than claude: the layers, then each context text
+    /// inlined, with no import line.
     pub agents_md: String,
 }
 
@@ -173,23 +174,27 @@ fn push_segment(out: &mut String, segment: &str) {
     out.push_str(segment);
 }
 
-/// Composes the instruction text in the order Platform, Profile, Box, then import lines.
+/// Composes the instruction text in the order Platform, Profile, Box, then the context.
 ///
 /// `platform` is skipped when `platform_toggle` is [`PlatformLayer::Off`]. A Box layer in
-/// [`BoxLayerMode::Replace`] takes the place of `profile_md` only. Each entry of `ctx_imports`
-/// is a context file path and becomes one `@.claude/ctx/<path>` line after every layer. A
-/// newline separates segments that do not end in one; a text with no imports keeps its last
-/// byte as given.
+/// [`BoxLayerMode::Replace`] takes the place of `profile_md` only. Each `context` entry is a
+/// context file path and its text. `claude_md` gets one [`import_line`] under `ctx_dir` per
+/// entry after every layer; `agents_md` gets each text inlined at the same place and holds no
+/// import line. A newline separates segments that do not end in one; a text with no context
+/// keeps its last byte as given.
 ///
 /// # Errors
 ///
-/// Returns [`LayerError::ComposedTooLarge`] when the result exceeds [`MAX_INSTRUCTION_BYTES`].
+/// Returns [`LayerError::ComposedTooLarge`] when `claude_md` exceeds [`MAX_INSTRUCTION_BYTES`].
+/// `agents_md` is not capped here; the apply plan caps it only for a layout that writes
+/// `AGENTS.md`.
 pub fn compose(
     platform: Option<&PlatformLayerText>,
     platform_toggle: PlatformLayer,
     profile_md: &str,
     box_layer: Option<&BoxLayer>,
-    ctx_imports: &[&str],
+    ctx_dir: &str,
+    context: &[(&str, &str)],
 ) -> Result<Composed, LayerError> {
     let mut out = String::new();
     if platform_toggle.is_on()
@@ -204,19 +209,21 @@ pub fn compose(
     if let Some(layer) = box_layer {
         push_segment(&mut out, layer.text());
     }
-    if !ctx_imports.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+    let mut agents_md = out.clone();
+    for (_, text) in context {
+        push_segment(&mut agents_md, text);
+    }
+    if !context.is_empty() && !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    for path in ctx_imports {
-        out.push_str(CTX_IMPORT_PREFIX);
-        out.push_str(path);
-        out.push('\n');
+    for (path, _) in context {
+        out.push_str(&import_line(ctx_dir, path));
     }
     if out.len() > MAX_INSTRUCTION_BYTES {
         return Err(LayerError::ComposedTooLarge);
     }
     Ok(Composed {
-        agents_md: out.clone(),
+        agents_md,
         claude_md: out,
     })
 }

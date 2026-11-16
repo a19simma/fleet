@@ -28,8 +28,8 @@ use fleet_core::profile::projection::{
     TargetKind, TargetSnapshot, Trust,
 };
 use fleet_core::{
-    BoxLayer, Composed, MAX_FILE_BYTES, MAX_INSTRUCTION_BYTES, MAX_TOTAL_BYTES, PlatformLayerText,
-    Profile, ProfileHash, compose,
+    BoxLayer, Composed, MAX_FILE_BYTES, MAX_TOTAL_BYTES, PlatformLayerText, Profile, ProfileHash,
+    compose,
 };
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use serde_json::Value;
@@ -226,6 +226,7 @@ fn plan_error(e: PlanError) -> CliError {
         PlanError::ManagedBlock => MANAGED_BLOCK,
         PlanError::SettingsShape => SETTINGS,
         PlanError::Path(_) => HOSTILE_PATH,
+        PlanError::ComposedTooLarge => CAP,
         _ => PLAN,
     })
 }
@@ -430,30 +431,20 @@ fn capture_drift(snapshot: &TargetSnapshot) -> Result<Profile, CliError> {
 }
 
 fn compose_user(profile: &Profile, layers: &Layers) -> Result<Composed, CliError> {
-    let mut composed = compose(
+    let context: Vec<(&str, &str)> = profile
+        .context_files
+        .iter()
+        .map(|c| (c.path.as_str(), c.text.as_str()))
+        .collect();
+    compose(
         layers.platform.as_ref(),
         profile.platform_layer,
         profile.claude_md.as_deref().unwrap_or_default(),
         layers.box_layer.as_ref(),
-        &[],
+        CTX_DIR,
+        &context,
     )
-    .map_err(|_| CliError::Content(CAP))?;
-    let text = &mut composed.claude_md;
-    if !profile.context_files.is_empty() && !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    for context in &profile.context_files {
-        text.push('@');
-        text.push_str(CTX_DIR);
-        text.push('/');
-        text.push_str(&context.path);
-        text.push('\n');
-    }
-    if text.len() > MAX_INSTRUCTION_BYTES {
-        return Err(CliError::Content(CAP));
-    }
-    composed.agents_md.clone_from(&composed.claude_md);
-    Ok(composed)
+    .map_err(|_| CliError::Content(CAP))
 }
 
 fn prepare(
@@ -570,7 +561,7 @@ pub fn preview(
 /// # Errors
 ///
 /// Returns the errors of [`preview`], and [`CliError::Content`] with `CAP` when the
-/// composed text is over [`MAX_INSTRUCTION_BYTES`].
+/// composed text is over [`fleet_core::MAX_INSTRUCTION_BYTES`].
 pub fn preview_layered(
     fs: &impl Fs,
     store: &Store,
@@ -656,7 +647,7 @@ pub fn switch_with(
 /// # Errors
 ///
 /// Returns the errors of [`switch_with`], and [`CliError::Content`] with `CAP` when the
-/// composed text is over [`MAX_INSTRUCTION_BYTES`].
+/// composed text is over [`fleet_core::MAX_INSTRUCTION_BYTES`].
 pub fn switch_layered(
     fs: &impl Fs,
     store: &Store,

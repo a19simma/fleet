@@ -265,6 +265,7 @@ fn plan_error(err: PlanError) -> ApplyError {
             | LocalPathRefusal::Duplicate,
         ) => ApplyError::Collision,
         PlanError::Path(_) => ApplyError::Path,
+        PlanError::ComposedTooLarge => ApplyError::Bundle(BundleError::TooLarge),
         _ => ApplyError::Plan,
     }
 }
@@ -313,24 +314,24 @@ fn overlay(
         .get(std::path::Path::new(CLAUDE_MD))
         .map(|raw| String::from_utf8_lossy(raw).into_owned())
         .unwrap_or_default();
-    let imports: Vec<String> = profile
+    let legacy: Vec<(String, &str)> = items
+        .iter()
+        .filter(|i| i.kind() == CatalogKind::Context)
+        .map(|i| (format!("{}.md", i.name()), i.body()))
+        .collect();
+    let context: Vec<(&str, &str)> = profile
         .context_files
         .iter()
-        .map(|file| file.path.clone())
-        .chain(
-            items
-                .iter()
-                .filter(|i| i.kind() == CatalogKind::Context)
-                .map(|i| format!("{}.md", i.name())),
-        )
+        .map(|file| (file.path.as_str(), file.text.as_str()))
+        .chain(legacy.iter().map(|(path, body)| (path.as_str(), *body)))
         .collect();
-    let imports: Vec<&str> = imports.iter().map(String::as_str).collect();
     let composed = compose(
         instructions.layers.platform(),
         profile.platform_layer,
         profile.claude_md.as_deref().unwrap_or(&default_md),
         instructions.layers.box_layer(),
-        &imports,
+        JOB_CTX_DIR,
+        &context,
     )
     .map_err(|_| ApplyError::Bundle(BundleError::TooLarge))?;
     let plan = apply_plan(&PlanInput {
@@ -2343,7 +2344,6 @@ mod tests {
                 PlanError::Path(LocalPathRefusal::WindowsReserved),
                 ApplyError::Path,
             ),
-            (PlanError::ComposedImports, ApplyError::Plan),
             (PlanError::KindMismatch, ApplyError::Plan),
         ] {
             assert_eq!(plan_error(err), want, "{err:?}");
