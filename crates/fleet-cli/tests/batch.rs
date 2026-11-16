@@ -373,3 +373,30 @@ fn the_cli_limits_match_the_server_limits() {
     assert_eq!(fleet_cli::batch::MAX_BATCH_PROFILES, MAX_BATCH_PROFILES);
     assert_eq!(fleet_cli::batch::MAX_PROMPT_BYTES, MAX_PROMPT_BYTES);
 }
+
+async fn stored_with_box_layer(pool: &PgPool) -> Vec<bool> {
+    sqlx::query_scalar("SELECT with_box_layer FROM batch")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn with_box_layer_is_set_on_the_batch_request(pool: PgPool) {
+    let store = migrated(&pool).await;
+    let addr = serve(&store);
+    let mut args = submit_args("fix it", SHA, "alpha,beta");
+    args.push("--with-box-layer");
+    let (result, _) = cli_as(addr, CLIENT, &args).await;
+    result.unwrap();
+    assert_eq!(stored_with_box_layer(&pool).await, [true]);
+}
+
+#[sqlx::test]
+async fn without_with_box_layer_the_batch_request_leaves_it_false(pool: PgPool) {
+    let store = migrated(&pool).await;
+    let addr = serve(&store);
+    let (result, _) = cli_as(addr, CLIENT, &submit_args("fix it", SHA, "alpha,beta")).await;
+    result.unwrap();
+    assert_eq!(stored_with_box_layer(&pool).await, [false]);
+}

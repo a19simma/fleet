@@ -329,6 +329,7 @@ pub(crate) struct Submit {
     pub(crate) profiles: String,
     pub(crate) idempotency_key: Option<String>,
     pub(crate) agent: String,
+    pub(crate) with_box_layer: bool,
 }
 
 /// Checks the flags of `fleet batch submit` before any connection is opened.
@@ -345,7 +346,7 @@ pub(crate) fn prepare(args: Submit, stdin: &mut impl Read) -> Result<SubmitBatch
         profiles,
         agent: args.agent,
         environment: String::new(),
-        with_box_layer: false,
+        with_box_layer: args.with_box_layer,
     })
 }
 

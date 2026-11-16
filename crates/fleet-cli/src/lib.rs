@@ -93,6 +93,10 @@ pub struct Cli {
 /// Agent names `--agent` accepts.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "kimi"];
 
+/// The line `fleet submit --no-platform-layer` prints to stderr.
+pub const PLATFORM_OFF_WARNING: &str = "fleet: warning: the Platform layer is off for this Job. \
+It runs without the shared Platform instructions, and the Job records platform=off.";
+
 /// A subcommand.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -126,6 +130,9 @@ pub enum Command {
         /// Attach no environment, even when a default binding exists.
         #[arg(long)]
         no_env: bool,
+        /// Run the job without the Platform layer. Discouraged: prints a warning.
+        #[arg(long)]
+        no_platform_layer: bool,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -298,6 +305,9 @@ pub enum BatchAction {
             help = "Agent that runs every job [default: claude]"
         )]
         agent: Option<String>,
+        /// Apply each claiming Box's Box layer to the jobs. Off by default.
+        #[arg(long)]
+        with_box_layer: bool,
     },
 }
 
@@ -1018,6 +1028,7 @@ async fn run_batch(
             profiles,
             idempotency_key,
             agent,
+            with_box_layer,
         } => {
             let request = batch::prepare(
                 batch::Submit {
@@ -1027,6 +1038,7 @@ async fn run_batch(
                     profiles,
                     idempotency_key,
                     agent: agent.unwrap_or_default(),
+                    with_box_layer,
                 },
                 stdin,
             )?;
@@ -1583,6 +1595,7 @@ async fn dispatch(
             agent,
             env: environment,
             no_env,
+            no_platform_layer,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
@@ -1590,6 +1603,9 @@ async fn dispatch(
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;
             let mut client = session.jobs;
+            if no_platform_layer {
+                let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
+            }
             let job = client
                 .submit_job(SubmitJobRequest {
                     idempotency_key: idempotency_key.unwrap_or_else(batch::fresh_key),
@@ -1600,7 +1616,7 @@ async fn dispatch(
                     agent: agent.unwrap_or_default(),
                     profile: String::new(),
                     environment,
-                    platform_off: false,
+                    platform_off: no_platform_layer,
                 })
                 .await?
                 .into_inner();
