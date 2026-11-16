@@ -184,6 +184,7 @@ struct Pin {
     version: i32,
     hash: Vec<u8>,
     tools_granted: bool,
+    platform_off: bool,
 }
 
 /// Locks and pins the latest version of each named profile as `viewer`, in the caller's
@@ -256,6 +257,7 @@ async fn pin_profiles(
             version: row.try_get("version")?,
             hash: row.try_get("hash")?,
             tools_granted,
+            platform_off: !profile.platform_layer.is_on(),
         });
     }
     Ok(pins)
@@ -442,6 +444,7 @@ pub(crate) async fn submit(
             .bind(environment_version)
             .execute(&mut *tx)
             .await?;
+        crate::store::pin_platform(&mut tx, &job_id, pin.platform_off).await?;
         job_ids.push(job_id);
     }
     tx.commit().await?;

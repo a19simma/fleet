@@ -22,6 +22,10 @@ const TOOLS_GRANTED_VERSION: i64 = 31;
 /// `has_environment`, so the pre-snapshot schema keeps it.
 const ENVIRONMENTS_VERSION: i64 = 42;
 
+/// Migration 0051 adds the layer tables and Job pin columns, which submit writes on every new
+/// job, so the pre-snapshot schema keeps it.
+const LAYERS_VERSION: i64 = 51;
+
 async fn migrate_before(pool: &PgPool) {
     let all = sqlx::migrate!("./migrations");
     let older: Vec<_> = all
@@ -31,6 +35,7 @@ async fn migrate_before(pool: &PgPool) {
             m.version < SNAPSHOT_VERSION
                 || m.version == TOOLS_GRANTED_VERSION
                 || m.version == ENVIRONMENTS_VERSION
+                || m.version == LAYERS_VERSION
         })
         .cloned()
         .collect();

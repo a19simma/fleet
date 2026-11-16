@@ -231,13 +231,96 @@ WHERE job_id = $1 AND seq > $2 ORDER BY seq LIMIT $3";
 
 const CLAIM_JOB: &str = concat!(
     "UPDATE jobs SET state = 'RUNNING', box = $1, attempt = attempt + 1, \
-claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2) \
+claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
+box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
     job_columns!()
 );
+
+const PIN_PLATFORM: &str = "UPDATE jobs SET platform_off = $2, \
+(platform_layer_version, platform_layer_hash) = (SELECT version, hash FROM platform_layer_versions \
+WHERE NOT $2 ORDER BY version DESC LIMIT 1) WHERE job_id = $1";
+
+const SELECT_PROFILE_BLOB: &str = "SELECT content FROM profile_blob WHERE hash = $1";
+
+const LOCK_CLAIM_BOX_TOKEN: &str = "SELECT id FROM box_tokens \
+WHERE user_id = $1 AND box_name = $2 AND revoked_at IS NULL AND expires_at > now() \
+LIMIT 1 FOR SHARE";
+
+const LOCK_LATEST_BOX_LAYER: &str = "SELECT version, hash FROM box_layer_versions \
+WHERE user_id = $1 AND box_name = $2 ORDER BY version DESC LIMIT 1 FOR SHARE";
+
+const PIN_BOX_LAYER: &str = "UPDATE jobs SET box_layer_version = $3, box_layer_hash = $4 \
+WHERE job_id = $1 AND user_id = $2 AND batch_id IS NULL";
+
+/// Records the Platform pin of the new Job `job_id` in the submit transaction.
+///
+/// `off` records `platform_off` and pins nothing. Otherwise the newest Platform layer version
+/// and hash are pinned, and with no Platform layer stored the pin stays unset (ADR-0080).
+///
+/// # Errors
+///
+/// A database error.
+pub(crate) async fn pin_platform(
+    conn: &mut sqlx::PgConnection,
+    job_id: &str,
+    off: bool,
+) -> Result<(), StoreError> {
+    sqlx::query(PIN_PLATFORM)
+        .bind(job_id)
+        .bind(off)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn profile_platform_off(
+    conn: &mut sqlx::PgConnection,
+    hash: &[u8],
+) -> Result<bool, StoreError> {
+    let content: Vec<u8> = sqlx::query_scalar(SELECT_PROFILE_BLOB)
+        .bind(hash)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::UnknownProfile)?;
+    let profile = fleet_core::Profile::from_stored_json(&content)
+        .map_err(|_| profiles::blob_refusal(&content, "profile blob"))?;
+    Ok(!profile.platform_layer.is_on())
+}
+
+async fn pin_box_layer(
+    conn: &mut sqlx::PgConnection,
+    job_id: &str,
+    owner: i64,
+    box_name: &BoxName,
+) -> Result<(), StoreError> {
+    let token: Option<i64> = sqlx::query_scalar(LOCK_CLAIM_BOX_TOKEN)
+        .bind(owner)
+        .bind(box_name.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    if token.is_none() {
+        return Ok(());
+    }
+    let latest: Option<(i32, String)> = sqlx::query_as(LOCK_LATEST_BOX_LAYER)
+        .bind(owner)
+        .bind(box_name.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some((version, hash)) = latest {
+        sqlx::query(PIN_BOX_LAYER)
+            .bind(job_id)
+            .bind(owner)
+            .bind(version)
+            .bind(hash)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
 
 const CANCEL_JOB: &str = concat!(
     "UPDATE jobs SET \
@@ -1183,9 +1266,13 @@ impl Store {
             let (environment_id, version) = pin.map_or((None, None), |pin| {
                 (Some(pin.environment_id), Some(pin.version))
             });
-            if let Some((name, pinned)) = profile {
-                sqlx::query(INSERT_JOB_WITH_PROFILE)
-                    .bind(id)
+            let platform_off = match &profile {
+                Some((_, pinned)) => profile_platform_off(&mut tx, &pinned.hash).await?,
+                None => false,
+            };
+            let inserted: Option<String> = if let Some((name, pinned)) = profile {
+                sqlx::query_scalar(INSERT_JOB_WITH_PROFILE)
+                    .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
                     .bind(&job.repo)
@@ -1201,10 +1288,10 @@ impl Store {
                     .bind(environment_id)
                     .bind(version)
                     .fetch_optional(&mut *tx)
-                    .await?;
+                    .await?
             } else {
-                sqlx::query(INSERT_JOB)
-                    .bind(id)
+                sqlx::query_scalar(INSERT_JOB)
+                    .bind(&id)
                     .bind(&job.key)
                     .bind(&job.prompt)
                     .bind(&job.repo)
@@ -1215,7 +1302,10 @@ impl Store {
                     .bind(environment_id)
                     .bind(version)
                     .fetch_optional(&mut *tx)
-                    .await?;
+                    .await?
+            };
+            if let Some(job_id) = inserted {
+                pin_platform(&mut tx, &job_id, platform_off).await?;
             }
         }
         tx.commit().await?;
@@ -1291,7 +1381,8 @@ impl Store {
             if matches!(job.environment, EnvRequest::Named(_)) {
                 return Err(StoreError::UnknownEnvironment);
             }
-            sqlx::query(INSERT_JOB)
+            let mut tx = self.pool.begin().await?;
+            let inserted: Option<String> = sqlx::query_scalar(INSERT_JOB)
                 .bind(id)
                 .bind(&job.key)
                 .bind(&job.prompt)
@@ -1302,8 +1393,12 @@ impl Store {
                 .bind(job.agent)
                 .bind(None::<i64>)
                 .bind(None::<i32>)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+            if let Some(job_id) = inserted {
+                pin_platform(&mut tx, &job_id, false).await?;
+            }
+            tx.commit().await?;
         }
         let row = sqlx::query(SELECT_JOB_BY_KEY)
             .bind(&job.key)
@@ -1335,7 +1430,8 @@ impl Store {
     /// `FOR UPDATE SKIP LOCKED`, so concurrent claimers never take the same job. The job
     /// becomes `RUNNING` with the box, the attempt incremented, `claimed_at` set and the
     /// lease expiry one store lease after the claim. Cancelled and other non-queued jobs
-    /// are skipped. An empty queue returns `None`.
+    /// are skipped. An empty queue returns `None`. The claim clears any Box layer pin of an
+    /// earlier attempt, and a static claim pins no Box layer.
     ///
     /// # Errors
     ///
@@ -1349,6 +1445,11 @@ impl Store {
     /// `Some(user)` is a per-Box token (ADR-0069). `None` is a static box token, the shared
     /// pool, and claims any job.
     ///
+    /// With `Some(user)` the claim transaction also pins the newest Box layer of `user` for
+    /// `box_name` on a Job outside a Batch (ADR-0080). It reads the user's unrevoked, unexpired
+    /// token row for that name and the newest layer row `FOR SHARE`; with no such token or no
+    /// layer the Job pins no Box layer.
+    ///
     /// # Errors
     ///
     /// The errors of [`Store::claim_job`].
@@ -1357,13 +1458,19 @@ impl Store {
         box_name: &BoxName,
         owner: Option<i64>,
     ) -> Result<Option<Job>, StoreError> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(CLAIM_JOB)
             .bind(box_name.as_str())
             .bind(self.lease.as_secs_f64())
             .bind(owner)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        row.as_ref().map(job_from_row).transpose()
+        let job = row.as_ref().map(job_from_row).transpose()?;
+        if let (Some(job), Some(owner)) = (&job, owner) {
+            pin_box_layer(&mut tx, &job.job_id, owner, box_name).await?;
+        }
+        tx.commit().await?;
+        Ok(job)
     }
 
     /// Whether `user_id` owns the job `job_id`.
