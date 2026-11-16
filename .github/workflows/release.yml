@@ -322,7 +322,7 @@ jobs:
       - name: Repack the fixture archives
         run: .github/scripts/repack_release_archives.sh fixture repacked
       - name: Write the manifest
-        run: .github/scripts/build_release_manifest.sh repacked v0.0.0-dryrun.1 1 "$GITHUB_REPOSITORY" manifest.json
+        run: .github/scripts/build_release_manifest.sh repacked v0.0.0-dryrun.1 1 "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.0.0-dryrun.1" manifest.json
       - name: Sign with a throwaway key and verify
         run: |
           echo "::notice::dry run: signing with a key generated for this run, not the release key"
@@ -363,7 +363,7 @@ jobs:
       - name: Repack the archives
         run: .github/scripts/repack_release_archives.sh artifacts repacked
       - name: Write the manifest
-        run: .github/scripts/build_release_manifest.sh repacked "$TAG" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" manifest.json
+        run: .github/scripts/build_release_manifest.sh repacked "$TAG" "$GITHUB_RUN_NUMBER" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" manifest.json
       - name: Sign
         env:
           SIGNING_KEY: ${{ secrets.FLEET_UPDATE_SIGNING_KEY }}
