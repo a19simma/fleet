@@ -1,6 +1,6 @@
 # Local profile store and checkout
 
-Status: Proposed 2026-11-15. Not built. Builds on 0034, 0035, 0052, 0063 and ADR-0078 (Catalog removal). Pairs with 0076 (Projection), 0077 (trust on apply) and 0079 (shared pull).
+Status: Proposed 2026-11-15. Built in the `fleet` CLI: the store, every `fleet profile` verb below, Drift with `--capture-drift` and `--discard-drift`, Baseline, the journaled switch and the path guard. Not built: the warning in `use` when a `claude` process is visible. Builds on 0034, 0035, 0052, 0063 and ADR-0078 (Catalog removal). Pairs with 0076 (Projection), 0077 (trust on apply) and 0079 (shared pull).
 
 ## Context
 

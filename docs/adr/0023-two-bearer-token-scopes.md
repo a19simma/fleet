@@ -1,6 +1,6 @@
 # Two bearer token scopes
 
-Status: Accepted. Built: the server checks the box token and the client token by service path. Amends ADR-0014. Amended by ADR-0069 (per-Box tokens) and ADR-0079 (shared profile pull).
+Status: Accepted. Built: the server checks the box token and the client token by service path. Amends ADR-0014. Amended by ADR-0069 (per-Box tokens) and ADR-0079 (shared profile pull, built: the server serves `FleetJobs.GetJobPins` to a User caller only).
 
 ADR-0014 uses one shared token for ingest, claim, query and Job control, and says the services stay separate so a read credential can be added later. The laptop CLI now submits and cancels Jobs and reads transcripts, so it needs its own credential.
 
@@ -47,4 +47,4 @@ A per-Box token (`fbx_`) is a third way into the Box scope, bound to one Box nam
 
 ## Amendment (ADR-0079)
 
-`FleetJobs.GetJobPins` is client scope and owner-checked. `FleetProfiles.GetProfile` stays client scope and `FleetWorker.GetProfileBlob` stays worker scope. A per-Box token never reaches either client read. Proposed, not built.
+`FleetJobs.GetJobPins` is client scope and owner-checked. `FleetProfiles.GetProfile` stays client scope and `FleetWorker.GetProfileBlob` stays worker scope. A per-Box token never reaches either client read. Built.

@@ -1,6 +1,6 @@
 # Trust on applying a downloaded Profile
 
-Status: Proposed 2026-11-15. Not built. Builds on 0034, 0035, 0052, 0063, 0075 and 0076.
+Status: Proposed 2026-11-15. Built: `fleet profile pull` verifies before it stores, and `fleet profile use` refuses with exit 5 a foreign Profile, `allow` rules and imports outside the Target unless `--trust` is passed. Builds on 0034, 0035, 0052, 0063, 0075 and 0076.
 
 ## Context
 

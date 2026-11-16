@@ -1,6 +1,6 @@
 # Shared profile pull for Boxes and laptops
 
-Status: Proposed 2026-11-15. Not built. Amends ADR-0023 and ADR-0035. Builds on ADR-0042, ADR-0052, ADR-0069, ADRs 0075 to 0078, ADR-0080 and ADR-0081.
+Status: Proposed 2026-11-15. Built: the fleetd runner and `fleet profile pull`, including `--from-batch`, call `fleet_core::profile::pull`, and the server serves `FleetJobs.GetJobPins`. Amends ADR-0023 and ADR-0035. Builds on ADR-0042, ADR-0052, ADR-0069, ADRs 0075 to 0078, ADR-0080 and ADR-0081.
 
 fleetd fetches, verifies and lays down a Profile for each Job (ADR-0035). The `fleet` CLI now pulls Profiles into a Local profile store and applies them to a laptop Target (ADR-0075, ADR-0076). The user decided both must use the same pull path: one pull, verify and apply plan in `fleet-core`, called by the CLI and by fleetd. fleetd keeps its per-Job `CLAUDE_CONFIG_DIR` Target and the Floor.
 
@@ -18,7 +18,7 @@ fleetd fetches, verifies and lays down a Profile for each Job (ADR-0035). The `f
 6. **Validate.** The pull runs the shared validator and the strict path guard (`fleet_core::profile::local_path`, ADR-0077).
 7. **Legacy snapshot item digests.** A Job submitted before the Catalog conversion (ADR-0078) carries a Catalog snapshot. The pull checks the item and byte caps, duplicate ids and each item's digest against its fields, as fleetd does today. This step exists only so fleetd still verifies those Jobs. The CLI pull refuses a reply that carries a snapshot.
 
-Each refusal is one fixed message that echoes no blob, name, hash or path.
+Each cause has one fixed message, which echoes no blob, name, hash or path.
 
 ### Apply plan per Target kind
 
@@ -35,7 +35,7 @@ The pull carries the Profile only. fleetd composes the Platform and Box layers a
 
 - `fleet profile pull <name>[@<version>]` reads with the existing client-scope `FleetProfiles.GetProfile`. The server resolves the caller's own Profile first, then a shared one (ADR-0052). A private Profile of another User and an absent name both return `NOT_FOUND` with the fixed message `profile not found`, the shape of ADR-0042 and ADR-0052.
 - No `ResolveProfile` read exists. Its Catalog part is void after ADR-0078 and a Profile holds its content inline, so `GetProfile` returns everything the pull needs.
-- `fleet profile pull --from-batch <batch> <job>` reads the Job's own pins through a new client-scope RPC, `FleetJobs.GetJobPins{job_id}`. It returns the Job's Profile name, version and hash and its Layer pins. It needs a User caller (API token or web session) and checks that the caller owns the Job (ADR-0042). Another User's Job and a missing Job both return `NOT_FOUND` with one fixed message. The CLI then reads the pinned version with `GetProfile` and passes the Job's hash as the expected pin. A pinned version the caller can no longer read returns `NOT_FOUND`.
+- `fleet profile pull --from-batch <batch> <job>` reads the Job's own pins through a new client-scope RPC, `FleetJobs.GetJobPins{job_id}`. It returns the Job's Profile name, version and hash and its Layer pins. It needs a User caller (API token or web session) and checks that the caller owns the Job (ADR-0042). Another User's Job and a missing Job both return `NOT_FOUND` with the fixed message `job not found`. The CLI then reads the pinned version with `GetProfile` and passes the Job's hash as the expected pin. A pinned version the caller can no longer read returns `NOT_FOUND`.
 
 ### fleetd reads
 
@@ -51,7 +51,7 @@ A per-Box token reaches only the Box scope (ADR-0069). It never calls `GetProfil
 - The Box and the laptop refuse the same bytes with the same reasons.
 - The legacy snapshot check stays in `fleet_core` until no stored Job carries a snapshot. Inferred, not part of the design: it is removed with the Catalog tables migration of ADR-0078.
 - `GetJobPins` is one new client RPC to authorise, test and document.
-- Inferred, not part of the design: the CLI exit code for every pull refusal is 5 (ADR-0075).
+- The CLI exits 5 for every content refusal of a pull and 4 for a local conflict (ADR-0075).
 
 ## Considered and rejected
 

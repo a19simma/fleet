@@ -1,6 +1,6 @@
 # Layer ownership and visibility
 
-Status: Proposed 2026-11-15. Not built. Builds on ADR-0069 and ADR-0080. Amends ADR-0069.
+Status: Proposed 2026-11-15. Built: the server enforces these rules in the `FleetLayers` RPCs, the worker read `FleetWorker.GetJobLayers` and the web layer pages. Builds on ADR-0069 and ADR-0080. Amends ADR-0069.
 
 ADR-0080 adds the Platform layer and the Box layer. Boxes have no owner column; ownership of a Box name exists only through the per-Box token of ADR-0069. This ADR says who edits and who reads each layer. Points marked "Architect recommendation, taken under the 2026-11-15 decision" were not answered by the user.
 

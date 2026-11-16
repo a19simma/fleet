@@ -1,6 +1,6 @@
 # Remove the Catalog: Profile content is inline only
 
-Status: Proposed 2026-11-15. Not built. Supersedes ADR-0053. Amends ADR-0034 (what a Profile holds) and ADR-0035 (hash domains). Builds on ADR-0052, ADR-0054, ADR-0063 and ADRs 0075, 0076 and 0077.
+Status: Proposed 2026-11-15. Built: inline `subagents`, the v4 hash domain, the Selection refusal on save, the conversion at server startup (`main.rs`) and `fleet-server admin catalog-convert --dry-run`, the removal of the Catalog RPCs, pages and `fleet profile item`, migrations 0051 to 0053, `ListInlineContent` and `fleet admin inline list` and `show`. Not built: migration 0054, which drops `catalog_items`. Supersedes ADR-0053. Amends ADR-0034 (what a Profile holds) and ADR-0035 (hash domains). Builds on ADR-0052, ADR-0054, ADR-0063 and ADRs 0075, 0076 and 0077.
 
 ADR-0053 moved skills, subagents, tools and context into an admin-curated Catalog and turned a Profile into a Selection over it. A user who captures a local Claude Code config (ADR-0076) holds skills and context files that no Catalog item carries, and a Profile pushed from a laptop (ADR-0075) has to mean the same thing on a Box. The user decided to remove the Catalog. Every Profile holds its content inline.
 
@@ -23,7 +23,7 @@ Inline content passes the shared validator, the hostile-text set (ADR-0034, ADR-
 
 A Profile that carries `subagents` hashes under a new domain, `fleet-profile-v4\0`. The v1, v2 and v3 domains stay readable, so every stored hash and every Job pin stays valid. The server writes no new v3 row.
 
-Inferred, not part of the design: v4 covers every new Profile version, with or without `subagents`, so a writer picks one domain.
+Built: a Profile hashes under v4 when it carries `subagents` or turns the Platform layer off (ADR-0080). Any other Profile keeps the v1 to v3 domain its content names.
 
 ### Save refuses a Selection
 
@@ -46,7 +46,7 @@ The submit snapshot (ADR-0053) is deleted. A Job queued before conversion keeps 
 
 ### Removal
 
-The Catalog RPCs, the Catalog web pages, the `fleet profile item` CLI and the submit snapshot are deleted. `fleet_core::catalog::resolve` and the inline-versus-Catalog precedence rule go with them, as does the Catalog part of a `ResolveProfile` read.
+The Catalog RPCs, the Catalog web pages, the `fleet profile item` CLI and the submit snapshot are deleted. `fleet profile prompt` stays. `fleet_core::catalog::resolve` and the inline-versus-Catalog precedence rule go with them, as does the Catalog part of a `ResolveProfile` read.
 
 Migrations are numbered up front:
 
