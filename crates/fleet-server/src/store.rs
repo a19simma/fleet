@@ -218,6 +218,13 @@ const SELECT_JOB_BY_ID: &str = concat!(
 
 const SELECT_OWNED_JOB: &str = "SELECT 1 FROM jobs WHERE job_id = $1 AND user_id = $2";
 
+const SELECT_JOB_PINS: &str = "\
+SELECT profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
+platform_layer_version, platform_layer_hash, platform_off, \
+box_layer_version, box_layer_hash, box_layer_mismatch \
+FROM jobs WHERE job_id = $1 \
+AND (user_id = $2 OR EXISTS (SELECT 1 FROM users WHERE id = $2 AND is_admin))";
+
 const LIST_JOBS: &str = concat!(
     "SELECT ",
     job_columns!(),
@@ -697,6 +704,23 @@ fn job_state_text(state: JobState) -> &'static str {
 
 pub(crate) fn ms(value: Option<i64>, field: &'static str) -> Result<Option<u64>, StoreError> {
     value.map(|v| count(v, field)).transpose()
+}
+
+fn layer_pin(
+    row: &PgRow,
+    version: &'static str,
+    hash: &'static str,
+) -> Result<Option<fleet_proto::v1::LayerPin>, StoreError> {
+    let version: Option<i32> = row.try_get(version)?;
+    let hash: Option<String> = row.try_get(hash)?;
+    match (version, hash) {
+        (None, None) => Ok(None),
+        (Some(version), Some(hash)) => Ok(Some(fleet_proto::v1::LayerPin {
+            version: u32::try_from(version).map_err(|_| StoreError::OutOfRange("layer version"))?,
+            hash,
+        })),
+        _ => Err(StoreError::OutOfRange("job layer pin")),
+    }
 }
 
 fn profile_ref(row: &PgRow) -> Result<Option<ProfileRef>, StoreError> {
@@ -1519,6 +1543,37 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         job_from_row(&row)
+    }
+
+    /// Reads the Profile, Platform layer and Box layer pins of a Job for `user_id`.
+    ///
+    /// The query returns the row only when `user_id` owns the Job or its stored `users.is_admin`
+    /// is true, so the admin flag comes from the database, never from the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] for an invalid id, an unknown Job and another user's
+    /// Job alike, [`StoreError::OutOfRange`] for a stored pin that does not fit the reply, and
+    /// [`StoreError::Database`] when the query fails.
+    pub async fn get_job_pins_for(
+        &self,
+        user_id: i64,
+        job_id: &str,
+    ) -> Result<fleet_proto::v1::GetJobPinsReply, StoreError> {
+        validate_job_id(job_id).map_err(|_| StoreError::NotFound)?;
+        let row = sqlx::query(SELECT_JOB_PINS)
+            .bind(job_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok(fleet_proto::v1::GetJobPinsReply {
+            profile: profile_ref(&row)?,
+            platform: layer_pin(&row, "platform_layer_version", "platform_layer_hash")?,
+            platform_off: row.try_get("platform_off")?,
+            box_layer: layer_pin(&row, "box_layer_version", "box_layer_hash")?,
+            box_layer_mismatch: row.try_get("box_layer_mismatch")?,
+        })
     }
 
     /// Lists jobs newest first, optionally only those in `state`.

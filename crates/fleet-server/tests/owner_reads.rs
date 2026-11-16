@@ -548,6 +548,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetJobs", "GetStats:scoped"),
     ("FleetJobs", "GetJobTiming:scoped"),
     ("FleetJobs", "StreamShellLog:scoped"),
+    ("FleetJobs", "GetJobPins:scoped"),
     ("FleetProfiles", "CreateProfile:global"),
     ("FleetProfiles", "GetProfile:global"),
     ("FleetProfiles", "ListProfiles:global"),

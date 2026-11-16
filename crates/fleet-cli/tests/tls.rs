@@ -66,6 +66,13 @@ impl FleetJobs for Empty {
         Err(Status::unimplemented("not used"))
     }
 
+    async fn get_job_pins(
+        &self,
+        _: Request<fleet_proto::v1::GetJobPinsRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobPinsReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn get_job_timing(
         &self,
         _: Request<fleet_proto::v1::GetJobTimingRequest>,

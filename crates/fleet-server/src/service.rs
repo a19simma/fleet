@@ -1768,7 +1768,7 @@ fn jobs_error(err: &StoreError) -> Status {
         StoreError::KeyConflict => {
             Status::already_exists("idempotency key already used with other parameters")
         }
-        StoreError::NotFound => Status::not_found("job not found"),
+        StoreError::NotFound => Status::not_found(fleet_proto::ERR_JOB_NOT_FOUND),
         StoreError::UnknownProfile => Status::not_found("profile not found"),
         StoreError::UnknownEnvironment => Status::not_found(fleet_proto::ERR_ENV_NOT_FOUND),
         StoreError::EnvironmentWithoutVersion => {
@@ -2106,6 +2106,19 @@ impl FleetJobs for FleetService {
             .map_err(|err| jobs_error(&err))?;
         timing::stream_shell_log(self.store.pool(), &request, timing::StreamLimits::default())
             .map(Response::new)
+    }
+
+    async fn get_job_pins(
+        &self,
+        request: Request<fleet_proto::v1::GetJobPinsRequest>,
+    ) -> Result<Response<fleet_proto::v1::GetJobPinsReply>, Status> {
+        let user_id = caller_of(&request)
+            .ok_or_else(|| Status::permission_denied(fleet_proto::ERR_JOB_PINS_NEED_USER_TOKEN))?;
+        self.store
+            .get_job_pins_for(user_id, &request.get_ref().job_id)
+            .await
+            .map(Response::new)
+            .map_err(|err| jobs_error(&err))
     }
 }
 

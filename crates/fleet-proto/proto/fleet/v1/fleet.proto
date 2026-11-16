@@ -21,6 +21,7 @@ service FleetJobs {
   rpc GetStats(GetStatsRequest) returns (GetStatsReply);
   rpc GetJobTiming(GetJobTimingRequest) returns (GetJobTimingReply);
   rpc StreamShellLog(StreamShellLogRequest) returns (stream StreamShellLogChunk);
+  rpc GetJobPins(GetJobPinsRequest) returns (GetJobPinsReply);
 }
 
 service FleetProfiles {
@@ -633,6 +634,30 @@ message ProfileRef {
   string name = 1;
   uint32 version = 2;
   string hash = 3;
+}
+
+// The Job owner or an admin reads the pins of a Job (ADR-0080, ADR-0081). Any other caller, an
+// unknown Job and an invalid id get NOT_FOUND with one fixed message.
+message GetJobPinsRequest {
+  string job_id = 1;
+}
+
+// One pinned layer version and its lowercase hex SHA-256 hash.
+message LayerPin {
+  uint32 version = 1;
+  string hash = 2;
+}
+
+// The pins stored on a Job. `platform` is unset when the Job pins no Platform layer;
+// `platform_off` is true when the Profile turned the Platform layer off. `box_layer` is unset
+// when the claim pinned no Box layer. `box_layer_mismatch` is true when the Box layer pin did not
+// match at claim.
+message GetJobPinsReply {
+  ProfileRef profile = 1;
+  LayerPin platform = 2;
+  bool platform_off = 3;
+  LayerPin box_layer = 4;
+  bool box_layer_mismatch = 5;
 }
 
 message GetProfileBlobRequest {
