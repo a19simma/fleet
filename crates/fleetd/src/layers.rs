@@ -1,30 +1,22 @@
 //! The instruction layers of a Job at setup (ADR-0080).
 //!
 //! fleetd fetches the Platform and Box layer versions the Job pins over `GetJobLayers`, checks
-//! each text against the hash in the reply, and composes them with the Profile text through
+//! each text against the hash in the reply and each reply layer against the pin the claim
+//! stored on the Job (`Job.layer_pins`), and composes them with the Profile text through
 //! [`fleet_core::layer::compose`]. Every refusal is a fixed reason that never echoes layer text
 //! or a server string, and a refused Job writes no instruction file.
 
-use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
 
-use fleet_core::Profile;
 use fleet_core::catalog::RunnerKind;
 use fleet_core::layer::{
-    BoxLayer, BoxLayerMode, LayerHash, MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
-};
-use fleet_core::profile::PlatformLayer;
-use fleet_core::profile::projection::{
-    JOB_CTX_DIR, Owned, PlanInput, TargetKind, TargetSnapshot, Trust, apply_plan,
+    BoxLayer, BoxLayerMode, LayerHash, MAX_LAYER_TEXT_BYTES, PlatformLayerText,
 };
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::GetJobLayersReply;
+use fleet_proto::{LayerPins, PinnedLayer};
 use tonic::{Code, Status};
 
-use crate::agent_config::Bundle;
-
-const CLAUDE_MD: &str = "CLAUDE.md";
 const HASH_HEX_LEN: usize = 64;
 
 /// The verified Platform and Box layers a Job pins. Either may be absent.
@@ -74,9 +66,16 @@ pub enum LayerRefusal {
     Fetch,
     /// The server answered `NOT_FOUND`: the lease or the Job is gone.
     NotFound,
-    /// The server answered `FAILED_PRECONDITION`, or a layer text hashes to another value than
-    /// the reply hash.
+    /// The server answered `FAILED_PRECONDITION`, a layer text hashes to another value than
+    /// the reply hash, or a reply layer differs from the Job pin or has no pin.
     PinMismatch,
+    /// The Job pins a layer the reply does not carry, or the server does not implement
+    /// `GetJobLayers` while the Job pins a layer.
+    Missing,
+    /// The layer pins on the Job are malformed.
+    Pins,
+    /// A judge Job carries a Profile.
+    JudgeProfile,
     /// A reply hash is not 64 lowercase hex characters.
     Hash,
     /// The Box layer carries no known mode.
@@ -95,6 +94,9 @@ impl LayerRefusal {
             Self::Fetch => "instruction layers could not be fetched",
             Self::NotFound => "instruction layers were not found for this job",
             Self::PinMismatch => "instruction layer does not match its pin",
+            Self::Missing => "pinned instruction layer is missing",
+            Self::Pins => "instruction layer pins are malformed",
+            Self::JudgeProfile => "judge job must not carry a profile",
             Self::Hash => "instruction layer hash is malformed",
             Self::Mode => "box layer mode is not set",
             Self::TooLarge => "instruction layer is too large",
@@ -154,76 +156,90 @@ fn box_of(layer: &pb::BoxLayer) -> Result<BoxLayer, LayerRefusal> {
     Ok(built)
 }
 
-/// Checks each layer of `reply` and returns them.
-///
-/// A text over [`MAX_LAYER_TEXT_BYTES`] is refused before it is copied. Each text is hashed
-/// again and must equal the reply hash, which the server sets to the Job pin. A Box layer
-/// without a known mode is refused.
+/// The layer pins the claim stored on `job`. An unset field is a Job with no pins.
 ///
 /// # Errors
 ///
-/// Returns [`LayerRefusal::TooLarge`], [`LayerRefusal::Hash`], [`LayerRefusal::PinMismatch`]
-/// or [`LayerRefusal::Mode`] for the first layer that fails.
-pub fn verify(reply: &GetJobLayersReply) -> Result<JobLayers, LayerRefusal> {
+/// Returns [`LayerRefusal::Pins`] for a zero version, a malformed hash or a Platform pin
+/// beside `platform_off`.
+pub fn job_pins(job: &pb::Job) -> Result<LayerPins, LayerRefusal> {
+    job.layer_pins
+        .as_ref()
+        .map(fleet_proto::layer_pins_from_wire)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| LayerRefusal::Pins)
+}
+
+fn check_pin(
+    pin: Option<&PinnedLayer>,
+    version: Option<i32>,
+    hash: Option<LayerHash>,
+) -> Result<(), LayerRefusal> {
+    match (pin, version, hash) {
+        (None, None, _) => Ok(()),
+        (Some(_), None, _) => Err(LayerRefusal::Missing),
+        (Some(pin), Some(version), Some(hash))
+            if u32::try_from(version) == Ok(pin.version()) && pin.matches(&hash) =>
+        {
+            Ok(())
+        }
+        _ => Err(LayerRefusal::PinMismatch),
+    }
+}
+
+/// Checks each layer of `reply` against its own hash and against `pins`, and returns them.
+///
+/// A text over [`MAX_LAYER_TEXT_BYTES`] is refused before it is copied. Each text is hashed
+/// again and must equal the reply hash. Each reply layer must carry the version and hash of
+/// its pin through [`PinnedLayer::matches`], a pinned layer must be in the reply, and a reply
+/// layer without a pin is refused. A Box layer without a known mode is refused.
+///
+/// # Errors
+///
+/// Returns [`LayerRefusal::TooLarge`], [`LayerRefusal::Hash`], [`LayerRefusal::PinMismatch`],
+/// [`LayerRefusal::Missing`] or [`LayerRefusal::Mode`] for the first layer that fails.
+pub fn verify(reply: &GetJobLayersReply, pins: &LayerPins) -> Result<JobLayers, LayerRefusal> {
     let platform = reply.platform.as_ref().map(platform_of).transpose()?;
+    check_pin(
+        pins.platform(),
+        reply.platform.as_ref().map(|layer| layer.version),
+        platform.as_ref().map(PlatformLayerText::hash),
+    )?;
     let box_layer = reply.box_layer.as_ref().map(box_of).transpose()?;
+    check_pin(
+        pins.box_layer(),
+        reply.box_layer.as_ref().map(|layer| layer.version),
+        box_layer.as_ref().map(BoxLayer::hash),
+    )?;
     Ok(JobLayers {
         platform,
         box_layer,
     })
 }
 
-/// The bundle of a Job without a Profile: `default` with its `CLAUDE.md` composed with the
-/// layers of `instructions`, and for a runner other than claude an `AGENTS.md` of the same
-/// text.
+/// Checks the outcome of a `GetJobLayers` call against `pins`.
 ///
-/// The Platform layer applies when present, as the Profile toggle defaults to on. The files
-/// come from the core apply plan for a [`TargetKind::JobBundle`] of the Job runner.
+/// A reply goes through [`verify`]. `UNIMPLEMENTED` from a server without the RPC is no layers
+/// only when `pins` holds no Platform and no Box pin; with a pin it is
+/// [`LayerRefusal::Missing`]. Every other status maps through [`status_refusal`].
 ///
 /// # Errors
 ///
-/// Returns [`LayerRefusal::Compose`] when the composed text is over the cap, the plan refuses
-/// it or the bundle rejects the files.
-pub fn layered_default(
-    default: &Bundle,
-    instructions: &Instructions,
-) -> Result<Bundle, LayerRefusal> {
-    let layers = &instructions.layers;
-    let default_md = default
-        .files()
-        .get(std::path::Path::new(CLAUDE_MD))
-        .map(|raw| String::from_utf8_lossy(raw).into_owned())
-        .unwrap_or_default();
-    let composed = compose(
-        layers.platform(),
-        PlatformLayer::On,
-        &default_md,
-        layers.box_layer(),
-        JOB_CTX_DIR,
-        &[],
-    )
-    .map_err(|_| LayerRefusal::Compose)?;
-    let plan = apply_plan(&PlanInput {
-        kind: TargetKind::JobBundle {
-            runner: instructions.runner,
-        },
-        profile: &Profile::default(),
-        target: &TargetSnapshot::default(),
-        owned: &Owned::default(),
-        trust: Trust::Trusted,
-        composed: Some(&composed),
-        legacy: &[],
-    })
-    .map_err(|_| LayerRefusal::Compose)?;
-    let mut files: BTreeMap<PathBuf, Vec<u8>> = default
-        .files()
-        .iter()
-        .map(|(path, data)| (path.clone(), data.clone()))
-        .collect();
-    for write in plan.writes {
-        for file in write.files {
-            files.insert(PathBuf::from(file.path), file.bytes);
+/// Returns the [`LayerRefusal`] of the failed call or check.
+pub fn fetched(
+    outcome: Result<GetJobLayersReply, Status>,
+    pins: &LayerPins,
+) -> Result<JobLayers, LayerRefusal> {
+    match outcome {
+        Ok(reply) => verify(&reply, pins),
+        Err(status) if status.code() == Code::Unimplemented => {
+            if pins.platform().is_none() && pins.box_layer().is_none() {
+                Ok(JobLayers::default())
+            } else {
+                Err(LayerRefusal::Missing)
+            }
         }
+        Err(status) => Err(status_refusal(&status)),
     }
-    Bundle::from_files(files).map_err(|_| LayerRefusal::Compose)
 }

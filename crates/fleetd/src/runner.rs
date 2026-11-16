@@ -835,6 +835,15 @@ impl<R: Reporter> Drop for JobEndGuard<'_, R> {
     }
 }
 
+/// What [`AgentRunner::load_profile`] kept for one job: the [`Applied`] bundle and whether a
+/// Profile produced it. A job without a Profile, and every judge job, keeps the box bundle laid
+/// out by [`profile_apply::apply_layered`] under [`fleet_core::Profile::default`].
+#[derive(Debug, Clone)]
+struct Loaded {
+    applied: Arc<Applied>,
+    from_profile: bool,
+}
+
 /// Runs the agent for claimed jobs.
 #[derive(Debug)]
 pub struct AgentRunner<R> {
@@ -848,8 +857,7 @@ pub struct AgentRunner<R> {
     kimi_homes: Mutex<HashMap<String, crate::agent::kimi::KimiHome>>,
     carries: Mutex<HashMap<String, Carry>>,
     phases: Mutex<HashMap<String, Phases>>,
-    profiles: Mutex<HashMap<String, Arc<Applied>>>,
-    layered: Mutex<HashMap<String, Arc<Bundle>>>,
+    profiles: Mutex<HashMap<String, Loaded>>,
     notes: Mutex<HashMap<String, Vec<pb::JobEvent>>>,
     tool_paths: Mutex<HashMap<String, String>>,
     tool_preflight: Option<ToolPreflight>,
@@ -931,7 +939,6 @@ impl<R: Reporter> AgentRunner<R> {
             carries: Mutex::new(HashMap::new()),
             phases: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
-            layered: Mutex::new(HashMap::new()),
             notes: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
             tool_preflight: None,
@@ -1038,12 +1045,31 @@ impl<R: Reporter> AgentRunner<R> {
         }
     }
 
-    fn profile_for(&self, job: &Job) -> Option<Arc<Applied>> {
+    fn loaded_for(&self, job: &Job) -> Option<Loaded> {
         self.profiles
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&Self::carry_key(job))
             .cloned()
+    }
+
+    fn profile_for(&self, job: &Job) -> Option<Arc<Applied>> {
+        self.loaded_for(job)
+            .filter(|loaded| loaded.from_profile)
+            .map(|loaded| loaded.applied)
+    }
+
+    fn keep_loaded(&self, job: &Job, applied: Applied, from_profile: bool) {
+        self.profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                Self::carry_key(job),
+                Loaded {
+                    applied: Arc::new(applied),
+                    from_profile,
+                },
+            );
     }
 
     /// The runner kind whose instruction files `job` gets. A judge job runs under claude.
@@ -1057,20 +1083,11 @@ impl<R: Reporter> AgentRunner<R> {
         }
     }
 
-    /// Calls `f` with the bundle `job` runs with: the Profile bundle, else the layered box
-    /// bundle [`AgentRunner::load_profile`] kept, else the box bundle.
+    /// Calls `f` with the bundle `job` runs with: the bundle [`AgentRunner::load_profile`]
+    /// kept, else the box bundle.
     fn with_bundle<T>(&self, job: &Job, f: impl FnOnce(&Bundle) -> T) -> T {
-        if let Some(applied) = self.profile_for(job) {
-            return f(&applied.bundle);
-        }
-        let layered = self
-            .layered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&Self::carry_key(job))
-            .cloned();
-        match layered {
-            Some(bundle) => f(&bundle),
+        match self.loaded_for(job) {
+            Some(loaded) => f(&loaded.applied.bundle),
             None => f(&self.config.bundle),
         }
     }
@@ -1086,23 +1103,28 @@ impl<R: Reporter> AgentRunner<R> {
             attempt: job.attempt,
             r#box: box_name.to_owned(),
         };
-        let reply = self.reporter.job_layers(request).await.map_err(|status| {
+        let pins = layers::job_pins(job)?;
+        let outcome = self.reporter.job_layers(request).await;
+        if let Err(status) = &outcome {
             tracing::warn!(code = ?status.code(), "job layers fetch failed");
-            layers::status_refusal(&status)
-        })?;
+        }
         Ok(Instructions {
-            layers: layers::verify(&reply)?,
+            layers: layers::fetched(outcome, &pins)?,
             runner: Self::runner_kind(job),
         })
     }
 
     /// Fetches the instruction layers of `job` and its Profile blob as box `box_name`, checks
-    /// them against the job's pins, applies the Floor and the box ceilings and keeps the
-    /// result for [`AgentRunner::run`].
+    /// them against the job's pins, applies the Floor and the box ceilings and keeps one
+    /// [`Applied`] per job for [`AgentRunner::run`].
     ///
-    /// Every job fetches its layers, a judge job included. A job without a Profile, and every
-    /// judge job, keeps the box bundle with its `CLAUDE.md` composed with the layers, and an
-    /// `AGENTS.md` of the same text under a runner other than claude.
+    /// The layers must match `Job.layer_pins` through [`layers::fetched`]. Every job fetches
+    /// its layers, a judge job included, and a judge job that carries a Profile is refused
+    /// with [`LayerRefusal::JudgeProfile`] before any fetch. A job without a Profile, and every
+    /// judge job, keeps the box bundle laid out by [`profile_apply::apply_layered`] under
+    /// [`fleet_core::Profile::default`]: its `CLAUDE.md` composed with the layers, and an
+    /// `AGENTS.md` of the same text under a runner other than claude. Only a Profile bundle
+    /// changes the agent argv and prompt.
     ///
     /// The ceilings are [`RunConfig::max_turns`] and [`RunConfig::max_budget_usd`]. Call
     /// [`AgentRunner::clear_profile`] when the job ends.
@@ -1112,21 +1134,24 @@ impl<R: Reporter> AgentRunner<R> {
     /// Returns the [`LoadError`] of a failed fetch or check. The caller must end the job with
     /// [`LoadError::reason`] and must not run the agent: nothing falls back to the box bundle.
     pub async fn load_profile(&self, job: &Job, box_name: &str) -> Result<(), LoadError> {
+        if job.kind() == JobKind::Judge && job.profile.is_some() {
+            return Err(LoadError::Layers(LayerRefusal::JudgeProfile));
+        }
         let instructions = self
             .load_layers(job, box_name)
             .await
             .map_err(LoadError::Layers)?;
-        let Some(reference) = job
-            .profile
-            .as_ref()
-            .filter(|_| job.kind() != JobKind::Judge)
-        else {
-            let bundle = layers::layered_default(&self.config.bundle, &instructions)
-                .map_err(LoadError::Layers)?;
-            self.layered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(Self::carry_key(job), Arc::new(bundle));
+        let Some(reference) = job.profile.as_ref() else {
+            let applied = profile_apply::apply_layered(
+                &fleet_core::Profile::default(),
+                &[],
+                &self.config.bundle,
+                &self.ceilings(),
+                &job.prompt,
+                &instructions,
+            )
+            .map_err(|_| LoadError::Layers(LayerRefusal::Compose))?;
+            self.keep_loaded(job, applied, false);
             return Ok(());
         };
         let request = GetProfileBlobRequest {
@@ -1161,19 +1186,17 @@ impl<R: Reporter> AgentRunner<R> {
             );
         }
         self.queue_dropped_notes(job, &pulled.profile, &pulled.snapshot);
-        self.profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(Self::carry_key(job), Arc::new(applied));
+        self.keep_loaded(job, applied, true);
         Ok(())
     }
 
-    /// Keeps a note for each subagent the job's runner drops, collapsed past `MAX_DROPPED_NOTES`,
-    /// for the first stream of the job.
+    /// Keeps a note for each subagent the job's runner drops, for the first stream of the job.
     ///
-    /// The catalog is the snapshot the core pull just verified, and the selection comes from
-    /// its Profile. A selection that does not resolve, or a runner that drops no subagent,
-    /// keeps nothing.
+    /// `catalog` is the legacy `GetProfileBlobReply.catalog` snapshot the core pull verified,
+    /// and the selection comes from the pulled Profile. A Job submitted after the ADR-0078
+    /// conversion has an empty snapshot and gets no note. At most `MAX_DROPPED_NOTES` items are
+    /// named and the rest collapse into one summary note. A runner that drops no subagent keeps
+    /// nothing, and a selection that does not resolve logs a warning and keeps nothing.
     fn queue_dropped_notes(
         &self,
         job: &Job,
@@ -1351,13 +1374,9 @@ impl<R: Reporter> AgentRunner<R> {
         self.profile_for(job).is_some()
     }
 
-    /// Forgets the Profile and the layered bundle [`AgentRunner::load_profile`] kept for `job`.
+    /// Forgets the [`Applied`] bundle [`AgentRunner::load_profile`] kept for `job`.
     pub fn clear_profile(&self, job: &Job) {
         self.profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&Self::carry_key(job));
-        self.layered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&Self::carry_key(job));
@@ -4014,14 +4033,7 @@ mod tests {
             agent: "kimi".into(),
             ..test_job()
         };
-        runner
-            .profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                AgentRunner::<Replies>::carry_key(&job),
-                Arc::new(applied_with_model("kimi-k2.5")),
-            );
+        runner.keep_loaded(&job, applied_with_model("kimi-k2.5"), true);
         let (_trigger, shutdown) = Shutdown::channel();
         let outcome = runner.run(&job, dir.path(), shutdown).await;
         assert_eq!(outcome.ok(), Some(AgentOutcome::Succeeded));
@@ -4050,14 +4062,7 @@ mod tests {
                 agent: "kimi".into(),
                 ..test_job()
             };
-            runner
-                .profiles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
-                    AgentRunner::<Replies>::carry_key(&job),
-                    Arc::new(applied_with_model(model)),
-                );
+            runner.keep_loaded(&job, applied_with_model(model), true);
             let (_trigger, shutdown) = Shutdown::channel();
             let outcome = runner.run(&job, dir.path(), shutdown).await;
             assert_eq!(
@@ -4091,14 +4096,7 @@ mod tests {
             agent: "kimi".into(),
             ..test_job()
         };
-        runner
-            .profiles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                AgentRunner::<Replies>::carry_key(&job),
-                Arc::new(applied_with_model("a\nb=c")),
-            );
+        runner.keep_loaded(&job, applied_with_model("a\nb=c"), true);
         let spec = runner.agent_spec(&job, dir.path(), &dir.path().join("home"));
         assert!(!spec.argv.iter().any(|arg| arg == "-m"));
         assert_eq!(

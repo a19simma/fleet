@@ -2,6 +2,7 @@
 //! `AGENTS.md`, and the fetch at job setup.
 
 use std::future::{Future, ready};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use fleet_core::catalog::RunnerKind;
@@ -9,9 +10,11 @@ use fleet_core::layer::{BoxLayer as CoreBox, BoxLayerMode as CoreMode, PlatformL
 use fleet_core::profile::PlatformLayer;
 use fleet_core::{Profile, Redactor};
 use fleet_proto::v1::{
-    BoxLayer, BoxLayerMode, GetJobLayersReply, GetJobLayersRequest, Job, JobKind,
-    PlatformLayer as WirePlatform, ReportJobReply, ReportJobRequest,
+    BoxLayer, BoxLayerMode, GetJobLayersReply, GetJobLayersRequest, GetProfileBlobReply,
+    GetProfileBlobRequest, Job, JobKind, PlatformLayer as WirePlatform, ProfileRef, ReportJobReply,
+    ReportJobRequest,
 };
+use fleet_proto::{LayerPins, PinnedLayer, layer_pins_to_wire};
 use fleetd::agent_config::{Bundle, JobDir};
 use fleetd::floor::BoxCeilings;
 use fleetd::layers::{self, Instructions, JobLayers, LayerRefusal};
@@ -60,14 +63,52 @@ fn both(mode: BoxLayerMode) -> Result<GetJobLayersReply, Box<dyn std::error::Err
     })
 }
 
+fn pin(version: i32, hash: &str) -> Option<PinnedLayer> {
+    PinnedLayer::new(u32::try_from(version).ok()?, hash).ok()
+}
+
+fn pins_of(reply: &GetJobLayersReply) -> LayerPins {
+    LayerPins::new(
+        reply
+            .platform
+            .as_ref()
+            .and_then(|l| pin(l.version, &l.hash)),
+        false,
+        reply
+            .box_layer
+            .as_ref()
+            .and_then(|l| pin(l.version, &l.hash)),
+    )
+    .unwrap_or_default()
+}
+
+fn verify_own(reply: &GetJobLayersReply) -> Result<JobLayers, LayerRefusal> {
+    layers::verify(reply, &pins_of(reply))
+}
+
 fn instructions(
     reply: &GetJobLayersReply,
     runner: RunnerKind,
 ) -> Result<Instructions, LayerRefusal> {
     Ok(Instructions {
-        layers: layers::verify(reply)?,
+        layers: verify_own(reply)?,
         runner,
     })
+}
+
+fn layered(
+    reply: &GetJobLayersReply,
+    runner: RunnerKind,
+) -> Result<Bundle, Box<dyn std::error::Error>> {
+    Ok(apply_layered(
+        &Profile::default(),
+        &[],
+        &Bundle::default(),
+        &ceilings(),
+        "do it",
+        &instructions(reply, runner)?,
+    )?
+    .bundle)
 }
 
 fn file(bundle: &Bundle, name: &str) -> Option<String> {
@@ -109,7 +150,7 @@ fn ceilings() -> BoxCeilings {
 
 #[test]
 fn verify_keeps_both_layers() -> TestResult {
-    let layers = layers::verify(&both(BoxLayerMode::Append)?)?;
+    let layers = verify_own(&both(BoxLayerMode::Append)?)?;
     assert_eq!(
         layers.platform().map(PlatformLayerText::text),
         Some(PLATFORM_TEXT)
@@ -128,7 +169,7 @@ fn verify_keeps_the_platform_layer_alone() -> TestResult {
         platform: Some(platform(PLATFORM_TEXT)?),
         box_layer: None,
     };
-    let layers = layers::verify(&reply)?;
+    let layers = verify_own(&reply)?;
     assert_eq!(
         layers.platform().map(PlatformLayerText::text),
         Some(PLATFORM_TEXT)
@@ -143,7 +184,7 @@ fn verify_keeps_the_box_layer_alone_in_replace_mode() -> TestResult {
         platform: None,
         box_layer: Some(box_layer(BoxLayerMode::Replace, BOX_TEXT)?),
     };
-    let layers = layers::verify(&reply)?;
+    let layers = verify_own(&reply)?;
     assert_eq!(layers.platform(), None);
     assert_eq!(
         layers.box_layer().map(CoreBox::mode),
@@ -155,7 +196,7 @@ fn verify_keeps_the_box_layer_alone_in_replace_mode() -> TestResult {
 #[test]
 fn verify_of_an_empty_reply_is_no_layers() -> TestResult {
     assert_eq!(
-        layers::verify(&GetJobLayersReply::default())?,
+        verify_own(&GetJobLayersReply::default())?,
         JobLayers::default()
     );
     Ok(())
@@ -167,7 +208,7 @@ fn a_platform_text_that_differs_from_its_pin_is_refused() -> TestResult {
     if let Some(layer) = reply.platform.as_mut() {
         layer.text.push('!');
     }
-    assert_eq!(layers::verify(&reply), Err(LayerRefusal::PinMismatch));
+    assert_eq!(verify_own(&reply), Err(LayerRefusal::PinMismatch));
     Ok(())
 }
 
@@ -177,7 +218,7 @@ fn a_box_text_that_differs_from_its_pin_is_refused() -> TestResult {
     if let Some(layer) = reply.box_layer.as_mut() {
         layer.hash = platform_hash("another text")?;
     }
-    assert_eq!(layers::verify(&reply), Err(LayerRefusal::PinMismatch));
+    assert_eq!(verify_own(&reply), Err(LayerRefusal::PinMismatch));
     Ok(())
 }
 
@@ -199,7 +240,7 @@ fn a_malformed_hash_is_refused() -> TestResult {
             }),
             box_layer: None,
         };
-        assert_eq!(layers::verify(&reply), Err(LayerRefusal::Hash));
+        assert_eq!(verify_own(&reply), Err(LayerRefusal::Hash));
     }
     Ok(())
 }
@@ -213,7 +254,7 @@ fn a_box_layer_without_a_known_mode_is_refused() -> TestResult {
             platform: None,
             box_layer: Some(layer),
         };
-        assert_eq!(layers::verify(&reply), Err(LayerRefusal::Mode));
+        assert_eq!(verify_own(&reply), Err(LayerRefusal::Mode));
     }
     Ok(())
 }
@@ -229,7 +270,143 @@ fn a_layer_text_over_the_cap_is_refused() -> TestResult {
         }),
         box_layer: None,
     };
-    assert_eq!(layers::verify(&reply), Err(LayerRefusal::TooLarge));
+    assert_eq!(verify_own(&reply), Err(LayerRefusal::TooLarge));
+    Ok(())
+}
+
+fn other_platform(text: &str, version: i32) -> Result<WirePlatform, Box<dyn std::error::Error>> {
+    Ok(WirePlatform {
+        version,
+        ..platform(text)?
+    })
+}
+
+#[test]
+fn a_reply_layer_that_differs_from_the_job_pin_is_refused() -> TestResult {
+    let pinned = both(BoxLayerMode::Append)?;
+    let pins = pins_of(&pinned);
+    let mut other_text = pinned.clone();
+    other_text.platform = Some(platform("other platform rules")?);
+    let mut other_version = pinned.clone();
+    other_version.platform = Some(other_platform(PLATFORM_TEXT, 2)?);
+    let mut other_box = pinned.clone();
+    other_box.box_layer = Some(box_layer(BoxLayerMode::Append, "other box rules")?);
+    let mut negative_version = pinned.clone();
+    negative_version.platform = Some(other_platform(PLATFORM_TEXT, -1)?);
+    for reply in [other_text, other_version, other_box, negative_version] {
+        assert_eq!(
+            layers::verify(&reply, &pins),
+            Err(LayerRefusal::PinMismatch)
+        );
+    }
+    assert_eq!(layers::verify(&pinned, &pins), Ok(verify_own(&pinned)?));
+    Ok(())
+}
+
+#[test]
+fn a_reply_layer_without_a_pin_is_refused() -> TestResult {
+    let reply = both(BoxLayerMode::Append)?;
+    let full = pins_of(&reply);
+    let no_box = LayerPins::new(full.platform().cloned(), false, None)?;
+    let platform_off = LayerPins::new(None, true, full.box_layer().cloned())?;
+    for pins in [LayerPins::default(), no_box, platform_off] {
+        assert_eq!(
+            layers::verify(&reply, &pins),
+            Err(LayerRefusal::PinMismatch)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pinned_layer_missing_from_the_reply_is_refused() -> TestResult {
+    let pins = pins_of(&both(BoxLayerMode::Append)?);
+    let mut no_platform = both(BoxLayerMode::Append)?;
+    no_platform.platform = None;
+    let mut no_box = both(BoxLayerMode::Append)?;
+    no_box.box_layer = None;
+    for reply in [no_platform, no_box, GetJobLayersReply::default()] {
+        let got = layers::verify(&reply, &pins);
+        assert_eq!(got, Err(LayerRefusal::Missing));
+        assert_eq!(
+            got.err().map(LayerRefusal::reason),
+            Some("pinned instruction layer is missing")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unimplemented_is_no_layers_only_for_a_job_without_pins() -> TestResult {
+    let unimplemented = || Err(Status::unimplemented("secret server text"));
+    assert_eq!(
+        layers::fetched(unimplemented(), &LayerPins::default()),
+        Ok(JobLayers::default())
+    );
+    let off = LayerPins::new(None, true, None)?;
+    assert_eq!(
+        layers::fetched(unimplemented(), &off),
+        Ok(JobLayers::default())
+    );
+    Ok(())
+}
+
+#[test]
+fn unimplemented_with_a_pin_is_refused() -> TestResult {
+    let full = pins_of(&both(BoxLayerMode::Append)?);
+    let platform_only = LayerPins::new(full.platform().cloned(), false, None)?;
+    let box_only = LayerPins::new(None, false, full.box_layer().cloned())?;
+    for pins in [full, platform_only, box_only] {
+        let got = layers::fetched(Err(Status::unimplemented("secret server text")), &pins);
+        assert_eq!(got, Err(LayerRefusal::Missing));
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_job_pins_are_refused() -> TestResult {
+    let hash = platform_hash(PLATFORM_TEXT)?;
+    let good = fleet_proto::v1::LayerPin {
+        version: 1,
+        hash: hash.clone(),
+    };
+    let rows = [
+        fleet_proto::v1::JobLayerPins {
+            platform: Some(fleet_proto::v1::LayerPin {
+                version: 0,
+                hash: hash.clone(),
+            }),
+            ..Default::default()
+        },
+        fleet_proto::v1::JobLayerPins {
+            box_layer: Some(fleet_proto::v1::LayerPin {
+                version: 1,
+                hash: hash.to_uppercase(),
+            }),
+            ..Default::default()
+        },
+        fleet_proto::v1::JobLayerPins {
+            platform: Some(good.clone()),
+            platform_off: true,
+            box_layer: None,
+        },
+    ];
+    for pins in rows {
+        let job = Job {
+            layer_pins: Some(pins),
+            ..Job::default()
+        };
+        assert_eq!(layers::job_pins(&job), Err(LayerRefusal::Pins));
+    }
+    let job = Job {
+        layer_pins: Some(fleet_proto::v1::JobLayerPins {
+            platform: Some(good),
+            ..Default::default()
+        }),
+        ..Job::default()
+    };
+    assert!(layers::job_pins(&job)?.platform().is_some());
+    assert_eq!(layers::job_pins(&Job::default()), Ok(LayerPins::default()));
     Ok(())
 }
 
@@ -251,10 +428,7 @@ fn each_failed_status_maps_to_a_fixed_refusal() {
 
 #[test]
 fn a_job_without_a_profile_composes_the_default_text_between_the_layers() -> TestResult {
-    let bundle = layers::layered_default(
-        &Bundle::default(),
-        &instructions(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?,
-    )?;
+    let bundle = layered(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?;
     let want = format!(
         "{PLATFORM_TEXT}\n{}{BOX_TEXT}",
         ensure_newline(&default_md())
@@ -274,10 +448,7 @@ fn ensure_newline(text: &str) -> String {
 
 #[test]
 fn a_replace_box_layer_drops_the_default_text_and_keeps_the_platform_layer() -> TestResult {
-    let bundle = layers::layered_default(
-        &Bundle::default(),
-        &instructions(&both(BoxLayerMode::Replace)?, RunnerKind::Claude)?,
-    )?;
+    let bundle = layered(&both(BoxLayerMode::Replace)?, RunnerKind::Claude)?;
     assert_eq!(
         file(&bundle, "CLAUDE.md"),
         Some(format!("{PLATFORM_TEXT}\n{BOX_TEXT}"))
@@ -286,19 +457,17 @@ fn a_replace_box_layer_drops_the_default_text_and_keeps_the_platform_layer() -> 
 }
 
 #[test]
-fn no_layers_keep_the_default_bundle_for_claude() -> TestResult {
-    let bundle = layers::layered_default(&Bundle::default(), &Instructions::default())?;
-    assert_eq!(bundle.sha256(), Bundle::default().sha256());
+fn no_layers_keep_the_default_instructions_for_claude() -> TestResult {
+    let bundle = layered(&GetJobLayersReply::default(), RunnerKind::Claude)?;
+    assert_eq!(file(&bundle, "CLAUDE.md"), Some(default_md()));
+    assert_eq!(file(&bundle, "AGENTS.md"), None);
     Ok(())
 }
 
 #[test]
 fn codex_and_kimi_get_agents_md_with_the_claude_md_bytes() -> TestResult {
     for runner in [RunnerKind::Codex, RunnerKind::Kimi] {
-        let bundle = layers::layered_default(
-            &Bundle::default(),
-            &instructions(&both(BoxLayerMode::Append)?, runner)?,
-        )?;
+        let bundle = layered(&both(BoxLayerMode::Append)?, runner)?;
         let claude = file(&bundle, "CLAUDE.md");
         assert!(
             claude
@@ -380,6 +549,7 @@ fn a_profile_job_under_codex_or_kimi_gets_agents_md() -> TestResult {
 struct Served {
     reply: Result<GetJobLayersReply, Code>,
     asked: Arc<Mutex<Vec<GetJobLayersRequest>>>,
+    blobs: Arc<AtomicUsize>,
 }
 
 impl Served {
@@ -387,7 +557,15 @@ impl Served {
         Self {
             reply,
             asked: Arc::new(Mutex::new(Vec::new())),
+            blobs: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
@@ -413,9 +591,17 @@ impl Reporter for Served {
                 .map_err(|code| Status::new(code, "server text")),
         )
     }
+
+    fn profile_blob(
+        &self,
+        _request: GetProfileBlobRequest,
+    ) -> impl Future<Output = Result<GetProfileBlobReply, Status>> + Send {
+        self.blobs.fetch_add(1, Ordering::SeqCst);
+        ready(Err(Status::unavailable("server text")))
+    }
 }
 
-fn job(agent: &str, kind: JobKind) -> Job {
+fn unpinned_job(agent: &str, kind: JobKind) -> Job {
     Job {
         job_id: "job1".into(),
         attempt: 2,
@@ -424,6 +610,23 @@ fn job(agent: &str, kind: JobKind) -> Job {
         agent: agent.into(),
         kind: kind.into(),
         ..Job::default()
+    }
+}
+
+fn job(agent: &str, kind: JobKind) -> Job {
+    Job {
+        layer_pins: both(BoxLayerMode::Append)
+            .ok()
+            .map(|reply| layer_pins_to_wire(&pins_of(&reply))),
+        ..unpinned_job(agent, kind)
+    }
+}
+
+fn profile_ref() -> ProfileRef {
+    ProfileRef {
+        name: "p".into(),
+        version: 1,
+        hash: Profile::default().hash().to_string(),
     }
 }
 
@@ -475,24 +678,103 @@ async fn a_pin_mismatch_fails_the_job_and_keeps_no_bundle() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_default_reporter_fails_every_job_closed() {
-    struct Bare;
-    impl Reporter for Bare {
-        fn report(
-            &self,
-            _request: ReportJobRequest,
-        ) -> impl Future<Output = Result<ReportJobReply, Status>> + Send {
-            ready(Ok(ReportJobReply::default()))
-        }
+struct Bare;
+
+impl Reporter for Bare {
+    fn report(
+        &self,
+        _request: ReportJobRequest,
+    ) -> impl Future<Output = Result<ReportJobReply, Status>> + Send {
+        ready(Ok(ReportJobReply::default()))
     }
+}
+
+#[tokio::test]
+async fn the_default_reporter_fails_a_pinned_job_closed() -> TestResult {
+    let dir = TempDir::new()?;
     let agent = AgentRunner::new(RunConfig::new("claude", true), Bare, Redactor::default());
+    let job = job("codex", JobKind::Agent);
+    let got = agent.load_profile(&job, "boxa").await;
+    assert_eq!(got, Err(LoadError::Layers(LayerRefusal::Missing)));
     assert_eq!(
-        agent
-            .load_profile(&job("claude", JobKind::Agent), "boxa")
-            .await,
-        Err(LoadError::Layers(LayerRefusal::Fetch))
+        got.as_ref().err().map(LoadError::reason),
+        Some("pinned instruction layer is missing")
     );
+    let spec = agent.agent_spec(&job, dir.path(), dir.path());
+    assert_eq!(spec.stamp.bundle_sha, Bundle::default().sha256());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_default_reporter_loads_an_unpinned_job_with_no_layers() -> TestResult {
+    let agent = AgentRunner::new(RunConfig::new("claude", true), Bare, Redactor::default());
+    let job = unpinned_job("codex", JobKind::Agent);
+    agent.load_profile(&job, "boxa").await?;
+    let want = layered(&GetJobLayersReply::default(), RunnerKind::Codex)?;
+    assert_eq!(file(&want, "CLAUDE.md"), Some(default_md()));
+    let dir = TempDir::new()?;
+    let spec = agent.agent_spec(&job, dir.path(), dir.path());
+    assert_eq!(spec.stamp.bundle_sha, want.sha256());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reply_that_differs_from_the_job_pins_fails_and_keeps_no_bundle() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut reply = both(BoxLayerMode::Append)?;
+    reply.box_layer = Some(box_layer(BoxLayerMode::Append, "other box rules")?);
+    let served = Served::new(Ok(reply));
+    let agent = runner(served.clone());
+    let job = job("claude", JobKind::Agent);
+    let got = agent.load_profile(&job, "boxa").await;
+    assert_eq!(got, Err(LoadError::Layers(LayerRefusal::PinMismatch)));
+    assert_eq!(
+        got.as_ref().err().map(LoadError::reason),
+        Some("instruction layer does not match its pin")
+    );
+    let spec = agent.agent_spec(&job, dir.path(), dir.path());
+    assert_eq!(spec.stamp.bundle_sha, Bundle::default().sha256());
+    assert_eq!(served.asked(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reply_missing_a_pinned_layer_fails_and_keeps_no_bundle() -> TestResult {
+    let dir = TempDir::new()?;
+    let mut reply = both(BoxLayerMode::Append)?;
+    reply.box_layer = None;
+    let served = Served::new(Ok(reply));
+    let agent = runner(served.clone());
+    let mut job = job("claude", JobKind::Agent);
+    job.profile = Some(profile_ref());
+    assert_eq!(
+        agent.load_profile(&job, "boxa").await,
+        Err(LoadError::Layers(LayerRefusal::Missing))
+    );
+    let spec = agent.agent_spec(&job, dir.path(), dir.path());
+    assert_eq!(spec.stamp.bundle_sha, Bundle::default().sha256());
+    assert_eq!(served.blobs.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_judge_job_with_a_profile_is_refused_before_any_fetch() -> TestResult {
+    let dir = TempDir::new()?;
+    let served = Served::new(Ok(both(BoxLayerMode::Append)?));
+    let agent = runner(served.clone());
+    let mut job = job("claude", JobKind::Judge);
+    job.profile = Some(profile_ref());
+    let got = agent.load_profile(&job, "boxa").await;
+    assert_eq!(got, Err(LoadError::Layers(LayerRefusal::JudgeProfile)));
+    assert_eq!(
+        got.as_ref().err().map(LoadError::reason),
+        Some("judge job must not carry a profile")
+    );
+    assert_eq!(served.asked(), 0);
+    assert_eq!(served.blobs.load(Ordering::SeqCst), 0);
+    let spec = agent.agent_spec(&job, dir.path(), dir.path());
+    assert_eq!(spec.stamp.bundle_sha, Bundle::default().sha256());
+    Ok(())
 }
 
 #[tokio::test]
@@ -503,10 +785,7 @@ async fn codex_and_kimi_stamps_read_the_layered_bundle() -> TestResult {
         let agent = runner(served.clone());
         let job = job(agent_name, JobKind::Agent);
         agent.load_profile(&job, "boxa").await?;
-        let want = layers::layered_default(
-            &Bundle::default(),
-            &instructions(&both(BoxLayerMode::Append)?, kind)?,
-        )?;
+        let want = layered(&both(BoxLayerMode::Append)?, kind)?;
         let spec = agent.agent_spec(&job, dir.path(), dir.path());
         assert_eq!(spec.stamp.bundle_sha, want.sha256());
         assert_ne!(spec.stamp.bundle_sha, Bundle::default().sha256());
@@ -532,10 +811,7 @@ async fn a_judge_job_fetches_its_layers_and_runs_under_claude() -> TestResult {
     let agent = runner(served.clone());
     let job = job("codex", JobKind::Judge);
     agent.load_profile(&job, "boxa").await?;
-    let want = layers::layered_default(
-        &Bundle::default(),
-        &instructions(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?,
-    )?;
+    let want = layered(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?;
     let spec = agent.agent_spec(&job, dir.path(), dir.path());
     assert_eq!(spec.stamp.bundle_sha, want.sha256());
     assert_eq!(
@@ -557,10 +833,7 @@ fn env_dir(spec: &fleetd::runner::AgentSpec, name: &str) -> Result<std::path::Pa
 }
 
 fn composed_for(runner: RunnerKind) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let bundle = layers::layered_default(
-        &Bundle::default(),
-        &instructions(&both(BoxLayerMode::Append)?, runner)?,
-    )?;
+    let bundle = layered(&both(BoxLayerMode::Append)?, runner)?;
     Ok(bundle.agents_md().ok_or("no AGENTS.md")?.to_vec())
 }
 
@@ -599,10 +872,7 @@ async fn claude_reads_claude_md_from_the_config_dir_it_is_started_with() -> Test
     let agent = runner(Served::new(Ok(both(BoxLayerMode::Append)?)));
     let job = job("claude", JobKind::Agent);
     agent.load_profile(&job, "boxa").await?;
-    let bundle = layers::layered_default(
-        &Bundle::default(),
-        &instructions(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?,
-    )?;
+    let bundle = layered(&both(BoxLayerMode::Append)?, RunnerKind::Claude)?;
     let job_dir = JobDir::create(dir.path(), "job1", &bundle)?;
     let spec = agent.agent_spec(&job, &dir.path().join("work"), &job_dir.home());
     assert_eq!(spec.stamp.bundle_sha, bundle.sha256());
@@ -652,5 +922,78 @@ fn a_kimi_home_that_fails_after_writing_agents_md_leaves_nothing() -> TestResult
     assert!(built.is_err());
     assert!(root.path().join(".kimi").is_dir());
     assert!(!root.path().join(".kimi").join("job1").exists());
+    Ok(())
+}
+
+fn no_profile_permissions(
+    bundle: &Bundle,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let applied = apply_layered(
+        &Profile::default(),
+        &[],
+        bundle,
+        &ceilings(),
+        "do it",
+        &Instructions::default(),
+    )?;
+    let raw = file(&applied.bundle, "settings.json").ok_or("no settings.json")?;
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    Ok(value.get("permissions").cloned().ok_or("no permissions")?)
+}
+
+#[test]
+fn a_no_profile_job_keeps_the_custom_bundle_permissions_with_the_floor() -> TestResult {
+    let settings = serde_json::json!({
+        "permissions": {
+            "allow": ["Read", "Bash(git push origin)"],
+            "deny": ["Bash(rm *)"],
+            "defaultMode": "plan",
+            "additionalDirectories": ["/srv/shared"],
+        }
+    });
+    let bundle = Bundle::from_files([("settings.json", serde_json::to_vec(&settings)?)])?;
+    let permissions = no_profile_permissions(&bundle)?;
+    assert_eq!(
+        permissions.get("defaultMode"),
+        Some(&serde_json::json!("plan"))
+    );
+    assert_eq!(
+        permissions.get("additionalDirectories"),
+        Some(&serde_json::json!(["/srv/shared"]))
+    );
+    let deny = permissions
+        .get("deny")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no deny")?;
+    assert!(deny.contains(&serde_json::json!("Bash(rm *)")));
+    for entry in fleetd::floor::FLOOR_DENY {
+        assert!(deny.contains(&serde_json::json!(entry)), "missing {entry}");
+    }
+    let allow = permissions
+        .get("allow")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no allow")?;
+    assert!(allow.contains(&serde_json::json!("Read")));
+    assert!(!allow.contains(&serde_json::json!("Bash(git push origin)")));
+    Ok(())
+}
+
+#[test]
+fn a_no_profile_job_on_the_stock_bundle_gets_the_floor() -> TestResult {
+    let permissions = no_profile_permissions(&Bundle::default())?;
+    let deny = permissions
+        .get("deny")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no deny")?;
+    for entry in fleetd::floor::FLOOR_DENY {
+        assert!(deny.contains(&serde_json::json!(entry)), "missing {entry}");
+    }
+    let allow = permissions
+        .get("allow")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no allow")?;
+    for entry in fleetd::floor::FLOOR_ALLOW {
+        assert!(allow.contains(&serde_json::json!(entry)), "missing {entry}");
+    }
     Ok(())
 }
