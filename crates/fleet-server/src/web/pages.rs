@@ -76,8 +76,20 @@ pub(super) const NAV_SCRIPT_PATH: &str = "/static/navfocus.js";
 /// Heading rendered by the home page.
 pub const HOME_MARKER: &str = "fleet";
 
-/// The largest request body any web route reads, in bytes.
+/// The largest request body a web route reads, in bytes, except a layer edit route,
+/// which reads up to [`MAX_LAYER_FORM_BYTES`].
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Bytes a layer form reserves for every field other than the layer text, the CSRF token included.
+pub const LAYER_FORM_FIELDS_BYTES: usize = 1024;
+
+/// The largest request body a layer edit route reads, in bytes.
+///
+/// A form-encoded layer text of [`fleet_proto::MAX_LAYER_TEXT_BYTES`] bytes grows to at most
+/// three times that size, so a cap-sized text plus [`LAYER_FORM_FIELDS_BYTES`] reaches the
+/// handler, and the store refuses an over-cap text with its fixed message.
+pub const MAX_LAYER_FORM_BYTES: usize =
+    3 * fleet_proto::MAX_LAYER_TEXT_BYTES + LAYER_FORM_FIELDS_BYTES;
 
 const CSRF_HEADER: &str = "x-csrf-token";
 const SESSION_ID_LEN: usize = 64;
@@ -566,6 +578,7 @@ fn builder(
         .discover()
         .origin_policy(OriginPolicy::new().trust_origins(origins.iter().cloned()))
         .layer(BodyLimit::max(MAX_BODY_BYTES))
+        .layer(BodyLimit::max(MAX_LAYER_FORM_BYTES).at(super::layers::PATH))
         .app_context(AuthSlot(auth))
         .app_context(CredentialSlot(credentials))
         .app_context(ConsoleSlot(store))
