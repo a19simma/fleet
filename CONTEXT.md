@@ -261,7 +261,7 @@ The default minisign public key embedded in the fleetd binary from `crates/fleet
 _Avoid_: update.pub, signing key
 
 **Release feed**:
-The feed is the signed `manifest.json` and `manifest.json.minisig` of the latest published GitHub release of `FLEET_UPDATE_REPO`, which the server fetches itself on a timer. Fully built (ADR-0060): the redirect-following fetcher (`ReleaseFetcher`, ADR-0061), the cache, seq gate and poller (`update_feed`), and the relay wiring: `UpdateRelay::from_feed` serves the cache and `main.rs` spawns the poller only when `FLEET_UPDATE_REPO` is set. The Deployment sets it to the public repository. File mode (`FLEET_UPDATE_MANIFEST`) stays as break-glass (ADR-0060, ADR-0061).
+The feed is the signed `manifest.json` and `manifest.json.minisig` of the latest published release of `FLEET_UPDATE_REPO`, which the server fetches itself on a timer. The release source is Forgejo (ADR-0082): the feed URL `https://{FLEET_UPDATE_HOST}/{owner}/{repo}/releases/download/latest/manifest.json` and the single allowed host are not built, and the built fetcher still reads `github.com`. Fully built (ADR-0060): the redirect-following fetcher (`ReleaseFetcher`, ADR-0061), the cache, seq gate and poller (`update_feed`), and the relay wiring: `UpdateRelay::from_feed` serves the cache and `main.rs` spawns the poller only when `FLEET_UPDATE_REPO` is set. The Deployment sets it to the public repository. File mode (`FLEET_UPDATE_MANIFEST`) stays as break-glass (ADR-0060, ADR-0061).
 _Avoid_: update channel, manifest URL
 
 **Update relay**:

@@ -1,6 +1,6 @@
 # Redirects for release downloads over the no-redirect transport
 
-Status: Proposed 2026-11-07, fully built (FEED-3 to FEED-7). The operator decided every point below. Amends the scope
+Status: Superseded in part by ADR-0082 (first-hop host and redirect hosts: the configured Forgejo host only, not built). Proposed 2026-11-07, fully built (FEED-3 to FEED-7). The operator decided every point below. Amends the scope
 of the "follows no redirect" rule of ADR-0059. Builds on ADR-0060. The tasks were FEED-2 to
 FEED-7.
 
