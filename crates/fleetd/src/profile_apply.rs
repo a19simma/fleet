@@ -1236,6 +1236,21 @@ mod tests {
     }
 
     #[test]
+    fn a_no_profile_bundle_allow_only_the_floor_covers_keeps_the_floor_allow_alone()
+    -> Result<(), ApplyError> {
+        let default =
+            Bundle::from_files([(SETTINGS, br#"{"permissions":{"allow":["Edit"]}}"#.to_vec())])?;
+        let applied = apply_profile(&Profile::default(), &default, &ceilings(), "fix it")?;
+        let raw = body(&applied, SETTINGS).unwrap_or_default();
+        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let want: Vec<Value> = floor::FLOOR_ALLOW.iter().map(|a| json!(a)).collect();
+        assert_eq!(value["permissions"]["allow"], Value::Array(want));
+        assert!(!applied.argv.iter().any(|arg| arg == "--allowedTools"));
+        assert_eq!(applied.dropped_allows, vec!["Edit".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
     fn dropped_allows_have_no_repeats() -> Result<(), ApplyError> {
         let profile = Profile {
             allow: vec!["Edit".to_owned(), "Edit".to_owned()],

@@ -313,4 +313,15 @@ mod tests {
         assert_eq!(error.map(|e| e.to_string()), Some(PARTIAL.to_owned()));
         Ok(())
     }
+
+    #[test]
+    fn one_item_failing_with_exit_2_ends_as_a_usage_partial() -> Result<(), CliError> {
+        let mut failures = Failures::default();
+        let mut out = Vec::new();
+        failures.report(&mut out, "a", &CliError::Usage("x".into()))?;
+        let error = failures.finish().err();
+        assert!(matches!(&error, Some(CliError::Usage(text)) if text == PARTIAL));
+        assert_eq!(error.as_ref().map(CliError::exit_code), Some(2));
+        Ok(())
+    }
 }
