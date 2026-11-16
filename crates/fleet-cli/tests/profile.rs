@@ -947,6 +947,37 @@ mod local_verbs {
     }
 
     #[tokio::test]
+    async fn rm_proceeds_past_a_missing_object() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = target(home.path(), "one\n");
+        capture(home.path(), "a", &dir).await;
+        put(&dir, "CLAUDE.md", b"two\n");
+        capture(home.path(), "b", &dir).await;
+        let missing = stored_hash(home.path(), "b");
+        std::fs::remove_file(
+            root(home.path())
+                .path()
+                .join("objects")
+                .join(format!("{missing}.json")),
+        )
+        .unwrap();
+        let (result, out) = fleet(home.path(), &["profile", "rm", "a"]).await;
+        result.unwrap();
+        assert_eq!(out, "removed a\n");
+        let left: Vec<String> = store(home.path())
+            .read_refs_for_repair()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.as_str().to_owned())
+            .collect();
+        assert_eq!(left, ["b"]);
+        let (result, out) = fleet(home.path(), &["profile", "rm", "b"]).await;
+        result.unwrap();
+        assert_eq!(out, "removed b\n");
+        assert_eq!(names(home.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn rm_refuses_the_active_ref_without_force() {
         let home = tempfile::tempdir().unwrap();
         let dir = target(home.path(), "one\n");

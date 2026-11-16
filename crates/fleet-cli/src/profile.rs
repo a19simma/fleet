@@ -528,19 +528,28 @@ pub mod local {
         }
     }
 
-    pub(crate) fn store_error(e: StoreError) -> CliError {
-        match e {
-            StoreError::LockHeld => CliError::Conflict(LOCK_HELD),
-            StoreError::Tampered
-            | StoreError::NotRegularFile
-            | StoreError::MissingObject
-            | StoreError::InvalidRefs => CliError::Content(TAMPERED),
-            StoreError::TooLarge => CliError::Content(CAP),
-            StoreError::InvalidRefName | StoreError::NotAbsolute | StoreError::ForbiddenRoot => {
-                CliError::Usage(e.to_string())
+    impl From<StoreError> for CliError {
+        /// Maps a store failure to its exit class: a held lock is a conflict (4), a failed
+        /// verification or a cap is refused content (5), a bad name or root is usage (2).
+        fn from(e: StoreError) -> Self {
+            match e {
+                StoreError::LockHeld => Self::Conflict(LOCK_HELD),
+                StoreError::Tampered
+                | StoreError::NotRegularFile
+                | StoreError::MissingObject
+                | StoreError::InvalidRefs => Self::Content(TAMPERED),
+                StoreError::TooLarge => Self::Content(CAP),
+                StoreError::InvalidRefName
+                | StoreError::NotAbsolute
+                | StoreError::ForbiddenRoot => Self::Usage(e.to_string()),
+                StoreError::Io(kind) => Self::Io(kind.into()),
             }
-            StoreError::Io(kind) => CliError::Io(kind.into()),
         }
+    }
+
+    /// [`CliError::from`] for a [`StoreError`], kept for `map_err` call sites.
+    pub(crate) fn store_error(e: StoreError) -> CliError {
+        CliError::from(e)
     }
 
     pub(crate) fn capture_refusal(e: CaptureError) -> CliError {
@@ -1176,7 +1185,7 @@ pub mod local {
         let root = paths.store_root(env, store)?;
         let opened = Store::open(&root).map_err(store_error)?;
         let lock = opened.lock().map_err(store_error)?;
-        let refs = opened.read_refs().map_err(store_error)?;
+        let refs = opened.read_refs_for_repair().map_err(store_error)?;
         let entry = refs.get(&name).ok_or(CliError::Refused(UNKNOWN_REF))?;
         if !force {
             if is_baseline(&name, entry) {

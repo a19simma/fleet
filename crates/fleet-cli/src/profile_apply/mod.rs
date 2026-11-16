@@ -41,10 +41,10 @@ use record::{Journal, Phase, Txn, Unit, active_json, parse_strict};
 
 use crate::CliError;
 use crate::profile::local::{
-    CAP, HOSTILE_PATH, MANAGED_BLOCK, NAME_TAKEN, SETTINGS, SYMLINK, TAMPERED, UNKNOWN_REF,
-    capture_refusal, scan_secrets, target_id,
+    CAP, HOSTILE_PATH, MANAGED_BLOCK, NAME_TAKEN, SETTINGS, SYMLINK, UNKNOWN_REF, capture_refusal,
+    scan_secrets, target_id,
 };
-use crate::profile_store::{RefEntry, RefName, Store, StoreError, StoreLock};
+use crate::profile_store::{RefEntry, RefName, Store, StoreLock};
 
 /// Exit 4: the journal is malformed or names a path the guard refuses; it is kept.
 pub const JOURNAL_INVALID: &str =
@@ -210,14 +210,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
             let _ = write!(out, "{b:02x}");
             out
         })
-}
-
-fn store_error(e: StoreError) -> CliError {
-    match e {
-        StoreError::Io(kind) => CliError::Io(kind.into()),
-        StoreError::TooLarge => CliError::Content(CAP),
-        _ => CliError::Content(TAMPERED),
-    }
 }
 
 fn plan_error(e: PlanError) -> CliError {
@@ -410,7 +402,7 @@ pub fn drifted_paths(fs: &impl Fs, store: &Store, target: &Path) -> Result<Vec<S
     let Some(applied) = read_manifest(fs, &Paths::new(store, target))? else {
         return Ok(Vec::new());
     };
-    let active = store.get(&applied.hash).map_err(store_error)?;
+    let active = store.get(&applied.hash).map_err(CliError::from)?;
     let snapshot = read_target(fs, target)?;
     Ok(drift::drifted_paths(&applied, &active, &snapshot))
 }
@@ -456,9 +448,9 @@ fn prepare(
     options: &SwitchOptions,
 ) -> Result<Prepared, CliError> {
     let mode = &options.mode;
-    let refs = store.read_refs().map_err(store_error)?;
+    let refs = store.read_refs().map_err(CliError::from)?;
     let hash = refs.get(name).ok_or(CliError::Refused(UNKNOWN_REF))?.hash;
-    let profile = store.get(&hash).map_err(store_error)?;
+    let profile = store.get(&hash).map_err(CliError::from)?;
     let previous = read_manifest(fs, paths)?;
     let owned = previous
         .as_ref()
@@ -466,7 +458,7 @@ fn prepare(
     let snapshot = read_target(fs, &paths.target)?;
     let drift = match &previous {
         Some(applied) => {
-            let active = store.get(&applied.hash).map_err(store_error)?;
+            let active = store.get(&applied.hash).map_err(CliError::from)?;
             drift::drifted_paths(applied, &active, &snapshot)
         }
         None => Vec::new(),
@@ -517,11 +509,11 @@ fn store_capture(
     name: &RefName,
     profile: &Profile,
 ) -> Result<(), CliError> {
-    let mut refs = store.read_refs().map_err(store_error)?;
+    let mut refs = store.read_refs().map_err(CliError::from)?;
     if refs.get(name).is_some() {
         return Err(CliError::Conflict(NAME_TAKEN));
     }
-    let hash = store.put(lock, profile).map_err(store_error)?;
+    let hash = store.put(lock, profile).map_err(CliError::from)?;
     refs.insert(
         name.clone(),
         RefEntry {
@@ -530,7 +522,7 @@ fn store_capture(
             provenance: CAPTURE_PROVENANCE.to_owned(),
         },
     );
-    store.write_refs(lock, &refs).map_err(store_error)
+    store.write_refs(lock, &refs).map_err(CliError::from)
 }
 
 /// Plans the switch of `target` to `name` with the checks of [`switch_with`] and writes

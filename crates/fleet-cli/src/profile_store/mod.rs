@@ -31,7 +31,7 @@ pub enum StoreError {
     NotAbsolute,
     /// The chosen root lies inside `~/.config/fleet`.
     ForbiddenRoot,
-    /// Another live process holds the store lock.
+    /// Another open descriptor holds the store lock.
     LockHeld,
     /// A stored object's bytes do not match its hash.
     Tampered,
@@ -290,11 +290,13 @@ impl Store {
         &self.root
     }
 
-    /// Takes the single-writer lock, recovering a lock left by a pid that no longer runs.
+    /// Takes the single-writer lock: an exclusive `flock` on `<root>/lock`, held until the
+    /// returned [`StoreLock`] drops or the process exits.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::LockHeld`] when a live process, or an unreadable lock, holds it.
+    /// Returns [`StoreError::LockHeld`] when another open descriptor holds the lock, else
+    /// [`StoreError::Io`].
     pub fn lock(&self) -> Result<StoreLock, StoreError> {
         lock::acquire(&self.root.join("lock"))
     }
@@ -354,13 +356,7 @@ impl Store {
     /// non-hex hash, [`StoreError::MissingObject`] for a hash with no object,
     /// [`StoreError::TooLarge`] past the cap.
     pub fn read_refs(&self) -> Result<Refs, StoreError> {
-        let file = match open_no_follow(&self.root.join("refs.json")) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Refs::default()),
-            Err(_) => return Err(StoreError::InvalidRefs),
-        };
-        let bytes = read_capped(file, MAX_PROFILE_JSON_BYTES)?;
-        let refs: Refs = serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRefs)?;
+        let refs = self.read_refs_for_repair()?;
         for (_, entry) in refs.iter() {
             match std::fs::symlink_metadata(self.object_path(&entry.hash)) {
                 Ok(meta) if meta.file_type().is_file() => {}
@@ -369,6 +365,23 @@ impl Store {
             }
         }
         Ok(refs)
+    }
+
+    /// Reads `refs.json` without checking that the named objects exist, so `rm` can drop a
+    /// ref whose object is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidRefs`] for bad JSON, duplicate keys, a bad name or a
+    /// non-hex hash, and [`StoreError::TooLarge`] past the cap.
+    pub fn read_refs_for_repair(&self) -> Result<Refs, StoreError> {
+        let file = match open_no_follow(&self.root.join("refs.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Refs::default()),
+            Err(_) => return Err(StoreError::InvalidRefs),
+        };
+        let bytes = read_capped(file, MAX_PROFILE_JSON_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRefs)
     }
 
     /// Every hash with a regular file at `objects/<hash>.json`, in hash order. Other entries

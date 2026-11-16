@@ -9,7 +9,7 @@ use std::path::Path;
 use fleet_core::profile::projection::{self, Plan, Prior, TargetKind, TargetSnapshot};
 use serde_json::{Map, Value};
 
-use super::{BASELINE, store_error};
+use super::BASELINE;
 use crate::CliError;
 use crate::profile::local::{scan_secrets, target_id};
 use crate::profile_store::{RefEntry, RefName, Refs, Store, StoreLock};
@@ -90,9 +90,9 @@ pub(super) fn capture(
         return Err(CliError::Conflict(BASELINE));
     }
     scan_secrets(&captured.profile)?;
-    let hash = store.put(lock, &captured.profile).map_err(store_error)?;
+    let hash = store.put(lock, &captured.profile).map_err(CliError::from)?;
     let id = target_id(target);
-    let mut refs = store.read_refs().map_err(store_error)?;
+    let mut refs = store.read_refs().map_err(CliError::from)?;
     let name = name_for(&refs, &id)?;
     refs.insert(
         name,
@@ -102,5 +102,5 @@ pub(super) fn capture(
             provenance: id,
         },
     );
-    store.write_refs(lock, &refs).map_err(store_error)
+    store.write_refs(lock, &refs).map_err(CliError::from)
 }

@@ -289,30 +289,15 @@ fn second_writer_sees_lock_held() -> TestResult {
 }
 
 #[test]
-fn stale_lock_from_dead_pid_is_recovered() -> TestResult {
+fn lock_file_content_is_ignored() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = open(dir.path())?;
-    let mut child = std::process::Command::new("true").spawn()?;
-    let dead = child.id();
-    child.wait()?;
     let lock_path = store.root().join("lock");
-    std::fs::write(&lock_path, format!("{dead}\n"))?;
+    std::fs::write(&lock_path, "1\n")?;
     let lock = store.lock()?;
-    assert_eq!(
-        std::fs::read_to_string(&lock_path)?.trim(),
-        std::process::id().to_string()
-    );
     drop(lock);
-    assert!(!lock_path.exists());
-    Ok(())
-}
-
-#[test]
-fn unreadable_lock_content_counts_as_held() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let store = open(dir.path())?;
-    std::fs::write(store.root().join("lock"), "not a pid")?;
-    assert_eq!(store.lock().err(), Some(StoreError::LockHeld));
+    assert_eq!(std::fs::read_to_string(&lock_path)?, "1\n");
+    assert!(store.lock().is_ok());
     Ok(())
 }
 
@@ -379,6 +364,77 @@ fn root_inside_the_config_dir_is_refused() {
         Err(StoreError::ForbiddenRoot)
     );
     assert!(resolved(Some("/home/u/.config/fleetx"), None, None).is_ok());
+}
+
+fn real_root(home: &Path, flag: &Path) -> Result<StoreRoot, StoreError> {
+    resolve_store_root(Some(flag), None, None, home, home)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_the_store_root_is_the_same_root() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let real = home.path().join("store");
+    std::fs::create_dir(&real)?;
+    let link = home.path().join("alias");
+    std::os::unix::fs::symlink(&real, &link)?;
+    let direct = real_root(home.path(), &real)?;
+    let via_link = real_root(home.path(), &link)?;
+    assert_eq!(direct, via_link);
+    assert_eq!(
+        real_root(home.path(), &link.join("sub"))?,
+        real_root(home.path(), &real.join("sub"))?
+    );
+    assert_ne!(direct, real_root(home.path(), &home.path().join("other"))?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_into_the_config_dir_is_refused() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/fleet");
+    std::fs::create_dir_all(&config)?;
+    let link = home.path().join("innocent");
+    std::os::unix::fs::symlink(&config, &link)?;
+    assert_eq!(
+        real_root(home.path(), &link.join("profiles")),
+        Err(StoreError::ForbiddenRoot)
+    );
+    assert_eq!(
+        real_root(home.path(), &link),
+        Err(StoreError::ForbiddenRoot)
+    );
+    Ok(())
+}
+
+fn fs_ignores_case(dir: &Path) -> std::io::Result<bool> {
+    let lower = dir.join("case-probe");
+    std::fs::create_dir(&lower)?;
+    let upper = dir.join("CASE-PROBE");
+    Ok(upper.exists())
+}
+
+#[test]
+fn a_case_variant_of_the_config_dir_is_refused_where_case_is_ignored() -> TestResult {
+    let home = tempfile::tempdir()?;
+    std::fs::create_dir_all(home.path().join(".config/fleet"))?;
+    let variant = home.path().join(".CONFIG/Fleet/profiles");
+    let result = real_root(home.path(), &variant);
+    if fs_ignores_case(home.path())? {
+        assert_eq!(result, Err(StoreError::ForbiddenRoot));
+        assert_eq!(
+            real_root(home.path(), &home.path().join("Store"))?,
+            real_root(home.path(), &home.path().join("STORE"))?
+        );
+    } else {
+        assert!(result.is_ok());
+        assert_ne!(
+            real_root(home.path(), &home.path().join("Store"))?,
+            real_root(home.path(), &home.path().join("STORE"))?
+        );
+    }
+    Ok(())
 }
 
 #[test]

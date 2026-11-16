@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 
 use fleet_cli::CliError;
 use fleet_cli::profile::local::target_id;
+use fleet_cli::profile::local::{CAP, LOCK_HELD, TAMPERED};
 use fleet_cli::profile_apply::{
     DRIFT, DriftMode, Entry, Fs, JOURNAL_INVALID, Layers, RealFs, Recovered, SwitchOptions,
     UNOWNED, manifest, recover, switch, switch_layered,
 };
-use fleet_cli::profile_store::{RefEntry, RefName, Refs, Store, StoreLock, resolve_store_root};
+use fleet_cli::profile_store::{
+    RefEntry, RefName, Refs, Store, StoreError, StoreLock, resolve_store_root,
+};
 use fleet_core::profile::projection::Trust;
 use fleet_core::{ContextFile, Profile, ProfileHash, Skill};
 use sha2::{Digest, Sha256};
@@ -21,6 +24,27 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Files = BTreeMap<String, Vec<u8>>;
 
 const MAX_STEPS: usize = 200;
+
+fn shown(e: &CliError) -> (u8, String) {
+    (e.exit_code(), e.to_string())
+}
+
+#[test]
+fn the_apply_path_maps_store_errors_through_the_one_conversion() {
+    assert_eq!(
+        shown(&CliError::from(StoreError::LockHeld)),
+        (4, LOCK_HELD.to_owned())
+    );
+    assert_eq!(
+        shown(&CliError::from(StoreError::MissingObject)),
+        (5, TAMPERED.to_owned())
+    );
+    assert_eq!(
+        shown(&CliError::from(StoreError::TooLarge)),
+        (5, CAP.to_owned())
+    );
+    assert_eq!(CliError::from(StoreError::InvalidRefName).exit_code(), 2);
+}
 const USER_SETTINGS: &[u8] =
     b"{\n  \"theme\": \"dark\",\n  \"permissions\": {\"allow\": [\"Bash(ls)\"]}\n}\n";
 
