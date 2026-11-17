@@ -28,7 +28,6 @@ use super::{
     Stager, Swapper, TrustRoot, TrustSource, UpdateError, UpdateWiring, Updater,
     resolve_trust_root, verify_manifest,
 };
-use crate::fetch_policy::HostPattern;
 
 /// Most attempts the driver makes for one version across manifests that name it.
 pub const MAX_ATTEMPTS_PER_VERSION: u32 = 3;
@@ -122,8 +121,6 @@ pub struct DriverConfig {
     pub target: String,
     /// The bin root: staged versions, links, guard files and the `seq` file.
     pub bin_root: PathBuf,
-    /// Hosts an archive may come from.
-    pub hosts: Vec<HostPattern>,
 }
 
 /// Verifies offers, stages them and applies them.
@@ -273,10 +270,9 @@ impl<F: ArchiveFetcher + Send + Sync + 'static> UpdateDriver<F> {
         let staged = {
             let fetcher = Arc::clone(&self.fetcher);
             let root = self.cfg.bin_root.clone();
-            let hosts = self.cfg.hosts.clone();
             let version = version.clone();
             tokio::task::spawn_blocking(move || {
-                Stager::new(root, hosts, &*fetcher).stage(&version, &target)
+                Stager::new(root, &*fetcher).stage(&version, &target)
             })
             .await
         };
@@ -358,14 +354,13 @@ pub fn host_target() -> String {
 ///
 /// The trust root comes from [`resolve_trust_root`]: an absent default file selects the
 /// embedded key, and a present file that is unsafe or invalid disables updating without
-/// falling back to the embedded key. The driver fetches through the egress policy for `hosts` and
-/// applies through `wiring`. Call it once at startup, inside the runtime.
+/// falling back to the embedded key. The driver fetches each archive from the host of its
+/// signed URL alone (ADR-0085) and applies through `wiring`. Call it once at startup, inside the runtime.
 #[must_use]
 pub fn start_production(
     trust_root: &Path,
     source: TrustSource,
     bin_root: &Path,
-    hosts: Vec<HostPattern>,
     wiring: &UpdateWiring,
 ) -> Option<(OfferSink, JoinHandle<()>)> {
     let trust = match resolve_trust_root(trust_root, source, ROOT_UID) {
@@ -392,9 +387,8 @@ pub fn start_production(
         running,
         target: host_target(),
         bin_root: bin_root.to_owned(),
-        hosts: hosts.clone(),
     };
-    let fetcher = PolicyArchiveFetcher::system(Handle::current(), hosts);
+    let fetcher = PolicyArchiveFetcher::system(Handle::current());
     let updater = wiring.updater(Swapper::new(bin_root));
     Some(UpdateDriver::new(cfg, fetcher, updater).spawn())
 }

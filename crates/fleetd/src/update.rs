@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::fetch::FetchError;
 use crate::fetch_policy::HostPattern;
 
 mod drain;
@@ -696,7 +697,8 @@ pub enum StageError {
     NoUrl,
     /// The URL is not a plain `https` URL with a valid host.
     Url(&'static str),
-    /// The URL host, or the host a redirect ended on, is not on the allow-list.
+    /// A redirect hop, or the host the download ended on, is not the host of the signed URL
+    /// (ADR-0085).
     HostNotAllowed,
     /// The declared size is above [`MAX_ARCHIVE_BYTES`], or the body is longer than declared.
     TooLarge,
@@ -726,7 +728,7 @@ impl fmt::Display for StageError {
             Self::Version => f.write_str("version is not a safe directory name"),
             Self::NoUrl => f.write_str("target has no asset url"),
             Self::Url(why) => write!(f, "asset url refused: {why}"),
-            Self::HostNotAllowed => f.write_str("asset host is not on the allow-list"),
+            Self::HostNotAllowed => f.write_str("asset host is not the signed host"),
             Self::TooLarge => f.write_str("archive exceeds the size cap"),
             Self::SizeMismatch { received, declared } => {
                 write!(f, "received {received} bytes, manifest declares {declared}")
@@ -751,8 +753,8 @@ impl std::error::Error for StageError {
 
 /// An open archive download.
 pub struct ArchiveResponse {
-    /// The URL the body came from after any redirects. The stager checks it against the
-    /// allow-list again.
+    /// The URL the body came from after any redirects. The stager requires its host to be the
+    /// signed host again.
     pub final_url: String,
     /// The response body.
     pub body: Box<dyn Read + Send>,
@@ -761,12 +763,13 @@ pub struct ArchiveResponse {
 /// The HTTP client behind [`Stager`]. The production implementation runs through the egress
 /// policy; tests inject a fake.
 pub trait ArchiveFetcher {
-    /// Opens `url` and returns the final URL and the body.
+    /// Opens `url` and returns the final URL and the body. `host` is the only host the first
+    /// URL and every redirect hop may name: the host of the signed `Target.url` (ADR-0085).
     ///
     /// # Errors
     ///
     /// Returns the transport error.
-    fn get(&self, url: &str) -> io::Result<ArchiveResponse>;
+    fn get(&self, url: &str, host: &str) -> io::Result<ArchiveResponse>;
 }
 
 /// Checks that `ver` is safe as one directory name: the semver charset, no separators, no
@@ -790,25 +793,48 @@ fn url_host(url: &str) -> Result<String, StageError> {
     if url.len() > MAX_URL_BYTES {
         return Err(StageError::Url("too long"));
     }
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or(StageError::Url("scheme is not https"))?;
-    if !rest
+    if !url
         .bytes()
         .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'@')
     {
         return Err(StageError::Url("forbidden byte"));
     }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(StageError::Url("scheme is not https"))?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = rest.get(..end).unwrap_or_default();
+    if authority.starts_with('[') {
+        return Err(StageError::Url("host"));
+    }
     let host = match authority.split_once(':') {
         Some((host, port)) if port == HTTPS_PORT => host,
         Some(_) => return Err(StageError::Url("port")),
         None => authority,
     };
+    let top_alpha = host
+        .rsplit('.')
+        .next()
+        .and_then(|label| label.bytes().next())
+        .is_some_and(|b| b.is_ascii_lowercase());
+    if !top_alpha || host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(StageError::Url("host"));
+    }
     match HostPattern::parse(host) {
         Ok(HostPattern::Exact(name)) => Ok(name),
         _ => Err(StageError::Url("host")),
+    }
+}
+
+fn fetch_error(err: io::Error) -> StageError {
+    let off_host = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<FetchError>())
+        .is_some_and(|inner| matches!(inner, FetchError::HostNotPermitted));
+    if off_host {
+        StageError::HostNotAllowed
+    } else {
+        StageError::Fetch(err)
     }
 }
 
@@ -826,22 +852,22 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Downloads a verified target and stages it under `<bin_root>/<version>/`.
 ///
-/// Unverified bytes sit in a 0600 temp file. Only a matching sha256 turns the file 0700 and
+/// The only host the download may reach is the host of the signed `Target.url`: the first
+/// hop, every redirect hop and the final host must equal it (ADR-0085). No configured host
+/// list takes part. Unverified bytes sit in a 0600 temp file. Only a matching sha256 turns the file 0700 and
 /// renames it into place. Nothing is swapped or restarted here.
 pub struct Stager<'a, F> {
     bin_root: PathBuf,
-    allow: Vec<HostPattern>,
     fetcher: &'a F,
     owner: u32,
 }
 
 impl<'a, F: ArchiveFetcher> Stager<'a, F> {
     /// A stager writing under `bin_root` (`/var/lib/fleet/bin` in production) that fetches
-    /// only from hosts matching `allow`.
-    pub fn new(bin_root: impl Into<PathBuf>, allow: Vec<HostPattern>, fetcher: &'a F) -> Self {
+    /// through `fetcher`, each download limited to the host of its signed URL.
+    pub fn new(bin_root: impl Into<PathBuf>, fetcher: &'a F) -> Self {
         Self {
             bin_root: bin_root.into(),
-            allow,
             fetcher,
             owner: rustix::process::geteuid().as_raw(),
         }
@@ -852,15 +878,6 @@ impl<'a, F: ArchiveFetcher> Stager<'a, F> {
     pub const fn with_owner(mut self, owner: u32) -> Self {
         self.owner = owner;
         self
-    }
-
-    fn check_url(&self, url: &str) -> Result<(), StageError> {
-        let host = url_host(url)?;
-        if self.allow.iter().any(|pattern| pattern.matches(&host)) {
-            Ok(())
-        } else {
-            Err(StageError::HostNotAllowed)
-        }
     }
 
     fn require_dir(&self, path: &Path, mode: Option<u32>) -> Result<(), StageError> {
@@ -921,12 +938,14 @@ impl<'a, F: ArchiveFetcher> Stager<'a, F> {
             return Err(StageError::TooLarge);
         }
         let url = target.url.as_deref().ok_or(StageError::NoUrl)?;
-        self.check_url(url)?;
+        let host = url_host(url)?;
         let dir = self.version_dir(version)?;
         let final_path = dir.join(STAGED_FILE);
         Self::clear_leftovers(&dir)?;
-        let response = self.fetcher.get(url).map_err(StageError::Fetch)?;
-        self.check_url(&response.final_url)?;
+        let response = self.fetcher.get(url, &host).map_err(fetch_error)?;
+        if url_host(&response.final_url)? != host {
+            return Err(StageError::HostNotAllowed);
+        }
         let temp = dir.join(STAGE_TEMP_FILE);
         match fs::symlink_metadata(&temp) {
             Ok(_) => fs::remove_file(&temp).map_err(StageError::Io)?,
