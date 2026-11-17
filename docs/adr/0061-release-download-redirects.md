@@ -1,6 +1,6 @@
 # Redirects for release downloads over the no-redirect transport
 
-Status: Superseded in part by ADR-0083 (first-hop host and redirect hosts: the configured Forgejo host only, built and wired in rf2). Proposed 2026-11-07, fully built (FEED-3 to FEED-7). The operator decided every point below. Amends the scope
+Status: Superseded in part by ADR-0083 (first-hop host and redirect hosts: the configured Forgejo host only, built and wired in rf2). Amended by ADR-0085: fleetd's redirect hosts come from the signed manifest URL (fleetd half not built). Proposed 2026-11-07, fully built (FEED-3 to FEED-7). The operator decided every point below. Amends the scope
 of the "follows no redirect" rule of ADR-0059. Builds on ADR-0060. The tasks were FEED-2 to
 FEED-7.
 

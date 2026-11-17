@@ -243,6 +243,11 @@ impl ReleaseFetcher {
         }
     }
 
+    /// The release host every hop must name.
+    pub const fn host(&self) -> &UpdateHost {
+        &self.host
+    }
+
     /// Fetches `path` on the release host, following redirects on that host only, and returns
     /// the body of the final 200 reply when it is at most `cap` bytes. At most `cap + 1` bytes of
     /// the reply are kept, and a longer body fails closed with no prefix returned.
