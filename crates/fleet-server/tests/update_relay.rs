@@ -1,9 +1,9 @@
 //! The release feed through the real heartbeat path: a poller over an injected source fills the
 //! cache and `HeartbeatReply` carries the cached pair, and a manifest whose target URLs leave the
 //! configured release path never reaches a reply (ADR-0085). A `ReleaseFeed` over the
-//! `git_hosts` store follows the admin private-address grant of its release host per poll. The tests need a Postgres superuser URL
-//! in `DATABASE_URL`, which `#[sqlx::test]` reads to create one database per test. They live in
-//! their own binary because each one binds a socket.
+//! `git_hosts` store follows the admin private-address grant of its release host per poll. The
+//! tests need a Postgres superuser URL in `DATABASE_URL`, which `#[sqlx::test]` reads to create
+//! one database per test. They live in their own binary because each one binds a socket.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 

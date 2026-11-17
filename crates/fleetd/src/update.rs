@@ -854,8 +854,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 ///
 /// The only host the download may reach is the host of the signed `Target.url`: the first
 /// hop, every redirect hop and the final host must equal it (ADR-0085). No configured host
-/// list takes part. Unverified bytes sit in a 0600 temp file. Only a matching sha256 turns the file 0700 and
-/// renames it into place. Nothing is swapped or restarted here.
+/// list takes part. Unverified bytes sit in a 0600 temp file. Only a matching sha256 turns the
+/// file 0700 and renames it into place. Nothing is swapped or restarted here.
 pub struct Stager<'a, F> {
     bin_root: PathBuf,
     fetcher: &'a F,

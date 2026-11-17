@@ -1,6 +1,6 @@
 # fleetd takes the release host from the signed manifest
 
-Status: Accepted 2026-11-17. The server release path check is built and wired (UO-2: `ReleasePath` and `GateOutcome::ForeignUrl` in `crates/fleet-server/src/update_feed.rs`, applied by the feed poller to every pair from `ReleaseFeed`). The fleetd half is not built (UO-3 to UO-5): fleetd still reads `update_hosts`. Supersedes in part ADR-0083 (fleetd `update_hosts` and `--update-host`). Amends ADR-0047 (staging host rule) and ADR-0061 (fleetd redirect hosts). The trust model of ADR-0047 and ADR-0050 is unchanged.
+Status: Accepted 2026-11-17. The server release path check is built and wired (UO-2: `ReleasePath` and `GateOutcome::ForeignUrl` in `crates/fleet-server/src/update_feed.rs`, applied by the feed poller to every pair from `ReleaseFeed`). The fleetd half is built and wired (UO-3: the stager allows only the host of the signed `Target.url` per download, and fleetd ignores `update_hosts` with a key-only warning). The release feed honours the `git_hosts` private-address grant of the update host (UO-2 follow-up, wired in `main.rs`). `install.sh --update-host` is accepted and ignored (UO-5). Supersedes in part ADR-0083 (fleetd `update_hosts` and `--update-host`). Amends ADR-0047 (staging host rule) and ADR-0061 (fleetd redirect hosts). The trust model of ADR-0047 and ADR-0050 is unchanged.
 
 ## Context
 

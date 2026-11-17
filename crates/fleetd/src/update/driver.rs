@@ -355,7 +355,8 @@ pub fn host_target() -> String {
 /// The trust root comes from [`resolve_trust_root`]: an absent default file selects the
 /// embedded key, and a present file that is unsafe or invalid disables updating without
 /// falling back to the embedded key. The driver fetches each archive from the host of its
-/// signed URL alone (ADR-0085) and applies through `wiring`. Call it once at startup, inside the runtime.
+/// signed URL alone (ADR-0085) and applies through `wiring`. Call it once at startup, inside
+/// the runtime.
 #[must_use]
 pub fn start_production(
     trust_root: &Path,

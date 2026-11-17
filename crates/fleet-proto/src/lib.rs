@@ -46,9 +46,10 @@ impl std::fmt::Display for UpdateHostError {
 
 impl std::error::Error for UpdateHostError {}
 
-/// The host that serves release downloads (ADR-0083): the server's `FLEET_UPDATE_HOST` and each
-/// entry of fleetd's `update_hosts`. The field is private, so every value passed
-/// [`UpdateHost::parse`].
+/// The host that serves release downloads (ADR-0083): the server's `FLEET_UPDATE_HOST`.
+///
+/// fleetd takes its download host from the signed manifest instead (ADR-0085). The field is
+/// private, so every value passed [`UpdateHost::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UpdateHost(String);
 

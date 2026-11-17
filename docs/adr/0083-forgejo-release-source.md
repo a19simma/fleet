@@ -1,6 +1,6 @@
 # Forgejo is the release source
 
-Status: Accepted 2026-11-16. Feed host built and wired (rf2: the server's `FLEET_UPDATE_HOST` feed, fleetd `update_hosts`). Manifest signing built (rf3: the Forgejo workflow signs and publishes the manifest). Infra env built (rf4: `infra/deployment.yaml` sets `FLEET_UPDATE_HOST` to `git.simonmalm.com` and `FLEET_UPDATE_REPO` to `simon/fleet-releases`). fleetd refuses a manifest whose version is not newer than the running one, whatever its `seq` (rf5). Supersedes in part ADR-0060 (feed URL and host) and ADR-0061 (first-hop host and redirect hosts). Amends ADR-0017 and ADR-0047 (release source). The trust model of ADR-0047 and ADR-0050 is unchanged.
+Status: Accepted 2026-11-16. Feed host built and wired (rf2: the server's `FLEET_UPDATE_HOST` feed). The fleetd `update_hosts` rule and `install.sh --update-host` are superseded by ADR-0085, built and wired: fleetd ignores the key and the install script ignores the flag. Manifest signing built (rf3: the Forgejo workflow signs and publishes the manifest). Infra env built (rf4: `infra/deployment.yaml` sets `FLEET_UPDATE_HOST` to `git.simonmalm.com` and `FLEET_UPDATE_REPO` to `simon/fleet-releases`). fleetd refuses a manifest whose version is not newer than the running one, whatever its `seq` (rf5). Supersedes in part ADR-0060 (feed URL and host) and ADR-0061 (first-hop host and redirect hosts). Amends ADR-0017 and ADR-0047 (release source). The trust model of ADR-0047 and ADR-0050 is unchanged.
 
 The user decided on 2026-11-16 that releases and deploys go to Forgejo only, with no GitHub push mirror. A GitHub test repository stays, as a Job target only.
 
@@ -56,7 +56,7 @@ Forgejo has no `/releases/latest/download/` route. Its download route takes the 
 
 - Operator requirement: `SERVE_DIRECT` stays off for the attachment storage of the releases host. An operator who turns it on adds the storage host to the allowlist, or every fetch ends in a host refusal.
 - The hop bound, the `Location` cap and the parsing rules of ADR-0061 are unchanged.
-- fleetd downloads archives from the asset URLs in the manifest, so its `update_hosts` must name the Forgejo host. Built and wired (rf2): `update_hosts` has no default, self-update stays off while it is unset or empty, an entry outside the host grammar (a wildcard included) stops fleetd startup, and the install script writes it from `--update-host`. A Box on fleetd 0.4.x downloads only from the hosts in its own config, so an operator sets `update_hosts` to the Forgejo host on every Box before the v0.5.1 tag (deploy/README.md, Forgejo release cutover).
+- History, superseded by ADR-0085 (built and wired): fleetd now takes the download host from the signed manifest and ignores `update_hosts`. Before that, fleetd downloaded archives from the asset URLs in the manifest, so its `update_hosts` had to name the Forgejo host. Built and wired (rf2): `update_hosts` has no default, self-update stays off while it is unset or empty, an entry outside the host grammar (a wildcard included) stops fleetd startup, and the install script writes it from `--update-host`. A Box on fleetd 0.4.x downloads only from the hosts in its own config, so an operator sets `update_hosts` to the Forgejo host on every Box before the v0.5.1 tag (deploy/README.md, Forgejo release cutover).
 
 ### Manifest
 
