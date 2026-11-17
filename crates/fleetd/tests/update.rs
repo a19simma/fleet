@@ -157,6 +157,22 @@ fn signature_hostile_table() {
 }
 
 #[test]
+fn a_url_changed_after_signing_fails_the_signature() {
+    let signer = Signer::new(1);
+    let (_dir, root) = trust_dir(&signer);
+    let json = manifest_json("1.3.0", 6);
+    let sig = signer.sign(json.as_bytes());
+    let moved = json.replace("https://example.org/", "https://example.orh/");
+    assert_ne!(moved, json);
+    assert_eq!(moved.len(), json.len());
+    assert!(matches!(
+        verify_manifest(moved.as_bytes(), &sig, &root, &policy()),
+        Err(UpdateError::Signature(_))
+    ));
+    assert!(verify_manifest(json.as_bytes(), &sig, &root, &policy()).is_ok());
+}
+
+#[test]
 fn a_tampered_manifest_is_refused() {
     let signer = Signer::new(1);
     let (_dir, root) = trust_dir(&signer);

@@ -59,6 +59,12 @@ const DEFAULT_HOOK_EVENTS: [&str; 7] = [
     "PostToolUseFailure",
 ];
 
+/// The startup warning for a config file that sets `update_hosts`. fleetd takes the release
+/// host from the signed manifest and ignores the key with any value (ADR-0085). The text names
+/// the key and never its value.
+const UPDATE_HOSTS_IGNORED: &str =
+    "update_hosts is ignored; the release host comes from the signed manifest";
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -105,7 +111,7 @@ struct FileConfig {
     egress_allow: Option<Vec<String>>,
     egress_observe: Option<bool>,
     update_trust_root: Option<PathBuf>,
-    update_hosts: Option<Vec<String>>,
+    update_hosts: Option<serde::de::IgnoredAny>,
     mise: Option<MisePinsConfig>,
 }
 
@@ -258,11 +264,11 @@ pub struct Config {
     /// the file required, else [`TrustSource::Default`], where a missing file selects the
     /// embedded key.
     pub update_trust_source: TrustSource,
-    /// Hosts an update archive may be fetched from, the first URL and every redirect hop
-    /// (ADR-0083). Each entry is an exact lowercase host name that passes
-    /// [`fleet_proto::UpdateHost::parse`]; wildcards are refused. There is no default: unset or
-    /// empty leaves the list empty and self-update off. Config file only.
-    pub update_hosts: Vec<HostPattern>,
+    /// Warnings about the config file for fleetd to log once at startup. Each is a fixed text
+    /// that names a key and never its value: `update_hosts is ignored; the release host comes from
+    /// the signed manifest` when the file sets
+    /// `update_hosts`.
+    pub warnings: Vec<&'static str>,
     /// Pins for the bundled mise binary, the `[mise]` table. Config file only, unknown keys
     /// refused. Use [`Config::mise_pins`] to validate them.
     pub mise: Option<MisePinsConfig>,
@@ -353,7 +359,12 @@ impl Config {
             None => FileConfig::default(),
         };
         let (fetch_policy, fetch_caps, egress_allow) = resolve_fetch(&file)?;
-        let (update_trust_root, update_trust_source, update_hosts) = resolve_update(&file)?;
+        let (update_trust_root, update_trust_source) = resolve_update(&file);
+        let warnings = file
+            .update_hosts
+            .map(|_| UPDATE_HOSTS_IGNORED)
+            .into_iter()
+            .collect();
         let http_port = match env("FLEETD_PORT") {
             Some(raw) => raw.parse().map_err(|_| Error::InvalidValue {
                 name: "FLEETD_PORT",
@@ -447,7 +458,7 @@ impl Config {
             egress_observe: file.egress_observe.unwrap_or(false),
             update_trust_root,
             update_trust_source,
-            update_hosts,
+            warnings,
             mise: file.mise,
         })
     }
@@ -497,8 +508,8 @@ fn patterns(name: &'static str, raw: &[String]) -> Result<Vec<HostPattern>, Erro
         .collect()
 }
 
-fn resolve_update(file: &FileConfig) -> Result<(PathBuf, TrustSource, Vec<HostPattern>), Error> {
-    let (root, source) = file.update_trust_root.clone().map_or_else(
+fn resolve_update(file: &FileConfig) -> (PathBuf, TrustSource) {
+    file.update_trust_root.clone().map_or_else(
         || {
             (
                 PathBuf::from(crate::update::DEFAULT_TRUST_ROOT),
@@ -506,20 +517,7 @@ fn resolve_update(file: &FileConfig) -> Result<(PathBuf, TrustSource, Vec<HostPa
             )
         },
         |path| (path, TrustSource::Explicit),
-    );
-    let hosts = file
-        .update_hosts
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|text| {
-            fleet_proto::UpdateHost::parse(text)
-                .ok()
-                .and_then(|host| HostPattern::parse(host.as_str()).ok())
-                .ok_or_else(|| bad_key("update_hosts"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((root, source, hosts))
+    )
 }
 
 fn resolve_fetch(file: &FileConfig) -> Result<(FetchPolicy, FetchCaps, Vec<HostPattern>), Error> {
@@ -917,49 +915,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_hosts_unset_is_empty_with_no_github_default() {
-        let cfg = Config::resolve(None, &env_of(&[])).unwrap();
-        assert_eq!(cfg.update_hosts, Vec::new());
-        let empty = Config::resolve(Some("update_hosts = []\n"), &env_of(&[])).unwrap();
-        assert_eq!(empty.update_hosts, Vec::new());
-    }
-
-    #[test]
-    fn update_hosts_set_to_a_valid_host_is_kept() {
-        let cfg = Config::resolve(Some("update_hosts = [\"forge.example\"]\n"), &env_of(&[]));
+    fn update_hosts_is_ignored_with_a_key_only_warning() {
+        let cfg =
+            Config::resolve(Some("update_hosts = [\"forge.example\"]\n"), &env_of(&[])).unwrap();
+        assert_eq!(cfg.warnings, vec![UPDATE_HOSTS_IGNORED]);
         assert_eq!(
-            cfg.unwrap().update_hosts,
-            vec![HostPattern::Exact("forge.example".to_owned())]
+            UPDATE_HOSTS_IGNORED,
+            "update_hosts is ignored; the release host comes from the signed manifest"
         );
+        assert!(cfg.warnings.iter().all(|w| !w.contains("forge")));
     }
 
     #[test]
-    fn update_hosts_outside_the_shared_host_grammar_are_refused_without_echo() {
-        for raw in [
-            "*.forge.example",
-            "Forge.example",
-            "forge.example.",
-            "forge.example:443",
-            "user@forge.example",
-            "192.0.2.1",
-            "a b",
-            "forge..example",
-            "",
-        ] {
-            let text = format!("update_hosts = [\"{raw}\"]\n");
-            let err = Config::resolve(Some(&text), &env_of(&[])).unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    Error::InvalidValue {
-                        name: "update_hosts",
-                        ..
-                    }
-                ),
-                "{raw:?}"
-            );
-            assert!(raw.is_empty() || !err.to_string().contains(raw), "{raw:?}");
+    fn update_hosts_wildcard_does_not_stop_startup() {
+        let got = Config::resolve(Some("update_hosts = [\"*.example.org\"]\n"), &env_of(&[]));
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(got.unwrap().warnings, vec![UPDATE_HOSTS_IGNORED]);
+    }
+
+    #[test]
+    fn update_hosts_of_any_type_does_not_stop_startup() {
+        for value in ["\"x\"", "3", "[1]", "{a=1}", "[\"a\\nb\"]"] {
+            let text = format!("update_hosts = {value}\n");
+            let got = Config::resolve(Some(&text), &env_of(&[]));
+            assert!(got.is_ok(), "{value}: {got:?}");
+            assert_eq!(got.unwrap().warnings, vec![UPDATE_HOSTS_IGNORED], "{value}");
         }
+    }
+
+    #[test]
+    fn update_hosts_absent_gives_no_warning() {
+        let none = Config::resolve(None, &env_of(&[])).unwrap();
+        assert_eq!(none.warnings, Vec::<&str>::new());
+        let other = Config::resolve(Some("egress_observe = true\n"), &env_of(&[])).unwrap();
+        assert_eq!(other.warnings, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn other_unknown_keys_still_stop_startup() {
+        let got = Config::resolve(Some("update_hostz = []\n"), &env_of(&[]));
+        assert!(got.is_err(), "{got:?}");
     }
 
     fn caps(text: &str) -> Result<(u32, f64), Error> {
@@ -1298,11 +1293,10 @@ mod tests {
     }
 
     #[test]
-    fn update_keys_default_to_the_adr_trust_root_and_no_release_hosts() {
+    fn update_keys_default_to_the_adr_trust_root() {
         let cfg = Config::resolve(None, &env_of(&[])).unwrap();
         assert_eq!(cfg.update_trust_root, Path::new("/etc/fleetd/update.pub"));
         assert_eq!(cfg.update_trust_source, TrustSource::Default);
-        assert_eq!(cfg.update_hosts, Vec::new());
         let set = Config::resolve(
             Some("update_trust_root = \"/srv/k.pub\"\nupdate_hosts = [\"forge.example\"]\n"),
             &env_of(&[]),
@@ -1310,12 +1304,6 @@ mod tests {
         .unwrap();
         assert_eq!(set.update_trust_root, Path::new("/srv/k.pub"));
         assert_eq!(set.update_trust_source, TrustSource::Explicit);
-        assert_eq!(
-            set.update_hosts,
-            vec![HostPattern::parse("forge.example").unwrap()]
-        );
-        let bad = Config::resolve(Some("update_hosts = [\"a b\"]\n"), &env_of(&[]));
-        assert!(bad.is_err());
     }
 
     #[test]

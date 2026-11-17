@@ -1,5 +1,6 @@
 //! The production archive fetcher against a loopback TLS server: binary bodies, redirects that
-//! leave the allow-list refused before any connection, the hop and size caps, and a stalled body.
+//! leave the signed host refused before any connection, the address check on every hop, the hop
+//! and size caps, and a stalled body.
 
 #![expect(
     clippy::unwrap_used,
@@ -11,15 +12,17 @@
 
 use std::future::Future;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fleet_core::tools::Version;
 use fleetd::fetch::{Dialer, Resolver, tls_config_with_roots};
-use fleetd::fetch_policy::{FetchCaps, FetchPolicy, HostPattern};
+use fleetd::fetch_policy::FetchCaps;
 use fleetd::update::{
-    ArchiveFetcher, MAX_ARCHIVE_REDIRECTS, PolicyArchiveFetcher, Stager, Target, archive_caps,
+    ArchiveFetcher, MAX_ARCHIVE_REDIRECTS, PolicyArchiveFetcher, StageError, Stager, Target,
+    archive_caps,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -32,14 +35,33 @@ use tokio_rustls::TlsAcceptor;
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
 const NAMES: [&str; 3] = ["a.example.test", "b.example.test", "evil.example.test"];
 const OUTER: Duration = Duration::from_secs(30);
+const SIGNED: &str = NAMES[0];
+const OTHER: &str = NAMES[1];
 
 type Handler = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 
-struct Fixed;
+#[derive(Clone)]
+struct Answers(Arc<Mutex<Vec<Vec<IpAddr>>>>);
 
-impl Resolver for Fixed {
+impl Answers {
+    fn public() -> Self {
+        Self::of(vec![vec![IpAddr::V4(PUBLIC)]])
+    }
+
+    fn of(script: Vec<Vec<IpAddr>>) -> Self {
+        Self(Arc::new(Mutex::new(script)))
+    }
+}
+
+impl Resolver for Answers {
     fn resolve(&self, _host: &str) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send {
-        std::future::ready(Ok(vec![IpAddr::V4(PUBLIC)]))
+        let mut script = self.0.lock().unwrap();
+        let answer = if script.len() > 1 {
+            script.remove(0)
+        } else {
+            script.first().cloned().unwrap_or_default()
+        };
+        std::future::ready(Ok(answer))
     }
 }
 
@@ -48,6 +70,7 @@ struct Loopback {
     dialed: Mutex<Vec<SocketAddr>>,
 }
 
+#[derive(Clone)]
 struct Dial(Arc<Loopback>);
 
 impl Dialer for Dial {
@@ -151,13 +174,6 @@ fn redirect_to(location: &str) -> Handler {
     Arc::new(move |_| response("302 Found", &[("location", location.clone())], 0, b""))
 }
 
-fn allow() -> Vec<HostPattern> {
-    ["a.example.test", "b.example.test"]
-        .iter()
-        .map(|name| HostPattern::parse(name).unwrap())
-        .collect()
-}
-
 fn caps() -> FetchCaps {
     FetchCaps {
         connect_timeout: Duration::from_secs(5),
@@ -166,24 +182,36 @@ fn caps() -> FetchCaps {
     }
 }
 
-fn fetcher_with(server: &Server, caps: FetchCaps) -> PolicyArchiveFetcher<Fixed, Dial> {
+fn fetcher_with(server: &Server, caps: FetchCaps) -> PolicyArchiveFetcher<Answers, Dial> {
+    fetcher_resolving(server, caps, vec![vec![IpAddr::V4(PUBLIC)]])
+}
+
+fn fetcher_resolving(
+    server: &Server,
+    caps: FetchCaps,
+    script: Vec<Vec<IpAddr>>,
+) -> PolicyArchiveFetcher<Answers, Dial> {
+    let answers = if script.is_empty() {
+        Answers::public()
+    } else {
+        Answers::of(script)
+    };
     PolicyArchiveFetcher::with_parts(
         tokio::runtime::Handle::current(),
-        FetchPolicy::Allowlist(allow()),
         caps,
-        Fixed,
+        answers,
         Dial(Arc::clone(&server.loopback)),
         tls_config_with_roots(server.roots.clone()),
     )
 }
 
 async fn download(
-    fetcher: PolicyArchiveFetcher<Fixed, Dial>,
+    fetcher: PolicyArchiveFetcher<Answers, Dial>,
     url: &str,
 ) -> io::Result<(String, Vec<u8>)> {
     let url = url.to_owned();
     let job = tokio::task::spawn_blocking(move || {
-        let response = fetcher.get(&url)?;
+        let response = fetcher.get(&url, SIGNED)?;
         let mut body = Vec::new();
         let mut reader = response.body;
         reader.read_to_end(&mut body)?;
@@ -217,14 +245,14 @@ async fn a_binary_body_arrives_intact_with_its_final_url() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_on_list_redirect_is_followed_and_reported_in_the_final_url() {
+async fn a_same_host_redirect_is_followed_and_reported_in_the_final_url() {
     let body = binary();
     let inner = archive(&body);
     let handler: Handler = Arc::new(move |head| {
         if head.contains("fleetd-first") {
             response(
                 "302 Found",
-                &[("location", "https://b.example.test/real".to_owned())],
+                &[("location", "https://a.example.test/real".to_owned())],
                 0,
                 b"",
             )
@@ -237,7 +265,7 @@ async fn an_on_list_redirect_is_followed_and_reported_in_the_final_url() {
     let (final_url, got) = download(fetcher, "https://a.example.test/fleetd-first")
         .await
         .unwrap();
-    assert_eq!(final_url, "https://b.example.test/");
+    assert_eq!(final_url, "https://a.example.test/");
     assert_eq!(got, body);
     assert_eq!(server.dials(), 2);
 }
@@ -246,6 +274,8 @@ async fn an_on_list_redirect_is_followed_and_reported_in_the_final_url() {
 async fn redirects_off_the_list_or_to_bad_schemes_are_refused_without_a_second_connection() {
     let targets = [
         "https://evil.example.test/x",
+        "https://b.example.test/x",
+        "http://a.example.test/x",
         "https://93.184.216.34/x",
         "https://10.0.0.5/x",
         "https://[2606:2800:220:1::1]/x",
@@ -284,7 +314,7 @@ async fn a_first_url_off_the_list_never_connects() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_loop_stops_at_the_named_hop_cap() {
-    let server = serve(redirect_to("https://b.example.test/loop"), false).await;
+    let server = serve(redirect_to("https://a.example.test/loop"), false).await;
     let fetcher = fetcher_with(&server, caps());
     let err = download(fetcher, "https://a.example.test/loop")
         .await
@@ -391,7 +421,7 @@ async fn the_stager_stages_a_download_through_the_policy_fetcher() {
         url: Some("https://a.example.test/fleetd.tar.gz".to_owned()),
     };
     let staged = tokio::task::spawn_blocking(move || {
-        Stager::new(&bin, allow(), &fetcher).stage(&Version::new("1.2.3").unwrap(), &target)
+        Stager::new(&bin, &fetcher).stage(&Version::new("1.2.3").unwrap(), &target)
     });
     let path = tokio::time::timeout(OUTER, staged)
         .await
@@ -399,4 +429,206 @@ async fn the_stager_stages_a_download_through_the_policy_fetcher() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), body);
+}
+
+async fn stage_via(
+    fetcher: PolicyArchiveFetcher<Answers, Dial>,
+    url: &str,
+    body: &[u8],
+) -> (TempDir, PathBuf, Result<PathBuf, StageError>) {
+    let dir = TempDir::new().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let target = Target {
+        sha256: Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        size: body.len() as u64,
+        url: Some(url.to_owned()),
+    };
+    let root = bin.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        Stager::new(&root, &fetcher).stage(&Version::new("1.2.3").unwrap(), &target)
+    });
+    let got = tokio::time::timeout(OUTER, job)
+        .await
+        .expect("outer timeout")
+        .unwrap();
+    (dir, bin.join("1.2.3"), got)
+}
+
+fn left_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        },
+    )
+}
+
+fn fetch_text(got: &Result<PathBuf, StageError>) -> String {
+    match got {
+        Err(StageError::Fetch(err)) => err.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn hop_chain(hops: usize, body: &[u8]) -> Handler {
+    let inner = archive(body);
+    Arc::new(move |head| {
+        let path = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let n: usize = path
+            .strip_prefix("/h")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        if n < hops {
+            response(
+                "302 Found",
+                &[("location", format!("https://{SIGNED}/h{}", n + 1))],
+                0,
+                b"",
+            )
+        } else {
+            inner(head)
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_allows_only_the_signed_url_host() {
+    let body = binary();
+    let server = serve(archive(&body), false).await;
+    let url = format!("https://{OTHER}/fleetd.tar.gz");
+    let (_dir, _, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), body);
+    assert_eq!(server.dials(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_a_redirect_to_another_host_before_connecting() {
+    let body = binary();
+    for location in [
+        format!("https://{OTHER}/real"),
+        format!("https://{}/real", NAMES[2]),
+        format!("//{}/real", NAMES[2]),
+    ] {
+        let server = serve(redirect_to(&location), false).await;
+        let url = format!("https://{SIGNED}/fleetd.tar.gz");
+        let (_dir, left, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+        assert!(
+            matches!(got, Err(StageError::HostNotAllowed)),
+            "{location}: {got:?}"
+        );
+        assert_eq!(server.dials(), 1, "{location}");
+        assert_eq!(left_in(&left), Vec::<String>::new(), "{location}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_a_redirect_to_plain_http_on_the_signed_host() {
+    let body = binary();
+    let server = serve(redirect_to(&format!("http://{SIGNED}/real")), false).await;
+    let url = format!("https://{SIGNED}/fleetd.tar.gz");
+    let (_dir, _, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+    assert!(fetch_text(&got).starts_with("redirect refused"), "{got:?}");
+    assert_eq!(server.dials(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_follows_a_redirect_on_the_signed_host() {
+    let body = binary();
+    let server = serve(hop_chain(1, &body), false).await;
+    let url = format!("https://{SIGNED}/h0");
+    let (_dir, _, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), body);
+    assert_eq!(server.dials(), 2);
+}
+
+fn private_answers() -> Vec<IpAddr> {
+    let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    let v6 = |s: [u16; 8]| {
+        IpAddr::V6(Ipv6Addr::new(
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ))
+    };
+    vec![
+        v4(127, 0, 0, 1),
+        v4(10, 0, 0, 1),
+        v4(172, 16, 0, 1),
+        v4(192, 168, 0, 1),
+        v4(169, 254, 169, 254),
+        v4(100, 100, 100, 200),
+        v6([0, 0, 0, 0, 0, 0, 0, 1]),
+        v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]),
+        v6([0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254]),
+        v6([0, 0, 0, 0, 0, 0xffff, 0x0a00, 1]),
+        v6([0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 1]),
+        v6([0x2002, 0x0a00, 1, 0, 0, 0, 0, 0]),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_a_signed_host_resolving_to_a_private_address() {
+    let body = binary();
+    for ip in private_answers() {
+        let server = serve(archive(&body), false).await;
+        let fetcher = fetcher_resolving(&server, caps(), vec![vec![ip]]);
+        let url = format!("https://{SIGNED}/fleetd.tar.gz");
+        let (_dir, left, got) = stage_via(fetcher, &url, &body).await;
+        assert_eq!(fetch_text(&got), "fetch host address not public", "{ip}");
+        assert_eq!(server.dials(), 0, "{ip}");
+        assert_eq!(left_in(&left), Vec::<String>::new(), "{ip}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_when_any_answer_is_private() {
+    let body = binary();
+    let server = serve(archive(&body), false).await;
+    let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let fetcher = fetcher_resolving(&server, caps(), vec![vec![IpAddr::V4(PUBLIC), private]]);
+    let url = format!("https://{SIGNED}/fleetd.tar.gz");
+    let (_dir, _, got) = stage_via(fetcher, &url, &body).await;
+    assert_eq!(fetch_text(&got), "fetch host address not public");
+    assert_eq!(server.dials(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_a_same_host_redirect_that_resolves_to_a_private_address() {
+    let body = binary();
+    let server = serve(hop_chain(1, &body), false).await;
+    let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let fetcher = fetcher_resolving(
+        &server,
+        caps(),
+        vec![vec![IpAddr::V4(PUBLIC)], vec![private]],
+    );
+    let url = format!("https://{SIGNED}/h0");
+    let (_dir, _, got) = stage_via(fetcher, &url, &body).await;
+    assert_eq!(fetch_text(&got), "fetch host address not public");
+    assert_eq!(server.dials(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_refuses_more_than_max_archive_redirects() {
+    let body = binary();
+    let cap = usize::from(MAX_ARCHIVE_REDIRECTS);
+    let server = serve(hop_chain(cap, &body), false).await;
+    let url = format!("https://{SIGNED}/h0");
+    let (_dir, _, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+    assert_eq!(std::fs::read(got.unwrap()).unwrap(), body);
+    assert_eq!(server.dials(), cap + 1);
+
+    let server = serve(hop_chain(cap + 1, &body), false).await;
+    let (_dir, left, got) = stage_via(fetcher_with(&server, caps()), &url, &body).await;
+    assert_eq!(fetch_text(&got), "fetch too many redirects");
+    assert_eq!(server.dials(), cap + 1);
+    assert_eq!(left_in(&left), Vec::<String>::new());
 }

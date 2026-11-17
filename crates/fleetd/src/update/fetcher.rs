@@ -1,9 +1,10 @@
 //! The production [`ArchiveFetcher`]: archive downloads through the egress policy.
 //!
-//! [`PolicyArchiveFetcher`] drives the async [`Fetcher`] from the blocking [`Stager`]. The
-//! fetch policy is an allow-list of the update hosts, and the fetch core checks it on the first
-//! URL and on every redirect hop before it resolves or connects, so a redirect to an off-list
-//! host, or to an IP literal, ends the download without a connection. The fetch core takes
+//! [`PolicyArchiveFetcher`] drives the async [`Fetcher`] from the blocking [`Stager`]. Each
+//! download gets its own fetch policy: an allow-list of exactly the host the caller passes, the
+//! host of the signed `Target.url` (ADR-0085). The fetch core checks it on the first URL and on
+//! every redirect hop before it resolves or connects, so a redirect to any other host, or to an
+//! IP literal, ends the download without a connection. The fetch core takes
 //! `https` on port 443 only and caps the redirect hops at [`MAX_ARCHIVE_REDIRECTS`].
 //!
 //! [`ArchiveFetcher::get`] blocks on the runtime handle, so call it from a blocking thread
@@ -22,7 +23,8 @@ use tokio::task::JoinHandle;
 
 use super::{ArchiveFetcher, ArchiveResponse, MAX_ARCHIVE_BYTES};
 use crate::fetch::{
-    Dialer, FetchStream, Fetcher, Resolver, SystemResolver, TcpDialer, webpki_tls_config,
+    Dialer, FetchError, FetchStream, Fetcher, Resolver, SystemResolver, TcpDialer,
+    webpki_tls_config,
 };
 use crate::fetch_policy::{FetchCaps, FetchPolicy, HostPattern};
 
@@ -54,18 +56,20 @@ pub fn archive_caps() -> FetchCaps {
 /// An [`ArchiveFetcher`] over the egress-policy [`Fetcher`].
 #[derive(Debug)]
 pub struct PolicyArchiveFetcher<R, D> {
-    fetcher: Arc<Fetcher<R, D>>,
+    caps: FetchCaps,
+    resolver: R,
+    dialer: D,
+    tls: Arc<ClientConfig>,
     handle: Handle,
 }
 
 impl PolicyArchiveFetcher<SystemResolver, TcpDialer> {
-    /// The production fetcher: system DNS, plain TCP, webpki roots, and only hosts that match
-    /// `allow`.
+    /// The production fetcher: system DNS, plain TCP and webpki roots. Each download reaches
+    /// only the host passed to [`ArchiveFetcher::get`].
     #[must_use]
-    pub fn system(handle: Handle, allow: Vec<HostPattern>) -> Self {
+    pub fn system(handle: Handle) -> Self {
         Self::with_parts(
             handle,
-            FetchPolicy::Allowlist(allow),
             archive_caps(),
             SystemResolver,
             TcpDialer,
@@ -74,20 +78,22 @@ impl PolicyArchiveFetcher<SystemResolver, TcpDialer> {
     }
 }
 
-impl<R: Resolver + 'static, D: Dialer + 'static> PolicyArchiveFetcher<R, D> {
-    /// A fetcher over an explicit policy, caps, resolver, dialer and TLS config. Tests inject a
-    /// loopback dialer and their own roots here; nothing reads the environment.
+impl<R: Resolver + Clone + 'static, D: Dialer + Clone + 'static> PolicyArchiveFetcher<R, D> {
+    /// A fetcher over explicit caps, resolver, dialer and TLS config. Tests inject a loopback
+    /// dialer and their own roots here; nothing reads the environment.
     #[must_use]
-    pub fn with_parts(
+    pub const fn with_parts(
         handle: Handle,
-        policy: FetchPolicy,
         caps: FetchCaps,
         resolver: R,
         dialer: D,
         tls: Arc<ClientConfig>,
     ) -> Self {
         Self {
-            fetcher: Arc::new(Fetcher::new(policy, caps, resolver, dialer, tls)),
+            caps,
+            resolver,
+            dialer,
+            tls,
             handle,
         }
     }
@@ -142,13 +148,26 @@ async fn pump(mut stream: FetchStream, tx: mpsc::Sender<Chunk>) {
     }
 }
 
-impl<R: Resolver + 'static, D: Dialer + 'static> ArchiveFetcher for PolicyArchiveFetcher<R, D> {
-    /// The returned `final_url` is `https://<host>/` of the connected host. The path and query
-    /// of the request are not kept.
-    fn get(&self, url: &str) -> io::Result<ArchiveResponse> {
+impl<R: Resolver + Clone + 'static, D: Dialer + Clone + 'static> ArchiveFetcher
+    for PolicyArchiveFetcher<R, D>
+{
+    /// Fetches under a fresh policy that allows `host` alone. A `host` that is not one exact
+    /// host name is refused before any lookup. The returned `final_url` is `https://<host>/` of
+    /// the connected host. The path and query of the request are not kept.
+    fn get(&self, url: &str, host: &str) -> io::Result<ArchiveResponse> {
+        let Ok(allow @ HostPattern::Exact(_)) = HostPattern::parse(host) else {
+            return Err(io::Error::other(FetchError::HostNotPermitted));
+        };
+        let fetcher = Fetcher::new(
+            FetchPolicy::Allowlist(vec![allow]),
+            self.caps,
+            self.resolver.clone(),
+            self.dialer.clone(),
+            Arc::clone(&self.tls),
+        );
         let stream = self
             .handle
-            .block_on(self.fetcher.open(url))
+            .block_on(fetcher.open(url))
             .map_err(io::Error::other)?;
         let final_url = format!("https://{}/", stream.host());
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);

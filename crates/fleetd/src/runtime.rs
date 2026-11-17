@@ -19,7 +19,6 @@ use crate::app::{AppState, hook_router, hook_socket_router, socket_router};
 use crate::config::Config;
 use crate::env_launcher::{DEFAULT_RUN_ROOT, SystemdSetupLauncher};
 use crate::events::Limits;
-use crate::fetch_policy::HostPattern;
 use crate::heartbeat::Heartbeat;
 use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
@@ -357,6 +356,9 @@ pub async fn run_with_env(
 ) -> Result<(), Error> {
     let identity = read_identity(config.box_name.as_deref());
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     let redactor = load_redactor(&config)?;
     let store = Store::open(
         &config.db_path,
@@ -367,34 +369,28 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let mut updater_task = None;
     let heartbeat = match Heartbeat::from_env(env) {
-        Ok(target) => target.map(|target| {
-            let target = match update.health.clone() {
-                Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
-                None => target,
-            };
-            match start_updater(&config.update_hosts, |hosts| {
-                start_production(
-                    &config.update_trust_root,
-                    config.update_trust_source,
-                    Path::new(DEFAULT_BIN_ROOT),
-                    hosts,
-                    &update,
-                )
-            }) {
-                Some((sink, task)) => {
-                    updater_task = Some(task);
-                    target.with_on_reply(move |reply| sink.offer(reply))
-                }
-                None => target,
-            }
+        Ok(target) => target.map(|target| match update.health.clone() {
+            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
+            None => target,
         }),
         Err(err) => {
             tracing::warn!(%err, "heartbeat disabled");
             None
         }
     };
+    let (heartbeat, updater_task) = start_updater(
+        heartbeat,
+        || {
+            start_production(
+                &config.update_trust_root,
+                config.update_trust_source,
+                Path::new(DEFAULT_BIN_ROOT),
+                &update,
+            )
+        },
+        |target, sink| target.with_on_reply(move |reply| sink.offer(reply)),
+    );
     let hub = HookHub::new();
     let jobs = match jobs::build(
         &config,
@@ -614,20 +610,22 @@ async fn run_with_hub(
     result
 }
 
-/// Log reason when self-update is off because `update_hosts` names no host.
-const UPDATE_HOSTS_UNSET: &str = "update_hosts names no release host";
-
-/// Runs `start` with `hosts`, or logs one warning and returns `None` without calling it when
-/// `hosts` is empty: with no release host configured no download is ever attempted (ADR-0083).
-fn start_updater<T>(
-    hosts: &[HostPattern],
-    start: impl FnOnce(Vec<HostPattern>) -> Option<T>,
-) -> Option<T> {
-    if hosts.is_empty() {
-        tracing::warn!(reason = UPDATE_HOSTS_UNSET, "self-update disabled");
-        return None;
+/// Starts the self-updater and wires its offer sink onto `heartbeat` with `wire`, returning the
+/// heartbeat and the updater task. Self-update is gated on the heartbeat alone: the offer only
+/// arrives in a heartbeat reply, so with no heartbeat `start` is never called. No configured
+/// release host takes part (ADR-0085).
+fn start_updater<H, S, T>(
+    heartbeat: Option<H>,
+    start: impl FnOnce() -> Option<(S, T)>,
+    wire: impl FnOnce(H, S) -> H,
+) -> (Option<H>, Option<T>) {
+    let Some(target) = heartbeat else {
+        return (None, None);
+    };
+    match start() {
+        Some((sink, task)) => (Some(wire(target, sink)), Some(task)),
+        None => (Some(target), None),
     }
-    start(hosts.to_vec())
 }
 
 /// Under the systemd launcher, stops leftover `fleet-env@*` units and shreds the setup
@@ -655,22 +653,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn self_update_with_no_update_hosts_never_starts() {
+    fn self_update_starts_with_no_update_hosts() {
+        let config = Config::resolve(None, &|_| None).unwrap();
+        assert_eq!(config.warnings, Vec::<&str>::new());
         let calls = AtomicUsize::new(0);
-        let got = start_updater(&[], |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(())
-        });
-        assert_eq!(got, None);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(!UPDATE_HOSTS_UNSET.contains("forge"));
+        let got = start_updater(
+            Some(1_u8),
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((10_u8, "task"))
+            },
+            |beat, sink| beat + sink,
+        );
+        assert_eq!(got, (Some(11), Some("task")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let off = start_updater(Some(1_u8), || None::<(u8, &str)>, |beat, sink| beat + sink);
+        assert_eq!(off, (Some(1), None));
     }
 
     #[test]
-    fn self_update_with_update_hosts_starts_with_them() {
-        let hosts = vec![HostPattern::Exact("forge.example".to_owned())];
-        let got = start_updater(&hosts, Some);
-        assert_eq!(got, Some(hosts));
+    fn self_update_off_without_heartbeat() {
+        let calls = AtomicUsize::new(0);
+        let got = start_updater(
+            None::<u8>,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((10_u8, "task"))
+            },
+            |beat, sink| beat + sink,
+        );
+        assert_eq!(got, (None, None));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     fn app() -> Router {

@@ -25,7 +25,6 @@ use fleet_core::tools::Version;
 use fleet_proto::v1::fleet_ingest_server::{FleetIngest, FleetIngestServer};
 use fleet_proto::v1::{HeartbeatReply, HeartbeatRequest, PushEventsReply, PushEventsRequest};
 use fleet_proto::{MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES};
-use fleetd::fetch_policy::HostPattern;
 use fleetd::heartbeat::{Heartbeat, QueueSnapshot, QueueSource};
 use fleetd::update::{
     ArchiveFetcher, ArchiveResponse, DrainController, DriverConfig, DriverOutcome,
@@ -89,7 +88,7 @@ struct Fake {
 }
 
 impl ArchiveFetcher for Fake {
-    fn get(&self, url: &str) -> io::Result<ArchiveResponse> {
+    fn get(&self, url: &str, _host: &str) -> io::Result<ArchiveResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail {
             return Err(io::Error::other("fake download failure"));
@@ -169,7 +168,6 @@ impl Rig {
             running: Version::new("1.0.0").unwrap(),
             target: TARGET.to_owned(),
             bin_root: self.root.clone(),
-            hosts: vec![HostPattern::parse("github.com").unwrap()],
         };
         let fake = Fake {
             body: self.archive.clone(),
@@ -617,10 +615,6 @@ impl MakeWriter<'_> for Capture {
     }
 }
 
-fn hosts() -> Vec<HostPattern> {
-    vec![HostPattern::parse("github.com").unwrap()]
-}
-
 #[tokio::test]
 async fn a_missing_explicit_or_unsafe_trust_root_disables_updating_with_one_warning() {
     let rig = rig();
@@ -633,16 +627,7 @@ async fn a_missing_explicit_or_unsafe_trust_root_disables_updating_with_one_warn
     );
     let before = rig.snapshot();
     let missing = rig.root.join("absent.pub");
-    assert!(
-        start_production(
-            &missing,
-            TrustSource::Explicit,
-            &rig.root,
-            hosts(),
-            &rig.wiring
-        )
-        .is_none()
-    );
+    assert!(start_production(&missing, TrustSource::Explicit, &rig.root, &rig.wiring).is_none());
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert_eq!(text.matches("self-update disabled").count(), 1, "{text}");
     assert_eq!(text.matches("WARN").count(), 1, "{text}");
@@ -651,16 +636,7 @@ async fn a_missing_explicit_or_unsafe_trust_root_disables_updating_with_one_warn
     let loose = rig.root.join("loose.pub");
     fs::write(&loose, rig.signer.public_text()).unwrap();
     fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(
-        start_production(
-            &loose,
-            TrustSource::Default,
-            &rig.root,
-            hosts(),
-            &rig.wiring
-        )
-        .is_none()
-    );
+    assert!(start_production(&loose, TrustSource::Default, &rig.root, &rig.wiring).is_none());
     let mut with_loose = before;
     with_loose.push(("loose.pub".to_owned(), "100666".to_owned()));
     with_loose.sort();
@@ -684,16 +660,7 @@ async fn a_bad_default_trust_file_disables_updating_and_never_uses_the_baked_key
     let mut with_garbage = before;
     with_garbage.push(("garbage.pub".to_owned(), "100644".to_owned()));
     with_garbage.sort();
-    assert!(
-        start_production(
-            &garbage,
-            TrustSource::Default,
-            &rig.root,
-            hosts(),
-            &rig.wiring
-        )
-        .is_none()
-    );
+    assert!(start_production(&garbage, TrustSource::Default, &rig.root, &rig.wiring).is_none());
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert_eq!(text.matches("self-update disabled").count(), 1, "{text}");
     assert_eq!(text.matches("baked key not used").count(), 1, "{text}");
@@ -712,14 +679,8 @@ async fn an_absent_default_trust_file_starts_the_driver_on_the_baked_key() {
             .finish(),
     );
     let absent = rig.root.join("absent.pub");
-    let (_sink, task) = start_production(
-        &absent,
-        TrustSource::Default,
-        &rig.root,
-        hosts(),
-        &rig.wiring,
-    )
-    .unwrap();
+    let (_sink, task) =
+        start_production(&absent, TrustSource::Default, &rig.root, &rig.wiring).unwrap();
     task.abort();
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(text.contains("update trust root selected"), "{text}");
