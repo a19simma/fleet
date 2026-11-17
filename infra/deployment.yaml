@@ -62,7 +62,7 @@ spec:
             - name: FLEET_INTERNAL_LISTEN
               value: "0.0.0.0:7071"
             - name: FLEET_INTERNAL_CLIENTS
-              value: system:serviceaccount:fleet-poc:fleet-poc,system:serviceaccount:fleet-poc:fleet-poc-kit
+              value: system:serviceaccount:fleet-server:fleet-poc,system:serviceaccount:fleet-server:fleet-poc-kit
             - name: FLEET_INTERNAL_ISSUER
               value: https://kubernetes.default.svc.cluster.local
             - name: FLEET_INTERNAL_TOKEN_FILE

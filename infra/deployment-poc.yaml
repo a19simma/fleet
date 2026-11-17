@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-poc
+  namespace: fleet-server
+  labels:
+    app: fleet-poc
+    poc: s4
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-poc
+  namespace: fleet-server
+  labels:
+    app: fleet-poc
+    poc: s4
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fleet-poc
+  template:
+    metadata:
+      labels:
+        app: fleet-poc
+        poc: s4
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      serviceAccountName: fleet-poc
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fleet-poc
+          image: harbor.simonmalm.com/fleet/fleet-poc@sha256:ed8de8805f23a7e8118ab13dbf03c6396b934f143b06f7594f2aa5af88165d4c
+          args:
+            - --port
+            - "8080"
+            - --origin
+            - $(FLEET_POC_ORIGIN)
+            - --grpc-url
+            - http://fleet-server.fleet-server.svc.cluster.local:7071
+            - --web-url
+            - http://fleet-server.fleet-server.svc.cluster.local:7070
+            - --client-token-file
+            - $(FLEET_CLIENT_TOKEN_FILE)
+          env:
+            - name: FLEET_POC_ORIGIN
+              value: https://poc.example.com
+            - name: FLEET_CLIENT_TOKEN_FILE
+              value: /var/run/fleet-client/token
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+              ephemeral-storage: 32Mi
+            limits:
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: fleet-client
+              mountPath: /var/run/fleet-client
+              readOnly: true
+      volumes:
+        - name: fleet-client
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: fleet-server
+                  expirationSeconds: 600
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleet-poc
+  namespace: fleet-server
+  labels:
+    app: fleet-poc
+    poc: s4
+spec:
+  type: ClusterIP
+  selector:
+    app: fleet-poc
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
