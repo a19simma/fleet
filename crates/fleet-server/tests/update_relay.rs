@@ -1,6 +1,7 @@
 //! The release feed through the real heartbeat path: a poller over an injected source fills the
 //! cache and `HeartbeatReply` carries the cached pair, and a manifest whose target URLs leave the
-//! configured release path never reaches a reply (ADR-0085). The tests need a Postgres superuser URL
+//! configured release path never reaches a reply (ADR-0085). A `ReleaseFeed` over the
+//! `git_hosts` store follows the admin private-address grant of its release host per poll. The tests need a Postgres superuser URL
 //! in `DATABASE_URL`, which `#[sqlx::test]` reads to create one database per test. They live in
 //! their own binary because each one binds a socket.
 
@@ -9,16 +10,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleet_core::host::{Host, HostName};
 use fleet_proto::UpdateHost;
 use fleet_proto::v1::fleet_ingest_client::FleetIngestClient;
 use fleet_proto::v1::fleet_ingest_server::FleetIngestServer;
 use fleet_proto::v1::{HeartbeatReply, HeartbeatRequest};
 use fleet_server::config::UpdateRepo;
-use fleet_server::cred::release::ReleaseRefusal;
+use fleet_server::cred::https::{FetchError, ForgeGet, ForgeReply, ForgeTransport};
+use fleet_server::cred::pinned::vet_all;
+use fleet_server::cred::release::{ReleaseFetcher, ReleaseRefusal};
+use fleet_server::hosts::{ApproveOutcome, HostStore, RevokeOutcome};
 use fleet_server::service::{FleetService, UpdateRelay};
 use fleet_server::store::Store;
 use fleet_server::update_feed::{
-    CycleOutcome, FeedCache, FeedPoller, FeedSource, GateOutcome, ReleasePath, SystemJitter,
+    CycleOutcome, FeedCache, FeedPoller, FeedSource, GateOutcome, ReleaseFeed, ReleasePath,
+    SystemJitter,
 };
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -197,4 +203,140 @@ async fn heartbeat_reply_carries_only_fields_1_to_3(pool: PgPool) {
     }
     assert!(seen.iter().all(|tag| (1..=3).contains(tag)), "{seen:?}");
     assert!(seen.contains(&2) && seen.contains(&3), "{seen:?}");
+}
+
+const RELEASE_HOST: &str = "forge.example";
+
+fn private_ip() -> std::net::IpAddr {
+    std::net::IpAddr::from([10, 0, 0, 5])
+}
+
+struct PrivateForge {
+    manifest: Vec<u8>,
+    reached: std::sync::Mutex<usize>,
+}
+
+#[tonic::async_trait]
+impl ForgeTransport for PrivateForge {
+    async fn get(&self, request: &ForgeGet<'_>) -> Result<ForgeReply, FetchError> {
+        vet_all(&[private_ip()], request.allow_private, request.approved_ips)
+            .map_err(|_| FetchError::Blocked)?;
+        *self.reached.lock().unwrap() += 1;
+        let body = if request.path.ends_with(".minisig") {
+            b"sig".to_vec()
+        } else {
+            self.manifest.clone()
+        };
+        Ok(ForgeReply {
+            status: hyper::StatusCode::OK,
+            body,
+            location: None,
+        })
+    }
+}
+
+struct GrantWorld {
+    hosts: HostStore,
+    admin: i64,
+    name: HostName,
+    forge: Arc<PrivateForge>,
+    cache: FeedCache,
+    poller: FeedPoller,
+}
+
+async fn grant_world(pool: PgPool) -> GrantWorld {
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let admin: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, is_admin) VALUES ('root', true) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hosts = HostStore::new(pool);
+    hosts
+        .add(admin, &Host::user_added(RELEASE_HOST).unwrap())
+        .await
+        .unwrap();
+    let forge = Arc::new(PrivateForge {
+        manifest: manifest(
+            9,
+            "https://forge.example/simon/fleet-releases/releases/download/v0.5.3/fleetd.tar.gz",
+        ),
+        reached: std::sync::Mutex::new(0),
+    });
+    let fetcher = ReleaseFetcher::new(forge.clone(), UpdateHost::parse(RELEASE_HOST).unwrap())
+        .with_grants(Arc::new(hosts.clone()));
+    let feed = ReleaseFeed::new(fetcher, UpdateRepo::parse("simon/fleet-releases").unwrap());
+    let cache = FeedCache::new();
+    let poller = FeedPoller::new(
+        Arc::new(feed),
+        cache.clone(),
+        Duration::from_secs(60),
+        Arc::new(SystemJitter),
+    );
+    GrantWorld {
+        hosts,
+        admin,
+        name: HostName::normalise(RELEASE_HOST).unwrap(),
+        forge,
+        cache,
+        poller,
+    }
+}
+
+#[sqlx::test]
+async fn release_feed_follows_the_host_grant_and_its_revoke(pool: PgPool) {
+    let mut w = grant_world(pool).await;
+    assert_eq!(
+        w.poller.poll_once().await,
+        CycleOutcome::Fetch(ReleaseRefusal::Blocked)
+    );
+    assert_eq!(*w.forge.reached.lock().unwrap(), 0);
+    assert!(w.cache.current().is_none());
+
+    let approved = w
+        .hosts
+        .approve(w.admin, &w.name, &[private_ip()])
+        .await
+        .unwrap();
+    assert!(matches!(approved, ApproveOutcome::Approved(_)));
+    assert_eq!(
+        w.poller.poll_once().await,
+        CycleOutcome::Gate(GateOutcome::First)
+    );
+    assert_eq!(*w.forge.reached.lock().unwrap(), 2);
+    let held = w.cache.current().unwrap();
+
+    let revoked = w.hosts.revoke(w.admin, &w.name).await.unwrap();
+    assert!(matches!(revoked, RevokeOutcome::Revoked(_)));
+    assert_eq!(
+        w.poller.poll_once().await,
+        CycleOutcome::Fetch(ReleaseRefusal::Blocked)
+    );
+    assert_eq!(*w.forge.reached.lock().unwrap(), 2);
+    assert_eq!(w.cache.current().unwrap(), held);
+}
+
+#[sqlx::test]
+async fn a_failed_grant_read_refuses_and_keeps_the_last_good_pair(pool: PgPool) {
+    let mut w = grant_world(pool.clone()).await;
+    let approved = w
+        .hosts
+        .approve(w.admin, &w.name, &[private_ip()])
+        .await
+        .unwrap();
+    assert!(matches!(approved, ApproveOutcome::Approved(_)));
+    assert_eq!(
+        w.poller.poll_once().await,
+        CycleOutcome::Gate(GateOutcome::First)
+    );
+    let held = w.cache.current().unwrap();
+
+    pool.close().await;
+    assert_eq!(
+        w.poller.poll_once().await,
+        CycleOutcome::Fetch(ReleaseRefusal::GrantUnavailable)
+    );
+    assert_eq!(*w.forge.reached.lock().unwrap(), 2);
+    assert_eq!(w.cache.current().unwrap(), held);
 }

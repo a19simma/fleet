@@ -175,13 +175,14 @@ async fn join_feed(task: Option<JoinHandle<()>>) {
 /// else the file source.
 fn update_relay(
     config: &Config,
+    pool: &sqlx::PgPool,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<(UpdateRelay, Option<JoinHandle<()>>), BoxError> {
     let feed = spawn_update_feed(
         config.update_source.as_ref(),
         config.update_poll,
         stop_rx,
-        release_source,
+        |source| release_source(source, pool.clone()),
     )?;
     Ok(match feed {
         Some((cache, task)) => (UpdateRelay::from_feed(cache), Some(task)),
@@ -189,8 +190,22 @@ fn update_relay(
     })
 }
 
-fn release_source(source: &UpdateSource) -> Result<Arc<dyn FeedSource>, BoxError> {
-    let fetcher = ReleaseFetcher::new(Arc::new(PinnedHttps::system()?), source.host().clone());
+/// The release fetcher for `source` over `transport`, reading the release host's grant from
+/// the `git_hosts` table in `pool`.
+fn release_fetcher(
+    source: &UpdateSource,
+    transport: Arc<dyn ForgeTransport>,
+    pool: sqlx::PgPool,
+) -> ReleaseFetcher {
+    ReleaseFetcher::new(transport, source.host().clone())
+        .with_grants(Arc::new(fleet_server::hosts::HostStore::new(pool)))
+}
+
+fn release_source(
+    source: &UpdateSource,
+    pool: sqlx::PgPool,
+) -> Result<Arc<dyn FeedSource>, BoxError> {
+    let fetcher = release_fetcher(source, Arc::new(PinnedHttps::system()?), pool);
     Ok(Arc::new(ReleaseFeed::new(fetcher, source.repo().clone())))
 }
 
@@ -343,7 +358,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         stop_rx.clone(),
         None,
     ));
-    let (update, feed_task) = update_relay(&config, stop_rx.clone())?;
+    let (update, feed_task) = update_relay(&config, &pool, stop_rx.clone())?;
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
     let internal_server = internal_server(
         Internal {
@@ -751,6 +766,67 @@ mod tests {
             fleet_proto::UpdateHost::parse("forge.example").unwrap(),
             fleet_server::config::UpdateRepo::parse("acme/fleet").unwrap(),
         )
+    }
+
+    mod release_grants {
+        use std::io;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Mutex;
+
+        use fleet_server::cred::https::tls_config;
+        use fleet_server::cred::pinned::{Dial, Resolve};
+        use fleet_server::cred::release::ReleaseRefusal;
+        use sqlx::PgPool;
+        use tokio::net::TcpStream;
+
+        use super::*;
+
+        const RESOLVED: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+
+        struct Private;
+
+        #[tonic::async_trait]
+        impl Resolve for Private {
+            async fn resolve(&self, _: &str) -> io::Result<Vec<IpAddr>> {
+                Ok(vec![RESOLVED])
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Refusing(Arc<Mutex<Vec<SocketAddr>>>);
+
+        #[tonic::async_trait]
+        impl Dial for Refusing {
+            async fn dial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+                self.0.lock().unwrap().push(addr);
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
+        }
+
+        #[sqlx::test]
+        async fn the_production_fetcher_reads_the_release_host_grant(pool: PgPool) {
+            Store::new(pool.clone()).migrate().await.unwrap();
+            sqlx::query(
+                "INSERT INTO git_hosts (host, kind, allow_private, approved_ips) \
+                 VALUES ('forge.example', 'forgejo', true, ARRAY['10.0.0.5'::inet])",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let dials = Refusing::default();
+            let transport = PinnedHttps::new(Private, dials.clone(), tls_config().unwrap());
+            let fetcher = release_fetcher(&feed_source(), Arc::new(transport), pool);
+            assert_eq!(
+                fetcher
+                    .fetch("/acme/fleet/releases/download/latest/manifest.json", 1024)
+                    .await,
+                Err(ReleaseRefusal::Unavailable)
+            );
+            assert_eq!(
+                *dials.0.lock().unwrap(),
+                vec![SocketAddr::new(RESOLVED, 443)]
+            );
+        }
     }
 
     #[tokio::test]
