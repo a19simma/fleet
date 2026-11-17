@@ -44,7 +44,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bff
-          image: harbor.simonmalm.com/fleet/fleet-poc-kit@sha256:519f5d09912f82fb360b62935b1ad40f328a52e3da30c3cc55f454ce51dc561b
+          image: harbor.simonmalm.com/fleet/fleet-poc-kit@sha256:3f58e1cc208f89a268da96552176b26a65270178f433b0114558740264221497
           env:
             - name: ORIGIN
               value: https://poc-kit.example.com
