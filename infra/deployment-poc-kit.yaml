@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fleet-poc-kit
+  namespace: fleet-server
+  labels:
+    app: fleet-poc-kit
+    poc: s5
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-poc-kit
+  namespace: fleet-server
+  labels:
+    app: fleet-poc-kit
+    poc: s5
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fleet-poc-kit
+      poc: s5
+  template:
+    metadata:
+      labels:
+        app: fleet-poc-kit
+        poc: s5
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      serviceAccountName: fleet-poc-kit
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bff
+          image: harbor.simonmalm.com/fleet/fleet-poc-kit@sha256:3f58e1cc208f89a268da96552176b26a65270178f433b0114558740264221497
+          env:
+            - name: ORIGIN
+              value: https://poc-kit.example.com
+            - name: FLEET_GRPC_URL
+              value: http://fleet-server.fleet-server.svc.cluster.local:7071
+            - name: FLEET_WEB_URL
+              value: http://fleet-server.fleet-server.svc.cluster.local:7070
+            - name: FLEET_CLIENT_TOKEN_FILE
+              value: /var/run/fleet-client/token
+            - name: PORT
+              value: "8080"
+            - name: HOST
+              value: 0.0.0.0
+            - name: ADDRESS_HEADER
+              value: X-Forwarded-For
+            - name: XFF_DEPTH
+              value: "1"
+            - name: BODY_SIZE_LIMIT
+              value: 512K
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+              ephemeral-storage: 32Mi
+            limits:
+              memory: 160Mi
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: fleet-client
+              mountPath: /var/run/fleet-client
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: fleet-client
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: fleet-server
+                  expirationSeconds: 600
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleet-poc-kit
+  namespace: fleet-server
+  labels:
+    app: fleet-poc-kit
+    poc: s5
+spec:
+  type: ClusterIP
+  selector:
+    app: fleet-poc-kit
+    poc: s5
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
