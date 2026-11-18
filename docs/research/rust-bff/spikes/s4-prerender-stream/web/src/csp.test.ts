@@ -81,6 +81,20 @@ describe('built shell', () => {
 		expect(src).toContain('<div id="shell">%sveltekit.body%</div>');
 	});
 
+	test('app_html_has_viewport_meta', () => {
+		const src = readFileSync(join(ROOT, 'src/app.html'), 'utf8');
+		expect(src).toContain('<meta name="viewport" content="width=device-width, initial-scale=1" />');
+	});
+
+	test('error_html_has_no_inline_style_and_shows_status', () => {
+		const src = readFileSync(join(ROOT, 'src/error.html'), 'utf8');
+		expect(src).not.toMatch(/<style\b/iu);
+		expect(src).not.toMatch(/\sstyle\s*=/iu);
+		for (const part of ['%sveltekit.status%', '%sveltekit.error.message%', '<meta name="viewport" content="width=device-width, initial-scale=1" />', 'href="/jobs"']) {
+			expect(src).toContain(part);
+		}
+	});
+
 	test('built_pages_have_at_most_one_app_id', () => {
 		for (const [name, html] of Object.entries(pages)) expect(count(html, 'id="app"'), name).toBeLessThanOrEqual(1);
 	});

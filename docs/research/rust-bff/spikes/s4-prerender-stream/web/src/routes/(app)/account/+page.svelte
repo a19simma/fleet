@@ -1,11 +1,11 @@
 <!--
 @component
-API tokens, passkeys and new-device codes, read from `GET /api/account` after
-mount. Writes POST JSON with the session's CSRF token. A new token secret and
+API tokens, passkeys and new-device codes, read from `GET /api/account` once
+the shell's session check has signed the user in. Writes POST JSON with the session's CSRF token. A new token secret and
 a device address show once in CopyOnce and are dropped on dismiss.
 -->
 <script lang="ts">
-	import { getContext, onMount } from 'svelte';
+	import { getContext } from 'svelte';
 	import Button from '#lib/console/components/Button.svelte';
 	import CopyOnce from '#lib/console/components/CopyOnce.svelte';
 	import EmptyState from '#lib/console/components/EmptyState.svelte';
@@ -29,7 +29,8 @@ a device address show once in CopyOnce and are dropped on dismiss.
 	const ready = $derived(session()?.csrf !== undefined);
 	const onlyPasskey = $derived(ctl.account?.passkeys.length === 1);
 
-	onMount(() => {
+	$effect(() => {
+		if (!ready) return;
 		const abort = new AbortController();
 		void ctl.load(abort.signal);
 		return () => abort.abort();

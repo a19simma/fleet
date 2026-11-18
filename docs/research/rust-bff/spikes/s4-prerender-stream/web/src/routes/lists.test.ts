@@ -70,6 +70,18 @@ describe('login, boxes and jobs routes', () => {
 		expect(read(BOXES)).toMatch(/\{:else if ctl\.error !== undefined\}\s*<a class="[^"]*min-h-6[^"]*" href="\/boxes" data-sveltekit-reload>Refresh<\/a>/u);
 	});
 
+	test('jobs_rows_stay_one_line_and_repo_truncates_with_title', () => {
+		const src = read(JOBS);
+		expect(src).toContain('<td><span class="block max-w-48 truncate" title={j.repo}>{j.repo}</span></td>');
+		expect(src).toContain('<td class="font-mono text-meta whitespace-nowrap">');
+		expect(src).toContain('<td class="whitespace-nowrap"><Time ms={j.createdMs} nowMs={d.nowMs} /></td>');
+		expect(src).toContain('<td class="text-right tabular-nums whitespace-nowrap">');
+	});
+
+	test('login_status_takes_no_space_while_empty', () => {
+		expect(read(LOGIN)).toContain('<p id="status" role="status" aria-live="polite" class="mt-3 min-h-5 text-small empty:mt-0 empty:min-h-0"></p>');
+	});
+
 	test('list_table_links_have_min_target', () => {
 		for (const rel of [BOXES, JOBS]) {
 			expect(read(rel), rel).toContain('<a class="inline-flex min-h-6 items-center font-mono text-meta" href="/jobs/{encodeURIComponent(');
