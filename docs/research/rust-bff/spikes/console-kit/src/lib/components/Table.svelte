@@ -39,7 +39,7 @@ script, and the kit renders without it.
 	{@render empty()}
 {:else}
 	<div class="relative overflow-x-auto focus-visible:outline-offset-[-2px]" role="region" aria-label="{caption}, scrollable" tabindex="0">
-		<table class="w-full border-collapse text-left {compact ? 'table-compact' : ''}">
+		<table class="w-full border-collapse text-left">
 			<caption id={captionId} class={captionHidden ? 'sr-only' : 'px-2 pb-2 text-left font-semibold'}>{caption}</caption>
 			<thead>
 				<tr class="border-b border-line">

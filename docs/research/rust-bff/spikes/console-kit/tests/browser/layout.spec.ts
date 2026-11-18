@@ -45,6 +45,10 @@ test('skip link is visually hidden until focused', async ({ page }) => {
 	await page.keyboard.press('Tab');
 	await expect(skip).toBeFocused();
 	expect(await style(skip, 'clip-path')).toBe('none');
+	expect(await style(skip, 'padding-inline-start')).toBe('12px');
+	expect(await style(skip, 'padding-inline-end')).toBe('12px');
+	expect(await style(skip, 'padding-block-start')).toBe('8px');
+	expect(await style(skip, 'padding-block-end')).toBe('8px');
 	expect((await skip.boundingBox())?.width ?? 0).toBeGreaterThan(24);
 });
 

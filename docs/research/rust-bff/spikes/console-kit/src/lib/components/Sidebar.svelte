@@ -103,7 +103,7 @@ path, the user label and the sign-out form action all come in as props.
 
 <a
 	href="#app"
-	class="sr-only z-10 min-h-6 min-w-6 rounded-field bg-link px-3 py-2 text-on-link focus:not-sr-only focus:absolute focus:start-2 focus:top-2"
+	class="sr-only z-10 min-h-6 min-w-6 rounded-field bg-link px-3 py-2 text-on-link focus:not-sr-only focus:absolute focus:px-3 focus:py-2 focus:start-2 focus:top-2"
 	>Skip to content</a
 >
 <div class="min-h-screen lg:flex">
