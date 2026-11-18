@@ -37,7 +37,7 @@ New table `credential_limits`, one row per Credential and window:
 - A newer observation for one Credential and window replaces the older one only when its `observed_at` is later.
 - `disabled` means the Credential needs a human: billing, spend cap with no reset, quota at zero balance, or 401 or 403 auth failure. It ends only through `fleet credential enable` or a replace, which write `source = manual`.
 - `exhausted` with a `reset_at` ends at `reset_at`. `exhausted` with no known reset gets `reset_at = observed_at + COOLDOWN` (15 minutes, doubling per consecutive hit, capped at 6 hours) and `reason = cooldown`.
-- A server-side `credential_limit_events` table, insert-only like `credential_use`, keeps each observation for audit and for the page history. Retention follows job retention.
+- A server-side `credential_limit_events` table, insert-only like `credential_use`, keeps each observation for audit and for the page history. Retention follows job retention: the table trigger refuses every UPDATE and TRUNCATE, and refuses a DELETE unless the row's `job_id` is set and names no row in `jobs`. Events of an existing job and events with no job stay. The retention sweep deletes the events of deleted jobs in bounded batches after it prunes job telemetry.
 
 ### Selection
 

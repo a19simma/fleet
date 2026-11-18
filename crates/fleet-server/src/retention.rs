@@ -1,4 +1,5 @@
-//! Retention sweep for job telemetry: events and summaries of old terminal jobs.
+//! Retention sweep for job telemetry: events and summaries of old terminal jobs, and credential
+//! limit events whose job no longer exists.
 
 use std::fmt;
 use std::future::Future;
@@ -9,6 +10,12 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::reaper::error_kind;
 use crate::store::{Store, StoreError};
+
+const PRUNE_LIMIT_EVENTS: &str = "\
+DELETE FROM credential_limit_events WHERE id IN (\
+SELECT e.id FROM credential_limit_events e \
+WHERE e.job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.job_id = e.job_id) \
+LIMIT $1 FOR UPDATE SKIP LOCKED)";
 
 /// Default days a terminal job's events are kept.
 pub const DEFAULT_EVENTS_DAYS: u32 = 90;
@@ -160,6 +167,10 @@ pub struct RetentionStats {
     pub event_batches: u32,
     /// Delete statements run on `job_summary`.
     pub summary_batches: u32,
+    /// Credential limit event rows deleted because their job no longer exists.
+    pub limit_events_deleted: u64,
+    /// Delete statements run on `credential_limit_events`.
+    pub limit_event_batches: u32,
     /// A table used all `max_batches` statements and the last one was full, so rows may
     /// remain for the next sweep.
     pub capped: bool,
@@ -203,7 +214,7 @@ fn days(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
-/// Runs one sweep: events first, then summaries.
+/// Runs one sweep: events, then summaries, then credential limit events of deleted jobs.
 ///
 /// Each table gets up to `max_batches` statements of `batch_rows` rows, and a statement
 /// that deletes fewer rows than the limit ends that table. An error ends the sweep and is
@@ -230,8 +241,30 @@ pub async fn run_retention_once(store: &Store, policy: &Policy) -> RetentionStat
     stats.summaries_deleted = pass.deleted;
     stats.summary_batches = pass.batches;
     stats.capped |= pass.capped;
+    if let Some(err) = err {
+        stats.error = Some(error_kind(&err));
+        return stats;
+    }
+    let (pass, err) = drain(policy.batch_rows(), policy.max_batches(), |limit| {
+        prune_limit_events(store, limit)
+    })
+    .await;
+    stats.limit_events_deleted = pass.deleted;
+    stats.limit_event_batches = pass.batches;
+    stats.capped |= pass.capped;
     stats.error = err.as_ref().map(error_kind);
     stats
+}
+
+/// Deletes up to `limit` credential limit events whose `job_id` is set and names no row in
+/// `jobs`. Events with no job and events of an existing job stay, and the table trigger
+/// refuses their delete. Rows another transaction holds are skipped.
+async fn prune_limit_events(store: &Store, limit: i64) -> Result<u64, StoreError> {
+    let done = sqlx::query(PRUNE_LIMIT_EVENTS)
+        .bind(limit)
+        .execute(store.pool())
+        .await?;
+    Ok(done.rows_affected())
 }
 
 /// Sweeps every `period` until `stop` turns true.
@@ -263,10 +296,12 @@ pub async fn run_retention(
         if let Some(kind) = stats.error {
             tracing::error!(kind, "retention sweep failed");
         }
-        if stats.events_deleted > 0 || stats.summaries_deleted > 0 {
+        if stats.events_deleted > 0 || stats.summaries_deleted > 0 || stats.limit_events_deleted > 0
+        {
             tracing::info!(
                 events = stats.events_deleted,
                 summaries = stats.summaries_deleted,
+                limit_events = stats.limit_events_deleted,
                 capped = stats.capped,
                 "retention sweep pruned telemetry"
             );
