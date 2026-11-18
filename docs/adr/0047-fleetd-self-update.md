@@ -1,6 +1,6 @@
 # fleetd self-update
 
-Status: Proposed 2026-11-01. Built and wired in fleetd (`crates/fleetd/src/update/`, the release workflow signs the manifest, the server relays it in the heartbeat). Live run on the dev box on 2026-11-08: v0.3.8 was fetched, verified, staged, swapped and restarted. The rollback has not run. Amends ADR-0017. The trust root is amended by ADR-0050.
+Status: Proposed 2026-11-01. Built and wired in fleetd (`crates/fleetd/src/update/`, the release workflow signs the manifest, the server relays it in the heartbeat). Live run on the dev box on 2026-11-08: v0.3.8 was fetched, verified, staged, swapped and restarted. The rollback has not run. Amends ADR-0017. The trust root is amended by ADR-0050. The release source is amended by ADR-0083: releases publish on Forgejo (feed host, manifest signing and infra env built). The staging host rule is amended by ADR-0085: fleetd takes the archive host from the signed manifest (built and wired).
 
 ADR-0017 makes a fleetd upgrade a Template rebuild: the Template pins a version and boxes reach GitHub at build time only. This ADR adds an in-place update so a running Box can move to a new fleetd without a rebuild. The design fixes who signs, where the trust root lives, how the binary is laid out on disk, and how a bad update is undone.
 
@@ -39,7 +39,7 @@ ADR-0017 fixes the cargo-dist assets as `fleetd-<target>.tar.gz` plus a `.sha256
 
 ### Never a downgrade
 
-fleetd accepts a manifest only when its version is strictly newer than the running version, and `seq` is strictly greater than the highest `seq` fleetd has accepted. The accepted `seq` is stored in fleetd state. A replayed older manifest fails the `seq` check. The rollback guard is the one exception, and it restores a version that already ran as `current`.
+fleetd accepts a manifest only when its version is strictly newer than the running version, and `seq` is strictly greater than the highest `seq` fleetd has accepted. The accepted `seq` is stored in fleetd state. A replayed older manifest fails the `seq` check. Since ADR-0083 the Forgejo workflow sets `seq` to the epoch seconds at signing, so an older tag signed later passes the `seq` check. The version check refuses it: fleetd parses both versions and compares them by semver, never as strings, after the signature check and before any download. A higher `seq` does not lift the refusal, a manifest version that fails to parse is refused, and the refusal text is `manifest version is not newer than the running one` (`UpdateError::VersionNotNewer` in `crates/fleetd/src/update.rs`), logged as `update offer ignored` with the fixed reason `version not newer`, without the offered version. The rollback guard is the one exception, and it restores a version that already ran as `current`.
 
 ### Protocol skew
 

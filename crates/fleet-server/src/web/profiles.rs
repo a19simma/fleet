@@ -33,7 +33,7 @@ use topcoat::{
 
 use super::jobs::ConsoleSlot;
 use super::layout::{Nav, shell};
-use super::pages::{auth, csrf_matches, current, fail, signed_in};
+use super::pages::{auth, csrf_matches, current, fail, query_flag, signed_in};
 use super::passkeys::AuthError;
 use crate::profiles::{self, ProfileFault};
 use crate::store::StoreError;
@@ -240,6 +240,7 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
     let platform_action = format!("/profiles/{}/platform", found.id);
     let share_action = format!("/profiles/{}/share", found.id);
     let unshare_action = format!("/profiles/{}/unshare", found.id);
+    let saved = query_flag(cx, "saved", "platform");
     Ok(view! {
         shell(title: "fleet profile", active: Nav::Profiles, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
                 <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
@@ -247,10 +248,13 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
                     <h1 class="text-sm font-bold">(found.name.as_str())</h1>
                     <a class="link link-hover ml-auto" href="/profiles">"Profiles"</a>
                 </header>
+                if saved {
+                    <p id="profile-saved" role="status" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">"Saved the Platform layer setting."</p>
+                }
                 <dl class="mb-3 grid max-w-xl grid-cols-[6rem_1fr] gap-y-1 border border-base-300 p-2 text-xs">
                     <dt class="text-base-content/60">"Owner"</dt><dd class="break-all">(found.owner.as_str())</dd>
                     <dt class="text-base-content/60">"Visibility"</dt>
-                    <dd><span class=(badge_class(found.shared))>(visibility_word(found.shared))</span></dd>
+                    <dd>(visibility_word(found.shared))</dd>
                     <dt class="text-base-content/60">"Version"</dt><dd>(found.latest.as_str())</dd>
                 </dl>
                 if found.mine {
@@ -288,13 +292,13 @@ async fn profile_page(cx: &Cx) -> Result<impl View> {
                         for agent in agents {
                             <details id=(format!("subagent-{}", agent.name)) class="mb-1 border border-base-300 p-2">
                                 <summary class="cursor-pointer font-bold">(agent.name.as_str())</summary>
-                                <pre class="mt-1 overflow-auto whitespace-pre-wrap bg-base-200 p-2">(agent.body.as_str())</pre>
+                                <pre class="mt-1 overflow-auto whitespace-pre-wrap wrap-anywhere bg-base-200 p-2">(agent.body.as_str())</pre>
                             </details>
                         }
                     </section>
                 }
                 <h2 class="mb-1 text-xs font-bold uppercase text-base-content/60">"Content"</h2>
-                <pre id="content" class="overflow-auto whitespace-pre-wrap border border-base-300 bg-base-200 p-2 text-xs">(found.content.as_str())</pre>
+                <pre id="content" class="overflow-auto whitespace-pre-wrap wrap-anywhere border border-base-300 bg-base-200 p-2 text-xs">(found.content.as_str())</pre>
             )
     })
 }
@@ -362,7 +366,7 @@ async fn platform_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Re
     )
     .await
     {
-        Ok(_) => see_other(format!("/profiles/{id}")).into_response(cx),
+        Ok(_) => see_other(format!("/profiles/{id}?saved=platform")).into_response(cx),
         Err(StoreError::InvalidProfile(ProfileFault::StaleVersion)) => {
             (StatusCode::CONFLICT, profiles::ERR_PROFILE_STALE_VERSION).into_response(cx)
         }

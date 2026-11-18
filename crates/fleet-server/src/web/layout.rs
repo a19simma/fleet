@@ -1,7 +1,8 @@
 //! The shared page frame: one place that emits the document skeleton.
 //!
 //! [`shell`] frames the signed-in pages with the sidebar. [`bare`] frames the public pages
-//! with a centred card. Both put `data-mode` and `data-csrf` on `<main id="app">`, where
+//! and the error pages with a centred card. The shell renders one sign-out form outside the
+//! navigation, and both sign-out buttons submit it through their `form` attribute. Both put `data-mode` and `data-csrf` on `<main id="app">`, where
 //! `passkey.js` reads them. Every class is a literal string so Tailwind finds it.
 
 use topcoat::{
@@ -83,9 +84,9 @@ async fn nav_groups(active: Nav) -> Result<impl View> {
     })
 }
 
-/// The footer block: the account link, the user name and the sign-out form.
+/// The footer block: the account link, the user name and a sign-out button for the shell's form.
 #[component]
-async fn nav_footer(active: Nav, user: &str, csrf: &str) -> Result<impl View> {
+async fn nav_footer(active: Nav, user: &str) -> Result<impl View> {
     Ok(view! {
         <div class="sidebar-footer">
             if active == Nav::Account {
@@ -94,10 +95,7 @@ async fn nav_footer(active: Nav, user: &str, csrf: &str) -> Result<impl View> {
                 <a class="sidebar-link" href="/account">"Account"</a>
             }
             <span class="truncate px-3">(user)</span>
-            <form method="post" action="/logout">
-                <input type="hidden" name="csrf" value=(csrf)>
-                <button class="btn btn-outline btn-xs w-full" type="submit">"Sign out"</button>
-            </form>
+            <button class="btn btn-outline btn-xs w-full" type="submit" form="logout">"Sign out"</button>
         </div>
     })
 }
@@ -135,20 +133,23 @@ pub(super) async fn shell(
             </head>
             <body class="bg-base-100 text-base-content">
                 <a class="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-base-300 focus:p-2" href="#app">"Skip to content"</a>
+                <form id="logout" method="post" action="/logout">
+                    <input type="hidden" name="csrf" value=(csrf)>
+                </form>
                 <div class="flex min-h-screen flex-col lg:flex-row">
                     <nav class="sidebar shrink-0 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto" aria-label="Main">
                         <span class="px-3 font-bold">"fleet"</span>
                         nav_groups(active: active)
-                        nav_footer(active: active, user: user, csrf: csrf)
+                        nav_footer(active: active, user: user)
                     </nav>
                     <details class="mobile-menu">
                         <summary>"fleet"</summary>
                         <nav class="mobile-menu-body" aria-label="Main mobile">
                             nav_groups(active: active)
-                            nav_footer(active: active, user: user, csrf: csrf)
+                            nav_footer(active: active, user: user)
                         </nav>
                     </details>
-                    <main id="app" class="min-w-0 flex-1 p-4" data-mode=(mode) data-csrf=(csrf)>
+                    <main id="app" tabindex="-1" class="min-w-0 flex-1 p-4" data-mode=(mode) data-csrf=(csrf)>
                         (child)
                     </main>
                 </div>
@@ -170,7 +171,7 @@ pub(super) async fn bare(title: &str, mode: &str, child: Child<'_>) -> Result<im
             </head>
             <body class="bg-base-100 text-base-content">
                 <a class="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-base-300 focus:p-2" href="#app">"Skip to content"</a>
-                <main id="app" class="flex min-h-screen items-center justify-center p-4" data-mode=(mode)>
+                <main id="app" tabindex="-1" class="flex min-h-screen items-center justify-center p-4" data-mode=(mode)>
                     <div class="w-full max-w-sm border border-base-300 bg-base-200 p-4">
                         (child)
                     </div>

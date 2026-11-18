@@ -34,6 +34,11 @@ const DEFAULT_QUEUE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_QUEUE_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 const DEFAULT_DEDUPE_SECS: u64 = 10;
 const DEFAULT_CLAUDE_BIN: &str = "claude";
+
+/// Refusal text for a `claude_bin` that is not absolute under `agent_launcher = "systemd"`.
+/// It names no path, so the rejected value never reaches a log.
+pub const CLAUDE_BIN_NOT_ABSOLUTE: &str =
+    "claude_bin must be an absolute path when agent_launcher is systemd";
 const GH_SEARCH_DIRS: [&str; 4] = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/bin"];
 const GH_FALLBACK: &str = "/usr/bin/gh";
 const DEFAULT_REPO_HOSTS: [&str; 1] = ["github.com"];
@@ -44,11 +49,6 @@ const MAX_FETCH_CONNECT_SECS: u64 = 60;
 const MAX_FETCH_TOTAL_SECS: u64 = 300;
 const MAX_FETCH_REDIRECTS: u64 = 10;
 const MAX_FETCH_PER_JOB: u64 = 1000;
-const DEFAULT_UPDATE_HOSTS: [&str; 3] = [
-    fleet_proto::UPDATE_FIRST_HOP_HOST,
-    fleet_proto::UPDATE_REDIRECT_HOSTS[0],
-    fleet_proto::UPDATE_REDIRECT_HOSTS[1],
-];
 const DEFAULT_HOOK_EVENTS: [&str; 7] = [
     "SessionStart",
     "UserPromptSubmit",
@@ -58,6 +58,12 @@ const DEFAULT_HOOK_EVENTS: [&str; 7] = [
     "PostToolUse",
     "PostToolUseFailure",
 ];
+
+/// The startup warning for a config file that sets `update_hosts`. fleetd takes the release
+/// host from the signed manifest and ignores the key with any value (ADR-0085). The text names
+/// the key and never its value.
+const UPDATE_HOSTS_IGNORED: &str =
+    "update_hosts is ignored; the release host comes from the signed manifest";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +111,7 @@ struct FileConfig {
     egress_allow: Option<Vec<String>>,
     egress_observe: Option<bool>,
     update_trust_root: Option<PathBuf>,
-    update_hosts: Option<Vec<String>>,
+    update_hosts: Option<serde::de::IgnoredAny>,
     mise: Option<MisePinsConfig>,
 }
 
@@ -154,7 +160,9 @@ pub struct Config {
     pub box_name: Option<String>,
     /// Window in which an identical hook body is dropped as a repeat.
     pub dedupe_window: Duration,
-    /// Agent binary that runs jobs.
+    /// Agent binary that runs jobs, `claude` when unset. Under `agent_launcher = "systemd"` it
+    /// must be absolute: a relative or unset value fails the load with
+    /// [`CLAUDE_BIN_NOT_ABSOLUTE`], because the job unit cannot reach a per-user install.
     pub claude_bin: PathBuf,
     /// Kimi Code binary that runs `kimi` jobs, `kimi` when unset. Use an absolute path when the
     /// job user has no `kimi` in its `PATH`.
@@ -256,9 +264,11 @@ pub struct Config {
     /// the file required, else [`TrustSource::Default`], where a missing file selects the
     /// embedded key.
     pub update_trust_source: TrustSource,
-    /// Hosts an update archive may be fetched from, the first URL and every redirect hop,
-    /// `host.example` or `*.example`. Defaults to the GitHub release hosts. Config file only.
-    pub update_hosts: Vec<HostPattern>,
+    /// Warnings about the config file for fleetd to log once at startup. Each is a fixed text
+    /// that names a key and never its value: `update_hosts is ignored; the release host comes from
+    /// the signed manifest` when the file sets
+    /// `update_hosts`.
+    pub warnings: Vec<&'static str>,
     /// Pins for the bundled mise binary, the `[mise]` table. Config file only, unknown keys
     /// refused. Use [`Config::mise_pins`] to validate them.
     pub mise: Option<MisePinsConfig>,
@@ -349,7 +359,12 @@ impl Config {
             None => FileConfig::default(),
         };
         let (fetch_policy, fetch_caps, egress_allow) = resolve_fetch(&file)?;
-        let (update_trust_root, update_trust_source, update_hosts) = resolve_update(&file)?;
+        let (update_trust_root, update_trust_source) = resolve_update(&file);
+        let warnings = file
+            .update_hosts
+            .map(|_| UPDATE_HOSTS_IGNORED)
+            .into_iter()
+            .collect();
         let http_port = match env("FLEETD_PORT") {
             Some(raw) => raw.parse().map_err(|_| Error::InvalidValue {
                 name: "FLEETD_PORT",
@@ -411,9 +426,7 @@ impl Config {
             dedupe_window: Duration::from_secs(
                 file.dedupe_window_secs.unwrap_or(DEFAULT_DEDUPE_SECS),
             ),
-            claude_bin: file
-                .claude_bin
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_CLAUDE_BIN)),
+            claude_bin: resolve_claude_bin(file.claude_bin, agent_launcher)?,
             kimi_bin: file
                 .kimi_bin
                 .unwrap_or_else(|| PathBuf::from(crate::agent::kimi::DEFAULT_PROGRAM)),
@@ -445,7 +458,7 @@ impl Config {
             egress_observe: file.egress_observe.unwrap_or(false),
             update_trust_root,
             update_trust_source,
-            update_hosts,
+            warnings,
             mise: file.mise,
         })
     }
@@ -495,8 +508,8 @@ fn patterns(name: &'static str, raw: &[String]) -> Result<Vec<HostPattern>, Erro
         .collect()
 }
 
-fn resolve_update(file: &FileConfig) -> Result<(PathBuf, TrustSource, Vec<HostPattern>), Error> {
-    let (root, source) = file.update_trust_root.clone().map_or_else(
+fn resolve_update(file: &FileConfig) -> (PathBuf, TrustSource) {
+    file.update_trust_root.clone().map_or_else(
         || {
             (
                 PathBuf::from(crate::update::DEFAULT_TRUST_ROOT),
@@ -504,13 +517,7 @@ fn resolve_update(file: &FileConfig) -> Result<(PathBuf, TrustSource, Vec<HostPa
             )
         },
         |path| (path, TrustSource::Explicit),
-    );
-    let defaults = DEFAULT_UPDATE_HOSTS.map(str::to_owned);
-    let hosts = patterns(
-        "update_hosts",
-        file.update_hosts.as_deref().unwrap_or(&defaults),
-    )?;
-    Ok((root, source, hosts))
+    )
 }
 
 fn resolve_fetch(file: &FileConfig) -> Result<(FetchPolicy, FetchCaps, Vec<HostPattern>), Error> {
@@ -602,6 +609,17 @@ fn resolve_launcher(
             value: systemctl.display().to_string(),
         })
     }
+}
+
+fn resolve_claude_bin(file: Option<PathBuf>, launcher: AgentLauncher) -> Result<PathBuf, Error> {
+    let bin = file.unwrap_or_else(|| PathBuf::from(DEFAULT_CLAUDE_BIN));
+    if launcher == AgentLauncher::Systemd && !bin.is_absolute() {
+        return Err(Error::InvalidValue {
+            name: "claude_bin",
+            value: CLAUDE_BIN_NOT_ABSOLUTE.to_owned(),
+        });
+    }
+    Ok(bin)
 }
 
 fn group_name_ok(name: &str) -> bool {
@@ -897,11 +915,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_update_hosts_are_the_first_hop_host_plus_the_redirect_hosts() {
-        let expected: Vec<&str> = std::iter::once(fleet_proto::UPDATE_FIRST_HOP_HOST)
-            .chain(fleet_proto::UPDATE_REDIRECT_HOSTS)
-            .collect();
-        assert_eq!(DEFAULT_UPDATE_HOSTS.to_vec(), expected);
+    fn update_hosts_is_ignored_with_a_key_only_warning() {
+        let cfg =
+            Config::resolve(Some("update_hosts = [\"forge.example\"]\n"), &env_of(&[])).unwrap();
+        assert_eq!(cfg.warnings, vec![UPDATE_HOSTS_IGNORED]);
+        assert_eq!(
+            UPDATE_HOSTS_IGNORED,
+            "update_hosts is ignored; the release host comes from the signed manifest"
+        );
+        assert!(cfg.warnings.iter().all(|w| !w.contains("forge")));
+    }
+
+    #[test]
+    fn update_hosts_wildcard_does_not_stop_startup() {
+        let got = Config::resolve(Some("update_hosts = [\"*.example.org\"]\n"), &env_of(&[]));
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(got.unwrap().warnings, vec![UPDATE_HOSTS_IGNORED]);
+    }
+
+    #[test]
+    fn update_hosts_of_any_type_does_not_stop_startup() {
+        for value in ["\"x\"", "3", "[1]", "{a=1}", "[\"a\\nb\"]"] {
+            let text = format!("update_hosts = {value}\n");
+            let got = Config::resolve(Some(&text), &env_of(&[]));
+            assert!(got.is_ok(), "{value}: {got:?}");
+            assert_eq!(got.unwrap().warnings, vec![UPDATE_HOSTS_IGNORED], "{value}");
+        }
+    }
+
+    #[test]
+    fn update_hosts_absent_gives_no_warning() {
+        let none = Config::resolve(None, &env_of(&[])).unwrap();
+        assert_eq!(none.warnings, Vec::<&str>::new());
+        let other = Config::resolve(Some("egress_observe = true\n"), &env_of(&[])).unwrap();
+        assert_eq!(other.warnings, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn other_unknown_keys_still_stop_startup() {
+        let got = Config::resolve(Some("update_hostz = []\n"), &env_of(&[]));
+        assert!(got.is_err(), "{got:?}");
     }
 
     fn caps(text: &str) -> Result<(u32, f64), Error> {
@@ -1240,24 +1293,17 @@ mod tests {
     }
 
     #[test]
-    fn update_keys_default_to_the_adr_trust_root_and_the_release_hosts() {
+    fn update_keys_default_to_the_adr_trust_root() {
         let cfg = Config::resolve(None, &env_of(&[])).unwrap();
         assert_eq!(cfg.update_trust_root, Path::new("/etc/fleetd/update.pub"));
         assert_eq!(cfg.update_trust_source, TrustSource::Default);
-        assert_eq!(cfg.update_hosts.len(), 3);
         let set = Config::resolve(
-            Some("update_trust_root = \"/srv/k.pub\"\nupdate_hosts = [\"*.example.org\"]\n"),
+            Some("update_trust_root = \"/srv/k.pub\"\nupdate_hosts = [\"forge.example\"]\n"),
             &env_of(&[]),
         )
         .unwrap();
         assert_eq!(set.update_trust_root, Path::new("/srv/k.pub"));
         assert_eq!(set.update_trust_source, TrustSource::Explicit);
-        assert_eq!(
-            set.update_hosts,
-            vec![HostPattern::parse("*.example.org").unwrap()]
-        );
-        let bad = Config::resolve(Some("update_hosts = [\"a b\"]\n"), &env_of(&[]));
-        assert!(bad.is_err());
     }
 
     #[test]

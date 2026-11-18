@@ -258,20 +258,22 @@ async fn submit_form(
                             <p id="job-environment-hint" class="label text-base-content/60"><a class="link link-hover" href="/environments">"Create an environment"</a></p>
                         }
                     </fieldset>
-                    <label class="label flex items-center gap-2" for="job-pr">
-                        if entered.open_pr {
-                            <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1" checked="">
-                        } else {
-                            <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1">
-                        }
-                        "Open a pull request"
-                    </label>
+                    <fieldset class="fieldset">
+                        <label class="label flex items-center gap-2" for="job-pr">
+                            if entered.open_pr {
+                                <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1" checked="">
+                            } else {
+                                <input class="checkbox checkbox-sm" id="job-pr" type="checkbox" name="open_pr" value="1">
+                            }
+                            "Open a pull request"
+                        </label>
+                    </fieldset>
                     <fieldset class="fieldset">
                         <label class="label flex items-center gap-2" for="job-platform-off">
                             <input class="checkbox checkbox-sm" id="job-platform-off" type="checkbox" name=(PLATFORM_OFF_FIELD) value="1" aria-describedby="job-platform-warning">
                             "Turn the Platform layer off for this job"
                         </label>
-                        <p id="job-platform-warning" class="label text-warning">"Not recommended: with the Platform layer off, the job misses the instructions the admin sets for every job."</p>
+                        <p id="job-platform-warning" class="text-xs text-warning">"Not recommended: with the Platform layer off, the job misses the instructions the admin sets for every job."</p>
                     </fieldset>
                     <div><button class="btn btn-sm btn-primary" type="submit">"Submit"</button></div>
                 </form>

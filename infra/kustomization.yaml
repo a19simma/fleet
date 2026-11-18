@@ -5,6 +5,8 @@ resources:
   - deployment.yaml
   - service.yaml
   - networkpolicy.yaml
+  - deployment-poc.yaml
+  - deployment-poc-kit.yaml
   - master-key-generator.yaml
   - master-key-externalsecret.yaml
   - bootstrap-password-generator.yaml

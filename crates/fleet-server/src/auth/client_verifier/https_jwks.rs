@@ -23,6 +23,10 @@ use crate::cred::https::{bearer_header, read_capped, send, tls_config_with_roots
 /// Time allowed for one whole fetch: connect, TLS, request and body.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Accept header of the JWKS request. The API server serves only `application/jwk-set+json` and
+/// answers 406 to an Accept list that names neither it nor `*/*`.
+pub const JWKS_ACCEPT: &str = "application/jwk-set+json, application/json";
+
 /// Longest accepted token file, in bytes.
 pub const MAX_TOKEN_FILE_BYTES: usize = 16 * 1024;
 
@@ -123,7 +127,7 @@ impl HttpsJwks {
         let request = Request::get(&self.url[Position::BeforePath..Position::AfterQuery])
             .header(HOST, self.url.authority())
             .header(AUTHORIZATION, auth)
-            .header(ACCEPT, "application/json")
+            .header(ACCEPT, JWKS_ACCEPT)
             .body(Empty::<Bytes>::new())
             .map_err(|_| KeySourceError::Unavailable)?;
         let (response, _driver) = send(stream, request)

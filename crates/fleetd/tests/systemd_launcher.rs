@@ -23,7 +23,7 @@ use fleetd::systemd::{
     select_launcher, sweep_stale_runs,
 };
 use fleetd::tools::{TOOL_ENV_FILE, tool_hosts};
-use fleetd::{AgentLauncher, Config, Error};
+use fleetd::{AgentLauncher, CLAUDE_BIN_NOT_ABSOLUTE, Config, Error};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
@@ -751,7 +751,10 @@ async fn cancel_services_stops_a_serving_connection_while_the_unit_runs() -> Tes
 fn a_direct_launcher_refuses_the_job_socket_with_one_fixed_line() -> TestResult {
     let none = |_: &str| None;
     let direct = Config::resolve(None, &none)?;
-    let systemd = Config::resolve(Some("agent_launcher = \"systemd\"\n"), &none)?;
+    let systemd = Config::resolve(
+        Some("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n"),
+        &none,
+    )?;
     let (services, _events) = probe();
     let logged = captured(|| {
         let launcher = select_launcher(&direct, None, services.clone());
@@ -772,7 +775,10 @@ fn a_direct_launcher_refuses_the_job_socket_with_one_fixed_line() -> TestResult 
 fn a_systemd_launcher_without_services_warns_once() -> TestResult {
     let none = |_: &str| None;
     let direct = Config::resolve(None, &none)?;
-    let systemd = Config::resolve(Some("agent_launcher = \"systemd\"\n"), &none)?;
+    let systemd = Config::resolve(
+        Some("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n"),
+        &none,
+    )?;
     let (services, _events) = probe();
     let warned = captured(|| {
         let _ = select_launcher(&systemd, None, Services::new());
@@ -1001,7 +1007,7 @@ fn config_defaults_to_direct_and_rejects_bad_values() -> TestResult {
     let cfg = Config::resolve(None, &none)?;
     assert_eq!(cfg.agent_launcher, AgentLauncher::Direct);
     assert_eq!(cfg.systemctl_path, PathBuf::from("/usr/bin/systemctl"));
-    let file = "agent_launcher = \"systemd\"\nsystemctl_path = \"/opt/systemctl\"\n";
+    let file = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nsystemctl_path = \"/opt/systemctl\"\n";
     let cfg = Config::resolve(Some(file), &none)?;
     assert_eq!(cfg.agent_launcher, AgentLauncher::Systemd);
     assert_eq!(cfg.systemctl_path, PathBuf::from("/opt/systemctl"));
@@ -1043,6 +1049,68 @@ fn config_defaults_to_direct_and_rejects_bad_values() -> TestResult {
     Ok(())
 }
 
+fn claude_bin_refusal(file: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> String {
+    match Config::resolve(file, env) {
+        Err(Error::InvalidValue {
+            name: "claude_bin",
+            value,
+        }) => value,
+        Err(other) => format!("other error: {other}"),
+        Ok(cfg) => format!("accepted: {}", cfg.claude_bin.display()),
+    }
+}
+
+#[test]
+fn a_systemd_launcher_accepts_an_absolute_claude_bin() -> TestResult {
+    let none = |_: &str| None;
+    let file = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n";
+    let cfg = Config::resolve(Some(file), &none)?;
+    assert_eq!(cfg.agent_launcher, AgentLauncher::Systemd);
+    assert_eq!(cfg.claude_bin, PathBuf::from("/usr/local/bin/claude-real"));
+    Ok(())
+}
+
+#[test]
+fn a_systemd_launcher_refuses_a_relative_claude_bin_without_echoing_it() {
+    let none = |_: &str| None;
+    let file = "agent_launcher = \"systemd\"\nclaude_bin = \"bin/claude-secret-name\"\n";
+    let refused = claude_bin_refusal(Some(file), &none);
+    assert_eq!(refused, CLAUDE_BIN_NOT_ABSOLUTE);
+    let shown = Config::resolve(Some(file), &none)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(shown.contains(CLAUDE_BIN_NOT_ABSOLUTE), "{shown}");
+    assert!(!shown.contains("claude-secret-name"), "{shown}");
+    let env = |name: &str| (name == "FLEETD_AGENT_LAUNCHER").then(|| "systemd".to_owned());
+    let file = "claude_bin = \"claude\"\n";
+    assert_eq!(
+        claude_bin_refusal(Some(file), &env),
+        CLAUDE_BIN_NOT_ABSOLUTE
+    );
+}
+
+#[test]
+fn a_systemd_launcher_refuses_the_default_claude_bin() {
+    let none = |_: &str| None;
+    let refused = claude_bin_refusal(Some("agent_launcher = \"systemd\"\n"), &none);
+    assert_eq!(refused, CLAUDE_BIN_NOT_ABSOLUTE);
+}
+
+#[test]
+fn a_direct_launcher_keeps_the_bare_claude_default() -> TestResult {
+    let none = |_: &str| None;
+    let cfg = Config::resolve(None, &none)?;
+    assert_eq!(cfg.agent_launcher, AgentLauncher::Direct);
+    assert_eq!(cfg.claude_bin, PathBuf::from("claude"));
+    let cfg = Config::resolve(
+        Some("agent_launcher = \"direct\"\nclaude_bin = \"bin/claude\"\n"),
+        &none,
+    )?;
+    assert_eq!(cfg.claude_bin, PathBuf::from("bin/claude"));
+    Ok(())
+}
+
 #[test]
 fn select_launcher_follows_the_config() -> TestResult {
     let none = |_: &str| None;
@@ -1050,14 +1118,16 @@ fn select_launcher_follows_the_config() -> TestResult {
     assert!(
         format!("{:?}", select_launcher(&direct, None, Services::new())).contains("DirectLauncher")
     );
-    let file = "agent_launcher = \"systemd\"\n";
+    let file = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n";
     let systemd = Config::resolve(Some(file), &none)?;
     assert!(
         format!("{:?}", select_launcher(&systemd, None, Services::new()))
             .contains("SystemdLauncher")
     );
     let timed = Config::resolve(
-        Some("agent_launcher = \"systemd\"\nagent_timeout_secs = 321\n"),
+        Some(
+            "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nagent_timeout_secs = 321\n",
+        ),
         &none,
     )?;
     let shown = format!("{:?}", select_launcher(&timed, None, Services::new()));
@@ -1182,9 +1252,10 @@ fn stale_dir(case: &Case) -> io::Result<()> {
 }
 
 fn systemd_config() -> Result<Config, Error> {
-    Config::resolve(None, &|name| {
-        (name == "FLEETD_AGENT_LAUNCHER").then(|| String::from("systemd"))
-    })
+    Config::resolve(
+        Some("claude_bin = \"/usr/local/bin/claude-real\"\n"),
+        &|name| (name == "FLEETD_AGENT_LAUNCHER").then(|| String::from("systemd")),
+    )
 }
 
 #[tokio::test]
@@ -1996,7 +2067,7 @@ fn attested_config(launcher: &str) -> Result<Config, Error> {
     let none = |_: &str| None;
     Config::resolve(
         Some(&format!(
-            "agent_launcher = \"{launcher}\"\nhost_netns_attested = true\n"
+            "agent_launcher = \"{launcher}\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nhost_netns_attested = true\n"
         )),
         &none,
     )
@@ -2005,7 +2076,10 @@ fn attested_config(launcher: &str) -> Result<Config, Error> {
 #[test]
 fn select_launcher_enables_telemetry_only_when_the_host_netns_is_attested() -> TestResult {
     let none = |_: &str| None;
-    let unattested = Config::resolve(Some("agent_launcher = \"systemd\"\n"), &none)?;
+    let unattested = Config::resolve(
+        Some("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n"),
+        &none,
+    )?;
     assert_eq!(
         unattested.require_host_netns(),
         Err(fleetd::jobenv::TelemetryRefused::HostNetnsUnattested)

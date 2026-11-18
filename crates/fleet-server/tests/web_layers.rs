@@ -27,6 +27,7 @@ use tonic::transport::server::TcpIncoming;
 const WAIT: Duration = Duration::from_secs(20);
 const ORIGIN: &str = "https://fleet.example.com";
 const PATH: &str = "/layers/platform";
+const SAVED: &str = "/layers/platform?saved=1";
 
 struct Session {
     cookie: String,
@@ -179,7 +180,7 @@ impl Harness {
                 Some(&edit_body(&admin.csrf, "control")),
             )
             .await;
-        assert_eq!((reply.status, reply.location.as_str()), (303, PATH));
+        assert_eq!((reply.status, reply.location.as_str()), (303, SAVED));
         assert_eq!(
             self.versions().await.last().map(|row| row.1.clone()),
             Some(layers::layer_hash("control"))
@@ -209,6 +210,48 @@ fn encode(value: &str) -> String {
 
 fn edit_body(csrf: &str, text: &str) -> String {
     format!("csrf={}&text={}", encode(csrf), encode(text))
+}
+
+fn element<'a>(html: &'a str, id: &str) -> &'a str {
+    let at = html.find(&format!("id=\"{id}\"")).unwrap();
+    let start = html[..at].rfind('<').unwrap();
+    let close = html[start..].find('>').unwrap();
+    let name = html[start + 1..].split([' ', '>']).next().unwrap();
+    let end = html[start..]
+        .find(&format!("</{name}>"))
+        .map_or(start + close + 1, |end| start + end);
+    &html[start..end]
+}
+
+fn textarea_text(html: &str) -> String {
+    let tag = element(html, "platform-layer-edit");
+    let inner = &tag[tag.find('>').unwrap() + 1..];
+    let inner = inner.strip_prefix('\n').unwrap_or(inner);
+    inner
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn assert_inline_error(reply: &Reply, message: &str, text: &str) {
+    assert_eq!(reply.status, 400);
+    assert!(reply.body.starts_with("<!DOCTYPE html>"));
+    let alert = element(&reply.body, "platform-layer-error");
+    assert!(alert.contains("role=\"alert\""), "{alert}");
+    assert!(alert.contains(message), "{alert}");
+    let edit = element(&reply.body, "platform-layer-edit");
+    let open = &edit[..edit.find('>').unwrap()];
+    assert!(open.contains("aria-invalid=\"true\""), "{open}");
+    assert!(
+        open.contains("aria-describedby=\"platform-layer-error\""),
+        "{open}"
+    );
+    assert_eq!(textarea_text(&reply.body), text);
+    if text.len() >= 8 {
+        assert!(!alert.contains(&text[..8]), "{alert}");
+    }
 }
 
 #[sqlx::test]
@@ -350,7 +393,7 @@ async fn an_admin_post_stores_a_new_version_with_lf_line_ends(pool: PgPool) {
             Some(&edit_body(&root.csrf, "line one\r\nline two")),
         )
         .await;
-    assert_eq!((reply.status, reply.location.as_str()), (303, PATH));
+    assert_eq!((reply.status, reply.location.as_str()), (303, SAVED));
     assert_eq!(
         h.versions().await,
         vec![(1, layers::layer_hash("line one\nline two"))]
@@ -375,7 +418,7 @@ async fn an_admin_post_of_a_cap_sized_text_that_triples_in_encoding_is_stored(po
     let body = edit_body(&root.csrf, &text);
     assert!(body.len() > 3 * MAX_LAYER_TEXT_BYTES);
     let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
-    assert_eq!((reply.status, reply.location.as_str()), (303, PATH));
+    assert_eq!((reply.status, reply.location.as_str()), (303, SAVED));
     assert_eq!(h.versions().await, vec![(1, layers::layer_hash(&text))]);
     h.finish().await;
 }
@@ -389,9 +432,7 @@ async fn an_admin_post_one_byte_over_the_cap_is_refused_without_echo(pool: PgPoo
     assert!(body.len() <= MAX_LAYER_FORM_BYTES);
     let before = h.versions().await;
     let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
-    assert_eq!(reply.status, 400);
-    assert!(reply.body.contains(fleet_proto::ERR_LAYER_TOO_LARGE));
-    assert!(!reply.body.contains("!!!!!!!!"));
+    assert_inline_error(&reply, "The layer text is too large.", &text);
     assert_eq!(h.versions().await, before);
     h.control(&root).await;
     h.finish().await;
@@ -412,9 +453,7 @@ async fn multibyte_text_under_the_cap_in_chars_but_over_in_bytes_is_refused(pool
             Some(&edit_body(&root.csrf, &text)),
         )
         .await;
-    assert_eq!(reply.status, 400);
-    assert!(reply.body.contains(fleet_proto::ERR_LAYER_TOO_LARGE));
-    assert!(!reply.body.contains("\u{e9}\u{e9}\u{e9}\u{e9}"));
+    assert_inline_error(&reply, "The layer text is too large.", &text);
     assert_eq!(h.versions().await, before);
     h.control(&root).await;
     h.finish().await;
@@ -478,7 +517,193 @@ async fn an_unedited_save_of_text_starting_with_a_newline_stores_nothing(pool: P
             Some(&edit_body(&root.csrf, submitted)),
         )
         .await;
-    assert_eq!((reply.status, reply.location.as_str()), (303, PATH));
+    assert_eq!((reply.status, reply.location.as_str()), (303, SAVED));
     assert_eq!(h.versions().await.len(), 1);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_blank_save_is_refused_inline_and_keeps_the_text(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "keep me")
+        .await
+        .unwrap();
+    for blank in ["", "   ", "\n\t \r\n"] {
+        let reply = h
+            .refused(Some(&root), &edit_body(&root.csrf, blank), (400, ""))
+            .await;
+        assert_inline_error(
+            &reply,
+            "The layer text is empty.",
+            &blank.replace("\r\n", "\n"),
+        );
+    }
+    h.control(&root).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_clear_form_stores_an_empty_version(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "old rules")
+        .await
+        .unwrap();
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    let main = &page.body[page.body.find("<main").unwrap()..];
+    assert!(main.contains("Clear the Platform layer"), "{main}");
+    assert!(main.contains("name=\"clear\" value=\"1\""), "{main}");
+    let body = format!("csrf={}&clear=1", encode(&root.csrf));
+    let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
+    assert_eq!((reply.status, reply.location.as_str()), (303, SAVED));
+    assert_eq!(
+        h.versions().await.last().map(|row| row.1.clone()),
+        Some(layers::layer_hash(""))
+    );
+    let alice = h.session("alice", 'a', false).await;
+    let read = h.send("GET", Some(&alice.cookie), None).await;
+    assert!(!read.body.contains("Clear the Platform layer"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_clear_post_with_a_wrong_value_or_csrf_writes_nothing(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "old rules")
+        .await
+        .unwrap();
+    let wrong = format!("csrf={}&clear=echo-me-not", encode(&root.csrf));
+    let reply = h.refused(Some(&root), &wrong, (400, "")).await;
+    assert!(!reply.body.contains("echo-me-not"));
+    let alice = h.session("alice", 'a', false).await;
+    h.refused(
+        Some(&alice),
+        &format!("csrf={}&clear=1", encode(&alice.csrf)),
+        (403, ""),
+    )
+    .await;
+    h.refused(Some(&root), "clear=1", (403, "")).await;
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_edit_textarea_is_required_and_capped_at_the_shared_limit(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    let edit = element(&page.body, "platform-layer-edit");
+    let open = &edit[..edit.find('>').unwrap()];
+    assert!(open.contains("required=\"\""), "{open}");
+    assert!(
+        open.contains(&format!("maxlength=\"{MAX_LAYER_TEXT_BYTES}\"")),
+        "{open}"
+    );
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn an_empty_current_layer_shows_an_empty_state_line(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "")
+        .await
+        .unwrap();
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    assert_eq!(page.status, 200);
+    assert!(!page.body.contains("id=\"platform-layer-text\""));
+    assert!(element(&page.body, "platform-layer-empty").contains("The Platform layer is empty."));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_layer_text_wraps_long_unbroken_lines(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, &"x".repeat(500))
+        .await
+        .unwrap();
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    let pre = element(&page.body, "platform-layer-text");
+    let open = &pre[..pre.find('>').unwrap()];
+    assert!(open.contains("wrap-anywhere"), "{open}");
+    assert!(fleet_server::web::STYLE_CSS.contains(".wrap-anywhere{overflow-wrap:anywhere}"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_save_shows_a_status_line_naming_the_saved_version(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    h.control(&root).await;
+    let page = h.send_to("GET", SAVED, Some(&root.cookie), None).await;
+    assert_eq!(page.status, 200);
+    let status = element(&page.body, "platform-layer-saved");
+    assert!(status.contains("role=\"status\""), "{status}");
+    assert!(
+        status.contains("Saved Platform layer version 1."),
+        "{status}"
+    );
+    for query in ["", "?saved=0", "?saved=echo-me-not"] {
+        let plain = h
+            .send_to("GET", &format!("{PATH}{query}"), Some(&root.cookie), None)
+            .await;
+        assert_eq!(plain.status, 200, "{query}");
+        assert!(!plain.body.contains("role=\"status\""), "{query}");
+        assert!(!plain.body.contains("echo-me-not"), "{query}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_versions_table_scopes_its_headers_and_shows_utc_minutes(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "rules")
+        .await
+        .unwrap();
+    let (shown, machine): (String, String) = sqlx::query_as(
+        "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+         FROM platform_layer_versions",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let page = h.send("GET", Some(&root.cookie), None).await;
+    assert_eq!(
+        page.body.matches("<th scope=\"col\">").count(),
+        3,
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("<th>"));
+    assert!(
+        page.body
+            .contains(&format!("<time datetime=\"{machine}\">{shown}</time>")),
+        "{}",
+        page.body
+    );
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_clear_shows_a_cleared_status_line(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let root = h.session("root", 'b', true).await;
+    layers::set_platform(&h.pool, root.user_id, "old rules")
+        .await
+        .unwrap();
+    let body = format!("csrf={}&clear=1", encode(&root.csrf));
+    let reply = h.send("POST", Some(&root.cookie), Some(&body)).await;
+    assert_eq!(reply.status, 303);
+    let page = h.send_to("GET", SAVED, Some(&root.cookie), None).await;
+    let status = element(&page.body, "platform-layer-saved");
+    assert!(
+        status.contains("Cleared the Platform layer (version 2)."),
+        "{status}"
+    );
+    assert!(!status.contains("Saved"), "{status}");
     h.finish().await;
 }

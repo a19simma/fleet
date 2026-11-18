@@ -27,7 +27,7 @@ use fleet_server::cred::{CredentialService, FileSealer, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::service::serve_with_web;
 use fleet_server::store::Store;
-use fleet_server::web::{SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
+use fleet_server::web::{MAX_BODY_BYTES, SESSION_COOKIE, STYLE_CSS, Web, WebAuth};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -103,6 +103,7 @@ fn sealers_built_in_parallel_do_not_share_a_key_file() {
 
 struct Reply {
     status: u16,
+    content_type: String,
     body: String,
 }
 
@@ -193,8 +194,15 @@ impl Harness {
             .unwrap();
         let raw = String::from_utf8_lossy(&raw).into_owned();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let content_type = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.trim().to_owned())
+            .unwrap_or_default();
         Reply {
             status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+            content_type,
             body: body.to_owned(),
         }
     }
@@ -518,6 +526,14 @@ fn the_themes_use_the_specified_surface_and_link_colours() {
 }
 
 #[test]
+fn the_stylesheet_has_no_nav_fade_rule() {
+    assert!(
+        !STYLE_CSS.contains("nav-fade"),
+        "the wrapped top bar needs no fade"
+    );
+}
+
+#[test]
 fn root_font_size_is_16px() {
     assert!(STYLE_CSS.contains("html{font-size:16px}"), "no 16px root");
     assert!(!STYLE_CSS.contains("font-size:13px"), "13px root remains");
@@ -634,12 +650,55 @@ fn nav_links_and_the_menu_summary_meet_the_target_sizes() {
 }
 
 #[test]
+fn main_buttons_header_links_and_checkboxes_have_a_24px_minimum_target() {
+    for rule in [
+        "main .btn-xs{min-block-size:24px}",
+        "main header a{",
+        "main .checkbox{--size:24px}",
+        "main .btn-sm{min-block-size:24px}",
+    ] {
+        assert!(STYLE_CSS.contains(rule), "missing {rule}");
+    }
+    let at = STYLE_CSS.find("main header a{").unwrap();
+    let body = &STYLE_CSS[at..at + STYLE_CSS[at..].find('}').unwrap()];
+    assert!(body.contains("min-block-size:24px"), "{body}");
+    assert!(body.contains("align-items:center"), "{body}");
+}
+
+#[test]
+fn an_unchecked_checkbox_border_meets_3_to_1_on_every_surface() {
+    let rule = ".checkbox:not(:checked){border-color:#";
+    let at = STYLE_CSS
+        .find(rule)
+        .expect("no solid unchecked checkbox border rule");
+    let fg = &STYLE_CSS[at + rule.len() - 1..at + rule.len() + 6];
+    for surface in ["--color-base-100", "--color-base-200"] {
+        let bg = token(STYLE_CSS, surface);
+        let ratio = contrast(fg, &bg);
+        assert!(ratio >= 3.0, "{fg} on {bg} is {ratio:.2}");
+    }
+}
+
+#[test]
 fn shell_buttons_have_a_24px_minimum_target() {
     assert!(
         STYLE_CSS.contains("nav .btn-xs{min-block-size:24px}")
             || STYLE_CSS.contains(",nav .btn-xs{min-block-size:24px}"),
         "no 24px nav button rule"
     );
+}
+
+#[sqlx::test]
+async fn the_skip_link_target_takes_focus_on_every_page(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    for (path, body) in h.pages().await {
+        assert!(body.contains("href=\"#app\""), "{path}");
+        let mains = tags(&body, "main");
+        assert_eq!(mains.len(), 1, "{path}");
+        assert_eq!(attr(mains[0], "id"), Some("app"), "{path}");
+        assert_eq!(attr(mains[0], "tabindex"), Some("-1"), "{path}");
+    }
+    h.finish().await;
 }
 
 #[sqlx::test]
@@ -658,6 +717,95 @@ async fn the_sidebar_has_three_labelled_groups_in_order(pool: PgPool) {
         .collect();
     assert_eq!(groups(sidebar(&page.body)), want);
     assert_eq!(groups(mobile_menu(&page.body)), want);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_shell_renders_one_sign_out_form_for_both_buttons(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let page = h.get("/jobs", Some(&cookie)).await;
+    let forms: Vec<&str> = tags(&page.body, "form")
+        .into_iter()
+        .filter(|t| attr(t, "action") == Some("/logout"))
+        .collect();
+    assert_eq!(forms.len(), 1, "{forms:?}");
+    assert_eq!(attr(forms[0], "id"), Some("logout"));
+    let buttons: Vec<&str> = tags(&page.body, "button")
+        .into_iter()
+        .filter(|t| attr(t, "form") == Some("logout"))
+        .collect();
+    assert_eq!(buttons.len(), 2, "{buttons:?}");
+    let main = page.body.find("<main").unwrap();
+    assert!(!page.body[main..].contains("form=\"logout\""));
+    h.finish().await;
+}
+
+const ERROR_MARKER: &str = "echo-me-not";
+
+fn assert_error_page(reply: &Reply, status: u16, label: &str) {
+    assert_eq!(reply.status, status, "{label}");
+    assert!(
+        reply.content_type.starts_with("text/html"),
+        "{label} {}",
+        reply.content_type
+    );
+    assert!(reply.body.starts_with("<!DOCTYPE html>"), "{label}");
+    assert!(reply.body.contains("<html lang=\"en\""), "{label}");
+    assert_eq!(tags(&reply.body, "title").len(), 1, "{label}");
+    assert_eq!(reply.body.matches("<h1").count(), 1, "{label}");
+    assert!(reply.body.contains("<main id=\"app\""), "{label}");
+    assert!(reply.body.contains("href=\"/\""), "{label}");
+    assert!(
+        reply
+            .body
+            .contains(&format!("<p id=\"error-status\">{status}</p>")),
+        "{label}"
+    );
+    assert!(!reply.body.contains(ERROR_MARKER), "{label}");
+    assert_eq!(
+        inline_violations(&reply.body),
+        Vec::<String>::new(),
+        "{label}"
+    );
+}
+
+#[sqlx::test]
+async fn every_error_status_renders_in_the_html_shell_without_echo(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let unknown = h.get(&format!("/{ERROR_MARKER}"), Some(&cookie)).await;
+    assert_error_page(&unknown, 404, "unknown path");
+    assert!(unknown.body.contains("Not found"));
+    let missing_box = h.get("/box-tokens/layer", Some(&cookie)).await;
+    assert_error_page(&missing_box, 404, "missing box param");
+    let unknown_box = h
+        .get(
+            &format!("/box-tokens/layer?box={ERROR_MARKER}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_error_page(&unknown_box, 404, "unknown box");
+    let forbidden = h
+        .post(
+            "/box-tokens/revoke",
+            &cookie,
+            &format!("csrf={ERROR_MARKER}&id=1"),
+        )
+        .await;
+    assert_error_page(&forbidden, 403, "wrong csrf");
+    let over = format!("csrf={CSRF}&url={}", "q".repeat(MAX_BODY_BYTES));
+    let too_large = h.post("/repos/add", &cookie, &over).await;
+    assert_error_page(&too_large, 413, "body too large");
+    assert!(!too_large.body.contains("qqqqqqqq"));
+    let known = selectors(STYLE_CSS);
+    let missing: Vec<String> = class_tokens(&unknown.body)
+        .into_iter()
+        .filter(|class| !known.contains(class))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    let redirect = h.get("/jobs", None).await;
+    assert_eq!(redirect.status, 303);
     h.finish().await;
 }
 
@@ -932,4 +1080,68 @@ async fn the_job_transcript_page_has_no_inline_style_and_known_classes(pool: PgP
     let pretty = h.get(&format!("/jobs/{id}"), Some(&cookie)).await;
     assert!(pretty.body.contains("data-kind=\"tool\""));
     h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_error_page_back_link_is_an_accent_link_with_a_24px_target(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let missing = h.get("/no-such-page", Some(&cookie)).await;
+    let link = tags(&missing.body, "a")
+        .into_iter()
+        .find(|t| attr(t, "href") == Some("/"))
+        .unwrap_or_default();
+    let class = attr(link, "class").unwrap_or_default();
+    let classes: Vec<&str> = class.split(' ').collect();
+    for want in [
+        "link",
+        "link-accent",
+        "inline-flex",
+        "items-center",
+        "min-h-[24px]",
+    ] {
+        assert!(classes.contains(&want), "{link} {want}");
+    }
+    assert!(!classes.contains(&"link-hover"), "{link}");
+    assert!(STYLE_CSS.contains(".min-h-\\[24px\\]{min-height:24px}"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_error_page_names_the_status_once_in_sentence_case(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let cookie = h.cookie().await;
+    let missing = h.get("/no-such-page", Some(&cookie)).await;
+    assert!(
+        missing
+            .body
+            .contains("<h1 class=\"mb-2 text-sm font-bold\">Not found</h1>"),
+        "{}",
+        missing.body
+    );
+    assert!(!missing.body.contains("Not Found"));
+    assert!(
+        !missing.body.to_lowercase().contains(">not found</p>"),
+        "{}",
+        missing.body
+    );
+    let over = format!("csrf={CSRF}&url={}", "q".repeat(MAX_BODY_BYTES));
+    let too_large = h.post("/repos/add", &cookie, &over).await;
+    assert!(
+        too_large.body.contains(">Payload too large</h1>"),
+        "{}",
+        too_large.body
+    );
+    h.finish().await;
+}
+
+#[test]
+fn small_inputs_and_table_links_have_a_24px_minimum_target() {
+    for rule in [
+        "main .input-sm{min-block-size:24px}",
+        "main td a.link{min-inline-size:24px}",
+        "#error-message:first-letter{text-transform:uppercase}",
+    ] {
+        assert!(STYLE_CSS.contains(rule), "missing {rule}");
+    }
 }

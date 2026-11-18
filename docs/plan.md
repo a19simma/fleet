@@ -62,7 +62,7 @@ Defaults accepted with the cut:
 - The hook gap is accepted, because the recovery poll covers it (ADR-0012).
 - ADRs 0011 to 0017 are Accepted.
 
-Public repo: the fleet repo ships publicly with GitHub releases, and Boxes install the binaries through mise (ADR-0017). Nothing in it may hold a hostname, a VPN address, a token or a private infra detail. Config comes from env and files. The licence is Apache-2.0 (decision 11).
+Public repo: the fleet repo ships publicly, releases publish on Forgejo (ADR-0083), and Boxes install the binaries through mise (ADR-0017). Nothing in it may hold a hostname, a VPN address, a token or a private infra detail. Config comes from env and files. The licence is Apache-2.0 (decision 11).
 
 ## Goals and non-goals
 

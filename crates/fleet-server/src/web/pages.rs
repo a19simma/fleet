@@ -19,11 +19,11 @@ use topcoat::{
         content::{Form, Json},
         error::{bad_request, forbidden, internal_server_error, not_found, see_other},
         header, page,
-        request::{extensions, headers},
-        response::response_headers,
-        route,
+        request::{extensions, headers, uri},
+        response::{IntoResponse, Response, response_headers},
+        route, to_bytes,
     },
-    view::{View, view},
+    view::{View, ViewExt, view},
 };
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
@@ -607,6 +607,105 @@ pub struct Web {
     router: Arc<Router>,
 }
 
+/// The largest plain-text error body [`ErrorPages`] reads into the HTML page, in bytes.
+const MAX_ERROR_TEXT_BYTES: usize = 4096;
+
+/// Whether the request query holds `key` with exactly `value`.
+pub(super) fn query_flag(cx: &Cx, key: &str, value: &str) -> bool {
+    uri(cx).query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == key && v == value)
+    })
+}
+
+/// Renders every plain-text error response as an HTML page in the [`bare`] frame.
+///
+/// The page keeps the status and the response headers, and shows the status reason in
+/// sentence case, the status code and the server's fixed message. The message loses a
+/// leading copy of the reason when the end of text, a colon or whitespace follows it, and
+/// is left out when nothing else remains; the stylesheet capitalises its first letter. A
+/// message over [`MAX_ERROR_TEXT_BYTES`] is dropped. Redirects and non-text responses pass
+/// through unchanged.
+struct ErrorPages;
+
+impl Layer for ErrorPages {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        Box::pin(async move {
+            let response = match next.run(cx, body).await {
+                Ok(response) => response,
+                Err(error) => Err::<(), topcoat::Error>(error).into_response(cx)?,
+            };
+            error_page(cx, response).await
+        })
+    }
+}
+
+async fn error_page(cx: &Cx, response: Response) -> Result<Response> {
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !plain || !(status.is_client_error() || status.is_server_error()) {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    let message = to_bytes(body, MAX_ERROR_TEXT_BYTES)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let reason = sentence(status.canonical_reason().unwrap_or("Error"));
+    let message = error_detail(&reason, &message);
+    let code = status.as_u16().to_string();
+    let mut page = view! { cx =>
+        (status)
+        bare(title: "fleet error", mode: "",
+            <h1 class="mb-2 text-sm font-bold">(reason.as_str())</h1>
+            <p id="error-status">(code.as_str())</p>
+            if let Some(line) = message.as_ref() {
+                <p id="error-message" class="mb-3 text-xs">(line.as_str())</p>
+            }
+            <a class="link link-accent inline-flex min-h-[24px] items-center text-xs" href="/">"Back to fleet"</a>
+        )
+    }
+    .first()
+    .await?
+    .into_response(cx)?;
+    for (name, value) in &parts.headers {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            page.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    Ok(page)
+}
+
+fn sentence(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut chars = lower.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+fn error_detail(reason: &str, message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    let rest = trimmed
+        .get(..reason.len())
+        .filter(|head| head.eq_ignore_ascii_case(reason))
+        .and_then(|_| trimmed.get(reason.len()..))
+        .filter(|tail| {
+            tail.is_empty() || tail.starts_with(':') || tail.starts_with(char::is_whitespace)
+        })
+        .map_or(trimmed, |tail| {
+            tail.strip_prefix(':').unwrap_or(tail).trim()
+        });
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
 /// Origin verification for one route prefix, trusting the primary and the extra origins.
 ///
 /// Topcoat 0.11 holds one router-wide [`OriginPolicy`]; this layer runs the same
@@ -653,11 +752,14 @@ fn builder(
     layers
         .into_iter()
         .fold(
-            Router::builder().discover().origin_policy(
-                OriginPolicy::new()
-                    .trust_origins(primary)
-                    .exempt_paths(exempt),
-            ),
+            Router::builder()
+                .discover()
+                .origin_policy(
+                    OriginPolicy::new()
+                        .trust_origins(primary)
+                        .exempt_paths(exempt),
+                )
+                .layer(ErrorPages),
             RouterBuilder::layer,
         )
         .layer(BodyLimit::max(MAX_BODY_BYTES))
@@ -766,6 +868,35 @@ impl Default for Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_prefix_is_stripped_before_a_colon() {
+        assert_eq!(
+            error_detail("Bad request", "bad request: X"),
+            Some("X".to_owned())
+        );
+        assert_eq!(error_detail("Bad request", "Bad request"), None);
+        assert_eq!(
+            error_detail("Bad request", "bad request missing csrf"),
+            Some("missing csrf".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_word_that_starts_with_the_reason_is_kept_whole() {
+        assert_eq!(
+            error_detail("Conflict", "conflicting edit, reload the page"),
+            Some("conflicting edit, reload the page".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reason_followed_by_a_full_stop_is_kept_whole() {
+        assert_eq!(
+            error_detail("Not found", "Not found."),
+            Some("Not found.".to_owned())
+        );
+    }
 
     #[test]
     fn hostile_cookie_values_are_refused() {

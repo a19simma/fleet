@@ -1,32 +1,35 @@
 //! The redirect-following fetcher of the release feed (ADR-0060, ADR-0061).
 //!
 //! [`ReleaseFetcher`] calls a [`ForgeTransport`] once per hop and decides whether to follow a
-//! redirect. Every `Location` is untrusted: it is scanned, parsed with the `url` crate and vetted
-//! against a host allowlist before any request is made for it. No `Authorization` header is ever
+//! redirect. The configured release host (ADR-0083) is the first-hop host and the only host a
+//! redirect may name. Every `Location` is untrusted: it is scanned, parsed with the `url` crate
+//! and matched against that host before any request is made for it. No `Authorization` header is ever
 //! sent. A refusal is a [`ReleaseRefusal`], a closed enum that echoes none of the input, and a
 //! signed asset URL query never reaches an error or a log line.
+//!
+//! An admin grant in `git_hosts` for the release host lets its hops reach the approved private
+//! addresses. [`ReleaseGrants`] reads the grant at the start of every fetch, so a revoke takes
+//! effect on the next poll, and a failed read refuses the fetch.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fleet_core::host::HostName;
+use fleet_proto::UpdateHost;
 use hyper::StatusCode;
 use tokio::time::timeout;
 use url::{Host, ParseError, Url};
 
 use super::https::{FetchError, ForgeGet, ForgeTransport, MAX_LOCATION_BYTES};
+use crate::hosts::HostStore;
 
 /// Most redirects one download follows. A further redirect is [`ReleaseRefusal::TooManyHops`].
 pub const MAX_RELEASE_HOPS: usize = 3;
 
 /// The time one whole fetch, every hop included, may take.
 pub const RELEASE_CYCLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The only host of the first hop.
-pub const FIRST_HOP_HOST: &str = fleet_proto::UPDATE_FIRST_HOP_HOST;
-
-/// The asset hosts a redirect may name, besides the first-hop host [`FIRST_HOP_HOST`]. Exact names only.
-pub const REDIRECT_HOSTS: [&str; 2] = fleet_proto::UPDATE_REDIRECT_HOSTS;
 
 const ACCEPT: &str = "application/octet-stream";
 
@@ -66,7 +69,7 @@ pub enum ReleaseRefusal {
     Port,
     /// The URL carries a fragment.
     Fragment,
-    /// The host is not on the allowlist for this hop.
+    /// The host is not the configured release host.
     HostNotAllowed,
     /// The URL was visited earlier in the chain.
     Loop,
@@ -82,11 +85,13 @@ pub enum ReleaseRefusal {
     Blocked,
     /// The transport could not reach the host.
     Unavailable,
+    /// The admin grant of the release host could not be read.
+    GrantUnavailable,
 }
 
 impl ReleaseRefusal {
     /// Every variant, so tests can enumerate the closed set.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::MissingLocation,
         Self::LocationTooLong,
         Self::ControlCharacter,
@@ -111,6 +116,7 @@ impl ReleaseRefusal {
         Self::Timeout,
         Self::Blocked,
         Self::Unavailable,
+        Self::GrantUnavailable,
     ];
 }
 
@@ -141,6 +147,7 @@ impl std::fmt::Display for ReleaseRefusal {
             Self::Timeout => "release fetch timed out",
             Self::Blocked => "release address refused",
             Self::Unavailable => "release host unavailable",
+            Self::GrantUnavailable => "release host grant unavailable",
         })
     }
 }
@@ -218,43 +225,110 @@ fn vet_location(raw: &str) -> Result<Target, ReleaseRefusal> {
     })
 }
 
-fn redirect_host_allowed(host: &str) -> bool {
-    host == FIRST_HOP_HOST || REDIRECT_HOSTS.contains(&host)
+/// The admin grant lookup failed. It carries no input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantLookupFailed;
+
+impl std::fmt::Display for GrantLookupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("grant lookup failed")
+    }
 }
 
-/// Downloads a release asset through redirects, with every hop vetted.
+impl std::error::Error for GrantLookupFailed {}
+
+/// Reads the private addresses an admin approved for the release host.
+#[tonic::async_trait]
+pub trait ReleaseGrants: Send + Sync {
+    /// The approved private addresses of `host`, empty when there is no grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantLookupFailed`] when the grant cannot be read. The fetch then fails closed.
+    async fn approved(&self, host: &UpdateHost) -> Result<Vec<IpAddr>, GrantLookupFailed>;
+}
+
+/// No grant for any host: every private address is refused.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoGrants;
+
+#[tonic::async_trait]
+impl ReleaseGrants for NoGrants {
+    async fn approved(&self, _host: &UpdateHost) -> Result<Vec<IpAddr>, GrantLookupFailed> {
+        Ok(Vec::new())
+    }
+}
+
+#[tonic::async_trait]
+impl ReleaseGrants for HostStore {
+    async fn approved(&self, host: &UpdateHost) -> Result<Vec<IpAddr>, GrantLookupFailed> {
+        let name = HostName::normalise(host.as_str()).map_err(|_| GrantLookupFailed)?;
+        let row = self.find(&name).await.map_err(|_| GrantLookupFailed)?;
+        match row {
+            Some(row) if row.allow_private => row
+                .approved_ips
+                .iter()
+                .map(|ip| ip.parse::<IpAddr>().map_err(|_| GrantLookupFailed))
+                .collect(),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Downloads a release asset from one release host through redirects, with every hop vetted.
 pub struct ReleaseFetcher {
     transport: Arc<dyn ForgeTransport>,
+    host: UpdateHost,
+    grants: Arc<dyn ReleaseGrants>,
     max_hops: usize,
     cycle_timeout: Duration,
 }
 
 impl ReleaseFetcher {
-    /// A fetcher with the ADR limits.
-    pub fn new(transport: Arc<dyn ForgeTransport>) -> Self {
-        Self::with_limits(transport, MAX_RELEASE_HOPS, RELEASE_CYCLE_TIMEOUT)
+    /// A fetcher for `host` with the ADR limits.
+    pub fn new(transport: Arc<dyn ForgeTransport>, host: UpdateHost) -> Self {
+        Self::with_limits(transport, host, MAX_RELEASE_HOPS, RELEASE_CYCLE_TIMEOUT)
     }
 
-    /// A fetcher with explicit limits, so tests can shrink them.
+    /// A fetcher for `host` with explicit limits, so tests can shrink them.
     pub fn with_limits(
         transport: Arc<dyn ForgeTransport>,
+        host: UpdateHost,
         max_hops: usize,
         cycle_timeout: Duration,
     ) -> Self {
         Self {
             transport,
+            host,
+            grants: Arc::new(NoGrants),
             max_hops,
             cycle_timeout,
         }
     }
 
-    /// Fetches `path` on [`FIRST_HOP_HOST`], following redirects, and returns the body of the
-    /// final 200 reply when it is at most `cap` bytes.
+    /// The fetcher with `grants` as the source of the release host's admin grant. Without it
+    /// the fetcher holds [`NoGrants`].
+    #[must_use]
+    pub fn with_grants(mut self, grants: Arc<dyn ReleaseGrants>) -> Self {
+        self.grants = grants;
+        self
+    }
+
+    /// The release host every hop must name.
+    pub const fn host(&self) -> &UpdateHost {
+        &self.host
+    }
+
+    /// Fetches `path` on the release host, following redirects on that host only, and returns
+    /// the body of the final 200 reply when it is at most `cap` bytes. At most `cap + 1` bytes of
+    /// the reply are kept, and a longer body fails closed with no prefix returned. The release
+    /// host's grant is read once per call, and only hops on that host carry it.
     ///
     /// # Errors
     ///
-    /// Returns [`ReleaseRefusal`] when a hop is refused, the chain is too long or loops, the
-    /// final status is not 200, the body is over `cap` or the cycle times out.
+    /// Returns [`ReleaseRefusal`] when the grant cannot be read, a hop is refused, the chain is
+    /// too long or loops, the final status is not 200, the body is over `cap` or the cycle times
+    /// out.
     pub async fn fetch(&self, path: &str, cap: usize) -> Result<Vec<u8>, ReleaseRefusal> {
         timeout(self.cycle_timeout, self.run(path, cap))
             .await
@@ -287,19 +361,29 @@ impl ReleaseFetcher {
         if path.contains('#') {
             return Err(ReleaseRefusal::Fragment);
         }
+        let approved = self
+            .grants
+            .approved(&self.host)
+            .await
+            .map_err(|_| ReleaseRefusal::GrantUnavailable)?;
         let mut target = Target {
-            host: FIRST_HOP_HOST.to_owned(),
+            host: self.host.as_str().to_owned(),
             path: path.to_owned(),
         };
         let mut visited = HashSet::new();
         visited.insert(target.clone());
         let mut hops = 0;
         loop {
+            let granted: &[IpAddr] = if target.host == self.host.as_str() {
+                &approved
+            } else {
+                &[]
+            };
             let request = ForgeGet {
                 host: &target.host,
                 path: &target.path,
-                allow_private: false,
-                approved_ips: &[],
+                allow_private: !granted.is_empty(),
+                approved_ips: granted,
                 authorization: None,
                 accept: ACCEPT,
             };
@@ -319,10 +403,11 @@ impl ReleaseFetcher {
                 "release hop"
             );
             if reply.status == StatusCode::OK {
-                if reply.body.len() > cap {
+                let body: Vec<u8> = reply.body.into_iter().take(cap.saturating_add(1)).collect();
+                if body.len() > cap {
                     return Err(ReleaseRefusal::TooLarge);
                 }
-                return Ok(reply.body);
+                return Ok(body);
             }
             if !matches!(reply.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Err(ReleaseRefusal::BadStatus);
@@ -332,7 +417,7 @@ impl ReleaseFetcher {
             }
             let location = reply.location.ok_or(ReleaseRefusal::MissingLocation)?;
             let next = vet_location(&location)?;
-            if !redirect_host_allowed(&next.host) {
+            if next.host != self.host.as_str() {
                 return Err(ReleaseRefusal::HostNotAllowed);
             }
             if !visited.insert(next.clone()) {
@@ -352,8 +437,13 @@ mod tests {
     use super::*;
     use crate::cred::https::ForgeReply;
 
-    const OBJ: &str = "https://objects.githubusercontent.com";
-    const FIRST: &str = "/o/r/releases/latest/download/manifest.json";
+    const OBJ: &str = "https://forge.example";
+    const HOST: &str = "forge.example";
+    const FIRST: &str = "/o/r/releases/download/latest/manifest.json";
+
+    fn host() -> UpdateHost {
+        UpdateHost::parse(HOST).unwrap()
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Seen {
@@ -432,7 +522,9 @@ mod tests {
     }
 
     async fn run(fake: &Arc<Fake>) -> Result<Vec<u8>, ReleaseRefusal> {
-        ReleaseFetcher::new(fake.clone()).fetch(FIRST, 1024).await
+        ReleaseFetcher::new(fake.clone(), host())
+            .fetch(FIRST, 1024)
+            .await
     }
 
     #[tokio::test]
@@ -441,24 +533,18 @@ mod tests {
         let table: Vec<(String, ReleaseRefusal)> = vec![
             ("/relative/path".into(), ReleaseRefusal::Relative),
             ("relative".into(), ReleaseRefusal::Relative),
-            (
-                "//objects.githubusercontent.com/x".into(),
-                ReleaseRefusal::ProtocolRelative,
-            ),
-            (
-                "http://objects.githubusercontent.com/x".into(),
-                ReleaseRefusal::Scheme,
-            ),
+            ("//forge.example/x".into(), ReleaseRefusal::ProtocolRelative),
+            ("http://forge.example/x".into(), ReleaseRefusal::Scheme),
             (
                 "https://github.com@evil.example/".into(),
                 ReleaseRefusal::Userinfo,
             ),
             (
-                "https://u:p@objects.githubusercontent.com/x".into(),
+                "https://u:p@forge.example/x".into(),
                 ReleaseRefusal::Userinfo,
             ),
             (
-                "https:\\\\objects.githubusercontent.com\\x".into(),
+                "https:\\\\forge.example\\x".into(),
                 ReleaseRefusal::Backslash,
             ),
             (format!("{OBJ}/x\r"), ReleaseRefusal::ControlCharacter),
@@ -481,13 +567,10 @@ mod tests {
                 ReleaseRefusal::IpLiteral,
             ),
             (
-                "https://objects.githubusercontent.com./x".into(),
+                "https://forge.example./x".into(),
                 ReleaseRefusal::TrailingDot,
             ),
-            (
-                "https://objects.githubusercontent.com:444/x".into(),
-                ReleaseRefusal::Port,
-            ),
+            ("https://forge.example:444/x".into(), ReleaseRefusal::Port),
             (
                 "https://obj\u{e9}cts.githubusercontent.com/x".into(),
                 ReleaseRefusal::NonAscii,
@@ -502,7 +585,7 @@ mod tests {
                 ReleaseRefusal::HostNotAllowed,
             ),
             (
-                "https://evil.objects.githubusercontent.com/x".into(),
+                "https://evil.forge.example/x".into(),
                 ReleaseRefusal::HostNotAllowed,
             ),
             (
@@ -516,7 +599,7 @@ mod tests {
             assert_eq!(got, Err(reason), "location {location:?}");
             let seen = fake.seen();
             assert_eq!(seen.len(), 1, "location {location:?} was requested");
-            assert_eq!(seen[0].host, FIRST_HOP_HOST);
+            assert_eq!(seen[0].host, HOST);
         }
     }
 
@@ -525,17 +608,18 @@ mod tests {
         for status in [301, 302, 303, 307, 308] {
             let fake = Fake::new(vec![
                 redirect(status, &format!("{OBJ}/a?sig=SECRET")),
-                redirect(status, "https://release-assets.githubusercontent.com/b"),
+                redirect(status, "https://forge.example/b"),
                 ok(b"body"),
             ]);
             assert_eq!(run(&fake).await, Ok(b"body".to_vec()), "status {status}");
             let seen = fake.seen();
             assert_eq!(seen.len(), 3);
-            assert_eq!(seen[0].host, "github.com");
+            assert_eq!(seen[0].host, HOST);
             assert_eq!(seen[0].path, FIRST);
-            assert_eq!(seen[1].host, "objects.githubusercontent.com");
+            assert_eq!(seen[1].host, HOST);
             assert_eq!(seen[1].path, "/a?sig=SECRET");
-            assert_eq!(seen[2].host, "release-assets.githubusercontent.com");
+            assert_eq!(seen[2].host, HOST);
+            assert_eq!(seen[2].path, "/b");
             for hop in seen {
                 assert!(!hop.authorization);
                 assert!(!hop.allow_private);
@@ -546,12 +630,9 @@ mod tests {
 
     #[tokio::test]
     async fn release_host_case_is_folded_before_matching() {
-        let fake = Fake::new(vec![
-            redirect(302, "https://OBJECTS.GithubUserContent.com/a"),
-            ok(b"x"),
-        ]);
+        let fake = Fake::new(vec![redirect(302, "https://FORGE.Example/a"), ok(b"x")]);
         assert_eq!(run(&fake).await, Ok(b"x".to_vec()));
-        assert_eq!(fake.seen()[1].host, "objects.githubusercontent.com");
+        assert_eq!(fake.seen()[1].host, HOST);
     }
 
     #[tokio::test]
@@ -577,14 +658,14 @@ mod tests {
     #[tokio::test]
     async fn release_hop_cap_honours_a_shrunk_value() {
         let one = Fake::new(vec![redirect(302, &format!("{OBJ}/1")), ok(b"x")]);
-        let fetcher = ReleaseFetcher::with_limits(one, 1, RELEASE_CYCLE_TIMEOUT);
+        let fetcher = ReleaseFetcher::with_limits(one, host(), 1, RELEASE_CYCLE_TIMEOUT);
         assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"x".to_vec()));
         let two = Fake::new(vec![
             redirect(302, &format!("{OBJ}/1")),
             redirect(302, &format!("{OBJ}/2")),
             ok(b"never"),
         ]);
-        let fetcher = ReleaseFetcher::with_limits(two.clone(), 1, RELEASE_CYCLE_TIMEOUT);
+        let fetcher = ReleaseFetcher::with_limits(two.clone(), host(), 1, RELEASE_CYCLE_TIMEOUT);
         assert_eq!(
             fetcher.fetch(FIRST, 8).await,
             Err(ReleaseRefusal::TooManyHops)
@@ -635,26 +716,34 @@ mod tests {
     #[tokio::test]
     async fn release_body_cap_honours_a_shrunk_value() {
         let at = Fake::new(vec![ok(b"abcd")]);
-        let fetcher = ReleaseFetcher::new(at);
+        let fetcher = ReleaseFetcher::new(at, host());
         assert_eq!(fetcher.fetch(FIRST, 4).await, Ok(b"abcd".to_vec()));
         let over = Fake::new(vec![ok(b"abcde")]);
-        let fetcher = ReleaseFetcher::new(over);
+        let fetcher = ReleaseFetcher::new(over, host());
         assert_eq!(fetcher.fetch(FIRST, 4).await, Err(ReleaseRefusal::TooLarge));
     }
 
     #[tokio::test]
     async fn release_manifest_and_signature_caps_come_from_proto() {
         let manifest = Fake::new(vec![ok(&vec![b' '; fleet_proto::MAX_MANIFEST_BYTES])]);
-        let got = ReleaseFetcher::new(manifest).fetch_manifest(FIRST).await;
+        let got = ReleaseFetcher::new(manifest, host())
+            .fetch_manifest(FIRST)
+            .await;
         assert_eq!(got.unwrap().len(), fleet_proto::MAX_MANIFEST_BYTES);
         let manifest = Fake::new(vec![ok(&vec![b' '; fleet_proto::MAX_MANIFEST_BYTES + 1])]);
-        let got = ReleaseFetcher::new(manifest).fetch_manifest(FIRST).await;
+        let got = ReleaseFetcher::new(manifest, host())
+            .fetch_manifest(FIRST)
+            .await;
         assert_eq!(got, Err(ReleaseRefusal::TooLarge));
         let sig = Fake::new(vec![ok(&vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES])]);
-        let got = ReleaseFetcher::new(sig).fetch_signature(FIRST).await;
+        let got = ReleaseFetcher::new(sig, host())
+            .fetch_signature(FIRST)
+            .await;
         assert_eq!(got.unwrap().len(), fleet_proto::MAX_SIGNATURE_BYTES);
         let sig = Fake::new(vec![ok(&vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES + 1])]);
-        let got = ReleaseFetcher::new(sig).fetch_signature(FIRST).await;
+        let got = ReleaseFetcher::new(sig, host())
+            .fetch_signature(FIRST)
+            .await;
         assert_eq!(got, Err(ReleaseRefusal::TooLarge));
     }
 
@@ -675,13 +764,13 @@ mod tests {
         let hung = Fake::slow(vec![ok(b"x")], Duration::from_secs(60));
         assert_eq!(run(&hung).await, Err(ReleaseRefusal::Timeout));
         let slow_ok = Fake::slow(vec![ok(b"x")], Duration::from_secs(4));
-        let fetcher = ReleaseFetcher::with_limits(slow_ok, 3, Duration::from_secs(5));
+        let fetcher = ReleaseFetcher::with_limits(slow_ok, host(), 3, Duration::from_secs(5));
         assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"x".to_vec()));
         let two_hops = Fake::slow(
             vec![redirect(302, &format!("{OBJ}/a")), ok(b"x")],
             Duration::from_secs(4),
         );
-        let fetcher = ReleaseFetcher::with_limits(two_hops, 3, Duration::from_secs(5));
+        let fetcher = ReleaseFetcher::with_limits(two_hops, host(), 3, Duration::from_secs(5));
         assert_eq!(fetcher.fetch(FIRST, 8).await, Err(ReleaseRefusal::Timeout));
     }
 
@@ -711,7 +800,8 @@ mod tests {
             | ReleaseRefusal::TooLarge
             | ReleaseRefusal::Timeout
             | ReleaseRefusal::Blocked
-            | ReleaseRefusal::Unavailable => {}
+            | ReleaseRefusal::Unavailable
+            | ReleaseRefusal::GrantUnavailable => {}
         };
         for reason in ReleaseRefusal::ALL {
             exhaustive(reason);
@@ -724,70 +814,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_follows_the_real_github_chain_shape() {
+    async fn release_follows_a_redirect_to_a_tagged_asset_on_the_release_host() {
         let fake = Fake::new(vec![
             redirect(
-                302,
-                "https://github.com/o/r/releases/download/v1.2.3/manifest.json",
-            ),
-            redirect(
-                302,
-                "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=SECRET",
+                303,
+                "https://forge.example/o/r/releases/download/v1.2.3/manifest.json",
             ),
             ok(b"body"),
         ]);
         assert_eq!(run(&fake).await, Ok(b"body".to_vec()));
         let seen = fake.seen();
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].host, "github.com");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].host, HOST);
         assert_eq!(seen[0].path, FIRST);
-        assert_eq!(seen[1].host, "github.com");
+        assert_eq!(seen[1].host, HOST);
         assert_eq!(seen[1].path, "/o/r/releases/download/v1.2.3/manifest.json");
-        assert_eq!(seen[2].host, "release-assets.githubusercontent.com");
-        assert_eq!(
-            seen[2].path,
-            "/github-production-release-asset/1?sig=SECRET"
-        );
     }
 
     #[tokio::test]
-    async fn release_github_self_loop_is_refused_as_a_loop() {
+    async fn release_self_loop_on_the_release_host_is_refused_as_a_loop() {
         let fake = Fake::new(vec![
-            redirect(302, &format!("https://github.com{FIRST}")),
+            redirect(302, &format!("https://forge.example{FIRST}")),
             ok(b"never"),
         ]);
         assert_eq!(run(&fake).await, Err(ReleaseRefusal::Loop));
         assert_eq!(fake.seen().len(), 1);
     }
 
-    #[test]
-    fn release_redirect_hosts_accepted_are_the_first_hop_host_plus_the_shared_redirect_hosts() {
-        let candidates = [
-            "github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-            "api.github.com",
-            "githubusercontent.com",
-            "evil.example",
-            "github.com.evil.example",
-            "raw.githubusercontent.com",
-        ];
-        let mut accepted: Vec<&str> = candidates
-            .into_iter()
-            .filter(|host| redirect_host_allowed(host))
-            .collect();
-        let mut expected: Vec<&str> = std::iter::once(fleet_proto::UPDATE_FIRST_HOP_HOST)
-            .chain(fleet_proto::UPDATE_REDIRECT_HOSTS)
-            .collect();
-        accepted.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(accepted, expected);
+    #[tokio::test]
+    async fn release_redirect_to_a_github_host_is_refused() {
+        for location in [
+            "https://github.com/o/r/releases/download/v1.2.3/manifest.json",
+            "https://objects.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com/x?sig=SECRET",
+        ] {
+            let fake = Fake::new(vec![redirect(302, location), ok(b"never")]);
+            assert_eq!(
+                run(&fake).await,
+                Err(ReleaseRefusal::HostNotAllowed),
+                "{location}"
+            );
+            let seen = fake.seen();
+            assert_eq!(seen.len(), 1, "{location}");
+            assert_eq!(seen[0].host, HOST);
+        }
     }
 
-    #[test]
-    fn release_server_hosts_are_the_shared_constants() {
-        assert_eq!(FIRST_HOP_HOST, fleet_proto::UPDATE_FIRST_HOP_HOST);
-        assert_eq!(REDIRECT_HOSTS, fleet_proto::UPDATE_REDIRECT_HOSTS);
+    #[tokio::test]
+    async fn release_first_hop_goes_to_the_configured_host() {
+        let other = UpdateHost::parse("releases.forge.example").unwrap();
+        let fake = Fake::new(vec![ok(b"x")]);
+        let got = ReleaseFetcher::new(fake.clone(), other)
+            .fetch(FIRST, 8)
+            .await;
+        assert_eq!(got, Ok(b"x".to_vec()));
+        assert_eq!(fake.seen()[0].host, "releases.forge.example");
+    }
+
+    #[tokio::test]
+    async fn release_redirect_hosts_other_than_the_configured_host_are_refused() {
+        for candidate in [
+            "evil.example",
+            "evil.forge.example",
+            "forge.example.evil.example",
+            "forgeexample",
+            "github.com",
+        ] {
+            let fake = Fake::new(vec![
+                redirect(302, &format!("https://{candidate}/x")),
+                ok(b"never"),
+            ]);
+            assert_eq!(
+                run(&fake).await,
+                Err(ReleaseRefusal::HostNotAllowed),
+                "{candidate}"
+            );
+            assert_eq!(fake.seen().len(), 1, "{candidate}");
+        }
     }
 
     #[tokio::test]
@@ -807,10 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn release_explicit_default_port_is_accepted() {
-        let fake = Fake::new(vec![
-            redirect(302, "https://objects.githubusercontent.com:443/x"),
-            ok(b"x"),
-        ]);
+        let fake = Fake::new(vec![redirect(302, "https://forge.example:443/x"), ok(b"x")]);
         assert_eq!(run(&fake).await, Ok(b"x".to_vec()));
         assert_eq!(fake.seen()[1].path, "/x");
     }
@@ -840,7 +940,9 @@ mod tests {
         ];
         for (path, reason) in table {
             let fake = Fake::new(vec![ok(b"never")]);
-            let got = ReleaseFetcher::new(fake.clone()).fetch(path, 8).await;
+            let got = ReleaseFetcher::new(fake.clone(), host())
+                .fetch(path, 8)
+                .await;
             assert_eq!(got, Err(reason), "path {path:?}");
             assert!(fake.seen().is_empty(), "path {path:?} was requested");
         }
@@ -851,6 +953,164 @@ mod tests {
         for reason in ReleaseRefusal::ALL {
             let text = format!("{reason} {reason:?}");
             assert!(!text.contains("SECRET") && !text.contains("sig="));
+        }
+    }
+
+    mod grants {
+        use std::io;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::net::TcpStream;
+
+        use super::*;
+        use crate::cred::https::tls_config;
+        use crate::cred::pinned::{Dial, PinnedHttps, Resolve};
+
+        const RESOLVED: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6));
+
+        struct Private;
+
+        #[tonic::async_trait]
+        impl Resolve for Private {
+            async fn resolve(&self, _: &str) -> io::Result<Vec<IpAddr>> {
+                Ok(vec![RESOLVED])
+            }
+        }
+
+        #[derive(Default)]
+        struct Counting(Dials);
+
+        #[tonic::async_trait]
+        impl Dial for Counting {
+            async fn dial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+                self.0.lock().unwrap().push(addr);
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
+        }
+
+        struct Granted(Mutex<Result<Vec<IpAddr>, GrantLookupFailed>>, AtomicUsize);
+
+        impl Granted {
+            fn new(value: Result<Vec<IpAddr>, GrantLookupFailed>) -> Arc<Self> {
+                Arc::new(Self(Mutex::new(value), AtomicUsize::new(0)))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl ReleaseGrants for Granted {
+            async fn approved(&self, host: &UpdateHost) -> Result<Vec<IpAddr>, GrantLookupFailed> {
+                assert_eq!(host.as_str(), HOST);
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        type Dials = Arc<Mutex<Vec<SocketAddr>>>;
+
+        fn pinned() -> (Arc<PinnedHttps<Private, Counting>>, Dials) {
+            let dials = Arc::new(Mutex::new(Vec::new()));
+            let transport =
+                PinnedHttps::new(Private, Counting(dials.clone()), tls_config().unwrap());
+            (Arc::new(transport), dials)
+        }
+
+        #[tokio::test]
+        async fn private_release_host_without_a_grant_is_refused_before_any_dial() {
+            for grants in [None, Some(Granted::new(Ok(Vec::new())))] {
+                let (transport, dials) = pinned();
+                let fetcher = ReleaseFetcher::new(transport, host());
+                let fetcher = match grants {
+                    Some(grants) => fetcher.with_grants(grants),
+                    None => fetcher,
+                };
+                assert_eq!(
+                    fetcher.fetch(FIRST, 1024).await,
+                    Err(ReleaseRefusal::Blocked)
+                );
+                assert_eq!(*dials.lock().unwrap(), Vec::<SocketAddr>::new());
+            }
+        }
+
+        #[tokio::test]
+        async fn grant_for_the_resolved_private_address_is_dialled() {
+            let (transport, dials) = pinned();
+            let fetcher = ReleaseFetcher::new(transport, host())
+                .with_grants(Granted::new(Ok(vec![RESOLVED])));
+            assert_eq!(
+                fetcher.fetch(FIRST, 1024).await,
+                Err(ReleaseRefusal::Unavailable)
+            );
+            assert_eq!(*dials.lock().unwrap(), vec![SocketAddr::new(RESOLVED, 443)]);
+        }
+
+        #[tokio::test]
+        async fn grant_for_a_different_private_address_is_refused_before_any_dial() {
+            let (transport, dials) = pinned();
+            let fetcher =
+                ReleaseFetcher::new(transport, host()).with_grants(Granted::new(Ok(vec![OTHER])));
+            assert_eq!(
+                fetcher.fetch(FIRST, 1024).await,
+                Err(ReleaseRefusal::Blocked)
+            );
+            assert_eq!(*dials.lock().unwrap(), Vec::<SocketAddr>::new());
+        }
+
+        #[tokio::test]
+        async fn grant_reaches_every_hop_on_the_release_host() {
+            let fake = Fake::new(vec![
+                redirect(302, &format!("{OBJ}/a?sig=SECRET")),
+                ok(b"body"),
+            ]);
+            let fetcher = ReleaseFetcher::new(fake.clone(), host())
+                .with_grants(Granted::new(Ok(vec![RESOLVED])));
+            assert_eq!(fetcher.fetch(FIRST, 1024).await, Ok(b"body".to_vec()));
+            let seen = fake.seen();
+            assert_eq!(seen.len(), 2);
+            assert!(seen.iter().all(|hop| hop.allow_private && hop.host == HOST));
+        }
+
+        #[tokio::test]
+        async fn redirect_to_another_host_does_not_inherit_the_grant() {
+            let fake = Fake::new(vec![redirect(302, "https://evil.example/x"), ok(b"never")]);
+            let fetcher = ReleaseFetcher::new(fake.clone(), host())
+                .with_grants(Granted::new(Ok(vec![RESOLVED])));
+            assert_eq!(
+                fetcher.fetch(FIRST, 1024).await,
+                Err(ReleaseRefusal::HostNotAllowed)
+            );
+            let seen = fake.seen();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].host, HOST);
+            assert!(seen[0].allow_private);
+        }
+
+        #[tokio::test]
+        async fn failed_grant_lookup_refuses_before_any_request() {
+            let fake = Fake::new(vec![ok(b"never")]);
+            let grants = Granted::new(Err(GrantLookupFailed));
+            let fetcher = ReleaseFetcher::new(fake.clone(), host()).with_grants(grants.clone());
+            assert_eq!(
+                fetcher.fetch(FIRST, 1024).await,
+                Err(ReleaseRefusal::GrantUnavailable)
+            );
+            assert_eq!(fake.seen(), Vec::<Seen>::new());
+            assert_eq!(grants.1.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn grant_is_read_on_every_fetch() {
+            let fake = Fake::new(vec![ok(b"one"), ok(b"two")]);
+            let grants = Granted::new(Ok(vec![RESOLVED]));
+            let fetcher = ReleaseFetcher::new(fake.clone(), host()).with_grants(grants.clone());
+            assert_eq!(fetcher.fetch(FIRST, 1024).await, Ok(b"one".to_vec()));
+            *grants.0.lock().unwrap() = Ok(Vec::new());
+            assert_eq!(fetcher.fetch(FIRST, 1024).await, Ok(b"two".to_vec()));
+            let seen = fake.seen();
+            assert!(seen[0].allow_private);
+            assert!(!seen[1].allow_private);
+            assert_eq!(grants.1.load(Ordering::SeqCst), 2);
         }
     }
 }

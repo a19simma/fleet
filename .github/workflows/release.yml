@@ -322,7 +322,7 @@ jobs:
       - name: Repack the fixture archives
         run: .github/scripts/repack_release_archives.sh fixture repacked
       - name: Write the manifest
-        run: .github/scripts/build_release_manifest.sh repacked v0.0.0-dryrun.1 1 "$GITHUB_REPOSITORY" manifest.json
+        run: .github/scripts/build_release_manifest.sh repacked v0.0.0-dryrun.1 1 "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.0.0-dryrun.1" manifest.json
       - name: Sign with a throwaway key and verify
         run: |
           echo "::notice::dry run: signing with a key generated for this run, not the release key"
@@ -363,7 +363,7 @@ jobs:
       - name: Repack the archives
         run: .github/scripts/repack_release_archives.sh artifacts repacked
       - name: Write the manifest
-        run: .github/scripts/build_release_manifest.sh repacked "$TAG" "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" manifest.json
+        run: .github/scripts/build_release_manifest.sh repacked "$TAG" "$GITHUB_RUN_NUMBER" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" manifest.json
       - name: Sign
         env:
           SIGNING_KEY: ${{ secrets.FLEET_UPDATE_SIGNING_KEY }}
@@ -380,7 +380,7 @@ jobs:
           if [ -n "$SIGNING_PASSWORD" ]; then
             printf '%s\n' "$SIGNING_PASSWORD" | minisign -S -H -s "$key" -m manifest.json
           else
-            minisign -S -H -W -s "$key" -m manifest.json
+            minisign -S -H -s "$key" -m manifest.json </dev/null
           fi
           test "$(sed -n 2p manifest.json.minisig | base64 -d | head -c 2)" = "ED"
       - name: Verify

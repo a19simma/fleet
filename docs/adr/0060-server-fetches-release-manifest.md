@@ -1,6 +1,6 @@
 # The server fetches the release manifest
 
-Status: Proposed 2026-11-07, fully built (FEED-2 to FEED-7). The operator decided every point below. Amends
+Status: Superseded in part by ADR-0083 (feed URL and host: the source moves to Forgejo, built and wired in rf2). Proposed 2026-11-07, fully built (FEED-2 to FEED-7). The operator decided every point below. Amends
 the relay description of ADR-0047 only. The trust model of ADR-0047 and ADR-0050 is unchanged. The
 build is tasks FEED-2 to FEED-7.
 

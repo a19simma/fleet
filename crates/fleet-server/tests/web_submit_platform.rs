@@ -310,3 +310,38 @@ async fn a_submit_without_the_csrf_token_stores_no_job(pool: PgPool) {
     assert_eq!(h.jobs().await, 0);
     h.finish().await;
 }
+
+fn opening_tag(html: &str, marker: &str) -> String {
+    let at = html.find(marker).unwrap();
+    let start = html[..at].rfind('<').unwrap();
+    let end = start + html[start..].find('>').unwrap();
+    html[start..end].to_owned()
+}
+
+#[sqlx::test]
+async fn the_warning_wraps_and_both_checkbox_labels_match(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let page = h.fetch("GET", "/submit", &alice.cookie, "").await;
+    assert_eq!(page.status, 200);
+    let warning = opening_tag(&page.body, "id=\"job-platform-warning\"");
+    assert!(warning.starts_with("<p"), "{warning}");
+    assert!(!warning.contains("label"), "{warning}");
+    let pr = opening_tag(&page.body, "for=\"job-pr\"");
+    let off = opening_tag(&page.body, "for=\"job-platform-off\"");
+    let class = |tag: &str| {
+        tag[tag.find("class=").unwrap()..]
+            .split('"')
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(class(&pr), class(&off), "{pr} vs {off}");
+    let before = |marker: &str| {
+        let at = page.body.find(marker).unwrap();
+        page.body[..at].rfind("<fieldset").unwrap_or(0)
+            > page.body[..at].rfind("</fieldset>").unwrap_or(0)
+    };
+    assert_eq!(before("for=\"job-pr\""), before("for=\"job-platform-off\""));
+    h.finish().await;
+}

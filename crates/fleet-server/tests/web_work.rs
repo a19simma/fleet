@@ -75,6 +75,10 @@ fn own_script_removed(body: &str) -> String {
     body.replace("<script src=\"/static/navfocus.js\"", "")
 }
 
+fn skip_target_removed(body: &str) -> String {
+    body.replacen("<main id=\"app\" tabindex=\"-1\"", "<main id=\"app\"", 1)
+}
+
 fn enc(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -629,11 +633,9 @@ async fn the_markup_is_accessible_and_has_no_script_hooks(pool: PgPool) {
             body.matches("<th scope=\"").count(),
             "{name}"
         );
+        let checked = skip_target_removed(&own_script_removed(body));
         for banned in ["onclick", "onerror", "tabindex", "style=", "<script"] {
-            assert!(
-                !own_script_removed(body).contains(banned),
-                "{name}: {banned}"
-            );
+            assert!(!checked.contains(banned), "{name}: {banned}");
         }
     }
     h.finish().await;

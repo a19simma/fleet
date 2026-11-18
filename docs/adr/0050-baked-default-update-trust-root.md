@@ -31,6 +31,12 @@ The embedded key changes only with a new fleetd build. The signing key and the b
 
 A Box that holds an override file keeps trusting that file and wins over the new embedded key. Remove the override before step 3.
 
+A signing key without a password works. minisign 0.12 reads a password only when the secret key names the `Sc` KDF and loads a key made with `-G -W` without one (`seckey_load` in `src/minisign.c`). The release workflows pass no `-W` to `minisign -S`, since the man page lists `-W` only for `-G` and `-C`, and close stdin, so an encrypted key with no `FLEET_UPDATE_SIGNING_PASSWORD` fails instead of waiting for input.
+
+### Rotation record
+
+- 2026-11-16: `B4880B1AF20089CF` replaced by `DAD7E0FE9FE819C8`, a key with no password. The operator took the out-of-band route instead of steps 1 and 2: `/etc/fleetd/update.pub` holding the new key, `root:root` mode 0644, is on every Box, so every Box trusts the new key before any release bakes it. The same commit bakes the new key in `crates/fleetd/trust/update.pub`. Step 3 is done for the Forgejo secret `FLEET_UPDATE_SIGNING_KEY`; the operator sets `FLEET_UPDATE_PUBLIC_KEY` to the new line 2 where the GitHub workflow still runs. Keep each override file until its Box runs a build that bakes the new key, then remove it or leave it, since both name the same key.
+
 ### Compromised key
 
 A compromised signing key has no safe in-band route. An attacker who holds the old key can sign the step 1 release too. The routes are to push `/etc/fleetd/update.pub` with the new key to each Box as root, or to rebuild the Template and replace the Boxes. A Box that took a malicious binary runs it as `fleetd`, so treat that Box and its credentials as lost.
@@ -55,4 +61,4 @@ A compromised signing key has no safe in-band route. An attacker who holds the o
 
 ## Unverified
 
-- Answered 2026-11-08: the dev box verified the signed v0.3.8 manifest with the baked key. The key id to check against the published files is `B4880B1AF20089CF` with `minisign -V` against the published `manifest.json` and `manifest.json.minisig`.
+- Answered 2026-11-08: the dev box verified the signed v0.3.8 manifest with the baked key. The key id checked then was `B4880B1AF20089CF`, rotated on 2026-11-16 (see Rotation record). Check the current key id `DAD7E0FE9FE819C8` with `minisign -V` against the published `manifest.json` and `manifest.json.minisig`.

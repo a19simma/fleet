@@ -24,11 +24,12 @@
 use std::collections::HashMap;
 
 use fleet_core::BoxName;
-use fleet_proto::{ERR_BOX_LAYER_MODE, ERR_LAYER_TOO_LARGE};
+use fleet_proto::ERR_BOX_LAYER_MODE;
 use topcoat::{
     Result,
     context::Cx,
     router::{
+        StatusCode,
         content::Form,
         error::{SeeOther, bad_request, forbidden, not_found, see_other},
         page,
@@ -39,7 +40,7 @@ use topcoat::{
 };
 
 use super::layout::{Nav, shell};
-use super::pages::{auth, csrf_matches, current, fail, signed_in};
+use super::pages::{auth, csrf_matches, current, fail, query_flag, signed_in};
 use super::passkeys::{AuthError, SessionInfo};
 use super::tokens::{Tokens, notice_code, tokens};
 use crate::cred::UserError;
@@ -59,15 +60,62 @@ to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
 CASE WHEN revoked_at < expires_at THEN 'revoked' WHEN expires_at <= now() THEN 'expired' \
 ELSE 'active' END FROM box_tokens WHERE user_id = $1 ORDER BY id DESC";
 
-fn notice_text(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "revoked" => "Token revoked.",
-        "invalid" => "The Box name, label or lifetime was refused.",
-        "taken" => "An active token already holds that Box name.",
-        "limit" => "Too many active Box tokens. Revoke one first.",
-        "not_found" => "No such token.",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Name,
+    Label,
+    Days,
+}
+
+/// A fixed notice: its text, its ARIA role, and the issue field it refuses, if any.
+struct Notice {
+    text: &'static str,
+    role: &'static str,
+    field: Option<Field>,
+}
+
+fn notice_for(code: &str) -> Option<Notice> {
+    let (text, field) = match code {
+        "revoked" => {
+            return Some(Notice {
+                text: "Token revoked.",
+                role: "status",
+                field: None,
+            });
+        }
+        "invalid_name" => (
+            "The Box name was refused. Use box- followed by digits.",
+            Some(Field::Name),
+        ),
+        "invalid_label" => (
+            "The Label was refused. Use at most 64 printable characters.",
+            Some(Field::Label),
+        ),
+        "invalid_days" => (
+            "The lifetime was refused. Days must be 1 to 365.",
+            Some(Field::Days),
+        ),
+        "taken" => (
+            "An active token already holds that Box name.",
+            Some(Field::Name),
+        ),
+        "limit" => ("Too many active Box tokens. Revoke one first.", None),
+        "not_found" => ("No such token.", None),
         _ => return None,
+    };
+    Some(Notice {
+        text,
+        role: "alert",
+        field,
     })
+}
+
+fn field_aria(refused: Option<Field>, field: Field, hint: &str) -> (Option<&'static str>, String) {
+    if refused == Some(field) {
+        (Some("true"), format!("{hint} notice"))
+    } else {
+        (None, hint.to_owned())
+    }
 }
 
 fn back(code: &str) -> SeeOther {
@@ -84,7 +132,28 @@ struct Row {
     expires: String,
     last_used: String,
     status: String,
+    badge: &'static str,
     layer: String,
+}
+
+impl From<Listed> for Row {
+    fn from((id, box_name, label, created, expires, last_used, status): Listed) -> Self {
+        Self {
+            id: id.to_string(),
+            layer: layer_href(&box_name),
+            box_name,
+            label,
+            created,
+            expires,
+            last_used: last_used.unwrap_or_else(|| "never".to_owned()),
+            badge: if status == "active" {
+                "badge badge-sm badge-success"
+            } else {
+                "badge badge-sm badge-ghost"
+            },
+            status,
+        }
+    }
 }
 
 async fn gate<'a>(cx: &'a Cx, form: &HashMap<String, String>) -> Result<(SessionInfo, &'a Tokens)> {
@@ -109,22 +178,12 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
         .fetch_all(auth.pool())
         .await
         .map_err(|_| fail(AuthError::Internal))?;
-    let rows: Vec<Row> = listed
-        .into_iter()
-        .map(
-            |(id, box_name, label, created, expires, last_used, status)| Row {
-                id: id.to_string(),
-                layer: layer_href(&box_name),
-                box_name,
-                label,
-                created,
-                expires,
-                last_used: last_used.unwrap_or_else(|| "never".to_owned()),
-                status,
-            },
-        )
-        .collect();
-    let notice = notice_code(cx).and_then(notice_text);
+    let rows: Vec<Row> = listed.into_iter().map(Row::from).collect();
+    let notice = notice_code(cx).and_then(notice_for);
+    let refused = notice.as_ref().and_then(|notice| notice.field);
+    let (name_invalid, name_described) = field_aria(refused, Field::Name, "box-name-hint");
+    let (label_invalid, label_described) = field_aria(refused, Field::Label, "box-label-hint");
+    let (days_invalid, days_described) = field_aria(refused, Field::Days, "box-days-hint");
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
         shell(title: "fleet Box tokens", active: Nav::BoxTokens, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
@@ -133,45 +192,44 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <h1 class="text-sm font-bold">"Box tokens"</h1>
                     <a class="link link-hover ml-auto" href="/tokens">"API tokens"</a>
                 </header>
-                if let Some(text) = notice {
-                    <p id="notice" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
+                if let Some(notice) = notice {
+                    <p id="notice" role=(notice.role) class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(notice.text)</p>
                 }
                 <p class="mb-2 text-xs text-base-content/60">"Enroll a Box from a shell with " <code>(ENROLL_HINT)</code></p>
-                <div class="overflow-x-auto">
+                <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Box tokens">
                     <table class="table table-zebra table-xs">
                         <thead>
                             <tr>
-                                <th>"Box"</th>
-                                <th>"Label"</th>
-                                <th>"Created"</th>
-                                <th>"Expires"</th>
-                                <th>"Last used"</th>
-                                <th>"Status"</th>
-                                <th class="text-right">"Actions"</th>
+                                <th scope="col">"Box"</th>
+                                <th scope="col">"Actions"</th>
+                                <th scope="col">"Label"</th>
+                                <th scope="col">"Created"</th>
+                                <th scope="col">"Expires"</th>
+                                <th scope="col">"Last used"</th>
+                                <th scope="col">"Status"</th>
                             </tr>
                         </thead>
                         <tbody>
                             for row in rows {
                                 <tr>
-                                    <td>(row.box_name)</td>
+                                    <td>(row.box_name.as_str())</td>
+                                    if row.status == "active" {
+                                        <td class="whitespace-nowrap">
+                                            <a class="link link-hover mr-2 text-xs" href=(row.layer) aria-label=(format!("Layer for {}", row.box_name))>"Layer"</a>
+                                            <form class="inline" method="post" action="/box-tokens/revoke">
+                                                <input type="hidden" name="csrf" value=(csrf.as_str())>
+                                                <input type="hidden" name="id" value=(row.id)>
+                                                <button class="btn btn-xs btn-outline btn-error" type="submit" aria-label=(format!("Revoke {}", row.box_name))>"Revoke"</button>
+                                            </form>
+                                        </td>
+                                    } else {
+                                        <td></td>
+                                    }
                                     <td>(row.label)</td>
                                     <td>(row.created)</td>
                                     <td>(row.expires)</td>
                                     <td>(row.last_used)</td>
-                                    if row.status == "active" {
-                                        <td><span class="badge badge-sm badge-success">"active"</span></td>
-                                        <td class="text-right">
-                                            <a class="link link-hover mr-2 text-xs" href=(row.layer)>"Layer"</a>
-                                            <form class="inline" method="post" action="/box-tokens/revoke">
-                                                <input type="hidden" name="csrf" value=(csrf.as_str())>
-                                                <input type="hidden" name="id" value=(row.id)>
-                                                <button class="btn btn-xs btn-outline btn-error" type="submit">"Revoke"</button>
-                                            </form>
-                                        </td>
-                                    } else {
-                                        <td><span class="badge badge-sm badge-ghost">(row.status)</span></td>
-                                        <td></td>
-                                    }
+                                    <td><span class=(row.badge)>(row.status)</span></td>
                                 </tr>
                             }
                         </tbody>
@@ -182,15 +240,18 @@ async fn box_tokens_page(cx: &Cx) -> Result<impl View> {
                     <input type="hidden" name="csrf" value=(csrf.as_str())>
                     <fieldset class="fieldset">
                         <label class="label" for="box-name">"Box"</label>
-                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off">
+                        <input class="input input-sm" id="box-name" name="box_name" required="" maxlength="63" autocomplete="off" aria-invalid=(name_invalid) aria-describedby=(name_described.as_str())>
+                        <p id="box-name-hint" class="text-xs text-base-content/60">"box- followed by digits"</p>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="box-label">"Label"</label>
-                        <input class="input input-sm" id="box-label" name="label" maxlength="64" autocomplete="off">
+                        <input class="input input-sm" id="box-label" name="label" maxlength="64" autocomplete="off" aria-invalid=(label_invalid) aria-describedby=(label_described.as_str())>
+                        <p id="box-label-hint" class="text-xs text-base-content/60">"optional, up to 64 characters"</p>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="box-days">"Days"</label>
-                        <input class="input input-sm" id="box-days" name="days" inputmode="numeric" maxlength="3" autocomplete="off">
+                        <input class="input input-sm" id="box-days" name="days" inputmode="numeric" maxlength="3" autocomplete="off" aria-invalid=(days_invalid) aria-describedby=(days_described.as_str())>
+                        <p id="box-days-hint" class="text-xs text-base-content/60">"1 to 365"</p>
                     </fieldset>
                     <button class="btn btn-sm btn-primary" type="submit">"Issue"</button>
                 </form>
@@ -203,10 +264,10 @@ async fn issue(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<imp
     let (session, tokens) = gate(cx, &form).await?;
     let field = |key: &str| form.get(key).map_or("", |value| value.trim());
     let Ok(box_name) = field("box_name").parse::<BoxName>() else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_name").into());
     };
     let Ok(label) = BoxTokenLabel::new(field("label")) else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_label").into());
     };
     let ttl = match field("days") {
         "" => Ok(BoxTokenTtl::default()),
@@ -217,7 +278,7 @@ async fn issue(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<imp
         _ => Err(UserError::InvalidTtl),
     };
     let Ok(ttl) = ttl else {
-        return Err(back("invalid").into());
+        return Err(back("invalid_days").into());
     };
     let made = match tokens
         .users
@@ -282,6 +343,12 @@ fn store_failure(err: &LayerError) -> topcoat::Error {
     fail(AuthError::Internal)
 }
 
+struct BoxDraft {
+    text: String,
+    mode: BoxLayerMode,
+    error: &'static str,
+}
+
 #[page("/box-tokens/layer")]
 async fn box_layer_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
@@ -291,64 +358,11 @@ async fn box_layer_page(cx: &Cx) -> Result<impl View> {
     let Some(name) = query_box(cx) else {
         return Err(not_found().into());
     };
-    if !layers::owns_box(auth.pool(), session.user_id, &name)
-        .await
-        .map_err(|err| store_failure(&err))?
-    {
-        return Err(not_found().into());
-    }
-    let latest = layers::latest_box(auth.pool(), session.user_id, &name)
-        .await
-        .map_err(|err| store_failure(&err))?;
-    let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
-    let current_text = latest
-        .as_ref()
-        .map(|layer| layer.text.clone())
-        .unwrap_or_default();
-    let replace = latest
-        .as_ref()
-        .is_some_and(|layer| layer.mode == BoxLayerMode::Replace);
-    Ok(view! {
-        shell(title: "fleet Box layer", active: Nav::BoxTokens, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
-                <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
-                    <span class="text-primary">"$"</span>
-                    <h1 class="text-sm font-bold">"Box layer " <code>(name.as_str())</code></h1>
-                    <a class="link link-hover ml-auto" href="/box-tokens">"Box tokens"</a>
-                </header>
-                if let Some(layer) = latest.as_ref() {
-                    <dl class="mb-3 grid max-w-xl grid-cols-[6rem_1fr] gap-y-1 text-xs">
-                        <dt class="text-base-content/60">"Version"</dt><dd>(layer.version.to_string())</dd>
-                        <dt class="text-base-content/60">"Mode"</dt><dd>(layer.mode.as_str())</dd>
-                        <dt class="text-base-content/60">"Hash"</dt><dd class="break-all">(layer.hash.as_str())</dd>
-                    </dl>
-                    <pre class="mb-3 max-w-3xl overflow-x-auto whitespace-pre-wrap border border-base-300 p-2 text-xs" id="box-layer-text">(layer.text.as_str())</pre>
-                }
-                if latest.is_none() {
-                    <p class="mb-3 text-xs text-base-content/60">"No Box layer is set."</p>
-                }
-                <form class="mb-3 max-w-3xl text-xs" method="post" action=(LAYER_PATH)>
-                    <input type="hidden" name="csrf" value=(csrf.as_str())>
-                    <input type="hidden" name="box" value=(name.as_str())>
-                    <label class="mb-1 block" for="box-layer-mode">"Mode"</label>
-                    <select class="select select-sm mb-2" id="box-layer-mode" name="mode">
-                        if replace {
-                            <option value="append">"append"</option>
-                            <option value="replace" selected="">"replace"</option>
-                        } else {
-                            <option value="append" selected="">"append"</option>
-                            <option value="replace">"replace"</option>
-                        }
-                    </select>
-                    <label class="mb-1 block" for="box-layer-edit">"Edit the Box layer"</label>
-                    <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="box-layer-edit" name="text" rows="16">("\n")(current_text.as_str())</textarea>
-                    <button class="btn btn-primary btn-xs" type="submit">"Save new version"</button>
-                </form>
-            )
-    })
+    render_box(cx, session, name, None).await
 }
 
-#[route(POST "/box-tokens/layer")]
-async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
+#[page(POST "/box-tokens/layer")]
+async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<impl View> {
     let (session, _) = gate(cx, &form).await?;
     let pool = auth(cx)?.pool();
     let Some(name) = named(form.get("box").map(String::as_str)) else {
@@ -369,10 +383,107 @@ async fn box_layer_post(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> R
     )
     .await
     {
-        Ok(_) => Ok(see_other(layer_href(name.as_str()))),
+        Ok(_) => Err(see_other(format!("{}&saved=1", layer_href(name.as_str()))).into()),
         Err(LayerError::NotOwner) => Err(not_found().into()),
-        Err(LayerError::TooLarge) => Err(bad_request(ERR_LAYER_TOO_LARGE).into()),
+        Err(LayerError::TooLarge) => {
+            let draft = BoxDraft {
+                text,
+                mode,
+                error: super::layers::ERR_TEXT_TOO_LARGE,
+            };
+            render_box(cx, session, name, Some(draft)).await
+        }
         Err(LayerError::TooManyVersions) => Err(bad_request(layers::ERR_BOX_LAYER_VERSIONS).into()),
         Err(err) => Err(store_failure(&err)),
     }
+}
+
+async fn render_box(
+    cx: &Cx,
+    session: SessionInfo,
+    name: BoxName,
+    draft: Option<BoxDraft>,
+) -> Result<impl View> {
+    let pool = auth(cx)?.pool();
+    if !layers::owns_box(pool, session.user_id, &name)
+        .await
+        .map_err(|err| store_failure(&err))?
+    {
+        return Err(not_found().into());
+    }
+    let latest = layers::latest_box(pool, session.user_id, &name)
+        .await
+        .map_err(|err| store_failure(&err))?;
+    let saved = latest
+        .as_ref()
+        .filter(|_| draft.is_none() && query_flag(cx, "saved", "1"))
+        .map(|layer| format!("Saved Box layer version {}.", layer.version));
+    let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
+    let user = session.username.clone();
+    let (text, mode, error) = match draft {
+        Some(draft) => (draft.text, Some(draft.mode), Some(draft.error)),
+        None => (
+            latest
+                .as_ref()
+                .map(|layer| layer.text.clone())
+                .unwrap_or_default(),
+            latest.as_ref().map(|layer| layer.mode),
+            None,
+        ),
+    };
+    let replace = mode == Some(BoxLayerMode::Replace);
+    let max = layers::MAX_LAYER_TEXT_BYTES.to_string();
+    Ok(view! { cx =>
+        if error.is_some() {
+            (StatusCode::BAD_REQUEST)
+        }
+        shell(title: "fleet Box layer", active: Nav::BoxTokens, user: user.as_str(), csrf: csrf.as_str(), mode: "",
+                <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
+                    <span class="text-primary">"$"</span>
+                    <h1 class="text-sm font-bold">"Box layer " <code>(name.as_str())</code></h1>
+                    <a class="link link-hover ml-auto" href="/box-tokens">"Box tokens"</a>
+                </header>
+                if let Some(line) = saved.as_ref() {
+                    <p id="box-layer-saved" role="status" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(line.as_str())</p>
+                }
+                if let Some(layer) = latest.as_ref() {
+                    <dl class="mb-3 grid max-w-xl grid-cols-[6rem_1fr] gap-y-1 text-xs">
+                        <dt class="text-base-content/60">"Version"</dt><dd>(layer.version.to_string())</dd>
+                        <dt class="text-base-content/60">"Mode"</dt><dd>(layer.mode.as_str())</dd>
+                        <dt class="text-base-content/60">"Hash"</dt><dd class="break-all">(layer.hash.as_str())</dd>
+                    </dl>
+                    if layer.text.is_empty() {
+                        <p id="box-layer-empty" class="mb-3 text-xs text-base-content/60">"The Box layer is empty."</p>
+                    } else {
+                        <pre class="mb-3 max-w-3xl overflow-x-auto whitespace-pre-wrap wrap-anywhere border border-base-300 p-2 text-xs" id="box-layer-text">(layer.text.as_str())</pre>
+                    }
+                }
+                if latest.is_none() {
+                    <p class="mb-3 text-xs text-base-content/60">"No Box layer is set."</p>
+                }
+                <form class="mb-3 max-w-3xl text-xs" method="post" action=(LAYER_PATH)>
+                    <input type="hidden" name="csrf" value=(csrf.as_str())>
+                    <input type="hidden" name="box" value=(name.as_str())>
+                    <label class="mb-1 block" for="box-layer-mode">"Mode"</label>
+                    <select class="select select-sm mb-1" id="box-layer-mode" name="mode" aria-describedby="box-layer-mode-hint">
+                        if replace {
+                            <option value="append">"append"</option>
+                            <option value="replace" selected="">"replace"</option>
+                        } else {
+                            <option value="append" selected="">"append"</option>
+                            <option value="replace">"replace"</option>
+                        }
+                    </select>
+                    <p id="box-layer-mode-hint" class="mb-2 text-base-content/60">"append puts the Box layer after the Profile text. replace takes the place of the Profile text, and the Platform layer stays."</p>
+                    <label class="mb-1 block" for="box-layer-edit">"Edit the Box layer"</label>
+                    if let Some(message) = error {
+                        <p id="box-layer-error" role="alert" class="mb-1 text-error">(message)</p>
+                        <textarea class="textarea textarea-sm textarea-error mb-2 w-full font-mono" id="box-layer-edit" name="text" rows="16" maxlength=(max.as_str()) aria-invalid="true" aria-describedby="box-layer-error">("\n")(text.as_str())</textarea>
+                    } else {
+                        <textarea class="textarea textarea-sm mb-2 w-full font-mono" id="box-layer-edit" name="text" rows="16" maxlength=(max.as_str())>("\n")(text.as_str())</textarea>
+                    }
+                    <button class="btn btn-primary btn-xs" type="submit">"Save new version"</button>
+                </form>
+            )
+    })
 }

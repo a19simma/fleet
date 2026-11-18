@@ -18,6 +18,9 @@ echo x >"$fixture/pkg/bin/fleetd"
 (cd "$fixture/pkg/bin" && tar -czf "$fixture/fleetd-x86_64-unknown-linux-musl.tar.gz" fleetd)
 (cd "$fixture/pkg/deploy" && tar -czf "$fixture/fleet-deploy.tar.gz" .)
 : >"$fixture/SHA256SUMS"
+echo fake-claude >"$fixture/claude"
+sum=0000000000000000000000000000000000000000000000000000000000000abc
+printf '{"version":"2.1.289","platforms":{\n  "linux-x64": {"binary":"claude","checksum":"%s","size":1},\n  "linux-x64-musl": {"binary":"claude","checksum":"%s","size":1}\n}}\n' "$sum" "$sum" >"$fixture/manifest.json"
 
 cat >"$stubs/id" <<'SH'
 #!/bin/sh
@@ -62,7 +65,16 @@ exec /bin/chmod "$@"
 SH
 cat >"$stubs/sha256sum" <<'SH'
 #!/bin/sh
-cat >/dev/null
+if [ "$1" = "-c" ]; then
+  cat >/dev/null
+else
+  printf '%s  %s\n' "${CLAUDE_SUM:-0000000000000000000000000000000000000000000000000000000000000abc}" "$1"
+fi
+SH
+cat >"$stubs/systemd-run" <<'SH'
+#!/bin/sh
+echo "systemd-run $*" >>"$CALLS"
+exit "${SANDBOX_EXIT:-0}"
 SH
 for tool in systemctl systemd-sysusers systemd-tmpfiles pkaction; do
   printf '#!/bin/sh\nexit 0\n' >"$stubs/$tool"
@@ -70,7 +82,10 @@ done
 chmod +x "$stubs"/*
 
 run_install() {
-  FIXTURE="$fixture" CALLS="$2" PATH="$stubs:$PATH" sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --root "$1" >"$1.log" 2>&1
+  run_root=$1
+  run_calls=$2
+  shift 2
+  FIXTURE="$fixture" CALLS="$run_calls" PATH="$stubs:$PATH" sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --claude-version 2.1.289 --root "$run_root" "$@" >"$run_root.log" 2>&1
 }
 
 root="$scratch/with-secrets"
@@ -99,7 +114,280 @@ else
   failures=$((failures + 1))
 fi
 
-if sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --root relative >/dev/null 2>&1; then
+root="$scratch/claude"
+calls="$scratch/claude.calls"
+: >"$calls"
+mkdir -p "$root/etc/fleetd" "$root/etc/swarm"
+printf 'agent_launcher = "systemd"\nclaude_bin = "claude"\nhook_socket = "/run/fleet/hook/fleetd.sock"\n\n[mise]\nclaude_bin = "kept"\n' >"$root/etc/fleetd/config.toml"
+printf 'FLEETD_PORT=7071\nDISABLE_UPDATES=0\n' >"$root/etc/swarm/box.env"
+if run_install "$root" "$calls" && run_install "$root" "$calls"; then
+  cfg="$root/etc/fleetd/config.toml"
+  if [ "$(cat "$root/opt/claude/2.1.289/claude")" = fake-claude ] && [ -x "$root/opt/claude/2.1.289/claude" ] \
+    && [ "$(cat "$root/opt/claude/VERSION")" = 2.1.289 ] \
+    && [ "$(readlink "$root/usr/local/bin/claude-real")" = /opt/claude/2.1.289/claude ]; then
+    echo "ok: install puts claude under /opt/claude/<version> with VERSION and the claude-real link"
+  else
+    echo "FAIL: claude layout wrong: $(ls -lR "$root/opt" 2>&1)" >&2
+    failures=$((failures + 1))
+  fi
+  want='agent_launcher = "systemd"
+hook_socket = "/run/fleet/hook/fleetd.sock"
+
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+[mise]
+claude_bin = "kept"'
+  if [ "$(cat "$cfg")" = "$want" ]; then
+    echo "ok: install replaces only the top-level claude_bin and keeps other keys, twice"
+  else
+    echo "FAIL: config.toml after two installs: $(cat "$cfg")" >&2
+    failures=$((failures + 1))
+  fi
+  if [ "$(cat "$root/etc/swarm/box.env")" = "FLEETD_PORT=7071
+DISABLE_UPDATES=1" ]; then
+    echo "ok: install sets DISABLE_UPDATES=1 once in box.env"
+  else
+    echo "FAIL: box.env: $(cat "$root/etc/swarm/box.env")" >&2
+    failures=$((failures + 1))
+  fi
+  if grep -q 'systemd-run .*User=fleet-job.*ProtectHome=yes.* /usr/local/bin/claude-real --version' "$calls"; then
+    echo "ok: install checks claude-real as fleet-job under the sandbox"
+  else
+    echo "FAIL: no sandbox check call: $(cat "$calls")" >&2
+    failures=$((failures + 1))
+  fi
+else
+  echo "FAIL: install with an existing config did not complete: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+root="$scratch/fresh-config"
+calls="$scratch/fresh-config.calls"
+: >"$calls"
+if run_install "$root" "$calls" && grep -qx 'claude_bin = "/usr/local/bin/claude-real"' "$root/etc/fleetd/config.toml" && grep -qx 'agent_launcher = "systemd"' "$root/etc/fleetd/config.toml" && [ "$(cat "$root/etc/swarm/box.env")" = DISABLE_UPDATES=1 ]; then
+  echo "ok: a fresh config carries claude_bin and a fresh box.env DISABLE_UPDATES=1"
+else
+  echo "FAIL: fresh config: $(cat "$root/etc/fleetd/config.toml" "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+passthrough_case() {
+  name=$1
+  input=$2
+  want=$3
+  root="$scratch/passthrough-$name"
+  mkdir -p "$root/etc/fleetd"
+  if [ -n "$input" ]; then
+    printf '%s\n' "$input" >"$root/etc/fleetd/config.toml"
+  fi
+  : >"$scratch/passthrough-$name.calls"
+  if run_install "$root" "$scratch/passthrough-$name.calls" && run_install "$root" "$scratch/passthrough-$name.calls" \
+    && [ "$(cat "$root/etc/fleetd/config.toml")" = "$want" ]; then
+    echo "ok: agent_env_passthrough carries DISABLE_UPDATES once ($name)"
+  else
+    echo "FAIL: agent_env_passthrough ($name): $(cat "$root/etc/fleetd/config.toml" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+passthrough_case no-key 'agent_launcher = "systemd"' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+passthrough_case other-names 'agent_env_passthrough = ["ANTHROPIC_BASE_URL", "FOO"]' 'claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["ANTHROPIC_BASE_URL", "FOO", "DISABLE_UPDATES"]'
+
+passthrough_case already-present 'agent_env_passthrough = ["FOO", "DISABLE_UPDATES"]' 'claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["FOO", "DISABLE_UPDATES"]'
+
+passthrough_case table-header 'agent_launcher = "systemd"
+[mise]
+agent_env_passthrough = ["kept"]' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+[mise]
+agent_env_passthrough = ["kept"]'
+
+update_host_case() {
+  name=$1
+  input=$2
+  want=$3
+  shift 3
+  root="$scratch/update-host-$name"
+  mkdir -p "$root/etc/fleetd"
+  if [ -n "$input" ]; then
+    printf '%s\n' "$input" >"$root/etc/fleetd/config.toml"
+  fi
+  : >"$scratch/update-host-$name.calls"
+  if run_install "$root" "$scratch/update-host-$name.calls" "$@" && run_install "$root" "$scratch/update-host-$name.calls" "$@" \
+    && [ "$(cat "$root/etc/fleetd/config.toml")" = "$want" ]; then
+    echo "ok: update_hosts after two runs ($name)"
+  else
+    echo "FAIL: update_hosts ($name): $(cat "$root/etc/fleetd/config.toml" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+update_host_case absent 'agent_launcher = "systemd"' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+update_host_case absent-keeps-existing 'update_hosts = ["old.example"]' 'update_hosts = ["old.example"]
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+update_host_case ignored-fresh '' 'agent_launcher = "systemd"
+job_group = "fleet-work"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]' --update-host forge.example
+
+update_host_case ignored-above-table 'agent_launcher = "systemd"
+[mise]
+update_hosts = ["kept"]' 'agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]
+[mise]
+update_hosts = ["kept"]' --update-host forge.example
+
+update_host_case ignored-keeps-existing 'update_hosts = ["old.example", "github.com"]
+agent_launcher = "systemd"' 'update_hosts = ["old.example", "github.com"]
+agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]' --update-host forge.example
+
+for any_host in Forge.example forge.example. forge.example:443 user@forge.example 192.0.2.1 'forge example' forge..example -forge.example; do
+  root="$scratch/update-host-any"
+  mkdir -p "$root/etc/fleetd"
+  printf 'agent_launcher = "systemd"\n' >"$root/etc/fleetd/config.toml"
+  if run_install "$root" "$scratch/update-host-any.calls" --update-host "$any_host" \
+    && ! grep -q 'update_hosts' "$root/etc/fleetd/config.toml"; then
+    echo "ok: --update-host $any_host is accepted and ignored"
+  else
+    echo "FAIL: --update-host $any_host gave the wrong outcome: $(cat "$root/etc/fleetd/config.toml" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+root="$scratch/update-hosts-multiline"
+mkdir -p "$root/etc/fleetd"
+printf 'update_hosts = [\n  "old.example",\n]\n' >"$root/etc/fleetd/config.toml"
+if run_install "$root" "$scratch/update-hosts-multiline.calls" --update-host forge.example \
+  && [ "$(cat "$root/etc/fleetd/config.toml")" = 'update_hosts = [
+  "old.example",
+]
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]' ]; then
+  echo "ok: a multi-line update_hosts is kept as written"
+else
+  echo "FAIL: multi-line update_hosts gave the wrong outcome: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+root="$scratch/passthrough-multiline"
+mkdir -p "$root/etc/fleetd"
+printf 'agent_env_passthrough = [\n  "FOO",\n]\n' >"$root/etc/fleetd/config.toml"
+if run_install "$root" "$scratch/passthrough-multiline.calls"; then
+  echo "FAIL: install accepted a multi-line agent_env_passthrough" >&2
+  failures=$((failures + 1))
+elif grep -q 'agent_env_passthrough in config.toml must be a one-line list' "$root.log" && grep -q '"FOO",' "$root/etc/fleetd/config.toml"; then
+  echo "ok: a multi-line agent_env_passthrough is refused and the config left alone"
+else
+  echo "FAIL: multi-line agent_env_passthrough gave the wrong outcome: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+passthrough_case fresh '' 'agent_launcher = "systemd"
+job_group = "fleet-work"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["DISABLE_UPDATES"]'
+
+run_claude_only() {
+  FIXTURE="$fixture" CALLS="$2" PATH="$stubs:$PATH" sh "$here/install.sh" --claude-only --claude-version 2.1.289 --root "$1" >"$1.log" 2>&1
+}
+
+root="$scratch/claude-only"
+calls="$scratch/claude-only.calls"
+: >"$calls"
+mkdir -p "$root/etc/fleetd"
+printf 'agent_launcher = "systemd"\nagent_env_passthrough = ["FOO"]\n[mise]\nx = 1\n' >"$root/etc/fleetd/config.toml"
+if run_claude_only "$root" "$calls" && run_claude_only "$root" "$calls"; then
+  want='agent_launcher = "systemd"
+claude_bin = "/usr/local/bin/claude-real"
+agent_env_passthrough = ["FOO", "DISABLE_UPDATES"]
+[mise]
+x = 1'
+  if [ "$(cat "$root/etc/fleetd/config.toml")" = "$want" ] \
+    && [ "$(readlink "$root/usr/local/bin/claude-real")" = /opt/claude/2.1.289/claude ] \
+    && [ "$(cat "$root/etc/swarm/box.env")" = DISABLE_UPDATES=1 ] \
+    && [ ! -e "$root/usr/local/bin/fleetd" ] \
+    && grep -q 'systemd-run .*User=fleet-job.*ProtectHome=yes.* /usr/local/bin/claude-real --version' "$calls"; then
+    echo "ok: --claude-only installs claude, merges config, runs the sandbox check and skips fleetd"
+  else
+    echo "FAIL: --claude-only outcome: $(cat "$root/etc/fleetd/config.toml" "$calls" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+else
+  echo "FAIL: --claude-only did not complete: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+root="$scratch/claude-only-refused"
+: >"$scratch/claude-only-refused.calls"
+if SANDBOX_EXIT=1 run_claude_only "$root" "$scratch/claude-only-refused.calls"; then
+  echo "FAIL: --claude-only passed although the sandbox check failed" >&2
+  failures=$((failures + 1))
+elif grep -q 'fleet-job cannot run /usr/local/bin/claude-real' "$root.log"; then
+  echo "ok: --claude-only exits non-zero when the sandbox check fails"
+else
+  echo "FAIL: --claude-only sandbox failure gave the wrong error: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+if FIXTURE="$fixture" CALLS="$scratch/claude-only-tag.calls" PATH="$stubs:$PATH" sh "$here/install.sh" --claude-only --tag v1.2.3 --claude-version 2.1.289 --root "$scratch/claude-only-tag" >"$scratch/claude-only-tag.log" 2>&1; then
+  echo "FAIL: --claude-only accepted --tag" >&2
+  failures=$((failures + 1))
+elif grep -q 'usage:' "$scratch/claude-only-tag.log"; then
+  echo "ok: --claude-only refuses release arguments"
+else
+  echo "FAIL: --claude-only with --tag gave the wrong error: $(cat "$scratch/claude-only-tag.log")" >&2
+  failures=$((failures + 1))
+fi
+
+root="$scratch/sandbox-refused"
+: >"$scratch/sandbox.calls"
+if SANDBOX_EXIT=1 run_install "$root" "$scratch/sandbox.calls"; then
+  echo "FAIL: install passed although the sandbox check failed" >&2
+  failures=$((failures + 1))
+elif grep -q 'fleet-job cannot run /usr/local/bin/claude-real' "$root.log"; then
+  echo "ok: install exits non-zero when the sandbox check fails"
+else
+  echo "FAIL: sandbox failure gave the wrong error: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+root="$scratch/bad-sum"
+: >"$scratch/bad-sum.calls"
+if CLAUDE_SUM=1111111111111111111111111111111111111111111111111111111111111111 run_install "$root" "$scratch/bad-sum.calls"; then
+  echo "FAIL: install accepted a claude binary with the wrong checksum" >&2
+  failures=$((failures + 1))
+elif grep -q 'claude checksum mismatch' "$root.log" && [ ! -e "$root/opt/claude" ]; then
+  echo "ok: a claude checksum mismatch stops the install before /opt/claude"
+else
+  echo "FAIL: bad checksum gave the wrong outcome: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+if FIXTURE="$fixture" CALLS="$scratch/noversion.calls" PATH="$stubs:$PATH" sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --root "$scratch/noversion" >"$scratch/noversion.log" 2>&1; then
+  echo "FAIL: install ran without --claude-version" >&2
+  failures=$((failures + 1))
+elif grep -q 'usage:' "$scratch/noversion.log"; then
+  echo "ok: missing --claude-version is refused"
+else
+  echo "FAIL: missing --claude-version gave the wrong error: $(cat "$scratch/noversion.log")" >&2
+  failures=$((failures + 1))
+fi
+
+if sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --tag v1.2.3 --claude-version 2.1.289 --root relative >/dev/null 2>&1; then
   echo "FAIL: relative --root was accepted" >&2
   failures=$((failures + 1))
 else

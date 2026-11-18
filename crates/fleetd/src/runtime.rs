@@ -356,6 +356,9 @@ pub async fn run_with_env(
 ) -> Result<(), Error> {
     let identity = read_identity(config.box_name.as_deref());
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     let redactor = load_redactor(&config)?;
     let store = Store::open(
         &config.db_path,
@@ -366,32 +369,28 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let mut updater_task = None;
     let heartbeat = match Heartbeat::from_env(env) {
-        Ok(target) => target.map(|target| {
-            let target = match update.health.clone() {
-                Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
-                None => target,
-            };
-            match start_production(
-                &config.update_trust_root,
-                config.update_trust_source,
-                Path::new(DEFAULT_BIN_ROOT),
-                config.update_hosts.clone(),
-                &update,
-            ) {
-                Some((sink, task)) => {
-                    updater_task = Some(task);
-                    target.with_on_reply(move |reply| sink.offer(reply))
-                }
-                None => target,
-            }
+        Ok(target) => target.map(|target| match update.health.clone() {
+            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
+            None => target,
         }),
         Err(err) => {
             tracing::warn!(%err, "heartbeat disabled");
             None
         }
     };
+    let (heartbeat, updater_task) = start_updater(
+        heartbeat,
+        || {
+            start_production(
+                &config.update_trust_root,
+                config.update_trust_source,
+                Path::new(DEFAULT_BIN_ROOT),
+                &update,
+            )
+        },
+        |target, sink| target.with_on_reply(move |reply| sink.offer(reply)),
+    );
     let hub = HookHub::new();
     let jobs = match jobs::build(
         &config,
@@ -611,6 +610,24 @@ async fn run_with_hub(
     result
 }
 
+/// Starts the self-updater and wires its offer sink onto `heartbeat` with `wire`, returning the
+/// heartbeat and the updater task. Self-update is gated on the heartbeat alone: the offer only
+/// arrives in a heartbeat reply, so with no heartbeat `start` is never called. No configured
+/// release host takes part (ADR-0085).
+fn start_updater<H, S, T>(
+    heartbeat: Option<H>,
+    start: impl FnOnce() -> Option<(S, T)>,
+    wire: impl FnOnce(H, S) -> H,
+) -> (Option<H>, Option<T>) {
+    let Some(target) = heartbeat else {
+        return (None, None);
+    };
+    match start() {
+        Some((sink, task)) => (Some(wire(target, sink)), Some(task)),
+        None => (Some(target), None),
+    }
+}
+
 /// Under the systemd launcher, stops leftover `fleet-env@*` units and shreds the setup
 /// directories of Jobs that cannot still be running: at startup none is.
 async fn sweep_setup_dirs(config: &Config, setup_root: &Path) {
@@ -634,6 +651,40 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn self_update_starts_with_no_update_hosts() {
+        let config = Config::resolve(None, &|_| None).unwrap();
+        assert_eq!(config.warnings, Vec::<&str>::new());
+        let calls = AtomicUsize::new(0);
+        let got = start_updater(
+            Some(1_u8),
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((10_u8, "task"))
+            },
+            |beat, sink| beat + sink,
+        );
+        assert_eq!(got, (Some(11), Some("task")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let off = start_updater(Some(1_u8), || None::<(u8, &str)>, |beat, sink| beat + sink);
+        assert_eq!(off, (Some(1), None));
+    }
+
+    #[test]
+    fn self_update_off_without_heartbeat() {
+        let calls = AtomicUsize::new(0);
+        let got = start_updater(
+            None::<u8>,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((10_u8, "task"))
+            },
+            |beat, sink| beat + sink,
+        );
+        assert_eq!(got, (None, None));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 
     fn app() -> Router {
         Router::new().route("/healthz", get(|| async { "ok" }))

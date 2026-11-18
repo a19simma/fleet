@@ -56,7 +56,7 @@ const KIMI_KEY: &str = "sk-kimi-probe-key-value-0123456789abcdef";
 const CODEX_HOST: &str = "api.openai.com";
 const KIMI_HOST: &str = "api.kimi.ai";
 const TARGET_IP: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
-const CONFIG: &str = "agent_launcher = \"systemd\"\nfetch_connect_timeout_secs = 5\negress_allow = [\"api.openai.com\", \"api.kimi.ai\"]\n";
+const CONFIG: &str = "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\nfetch_connect_timeout_secs = 5\negress_allow = [\"api.openai.com\", \"api.kimi.ai\"]\n";
 
 const PROXY_STEP: &str = r#"
 probe_proxy() {

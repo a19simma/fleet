@@ -616,6 +616,34 @@ mod https {
     }
 
     async fn serve_status(status: &'static str, body: Vec<u8>) -> Server {
+        serve_with(move |_| status, body).await
+    }
+
+    fn admits_jwk_set(request: &str) -> bool {
+        let accept = request
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("accept"))
+            .map_or("", |(_, value)| value.trim());
+        let accept = if accept.is_empty() { "*/*" } else { accept };
+        accept
+            .split(',')
+            .map(|range| range.split(';').next().unwrap_or("").trim())
+            .any(|range| range == "*/*" || range == "application/jwk-set+json")
+    }
+
+    fn api_server_status(request: &str) -> &'static str {
+        if admits_jwk_set(request) {
+            "200 OK"
+        } else {
+            "406 Not Acceptable"
+        }
+    }
+
+    async fn serve_with(
+        status: impl Fn(&str) -> &'static str + Send + Sync + Clone + 'static,
+        body: Vec<u8>,
+    ) -> Server {
         let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
         let der = key.cert.der().clone();
         let signing =
@@ -634,16 +662,21 @@ mod https {
         let log = Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let (acceptor, body, log) = (acceptor.clone(), body.clone(), Arc::clone(&log));
+                let (acceptor, body, log, status) = (
+                    acceptor.clone(),
+                    body.clone(),
+                    Arc::clone(&log),
+                    status.clone(),
+                );
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
                     };
                     let mut buf = vec![0_u8; 8192];
                     let n = tls.read(&mut buf).await.unwrap_or(0);
-                    log.lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let status = status(&request);
+                    log.lock().unwrap().push(request);
                     let mut reply = format!(
                         "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         body.len()
@@ -722,6 +755,7 @@ mod https {
         assert_eq!(seen.len(), 2);
         assert!(seen[0].starts_with("GET /openid/v1/jwks HTTP/1.1\r\n"));
         assert!(seen[0].contains("authorization: Bearer first\r\n"));
+        assert!(seen[0].contains("accept: application/jwk-set+json, application/json\r\n"));
         assert!(seen[1].contains("authorization: Bearer second\r\n"));
 
         let other = serve(padded(100)).await;
@@ -743,6 +777,45 @@ mod https {
             dir.0.join("missing"),
         );
         assert_eq!(no_token.fetch().await, Err(KeySourceError::Credential));
+    }
+
+    #[test]
+    fn api_server_fake_negotiates_like_the_api_server() {
+        for accept in [
+            "application/jwk-set+json",
+            "*/*",
+            "",
+            "application/jwk-set+json; q=0.9",
+            "text/plain, application/jwk-set+json",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nAccept: {accept}\r\n\r\n");
+            assert_eq!(api_server_status(&request), "200 OK", "{accept}");
+        }
+        assert_eq!(api_server_status("GET / HTTP/1.1\r\n\r\n"), "200 OK");
+        for accept in [
+            "application/json",
+            "application/*",
+            "text/plain",
+            "application/jwk+json",
+            "Application/JWK-Set+JSON",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nAccept: {accept}\r\n\r\n");
+            assert_eq!(
+                api_server_status(&request),
+                "406 Not Acceptable",
+                "{accept}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn https_jwks_accept_satisfies_the_api_server() {
+        let dir = Scratch::new();
+        let server = serve_with(api_server_status, padded(100)).await;
+        assert_eq!(
+            source(&server, &dir, "t").fetch().await.map(|b| b.len()),
+            Ok(100)
+        );
     }
 
     #[tokio::test]

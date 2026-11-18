@@ -17,8 +17,13 @@ spec:
           protocol: TCP
     - from:
         - podSelector:
-            matchLabels:
-              app: fleet-ui
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - fleet-ui
+                  - fleet-poc
+                  - fleet-poc-kit
       ports:
         - port: 7071
           protocol: TCP

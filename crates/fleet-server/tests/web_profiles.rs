@@ -488,7 +488,7 @@ async fn the_owner_turns_the_platform_layer_off_and_on(pool: PgPool) {
     let reply = h.post(&alice, &path, &off).await;
     assert_eq!(
         (reply.status, reply.location()),
-        (303, format!("/profiles/{id}"))
+        (303, format!("/profiles/{id}?saved=platform"))
     );
     let (version, json) = h.latest(id).await;
     assert_eq!(version, 2);
@@ -612,7 +612,12 @@ async fn a_cli_push_between_page_load_and_toggle_gets_409_and_keeps_the_push(poo
         .post(&alice, &format!("/profiles/{id}/platform"), &body)
         .await;
     assert_eq!(reply.status, 409);
-    assert_eq!(reply.body, profiles::ERR_PROFILE_STALE_VERSION);
+    assert!(reply.body.starts_with("<!DOCTYPE html>"), "{}", reply.body);
+    assert!(reply.body.contains("<html lang=\"en\""));
+    assert!(reply.body.contains("<title>"));
+    assert_eq!(reply.body.matches("<h1").count(), 1);
+    assert!(reply.body.contains(profiles::ERR_PROFILE_STALE_VERSION));
+    assert!(reply.body.contains("href=\"/\""));
     let (version, json) = h.latest(id).await;
     assert_eq!(version, 2);
     assert_eq!(json["model"], "m2", "{json}");
@@ -646,6 +651,68 @@ async fn a_missing_or_hostile_version_field_is_refused_without_echo(pool: PgPool
         let (version, json) = h.latest(id).await;
         assert_eq!(version, 1, "{value}");
         assert!(json.get("platform_layer").is_none(), "{value}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_platform_toggle_shows_a_status_line_after_the_redirect(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", "{}", false).await;
+    let page = h
+        .get(&alice, &format!("/profiles/{id}?saved=platform"))
+        .await;
+    assert_eq!(page.status, 200);
+    let at = page.body.find("id=\"profile-saved\"").unwrap();
+    let start = page.body[..at].rfind('<').unwrap();
+    let status = &page.body[start..start + page.body[start..].find("</p>").unwrap()];
+    assert!(status.contains("role=\"status\""), "{status}");
+    assert!(
+        status.contains("Saved the Platform layer setting."),
+        "{status}"
+    );
+    for query in ["", "?saved=echo-me-not"] {
+        let plain = h.get(&alice, &format!("/profiles/{id}{query}")).await;
+        assert_eq!(plain.status, 200, "{query}");
+        assert!(!plain.body.contains("role=\"status\""), "{query}");
+        assert!(!plain.body.contains("echo-me-not"), "{query}");
+    }
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_visibility_value_aligns_with_the_other_details(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let id = h.profile(&alice, "mine", "{}", true).await;
+    let page = h.get(&alice, &format!("/profiles/{id}")).await;
+    let at = page.body.find(">Visibility</dt>").unwrap();
+    let rest = &page.body[at..];
+    let dd = &rest[rest.find("<dd").unwrap()..rest.find("</dd>").unwrap()];
+    assert!(!dd.contains("<span"), "{dd}");
+    assert!(dd.contains("shared"), "{dd}");
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_profile_text_and_subagent_bodies_wrap_long_unbroken_lines(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let json = serde_json::json!({
+        "subagents": [{ "name": "reviewer", "body": "body" }]
+    })
+    .to_string();
+    let id = h.profile(&alice, "wraps", &json, true).await;
+    let page = h.get(&alice, &format!("/profiles/{id}")).await;
+    let pres: Vec<&str> = page
+        .body
+        .match_indices("<pre")
+        .map(|(at, _)| &page.body[at..at + page.body[at..].find('>').unwrap_or(0)])
+        .collect();
+    assert_eq!(pres.len(), 2, "{pres:?}");
+    for pre in pres {
+        assert!(pre.contains("wrap-anywhere"), "{pre}");
     }
     h.finish().await;
 }
