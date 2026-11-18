@@ -25,11 +25,15 @@ use super::app_mint::{
 };
 use super::app_policy::AppPolicy;
 use super::capability::ERR_CAPABILITY_NOT_GRANTED;
+use super::clock::{Clock, SystemClock};
 use super::github::MAX_EXPIRY_MS;
 use super::seal::{Aad, SealError, Sealer};
 
 #[path = "app_lane.rs"]
 mod app_lane;
+mod limits;
+
+pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
 
 pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};
@@ -1057,6 +1061,8 @@ pub struct CredentialStore {
     app: Option<Arc<AppLane>>,
     policy: MintPolicy,
     file_repos: bool,
+    clock: Arc<dyn Clock>,
+    streak_cap: u32,
 }
 
 impl fmt::Debug for CredentialStore {
@@ -1204,7 +1210,24 @@ impl CredentialStore {
             app: None,
             policy: MintPolicy::default(),
             file_repos: false,
+            clock: Arc::new(SystemClock),
+            streak_cap: STREAK_SCAN_CAP,
         }
+    }
+
+    /// Reads `now` for manual limit writes from `clock` instead of [`SystemClock`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Reads back at most `cap` earlier events per cooldown hit count instead of
+    /// [`STREAK_SCAN_CAP`]. A seam for tests that saturate the count with few rows.
+    #[must_use]
+    pub const fn with_streak_cap(mut self, cap: u32) -> Self {
+        self.streak_cap = cap;
+        self
     }
 
     /// Caps each pool at `cap` live Credentials instead of [`MAX_POOL_SIZE`]. A seam for tests
@@ -1349,7 +1372,9 @@ impl CredentialStore {
     /// UPDATE`, then refuses a new member once the pool holds the cap of live members
     /// ([`MAX_POOL_SIZE`] unless [`CredentialStore::with_pool_cap`] shrank it). A forge kind
     /// takes only the `default` label, so it keeps one Credential per host. The per-User cap
-    /// counts every live Credential except the row being replaced.
+    /// counts every live Credential except the row being replaced. A replace of an agent
+    /// Credential clears its `disabled` windows with `source = manual`, as
+    /// [`CredentialStore::enable`] does.
     ///
     /// # Errors
     ///
@@ -1423,6 +1448,9 @@ impl CredentialStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::Tombstoned)?;
+        if kind.is_agent() {
+            limits::clear_disabled(&mut tx, id, self.clock.now_ms()).await?;
+        }
         let aad = Aad::new(&user_id.to_string(), &id.to_string(), kind);
         let sealed = self.sealer.seal(&aad, value.expose())?;
         sqlx::query(STORE_SEALED)
