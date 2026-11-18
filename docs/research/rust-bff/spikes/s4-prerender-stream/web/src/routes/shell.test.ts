@@ -88,6 +88,12 @@ describe('shell routes', () => {
 		}
 	});
 
+	test('account_page_loads_only_after_the_session_check', () => {
+		const src = read('(app)/account/+page.svelte');
+		expect(src).not.toContain('onMount');
+		expect(src).toMatch(/\$effect\(\(\) => \{\s*if \(!ready\) return;\s*const abort = new AbortController\(\);\s*void ctl\.load\(abort\.signal\);/u);
+	});
+
 	test('account_page_never_persists_or_logs_or_injects', () => {
 		const src = read('(app)/account/+page.svelte');
 		for (const bad of ['{@html', 'localStorage', 'sessionStorage', 'console.', 'history.', 'goto(', 'searchParams']) {

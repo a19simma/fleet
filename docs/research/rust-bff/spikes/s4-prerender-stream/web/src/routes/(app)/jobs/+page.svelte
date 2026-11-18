@@ -99,12 +99,12 @@ The prerendered shell holds the default filter bar, never rows.
 			<tr>
 				<td><StatusBadge status={j.status} /></td>
 				<td><a class="inline-flex min-h-6 items-center font-mono text-meta" href="/jobs/{encodeURIComponent(j.id)}">{j.id}</a></td>
-				<td>{j.repo}</td>
-				<td class="font-mono text-meta">
+				<td><span class="block max-w-48 truncate" title={j.repo}>{j.repo}</span></td>
+				<td class="font-mono text-meta whitespace-nowrap">
 					{#if j.box !== ''}{j.box}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/if}
 				</td>
-				<td><Time ms={j.createdMs} nowMs={d.nowMs} /></td>
-				<td class="text-right tabular-nums">
+				<td class="whitespace-nowrap"><Time ms={j.createdMs} nowMs={d.nowMs} /></td>
+				<td class="text-right tabular-nums whitespace-nowrap">
 					{#if j.durationS !== null}{duration(j.durationS)}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/if}
 				</td>
 			</tr>

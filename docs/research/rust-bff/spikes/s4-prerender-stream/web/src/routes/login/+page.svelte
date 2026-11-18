@@ -25,6 +25,6 @@ to `/jobs` before this page loads; a native POST without JavaScript is 400.
 			<Field id="username" name="username" label="Username" autocomplete="username webauthn" required />
 			<Button variant="primary">Sign in with a passkey</Button>
 		</form>
-		<p id="status" role="status" aria-live="polite" class="mt-3 min-h-5 text-small"></p>
+		<p id="status" role="status" aria-live="polite" class="mt-3 min-h-5 text-small empty:mt-0 empty:min-h-0"></p>
 	</div>
 </main>
