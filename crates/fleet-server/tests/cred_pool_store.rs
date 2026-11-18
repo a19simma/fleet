@@ -10,6 +10,7 @@ use std::time::Duration;
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
 use fleet_core::pool::{CredentialLabel, MAX_POOL_SIZE};
 use fleet_proto::v1::PutCredentialRequest;
+use fleet_server::cred::api::{DEFAULT_PRIORITY, ERR_PRIORITY_UNSUPPORTED};
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
 use fleet_server::cred::store::{
     CredentialStore, CredentialSummary, ERR_FORGE_LABEL, ERR_POOL_FULL, StoreError,
@@ -542,6 +543,53 @@ async fn put_credential_refuses_a_bad_label_without_echoing_it(pool: PgPool) {
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(!err.message().contains("evil"));
     assert_eq!(live(&pool, alice, "anthropic_api_key").await, 0);
+}
+
+#[sqlx::test]
+async fn put_credential_refuses_a_non_default_priority_without_writing(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    for priority in [0, 99, 101, u32::MAX] {
+        let err = service
+            .put(
+                alice,
+                PutCredentialRequest {
+                    priority: Some(priority),
+                    ..request("anthropic_api_key", ANT, Some("work"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), ERR_PRIORITY_UNSUPPORTED);
+        assert_eq!(live(&pool, alice, "anthropic_api_key").await, 0);
+    }
+}
+
+#[sqlx::test]
+async fn put_credential_accepts_no_priority_and_the_default(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    service
+        .put(alice, request("anthropic_api_key", &ant(1), Some("a")))
+        .await
+        .unwrap();
+    service
+        .put(
+            alice,
+            PutCredentialRequest {
+                priority: Some(DEFAULT_PRIORITY),
+                ..request("anthropic_api_key", &ant(2), Some("b"))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live(&pool, alice, "anthropic_api_key").await, 2);
+}
+
+#[test]
+fn the_default_priority_matches_the_column_default() {
+    assert_eq!(DEFAULT_PRIORITY, 100);
 }
 
 #[sqlx::test]

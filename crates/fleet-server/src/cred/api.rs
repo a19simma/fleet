@@ -26,6 +26,14 @@ use super::store::{
 /// carries the label.
 pub const ERR_INVALID_LABEL: &str = "invalid credential label";
 
+/// The only Credential priority the store persists; the `credentials.priority` column
+/// default in migration 0057.
+pub const DEFAULT_PRIORITY: u32 = 100;
+
+/// `INVALID_ARGUMENT` message for a priority other than [`DEFAULT_PRIORITY`]. It never
+/// carries the priority.
+pub const ERR_PRIORITY_UNSUPPORTED: &str = "credential priority is not supported yet";
+
 /// The credential RPC logic over a sealed store and a GitHub seam.
 #[derive(Clone)]
 pub struct CredentialService {
@@ -154,7 +162,8 @@ impl CredentialService {
     /// Credential and a new one adds a pool member. `INVALID_ARGUMENT` with
     /// [`ERR_INVALID_LABEL`] for a label outside the `CredentialLabel` grammar or with the
     /// store's forge-label message for a forge kind with another label, `RESOURCE_EXHAUSTED`
-    /// for a new member of a full pool.
+    /// for a new member of a full pool. `INVALID_ARGUMENT` with [`ERR_PRIORITY_UNSUPPORTED`]
+    /// for a priority other than [`DEFAULT_PRIORITY`], since only the default is stored.
     ///
     /// `UNAVAILABLE` when GitHub or storage cannot answer. Nothing is stored on any error.
     pub async fn put(
@@ -181,6 +190,12 @@ impl CredentialService {
             .map(CredentialLabel::new)
             .transpose()
             .map_err(|_| Status::invalid_argument(ERR_INVALID_LABEL))?;
+        if request
+            .priority
+            .is_some_and(|priority| priority != DEFAULT_PRIORITY)
+        {
+            return Err(Status::invalid_argument(ERR_PRIORITY_UNSUPPORTED));
+        }
         let stored_label = label
             .as_ref()
             .map_or(DEFAULT_LABEL, CredentialLabel::as_str);
