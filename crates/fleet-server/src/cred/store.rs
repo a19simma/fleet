@@ -14,6 +14,7 @@ use fleet_core::credential::{
     fingerprint, validate,
 };
 use fleet_core::host::{HostError, HostKind, HostName};
+use fleet_core::pool::{CredentialLabel, MAX_POOL_SIZE};
 use fleet_proto::MAX_CREDENTIALS_PER_USER;
 use sqlx::{PgPool, Row};
 
@@ -34,16 +35,29 @@ pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};
 
 const UPSERT: &str = "\
-INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host) \
-VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7) \
+INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host, label) \
+VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7, $8) \
 ON CONFLICT (user_id, kind, host, label) DO UPDATE SET shape = EXCLUDED.shape, \
 fingerprint = EXCLUDED.fingerprint, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at \
-WHERE credentials.tombstoned_at IS NULL RETURNING id";
+WHERE credentials.tombstoned_at IS NULL RETURNING id, priority";
 
 const LOCK_USER: &str = "SELECT pg_advisory_xact_lock($1)";
 
 const COUNT_OTHERS: &str = "\
-SELECT count(*) FROM credentials WHERE user_id = $1 AND NOT (kind = $2 AND host = $3) AND tombstoned_at IS NULL";
+SELECT count(*) FROM credentials WHERE user_id = $1 AND NOT (kind = $2 AND host = $3 AND label = $4) \
+AND tombstoned_at IS NULL";
+
+const ENSURE_POOL: &str =
+    "INSERT INTO credential_pools (user_id, kind) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+
+const LOCK_POOL: &str =
+    "SELECT user_id FROM credential_pools WHERE user_id = $1 AND kind = $2 FOR UPDATE";
+
+const COUNT_POOL_OTHERS: &str = "\
+SELECT count(*) FROM credentials WHERE user_id = $1 AND kind = $2 AND label <> $3 AND tombstoned_at IS NULL";
+
+const KIND_OF_LIVE: &str =
+    "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND tombstoned_at IS NULL";
 
 const HOST_KIND_FOR_SHARE: &str = "SELECT kind FROM git_hosts WHERE host = $1 FOR SHARE";
 
@@ -54,18 +68,18 @@ INSERT INTO credential_audit (user_id, host, kind, action, outcome) VALUES ($1, 
 
 const SELECT_FOR_HOST: &str = "\
 SELECT id, shape, fingerprint, login, (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms, \
-ciphertext, key_id FROM credentials \
-WHERE user_id = $1 AND kind = $2 AND host = $3 AND tombstoned_at IS NULL FOR SHARE";
+ciphertext, key_id, label, priority FROM credentials \
+WHERE user_id = $1 AND kind = $2 AND host = $3 AND label = 'default' AND tombstoned_at IS NULL FOR SHARE";
 
 const STORE_SEALED: &str = "UPDATE credentials SET ciphertext = $1, key_id = $2 WHERE id = $3";
 
 const LIST: &str = "\
-SELECT id, kind, shape, fingerprint, login, host, \
+SELECT id, kind, shape, fingerprint, login, host, label, priority, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
 FROM credentials WHERE user_id = $1 AND tombstoned_at IS NULL ORDER BY id";
 
 const LIST_FOR_HOST: &str = "\
-SELECT id, kind, shape, fingerprint, login, host, \
+SELECT id, kind, shape, fingerprint, login, host, label, priority, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
 FROM credentials WHERE user_id = $1 AND host = $2 AND tombstoned_at IS NULL ORDER BY id";
 
@@ -105,7 +119,8 @@ AND verified_at <= to_timestamp(0))";
 
 const SELECT_HOST_PAT: &str = "\
 SELECT id, (expires_at IS NOT NULL AND expires_at <= now()) AS expired \
-FROM credentials WHERE user_id = $1 AND kind = 'forgejo_pat' AND host = $2 AND tombstoned_at IS NULL FOR UPDATE";
+FROM credentials WHERE user_id = $1 AND kind = 'forgejo_pat' AND host = $2 AND label = 'default' \
+AND tombstoned_at IS NULL FOR UPDATE";
 
 const LATEST_JOB: &str = "\
 SELECT job_id, repo FROM jobs WHERE user_id = $1 ORDER BY created_at DESC, job_id DESC LIMIT 1";
@@ -853,6 +868,10 @@ pub struct CredentialSummary {
     pub expires_at_ms: Option<i64>,
     /// The normalised host the credential is stored for.
     pub host: String,
+    /// The User-chosen label; `default` for a forge kind and for a put that named none.
+    pub label: String,
+    /// Selection order within the pool, lower first (ADR-0086).
+    pub priority: i16,
 }
 
 /// Why a store operation failed. Messages are fixed text.
@@ -907,12 +926,32 @@ pub enum StoreError {
     HostUnknown,
     /// The credential kind does not belong to the kind of this host.
     HostKindMismatch,
+    /// The User's pool of this kind already holds the most live Credentials allowed
+    /// (ADR-0086, `MAX_POOL_SIZE`).
+    PoolFull,
+    /// A forge kind was given a label other than `default`. Forge kinds keep one Credential
+    /// per host (ADR-0086).
+    ForgeLabel,
     /// The database failed.
     Db(sqlx::Error),
 }
 
 /// `INVALID_ARGUMENT` message: the credential kind does not belong to the host.
 pub const ERR_HOST_KIND_MISMATCH: &str = "credential kind does not fit the host";
+
+/// `RESOURCE_EXHAUSTED` message: the pool of this kind holds `MAX_POOL_SIZE` live Credentials.
+pub const ERR_POOL_FULL: &str = "credential pool is full (8 per kind)";
+
+const _: () = assert!(
+    MAX_POOL_SIZE == 8,
+    "ERR_POOL_FULL names MAX_POOL_SIZE; change both together"
+);
+
+/// `INVALID_ARGUMENT` message: a forge kind takes only the `default` label.
+pub const ERR_FORGE_LABEL: &str = "forge credentials take only the default label";
+
+/// The label a Credential gets when the put names none, and the only label of a forge kind.
+pub const DEFAULT_LABEL: &str = "default";
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -937,6 +976,8 @@ impl fmt::Display for StoreError {
             Self::HostInvalid(e) => f.write_str(e.as_str()),
             Self::HostUnknown => f.write_str(fleet_proto::PRECONDITION_HOST_UNKNOWN),
             Self::HostKindMismatch => f.write_str(ERR_HOST_KIND_MISMATCH),
+            Self::PoolFull => f.write_str(ERR_POOL_FULL),
+            Self::ForgeLabel => f.write_str(ERR_FORGE_LABEL),
             Self::Seal(e) => e.fmt(f),
             Self::Db(_) => f.write_str("credential store database error"),
         }
@@ -951,9 +992,10 @@ impl StoreError {
             Self::Invalid(_)
             | Self::InvalidExpiry
             | Self::HostInvalid(_)
-            | Self::HostKindMismatch => tonic::Code::InvalidArgument,
+            | Self::HostKindMismatch
+            | Self::ForgeLabel => tonic::Code::InvalidArgument,
             Self::NotFound => tonic::Code::NotFound,
-            Self::TooMany => tonic::Code::ResourceExhausted,
+            Self::TooMany | Self::PoolFull => tonic::Code::ResourceExhausted,
             Self::LeaseDenied | Self::CapabilityDenied => tonic::Code::PermissionDenied,
             Self::NoGithub
             | Self::NoHostCredential
@@ -1010,6 +1052,7 @@ pub struct CredentialStore {
     pool: PgPool,
     sealer: Arc<dyn Sealer>,
     limit: usize,
+    pool_cap: usize,
     gate: fn(CredentialKind) -> Option<Capability>,
     app: Option<Arc<AppLane>>,
     policy: MintPolicy,
@@ -1073,6 +1116,24 @@ async fn require_host(
     }
 }
 
+async fn lock_pool(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+    kind: CredentialKind,
+) -> Result<(), StoreError> {
+    sqlx::query(ENSURE_POOL)
+        .bind(user_id)
+        .bind(kind.wire_name())
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(LOCK_POOL)
+        .bind(user_id)
+        .bind(kind.wire_name())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 fn summaries(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<CredentialSummary>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1086,6 +1147,8 @@ fn summaries(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<CredentialSummary>, S
             login: row.try_get("login")?,
             expires_at_ms: row.try_get("expires_ms")?,
             host: row.try_get("host")?,
+            label: row.try_get("label")?,
+            priority: row.try_get("priority")?,
         });
     }
     Ok(out)
@@ -1136,11 +1199,20 @@ impl CredentialStore {
             pool,
             sealer,
             limit,
+            pool_cap: MAX_POOL_SIZE,
             gate: required_capability,
             app: None,
             policy: MintPolicy::default(),
             file_repos: false,
         }
+    }
+
+    /// Caps each pool at `cap` live Credentials instead of [`MAX_POOL_SIZE`]. A seam for tests
+    /// that cross the cap with few rows.
+    #[must_use]
+    pub const fn with_pool_cap(mut self, cap: usize) -> Self {
+        self.pool_cap = cap;
+        self
     }
 
     /// Lets a Job whose repository is a local `file://` url or an absolute path release the
@@ -1230,7 +1302,8 @@ impl CredentialStore {
     /// Validates, seals and stores `value` for `host`, replacing the user's credential of the
     /// same kind and host (ADR-0068).
     ///
-    /// The row is keyed by `(user, kind, host)`. `host` goes through [`credential_host`], then
+    /// The row is keyed by `(user, kind, host, label)` with the label `default`; see
+    /// [`CredentialStore::put_labelled`] for the pool rules. `host` goes through [`credential_host`], then
     /// the row of `git_hosts` is read under `FOR SHARE` in the same transaction: the host must
     /// exist and its kind must be [`CredentialKind::host_kind`]. One `credential_audit` row
     /// with outcome `stored` is written in the same transaction.
@@ -1254,6 +1327,54 @@ impl CredentialStore {
         login: Option<String>,
         expires_at_ms: Option<i64>,
     ) -> Result<CredentialSummary, StoreError> {
+        self.put_labelled(
+            user_id,
+            host,
+            kind,
+            None,
+            shape,
+            value,
+            login,
+            expires_at_ms,
+        )
+        .await
+    }
+
+    /// Validates, seals and stores `value` under `label` in the User's pool of `kind`
+    /// (ADR-0086).
+    ///
+    /// `None` is the label `default`. The row is keyed by `(user, kind, host, label)`: an
+    /// existing label is replaced in place and keeps its id, a new label adds a member. An
+    /// agent kind first inserts its `credential_pools` row if missing and locks it `FOR
+    /// UPDATE`, then refuses a new member once the pool holds the cap of live members
+    /// ([`MAX_POOL_SIZE`] unless [`CredentialStore::with_pool_cap`] shrank it). A forge kind
+    /// takes only the `default` label, so it keeps one Credential per host. The per-User cap
+    /// counts every live Credential except the row being replaced.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`CredentialStore::put_for_host`], plus [`StoreError::ForgeLabel`] for
+    /// a forge kind with another label and [`StoreError::PoolFull`] for a new member of a
+    /// full pool. A refusal writes nothing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the credential, its host, its label and the owner are separate inputs of one write"
+    )]
+    pub async fn put_labelled(
+        &self,
+        user_id: i64,
+        host: &str,
+        kind: CredentialKind,
+        label: Option<&CredentialLabel>,
+        shape: CredentialShape,
+        value: Secret,
+        login: Option<String>,
+        expires_at_ms: Option<i64>,
+    ) -> Result<CredentialSummary, StoreError> {
+        let label = label.map_or(DEFAULT_LABEL, CredentialLabel::as_str);
+        if !kind.is_agent() && label != DEFAULT_LABEL {
+            return Err(StoreError::ForgeLabel);
+        }
         let host = credential_host(kind, host)?;
         let text = std::str::from_utf8(value.expose()).map_err(|_| CredentialError::Whitespace)?;
         validate(kind, shape, text)?;
@@ -1262,6 +1383,18 @@ impl CredentialStore {
         }
         let print = fingerprint(&value);
         let mut tx = self.pool.begin().await?;
+        if kind.is_agent() {
+            lock_pool(&mut tx, user_id, kind).await?;
+            let members: i64 = sqlx::query_scalar(COUNT_POOL_OTHERS)
+                .bind(user_id)
+                .bind(kind.wire_name())
+                .bind(label)
+                .fetch_one(&mut *tx)
+                .await?;
+            if usize::try_from(members).map_or(true, |n| n >= self.pool_cap) {
+                return Err(StoreError::PoolFull);
+            }
+        }
         self.require_capability(&mut tx, user_id, kind).await?;
         require_host(&mut tx, kind, &host).await?;
         sqlx::query(LOCK_USER)
@@ -1272,12 +1405,13 @@ impl CredentialStore {
             .bind(user_id)
             .bind(kind.wire_name())
             .bind(&host)
+            .bind(label)
             .fetch_one(&mut *tx)
             .await?;
         if usize::try_from(others).map_or(true, |n| n >= self.limit) {
             return Err(StoreError::TooMany);
         }
-        let id: i64 = sqlx::query_scalar(UPSERT)
+        let (id, priority): (i64, i16) = sqlx::query_as(UPSERT)
             .bind(user_id)
             .bind(kind.wire_name())
             .bind(shape.wire_name())
@@ -1285,6 +1419,7 @@ impl CredentialStore {
             .bind(&login)
             .bind(expires_at_ms)
             .bind(&host)
+            .bind(label)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::Tombstoned)?;
@@ -1313,6 +1448,8 @@ impl CredentialStore {
             login,
             expires_at_ms,
             host,
+            label: label.to_owned(),
+            priority,
         })
     }
 
@@ -1422,6 +1559,9 @@ impl CredentialStore {
     /// SEC-022). The history check runs under `FOR UPDATE` on the row, the lock every mint
     /// takes before it writes its first audit row. Any other credential is removed.
     ///
+    /// For an agent kind the `credential_pools` row of the User and kind is inserted if missing
+    /// and locked `FOR UPDATE` before the Credential row, as every pool add does (ADR-0086).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::HostInvalid`], [`StoreError::HostKindMismatch`] and
@@ -1436,6 +1576,18 @@ impl CredentialStore {
     ) -> Result<(), StoreError> {
         let parsed = parse_host(host)?;
         let mut tx = self.pool.begin().await?;
+        let live_kind: Option<String> = sqlx::query_scalar(KIND_OF_LIVE)
+            .bind(credential_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(agent) = live_kind
+            .as_deref()
+            .and_then(CredentialKind::from_wire_name)
+            .filter(|kind| kind.is_agent())
+        {
+            lock_pool(&mut tx, user_id, agent).await?;
+        }
         let row = sqlx::query(LOCK_FOR_DELETE)
             .bind(credential_id)
             .bind(user_id)
@@ -1478,7 +1630,8 @@ impl CredentialStore {
 
     /// Opens the user's credential of `kind` stored for exactly `host`. No use row is written.
     ///
-    /// The row is selected by `(user, kind, host)` and nothing else. A credential of the same
+    /// The row is selected by `(user, kind, host)` and the label `default`, so a pool member
+    /// with another label is never opened here. A credential of the same
     /// kind stored for another host is never returned, so a token reaches only the host it was
     /// stored for (ADR-0068).
     ///
@@ -1519,6 +1672,8 @@ impl CredentialStore {
             login: row.try_get("login")?,
             expires_at_ms: row.try_get("expires_ms")?,
             host,
+            label: row.try_get("label")?,
+            priority: row.try_get("priority")?,
         };
         tx.commit().await?;
         Ok((summary, Secret::new(text)))

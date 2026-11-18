@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret, validate};
+use fleet_core::pool::CredentialLabel;
 use fleet_proto::v1::{
     CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetJobCredentialsReply,
     GitIdentity, JobCredential, JobHostCredential, ListCredentialsReply, PutCredentialRequest,
@@ -17,8 +18,13 @@ use tonic::Status;
 use super::github::{GithubApi, GithubError, GithubUser, MAX_EXPIRY_MS};
 use super::repo_api::RepoService;
 use super::store::{
-    CredentialStore, CredentialSummary, ReleasedCredential, StoreError, credential_host,
+    CredentialStore, CredentialSummary, DEFAULT_LABEL, ReleasedCredential, StoreError,
+    credential_host,
 };
+
+/// `INVALID_ARGUMENT` message for a label outside the `CredentialLabel` grammar. It never
+/// carries the label.
+pub const ERR_INVALID_LABEL: &str = "invalid credential label";
 
 /// The credential RPC logic over a sealed store and a GitHub seam.
 #[derive(Clone)]
@@ -64,8 +70,8 @@ fn info(summary: CredentialSummary) -> CredentialInfo {
         login: summary.login,
         expires_at_ms: summary.expires_at_ms.and_then(|ms| u64::try_from(ms).ok()),
         host: summary.host,
-        label: None,
-        priority: None,
+        label: Some(summary.label),
+        priority: u32::try_from(summary.priority).ok(),
     }
 }
 
@@ -144,6 +150,12 @@ impl CredentialService {
     /// grammar or a kind stored for a host of another kind, `FAILED_PRECONDITION` with
     /// `PRECONDITION_HOST_UNKNOWN` for a host that is not in the host table.
     ///
+    /// The label follows ADR-0086: none means `default`, an existing label replaces that
+    /// Credential and a new one adds a pool member. `INVALID_ARGUMENT` with
+    /// [`ERR_INVALID_LABEL`] for a label outside the `CredentialLabel` grammar or with the
+    /// store's forge-label message for a forge kind with another label, `RESOURCE_EXHAUSTED`
+    /// for a new member of a full pool.
+    ///
     /// `UNAVAILABLE` when GitHub or storage cannot answer. Nothing is stored on any error.
     pub async fn put(
         &self,
@@ -163,6 +175,15 @@ impl CredentialService {
         validate(kind, CredentialShape::StaticSecret, &request.value)
             .map_err(|fault| Status::invalid_argument(fault.to_string()))?;
         let host = credential_host(kind, &request.host).map_err(|e| store_status(&e))?;
+        let label = request
+            .label
+            .as_deref()
+            .map(CredentialLabel::new)
+            .transpose()
+            .map_err(|_| Status::invalid_argument(ERR_INVALID_LABEL))?;
+        let stored_label = label
+            .as_ref()
+            .map_or(DEFAULT_LABEL, CredentialLabel::as_str);
         let mut expires_at_ms = match request.expires_at_ms {
             Some(ms) => Some(
                 i64::try_from(ms)
@@ -178,7 +199,9 @@ impl CredentialService {
             .await
             .map_err(|e| store_status(&e))?;
         if existing.len() >= MAX_CREDENTIALS_PER_USER
-            && existing.iter().all(|c| c.kind != kind || c.host != host)
+            && existing
+                .iter()
+                .all(|c| c.kind != kind || c.host != host || c.label != stored_label)
         {
             return Err(Status::resource_exhausted("too many credentials"));
         }
@@ -203,10 +226,11 @@ impl CredentialService {
         }
         let summary = self
             .store
-            .put_for_host(
+            .put_labelled(
                 user_id,
                 &host,
                 kind,
+                label.as_ref(),
                 CredentialShape::StaticSecret,
                 value,
                 login,
