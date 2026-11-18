@@ -360,7 +360,7 @@ async fn case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied() -> 
         ("/layers/PLATFORM", "/layers/platform"),
         ("/Edits/decide", "/edits/decide"),
         ("/edits/DECIDE", "/edits/decide"),
-        ("/Users/7/capabilities", "/users/7/capabilities"),
+        ("/UseRs/7/capabilities", "/users/7/capabilities"),
         ("/USERS/7/capabilities", "/users/7/capabilities"),
         ("/users/7/Capabilities", "/users/7/capabilities"),
         ("/users/7/CAPABILITIES", "/users/7/capabilities"),
