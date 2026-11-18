@@ -1,4 +1,4 @@
-//! The id of a job, API token or passkey as it appears in a request path.
+//! The id of a job, user, API token or passkey as it appears in a request path.
 
 /// A positive `i64` id written in canonical decimal: ASCII digits, no sign,
 /// no leading zero.

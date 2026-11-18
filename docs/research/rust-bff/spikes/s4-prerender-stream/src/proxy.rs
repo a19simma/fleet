@@ -31,7 +31,15 @@
 //! `frame-ancestors 'none'` when the router sent no CSP; other replies keep
 //! the router's `Cache-Control`. Every local reply is `no-store`.
 //!
-//! A `303` to bare `/login` in reply to a `GET` or `HEAD` of a page root or
+//! The page roots and every path under them, `/layers/platform` exactly,
+//! `/users/<id>/capabilities`, the passkey ceremonies, `/static/passkey.js`,
+//! `/static/style.css`, `/logout`, `/enroll/<code>` and `/edits/decide`, the
+//! edit decision form on a proxied work page, are proxied with any method.
+//! `/tokens/create`, `/tokens/revoke`, `/static/tasklog.js` and
+//! `/jobs/<id>/shell/<cmd>/log` are not: only fleet-server's `/tokens` and
+//! timing pages use them, and s4 serves both itself.
+//!
+//! A `303` to bare `/login` in reply to a `GET` or `HEAD` of a page or
 //! `/enroll/<code>` becomes `/login?next=<target>`, the validated path plus
 //! query percent-encoded as `encodeURIComponent` does, so the SPA sign-in
 //! returns there after its own `safeNext` check. A target over
@@ -114,7 +122,7 @@ const CLIENT_FORWARDING: [&str; 5] = [
     "x-real-ip",
 ];
 
-const PAGE_ROOTS: [&str; 10] = [
+const PAGE_ROOTS: [&str; 9] = [
     "work",
     "pitfalls",
     "profiles",
@@ -124,7 +132,6 @@ const PAGE_ROOTS: [&str; 10] = [
     "credentials",
     "box-tokens",
     "submit",
-    "layers",
 ];
 
 const USER_PAGES: [&str; 1] = ["capabilities"];
@@ -531,6 +538,7 @@ fn login_redirect(method: &Method, uri: &Uri) -> Option<HeaderValue> {
 fn page(segments: &[&str]) -> bool {
     match segments {
         [root, ..] if PAGE_ROOTS.contains(root) => true,
+        ["layers", "platform"] => true,
         ["users", id, user_page] => RecordId::parse(id).is_some() && USER_PAGES.contains(user_page),
         _ => false,
     }
@@ -540,7 +548,7 @@ fn proxied(segments: &[&str]) -> bool {
     match segments {
         _ if page(segments) => true,
         ["passkey", ceremony, step] => CEREMONIES.contains(ceremony) && STEPS.contains(step),
-        ["static", "passkey.js" | "style.css"] | ["logout"] => true,
+        ["static", "passkey.js" | "style.css"] | ["logout"] | ["edits", "decide"] => true,
         ["enroll", code] => !code.is_empty(),
         _ => false,
     }

@@ -357,6 +357,9 @@ async fn case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied() -> 
         ("/ENROLL/ABCD", "/enroll/ABCD"),
         ("/SUBMIT", "/submit"),
         ("/Layers/platform", "/layers/platform"),
+        ("/layers/PLATFORM", "/layers/platform"),
+        ("/Edits/decide", "/edits/decide"),
+        ("/edits/DECIDE", "/edits/decide"),
         ("/Users/7/capabilities", "/users/7/capabilities"),
         ("/USERS/7/capabilities", "/users/7/capabilities"),
         ("/users/7/Capabilities", "/users/7/capabilities"),
@@ -421,6 +424,10 @@ async fn near_misses_of_the_allowlist_are_not_proxied() -> TestResult {
         "/static/other.js",
         "/static/style.cssx",
         "/static/tasklog.js",
+        "/static/tasklog.js?v=1",
+        "/jobs/7/shell/3/log",
+        "/tokens/create",
+        "/tokens/revoke",
         "/logoutx",
         "/logout/x",
         "/enroll",
@@ -454,8 +461,8 @@ async fn every_allowlisted_path_is_forwarded_verbatim() -> TestResult {
         "/credentials",
         "/submit",
         "/submit?repo=a",
-        "/layers",
         "/layers/platform",
+        "/layers/platform?saved=1",
         "/box-tokens",
         "/users/7/capabilities",
         "/users/9223372036854775807/capabilities",
@@ -471,6 +478,7 @@ async fn every_allowlisted_path_is_forwarded_verbatim() -> TestResult {
         "/static/style.css",
         "/logout",
         "/enroll/ABCD-1234",
+        "/edits/decide",
     ];
     for target in targets {
         let res = get(bff.addr, target, "").await?;
@@ -615,6 +623,108 @@ async fn logout_form_body_reaches_upstream_unchanged() -> TestResult {
         ["application/x-www-form-urlencoded"]
     );
     assert_eq!(seen[0].all("origin"), ["https://fleet.example"]);
+    Ok(())
+}
+
+const LAYER_AND_DECIDE_NEAR_MISSES: [&str; 40] = [
+    "/layers",
+    "/layers/",
+    "/layers?x=1",
+    "/layers/platformx",
+    "/layers/platform/",
+    "/layers/platform/x",
+    "/layers/other",
+    "/layers//platform",
+    "/layers/./platform",
+    "/layers/x/../platform",
+    "/layers%2Fplatform",
+    "/layers%2fplatform",
+    "/layers/%70latform",
+    "/layers%5Cplatform",
+    "/layers/platform%00",
+    "/layers/platform%20",
+    "/layers/pl%C3%A4tform",
+    "/LAYERS/platform",
+    "/layersx/platform",
+    "/edits",
+    "/edits/",
+    "/edits?x=1",
+    "/edits/decidex",
+    "/edits/decide/",
+    "/edits/decide/x",
+    "/edits/7",
+    "/edits/7/decide",
+    "/edits//decide",
+    "/edits/./decide",
+    "/edits/x/../decide",
+    "/edits%2Fdecide",
+    "/edits%2fdecide",
+    "/edits/%64ecide",
+    "/edits%5Cdecide",
+    "/edits/decide%00",
+    "/edits/decide%20",
+    "/edits/d%C3%A9cide",
+    "/EDITS/decide",
+    "/editsx/decide",
+    "/work/acme/edits/decide/x/../..",
+];
+
+#[tokio::test]
+async fn layer_and_decide_near_misses_are_not_proxied_on_get_or_post() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for target in LAYER_AND_DECIDE_NEAR_MISSES.into_iter().chain([
+        "/tokens/create",
+        "/tokens/revoke",
+        "/jobs/7/shell/3/log",
+    ]) {
+        let res = get(bff.addr, target, "").await?;
+        assert_ne!(res.body, "ok", "GET {target}");
+        let body = "csrf=t0k";
+        let req = format!(
+            "POST {target} HTTP/1.1\r\nHost: fleet.example\r\nOrigin: https://fleet.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let res = send(bff.addr, req.as_bytes()).await?;
+        assert!(res.status == 400 || res.status == 405, "POST {target}");
+        assert_ne!(res.body, "ok", "POST {target}");
+    }
+    assert!(fake.seen().is_empty());
+    for control in ["/layers/platform", "/edits/decide"] {
+        let res = get(bff.addr, control, "").await?;
+        assert_eq!(res.body, "ok", "control {control}");
+    }
+    assert_eq!(fake.seen().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_decision_form_reaches_upstream_unchanged() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    fake.answer(Answer::new(
+        303,
+        &[("location", "/work/acme/edits/7?notice=accepted")],
+        "",
+    ));
+    let bff = bff(&fake.url()).await?;
+    let body = "csrf=t0k%2Ben&project=acme&id=7&decision=accept";
+    let req = format!(
+        "POST /edits/decide HTTP/1.1\r\nHost: fleet.example\r\nOrigin: https://fleet.example\r\nCookie: fleet_session=s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let res = send(bff.addr, req.as_bytes()).await?;
+    assert_eq!(res.status, 303);
+    assert_eq!(
+        res.header("location"),
+        ["/work/acme/edits/7?notice=accepted"]
+    );
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].target, "/edits/decide");
+    assert_eq!(seen[0].body, body.as_bytes());
+    assert_eq!(seen[0].all("origin"), ["https://fleet.example"]);
+    assert_eq!(seen[0].all("cookie"), ["fleet_session=s"]);
     Ok(())
 }
 
