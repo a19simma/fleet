@@ -10,8 +10,8 @@ use std::{
 
 use fake_web::{Answer, FakeWeb};
 use s4_prerender_stream::{
-    BAD_REQUEST, LogLimits, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT, UPSTREAM_DOWN,
-    Upstream, WebProxy,
+    BAD_REQUEST, LogLimits, MAX_NEXT_LENGTH, MAX_PROXY_BODY, MAX_PROXY_PATH, RESPONSE_HEAD_TIMEOUT,
+    UPSTREAM_DOWN, Upstream, WebProxy,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -352,6 +352,7 @@ async fn case_variants_of_allowlisted_prefixes_fall_to_the_shell_unproxied() -> 
         ("/passkey/login/START", "/passkey/login/start"),
         ("/static/PASSKEY.js", "/static/passkey.js"),
         ("/Static/passkey.js", "/static/passkey.js"),
+        ("/static/STYLE.css", "/static/style.css"),
         ("/Logout", "/logout"),
         ("/ENROLL/ABCD", "/enroll/ABCD"),
     ] {
@@ -381,6 +382,8 @@ async fn near_misses_of_the_allowlist_are_not_proxied() -> TestResult {
         "/passkey/login/begin",
         "/static/passkey.jsx",
         "/static/other.js",
+        "/static/style.cssx",
+        "/static/tasklog.js",
         "/logoutx",
         "/logout/x",
         "/enroll",
@@ -424,6 +427,7 @@ async fn every_allowlisted_path_is_forwarded_verbatim() -> TestResult {
         "/passkey/enroll/start",
         "/passkey/enroll/finish",
         "/static/passkey.js",
+        "/static/style.css",
         "/logout",
         "/enroll/ABCD-1234",
     ];
@@ -935,5 +939,144 @@ async fn non_get_on_a_shell_path_is_405_and_not_proxied() -> TestResult {
     .await?;
     assert_eq!(res.status, 405);
     assert!(fake.seen().is_empty());
+    Ok(())
+}
+
+fn next_of(location: &str) -> Option<String> {
+    let encoded = location.strip_prefix("/login?next=")?;
+    percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .ok()
+        .map(std::borrow::Cow::into_owned)
+}
+
+#[tokio::test]
+async fn proxied_login_redirect_carries_the_original_target_as_next() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for target in [
+        "/work",
+        "/work/acme/items/a-1?tab=log&x=%2F",
+        "/capabilities",
+        "/enroll/ABCD-1234",
+    ] {
+        fake.answer(Answer::new(303, &[("location", "/login")], ""));
+        let res = get(bff.addr, target, "").await?;
+        assert_eq!(res.status, 303, "{target}");
+        let location = res.header("location");
+        assert_eq!(location.len(), 1, "{target}");
+        assert_eq!(next_of(&location[0]).as_deref(), Some(target), "{target}");
+    }
+    fake.answer(Answer::new(303, &[("location", "/login")], ""));
+    let res = get(bff.addr, "/work/a-b_c.d!~*'()?q=1", "").await?;
+    assert_eq!(
+        res.header("location"),
+        ["/login?next=%2Fwork%2Fa-b_c.d!~*'()%3Fq%3D1"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hostile_targets_in_next_stay_encoded_same_origin_paths() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for target in [
+        "/work?next=//evil.example",
+        "/work?u=https://evil.example/x",
+        "/work?u=javascript:alert(1)",
+        "/work?c=%0d%0aSet-Cookie:%20a=b",
+        "/work?c=%E2%80%A8%C2%85",
+        "/work?b=%5C%5Cevil.example",
+        "/work?d=%252F%252Fevil.example",
+        "/work?h=x#frag",
+        "/work?at=user@evil.example",
+        "/work?amp=a&next=/login",
+    ] {
+        fake.answer(Answer::new(303, &[("location", "/login")], ""));
+        let res = get(bff.addr, target, "").await?;
+        assert_eq!(res.status, 303, "{target}");
+        let location = res.header("location");
+        assert_eq!(location.len(), 1, "{target}");
+        let loc = &location[0];
+        assert!(loc.starts_with("/login?next=%2Fwork%3F"), "{target}: {loc}");
+        assert!(
+            loc["/login?next=".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.!~*'()%".contains(&b)),
+            "{target}: {loc}"
+        );
+        let sent = target.split('#').next().unwrap_or(target);
+        assert_eq!(next_of(loc).as_deref(), Some(sent), "{target}");
+        assert!(res.header("set-cookie").is_empty(), "{target}");
+    }
+    for target in [
+        "//evil.example/work",
+        "/\\evil.example/work",
+        "/work/%2F%2Fevil",
+    ] {
+        let before = fake.seen().len();
+        fake.answer(Answer::new(303, &[("location", "/login")], ""));
+        let res = get(bff.addr, target, "").await?;
+        assert_ne!(res.status, 303, "{target}");
+        assert_eq!(fake.seen().len(), before, "{target}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_redirect_rewrite_is_limited_to_a_bare_303_on_a_page_read() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    for (status, location) in [
+        (303, "/login?next=%2Fjobs"),
+        (303, "/login/x"),
+        (303, "/loginx"),
+        (303, "https://evil.example/login"),
+        (302, "/login"),
+        (307, "/login"),
+    ] {
+        fake.answer(Answer::new(status, &[("location", location)], ""));
+        let res = get(bff.addr, "/work", "").await?;
+        assert_eq!(res.status, status, "{location}");
+        assert_eq!(res.header("location"), [location], "{status} {location}");
+    }
+    fake.answer(Answer::new(303, &[("location", "/login")], ""));
+    let res = send(
+        bff.addr,
+        b"POST /work HTTP/1.1\r\nHost: fleet.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    assert_eq!(res.header("location"), ["/login"]);
+    for target in ["/static/passkey.js", "/passkey/login/start", "/logout"] {
+        fake.answer(Answer::new(303, &[("location", "/login")], ""));
+        let res = get(bff.addr, target, "").await?;
+        assert_eq!(res.header("location"), ["/login"], "{target}");
+    }
+    fake.answer(Answer::new(303, &[("location", "/login")], ""));
+    let res = send(
+        bff.addr,
+        b"HEAD /work HTTP/1.1\r\nHost: fleet.example\r\nConnection: close\r\n\r\n",
+    )
+    .await?;
+    assert_eq!(
+        next_of(&res.header("location")[0]).as_deref(),
+        Some("/work")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_over_its_cap_falls_back_to_a_bare_login() -> TestResult {
+    let fake = FakeWeb::start().await?;
+    let bff = bff(&fake.url()).await?;
+    let at_cap = format!("/work/{}", "a".repeat(MAX_NEXT_LENGTH - "/work/".len()));
+    let over = format!("{at_cap}a");
+    assert!(over.len() < MAX_PROXY_PATH);
+    fake.answer(Answer::new(303, &[("location", "/login")], ""));
+    let res = get(bff.addr, &at_cap, "").await?;
+    assert_eq!(next_of(&res.header("location")[0]), Some(at_cap));
+    fake.answer(Answer::new(303, &[("location", "/login")], ""));
+    let res = get(bff.addr, &over, "").await?;
+    assert_eq!(res.header("location"), ["/login"]);
     Ok(())
 }
