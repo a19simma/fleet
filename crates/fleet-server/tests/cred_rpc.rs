@@ -164,6 +164,8 @@ fn put(kind: &str, value: &str) -> PutCredentialRequest {
         value: value.to_owned(),
         expires_at_ms: None,
         host: String::new(),
+        label: None,
+        priority: None,
     }
 }
 

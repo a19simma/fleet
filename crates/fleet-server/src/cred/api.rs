@@ -64,6 +64,8 @@ fn info(summary: CredentialSummary) -> CredentialInfo {
         login: summary.login,
         expires_at_ms: summary.expires_at_ms.and_then(|ms| u64::try_from(ms).ok()),
         host: summary.host,
+        label: None,
+        priority: None,
     }
 }
 

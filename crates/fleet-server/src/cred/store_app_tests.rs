@@ -2075,6 +2075,8 @@ async fn the_service_maps_a_tombstoned_put_to_its_fixed_precondition(pool: PgPoo
         value: INSTALLATION.to_string(),
         expires_at_ms: None,
         host: String::new(),
+        label: None,
+        priority: None,
     };
     let status = service.put(w.alice, request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
@@ -2471,6 +2473,8 @@ async fn the_service_put_refuses_an_off_list_installation_with_the_fixed_message
         value: INSTALLATION.to_string(),
         expires_at_ms: None,
         host: String::new(),
+        label: None,
+        priority: None,
     };
     let status = service.put(w.alice, request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);

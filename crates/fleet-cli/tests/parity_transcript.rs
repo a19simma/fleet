@@ -339,6 +339,8 @@ async fn seed(pool: PgPool) -> Rendered {
                 summary: None,
                 verdict: None,
                 ci: None,
+                error_class: None,
+                limits: Vec::new(),
             }),
         ))
         .await

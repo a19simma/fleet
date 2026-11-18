@@ -286,6 +286,8 @@ async fn put(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Result<S
         value: form.remove("value").unwrap_or_default(),
         expires_at_ms: None,
         host: form.remove("host").unwrap_or_default(),
+        label: None,
+        priority: None,
     };
     match web.service.put(user_id, request).await {
         Ok(_) => Ok(back("saved")),

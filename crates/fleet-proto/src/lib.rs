@@ -7,6 +7,7 @@ mod classify;
 mod convert;
 
 mod notice;
+pub mod pool;
 pub use classify::{Reason, classify};
 pub use convert::{
     ConvertError, LayerPinConvertError, LayerPins, PinnedLayer, ProfileConvertError,
@@ -688,6 +689,8 @@ impl std::fmt::Debug for v1::PutCredentialRequest {
             .field("value", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
             .field("host", &self.host)
+            .field("label", &self.label)
+            .field("priority", &self.priority)
             .finish()
     }
 }

@@ -603,6 +603,8 @@ impl Rig {
                     } else {
                         String::new()
                     },
+                    label: None,
+                    priority: None,
                 },
             )
             .await
@@ -1563,6 +1565,8 @@ fn hostile_info(secret: &str) -> CredentialInfo {
         login: Some(format!("\u{202e}login\u{85}{secret}")),
         expires_at_ms: Some(EXPIRY_MS.unsigned_abs()),
         host: String::new(),
+        label: None,
+        priority: None,
     }
 }
 

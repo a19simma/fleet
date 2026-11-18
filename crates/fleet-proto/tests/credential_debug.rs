@@ -11,6 +11,8 @@ fn put() -> PutCredentialRequest {
         value: SECRET.into(),
         expires_at_ms: Some(7),
         host: String::new(),
+        label: Some("work-seat".into()),
+        priority: Some(42),
     }
 }
 
@@ -32,6 +34,8 @@ fn put_credential_request_debug_hides_the_value() {
         assert!(text.contains("PutCredentialRequest"), "{text}");
         assert!(text.contains("forge"), "{text}");
         assert!(text.contains("<redacted>"), "{text}");
+        assert!(text.contains("work-seat"), "{text}");
+        assert!(text.contains("42"), "{text}");
     }
 }
 

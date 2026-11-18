@@ -58,6 +58,11 @@ service FleetCredentials {
   rpc VerifyCredential(VerifyCredentialRequest) returns (VerifyCredentialReply);
 }
 
+service FleetCredentialPools {
+  rpc ListCredentialPools(ListCredentialPoolsRequest) returns (ListCredentialPoolsReply);
+  rpc EnableCredential(EnableCredentialRequest) returns (EnableCredentialReply);
+}
+
 service FleetRepos {
   rpc AddRepo(AddRepoRequest) returns (RepoInfo);
   rpc ListRepos(ListReposRequest) returns (ListReposReply);
@@ -408,6 +413,8 @@ message PutCredentialRequest {
   string value = 3;
   optional uint64 expires_at_ms = 4;
   string host = 5;
+  optional string label = 6;
+  optional uint32 priority = 7;
 }
 
 message CredentialInfo {
@@ -418,6 +425,8 @@ message CredentialInfo {
   optional string login = 5;
   optional uint64 expires_at_ms = 6;
   string host = 7;
+  optional string label = 8;
+  optional uint32 priority = 9;
 }
 
 message ListCredentialsRequest {}
@@ -974,6 +983,8 @@ message ReportJobRequest {
   optional JobSummary summary = 13;
   optional JobVerdict verdict = 14;
   optional JobCi ci = 15;
+  repeated CredentialLimitObservation limits = 16;
+  optional JobErrorClass error_class = 17;
 }
 
 // Kind of one job telemetry event.
@@ -2131,3 +2142,113 @@ message ClearEnvironmentDefaultRequest {
 }
 
 message ClearEnvironmentDefaultReply {}
+
+enum LimitWindow {
+  LIMIT_WINDOW_UNSPECIFIED = 0;
+  LIMIT_WINDOW_FIVE_HOUR = 1;
+  LIMIT_WINDOW_SEVEN_DAY = 2;
+  LIMIT_WINDOW_SEVEN_DAY_OPUS = 3;
+  LIMIT_WINDOW_SEVEN_DAY_SONNET = 4;
+  LIMIT_WINDOW_REQUESTS = 5;
+  LIMIT_WINDOW_TOKENS = 6;
+  LIMIT_WINDOW_INPUT_TOKENS = 7;
+  LIMIT_WINDOW_OUTPUT_TOKENS = 8;
+  LIMIT_WINDOW_PRIMARY = 9;
+  LIMIT_WINDOW_SECONDARY = 10;
+  LIMIT_WINDOW_BALANCE = 11;
+  LIMIT_WINDOW_UNKNOWN = 12;
+}
+
+enum LimitStatus {
+  LIMIT_STATUS_UNSPECIFIED = 0;
+  LIMIT_STATUS_OK = 1;
+  LIMIT_STATUS_WARNING = 2;
+  LIMIT_STATUS_EXHAUSTED = 3;
+  LIMIT_STATUS_DISABLED = 4;
+}
+
+enum LimitSource {
+  LIMIT_SOURCE_UNSPECIFIED = 0;
+  LIMIT_SOURCE_HEADER = 1;
+  LIMIT_SOURCE_CLI_EVENT = 2;
+  LIMIT_SOURCE_ERROR_BODY = 3;
+  LIMIT_SOURCE_PROBE = 4;
+  LIMIT_SOURCE_MANUAL = 5;
+}
+
+enum LimitReason {
+  LIMIT_REASON_UNSPECIFIED = 0;
+  LIMIT_REASON_RATE_LIMITED = 1;
+  LIMIT_REASON_USAGE_LIMIT = 2;
+  LIMIT_REASON_SPEND_LIMIT = 3;
+  LIMIT_REASON_INSUFFICIENT_QUOTA = 4;
+  LIMIT_REASON_AUTH_FAILED = 5;
+  LIMIT_REASON_COOLDOWN = 6;
+  LIMIT_REASON_NONE = 7;
+}
+
+// Why a failed Job failed, when fleetd knows a class (ADR-0086).
+enum JobErrorClass {
+  JOB_ERROR_CLASS_UNSPECIFIED = 0;
+  JOB_ERROR_CLASS_CREDENTIAL_LIMIT = 1;
+}
+
+// One provider limit signal fleetd saw for the agent Credential of a Job attempt. It carries
+// no credential id: the server resolves the Credential from the attempt's pick for `kind`.
+message CredentialLimitObservation {
+  string kind = 1;
+  LimitWindow window = 2;
+  LimitStatus status = 3;
+  optional uint64 remaining = 4;
+  optional uint64 limit = 5;
+  optional uint32 utilization_bp = 6;
+  optional uint64 reset_at_ms = 7;
+  uint64 observed_at_ms = 8;
+  LimitSource source = 9;
+  LimitReason reason = 10;
+}
+
+// Typed detail of the FAILED_PRECONDITION `no usable credential` status of GetJobCredentials.
+message NoUsableCredential {
+  string kind = 1;
+  optional uint64 earliest_reset_at_ms = 2;
+}
+
+message ListCredentialPoolsRequest {}
+
+message ListCredentialPoolsReply {
+  repeated CredentialPool pools = 1;
+}
+
+message CredentialPool {
+  string kind = 1;
+  repeated CredentialPoolMember members = 2;
+}
+
+// One Credential of a Pool. `credential` carries the label and priority.
+message CredentialPoolMember {
+  CredentialInfo credential = 1;
+  repeated CredentialWindowState windows = 2;
+}
+
+// Limit state of one Credential in one window. `age_ms` is server time minus `observed_at_ms`.
+message CredentialWindowState {
+  LimitWindow window = 1;
+  LimitStatus status = 2;
+  optional uint64 remaining = 3;
+  optional uint64 limit = 4;
+  optional uint32 utilization_bp = 5;
+  optional uint64 reset_at_ms = 6;
+  uint64 observed_at_ms = 7;
+  uint64 age_ms = 8;
+  LimitSource source = 9;
+  LimitReason reason = 10;
+}
+
+message EnableCredentialRequest {
+  uint64 id = 1;
+}
+
+message EnableCredentialReply {
+  CredentialPoolMember member = 1;
+}

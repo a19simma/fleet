@@ -257,6 +257,8 @@ pub(crate) async fn put(
             value: std::mem::take(&mut *value),
             expires_at_ms: None,
             host: host.as_str().to_owned(),
+            label: None,
+            priority: None,
         })
         .await
         .map_err(|s| notice(&s))?
