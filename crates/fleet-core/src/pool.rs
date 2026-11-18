@@ -21,6 +21,15 @@ pub const COOLDOWN_BASE: Duration = Duration::from_secs(15 * 60);
 /// Upper bound of the doubling cooldown.
 pub const COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// Most limit observations one `ReportJob` carries. Shared by server and fleetd.
+pub const MAX_LIMIT_OBSERVATIONS: usize = 32;
+
+/// Furthest past the server receive time a limit observation's `reset_at` may lie.
+pub const MAX_RESET_AHEAD: Duration = Duration::from_secs(35 * 24 * 60 * 60);
+
+/// Highest limit utilization, in basis points.
+pub const MAX_UTILIZATION_BP: u32 = 10_000;
+
 /// Most bytes in a [`CredentialLabel`].
 pub const MAX_LABEL_BYTES: usize = 64;
 

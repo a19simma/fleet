@@ -43,8 +43,8 @@ pub use layer::{
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use pool::{
     COOLDOWN_BASE, COOLDOWN_CAP, CredentialLabel, LabelError, LimitReason, LimitSource,
-    LimitStatus, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT, MAX_LABEL_BYTES, MAX_POOL_SIZE,
-    Window,
+    LimitStatus, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT, MAX_LABEL_BYTES,
+    MAX_LIMIT_OBSERVATIONS, MAX_POOL_SIZE, MAX_RESET_AHEAD, MAX_UTILIZATION_BP, Window,
 };
 pub use profile::{
     Attribution, ContextFile, EnvFlag, ItemId, MAX_PROMPT_TEXT_BYTES, MAX_SELECTION, OwnerId,
