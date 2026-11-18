@@ -84,6 +84,19 @@ impl CredentialKind {
         matches!(self, Self::GithubPat | Self::GithubApp)
     }
 
+    /// True for agent kinds, which get a Credential pool (ADR-0086). Forge kinds keep one
+    /// Credential per host.
+    pub const fn is_agent(self) -> bool {
+        match self {
+            Self::AnthropicApiKey
+            | Self::ClaudeSubscriptionToken
+            | Self::KimiMembershipKey
+            | Self::KimiPlatformKey
+            | Self::CodexApiKey => true,
+            Self::GithubPat | Self::GithubApp | Self::ForgejoPat => false,
+        }
+    }
+
     /// The kind of host a credential of this kind is stored for: Forgejo for `forgejo_pat`,
     /// GitHub for every other kind.
     pub const fn host_kind(self) -> HostKind {
@@ -478,6 +491,46 @@ pub fn fingerprint(secret: &Secret) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn is_agent_anthropic_api_key() {
+        assert!(CredentialKind::AnthropicApiKey.is_agent());
+    }
+
+    #[test]
+    fn is_agent_claude_subscription_token() {
+        assert!(CredentialKind::ClaudeSubscriptionToken.is_agent());
+    }
+
+    #[test]
+    fn is_agent_codex_api_key() {
+        assert!(CredentialKind::CodexApiKey.is_agent());
+    }
+
+    #[test]
+    fn is_agent_kimi_membership_key() {
+        assert!(CredentialKind::KimiMembershipKey.is_agent());
+    }
+
+    #[test]
+    fn is_agent_kimi_platform_key() {
+        assert!(CredentialKind::KimiPlatformKey.is_agent());
+    }
+
+    #[test]
+    fn is_agent_github_pat() {
+        assert!(!CredentialKind::GithubPat.is_agent());
+    }
+
+    #[test]
+    fn is_agent_github_app() {
+        assert!(!CredentialKind::GithubApp.is_agent());
+    }
+
+    #[test]
+    fn is_agent_forgejo_pat() {
+        assert!(!CredentialKind::ForgejoPat.is_agent());
+    }
+
     use std::fmt::Write as _;
 
     use super::*;
