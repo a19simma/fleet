@@ -31,6 +31,13 @@
 //! `frame-ancestors 'none'` when the router sent no CSP; other replies keep
 //! the router's `Cache-Control`. Every local reply is `no-store`.
 //!
+//! A `303` to bare `/login` in reply to a `GET` or `HEAD` of a page root or
+//! `/enroll/<code>` becomes `/login?next=<target>`, the validated path plus
+//! query percent-encoded as `encodeURIComponent` does, so the SPA sign-in
+//! returns there after its own `safeNext` check. A target over
+//! [`MAX_NEXT_LENGTH`] bytes keeps bare `/login`. Every other redirect passes
+//! through unchanged.
+//!
 //! The client's `X-Forwarded-For` is replaced with the peer address, never
 //! appended to, as `proxy.ts` does, so fleet-server with one trusted hop
 //! keys its limiter on the client this server saw.
@@ -51,7 +58,7 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::{Position, Url};
 
 use crate::{
@@ -61,6 +68,11 @@ use crate::{
 
 /// Longest request path plus query, in bytes, the server accepts on a fallback path.
 pub const MAX_PROXY_PATH: usize = 4096;
+
+/// Longest original target, in bytes, carried as `next` on a proxied redirect to `/login`.
+///
+/// Equals `MAX_NEXT_LENGTH` in `web/src/lib/next.ts`; a longer target redirects to bare `/login`.
+pub const MAX_NEXT_LENGTH: usize = 2048;
 
 /// Largest request body, in bytes, the proxy forwards.
 pub const MAX_PROXY_BODY: usize = 64 * 1024;
@@ -113,6 +125,17 @@ const PAGE_ROOTS: [&str; 10] = [
     "box-tokens",
     "capabilities",
 ];
+
+const NEXT_KEEP: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 
 const CEREMONIES: [&str; 3] = ["login", "setup", "enroll"];
 const STEPS: [&str; 2] = ["start", "finish"];
@@ -266,6 +289,7 @@ impl WebProxy {
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
         };
         let (parts, body) = req.into_parts();
+        let login = login_redirect(&parts.method, &parts.uri);
         if parts.headers.contains_key(TRANSFER_ENCODING) {
             return text(StatusCode::LENGTH_REQUIRED, "Length required");
         }
@@ -324,6 +348,16 @@ impl WebProxy {
         };
         let (mut head, incoming) = res.into_parts();
         head.headers = strip(&head.headers, &[]);
+        if head.status == StatusCode::SEE_OTHER
+            && head
+                .headers
+                .get(header::LOCATION)
+                .map(HeaderValue::as_bytes)
+                == Some(b"/login")
+            && let Some(login) = login
+        {
+            head.headers.insert(header::LOCATION, login);
+        }
         if is_html(&head.headers) {
             head.headers
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
@@ -475,11 +509,27 @@ fn classify(version: Version, uri: &Uri, origin: &OriginHost) -> Option<Route> {
     })
 }
 
+fn login_redirect(method: &Method, uri: &Uri) -> Option<HeaderValue> {
+    if method != Method::GET && method != Method::HEAD {
+        return None;
+    }
+    let target = uri.path_and_query().map_or("/", PathAndQuery::as_str);
+    if target.len() > MAX_NEXT_LENGTH {
+        return None;
+    }
+    let root = uri.path().strip_prefix('/')?.split('/').next()?;
+    if !PAGE_ROOTS.contains(&root) && root != "enroll" {
+        return None;
+    }
+    let location = format!("/login?next={}", utf8_percent_encode(target, NEXT_KEEP));
+    HeaderValue::from_str(&location).ok()
+}
+
 fn proxied(segments: &[&str]) -> bool {
     match segments {
         [root, ..] if PAGE_ROOTS.contains(root) => true,
         ["passkey", ceremony, step] => CEREMONIES.contains(ceremony) && STEPS.contains(step),
-        ["static", "passkey.js"] | ["logout"] => true,
+        ["static", "passkey.js" | "style.css"] | ["logout"] => true,
         ["enroll", code] => !code.is_empty(),
         _ => false,
     }
