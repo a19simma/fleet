@@ -39,12 +39,18 @@ const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 #[derive(Clone, Debug)]
 pub struct Session {
     id: SessionId,
+    user_id: i64,
     username: String,
     is_admin: bool,
     csrf: Csrf,
 }
 
 impl Session {
+    /// The signed-in user's fleet-server id.
+    pub const fn user_id(&self) -> i64 {
+        self.user_id
+    }
+
     /// The signed-in user's name.
     pub fn username(&self) -> &str {
         &self.username
@@ -172,6 +178,7 @@ async fn resolve(upstream: &Upstream, id: SessionId) -> Result<Session, PageErro
     let csrf = Csrf::new(&reply.csrf).map_err(|_| PageError::Unavailable)?;
     Ok(Session {
         id,
+        user_id: reply.user_id,
         username: reply.username,
         is_admin: reply.is_admin,
         csrf,
@@ -200,6 +207,7 @@ where
 
 #[derive(Serialize)]
 struct User<'a> {
+    id: String,
     name: &'a str,
     #[serde(rename = "isAdmin")]
     is_admin: bool,
@@ -214,6 +222,7 @@ struct SessionBody<'a> {
 async fn session_json(session: Session) -> Response {
     let body = SessionBody {
         user: User {
+            id: session.user_id().to_string(),
             name: session.username(),
             is_admin: session.is_admin(),
         },

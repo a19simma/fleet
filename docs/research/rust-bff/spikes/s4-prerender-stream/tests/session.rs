@@ -107,7 +107,7 @@ async fn session_returns_user_and_csrf_with_no_store() -> TestResult {
     assert_eq!(res.cache(), Some("no-store"));
     assert_eq!(
         res.json()?,
-        json!({"user": {"name": "simon", "isAdmin": false}, "csrf": "csrf-tok"})
+        json!({"user": {"id": "7", "name": "simon", "isAdmin": false}, "csrf": "csrf-tok"})
     );
     let calls = fake.calls();
     assert_eq!(calls.len(), 1);
@@ -128,7 +128,7 @@ async fn admin_session_is_allowed_and_is_admin_passes_through() -> TestResult {
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(
         res.json()?,
-        json!({"user": {"name": "root", "isAdmin": true}, "csrf": "csrf-tok"})
+        json!({"user": {"id": "7", "name": "root", "isAdmin": true}, "csrf": "csrf-tok"})
     );
     Ok(())
 }

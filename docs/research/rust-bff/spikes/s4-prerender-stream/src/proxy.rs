@@ -64,6 +64,7 @@ use url::{Position, Url};
 use crate::{
     NO_STORE,
     body_cap::{BODY_READ_TIMEOUT, MESSAGE_BODY_TIMEOUT, ReadError, read_capped},
+    record_id::RecordId,
 };
 
 /// Longest request path plus query, in bytes, the server accepts on a fallback path.
@@ -121,10 +122,12 @@ const PAGE_ROOTS: [&str; 10] = [
     "repos",
     "remotes",
     "credentials",
-    "catalog",
     "box-tokens",
-    "capabilities",
+    "submit",
+    "layers",
 ];
+
+const USER_PAGES: [&str; 1] = ["capabilities"];
 
 const NEXT_KEEP: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -517,17 +520,25 @@ fn login_redirect(method: &Method, uri: &Uri) -> Option<HeaderValue> {
     if target.len() > MAX_NEXT_LENGTH {
         return None;
     }
-    let root = uri.path().strip_prefix('/')?.split('/').next()?;
-    if !PAGE_ROOTS.contains(&root) && root != "enroll" {
+    let segments: Vec<&str> = uri.path().strip_prefix('/')?.split('/').collect();
+    if !page(&segments) && segments.first() != Some(&"enroll") {
         return None;
     }
     let location = format!("/login?next={}", utf8_percent_encode(target, NEXT_KEEP));
     HeaderValue::from_str(&location).ok()
 }
 
-fn proxied(segments: &[&str]) -> bool {
+fn page(segments: &[&str]) -> bool {
     match segments {
         [root, ..] if PAGE_ROOTS.contains(root) => true,
+        ["users", id, user_page] => RecordId::parse(id).is_some() && USER_PAGES.contains(user_page),
+        _ => false,
+    }
+}
+
+fn proxied(segments: &[&str]) -> bool {
+    match segments {
+        _ if page(segments) => true,
         ["passkey", ceremony, step] => CEREMONIES.contains(ceremony) && STEPS.contains(step),
         ["static", "passkey.js" | "style.css"] | ["logout"] => true,
         ["enroll", code] => !code.is_empty(),

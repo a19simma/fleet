@@ -27,7 +27,7 @@ until the session read settles.
 	let mounted = $state(false);
 
 	const session = $derived(result?.kind === 'signed-in' ? result.session : undefined);
-	const groups = $derived(navGroups(session?.user.isAdmin === true));
+	const groups = $derived(navGroups(session?.user ?? { id: '', isAdmin: false }));
 
 	setContext(SESSION_CONTEXT, () => session);
 

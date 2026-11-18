@@ -11,7 +11,7 @@ function stub(status: number, body: unknown, calls: Request[] = []): FetchFn {
 	};
 }
 
-const GOOD = { user: { name: 'alice', isAdmin: true }, csrf: 'tok-1' };
+const GOOD = { user: { id: '7', name: 'alice', isAdmin: true }, csrf: 'tok-1' };
 
 describe('loadSession', () => {
 	test('session_signed_in_returns_user_admin_and_csrf', async () => {
@@ -62,7 +62,13 @@ describe('loadSession', () => {
 			{ user: { name: 1, isAdmin: false }, csrf: 'x' },
 			{ user: { name: 'a', isAdmin: false }, csrf: '' },
 			{ user: { name: 'a', isAdmin: false }, csrf: 7 },
-			{ user: null, csrf: 'x' }
+			{ user: null, csrf: 'x' },
+			{ user: { name: 'a', isAdmin: false }, csrf: 'x' },
+			...['', '0', '07', '-1', '+1', '1.5', '1e3', ' 7', '7 ', '7\n', '\u0667', '9223372036854775808', 'x'].map((id) => ({
+				user: { id, name: 'a', isAdmin: false },
+				csrf: 'x'
+			})),
+			{ user: { id: 7, name: 'a', isAdmin: false }, csrf: 'x' }
 		];
 		for (const body of bad) {
 			const text = typeof body === 'string' ? body : JSON.stringify(body);
@@ -71,7 +77,7 @@ describe('loadSession', () => {
 	});
 
 	test('session_drops_unknown_fields', async () => {
-		const r = await loadSession(stub(200, { ...GOOD, extra: 1, user: { ...GOOD.user, id: 'u' } }), '/jobs');
+		const r = await loadSession(stub(200, { ...GOOD, extra: 1, user: { ...GOOD.user, extra: 'u' } }), '/jobs');
 		expect(r).toEqual({ kind: 'signed-in', session: GOOD });
 	});
 

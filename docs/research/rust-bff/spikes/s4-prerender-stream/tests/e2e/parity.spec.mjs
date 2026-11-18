@@ -98,7 +98,7 @@ test('F5 session resolves from the cookie; signed out goes to /login?next=, unav
   const api = await raw(`${stack.origin}/api/session`, { headers: cookie });
   expect(api.status).toBe(200);
   expect(api.headers.get('cache-control')).toBe('no-store');
-  expect(JSON.parse(api.body)).toEqual({ user: { name: 'e2e-user', isAdmin: false }, csrf: CSRF });
+  expect(JSON.parse(api.body)).toEqual({ user: { id: '7', name: 'e2e-user', isAdmin: false }, csrf: CSRF });
 
   guard.allow(failedLoad(401));
   guard.allow(failedLoad(503));
@@ -115,7 +115,7 @@ test('F5 session resolves from the cookie; signed out goes to /login?next=, unav
   await idle(page);
 });
 
-test('F6 sidebar shows three groups, the user, a csrf sign-out form, Catalog for admins only', async ({ page, stack, control }) => {
+test('F6 sidebar shows three groups, the user, a csrf sign-out form, Capabilities for admins only and no Catalog', async ({ page, stack, control }) => {
   await page.goto(`${stack.origin}/boxes`);
   await settled(page);
   const nav = page.locator(NAV);
@@ -123,11 +123,13 @@ test('F6 sidebar shows three groups, the user, a csrf sign-out form, Catalog for
   await expect(nav.getByText('e2e-user')).toBeVisible();
   await expect(nav.locator('form[action="/logout"] input[name="csrf"]')).toHaveValue(CSRF);
   await expect(nav.locator('a[href="/catalog"]')).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: 'Capabilities' })).toHaveCount(0);
 
   await control.script('GetSession', { ok: { ...BASELINE.GetSession.ok, isAdmin: true } });
   await page.reload();
   await settled(page);
-  await expect(nav.locator('a[href="/catalog"]')).toHaveText('Catalog');
+  await expect(nav.locator('a[href="/catalog"]')).toHaveCount(0);
+  await expect(nav.locator('a[href="/users/7/capabilities"]').first()).toHaveText('Capabilities');
 });
 
 test('F7 unported nav links proxy to the web router with forwarding headers replaced', async ({ page, stack, control }) => {

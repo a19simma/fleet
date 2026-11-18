@@ -20,7 +20,7 @@ Run the suite: `npm ci && npx playwright install chromium && npm test` in `tests
 | F3 | `/readyz` | pass (fake) | pending live (L0) | "F3 /readyz is 200 on any answer but Unavailable and 503 on Unavailable or a slow upstream" | `tests/health.rs` |
 | F4 | `/tokens` 303 to `/account#tokens` | pass (fake) | pending live (L0) | "F4 /tokens answers 303 to /account#tokens" | `tests/health.rs` |
 | F5 | Session resolve | pass (fake) | pending live (L0) | "F5 session resolves from the cookie; signed out goes to /login?next=, unavailable shows 503 copy" | `tests/session.rs`, `tests/f22.rs`, `web/src/lib/session.test.ts` |
-| F6 | `(app)` layout and sidebar | pass (fake) | pending live (L0) | "F6 sidebar shows three groups, the user, a csrf sign-out form, Catalog for admins only" | `tests/session.rs`, `web/src/routes/shell.test.ts` |
+| F6 | `(app)` layout and sidebar | pass (fake) | pending live (L0) | "F6 sidebar shows three groups, the user, a csrf sign-out form, Capabilities for admins only and no Catalog" | `tests/session.rs`, `web/src/routes/shell.test.ts`, `web/src/lib/nav.test.ts` |
 | F7 | Unported nav links proxied | pass (fake) | pending live (L0) | "F7 unported nav links proxy to the web router with forwarding headers replaced" | `tests/proxy.rs` |
 | F8 | `/login` | pass (fake) | pending live (L0) | "F8 /login renders the passkey form with passkey.js; signed in goes to /jobs; no-JS POST is 400" | `tests/login.rs` |
 | F9 | Passkey ceremonies proxied | pass (fake) | pending live (L0) | "F9 passkey ceremonies proxy with Set-Cookie passed through and no CSRF header". `/passkey/add` is out of scope per plan F9. | `tests/proxy.rs` |
@@ -81,5 +81,6 @@ These rows pass, and s4 still differs from fleet-ui in the details below. Each i
 - F15: an invalid `?task=` is 400; fleet-ui drops it to no selection. The SPA sends the task id raw, never through `encodeURIComponent`.
 - F16: the BFF sends a heartbeat frame after 30 s of silence. fleet-ui streams plain text with no heartbeat. No flag or request field changes the interval.
 - F25: see above.
+- F6: fleet-server has no catalog page, so the sidebar has no Catalog link and `/catalog` is off the proxy allowlist. fleet-server's only capabilities page is the admin-gated `/users/{user_id}/capabilities`, so Capabilities shows for admins only and links to the signed-in user's own page; `GET /api/session` carries that id as the decimal string `user.id` (T50).
 
 Inferred, not part of the design: the live run in T26 reuses the same test names with a stack fixture pointed at the dev instance and skips the steps that script the fake, so rows that need a scripted upstream code (F3 Unavailable, F5 unavailable, F20 only passkey, F22) get their live check from a narrower case or stay fake-only.

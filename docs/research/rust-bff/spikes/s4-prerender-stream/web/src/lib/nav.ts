@@ -12,8 +12,20 @@ export interface NavGroup {
 	readonly links: readonly NavLink[];
 }
 
-/** The Run, Setup and Access groups of fleet-ui's `(app)` layout; Catalog only for admins. */
-export function navGroups(isAdmin: boolean): readonly NavGroup[] {
+/** The user a sidebar is built for: fleet-server's decimal user id and the admin flag. */
+export interface NavUser {
+	readonly id: string;
+	readonly isAdmin: boolean;
+}
+
+/**
+ * The Run, Setup and Access groups of fleet-ui's `(app)` layout.
+ *
+ * Capabilities links admins to fleet-server's `/users/{id}/capabilities` page for their own id,
+ * the only capabilities page fleet-server has; it refuses members. fleet-server has no catalog
+ * page, so no Catalog link.
+ */
+export function navGroups(user: NavUser): readonly NavGroup[] {
 	return [
 		{
 			id: 'nav-run',
@@ -33,8 +45,7 @@ export function navGroups(isAdmin: boolean): readonly NavGroup[] {
 				{ href: '/environments', label: 'Environments', reload: true },
 				{ href: '/repos', label: 'Repositories', reload: true },
 				{ href: '/remotes', label: 'Remotes', reload: true },
-				{ href: '/credentials', label: 'Credentials', reload: true },
-				...(isAdmin ? [{ href: '/catalog', label: 'Catalog', reload: true }] : [])
+				{ href: '/credentials', label: 'Credentials', reload: true }
 			]
 		},
 		{
@@ -42,7 +53,7 @@ export function navGroups(isAdmin: boolean): readonly NavGroup[] {
 			label: 'Access',
 			links: [
 				{ href: '/box-tokens', label: 'Box tokens', reload: true },
-				{ href: '/capabilities', label: 'Capabilities', reload: true }
+				...(user.isAdmin ? [{ href: `/users/${user.id}/capabilities`, label: 'Capabilities', reload: true }] : [])
 			]
 		}
 	];
