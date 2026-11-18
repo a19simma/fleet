@@ -42,7 +42,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: fleet-poc
-          image: harbor.simonmalm.com/fleet/fleet-poc@sha256:ed8de8805f23a7e8118ab13dbf03c6396b934f143b06f7594f2aa5af88165d4c
+          image: harbor.simonmalm.com/fleet/fleet-poc@sha256:759bf369c2af68bc65a89a030b731c775b626384df96d0fc6debf9c105874356
           args:
             - --port
             - "8080"
