@@ -95,6 +95,8 @@ use fleet_core::host::HostKind;
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceError, pull};
 mod ci;
+#[cfg(test)]
+mod claude_limit_tests;
 mod codex;
 mod kimi;
 mod preflight;
@@ -2223,6 +2225,7 @@ impl<R: Reporter> AgentRunner<R> {
                     if !lines.line.is_empty() {
                         let line = lines.line.strip_suffix(b"\n").unwrap_or(&lines.line);
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        stream.observe_agent_line(line);
                         stream.push(&redactor, &String::from_utf8_lossy(line));
                         lines.line.clear();
                     }
@@ -2725,6 +2728,25 @@ impl<'a, R: Reporter> Stream<'a, R> {
             result_text: self.result_text.take(),
             model: self.model.take(),
             limits: Some(std::mem::take(&mut self.limits)),
+        }
+    }
+
+    /// Hands one raw agent stdout line of a Claude job to the Claude limit parser.
+    ///
+    /// Only agent stdout reaches this, never setup, finish or note lines, and judge jobs and
+    /// other agents are skipped, so no other output can mark the Credential.
+    fn observe_agent_line(&self, line: &[u8]) {
+        let claude = self.job.kind() != JobKind::Judge
+            && crate::agent::resolve(&self.job.agent)
+                .is_some_and(|runner| runner.name() == crate::agent::CLAUDE);
+        if !claude {
+            return;
+        }
+        if let Some(signal) = crate::limit::claude::parse_line(
+            line,
+            crate::limit::unix_ms(std::time::SystemTime::now()),
+        ) {
+            self.limits.observe(signal);
         }
     }
 
