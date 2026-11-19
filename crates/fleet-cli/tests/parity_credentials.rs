@@ -773,8 +773,10 @@ fn cli_pool_members(out: &str) -> Vec<String> {
     for line in out.lines() {
         if let Some(member) = line.strip_prefix('\t') {
             if !member.starts_with('\t') {
-                let label = member.split('\t').next().unwrap_or_default();
-                members.push(format!("{kind}@{label}"));
+                let mut cells = member.split('\t');
+                let label = cells.next().unwrap_or_default();
+                let print = cells.nth(2).unwrap_or_default();
+                members.push(format!("{kind}@{label}@{print}"));
             }
         } else {
             kind = line.split('\t').next().unwrap_or_default();
@@ -820,7 +822,12 @@ fn web_pool_members(page: &str) -> impl Iterator<Item = String> + '_ {
                     .nth(1)
                     .and_then(|rest| rest.split("</span>").next())
                     .unwrap_or_default();
-                format!("{kind}@{}", unescape(label))
+                let print = row
+                    .split("<span class=\"text-meta block break-all font-mono\">")
+                    .nth(1)
+                    .and_then(|rest| rest.split("</span>").next())
+                    .unwrap_or_default();
+                format!("{kind}@{}@{print}", unescape(label))
             })
             .collect::<Vec<_>>()
     })
@@ -1317,15 +1324,15 @@ const CLI_LIST_FIXTURE: &str = "1\tclaude_subscription_token\tfp1\t-\t-\t-\n2\tc
 const CLI_POOLS_FIXTURE: &str = "claude_subscription_token\t2 of 8\n\twork\t1\tNo data\tfp1\tnever observed\n\t\t5h\tOk\t-\t-\t-\n\tR&D <x>\t2\tNo data\tfp2\tnever observed\n";
 
 fn web_page_fixture(first: &str) -> String {
-    let row = |label: &str| {
+    let row = |label: &str, print: &str| {
         format!(
-            "<tr role=\"row\" data-state=\"Ok\"><td role=\"cell\" data-label=\"Status\"><span class=\"status\">Ok</span></td><th class=\"pool-credential\" scope=\"row\"><div><span class=\"block\">{label}</span><span class=\"text-meta block\">fp</span></div></th></tr>"
+            "<tr role=\"row\" data-state=\"Ok\"><td role=\"cell\" data-label=\"Status\"><span class=\"status\">Ok</span></td><th class=\"pool-credential\" scope=\"row\"><div><span class=\"block\">{label}</span><span class=\"text-meta block break-all font-mono\">{print}</span></div></th></tr>"
         )
     };
     format!(
         "<tr data-kind=\"forgejo_pat\" data-host=\"git.example.com\"><span class=\"badge-success\"></span></tr><section id=\"pool-claude_subscription_token\" aria-labelledby=\"x\"><table>{}{}</table></section>",
-        row(first),
-        row("R&amp;D &lt;x&gt;")
+        row(first, "fp1"),
+        row("R&amp;D &lt;x&gt;", "fp2")
     )
 }
 
@@ -1338,14 +1345,14 @@ fn mismatched(cli: &[String], web: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn both_surfaces_key_pool_members_by_kind_and_label() {
+fn both_surfaces_key_pool_members_by_kind_label_and_fingerprint() {
     let cli = kinds_in_cli_list(CLI_LIST_FIXTURE, Some(CLI_POOLS_FIXTURE));
     let web = web_stored_kinds(&web_page_fixture("work"));
     assert_eq!(
         cli,
         vec![
-            "claude_subscription_token@R&D <x>",
-            "claude_subscription_token@work",
+            "claude_subscription_token@R&D <x>@fp2",
+            "claude_subscription_token@work@fp1",
             "forgejo_pat@git.example.com",
         ]
     );
@@ -1380,6 +1387,24 @@ fn drop_work_label(page: &str) -> String {
     )
 }
 
+fn exchange_work_and_spare(page: &str) -> String {
+    page.replacen(
+        "<span class=\"block\">work</span>",
+        "<span class=\"block\">\u{0}</span>",
+        1,
+    )
+    .replacen(
+        "<span class=\"block\">spare</span>",
+        "<span class=\"block\">work</span>",
+        1,
+    )
+    .replacen(
+        "<span class=\"block\">\u{0}</span>",
+        "<span class=\"block\">spare</span>",
+        1,
+    )
+}
+
 async fn live_labeled_list(pool: PgPool, web_view: fn(&str) -> String) -> (Outcome, Outcome) {
     let rig = Box::pin(Rig::start(pool, DEFAULT)).await;
     let case = Case {
@@ -1389,6 +1414,25 @@ async fn live_labeled_list(pool: PgPool, web_view: fn(&str) -> String) -> (Outco
     let cli = run_case(&rig, Surface::Cli, case).await;
     let web = run_case(&rig, Surface::Web, case).await;
     (cli, web)
+}
+
+fn pooled(kind: &str, label: &str, value: &str) -> String {
+    format!(
+        "{kind}@{label}@{}",
+        fingerprint(&Secret::new(value.to_owned()))
+    )
+}
+
+fn member(label: &str, value: &str) -> String {
+    pooled("claude_subscription_token", label, value)
+}
+
+fn seeded_api_key() -> String {
+    pooled(
+        "anthropic_api_key",
+        "default",
+        value_of("anthropic_api_key"),
+    )
 }
 
 fn listed(outcome: &Outcome) -> Vec<String> {
@@ -1402,9 +1446,9 @@ fn listed(outcome: &Outcome) -> Vec<String> {
 async fn live_list_compares_two_labeled_members_of_one_pool(pool: PgPool) {
     let (cli, web) = live_labeled_list(pool, str::to_owned).await;
     let want = vec![
-        "anthropic_api_key@default".to_owned(),
-        "claude_subscription_token@spare".to_owned(),
-        "claude_subscription_token@work".to_owned(),
+        seeded_api_key(),
+        member("spare", CLAUDE_SPARE),
+        member("work", CLAUDE_WORK),
     ];
     assert_eq!(listed(&cli), want);
     assert_eq!(listed(&web), want);
@@ -1418,9 +1462,9 @@ async fn live_list_goes_red_when_the_web_swaps_a_label(pool: PgPool) {
     assert_eq!(
         listed(&web),
         vec![
-            "anthropic_api_key@default".to_owned(),
-            "claude_subscription_token@spare".to_owned(),
-            "claude_subscription_token@spare".to_owned(),
+            seeded_api_key(),
+            member("spare", CLAUDE_SPARE),
+            member("spare", CLAUDE_WORK),
         ]
     );
 }
@@ -1431,11 +1475,25 @@ async fn live_list_goes_red_when_the_web_drops_a_label(pool: PgPool) {
     assert!(!agree(&cli, &web), "drop passed: cli {cli:?} web {web:?}");
     assert_eq!(
         mismatched(&listed(&cli), &listed(&web)),
-        vec![
-            "claude_subscription_token@".to_owned(),
-            "claude_subscription_token@work".to_owned(),
-        ]
+        vec![member("", CLAUDE_WORK), member("work", CLAUDE_WORK),]
     );
+}
+
+#[sqlx::test]
+async fn live_list_goes_red_when_the_web_exchanges_two_labels(pool: PgPool) {
+    let (cli, web) = live_labeled_list(pool, exchange_work_and_spare).await;
+    assert!(
+        !agree(&cli, &web),
+        "exchange passed: cli {cli:?} web {web:?}"
+    );
+    let mut want = vec![
+        member("spare", CLAUDE_SPARE),
+        member("spare", CLAUDE_WORK),
+        member("work", CLAUDE_SPARE),
+        member("work", CLAUDE_WORK),
+    ];
+    want.sort();
+    assert_eq!(mismatched(&listed(&cli), &listed(&web)), want);
 }
 
 #[test]
@@ -1445,8 +1503,8 @@ fn a_label_the_surfaces_disagree_on_is_reported_as_a_mismatch() {
     assert_eq!(
         mismatched(&cli, &web),
         vec![
-            "claude_subscription_token@home".to_owned(),
-            "claude_subscription_token@work".to_owned(),
+            "claude_subscription_token@home@fp1".to_owned(),
+            "claude_subscription_token@work@fp1".to_owned(),
         ]
     );
 }
