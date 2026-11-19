@@ -21,6 +21,11 @@ use crate::cred::limit::LimitObservation;
 const OWNED_KIND: &str = "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 \
 AND tombstoned_at IS NULL FOR SHARE";
 
+const PICKED: &str = "SELECT credential_id FROM job_credential_pick \
+WHERE job_id = $1 AND attempt = $2 AND kind = $3";
+
+const JOB_USER: &str = "SELECT user_id FROM jobs WHERE job_id = $1";
+
 const LIVE_KIND: &str =
     "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND tombstoned_at IS NULL";
 
@@ -114,6 +119,40 @@ pub(super) async fn clear_disabled(
 }
 
 impl CredentialStore {
+    /// The Credential picked for `attempt` of `job_id` with exactly `kind`, read from
+    /// `job_credential_pick`, or `None` when that attempt holds no pick of that kind.
+    ///
+    /// Never falls back to a pick of another kind in the same group.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Db`] when the query fails.
+    pub async fn picked_credential(
+        &self,
+        job_id: &str,
+        attempt: i32,
+        kind: CredentialKind,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(sqlx::query_scalar(PICKED)
+            .bind(job_id)
+            .bind(attempt)
+            .bind(kind.wire_name())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// The owning User of `job_id`, or `None` for an unknown Job.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Db`] when the query fails.
+    pub async fn job_owner(&self, job_id: &str) -> Result<Option<i64>, StoreError> {
+        Ok(sqlx::query_scalar(JOB_USER)
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
     /// Records limit observations for one Credential of `user_id` (ADR-0086).
     ///
     /// Locks the pool row of the observations' kind, then for each observation upserts the

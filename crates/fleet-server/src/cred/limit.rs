@@ -36,6 +36,8 @@ pub const REASON_UTILIZATION: &str = "limit utilization out of range";
 pub const REASON_RESET_AT: &str = "limit reset too far ahead";
 /// Refusal for `observed_at` outside the stored range.
 pub const REASON_OBSERVED_AT: &str = "limit observation time out of range";
+/// Refusal for an observation with `source = manual` from a Box: manual is server-only.
+pub const REASON_MANUAL_FROM_BOX: &str = "manual limit source is server-only";
 /// Refusal for a report with too many observations.
 pub const REASON_TOO_MANY: &str = "too many limit observations";
 
@@ -65,6 +67,8 @@ pub enum LimitError {
     ObservedAt,
     /// The report holds more observations than the cap.
     TooMany,
+    /// A Box sent `source = manual`.
+    ManualFromBox,
 }
 
 impl LimitError {
@@ -82,6 +86,7 @@ impl LimitError {
             Self::ResetAt => REASON_RESET_AT,
             Self::ObservedAt => REASON_OBSERVED_AT,
             Self::TooMany => REASON_TOO_MANY,
+            Self::ManualFromBox => REASON_MANUAL_FROM_BOX,
         }
     }
 }
@@ -235,6 +240,23 @@ pub fn parse_report(
     received_at: SystemTime,
 ) -> Result<Vec<LimitObservation>, LimitError> {
     parse_report_capped(wire, received_at, MAX_LIMIT_OBSERVATIONS)
+}
+
+/// Validates the observations of a Box `ReportJob` with [`parse_report`] and refuses the whole
+/// report when any observation has `source = manual`.
+///
+/// # Errors
+///
+/// Every refusal of [`parse_report`], and [`LimitError::ManualFromBox`].
+pub fn parse_box_report(
+    wire: &[CredentialLimitObservation],
+    received_at: SystemTime,
+) -> Result<Vec<LimitObservation>, LimitError> {
+    let parsed = parse_report(wire, received_at)?;
+    if parsed.iter().any(|o| o.source() == LimitSource::Manual) {
+        return Err(LimitError::ManualFromBox);
+    }
+    Ok(parsed)
 }
 
 /// [`parse_report`] with an explicit cap, so a test can shrink it.

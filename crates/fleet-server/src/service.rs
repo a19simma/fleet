@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fleet_core::ProfileError;
 use fleet_core::graph;
@@ -815,11 +815,18 @@ impl FleetWorker for FleetService {
         let request = request.into_inner();
         let name = validate_box(&request.r#box)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let limits = crate::cred::limit::parse_box_report(&request.limits, SystemTime::now())
+            .map_err(|err| Status::invalid_argument(err.reason()))?;
         let reply = self
             .store
             .report_job(&name, &request)
             .await
             .map_err(|err| worker_error(&err))?;
+        if let Some(credentials) = self.credentials.as_ref() {
+            credentials
+                .report_limits(&request.job_id, request.attempt, &limits)
+                .await?;
+        }
         Ok(Response::new(reply))
     }
 
