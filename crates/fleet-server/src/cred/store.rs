@@ -32,9 +32,11 @@ use super::seal::{Aad, SealError, Sealer};
 #[path = "app_lane.rs"]
 mod app_lane;
 mod limits;
+mod requeue;
 mod select;
 
 pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
+pub use requeue::{ERR_LIMITS_EXHAUSTED, LimitReport, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT};
 
 pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};
@@ -1099,6 +1101,8 @@ pub struct CredentialStore {
     file_repos: bool,
     clock: Arc<dyn Clock>,
     streak_cap: u32,
+    max_requeues: i16,
+    max_wait: Duration,
 }
 
 impl fmt::Debug for CredentialStore {
@@ -1163,7 +1167,8 @@ async fn require_host(
 /// Every pool path takes its locks in one order (ADR-0086), so two of them never wait on each
 /// other in a cycle:
 ///
-/// 1. the `jobs` row `FOR SHARE`, on a path that reads a lease;
+/// 1. the `jobs` row, `FOR SHARE` on a path that reads a lease and `FOR UPDATE` on the
+///    `ReportJob` path that records limits and requeues;
 /// 2. `credential_pools` rows `FOR UPDATE`, in ascending kind wire-name order;
 /// 3. `user_capabilities` rows `FOR SHARE`;
 /// 4. `git_hosts` rows `FOR SHARE`;
@@ -1171,8 +1176,8 @@ async fn require_host(
 /// 6. `credentials` rows, the `github_app` and `forgejo_pat` rows included.
 ///
 /// A path skips the steps it does not need and never goes back to an earlier one.
-/// `put_labelled`, `delete_for_host`, `record_limits`, `enable`, `select_for_job` and
-/// `release_for_job` follow it. Unlocked reads may come anywhere; a member set read before
+/// `put_labelled`, `delete_for_host`, `record_limits`, `enable`, `select_for_job`,
+/// `release_for_job` and the [`LimitReport`] hook follow it. Unlocked reads may come anywhere; a member set read before
 /// step 2 is never trusted for selection.
 async fn lock_pool(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1264,6 +1269,8 @@ impl CredentialStore {
             file_repos: false,
             clock: Arc::new(SystemClock),
             streak_cap: STREAK_SCAN_CAP,
+            max_requeues: MAX_CREDENTIAL_REQUEUES,
+            max_wait: MAX_EXHAUSTED_WAIT,
         }
     }
 
@@ -1279,6 +1286,16 @@ impl CredentialStore {
     #[must_use]
     pub const fn with_streak_cap(mut self, cap: u32) -> Self {
         self.streak_cap = cap;
+        self
+    }
+
+    /// Allows `max_requeues` credential limit requeues per Job instead of
+    /// [`MAX_CREDENTIAL_REQUEUES`] and a wait of at most `max_wait` instead of
+    /// [`MAX_EXHAUSTED_WAIT`]. A seam for tests that cross either cap cheaply.
+    #[must_use]
+    pub const fn with_requeue_caps(mut self, max_requeues: i16, max_wait: Duration) -> Self {
+        self.max_requeues = max_requeues;
+        self.max_wait = max_wait;
         self
     }
 
@@ -1814,8 +1831,11 @@ impl CredentialStore {
     /// Stickiness is per group: a repeat fetch in one attempt gets the credential the attempt
     /// already picked, of whichever group kind, as long as that credential stays usable, even
     /// when a more preferred kind has since become usable. When it has become unusable the
-    /// selection runs again and the attempt's pick rows of the other group kinds are deleted,
-    /// so `job_credential_pick` holds at most one agent row per attempt and group.
+    /// selection runs again and the attempt's pick rows of every other kind of the agent's
+    /// static group are deleted, so `job_credential_pick` holds at most one agent row per attempt
+    /// and group. The static group is fixed per agent (claude: `anthropic_api_key` and
+    /// `claude_subscription_token`; kimi: `kimi_membership_key` and `kimi_platform_key`; codex:
+    /// `codex_api_key`), so a row of a kind whose members were all removed is deleted too.
     ///
     /// When no kind of the group has a usable member the release fails with
     /// [`StoreError::NoUsable`], naming the kind with the earliest known reset across the group
@@ -1929,7 +1949,8 @@ impl CredentialStore {
         let user_id: i64 = lease.try_get("user_id")?;
         let agent: String = lease.try_get("agent")?;
         let repo: String = lease.try_get("repo")?;
-        let mut pools = agent_kinds(&agent).to_vec();
+        let group = agent_kinds(&agent);
+        let mut pools = group.to_vec();
         pools.sort_by_key(|kind| kind.wire_name());
         for kind in pools {
             lock_pool(&mut tx, user_id, kind).await?;
@@ -1957,7 +1978,7 @@ impl CredentialStore {
         if forgejo {
             let target = target.ok_or(StoreError::NoHostCredential)?;
             return self
-                .release_forgejo(tx, (job_id, attempt), user_id, found, host, &target)
+                .release_forgejo(tx, (job_id, attempt, group), user_id, found, host, &target)
                 .await;
         }
         let forge = found
@@ -1979,7 +2000,7 @@ impl CredentialStore {
         if forge_expired || found.iter().all(|(_, kind, _)| kind.is_forge()) {
             return Err(StoreError::Expired);
         }
-        self.pick_agents(&mut tx, user_id, job_id, attempt, &mut found)
+        self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
             .await?;
         let lane = self.app_lane(&mut tx, user_id, forge, &found).await?;
         let mut released = Vec::with_capacity(found.len());
@@ -2111,7 +2132,7 @@ impl CredentialStore {
     async fn release_forgejo(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        (job_id, attempt): (&str, i32),
+        (job_id, attempt, group): (&str, i32, &[CredentialKind]),
         user_id: i64,
         mut found: Vec<(i64, CredentialKind, bool)>,
         mut host: ReleasedHost,
@@ -2132,7 +2153,7 @@ impl CredentialStore {
         if pat_expired || found.is_empty() {
             return Err(StoreError::Expired);
         }
-        self.pick_agents(&mut tx, user_id, job_id, attempt, &mut found)
+        self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
             .await?;
         let mut released = Vec::with_capacity(found.len());
         let mut ids = Vec::with_capacity(found.len() + 1);

@@ -817,16 +817,20 @@ impl FleetWorker for FleetService {
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let limits = crate::cred::limit::parse_box_report(&request.limits, SystemTime::now())
             .map_err(|err| Status::invalid_argument(err.reason()))?;
+        let class = request
+            .error_class
+            .map(fleet_proto::pool::core_error_class)
+            .transpose()
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let hook = self
+            .credentials
+            .as_ref()
+            .map(|credentials| credentials.report_hook(limits, class));
         let reply = self
             .store
-            .report_job(&name, &request)
+            .report_job_with(&name, &request, hook.as_ref())
             .await
             .map_err(|err| worker_error(&err))?;
-        if let Some(credentials) = self.credentials.as_ref() {
-            credentials
-                .report_limits(&request.job_id, request.attempt, &limits)
-                .await?;
-        }
         Ok(Response::new(reply))
     }
 

@@ -21,7 +21,7 @@ use crate::cred::limit::LimitObservation;
 const OWNED_KIND: &str = "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 \
 AND tombstoned_at IS NULL FOR SHARE";
 
-const PICKED: &str = "SELECT credential_id FROM job_credential_pick \
+pub(super) const PICKED: &str = "SELECT credential_id FROM job_credential_pick \
 WHERE job_id = $1 AND attempt = $2 AND kind = $3";
 
 const JOB_USER: &str = "SELECT user_id FROM jobs WHERE job_id = $1";
@@ -118,6 +118,65 @@ pub(super) async fn clear_disabled(
     Ok(())
 }
 
+/// Writes `observations` of one Credential inside `tx`, under the pool row lock the caller
+/// holds. See [`CredentialStore::record_limits`] for the rules.
+pub(super) async fn write_limits(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    credential_id: i64,
+    job_id: Option<&str>,
+    observations: &[LimitObservation],
+    streak_cap: u32,
+) -> Result<(), StoreError> {
+    for obs in observations {
+        let (reset_at_ms, reason) = match (obs.status(), obs.reset_at_ms()) {
+            (LimitStatus::Exhausted, None) => {
+                let earlier: Vec<bool> = sqlx::query_scalar(PRIOR_HITS)
+                    .bind(credential_id)
+                    .bind(obs.window().wire_name())
+                    .bind(obs.observed_at_ms())
+                    .bind(i64::from(streak_cap))
+                    .fetch_all(&mut **tx)
+                    .await?;
+                let prior = earlier.iter().take_while(|hit| **hit).count();
+                let hits = u32::try_from(prior).unwrap_or(u32::MAX).saturating_add(1);
+                let reset = obs
+                    .observed_at_ms()
+                    .saturating_add(duration_ms(cooldown_for(hits)));
+                (Some(reset), LimitReason::Cooldown)
+            }
+            (_, reset) => (reset, obs.reason()),
+        };
+        sqlx::query(UPSERT_LIMIT)
+            .bind(credential_id)
+            .bind(obs.window().wire_name())
+            .bind(obs.status().wire_name())
+            .bind(obs.remaining())
+            .bind(obs.limit())
+            .bind(obs.utilization_bp().map(i32::from))
+            .bind(reset_at_ms)
+            .bind(obs.observed_at_ms())
+            .bind(obs.source().wire_name())
+            .bind(reason.wire_name())
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(INSERT_EVENT)
+            .bind(credential_id)
+            .bind(job_id)
+            .bind(obs.window().wire_name())
+            .bind(obs.status().wire_name())
+            .bind(obs.remaining())
+            .bind(obs.limit())
+            .bind(obs.utilization_bp().map(i32::from))
+            .bind(obs.reset_at_ms())
+            .bind(obs.observed_at_ms())
+            .bind(obs.source().wire_name())
+            .bind(obs.reason().wire_name())
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 impl CredentialStore {
     /// The Credential picked for `attempt` of `job_id` with exactly `kind`, read from
     /// `job_credential_pick`, or `None` when that attempt holds no pick of that kind.
@@ -192,53 +251,14 @@ impl CredentialStore {
             Some(name) if kind_of(&name)? == kind => {}
             _ => return Err(StoreError::NotFound),
         }
-        for obs in observations {
-            let (reset_at_ms, reason) = match (obs.status(), obs.reset_at_ms()) {
-                (LimitStatus::Exhausted, None) => {
-                    let earlier: Vec<bool> = sqlx::query_scalar(PRIOR_HITS)
-                        .bind(credential_id)
-                        .bind(obs.window().wire_name())
-                        .bind(obs.observed_at_ms())
-                        .bind(i64::from(self.streak_cap))
-                        .fetch_all(&mut *tx)
-                        .await?;
-                    let prior = earlier.iter().take_while(|hit| **hit).count();
-                    let hits = u32::try_from(prior).unwrap_or(u32::MAX).saturating_add(1);
-                    let reset = obs
-                        .observed_at_ms()
-                        .saturating_add(duration_ms(cooldown_for(hits)));
-                    (Some(reset), LimitReason::Cooldown)
-                }
-                (_, reset) => (reset, obs.reason()),
-            };
-            sqlx::query(UPSERT_LIMIT)
-                .bind(credential_id)
-                .bind(obs.window().wire_name())
-                .bind(obs.status().wire_name())
-                .bind(obs.remaining())
-                .bind(obs.limit())
-                .bind(obs.utilization_bp().map(i32::from))
-                .bind(reset_at_ms)
-                .bind(obs.observed_at_ms())
-                .bind(obs.source().wire_name())
-                .bind(reason.wire_name())
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(INSERT_EVENT)
-                .bind(credential_id)
-                .bind(job_id)
-                .bind(obs.window().wire_name())
-                .bind(obs.status().wire_name())
-                .bind(obs.remaining())
-                .bind(obs.limit())
-                .bind(obs.utilization_bp().map(i32::from))
-                .bind(obs.reset_at_ms())
-                .bind(obs.observed_at_ms())
-                .bind(obs.source().wire_name())
-                .bind(obs.reason().wire_name())
-                .execute(&mut *tx)
-                .await?;
-        }
+        write_limits(
+            &mut tx,
+            credential_id,
+            job_id,
+            observations,
+            self.streak_cap,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }

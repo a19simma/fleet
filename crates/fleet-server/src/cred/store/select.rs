@@ -51,10 +51,10 @@ picked_at = EXCLUDED.picked_at";
 const WRITE_LAST_PICKED: &str =
     "UPDATE credentials SET last_picked_at = to_timestamp($2::bigint / 1000.0) WHERE id = $1";
 
-struct Member {
-    id: i64,
-    usable: bool,
-    free_at_ms: Option<i64>,
+pub(super) struct Member {
+    pub(super) id: i64,
+    pub(super) usable: bool,
+    pub(super) free_at_ms: Option<i64>,
 }
 
 /// Picks the Credential of `kind` for `attempt` of `job_id` inside `tx` (ADR-0086).
@@ -109,7 +109,7 @@ pub(super) async fn select_in(
 /// Reads the live members of the pool of `user_id` and `kind` in selection order.
 ///
 /// The caller holds the pool row lock.
-async fn members(
+pub(super) async fn members(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
     kind: CredentialKind,
@@ -172,13 +172,15 @@ async fn group_sticky(
 impl CredentialStore {
     /// Replaces the agent rows of `found` with one picked Credential for the agent group.
     ///
-    /// The group is the agent kinds present in `found`, whose pools the caller has already
-    /// locked in the order stated on `lock_pool`. Stickiness is per group: when the attempt
+    /// `group` is the static kind group of the Job's agent, whose pools the caller has already
+    /// locked in the order stated on `lock_pool`; selection tries the group kinds present in
+    /// `found`. Stickiness is per group: when the attempt
     /// already holds a pick of any group kind and that Credential is still usable, it is
     /// returned and nothing is written, even when a more preferred kind has become usable.
     /// Otherwise runs [`select_in`] per kind in `AGENT_KIND_PREFERENCE` order and stops at the
     /// first kind that yields a Credential, then deletes the attempt's pick rows of every other
-    /// group kind, so an attempt holds at most one agent pick per group. The agent row put back is the id [`select_in`] returns, so
+    /// kind of `group`, present in `found` or not, so an attempt holds at most one agent pick
+    /// per group. The agent row put back is the id [`select_in`] returns, so
     /// a member `found` lacks can never leave the group without a credential. When no kind has a
     /// usable member, fails with [`StoreError::NoUsable`] for the kind with the earliest known
     /// reset across the group, or the most preferred kind when none is known; nothing was
@@ -189,6 +191,7 @@ impl CredentialStore {
         user_id: i64,
         job_id: &str,
         attempt: i32,
+        group: &[CredentialKind],
         found: &mut Vec<(i64, CredentialKind, bool)>,
     ) -> Result<(), StoreError> {
         let mut kinds: Vec<CredentialKind> = found
@@ -205,7 +208,7 @@ impl CredentialStore {
             found.push((id, kind, false));
             return Ok(());
         }
-        let names: Vec<String> = kinds.iter().map(|k| k.wire_name().to_owned()).collect();
+        let names: Vec<String> = group.iter().map(|k| k.wire_name().to_owned()).collect();
         let mut picked = None;
         let mut refusal: Option<(CredentialKind, Option<i64>)> = None;
         for kind in kinds {

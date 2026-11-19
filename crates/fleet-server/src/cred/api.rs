@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret, validate};
 use fleet_core::pool::CredentialLabel;
+use fleet_proto::pool::ErrorClass;
 use fleet_proto::v1::{
     CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetJobCredentialsReply,
     GitIdentity, JobCredential, JobHostCredential, ListCredentialsReply, PutCredentialRequest,
@@ -19,7 +20,7 @@ use super::github::{GithubApi, GithubError, GithubUser, MAX_EXPIRY_MS};
 use super::limit::LimitObservation;
 use super::repo_api::RepoService;
 use super::store::{
-    CredentialStore, CredentialSummary, DEFAULT_LABEL, ReleasedCredential, StoreError,
+    CredentialStore, CredentialSummary, DEFAULT_LABEL, LimitReport, ReleasedCredential, StoreError,
     credential_host,
 };
 
@@ -137,63 +138,16 @@ impl CredentialService {
         }
     }
 
-    /// Records the validated limit observations of a Box report for `attempt` of `job_id`
-    /// (ADR-0086).
-    ///
-    /// Each observation goes to the Credential that `job_credential_pick` holds for the
-    /// attempt and the observation's exact kind, through
-    /// [`CredentialStore::picked_credential`]. An observation whose kind has no pick is dropped
-    /// and touches no Credential. Call it only after the lease check of the report passed.
-    ///
-    /// # Errors
-    ///
-    /// `UNAVAILABLE` when storage fails, `NOT_FOUND` when a picked Credential is gone.
-    pub async fn report_limits(
+    /// The [`ReportHook`](crate::store::ReportHook) that records the validated limit
+    /// `observations` of a Box report and acts on its error `class` inside the report
+    /// transaction (ADR-0086). See [`CredentialStore::report_hook`].
+    #[must_use]
+    pub fn report_hook(
         &self,
-        job_id: &str,
-        attempt: u32,
-        observations: &[LimitObservation],
-    ) -> Result<(), Status> {
-        let Ok(attempt) = i32::try_from(attempt) else {
-            return Ok(());
-        };
-        if observations.is_empty() {
-            return Ok(());
-        }
-        let Some(user_id) = self
-            .store
-            .job_owner(job_id)
-            .await
-            .map_err(|e| store_status(&e))?
-        else {
-            return Ok(());
-        };
-        let mut kinds: Vec<CredentialKind> = Vec::new();
-        for obs in observations {
-            if !kinds.contains(&obs.kind()) {
-                kinds.push(obs.kind());
-            }
-        }
-        for kind in kinds {
-            let Some(credential_id) = self
-                .store
-                .picked_credential(job_id, attempt, kind)
-                .await
-                .map_err(|e| store_status(&e))?
-            else {
-                continue;
-            };
-            let batch: Vec<LimitObservation> = observations
-                .iter()
-                .filter(|o| o.kind() == kind)
-                .copied()
-                .collect();
-            self.store
-                .record_limits(user_id, credential_id, Some(job_id), &batch)
-                .await
-                .map_err(|e| store_status(&e))?;
-        }
-        Ok(())
+        observations: Vec<LimitObservation>,
+        class: Option<ErrorClass>,
+    ) -> LimitReport<'_> {
+        self.store.report_hook(observations, class)
     }
 
     /// Enables the repository registry RPCs.

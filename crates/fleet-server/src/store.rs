@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::model_allowlist::{ModelAllowlist, ModelDenied};
@@ -20,6 +23,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::batches::{self, BatchInvalid};
+use crate::cred::clock::{Clock, SystemClock};
 use crate::environments::{self, EnvPin, EnvRequest, PinRefusal};
 use crate::jobs::{
     JobInvalid, MAX_CHUNKS_PER_REPORT, MAX_PHASE_CHARS, MAX_PROGRESS_CHARS, MAX_TRANSCRIPT_BYTES,
@@ -295,6 +299,7 @@ claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
 box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
+AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
     job_columns!()
@@ -1069,15 +1074,68 @@ pub(crate) async fn default_pin_matches(
     )
 }
 
+/// The end of a report that matched its running row, as a [`ReportHook`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct ReportedJob<'a> {
+    /// The reported Job.
+    pub job_id: &'a str,
+    /// The attempt the report matched.
+    pub attempt: i32,
+    /// Whether the report set the terminal state `FAILED`.
+    pub failed: bool,
+}
+
+/// The future a [`ReportHook`] returns.
+pub type ReportHookFuture<'a> = Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
+
+/// Work that runs inside the transaction of [`Store::report_job_with`].
+///
+/// The hook runs after the Job row and every other report write, and only when the report
+/// matched its running row, so it never runs for a stale report. An error from the hook rolls
+/// the whole report back.
+pub trait ReportHook: Send + Sync {
+    /// Runs the hook in `tx` for the matched report `job`.
+    fn run<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Postgres>,
+        job: ReportedJob<'a>,
+    ) -> ReportHookFuture<'a>;
+}
+
+async fn run_hook<H: ReportHook + ?Sized>(
+    hook: &H,
+    tx: &mut Transaction<'static, Postgres>,
+    job_id: &str,
+    attempt: i32,
+    failed: bool,
+) -> Result<(), StoreError> {
+    let job = ReportedJob {
+        job_id,
+        attempt,
+        failed,
+    };
+    hook.run(tx, job).await
+}
+
+#[derive(Clone)]
+struct ClaimClock(Arc<dyn Clock>);
+
+impl fmt::Debug for ClaimClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClaimClock(..)")
+    }
+}
+
 /// Postgres-backed storage for events, box state and the session projection.
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: PgPool,
+    clock: ClaimClock,
     lease: Duration,
     max_ci_retries: u32,
     model_allowlist: Option<ModelAllowlist>,
     #[cfg(test)]
-    snapshot_gate: Option<std::sync::Arc<SnapshotGate>>,
+    snapshot_gate: Option<Arc<SnapshotGate>>,
 }
 
 #[cfg(test)]
@@ -1092,12 +1150,21 @@ impl Store {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            clock: ClaimClock(Arc::new(SystemClock)),
             lease: DEFAULT_LEASE,
             max_ci_retries: DEFAULT_CI_RETRIES,
             model_allowlist: None,
             #[cfg(test)]
             snapshot_gate: None,
         }
+    }
+
+    /// Reads the claim's `now` for the `not_before` check from `clock` instead of
+    /// [`SystemClock`].
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = ClaimClock(clock);
+        self
     }
 
     /// The connection pool, for modules that own their own tables.
@@ -1537,8 +1604,9 @@ impl Store {
     /// `FOR UPDATE SKIP LOCKED`, so concurrent claimers never take the same job. The job
     /// becomes `RUNNING` with the box, the attempt incremented, `claimed_at` set and the
     /// lease expiry one store lease after the claim. Cancelled and other non-queued jobs
-    /// are skipped. An empty queue returns `None`. The claim clears any Box layer pin of an
-    /// earlier attempt, and a static claim pins no Box layer.
+    /// are skipped, and so is a queued job whose `not_before` is after the store clock's now
+    /// (ADR-0086 requeue). An empty queue returns `None`. The claim clears any Box layer pin of
+    /// an earlier attempt, and a static claim pins no Box layer.
     ///
     /// # Errors
     ///
@@ -1577,6 +1645,7 @@ impl Store {
             .bind(box_name.as_str())
             .bind(self.lease.as_secs_f64())
             .bind(owner)
+            .bind(self.clock.0.now_ms())
             .fetch_optional(&mut *tx)
             .await?;
         let Some(row) = row else {
@@ -2277,6 +2346,23 @@ impl Store {
         box_name: &BoxName,
         request: &ReportJobRequest,
     ) -> Result<ReportJobReply, StoreError> {
+        self.report_job_with::<dyn ReportHook>(box_name, request, None)
+            .await
+    }
+
+    /// Stores a report like [`Store::report_job`] and runs `hook` in the same transaction,
+    /// after every report write and before the commit.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Store::report_job`], and any error of `hook`, which rolls the whole
+    /// report back.
+    pub async fn report_job_with<H: ReportHook + ?Sized>(
+        &self,
+        box_name: &BoxName,
+        request: &ReportJobRequest,
+        hook: Option<&H>,
+    ) -> Result<ReportJobReply, StoreError> {
         let job_id = request.job_id.as_str();
         let attempt = i32::try_from(request.attempt).map_err(|_| StoreError::StaleReport)?;
         let root_id = self.report_root(request).await?;
@@ -2354,6 +2440,10 @@ impl Store {
         }
         if terminal.is_some() {
             sqlx::query(END_CI).bind(job_id).execute(&mut *tx).await?;
+        }
+        if let Some(hook) = hook {
+            let failed = terminal.as_ref().is_some_and(|t| t.state == "FAILED");
+            run_hook(hook, &mut tx, job_id, attempt, failed).await?;
         }
         let mut acked: i64 = sqlx::query_scalar(TRANSCRIPT_PREFIX)
             .bind(job_id)
