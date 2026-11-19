@@ -153,6 +153,12 @@ fn parse_go_duration_drops_every_hostile_input() {
         ("bare dot", ".s".to_owned()),
         ("unknown unit", "6d".to_owned()),
         ("upper unit", "6S".to_owned()),
+        ("repeated unit", "1s1s".to_owned()),
+        ("repeated minute", "1m0s1m".to_owned()),
+        ("units out of order", "1s1m".to_owned()),
+        ("unit-less tail", "1m5".to_owned()),
+        ("negative", "-1s".to_owned()),
+        ("bare number", "5".to_owned()),
     ]);
     for (label, input) in table {
         assert_eq!(parse_go_duration(&input), None, "{label}");

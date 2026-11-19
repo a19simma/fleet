@@ -6,10 +6,9 @@ use fleet_core::credential::CredentialKind;
 use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
 
 use super::{
-    MAX_HEADER_VALUE_BYTES, RETRY_AFTER, Response, SPEND_LIMIT_CODE, WINDOW_HEADERS,
-    observe_response, parse_response,
+    RETRY_AFTER, Response, SPEND_LIMIT_CODE, WINDOW_HEADERS, observe_response, parse_response,
 };
-use crate::limit::{LimitSink, MAX_JSON_LINE_BYTES, Signal};
+use crate::limit::{LimitSink, MAX_HEADER_VALUE_BYTES, MAX_JSON_LINE_BYTES, Signal};
 
 const NOW_MS: u64 = 1_800_000_000_000;
 const RESET: &str = "2027-01-15T08:00:30Z";

@@ -9,8 +9,9 @@
 //! - The spend cap is a 429 whose body holds `error.details.error_code` equal to
 //!   [`SPEND_LIMIT_CODE`].
 //!
-//! Header names match ASCII case-insensitively. Each value passes [`check_header_value`] at
-//! [`MAX_HEADER_VALUE_BYTES`], then [`parse_u64`] or [`parse_rfc3339_ms`]. A missing, repeated
+//! Header names match ASCII case-insensitively. Each value passes
+//! [`check_header_value`](super::check_header_value) at
+//! [`MAX_HEADER_VALUE_BYTES`](super::MAX_HEADER_VALUE_BYTES), then [`parse_u64`] or [`parse_rfc3339_ms`]. A missing, repeated
 //! or bad value drops that one field and keeps the rest of the response. Only the headers named
 //! here are read: never `x-api-key`, `authorization` or any other.
 //!
@@ -22,8 +23,8 @@ use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
 
 use super::claude::Strict;
 use super::{
-    LimitSink, MAX_HEADER_VALUE_BYTES, MAX_JSON_LINE_BYTES, Signal, check_header_value,
-    parse_rfc3339_ms, parse_u64, status_signal,
+    LimitSink, MAX_JSON_LINE_BYTES, Signal, header, header_signal as signal, parse_rfc3339_ms,
+    parse_u64, status_signal,
 };
 
 /// One window and its limit, remaining and reset header names.
@@ -171,37 +172,6 @@ fn windows(
         });
     }
     (out, exhausted)
-}
-
-const fn signal(
-    window: Window,
-    status: LimitStatus,
-    reason: LimitReason,
-    reset_at_ms: Option<u64>,
-    now_ms: u64,
-) -> Signal {
-    Signal {
-        window,
-        status,
-        remaining: None,
-        limit: None,
-        utilization_bp: None,
-        reset_at_ms,
-        observed_at_ms: now_ms,
-        source: LimitSource::Header,
-        reason,
-    }
-}
-
-fn header(headers: &[(&str, &[u8])], name: &str) -> Option<String> {
-    let mut found = headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    let (_, value) = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    check_header_value(*value, MAX_HEADER_VALUE_BYTES).ok()
 }
 
 fn spend_limit(body: &[u8]) -> bool {

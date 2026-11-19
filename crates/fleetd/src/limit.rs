@@ -288,8 +288,10 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
 
 /// Parses a Go `time.Duration` string such as `6m0s`, `1h30m` or `250ms`.
 ///
-/// Units are `ns`, `us`, `ms`, `s`, `m` and `h`, ASCII only. A sign, a value past
-/// `i64::MAX` nanoseconds and any other byte drop the value. A bare `0` is zero.
+/// Units are `ns`, `us`, `ms`, `s`, `m` and `h`, ASCII only, each at most once and from the
+/// largest to the smallest, as Go's `Duration.String` writes them. A sign, a repeated or
+/// out-of-order unit, a value past `i64::MAX` nanoseconds and any other byte drop the value. A
+/// bare `0` is zero.
 #[must_use]
 pub fn parse_go_duration(text: &str) -> Option<Duration> {
     let b = text.as_bytes();
@@ -301,6 +303,7 @@ pub fn parse_go_duration(text: &str) -> Option<Duration> {
     }
     let max = u128::from(i64::MAX.unsigned_abs());
     let mut total: u128 = 0;
+    let mut last_unit = u128::MAX;
     let mut rest = b;
     while !rest.is_empty() {
         let int_len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
@@ -341,6 +344,10 @@ pub fn parse_go_duration(text: &str) -> Option<Duration> {
             b"h" => 3_600_000_000_000,
             _ => return None,
         };
+        if unit >= last_unit {
+            return None;
+        }
+        last_unit = unit;
         total = total
             .checked_add(int.checked_mul(unit)?)?
             .checked_add(frac.checked_mul(unit)? / scale)?;
@@ -362,6 +369,37 @@ pub const fn status_signal(code: u16) -> Option<(LimitStatus, LimitReason)> {
         429 => Some((LimitStatus::Exhausted, LimitReason::RateLimited)),
         401 | 403 => Some((LimitStatus::Disabled, LimitReason::AuthFailed)),
         _ => None,
+    }
+}
+
+fn header(headers: &[(&str, &[u8])], name: &str) -> Option<String> {
+    let mut found = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let (_, value) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    check_header_value(*value, MAX_HEADER_VALUE_BYTES).ok()
+}
+
+const fn header_signal(
+    window: Window,
+    status: LimitStatus,
+    reason: LimitReason,
+    reset_at_ms: Option<u64>,
+    now_ms: u64,
+) -> Signal {
+    Signal {
+        window,
+        status,
+        remaining: None,
+        limit: None,
+        utilization_bp: None,
+        reset_at_ms,
+        observed_at_ms: now_ms,
+        source: LimitSource::Header,
+        reason,
     }
 }
 
@@ -601,6 +639,7 @@ impl LimitSink {
 
 pub mod anthropic;
 pub mod claude;
+pub mod openai;
 
 #[cfg(test)]
 mod tests;
