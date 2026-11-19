@@ -639,6 +639,7 @@ impl LimitSink {
 
 pub mod anthropic;
 pub mod claude;
+pub mod kimi;
 pub mod openai;
 
 #[cfg(test)]
