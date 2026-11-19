@@ -235,8 +235,8 @@ async fn host_names(web: &Backend) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The put form: kind, label, priority, host and value. A full Pool's kind is a disabled
-/// option. The host select lists every registered host except `github.com`, which the
+/// The put form: kind, label, priority, host and value. A full Pool's kind stays selectable,
+/// marked full, so an existing label can be replaced; the store refuses a ninth member. The host select lists every registered host except `github.com`, which the
 /// empty-valued default option already stands for, and the service decides which kind fits
 /// which host. Agent kinds ignore the host and forge kinds the label.
 #[component]
@@ -253,7 +253,7 @@ async fn put_form(csrf: &str, hosts: &[String], full: &[CredentialKind]) -> Resu
                         <select class="select select-sm" id="credential-kind" name="kind">
                             for kind in CredentialKind::ALL {
                                 if full.contains(&kind) {
-                                    <option value=(kind.wire_name()) disabled="">(format!("{} (full)", kind_name(kind)))</option>
+                                    <option value=(kind.wire_name())>(format!("{} (full)", kind_name(kind)))</option>
                                 } else {
                                     <option value=(kind.wire_name())>(kind_name(kind))</option>
                                 }
@@ -267,8 +267,8 @@ async fn put_form(csrf: &str, hosts: &[String], full: &[CredentialKind]) -> Resu
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-priority">"Priority"</label>
-                        <input class="input input-sm" id="credential-priority" type="number" name="priority" min="0" max=(max_priority.as_str()) step="1" value="100" aria-describedby="credential-priority-help">
-                        <span class="text-meta" id="credential-priority-help">"Lower is picked first. Default 100."</span>
+                        <input class="input input-sm" id="credential-priority" type="number" name="priority" min="0" max=(max_priority.as_str()) step="1" placeholder="100" aria-describedby="credential-priority-help">
+                        <span class="text-meta" id="credential-priority-help">"Lower is picked first. Empty keeps the current priority, or 100 for a new label."</span>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-host">"Host"</label>
@@ -451,7 +451,7 @@ async fn enable(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<Se
                 .and_then(|info| CredentialKind::from_wire_name(&info.kind));
             Ok(back_to(ENABLED, kind))
         }
-        Err(status) => Ok(back(notice_for(&status))),
+        Err(status) => Ok(back_to(notice_for(&status), posted_kind(&form))),
     }
 }
 

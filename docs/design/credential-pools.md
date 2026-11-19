@@ -9,7 +9,7 @@ The page answers one question first: can jobs of each agent kind get a credentia
 - Pools render on `/credentials`, above the forge table. The page has three parts in this order: one section per agent kind, then "Forge credentials" (today's table, filtered to `github_pat`, `github_app`, `forgejo_pat`), then the add form.
 - Data: `ListCredentialPools` for agent kinds, `ListCredentials` for forge kinds, `EnableCredential`, `PutCredential` (with `label`, `priority`), `DeleteCredential`.
 - New routes:
-  - `POST /credentials/enable` (csrf, id)
+  - `POST /credentials/enable` (csrf, id, kind)
   - `GET /credentials/remove?id=N` (confirm page)
   - `POST /credentials/delete` (existing)
 - Every POST redirects to `/credentials?notice=<code>#pool-<kind>`, so the browser lands on the affected section. Notices stay fixed codes; no user input is echoed.
@@ -97,7 +97,7 @@ The member status is the worst window status in the order above. A member with n
 | Exhausted | 0 usable, ≥1 member Exhausted, none usable | `notice-warning` above table: "No usable credential. Jobs of this kind wait until <HH:MM UTC>, in <Xh Ym>." The time is the earliest `reset_at` in the pool. |
 | All disabled | Every member Disabled | `notice-error`: "Every credential in this pool needs you. Jobs of this kind fail until you enable or replace one." |
 | Mixed exhausted and disabled, 0 usable | as named | Exhausted notice, plus a second sentence: "N credentials are disabled and need you." |
-| Full | N = 8 | Count in warning colour "8 of 8, full". The kind's option in the add form is `disabled` with suffix " (full)". |
+| Full | N = 8 | Count in warning colour "8 of 8, full". The kind's option in the add form stays selectable with suffix " (full)", so an existing label can be replaced. A ninth label gets `pool_full`. |
 | Limit state unavailable | Pool RPC fails but credential list succeeds | Page-level `notice-error`: "Limit state is unavailable. Showing credentials without it." Window and Observed columns are omitted. Not built: the page fails with an error when the pool call fails. |
 
 Loading: none. The page is server rendered. Submitting: native form submit, buttons carry no spinner. Focus: `:focus-visible` 2px link outline, 1px offset (existing rule).
@@ -108,9 +108,9 @@ Loading: none. The page is server rendered. Submitting: native form submit, butt
 
 The form sits under the heading `<h2>Add a credential</h2>` and posts to `POST /credentials/put` with these fields, in order:
 
-1. Kind: `<select>` of every kind. Agent kinds show their display names, and full pools are `disabled` with " (full)".
+1. Kind: `<select>` of every kind. Agent kinds show their display names, and full pools carry the suffix " (full)" and stay selectable.
 2. Label: `<input type="text" maxlength="64" autocomplete="off">`, default empty, not required. An empty label saves as `default`. Help text (Meta, muted, linked via `aria-describedby`): "Labels are 1 to 64 printable ASCII characters, with no space at either end. Saving an existing label replaces that credential's value. A removed label can be reused. Forge kinds ignore the label."
-3. Priority: `<input type="number" min="0" max="32767" step="1" value="100">`. Help: "Lower is picked first. Default 100."
+3. Priority: `<input type="number" min="0" max="32767" step="1" placeholder="100">`, empty by default. An empty field keeps the stored priority when the label exists and gives 100 for a new label. Help: "Lower is picked first. Empty keeps the current priority, or 100 for a new label."
 4. Host: unchanged, shown for all kinds. Agent kinds ignore it (open question 4).
 5. Value: `<input type="password" required autocomplete="off">`. Never echoed back.
 6. Submit: "Save".
@@ -124,7 +124,7 @@ The server validates. The browser attributes only help the user. Responses:
 
 ### Enable
 
-The Enable button appears only on members with a Disabled window. It sits in its own form `POST /credentials/enable` (csrf, id) and needs no confirm, because it is reversible and needs no secret. Responses:
+The Enable button appears only on members with a Disabled window. It sits in its own form `POST /credentials/enable` (csrf, id, kind) and needs no confirm, because it is reversible and needs no secret. Success and failure both return to the member's `#pool-<kind>` section; a kind outside the agent kinds returns to the page top. Responses:
 - `enabled` (new): "Credential enabled. It is picked again from the next job."
 - `not_found`: existing copy.
 
@@ -178,7 +178,6 @@ Use only existing roles from `DESIGN.md`:
 - Live regions: none. Countdowns and ages are static text computed at render. No timer, no `aria-live`, no polling. The notice paragraph gets `role="status"`. It is static on load, and that is acceptable because it sits directly after the `h1`.
 - Focus order follows DOM order: skip link, sidebar or mobile menu, h1 row (Account link), notice, then per section the row actions left to right, top to bottom, then the add form fields in listed order, then forge table actions. Nothing has a positive `tabindex`. No roving tabindex, because the page has no tablist.
 - Confirm on remove: a separate page, no `confirm()` and no `<dialog>` (CSP: no inline script). Cancel returns to the section anchor. The danger button is the only `btn-error` on that page.
-- Disabled controls use native `disabled` (full-pool option), so they are skipped by Tab and announced as unavailable.
 - Motion: none. The existing Running pulse is not used here.
 - Targets: buttons are at least 24×24 CSS px at desktop and 44px tall below 768px.
 

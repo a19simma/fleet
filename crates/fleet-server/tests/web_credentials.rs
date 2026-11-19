@@ -1252,7 +1252,7 @@ async fn a_member_without_observations_shows_no_data(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn a_full_pool_disables_its_kind_option_and_the_server_refuses_a_ninth(pool: PgPool) {
+async fn a_full_pool_marks_its_kind_option_and_the_server_refuses_a_ninth(pool: PgPool) {
     let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
     let alice = h.session("alice", 'a').await;
     for n in 0..fleet_core::pool::MAX_POOL_SIZE {
@@ -1269,11 +1269,10 @@ async fn a_full_pool_disables_its_kind_option_and_the_server_refuses_a_ninth(poo
     let select = &page.body[start..];
     let select = &select[..select.find("</select>").unwrap()];
     assert!(
-        select.contains(
-            "<option value=\"anthropic_api_key\" disabled=\"\">Anthropic API key (full)</option>"
-        ),
+        select.contains("<option value=\"anthropic_api_key\">Anthropic API key (full)</option>"),
         "{select}"
     );
+    assert!(!select.contains("disabled"), "{select}");
     assert!(select.contains("<option value=\"codex_api_key\">Codex API key</option>"));
     let ninth = put_member(&h, &alice, "ninth", "", ANT_B).await;
     assert_eq!(
@@ -1286,6 +1285,112 @@ async fn a_full_pool_disables_its_kind_option_and_the_server_refuses_a_ninth(poo
         page.body
             .contains("This pool already holds 8 credentials. Remove one first.")
     );
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn replacing_a_label_in_a_full_pool_succeeds(pool: PgPool) {
+    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
+    let alice = h.session("alice", 'a').await;
+    for n in 0..fleet_core::pool::MAX_POOL_SIZE {
+        put_member(&h, &alice, &format!("key {n}"), "", &format!("{ANT}{n}")).await;
+    }
+    let before: String =
+        sqlx::query_scalar("SELECT fingerprint FROM credentials WHERE label = 'key 0'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let replace = put_member(&h, &alice, "key 0", "", ANT_B).await;
+    assert_eq!(
+        replace.location(),
+        format!("/credentials?notice=saved{POOL_ANCHOR}")
+    );
+    assert_eq!(stored(&h.pool).await, 8);
+    let after: String =
+        sqlx::query_scalar("SELECT fingerprint FROM credentials WHERE label = 'key 0'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_ne!(before, after);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_priority_field_has_no_default_and_an_empty_replace_keeps_the_priority(pool: PgPool) {
+    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
+    let alice = h.session("alice", 'a').await;
+    let page = h.page(&alice, "").await;
+    let start = page.body.find("id=\"credential-priority\"").unwrap();
+    let input = &page.body[start..];
+    let input = &input[..input.find('>').unwrap()];
+    assert!(!input.contains("value="), "{input}");
+    assert!(input.contains("placeholder=\"100\""), "{input}");
+    put_member(&h, &alice, "work", "7", ANT).await;
+    let replace = put_member(&h, &alice, "work", "", ANT_B).await;
+    assert_eq!(
+        replace.location(),
+        format!("/credentials?notice=saved{POOL_ANCHOR}")
+    );
+    let priority: i32 =
+        sqlx::query_scalar("SELECT priority::int4 FROM credentials WHERE label = 'work'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(priority, 7);
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn an_enable_failure_returns_to_the_member_pool(pool: PgPool) {
+    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
+    let alice = h.session("alice", 'a').await;
+    put_member(&h, &alice, "work", "", ANT).await;
+    let id = member_id(&h.pool, alice.user_id, "work").await;
+    seed(&h.pool, id, Lim::new("five_hour", "disabled")).await;
+    let page = h.page(&alice, "").await;
+    let ant = section(&page.body, ANT_KIND);
+    assert!(
+        ant.contains(&format!("name=\"kind\" value=\"{ANT_KIND}\"")),
+        "{ant}"
+    );
+    let gone = h
+        .act(
+            &alice,
+            "delete",
+            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
+        )
+        .await;
+    assert_eq!(
+        gone.location(),
+        format!("/credentials?notice=deleted{POOL_ANCHOR}")
+    );
+    let reply = h
+        .act(
+            &alice,
+            "enable",
+            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
+        )
+        .await;
+    assert_eq!(
+        reply.location(),
+        format!("/credentials?notice=not_found{POOL_ANCHOR}")
+    );
+    let forge = h
+        .act(
+            &alice,
+            "enable",
+            &format!("csrf={}&id={id}&kind=github_pat", alice.csrf),
+        )
+        .await;
+    assert_eq!(forge.location(), "/credentials?notice=not_found");
+    let hostile = h
+        .act(
+            &alice,
+            "enable",
+            &format!("csrf={}&id={id}&kind=%0D%0Aevil", alice.csrf),
+        )
+        .await;
+    assert_eq!(hostile.location(), "/credentials?notice=not_found");
     h.finish().await;
 }
 

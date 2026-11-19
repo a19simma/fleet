@@ -483,7 +483,12 @@ async fn window_cell(cell: &Cell, header: &'static str) -> Result<impl View> {
 }
 
 #[component]
-async fn member_row(row: &Member, windows: &[Window], csrf: &str) -> Result<impl View> {
+async fn member_row(
+    row: &Member,
+    kind: CredentialKind,
+    windows: &[Window],
+    csrf: &str,
+) -> Result<impl View> {
     Ok(view! {
         <tr role="row" data-state=(row.state.label())>
             <td role="cell" data-label="Status"><span class=(row.state.class())>(row.state.label())</span></td>
@@ -512,6 +517,7 @@ async fn member_row(row: &Member, windows: &[Window], csrf: &str) -> Result<impl
                     <form class="inline" method="post" action="/credentials/enable">
                         <input type="hidden" name="csrf" value=(csrf)>
                         <input type="hidden" name="id" value=(row.id.to_string())>
+                        <input type="hidden" name="kind" value=(kind.wire_name())>
                         <button class="btn btn-xs btn-outline" type="submit">"Enable"<span class="sr-only">(format!(" {}", row.label))</span></button>
                     </form>
                 }
@@ -577,7 +583,7 @@ pub(super) async fn pool_section(
                         </thead>
                         <tbody role="rowgroup">
                             for row in &section.members {
-                                member_row(row: row, windows: section.windows.as_slice(), csrf: csrf)
+                                member_row(row: row, kind: section.kind, windows: section.windows.as_slice(), csrf: csrf)
                             }
                         </tbody>
                     </table>
