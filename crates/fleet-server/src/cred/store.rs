@@ -32,6 +32,7 @@ use super::seal::{Aad, SealError, Sealer};
 #[path = "app_lane.rs"]
 mod app_lane;
 mod limits;
+mod select;
 
 pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
 
@@ -936,6 +937,13 @@ pub enum StoreError {
     /// A forge kind was given a label other than `default`. Forge kinds keep one Credential
     /// per host (ADR-0086).
     ForgeLabel,
+    /// No live member of the pool is usable at selection time (ADR-0086). `earliest_reset_ms`
+    /// is the earliest instant, in milliseconds since the Unix epoch, at which a member that is
+    /// neither disabled nor expired becomes usable, or `None` when no member ever will.
+    NoUsable {
+        /// Earliest usable instant across the pool, when one is known.
+        earliest_reset_ms: Option<i64>,
+    },
     /// The database failed.
     Db(sqlx::Error),
 }
@@ -953,6 +961,9 @@ const _: () = assert!(
 
 /// `INVALID_ARGUMENT` message: a forge kind takes only the `default` label.
 pub const ERR_FORGE_LABEL: &str = "forge credentials take only the default label";
+
+/// `FAILED_PRECONDITION` message: no member of the pool is usable (ADR-0086).
+pub const ERR_NO_USABLE: &str = "no usable credential";
 
 /// The label a Credential gets when the put names none, and the only label of a forge kind.
 pub const DEFAULT_LABEL: &str = "default";
@@ -982,6 +993,7 @@ impl fmt::Display for StoreError {
             Self::HostKindMismatch => f.write_str(ERR_HOST_KIND_MISMATCH),
             Self::PoolFull => f.write_str(ERR_POOL_FULL),
             Self::ForgeLabel => f.write_str(ERR_FORGE_LABEL),
+            Self::NoUsable { .. } => f.write_str(ERR_NO_USABLE),
             Self::Seal(e) => e.fmt(f),
             Self::Db(_) => f.write_str("credential store database error"),
         }
@@ -1012,7 +1024,8 @@ impl StoreError {
             | Self::Tombstoned
             | Self::InstallationDenied
             | Self::RepoDenied
-            | Self::HostUnknown => tonic::Code::FailedPrecondition,
+            | Self::HostUnknown
+            | Self::NoUsable { .. } => tonic::Code::FailedPrecondition,
             Self::Seal(_) => tonic::Code::Internal,
             Self::Db(_) => tonic::Code::Unavailable,
         }
