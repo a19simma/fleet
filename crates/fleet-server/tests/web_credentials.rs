@@ -1610,3 +1610,81 @@ async fn a_removed_label_can_be_added_again(pool: PgPool) {
     assert!(page.body.contains("Forge kinds only."));
     h.finish().await;
 }
+
+fn pool_section_of<'a>(body: &'a str, kind: &str) -> &'a str {
+    let anchor = body
+        .find(&format!("id=\"pool-{kind}\""))
+        .unwrap_or(body.len());
+    let start = body[..anchor].rfind("<section").unwrap_or(anchor);
+    let end = body[start..]
+        .find("</section>")
+        .map_or(body.len(), |e| start + e);
+    &body[start..end]
+}
+
+#[sqlx::test]
+async fn an_agent_redirect_notice_renders_inside_the_target_pool_section(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    let put = h.put(&alice, "anthropic_api_key", ANT).await;
+    assert_eq!(
+        put.location(),
+        "/credentials?notice=saved#pool-anthropic_api_key"
+    );
+    let cases = [
+        ("saved", "notice-success", "Saved."),
+        ("label_invalid", "notice-error", "Labels are 1 to 64"),
+    ];
+    for (code, tone, text) in cases {
+        let page = h.page(&alice, &format!("?notice={code}")).await;
+        let section = pool_section_of(&page.body, "anthropic_api_key");
+        assert!(section.contains("pool-notice"), "{code}: {section}");
+        let at = section.find("pool-notice").unwrap();
+        let tag = &section[section[..at].rfind('<').unwrap_or(0)..];
+        let tag = &tag[..tag.find("</p>").unwrap_or(tag.len())];
+        assert!(tag.contains(&format!("notice {tone} ")), "{tag}");
+        assert!(tag.contains("role=\"status\""), "{tag}");
+        assert!(tag.contains(text), "{tag}");
+    }
+    let plain = h.page(&alice, "").await;
+    assert!(!plain.body.contains("pool-notice"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn the_page_notice_uses_the_design_tone_classes(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    for (code, tone) in [
+        ("saved", "notice-success"),
+        ("deleted", "notice-success"),
+        ("enabled", "notice-success"),
+        ("verified", "notice-success"),
+        ("invalid", "notice-error"),
+        ("pool_full", "notice-error"),
+    ] {
+        let page = h.page(&alice, &format!("?notice={code}")).await;
+        assert!(
+            page.body.contains(&format!(
+                "<p id=\"notice\" role=\"status\" class=\"notice {tone} text-small mb-2\">"
+            )),
+            "{code}"
+        );
+    }
+    h.finish().await;
+}
+
+#[test]
+fn the_pool_stylesheet_carries_the_audit_rules() {
+    let css = include_str!("../ui/input.css");
+    for rule in [
+        "content: attr(data-label) / \"\";",
+        ".pool-credential span:first-child { overflow-wrap: anywhere; }",
+        ".pool-window { white-space: nowrap; }",
+        "main form a.link { display: inline-flex; align-items: center; min-block-size: 24px; }",
+        ".put-form :where(fieldset, button) { inline-size: 100%; }",
+        "section:has(:target) .pool-notice { display: block; }",
+    ] {
+        assert!(css.contains(rule), "{rule}");
+    }
+}

@@ -181,11 +181,20 @@ main td a.link { min-inline-size: 24px; }
   .pool-table, .pool-table tbody, .pool-table tr { display: block; }
   .pool-table tr { padding-block: 8px; border-bottom: 1px solid var(--color-base-300); }
   .pool-table tbody :where(th, td) { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; block-size: auto; padding: 2px 0; border-bottom: 0; text-align: start; }
-  .pool-table tbody :where(th, td)::before { content: attr(data-label); font-size: var(--type-meta); line-height: 20px; color: var(--color-muted); }
+  .pool-table tbody :where(th, td)::before { content: attr(data-label) / ""; font-size: var(--type-meta); line-height: 20px; color: var(--color-muted); }
   .pool-table td.pool-actions { display: flex; gap: 8px; padding-block-start: 8px; }
   .pool-table td.pool-actions::before { content: none; }
   .pool-table td.pool-actions .btn { min-block-size: 44px; }
+  .put-form :where(fieldset, button) { inline-size: 100%; }
 }
+@media (min-width: 768px) {
+  .pool-window { white-space: nowrap; }
+}
+.pool-credential span:first-child { overflow-wrap: anywhere; }
+main form a.link { display: inline-flex; align-items: center; min-block-size: 24px; }
+.pool-notice { display: none; }
+section:has(:target) .pool-notice { display: block; }
+main:has(section :target) #notice { display: none; }
 @keyframes status-pulse {
   50% { opacity: 0.35; }
 }

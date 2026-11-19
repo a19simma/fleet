@@ -81,15 +81,15 @@ const POOL_NOTICES: [(&str, &str); 4] = [
         POOL_FULL,
         "This pool already holds 8 credentials. Remove one first.",
     ),
-    (
-        LABEL_INVALID,
-        "Labels are 1 to 64 printable ASCII characters, with no space at either end.",
-    ),
+    (LABEL_INVALID, LABEL_RULE),
     (
         PRIORITY_INVALID,
         "Priority is a whole number from 0 to 32767.",
     ),
 ];
+/// The label grammar the service enforces, shown as the `label_invalid` notice and the form help.
+const LABEL_RULE: &str =
+    "Labels are 1 to 64 printable ASCII characters, with no space at either end.";
 const ENABLED: &str = "enabled";
 const POOL_FULL: &str = "pool_full";
 const LABEL_INVALID: &str = "label_invalid";
@@ -104,6 +104,14 @@ fn notice_text(code: &str) -> Option<&'static str> {
                 .find(|(known, _)| *known == code)
                 .map(|(_, text)| *text)
         })
+}
+
+/// The DESIGN.md notice class of an outcome code: success for a completed action, else error.
+fn notice_class(code: &str) -> &'static str {
+    match code {
+        "saved" | "deleted" | "verified" | ENABLED => "notice notice-success text-small",
+        _ => "notice notice-error text-small",
+    }
 }
 
 fn notice_code(cx: &Cx) -> Option<&str> {
@@ -234,8 +242,11 @@ async fn host_names(web: &Backend) -> Result<Vec<String>> {
 #[component]
 async fn put_form(csrf: &str, hosts: &[String], full: &[CredentialKind]) -> Result<impl View> {
     let max_priority = MAX_PRIORITY.to_string();
+    let label_help = format!(
+        "{LABEL_RULE} Saving an existing label replaces that credential's value. A removed label can be reused. Forge kinds ignore the label."
+    );
     Ok(view! {
-                <form class="mt-1 flex flex-wrap items-end gap-3" method="post" action="/credentials/put" autocomplete="off">
+                <form class="put-form mt-1 flex flex-wrap items-end gap-3" method="post" action="/credentials/put" autocomplete="off">
                     <input type="hidden" name="csrf" value=(csrf)>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-kind">"Kind"</label>
@@ -252,7 +263,7 @@ async fn put_form(csrf: &str, hosts: &[String], full: &[CredentialKind]) -> Resu
                     <fieldset class="fieldset">
                         <label class="label" for="credential-label">"Label"</label>
                         <input class="input input-sm" id="credential-label" type="text" name="label" maxlength="64" autocomplete="off" aria-describedby="credential-label-help">
-                        <span class="text-meta" id="credential-label-help">"1 to 64 printable ASCII characters. Saving an existing label replaces that credential's value. A removed label can be reused. Forge kinds ignore the label."</span>
+                        <span class="text-meta" id="credential-label-help">(label_help.as_str())</span>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-priority">"Priority"</label>
@@ -298,7 +309,7 @@ async fn credentials_page(cx: &Cx) -> Result<impl View> {
     let pools = pool_sections(web, session.user_id).await?;
     let full: Vec<CredentialKind> = pools.iter().filter(|s| s.full()).map(|s| s.kind).collect();
     let hosts = host_names(web).await?;
-    let notice = notice_code(cx).and_then(notice_text);
+    let notice = notice_code(cx).and_then(|code| Some((notice_class(code), notice_text(code)?)));
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
     Ok(view! {
         shell(title: "fleet credentials", active: Nav::Credentials, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
@@ -307,12 +318,12 @@ async fn credentials_page(cx: &Cx) -> Result<impl View> {
                     <h1 class="text-sm font-bold">"Credentials"</h1>
                     <a class="link link-hover ml-auto" href="/account">"Account"</a>
                 </header>
-                if let Some(text) = notice {
-                    <p id="notice" role="status" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
+                if let Some((class, text)) = notice {
+                    <p id="notice" role="status" class=(format!("{class} mb-2"))>(text)</p>
                 }
                 <div class="content-list">
                 for section in &pools {
-                    pool_section(section: section, csrf: csrf.as_str())
+                    pool_section(section: section, csrf: csrf.as_str(), outcome: notice)
                 }
                 <h2 class="mb-1 mt-6 text-sm font-bold">"Forge credentials"</h2>
                 <div class="overflow-x-auto">
@@ -584,6 +595,25 @@ mod notice_tests {
         let select = host_select(&["github.com", "git.example.test"]).await;
         assert_eq!(select.matches("github.com").count(), 1);
         assert_eq!(values(&select), ["", "git.example.test"]);
+    }
+
+    #[tokio::test]
+    async fn the_label_help_states_the_label_invalid_rule() {
+        let cx = Cx::default();
+        let handle = view! { cx => put_form(csrf: "tok", hosts: &[], full: &[]) }
+            .single()
+            .await
+            .expect("view");
+        let html = handle.render(&cx);
+        let start = html.find("id=\"credential-label-help\">").expect("help");
+        let help = &html[start
+            ..html[start..]
+                .find("</span>")
+                .map_or(html.len(), |e| start + e)];
+        assert!(
+            help.contains(notice_text(LABEL_INVALID).unwrap_or("missing")),
+            "{help}"
+        );
     }
 
     #[tokio::test]

@@ -458,7 +458,7 @@ pub(super) fn sections(reply: &ListCredentialPoolsReply) -> Vec<Section> {
 #[component]
 async fn window_cell(cell: &Cell, header: &'static str) -> Result<impl View> {
     Ok(view! {
-        <td class="text-small tnum" role="cell" data-label=(header)>
+        <td class="pool-window text-small tnum" role="cell" data-label=(header)>
             <div>
             if let Some(state) = cell.state {
                 <span class=(state.class())>(cell.value.as_str())</span>
@@ -521,9 +521,15 @@ async fn member_row(row: &Member, windows: &[Window], csrf: &str) -> Result<impl
     })
 }
 
-/// One agent kind: heading, summary, pool notice and member table, or the empty line.
+/// One agent kind: heading, page outcome, summary, pool notice and member table, or the empty
+/// line. `outcome` is the page notice as `(class, text)`; CSS shows this copy only in the
+/// section that holds the redirect's `#pool-<kind>` target, so it is visible where the page lands.
 #[component]
-pub(super) async fn pool_section(section: &Section, csrf: &str) -> Result<impl View> {
+pub(super) async fn pool_section(
+    section: &Section,
+    csrf: &str,
+    outcome: Option<(&'static str, &'static str)>,
+) -> Result<impl View> {
     let name = display_name(section.kind).unwrap_or_default();
     let anchor = section.anchor();
     let notice = section.notice();
@@ -538,6 +544,9 @@ pub(super) async fn pool_section(section: &Section, csrf: &str) -> Result<impl V
                     <span class="text-meta tnum ml-auto">(section.count())</span>
                 }
             </div>
+            if let Some((class, text)) = outcome {
+                <p role="status" class=(format!("{class} pool-notice mt-2"))>(text)</p>
+            }
             if section.members.is_empty() {
                 <p class="empty-state mt-2">(empty_text(section.kind))</p>
             } else {
