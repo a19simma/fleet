@@ -100,6 +100,8 @@ async fn a_box_token_is_denied_outside_the_box_scope(pool: PgPool) {
         "/fleet.v1.FleetJobs/ListJobs",
         "/fleet.v1.FleetQuery/ListFleet",
         "/fleet.v1.FleetCredentials/ListCredentials",
+        "/fleet.v1.FleetCredentialPools/ListCredentialPools",
+        "/fleet.v1.FleetCredentialPools/EnableCredential",
         "/fleet.v1.FleetEnvironments/ListEnvironments",
         "/fleet.v1.FleetEdit/DecideEdit",
         "/fleet.v1.FleetWork/ImportWork",

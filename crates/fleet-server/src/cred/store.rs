@@ -32,20 +32,24 @@ use super::seal::{Aad, SealError, Sealer};
 #[path = "app_lane.rs"]
 mod app_lane;
 mod limits;
+mod pools;
 mod requeue;
 mod select;
 
 pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
+pub use pools::{DEFAULT_ROW_PRIORITY, PoolMember, WindowState};
 pub use requeue::{ERR_LIMITS_EXHAUSTED, LimitReport, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT};
 
 pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};
 
 const UPSERT: &str = "\
-INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host, label) \
-VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7, $8) \
+INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host, label, \
+priority) \
+VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7, $8, $9) \
 ON CONFLICT (user_id, kind, host, label) DO UPDATE SET shape = EXCLUDED.shape, \
-fingerprint = EXCLUDED.fingerprint, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at \
+fingerprint = EXCLUDED.fingerprint, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at, \
+priority = COALESCE($10, credentials.priority) \
 WHERE credentials.tombstoned_at IS NULL RETURNING id, priority";
 
 const LOCK_USER: &str = "SELECT pg_advisory_xact_lock($1)";
@@ -1466,6 +1470,44 @@ impl CredentialStore {
         login: Option<String>,
         expires_at_ms: Option<i64>,
     ) -> Result<CredentialSummary, StoreError> {
+        self.put_member(
+            user_id,
+            host,
+            kind,
+            label,
+            None,
+            shape,
+            value,
+            login,
+            expires_at_ms,
+        )
+        .await
+    }
+
+    /// [`CredentialStore::put_labelled`] with a `priority` (ADR-0086).
+    ///
+    /// `Some` stores that priority on insert and on a replace. `None` stores
+    /// [`DEFAULT_ROW_PRIORITY`] on insert and keeps the stored priority on a replace.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`CredentialStore::put_labelled`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the credential, its host, its label, its priority and the owner are separate inputs of one write"
+    )]
+    pub async fn put_member(
+        &self,
+        user_id: i64,
+        host: &str,
+        kind: CredentialKind,
+        label: Option<&CredentialLabel>,
+        priority: Option<i16>,
+        shape: CredentialShape,
+        value: Secret,
+        login: Option<String>,
+        expires_at_ms: Option<i64>,
+    ) -> Result<CredentialSummary, StoreError> {
         let label = label.map_or(DEFAULT_LABEL, CredentialLabel::as_str);
         if !kind.is_agent() && label != DEFAULT_LABEL {
             return Err(StoreError::ForgeLabel);
@@ -1515,6 +1557,8 @@ impl CredentialStore {
             .bind(expires_at_ms)
             .bind(&host)
             .bind(label)
+            .bind(priority.unwrap_or(DEFAULT_ROW_PRIORITY))
+            .bind(priority)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::Tombstoned)?;

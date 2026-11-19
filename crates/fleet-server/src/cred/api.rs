@@ -9,9 +9,11 @@ use fleet_core::credential::{CredentialKind, CredentialShape, Secret, validate};
 use fleet_core::pool::CredentialLabel;
 use fleet_proto::pool::ErrorClass;
 use fleet_proto::v1::{
-    CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetJobCredentialsReply,
-    GitIdentity, JobCredential, JobHostCredential, ListCredentialsReply, PutCredentialRequest,
-    VerifyCredentialReply, VerifyCredentialRequest,
+    CredentialInfo, CredentialPool, CredentialPoolMember, CredentialWindowState,
+    DeleteCredentialReply, DeleteCredentialRequest, EnableCredentialReply, EnableCredentialRequest,
+    GetJobCredentialsReply, GitIdentity, JobCredential, JobHostCredential,
+    ListCredentialPoolsReply, ListCredentialsReply, PutCredentialRequest, VerifyCredentialReply,
+    VerifyCredentialRequest,
 };
 use fleet_proto::{MAX_CREDENTIAL_VALUE_BYTES, MAX_CREDENTIALS_PER_USER};
 use tonic::Status;
@@ -20,21 +22,24 @@ use super::github::{GithubApi, GithubError, GithubUser, MAX_EXPIRY_MS};
 use super::limit::LimitObservation;
 use super::repo_api::RepoService;
 use super::store::{
-    CredentialStore, CredentialSummary, DEFAULT_LABEL, LimitReport, ReleasedCredential, StoreError,
-    credential_host,
+    CredentialStore, CredentialSummary, DEFAULT_LABEL, LimitReport, PoolMember, ReleasedCredential,
+    StoreError, WindowState, credential_host,
 };
 
 /// `INVALID_ARGUMENT` message for a label outside the `CredentialLabel` grammar. It never
 /// carries the label.
 pub const ERR_INVALID_LABEL: &str = "invalid credential label";
 
-/// The only Credential priority the store persists; the `credentials.priority` column
-/// default in migration 0057.
+/// The priority a new Credential gets when the put names none; the `credentials.priority`
+/// column default in migration 0057.
 pub const DEFAULT_PRIORITY: u32 = 100;
 
-/// `INVALID_ARGUMENT` message for a priority other than [`DEFAULT_PRIORITY`]. It never
-/// carries the priority.
-pub const ERR_PRIORITY_UNSUPPORTED: &str = "credential priority is not supported yet";
+/// The highest priority a put accepts: the largest `smallint`.
+pub const MAX_PRIORITY: u32 = 32_767;
+
+/// `INVALID_ARGUMENT` message for a priority above [`MAX_PRIORITY`]. It never carries the
+/// priority.
+pub const ERR_INVALID_PRIORITY: &str = "invalid credential priority";
 
 /// The credential RPC logic over a sealed store and a GitHub seam.
 #[derive(Clone)]
@@ -96,6 +101,32 @@ fn info(summary: CredentialSummary) -> CredentialInfo {
         host: summary.host,
         label: Some(summary.label),
         priority: u32::try_from(summary.priority).ok(),
+    }
+}
+
+fn wire_ms(ms: i64) -> u64 {
+    u64::try_from(ms).unwrap_or_default()
+}
+
+fn wire_window(state: WindowState) -> CredentialWindowState {
+    CredentialWindowState {
+        window: fleet_proto::pool::wire_window(state.window).into(),
+        status: fleet_proto::pool::wire_status(state.status).into(),
+        remaining: state.remaining.and_then(|n| u64::try_from(n).ok()),
+        limit: state.limit.and_then(|n| u64::try_from(n).ok()),
+        utilization_bp: state.utilization_bp.and_then(|n| u32::try_from(n).ok()),
+        reset_at_ms: state.reset_at_ms.and_then(|ms| u64::try_from(ms).ok()),
+        observed_at_ms: wire_ms(state.observed_at_ms),
+        age_ms: wire_ms(state.age_ms),
+        source: fleet_proto::pool::wire_source(state.source).into(),
+        reason: fleet_proto::pool::wire_reason(state.reason).into(),
+    }
+}
+
+fn wire_member(member: PoolMember) -> CredentialPoolMember {
+    CredentialPoolMember {
+        credential: Some(info(member.credential)),
+        windows: member.windows.into_iter().map(wire_window).collect(),
     }
 }
 
@@ -190,8 +221,9 @@ impl CredentialService {
     /// Credential and a new one adds a pool member. `INVALID_ARGUMENT` with
     /// [`ERR_INVALID_LABEL`] for a label outside the `CredentialLabel` grammar or with the
     /// store's forge-label message for a forge kind with another label, `RESOURCE_EXHAUSTED`
-    /// for a new member of a full pool. `INVALID_ARGUMENT` with [`ERR_PRIORITY_UNSUPPORTED`]
-    /// for a priority other than [`DEFAULT_PRIORITY`], since only the default is stored.
+    /// for a new member of a full pool. The priority is stored on insert and on a replace;
+    /// none means [`DEFAULT_PRIORITY`] for a new Credential and keeps the stored one on a
+    /// replace. `INVALID_ARGUMENT` with [`ERR_INVALID_PRIORITY`] above [`MAX_PRIORITY`].
     ///
     /// `UNAVAILABLE` when GitHub or storage cannot answer. Nothing is stored on any error.
     pub async fn put(
@@ -218,12 +250,11 @@ impl CredentialService {
             .map(CredentialLabel::new)
             .transpose()
             .map_err(|_| Status::invalid_argument(ERR_INVALID_LABEL))?;
-        if request
+        let priority = request
             .priority
-            .is_some_and(|priority| priority != DEFAULT_PRIORITY)
-        {
-            return Err(Status::invalid_argument(ERR_PRIORITY_UNSUPPORTED));
-        }
+            .map(i16::try_from)
+            .transpose()
+            .map_err(|_| Status::invalid_argument(ERR_INVALID_PRIORITY))?;
         let stored_label = label
             .as_ref()
             .map_or(DEFAULT_LABEL, CredentialLabel::as_str);
@@ -269,11 +300,12 @@ impl CredentialService {
         }
         let summary = self
             .store
-            .put_labelled(
+            .put_member(
                 user_id,
                 &host,
                 kind,
                 label.as_ref(),
+                priority,
                 CredentialShape::StaticSecret,
                 value,
                 login,
@@ -299,6 +331,67 @@ impl CredentialService {
             .map(info)
             .collect();
         Ok(ListCredentialsReply { credentials })
+    }
+
+    /// Lists the Pools of `user_id`: one per agent kind with a live member, in kind wire-name
+    /// order, each member with its windows in window-name order (ADR-0086). `age_ms` is the
+    /// store [`Clock`](super::clock::Clock) time minus `observed_at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// `INTERNAL` when a stored kind or limit value is unknown, `UNAVAILABLE` when storage
+    /// fails.
+    pub async fn pools(&self, user_id: i64) -> Result<ListCredentialPoolsReply, Status> {
+        let members = self
+            .store
+            .pool_members(user_id, None)
+            .await
+            .map_err(|e| store_status(&e))?;
+        let mut pools: Vec<CredentialPool> = Vec::new();
+        for member in members {
+            let kind = member.credential.kind.wire_name();
+            if pools.last().is_none_or(|pool| pool.kind != kind) {
+                pools.push(CredentialPool {
+                    kind: kind.to_owned(),
+                    members: Vec::new(),
+                });
+            }
+            if let Some(pool) = pools.last_mut() {
+                pool.members.push(wire_member(member));
+            }
+        }
+        Ok(ListCredentialPoolsReply { pools })
+    }
+
+    /// Clears every `disabled` window of an agent Credential of `user_id` and answers the
+    /// member as it stands after the clear (`fleet credential enable`).
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` with the fixed `credential not found` for an id that is unknown, another
+    /// user's, tombstoned or a forge kind, with nothing written. `UNAVAILABLE` when storage
+    /// fails.
+    pub async fn enable(
+        &self,
+        user_id: i64,
+        request: &EnableCredentialRequest,
+    ) -> Result<EnableCredentialReply, Status> {
+        let id = row_id(request.id)?;
+        self.store
+            .enable(user_id, id)
+            .await
+            .map_err(|e| store_status(&e))?;
+        let member = self
+            .store
+            .pool_members(user_id, Some(id))
+            .await
+            .map_err(|e| store_status(&e))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| store_status(&StoreError::NotFound))?;
+        Ok(EnableCredentialReply {
+            member: Some(wire_member(member)),
+        })
     }
 
     /// Deletes a credential of `user_id`. A credential with mint history is tombstoned, not
@@ -574,6 +667,16 @@ mod tests {
                 assert_eq!(status.message(), message, "{err}");
             }
         }
+    }
+
+    #[test]
+    fn the_wire_priority_bounds_match_the_store_column() {
+        assert_eq!(
+            i16::try_from(DEFAULT_PRIORITY).ok(),
+            Some(super::super::store::DEFAULT_ROW_PRIORITY)
+        );
+        assert_eq!(i16::try_from(MAX_PRIORITY).ok(), Some(i16::MAX));
+        assert!(i16::try_from(MAX_PRIORITY + 1).is_err());
     }
 
     #[test]

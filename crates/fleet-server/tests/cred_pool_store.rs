@@ -9,8 +9,14 @@ use std::time::Duration;
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
 use fleet_core::pool::{CredentialLabel, MAX_POOL_SIZE};
-use fleet_proto::v1::PutCredentialRequest;
-use fleet_server::cred::api::{DEFAULT_PRIORITY, ERR_PRIORITY_UNSUPPORTED};
+use fleet_proto::v1::{
+    CredentialPoolMember, DeleteCredentialRequest, EnableCredentialRequest, LimitReason,
+    LimitSource, LimitStatus, LimitWindow, PutCredentialRequest,
+};
+use fleet_server::cred::api::{
+    DEFAULT_PRIORITY, ERR_INVALID_LABEL, ERR_INVALID_PRIORITY, MAX_PRIORITY,
+};
+use fleet_server::cred::clock::ManualClock;
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
 use fleet_server::cred::store::{
     CredentialStore, CredentialSummary, ERR_FORGE_LABEL, ERR_POOL_FULL, StoreError,
@@ -546,10 +552,10 @@ async fn put_credential_refuses_a_bad_label_without_echoing_it(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn put_credential_refuses_a_non_default_priority_without_writing(pool: PgPool) {
+async fn put_credential_refuses_a_priority_above_the_max_without_writing(pool: PgPool) {
     let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
     let alice = user(&pool, "alice").await;
-    for priority in [0, 99, 101, u32::MAX] {
+    for priority in [MAX_PRIORITY + 1, u32::MAX] {
         let err = service
             .put(
                 alice,
@@ -561,9 +567,423 @@ async fn put_credential_refuses_a_non_default_priority_without_writing(pool: PgP
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
-        assert_eq!(err.message(), ERR_PRIORITY_UNSUPPORTED);
+        assert_eq!(err.message(), ERR_INVALID_PRIORITY);
+        assert!(!err.message().contains(&priority.to_string()));
         assert_eq!(live(&pool, alice, "anthropic_api_key").await, 0);
     }
+    for (n, priority) in [0, MAX_PRIORITY].into_iter().enumerate() {
+        let info = service
+            .put(
+                alice,
+                PutCredentialRequest {
+                    priority: Some(priority),
+                    ..request("anthropic_api_key", &ant(n), Some(&format!("p{n}")))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.priority, Some(priority));
+    }
+}
+
+fn listed_priority(reply: &fleet_proto::v1::ListCredentialsReply, id: u64) -> Option<u32> {
+    reply
+        .credentials
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| c.priority)
+}
+
+fn pooled(reply: &fleet_proto::v1::ListCredentialPoolsReply, id: u64) -> &CredentialPoolMember {
+    reply
+        .pools
+        .iter()
+        .flat_map(|p| p.members.iter())
+        .find(|m| m.credential.as_ref().is_some_and(|c| c.id == id))
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn put_credential_round_trips_a_non_default_priority(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    let info = service
+        .put(
+            alice,
+            PutCredentialRequest {
+                priority: Some(7),
+                ..request("anthropic_api_key", ANT, Some("work"))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.priority, Some(7));
+    let listed = service.list(alice).await.unwrap();
+    assert_eq!(listed_priority(&listed, info.id), Some(7));
+    let pools = service.pools(alice).await.unwrap();
+    let member = pooled(&pools, info.id);
+    assert_eq!(member.credential.as_ref().unwrap().priority, Some(7));
+}
+
+#[sqlx::test]
+async fn put_credential_replace_by_label_updates_the_priority(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    let with = |value: &str, priority: Option<u32>| PutCredentialRequest {
+        priority,
+        ..request("anthropic_api_key", value, Some("work"))
+    };
+    let first = service.put(alice, with(&ant(1), Some(7))).await.unwrap();
+    let second = service.put(alice, with(&ant(2), Some(3))).await.unwrap();
+    assert_eq!(first.id, second.id);
+    assert_eq!(second.priority, Some(3));
+    let listed = service.list(alice).await.unwrap();
+    assert_eq!(listed_priority(&listed, first.id), Some(3));
+    let pools = service.pools(alice).await.unwrap();
+    assert_eq!(
+        pooled(&pools, first.id)
+            .credential
+            .as_ref()
+            .unwrap()
+            .priority,
+        Some(3)
+    );
+    let kept = service.put(alice, with(&ant(3), None)).await.unwrap();
+    assert_eq!(kept.priority, Some(3));
+    let fresh = service
+        .put(alice, request("anthropic_api_key", &ant(4), Some("home")))
+        .await
+        .unwrap();
+    assert_eq!(fresh.priority, Some(DEFAULT_PRIORITY));
+}
+
+#[sqlx::test]
+async fn put_credential_refuses_every_hostile_label_at_the_boundary(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    let long = "a".repeat(65);
+    let multibyte = "\u{e9}".repeat(33);
+    let hostile: [&str; 16] = [
+        "",
+        " lead",
+        "trail ",
+        "a\rb",
+        "a\r\nb",
+        "a\nb",
+        "a\u{85}b",
+        "a\u{2028}b",
+        "a\u{200b}b",
+        "a\tb",
+        "a\u{0}b",
+        "caf\u{e9}",
+        "\u{ff57}ork",
+        "a\u{7f}b",
+        &long,
+        &multibyte,
+    ];
+    for label in hostile {
+        let err = service
+            .put(alice, request("anthropic_api_key", ANT, Some(label)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{label:?}");
+        assert_eq!(err.message(), ERR_INVALID_LABEL, "{label:?}");
+    }
+    assert_eq!(live(&pool, alice, "anthropic_api_key").await, 0);
+    let ok = "a".repeat(64);
+    for label in ["user@host", "a\\b", "[::1]", "Work Key", "x", ok.as_str()] {
+        service
+            .put(alice, request("anthropic_api_key", ANT, Some(label)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(live(&pool, alice, "anthropic_api_key").await, 6);
+}
+
+const NOW_MS: u64 = 1_800_000_000_000;
+const OBSERVED_MS: i64 = 1_799_999_940_000;
+const RESET_MS: i64 = 1_800_003_600_000;
+
+async fn seed_window(pool: &PgPool, id: u64, window: &str, status: &str, full: bool) {
+    let (remaining, utilization, reset) = if full {
+        (Some(42_i64), Some(9_000_i16), Some(RESET_MS))
+    } else {
+        (None, None, None)
+    };
+    sqlx::query(
+        "INSERT INTO credential_limits (credential_id, \"window\", status, remaining, \"limit\", \
+         utilization, reset_at, observed_at, source, reason) VALUES ($1, $2, $3, $4, NULL, $5, \
+         to_timestamp($6::bigint / 1000.0), to_timestamp($7::bigint / 1000.0), 'header', $8)",
+    )
+    .bind(i64::try_from(id).unwrap())
+    .bind(window)
+    .bind(status)
+    .bind(remaining)
+    .bind(utilization)
+    .bind(reset)
+    .bind(OBSERVED_MS)
+    .bind(if status == "disabled" {
+        "auth_failed"
+    } else {
+        "none"
+    })
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn clocked(pool: &PgPool) -> CredentialService {
+    let store = creds(pool).with_clock(Arc::new(ManualClock::at_ms(NOW_MS)));
+    CredentialService::new(store, Arc::new(NoGithub))
+}
+
+#[sqlx::test]
+async fn list_credential_pools_groups_members_with_window_state_and_age(pool: PgPool) {
+    let service = clocked(&pool);
+    let alice = user(&pool, "alice").await;
+    let put =
+        |kind: &str, value: &str, name: Option<&str>, priority: Option<u32>| PutCredentialRequest {
+            priority,
+            ..request(kind, value, name)
+        };
+    let late = service
+        .put(
+            alice,
+            put("anthropic_api_key", &ant(1), Some("late"), Some(50)),
+        )
+        .await
+        .unwrap();
+    let early = service
+        .put(
+            alice,
+            put("anthropic_api_key", &ant(2), Some("early"), Some(5)),
+        )
+        .await
+        .unwrap();
+    let codex = service
+        .put(alice, put("codex_api_key", CODEX, None, None))
+        .await
+        .unwrap();
+    seed_window(&pool, early.id, "five_hour", "warning", true).await;
+    seed_window(&pool, early.id, "seven_day", "ok", false).await;
+    let reply = service.pools(alice).await.unwrap();
+    let kinds: Vec<&str> = reply.pools.iter().map(|p| p.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["anthropic_api_key", "codex_api_key"]);
+    let ids: Vec<u64> = reply.pools[0]
+        .members
+        .iter()
+        .map(|m| m.credential.as_ref().unwrap().id)
+        .collect();
+    assert_eq!(ids, vec![early.id, late.id]);
+    let member = pooled(&reply, early.id);
+    let info = member.credential.as_ref().unwrap();
+    assert_eq!(info.label.as_deref(), Some("early"));
+    assert_eq!(info.priority, Some(5));
+    assert_eq!(info.fingerprint, early.fingerprint);
+    assert_eq!(member.windows.len(), 2);
+    let full = &member.windows[0];
+    assert_eq!(full.window, i32::from(LimitWindow::FiveHour));
+    assert_eq!(full.status, i32::from(LimitStatus::Warning));
+    assert_eq!(full.remaining, Some(42));
+    assert_eq!(full.utilization_bp, Some(9_000));
+    assert_eq!(full.reset_at_ms, Some(u64::try_from(RESET_MS).unwrap()));
+    assert_eq!(full.observed_at_ms, u64::try_from(OBSERVED_MS).unwrap());
+    assert_eq!(full.age_ms, 60_000);
+    assert_eq!(full.source, i32::from(LimitSource::Header));
+    assert_eq!(full.reason, i32::from(LimitReason::None));
+    let bare = &member.windows[1];
+    assert_eq!(bare.window, i32::from(LimitWindow::SevenDay));
+    assert_eq!(bare.remaining, None);
+    assert_eq!(bare.utilization_bp, None);
+    assert_eq!(bare.reset_at_ms, None);
+    assert_eq!(bare.age_ms, 60_000);
+    assert_eq!(pooled(&reply, late.id).windows.len(), 0);
+    assert_eq!(pooled(&reply, codex.id).windows.len(), 0);
+}
+
+#[sqlx::test]
+async fn list_credential_pools_leaves_out_forge_kinds(pool: PgPool) {
+    let store = creds(&pool);
+    let alice = user(&pool, "alice").await;
+    sqlx::query("INSERT INTO git_hosts (host, kind) VALUES ($1, 'forgejo')")
+        .bind(FGJ_HOST)
+        .execute(&pool)
+        .await
+        .unwrap();
+    store
+        .put_for_host(
+            alice,
+            FGJ_HOST,
+            CredentialKind::ForgejoPat,
+            STATIC,
+            Secret::new(FGJ.into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let service = CredentialService::new(store, Arc::new(NoGithub));
+    assert_eq!(service.pools(alice).await.unwrap().pools.len(), 0);
+}
+
+#[sqlx::test]
+async fn list_credential_pools_never_shows_another_users_member(pool: PgPool) {
+    let service = clocked(&pool);
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let theirs = service
+        .put(alice, request("anthropic_api_key", ANT, Some("work")))
+        .await
+        .unwrap();
+    seed_window(&pool, theirs.id, "five_hour", "ok", true).await;
+    let reply = service.pools(bob).await.unwrap();
+    assert_eq!(reply.pools.len(), 0);
+    assert_eq!(service.pools(alice).await.unwrap().pools.len(), 1);
+}
+
+async fn window_status(pool: &PgPool, id: u64) -> String {
+    sqlx::query_scalar("SELECT status FROM credential_limits WHERE credential_id = $1")
+        .bind(i64::try_from(id).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn events(pool: &PgPool, id: u64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM credential_limit_events WHERE credential_id = $1")
+        .bind(i64::try_from(id).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn enable_credential_clears_disabled_and_answers_the_member(pool: PgPool) {
+    let service = clocked(&pool);
+    let alice = user(&pool, "alice").await;
+    let info = service
+        .put(alice, request("anthropic_api_key", ANT, Some("work")))
+        .await
+        .unwrap();
+    seed_window(&pool, info.id, "five_hour", "disabled", false).await;
+    let reply = service
+        .enable(alice, &EnableCredentialRequest { id: info.id })
+        .await
+        .unwrap();
+    let member = reply.member.unwrap();
+    assert_eq!(member.credential.unwrap().id, info.id);
+    assert_eq!(member.windows.len(), 1);
+    assert_eq!(member.windows[0].status, i32::from(LimitStatus::Ok));
+    assert_eq!(member.windows[0].source, i32::from(LimitSource::Manual));
+    assert_eq!(member.windows[0].observed_at_ms, NOW_MS);
+    assert_eq!(member.windows[0].age_ms, 0);
+    assert_eq!(window_status(&pool, info.id).await, "ok");
+    assert_eq!(events(&pool, info.id).await, 1);
+}
+
+#[sqlx::test]
+async fn enable_credential_refuses_another_users_member_without_clearing(pool: PgPool) {
+    let service = clocked(&pool);
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let theirs = service
+        .put(alice, request("anthropic_api_key", ANT, Some("work")))
+        .await
+        .unwrap();
+    seed_window(&pool, theirs.id, "five_hour", "disabled", false).await;
+    let foreign = service
+        .enable(bob, &EnableCredentialRequest { id: theirs.id })
+        .await
+        .unwrap_err();
+    let missing = service
+        .enable(
+            bob,
+            &EnableCredentialRequest {
+                id: theirs.id + 1000,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::NotFound);
+    assert_eq!(foreign.message(), "credential not found");
+    assert_eq!(missing.code(), foreign.code());
+    assert_eq!(missing.message(), foreign.message());
+    assert_eq!(window_status(&pool, theirs.id).await, "disabled");
+    assert_eq!(events(&pool, theirs.id).await, 0);
+}
+
+#[sqlx::test]
+async fn enable_credential_refuses_a_forge_kind(pool: PgPool) {
+    let store = creds(&pool);
+    let alice = user(&pool, "alice").await;
+    sqlx::query("INSERT INTO git_hosts (host, kind) VALUES ($1, 'forgejo')")
+        .bind(FGJ_HOST)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let forge = store
+        .put_for_host(
+            alice,
+            FGJ_HOST,
+            CredentialKind::ForgejoPat,
+            STATIC,
+            Secret::new(FGJ.into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let service = CredentialService::new(store, Arc::new(NoGithub));
+    let err = service
+        .enable(
+            alice,
+            &EnableCredentialRequest {
+                id: u64::try_from(forge.id).unwrap(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), "credential not found");
+}
+
+#[sqlx::test]
+async fn delete_credential_removes_one_labelled_member_and_refuses_another_user(pool: PgPool) {
+    let service = CredentialService::new(creds(&pool), Arc::new(NoGithub));
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let work = service
+        .put(alice, request("anthropic_api_key", &ant(1), Some("work")))
+        .await
+        .unwrap();
+    let home = service
+        .put(alice, request("anthropic_api_key", &ant(2), Some("home")))
+        .await
+        .unwrap();
+    let by = |id: u64| DeleteCredentialRequest {
+        id,
+        host: String::new(),
+    };
+    let err = service.delete(bob, &by(work.id)).await.unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), "credential not found");
+    assert_eq!(live(&pool, alice, "anthropic_api_key").await, 2);
+    service.delete(alice, &by(work.id)).await.unwrap();
+    let left: Vec<String> = service
+        .list(alice)
+        .await
+        .unwrap()
+        .credentials
+        .into_iter()
+        .filter_map(|c| c.label)
+        .collect();
+    assert_eq!(left, vec!["home".to_owned()]);
+    assert_eq!(
+        pooled(&service.pools(alice).await.unwrap(), home.id)
+            .windows
+            .len(),
+        0
+    );
 }
 
 #[sqlx::test]
