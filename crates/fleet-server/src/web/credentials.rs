@@ -9,13 +9,21 @@
 //! its host, the put form picks the host from the registered ones, and a delete names the host
 //! of its row. The service owns the host rules, so a hostile or mismatched host comes back as
 //! the same fixed notice the CLI prints.
+//!
+//! Agent kinds render as Pools above the forge table (ADR-0086, `docs/design/credential-pools.md`):
+//! one section per kind with each member's limit state, an Enable form for a disabled member
+//! and a Remove link to a confirm page. The form parses the priority as ASCII digits and leaves
+//! label and priority bounds to the service, and a redirect after an agent-kind action lands on
+//! that kind's section.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use fleet_core::credential::{CredentialKind, GITHUB_HOST};
 use fleet_proto::CredentialNotice;
-use fleet_proto::v1::{DeleteCredentialRequest, PutCredentialRequest, VerifyCredentialRequest};
+use fleet_proto::v1::{
+    DeleteCredentialRequest, EnableCredentialRequest, PutCredentialRequest, VerifyCredentialRequest,
+};
 use sqlx::PgPool;
 use tonic::Status;
 use topcoat::{
@@ -34,7 +42,10 @@ use topcoat::{
 use super::layout::{Nav, shell};
 use super::pages::{auth, csrf_matches, current, fail, signed_in};
 use super::passkeys::AuthError;
+use super::pools::{Section, kind_name, pool_section, sections};
 use crate::cred::CredentialService;
+use crate::cred::api::{ERR_INVALID_LABEL, ERR_INVALID_PRIORITY, MAX_PRIORITY};
+use crate::cred::store::ERR_POOL_FULL;
 use crate::hosts::HostStore;
 
 const STATIC_SECRET: &str = "static_secret";
@@ -60,8 +71,39 @@ fn credentials(cx: &Cx) -> Result<&Backend> {
         .ok_or_else(|| not_found().into())
 }
 
+/// Outcomes of the pool forms that `CredentialNotice` does not name, as `(code, text)`.
+const POOL_NOTICES: [(&str, &str); 4] = [
+    (
+        ENABLED,
+        "Credential enabled. It is picked again from the next job.",
+    ),
+    (
+        POOL_FULL,
+        "This pool already holds 8 credentials. Remove one first.",
+    ),
+    (
+        LABEL_INVALID,
+        "Labels are 1 to 64 printable ASCII characters, with no space at either end.",
+    ),
+    (
+        PRIORITY_INVALID,
+        "Priority is a whole number from 0 to 32767.",
+    ),
+];
+const ENABLED: &str = "enabled";
+const POOL_FULL: &str = "pool_full";
+const LABEL_INVALID: &str = "label_invalid";
+const PRIORITY_INVALID: &str = "priority_invalid";
+
 fn notice_text(code: &str) -> Option<&'static str> {
-    CredentialNotice::from_code(code).map(CredentialNotice::text)
+    CredentialNotice::from_code(code)
+        .map(CredentialNotice::text)
+        .or_else(|| {
+            POOL_NOTICES
+                .iter()
+                .find(|(known, _)| *known == code)
+                .map(|(_, text)| *text)
+        })
 }
 
 fn notice_code(cx: &Cx) -> Option<&str> {
@@ -72,11 +114,43 @@ fn notice_code(cx: &Cx) -> Option<&str> {
 }
 
 fn notice_for(status: &Status) -> &'static str {
-    CredentialNotice::for_status(status).code()
+    match status.message() {
+        ERR_POOL_FULL => POOL_FULL,
+        ERR_INVALID_LABEL => LABEL_INVALID,
+        ERR_INVALID_PRIORITY => PRIORITY_INVALID,
+        _ => CredentialNotice::for_status(status).code(),
+    }
 }
 
 fn back(code: &str) -> SeeOther {
     see_other(format!("/credentials?notice={code}"))
+}
+
+fn back_to(code: &str, kind: Option<CredentialKind>) -> SeeOther {
+    kind.filter(|kind| kind.is_agent()).map_or_else(
+        || back(code),
+        |kind| {
+            see_other(format!(
+                "/credentials?notice={code}#pool-{}",
+                kind.wire_name()
+            ))
+        },
+    )
+}
+
+fn posted_kind(form: &HashMap<String, String>) -> Option<CredentialKind> {
+    CredentialKind::from_wire_name(form.get("kind")?)
+}
+
+/// A form priority: empty is none, else ASCII digits that fit a `u32`.
+fn form_priority(raw: Option<&str>) -> Result<Option<u32>, ()> {
+    match raw.unwrap_or_default() {
+        "" => Ok(None),
+        text if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse::<u32>().map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
+    }
 }
 
 struct Row {
@@ -102,7 +176,10 @@ async fn rows(web: &Backend, user_id: i64) -> Result<Vec<Row>> {
         .await
         .map_err(|_| fail(AuthError::Internal))?;
     let mut out = Vec::new();
-    for kind in CredentialKind::ALL {
+    for kind in CredentialKind::ALL
+        .into_iter()
+        .filter(|kind| !kind.is_agent())
+    {
         let mut found: Vec<_> = listed
             .iter()
             .filter(|c| c.kind == kind.wire_name())
@@ -150,29 +227,47 @@ async fn host_names(web: &Backend) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The put form: kind, host and value. The host select lists every registered host except
-/// `github.com`, which the empty-valued default option already stands for, and the service decides which kind fits which host.
+/// The put form: kind, label, priority, host and value. A full Pool's kind is a disabled
+/// option. The host select lists every registered host except `github.com`, which the
+/// empty-valued default option already stands for, and the service decides which kind fits
+/// which host. Agent kinds ignore the host and forge kinds the label.
 #[component]
-async fn put_form(csrf: &str, hosts: &[String]) -> Result<impl View> {
+async fn put_form(csrf: &str, hosts: &[String], full: &[CredentialKind]) -> Result<impl View> {
+    let max_priority = MAX_PRIORITY.to_string();
     Ok(view! {
-                <form class="mt-1 flex items-end gap-2" method="post" action="/credentials/put" autocomplete="off">
+                <form class="mt-1 flex flex-wrap items-end gap-3" method="post" action="/credentials/put" autocomplete="off">
                     <input type="hidden" name="csrf" value=(csrf)>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-kind">"Kind"</label>
                         <select class="select select-sm" id="credential-kind" name="kind">
                             for kind in CredentialKind::ALL {
-                                <option value=(kind.wire_name())>(kind.wire_name())</option>
+                                if full.contains(&kind) {
+                                    <option value=(kind.wire_name()) disabled="">(format!("{} (full)", kind_name(kind)))</option>
+                                } else {
+                                    <option value=(kind.wire_name())>(kind_name(kind))</option>
+                                }
                             }
                         </select>
                     </fieldset>
                     <fieldset class="fieldset">
+                        <label class="label" for="credential-label">"Label"</label>
+                        <input class="input input-sm" id="credential-label" type="text" name="label" maxlength="64" autocomplete="off" aria-describedby="credential-label-help">
+                        <span class="text-meta" id="credential-label-help">"1 to 64 printable ASCII characters. Saving an existing label replaces that credential's value. A removed label can be reused. Forge kinds ignore the label."</span>
+                    </fieldset>
+                    <fieldset class="fieldset">
+                        <label class="label" for="credential-priority">"Priority"</label>
+                        <input class="input input-sm" id="credential-priority" type="number" name="priority" min="0" max=(max_priority.as_str()) step="1" value="100" aria-describedby="credential-priority-help">
+                        <span class="text-meta" id="credential-priority-help">"Lower is picked first. Default 100."</span>
+                    </fieldset>
+                    <fieldset class="fieldset">
                         <label class="label" for="credential-host">"Host"</label>
-                        <select class="select select-sm" id="credential-host" name="host">
+                        <select class="select select-sm" id="credential-host" name="host" aria-describedby="credential-host-help">
                             <option value="">"default (github.com)"</option>
                             for host in hosts.iter().filter(|host| host.as_str() != GITHUB_HOST) {
                                 <option value=(host.as_str())>(host.as_str())</option>
                             }
                         </select>
+                        <span class="text-meta" id="credential-host-help">"Forge kinds only."</span>
                     </fieldset>
                     <fieldset class="fieldset">
                         <label class="label" for="credential-value">"Value"</label>
@@ -183,6 +278,15 @@ async fn put_form(csrf: &str, hosts: &[String]) -> Result<impl View> {
     })
 }
 
+async fn pool_sections(web: &Backend, user_id: i64) -> Result<Vec<Section>> {
+    let reply = web
+        .service
+        .pools(user_id)
+        .await
+        .map_err(|_| fail(AuthError::Internal))?;
+    Ok(sections(&reply))
+}
+
 #[page("/credentials")]
 async fn credentials_page(cx: &Cx) -> Result<impl View> {
     let auth = auth(cx)?;
@@ -191,6 +295,8 @@ async fn credentials_page(cx: &Cx) -> Result<impl View> {
         return Err(see_other("/login").into());
     };
     let rows = rows(web, session.user_id).await?;
+    let pools = pool_sections(web, session.user_id).await?;
+    let full: Vec<CredentialKind> = pools.iter().filter(|s| s.full()).map(|s| s.kind).collect();
     let hosts = host_names(web).await?;
     let notice = notice_code(cx).and_then(notice_text);
     let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
@@ -202,10 +308,15 @@ async fn credentials_page(cx: &Cx) -> Result<impl View> {
                     <a class="link link-hover ml-auto" href="/account">"Account"</a>
                 </header>
                 if let Some(text) = notice {
-                    <p id="notice" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
+                    <p id="notice" role="status" class="mb-2 border border-base-300 bg-base-200 p-2 text-xs">(text)</p>
                 }
+                <div class="content-list">
+                for section in &pools {
+                    pool_section(section: section, csrf: csrf.as_str())
+                }
+                <h2 class="mb-1 mt-6 text-sm font-bold">"Forge credentials"</h2>
                 <div class="overflow-x-auto">
-                <table class="table table-zebra table-xs">
+                <table class="table table-xs">
                     <thead>
                         <tr>
                             <th>"Kind"</th>
@@ -257,8 +368,9 @@ async fn credentials_page(cx: &Cx) -> Result<impl View> {
                     </tbody>
                 </table>
                 </div>
-                <h2 class="mb-1 mt-6 text-xs font-bold uppercase text-base-content/60">"Set a credential"</h2>
-                put_form(csrf: csrf.as_str(), hosts: hosts.as_slice())
+                <h2 class="mb-1 mt-6 text-sm font-bold">"Add a credential"</h2>
+                put_form(csrf: csrf.as_str(), hosts: hosts.as_slice(), full: full.as_slice())
+                </div>
             )
     })
 }
@@ -280,26 +392,128 @@ fn row_id(form: &HashMap<String, String>) -> Option<u64> {
 #[route(POST "/credentials/put")]
 async fn put(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let (user_id, web) = gate(cx, &form).await?;
+    let kind = posted_kind(&form);
+    let agent = kind.is_some_and(CredentialKind::is_agent);
+    let (label, priority) = if agent {
+        let label = form.remove("label").filter(|label| !label.is_empty());
+        let Ok(priority) = form_priority(form.get("priority").map(String::as_str)) else {
+            return Ok(back_to(PRIORITY_INVALID, kind));
+        };
+        (label, priority)
+    } else {
+        (None, None)
+    };
     let request = PutCredentialRequest {
         kind: form.remove("kind").unwrap_or_default(),
         shape: STATIC_SECRET.to_owned(),
         value: form.remove("value").unwrap_or_default(),
         expires_at_ms: None,
-        host: form.remove("host").unwrap_or_default(),
-        label: None,
-        priority: None,
+        host: if agent {
+            String::new()
+        } else {
+            form.remove("host").unwrap_or_default()
+        },
+        label,
+        priority,
     };
     match web.service.put(user_id, request).await {
-        Ok(_) => Ok(back("saved")),
+        Ok(_) => Ok(back_to("saved", kind)),
+        Err(status) => Ok(back_to(notice_for(&status), kind)),
+    }
+}
+
+#[route(POST "/credentials/enable")]
+async fn enable(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
+    let (user_id, web) = gate(cx, &form).await?;
+    let Some(id) = row_id(&form) else {
+        return Ok(back("not_found"));
+    };
+    match web
+        .service
+        .enable(user_id, &EnableCredentialRequest { id })
+        .await
+    {
+        Ok(reply) => {
+            let kind = reply
+                .member
+                .and_then(|member| member.credential)
+                .and_then(|info| CredentialKind::from_wire_name(&info.kind));
+            Ok(back_to(ENABLED, kind))
+        }
         Err(status) => Ok(back(notice_for(&status))),
     }
+}
+
+fn missing() -> topcoat::Error {
+    not_found().into()
+}
+
+fn query_id(cx: &Cx) -> Option<u64> {
+    let query = uri(cx).query()?;
+    let (_, raw) = url::form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "id")?;
+    raw.parse().ok()
+}
+
+#[page("/credentials/remove")]
+async fn remove_page(cx: &Cx) -> Result<impl View> {
+    let auth = auth(cx)?;
+    let web = credentials(cx)?;
+    let Some(session) = current(cx, auth).await? else {
+        return Err(see_other("/login").into());
+    };
+    let id = query_id(cx).ok_or_else(missing)?;
+    let pools = pool_sections(web, session.user_id).await?;
+    let (section, member) = pools
+        .iter()
+        .find_map(|s| s.members.iter().find(|m| m.id == id).map(|m| (s, m)))
+        .ok_or_else(missing)?;
+    let kind = section.kind;
+    let last = section.last_usable(id);
+    let title = format!("Remove {}?", member.label);
+    let label = member.label.clone();
+    let fingerprint = member.fingerprint.clone();
+    let priority = member.priority.to_string();
+    let cancel = format!("/credentials#pool-{}", kind.wire_name());
+    let csrf = String::from_utf8_lossy(session.csrf.expose()).into_owned();
+    Ok(view! {
+        shell(title: "fleet credentials", active: Nav::Credentials, user: session.username.as_str(), csrf: csrf.as_str(), mode: "",
+                <div class="content-form">
+                <header class="mb-3 flex min-w-0 flex-wrap items-center gap-3 border-b border-base-300 pb-2 text-xs">
+                    <h1 class="text-sm font-bold">(title.as_str())</h1>
+                </header>
+                <dl class="meta-grid">
+                    <dt>"Kind"</dt>
+                    <dd>(kind_name(kind))</dd>
+                    <dt>"Label"</dt>
+                    <dd>(label)</dd>
+                    <dt>"Fingerprint"</dt>
+                    <dd class="data font-mono break-all">(fingerprint)</dd>
+                    <dt>"Priority"</dt>
+                    <dd class="tnum">(priority)</dd>
+                </dl>
+                <p class="mt-4 text-small">"Jobs stop using this credential. A running job keeps it until it ends. This cannot be undone."</p>
+                if last {
+                    <p class="notice notice-warning mt-3 text-small">"This is the last usable credential of this kind. Jobs of this kind will fail until you add another."</p>
+                }
+                <form class="mt-4 flex items-center gap-3" method="post" action="/credentials/delete">
+                    <input type="hidden" name="csrf" value=(csrf.as_str())>
+                    <input type="hidden" name="id" value=(id.to_string())>
+                    <input type="hidden" name="host" value="">
+                    <input type="hidden" name="kind" value=(kind.wire_name())>
+                    <button class="btn btn-sm btn-error" type="submit">"Remove credential"</button>
+                    <a class="link" href=(cancel.as_str())>"Cancel"</a>
+                </form>
+                </div>
+            )
+    })
 }
 
 #[route(POST "/credentials/delete")]
 async fn delete(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     let (user_id, web) = gate(cx, &form).await?;
+    let kind = posted_kind(&form);
     let Some(id) = row_id(&form) else {
-        return Ok(back("not_found"));
+        return Ok(back_to("not_found", kind));
     };
     match web
         .service
@@ -312,8 +526,8 @@ async fn delete(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
         )
         .await
     {
-        Ok(_) => Ok(back("deleted")),
-        Err(status) => Ok(back(notice_for(&status))),
+        Ok(_) => Ok(back_to("deleted", kind)),
+        Err(status) => Ok(back_to(notice_for(&status), kind)),
     }
 }
 
@@ -337,12 +551,13 @@ async fn verify(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<Se
 #[cfg(test)]
 mod notice_tests {
     use super::*;
+    use fleet_core::pool::MAX_POOL_SIZE;
     use topcoat::view::ViewExt;
 
     async fn host_select(hosts: &[&str]) -> String {
         let hosts: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
         let cx = Cx::default();
-        let handle = view! { cx => put_form(csrf: "tok", hosts: hosts.as_slice()) }
+        let handle = view! { cx => put_form(csrf: "tok", hosts: hosts.as_slice(), full: &[]) }
             .single()
             .await
             .expect("view");
@@ -376,6 +591,64 @@ mod notice_tests {
         let select = host_select(&[]).await;
         assert_eq!(select.matches("github.com").count(), 1);
         assert_eq!(values(&select), [""]);
+    }
+
+    #[test]
+    fn pool_notice_codes_are_new_and_their_text_matches_the_server_bounds() {
+        for (code, _) in POOL_NOTICES {
+            assert_eq!(CredentialNotice::from_code(code), None, "{code}");
+            assert!(notice_text(code).is_some(), "{code}");
+        }
+        assert!(
+            notice_text(POOL_FULL)
+                .unwrap_or_default()
+                .contains(&format!(" {MAX_POOL_SIZE} "))
+        );
+        assert!(
+            notice_text(PRIORITY_INVALID)
+                .unwrap_or_default()
+                .contains(&format!(" {MAX_PRIORITY}."))
+        );
+        assert!(
+            notice_text(LABEL_INVALID)
+                .unwrap_or_default()
+                .contains(&format!(" {} ", fleet_core::pool::MAX_LABEL_BYTES))
+        );
+    }
+
+    #[test]
+    fn store_refusals_map_to_the_pool_notices() {
+        assert_eq!(
+            notice_for(&Status::resource_exhausted(ERR_POOL_FULL)),
+            POOL_FULL
+        );
+        assert_eq!(
+            notice_for(&Status::invalid_argument(ERR_INVALID_LABEL)),
+            LABEL_INVALID
+        );
+        assert_eq!(
+            notice_for(&Status::invalid_argument(ERR_INVALID_PRIORITY)),
+            PRIORITY_INVALID
+        );
+        assert_eq!(notice_for(&Status::invalid_argument("other")), "invalid");
+    }
+
+    #[test]
+    fn a_form_priority_takes_ascii_digits_only() {
+        assert_eq!(form_priority(None), Ok(None));
+        assert_eq!(form_priority(Some("")), Ok(None));
+        assert_eq!(form_priority(Some("0")), Ok(Some(0)));
+        assert_eq!(
+            form_priority(Some(&MAX_PRIORITY.to_string())),
+            Ok(Some(MAX_PRIORITY))
+        );
+        assert_eq!(
+            form_priority(Some(&(MAX_PRIORITY + 1).to_string())),
+            Ok(Some(MAX_PRIORITY + 1))
+        );
+        for bad in ["+1", "-1", " 1", "1e2", "99999999999"] {
+            assert_eq!(form_priority(Some(bad)), Err(()), "{bad}");
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ mod layout;
 mod pages;
 mod panic;
 mod passkeys;
+mod pools;
 mod profiles;
 mod repos;
 mod review;

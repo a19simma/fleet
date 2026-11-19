@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run};
-use fleet_core::credential::{BotIdentity, Secret, fingerprint};
+use fleet_core::credential::{BotIdentity, CredentialKind, Secret, fingerprint};
 use fleet_proto::CredentialNotice;
 use fleet_proto::v1::fleet_credentials_server::{FleetCredentials, FleetCredentialsServer};
 use fleet_proto::v1::{
@@ -742,7 +742,8 @@ fn kinds_in_cli_list(out: &str) -> Vec<String> {
             let mut cells = line.split('\t');
             let kind = cells.nth(1)?;
             let host = cells.nth(3)?;
-            Some(format!("{kind}@{host}"))
+            let pooled = CredentialKind::from_wire_name(kind).is_some_and(CredentialKind::is_agent);
+            Some(format!("{kind}@{}", if pooled { "" } else { host }))
         })
         .collect();
     kinds.sort();
@@ -767,9 +768,19 @@ fn web_stored_kinds(page: &str) -> Vec<String> {
             let host = parts.nth(1)?;
             Some(format!("{kind}@{host}"))
         })
+        .chain(web_pool_members(page))
         .collect();
     kinds.sort();
     kinds
+}
+
+fn web_pool_members(page: &str) -> impl Iterator<Item = String> + '_ {
+    page.split("id=\"pool-").skip(1).flat_map(|chunk| {
+        let kind = chunk.split('"').next().unwrap_or_default();
+        let section = chunk.split("</section>").next().unwrap_or_default();
+        let members = section.matches("<tr role=\"row\" data-state=").count();
+        std::iter::repeat_n(format!("{kind}@"), members)
+    })
 }
 
 fn cli_outcome(act: Act, result: &Result<(), CliError>, out: &str) -> Outcome {
@@ -798,8 +809,13 @@ fn web_outcome(act: Act, reply: &Reply) -> Outcome {
         (Act::ListOwn | Act::ListOther, 200) => Outcome::Listed(web_stored_kinds(&reply.body)),
         (_, 303) => {
             let location = reply.location();
-            let code = location
-                .strip_prefix("/credentials?notice=")
+            let uri = location
+                .parse::<tonic::codegen::http::Uri>()
+                .unwrap_or_default();
+            let code = (uri.path() == "/credentials")
+                .then(|| uri.query())
+                .flatten()
+                .and_then(|query| query.strip_prefix("notice="))
                 .unwrap_or_default();
             Outcome::Notice(code.to_owned())
         }
@@ -1260,7 +1276,7 @@ fn the_table_covers_every_operation_with_one_classification_per_row() {
 
 #[test]
 fn every_credential_kind_has_a_put_row() {
-    for kind in fleet_core::credential::CredentialKind::ALL {
+    for kind in CredentialKind::ALL {
         let name = format!("put/{}", kind.wire_name());
         assert!(ROWS.iter().any(|row| row.name == name), "no row {name}");
     }
