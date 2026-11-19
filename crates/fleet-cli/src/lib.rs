@@ -13,6 +13,7 @@ pub mod layer;
 pub mod list;
 pub mod logs;
 pub mod patch;
+pub mod pool;
 mod pretty;
 pub mod profile;
 pub mod profile_apply;
@@ -36,6 +37,7 @@ use fleet_core::environment::EnvironmentName;
 use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
+use fleet_proto::v1::fleet_credential_pools_client::FleetCredentialPoolsClient;
 use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
 use fleet_proto::v1::fleet_edit_client::FleetEditClient;
 use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
@@ -235,7 +237,8 @@ pub enum Command {
         #[command(subcommand)]
         action: layer::LayerAction,
     },
-    /// Store, list, delete and verify credentials. Secrets are read from stdin.
+    /// Store, list, delete and verify credentials, and manage agent credential pools. Secrets
+    /// are read from stdin.
     Credential {
         /// The credential action.
         #[command(subcommand)]
@@ -778,6 +781,7 @@ struct Session {
     profiles: profile::ProfilesClient,
     batches: batch::BatchesClient,
     credentials: credential::CredentialsClient,
+    pools: pool::PoolsClient,
     hosts: host::HostsClient,
     box_tokens: box_token::BoxTokensClient,
     repos: repo::ReposClient,
@@ -961,6 +965,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(MAX_DECODE_BYTES),
         credentials: FleetCredentialsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
+        pools: FleetCredentialPoolsClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
         hosts: FleetHostsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         box_tokens: FleetBoxTokensClient::with_interceptor(channel.clone(), token.clone())
@@ -1114,6 +1120,65 @@ async fn run_credential(
             let id = credential::parse_id(&id)?;
             let mut session = session(env, timeouts).await?;
             credential::verify(&mut session.credentials, &session.scrub, id, out).await
+        }
+        credential::CredentialAction::Pool(action) => {
+            run_pool(action, env, timeouts, stdin, out).await
+        }
+    }
+}
+
+async fn run_pool(
+    action: pool::PoolAction,
+    env: &Resolution,
+    timeouts: bool,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match action {
+        pool::PoolAction::Add {
+            kind,
+            label,
+            priority,
+        } => {
+            let add = pool::Add {
+                kind: pool::parse_pool_kind(&kind)?,
+                label: pool::parse_label(&label)?,
+                priority,
+            };
+            let value = credential::read_secret(stdin)?;
+            let mut session = session(env, timeouts).await?;
+            pool::add(
+                &mut session.pools,
+                &mut session.credentials,
+                &session.scrub,
+                add,
+                value,
+                out,
+            )
+            .await
+        }
+        pool::PoolAction::Pools => {
+            let mut session = session(env, timeouts).await?;
+            pool::list(&mut session.pools, &session.scrub, out).await
+        }
+        pool::PoolAction::Enable { kind, label } => {
+            let kind = pool::parse_pool_kind(&kind)?;
+            let label = pool::parse_label(&label)?;
+            let mut session = session(env, timeouts).await?;
+            pool::enable(&mut session.pools, &session.scrub, kind, &label, out).await
+        }
+        pool::PoolAction::Rm { kind, label } => {
+            let kind = pool::parse_pool_kind(&kind)?;
+            let label = pool::parse_label(&label)?;
+            let mut session = session(env, timeouts).await?;
+            pool::remove(
+                &mut session.pools,
+                &mut session.credentials,
+                kind,
+                &label,
+                out,
+            )
+            .await
         }
     }
 }

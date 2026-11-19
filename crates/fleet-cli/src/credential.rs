@@ -77,6 +77,9 @@ pub enum CredentialAction {
         #[arg(hide = true, allow_hyphen_values = true, num_args = 0.., trailing_var_arg = true)]
         rest: Vec<String>,
     },
+    /// Agent credential pool actions.
+    #[command(flatten)]
+    Pool(super::pool::PoolAction),
 }
 
 impl CredentialAction {
@@ -87,6 +90,7 @@ impl CredentialAction {
             | Self::Put { rest, .. }
             | Self::Delete { rest, .. }
             | Self::Verify { rest, .. } => rest,
+            Self::Pool(_) => &[],
         }
     }
 }
