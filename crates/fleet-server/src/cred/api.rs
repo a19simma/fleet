@@ -58,6 +58,20 @@ fn store_status(err: &StoreError) -> Status {
             tracing::error!(%err, "credential storage failed");
             Status::new(err.code(), "storage unavailable")
         }
+        StoreError::NoUsable {
+            kind,
+            earliest_reset_ms,
+        } => {
+            let detail = fleet_proto::v1::NoUsableCredential {
+                kind: kind.wire_name().to_owned(),
+                earliest_reset_at_ms: earliest_reset_ms.and_then(|ms| u64::try_from(ms).ok()),
+            };
+            Status::with_details(
+                err.code(),
+                err.to_string(),
+                tonic_prost::prost::Message::encode_to_vec(&detail).into(),
+            )
+        }
         _ => Status::new(err.code(), err.to_string()),
     }
 }

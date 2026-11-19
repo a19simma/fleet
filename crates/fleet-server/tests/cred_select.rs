@@ -212,7 +212,9 @@ fn earliest(got: &Result<i64, StoreError>) -> Option<i64> {
         "expected NoUsable, got {got:?}"
     );
     match got {
-        Err(StoreError::NoUsable { earliest_reset_ms }) => *earliest_reset_ms,
+        Err(StoreError::NoUsable {
+            earliest_reset_ms, ..
+        }) => *earliest_reset_ms,
         _ => None,
     }
 }

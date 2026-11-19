@@ -856,6 +856,27 @@ fn agent_kinds(agent: &str) -> &'static [CredentialKind] {
     }
 }
 
+/// The order in which an agent's interchangeable kinds are tried, first preferred.
+///
+/// The kinds [`agent_kinds`] lists for one agent are alternatives: any one usable credential
+/// satisfies the job. Flat-rate subscription kinds come before metered API kinds, so paid API
+/// credit is spent only when every subscription is out. Changing the preference is a change to
+/// this list alone.
+const AGENT_KIND_PREFERENCE: [CredentialKind; 5] = [
+    CredentialKind::ClaudeSubscriptionToken,
+    CredentialKind::AnthropicApiKey,
+    CredentialKind::KimiMembershipKey,
+    CredentialKind::KimiPlatformKey,
+    CredentialKind::CodexApiKey,
+];
+
+fn preference_rank(kind: CredentialKind) -> usize {
+    AGENT_KIND_PREFERENCE
+        .iter()
+        .position(|preferred| *preferred == kind)
+        .unwrap_or(AGENT_KIND_PREFERENCE.len())
+}
+
 /// What a user sees of a stored credential. It holds no secret material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialSummary {
@@ -941,6 +962,8 @@ pub enum StoreError {
     /// is the earliest instant, in milliseconds since the Unix epoch, at which a member that is
     /// neither disabled nor expired becomes usable, or `None` when no member ever will.
     NoUsable {
+        /// The agent kind whose pool has no usable member.
+        kind: CredentialKind,
         /// Earliest usable instant across the pool, when one is known.
         earliest_reset_ms: Option<i64>,
     },
@@ -1135,6 +1158,22 @@ async fn require_host(
     }
 }
 
+/// Inserts the `credential_pools` row of `user_id` and `kind` if missing and locks it `FOR UPDATE`.
+///
+/// Every pool path takes its locks in one order (ADR-0086), so two of them never wait on each
+/// other in a cycle:
+///
+/// 1. the `jobs` row `FOR SHARE`, on a path that reads a lease;
+/// 2. `credential_pools` rows `FOR UPDATE`, in ascending kind wire-name order;
+/// 3. `user_capabilities` rows `FOR SHARE`;
+/// 4. `git_hosts` rows `FOR SHARE`;
+/// 5. the per-user advisory lock;
+/// 6. `credentials` rows, the `github_app` and `forgejo_pat` rows included.
+///
+/// A path skips the steps it does not need and never goes back to an earlier one.
+/// `put_labelled`, `delete_for_host`, `record_limits`, `enable`, `select_for_job` and
+/// `release_for_job` follow it. Unlocked reads may come anywhere; a member set read before
+/// step 2 is never trusted for selection.
 async fn lock_pool(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
@@ -1387,7 +1426,8 @@ impl CredentialStore {
     /// takes only the `default` label, so it keeps one Credential per host. The per-User cap
     /// counts every live Credential except the row being replaced. A replace of an agent
     /// Credential clears its `disabled` windows with `source = manual`, as
-    /// [`CredentialStore::enable`] does.
+    /// [`CredentialStore::enable`] does. Locks follow the order stated on `lock_pool`: pool,
+    /// capability, `git_hosts`, the per-user lock, then the Credential row.
     ///
     /// # Errors
     ///
@@ -1601,7 +1641,8 @@ impl CredentialStore {
     /// takes before it writes its first audit row. Any other credential is removed.
     ///
     /// For an agent kind the `credential_pools` row of the User and kind is inserted if missing
-    /// and locked `FOR UPDATE` before the Credential row, as every pool add does (ADR-0086).
+    /// and locked `FOR UPDATE` first, then `git_hosts` is read `FOR SHARE`, then the Credential
+    /// row is locked, in the order stated on `lock_pool` (ADR-0086).
     ///
     /// # Errors
     ///
@@ -1622,13 +1663,12 @@ impl CredentialStore {
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
-        if let Some(agent) = live_kind
-            .as_deref()
-            .and_then(CredentialKind::from_wire_name)
-            .filter(|kind| kind.is_agent())
-        {
-            lock_pool(&mut tx, user_id, agent).await?;
+        let kind = kind_of(live_kind.as_deref().ok_or(StoreError::NotFound)?)?;
+        if kind.is_agent() {
+            lock_pool(&mut tx, user_id, kind).await?;
         }
+        let wanted = host_for_kind(kind, parsed)?;
+        require_host(&mut tx, kind, &wanted).await?;
         let row = sqlx::query(LOCK_FOR_DELETE)
             .bind(credential_id)
             .bind(user_id)
@@ -1637,10 +1677,7 @@ impl CredentialStore {
             .ok_or(StoreError::NotFound)?;
         let name: String = row.try_get("kind")?;
         let stored_host: String = row.try_get("host")?;
-        let kind = kind_of(&name)?;
-        let wanted = host_for_kind(kind, parsed)?;
-        require_host(&mut tx, kind, &wanted).await?;
-        if wanted != stored_host {
+        if kind_of(&name)? != kind || wanted != stored_host {
             return Err(StoreError::NotFound);
         }
         let history: bool = sqlx::query_scalar(HAS_MINT_HISTORY)
@@ -1765,9 +1802,31 @@ impl CredentialStore {
     ///
     /// The lease must match on job, attempt and box, and the job must be `RUNNING` with an
     /// unexpired lease. The owner and the agent come from the job row, never from the request.
-    /// The reply holds every stored credential of a kind the agent accepts, plus one forge
-    /// credential. One use row is written per credential, in the same transaction as the reads
-    /// on the PAT path.
+    /// The reply holds one agent credential, of the most preferred kind the agent accepts that
+    /// has a usable member, plus one forge credential. One use row is written per credential, in the same transaction as the
+    /// reads on the PAT path.
+    ///
+    /// The kinds an agent accepts form one group of alternatives. The agent credential is picked
+    /// by the ADR-0086 selection for the lease `attempt` (`jobs.attempt`, which each claim raises
+    /// by one) inside the release transaction, with now read from the store clock, trying the
+    /// group's kinds that hold a live, unexpired member in `AGENT_KIND_PREFERENCE` order and
+    /// taking the first kind with a usable member. Only that credential is picked and released.
+    /// Stickiness is per group: a repeat fetch in one attempt gets the credential the attempt
+    /// already picked, of whichever group kind, as long as that credential stays usable, even
+    /// when a more preferred kind has since become usable. When it has become unusable the
+    /// selection runs again and the attempt's pick rows of the other group kinds are deleted,
+    /// so `job_credential_pick` holds at most one agent row per attempt and group.
+    ///
+    /// When no kind of the group has a usable member the release fails with
+    /// [`StoreError::NoUsable`], naming the kind with the earliest known reset across the group
+    /// (or the most preferred kind when none is known), and the transaction rolls back: no pick,
+    /// no use row, no secret. A group with no live, unexpired member fails earlier, with
+    /// [`StoreError::NoAgentCredential`] or [`StoreError::Expired`].
+    ///
+    /// Locks follow the order stated on `lock_pool`: the job row, then the pool row of every
+    /// accepted agent kind `FOR UPDATE` in ascending wire-name order, then capabilities, then
+    /// `git_hosts`, then credential rows. The member set is read only after the pool locks, so a
+    /// member committed by a concurrent add is either seen or waits for this release.
     ///
     /// The Job repository host comes from the job row and is read live from `git_hosts` under
     /// `FOR SHARE` in the same transaction, so `allow_private` and `approved_ips` in the reply
@@ -1833,6 +1892,7 @@ impl CredentialStore {
     /// Returns [`StoreError::CapabilityDenied`] when the owner lacks the capability a stored
     /// kind needs, which also happens after the mint when the recheck fails.
     /// Returns [`StoreError::NoAgentCredential`] when the owner has none the agent accepts.
+    /// Returns [`StoreError::NoUsable`] when no kind of the agent group has a usable member.
     /// Returns [`StoreError::NotFound`] when the credential row is gone or tombstoned after
     /// the mint.
     /// Returns [`StoreError::MintFailed`] when the App lane is absent, the installation id is
@@ -1869,11 +1929,13 @@ impl CredentialStore {
         let user_id: i64 = lease.try_get("user_id")?;
         let agent: String = lease.try_get("agent")?;
         let repo: String = lease.try_get("repo")?;
+        let mut pools = agent_kinds(&agent).to_vec();
+        pools.sort_by_key(|kind| kind.wire_name());
+        for kind in pools {
+            lock_pool(&mut tx, user_id, kind).await?;
+        }
         let target = job_target(&repo);
-        let host = self
-            .host_for(&mut tx, user_id, &repo, target.as_ref())
-            .await?;
-        let forgejo = host.kind == HostKind::Forgejo;
+        let forgejo = Self::forgejo_target(&mut tx, target.as_ref()).await?;
         let wanted = wanted_kinds(&agent);
         let mut found = Self::releasable(&mut tx, user_id, &wanted).await?;
         if forgejo {
@@ -1883,9 +1945,19 @@ impl CredentialStore {
             self.require_capability(&mut tx, user_id, *kind).await?;
         }
         if forgejo {
+            self.require_capability(&mut tx, user_id, CredentialKind::ForgejoPat)
+                .await?;
+        }
+        let host = self
+            .host_for(&mut tx, user_id, &repo, target.as_ref())
+            .await?;
+        if (host.kind == HostKind::Forgejo) != forgejo {
+            return Err(StoreError::NoHostCredential);
+        }
+        if forgejo {
             let target = target.ok_or(StoreError::NoHostCredential)?;
             return self
-                .release_forgejo(tx, job_id, user_id, found, host, &target)
+                .release_forgejo(tx, (job_id, attempt), user_id, found, host, &target)
                 .await;
         }
         let forge = found
@@ -1907,23 +1979,9 @@ impl CredentialStore {
         if forge_expired || found.iter().all(|(_, kind, _)| kind.is_forge()) {
             return Err(StoreError::Expired);
         }
-        let lane = if forge == CredentialKind::GithubApp {
-            let lane = self.app.clone().ok_or(StoreError::MintFailed)?;
-            let app_id = found
-                .iter()
-                .find(|(_, kind, _)| *kind == CredentialKind::GithubApp)
-                .map(|(id, _, _)| *id)
-                .ok_or(StoreError::MintFailed)?;
-            sqlx::query(LOCK_CREDENTIAL)
-                .bind(app_id)
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(StoreError::MintFailed)?;
-            Some(AppCredential { lane, id: app_id })
-        } else {
-            None
-        };
+        self.pick_agents(&mut tx, user_id, job_id, attempt, &mut found)
+            .await?;
+        let lane = self.app_lane(&mut tx, user_id, forge, &found).await?;
         let mut released = Vec::with_capacity(found.len());
         let mut ids = Vec::with_capacity(found.len());
         for (id, _, _) in found {
@@ -1955,6 +2013,45 @@ impl CredentialStore {
             )
             .await?;
         Ok(JobRelease { credentials, host })
+    }
+
+    async fn forgejo_target(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        target: Option<&JobTarget>,
+    ) -> Result<bool, StoreError> {
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        let stored: Option<String> = sqlx::query_scalar(HOST_KIND)
+            .bind(&target.host)
+            .fetch_optional(&mut **tx)
+            .await?;
+        Ok(stored.as_deref().and_then(HostKind::from_stored) == Some(HostKind::Forgejo))
+    }
+
+    async fn app_lane(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: i64,
+        forge: CredentialKind,
+        found: &[(i64, CredentialKind, bool)],
+    ) -> Result<Option<AppCredential>, StoreError> {
+        if forge != CredentialKind::GithubApp {
+            return Ok(None);
+        }
+        let lane = self.app.clone().ok_or(StoreError::MintFailed)?;
+        let app_id = found
+            .iter()
+            .find(|(_, kind, _)| *kind == CredentialKind::GithubApp)
+            .map(|(id, _, _)| *id)
+            .ok_or(StoreError::MintFailed)?;
+        sqlx::query(LOCK_CREDENTIAL)
+            .bind(app_id)
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(StoreError::MintFailed)?;
+        Ok(Some(AppCredential { lane, id: app_id }))
     }
 
     async fn host_for(
@@ -2014,7 +2111,7 @@ impl CredentialStore {
     async fn release_forgejo(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        job_id: &str,
+        (job_id, attempt): (&str, i32),
         user_id: i64,
         mut found: Vec<(i64, CredentialKind, bool)>,
         mut host: ReleasedHost,
@@ -2028,8 +2125,6 @@ impl CredentialStore {
             .ok_or(StoreError::NoHostCredential)?;
         let pat_id: i64 = pat.try_get("id")?;
         let pat_expired: bool = pat.try_get("expired")?;
-        self.require_capability(&mut tx, user_id, CredentialKind::ForgejoPat)
-            .await?;
         if found.is_empty() {
             return Err(StoreError::NoAgentCredential);
         }
@@ -2037,6 +2132,8 @@ impl CredentialStore {
         if pat_expired || found.is_empty() {
             return Err(StoreError::Expired);
         }
+        self.pick_agents(&mut tx, user_id, job_id, attempt, &mut found)
+            .await?;
         let mut released = Vec::with_capacity(found.len());
         let mut ids = Vec::with_capacity(found.len() + 1);
         for (id, _, _) in found {

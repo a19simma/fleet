@@ -1,7 +1,7 @@
 //! Credential limit state writes (ADR-0086).
 //!
-//! Every write takes the `credential_pools` row `FOR UPDATE` first, then touches
-//! `credential_limits` and appends to the insert-only `credential_limit_events`.
+//! Every write takes the `credential_pools` row `FOR UPDATE` first, then the Credential row,
+//! in the order stated on `lock_pool`, then touches `credential_limits` and appends to the insert-only `credential_limit_events`.
 //!
 //! The consecutive cooldown hit count is not a column. It is derived from
 //! `credential_limit_events`: the number of events for the Credential and window, observed
