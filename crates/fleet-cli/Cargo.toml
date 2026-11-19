@@ -42,6 +42,7 @@ sqlx = { workspace = true, features = ["postgres", "migrate", "macros"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true
+unicode-general-category = "1.1.0"
 
 [lints]
 workspace = true

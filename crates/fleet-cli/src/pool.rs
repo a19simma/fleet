@@ -507,6 +507,55 @@ mod tests {
     }
 
     #[test]
+    fn one_generated_char_per_invisible_class_is_refused() {
+        use unicode_general_category::{GeneralCategory, get_general_category};
+        let unprintable = "credential label contains a control or invisible character";
+        let non_ascii = "credential label must be printable ASCII";
+        let first = |want: &dyn Fn(char) -> bool| {
+            (0..=u32::from(char::MAX))
+                .filter_map(char::from_u32)
+                .find(|&c| want(c))
+        };
+        let cat = |g: GeneralCategory| move |c: char| get_general_category(c) == g;
+        let classes = [
+            ("Cc", first(&cat(GeneralCategory::Control)), unprintable),
+            ("Cf", first(&cat(GeneralCategory::Format)), unprintable),
+            (
+                "Zl",
+                first(&cat(GeneralCategory::LineSeparator)),
+                unprintable,
+            ),
+            (
+                "Zp",
+                first(&cat(GeneralCategory::ParagraphSeparator)),
+                unprintable,
+            ),
+            (
+                "Zs non-ASCII",
+                first(&|c: char| {
+                    !c.is_ascii() && get_general_category(c) == GeneralCategory::SpaceSeparator
+                }),
+                non_ascii,
+            ),
+            (
+                "noncharacter",
+                first(&|c: char| (0xFDD0..=0xFDEF).contains(&u32::from(c))),
+                non_ascii,
+            ),
+        ];
+        for (class, c, want) in classes {
+            let Some(c) = c else {
+                panic!("{class} generated no characters");
+            };
+            assert_eq!(
+                label_err(&format!("wo{c}rk")).as_deref(),
+                Some(want),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
     fn durations_follow_the_page_buckets() {
         let cases = [
             (0, "under 1m"),

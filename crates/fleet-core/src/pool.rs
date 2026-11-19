@@ -391,6 +391,118 @@ mod tests {
         }
     }
 
+    fn is_noncharacter(cp: u32) -> bool {
+        (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFE) == 0xFFFE
+    }
+
+    fn invisible_classes() -> Vec<(&'static str, LabelError, Vec<char>)> {
+        use unicode_general_category::{GeneralCategory, get_general_category};
+        let pick = |want: &dyn Fn(char) -> bool| -> Vec<char> {
+            (0..=u32::from(char::MAX))
+                .filter_map(char::from_u32)
+                .filter(|&c| want(c))
+                .collect()
+        };
+        let cat = |g: GeneralCategory| move |c: char| get_general_category(c) == g;
+        vec![
+            (
+                "Cc",
+                LabelError::Unprintable,
+                pick(&cat(GeneralCategory::Control)),
+            ),
+            (
+                "Cf",
+                LabelError::Unprintable,
+                pick(&cat(GeneralCategory::Format)),
+            ),
+            (
+                "Zl",
+                LabelError::Unprintable,
+                pick(&cat(GeneralCategory::LineSeparator)),
+            ),
+            (
+                "Zp",
+                LabelError::Unprintable,
+                pick(&cat(GeneralCategory::ParagraphSeparator)),
+            ),
+            (
+                "Zs non-ASCII",
+                LabelError::NonAscii,
+                pick(&|c: char| {
+                    !c.is_ascii() && get_general_category(c) == GeneralCategory::SpaceSeparator
+                }),
+            ),
+            (
+                "noncharacter",
+                LabelError::NonAscii,
+                pick(&|c: char| is_noncharacter(u32::from(c))),
+            ),
+        ]
+    }
+
+    #[test]
+    fn label_refuses_every_invisible_unicode_class_member() {
+        let classes = invisible_classes();
+        for (class, _, chars) in &classes {
+            assert_ne!(chars.len(), 0, "{class} generated no characters");
+        }
+        let has = |class: &str, cp: u32| {
+            classes
+                .iter()
+                .any(|(k, _, cs)| *k == class && cs.contains(&char::from_u32(cp).unwrap_or('a')))
+        };
+        assert!(has("Cc", 0) && has("Cc", 0x7F) && has("Cc", 0x9F));
+        for cp in [
+            0xAD, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x202A, 0x202E, 0x2066, 0x2069,
+        ] {
+            assert!(has("Cf", cp), "U+{cp:04X}");
+        }
+        assert!(has("Zl", 0x2028) && has("Zp", 0x2029));
+        assert!(has("Zs non-ASCII", 0xA0) && has("Zs non-ASCII", 0x3000));
+        assert!(has("noncharacter", 0xFDD0) && has("noncharacter", 0x0010_FFFF));
+        assert_eq!(
+            classes
+                .iter()
+                .find(|(k, ..)| *k == "noncharacter")
+                .map(|(.., cs)| cs.len()),
+            Some(66)
+        );
+        for (class, want, chars) in &classes {
+            for &c in chars {
+                let n = c.len_utf8();
+                let cp = u32::from(c);
+                for raw in [
+                    format!("a{c}b"),
+                    format!("{c}"),
+                    format!("{}{c}", "x".repeat(64 - n)),
+                ] {
+                    assert!(raw.chars().count() <= MAX_LABEL_BYTES);
+                    assert_eq!(CredentialLabel::new(&raw), Err(*want), "{class} U+{cp:04X}");
+                }
+                let over = format!("{}{c}", "x".repeat(64 - n + 1));
+                assert_eq!(over.len(), MAX_LABEL_BYTES + 1);
+                assert!(n == 1 || over.chars().count() <= MAX_LABEL_BYTES);
+                assert_eq!(
+                    CredentialLabel::new(&over),
+                    Err(LabelError::TooLong),
+                    "{class} U+{cp:04X} over cap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn label_accepts_every_printable_ascii_char() {
+        for b in 0x21_u8..=0x7E {
+            let raw = char::from(b).to_string();
+            assert_eq!(
+                CredentialLabel::new(&raw).map(|l| l.as_str().to_owned()),
+                Ok(raw.clone()),
+                "0x{b:02X}"
+            );
+        }
+    }
+
     #[test]
     fn label_error_messages_are_fixed() {
         let table = [
