@@ -1691,6 +1691,7 @@ impl<R: Reporter> AgentRunner<R> {
             return stop;
         }
         self.bind_limits(job, &stream.limits);
+        stream.limits.reopen();
         let Launched {
             stdout,
             mut proc,
@@ -2933,23 +2934,26 @@ impl<'a, R: Reporter> Stream<'a, R> {
         request
     }
 
-    /// The outcome of an agent that exited on its own with `code`. An `exhausted` or `disabled`
-    /// observation for the agent Credential before the exit fails the Job with class
-    /// `credential_limit`, whatever the exit status or cap subtype.
+    /// The outcome of an agent that exited on its own with `code`.
+    ///
+    /// Exit 0 without a cap subtype succeeds, even after a blocking observation, and the
+    /// observations ride on the terminal report of the finish phase. A run that fails anyway
+    /// (a non-zero exit, a signal, the max-turns or budget subtype) fails with class
+    /// `credential_limit` when an `exhausted` or `disabled` observation for the agent Credential
+    /// came before the exit. A timeout keeps its own error.
     async fn exited(&mut self, code: Option<i32>, timed_out: bool) -> AgentOutcome {
+        let capped = self.feed().result_subtype().and_then(cap_error);
+        let error = match (capped, code) {
+            (Some(error), _) => error,
+            (None, Some(0)) => return AgentOutcome::Succeeded,
+            (None, Some(_)) => ERR_EXIT,
+            (None, None) if timed_out => return self.fail(None, ERR_TIMEOUT).await,
+            (None, None) => ERR_SIGNAL,
+        };
         if self.limits.blocked() {
             return self.fail_limit(code).await;
         }
-        let capped = self.feed().result_subtype().and_then(cap_error);
-        if let Some(error) = capped {
-            return self.fail(code, error).await;
-        }
-        match code {
-            Some(0) => AgentOutcome::Succeeded,
-            Some(code) => self.fail(Some(code), ERR_EXIT).await,
-            None if timed_out => self.fail(None, ERR_TIMEOUT).await,
-            None => self.fail(None, ERR_SIGNAL).await,
-        }
+        self.fail(code, error).await
     }
 
     async fn fail_limit(&mut self, exit_code: Option<i32>) -> AgentOutcome {
@@ -4923,7 +4927,8 @@ mod tests {
 #[cfg(test)]
 mod limit_tests {
     use super::{
-        AgentOutcome, Carry, ERR_CREDENTIAL_LIMIT, ERR_EXIT, Job, JobState, Reporter, Stream,
+        AgentOutcome, Carry, ERR_CREDENTIAL_LIMIT, ERR_EXIT, ERR_TIMEOUT, Job, JobState, Reporter,
+        Stream, Terminal,
     };
     use crate::limit::{Signal, unix_ms};
     use fleet_core::credential::CredentialKind;
@@ -5015,8 +5020,8 @@ mod limit_tests {
     #[tokio::test]
     async fn an_exhausted_observation_before_exit_fails_with_credential_limit() {
         for (status, code) in [
-            (LimitStatus::Exhausted, Some(0)),
-            (LimitStatus::Disabled, Some(1)),
+            (LimitStatus::Exhausted, Some(1)),
+            (LimitStatus::Disabled, None),
         ] {
             let seen = Seen::default();
             let job = job();
@@ -5048,6 +5053,54 @@ mod limit_tests {
                 Some("claude_subscription_token")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_observation_before_a_clean_exit_succeeds_with_limits_and_no_class() {
+        let seen = Seen::default();
+        let job = job();
+        let mut first = stream(&seen, &job);
+        first.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+        assert!(first.limits.observe(signal(LimitStatus::Exhausted)));
+        first.limits.mark_exit();
+        assert_eq!(first.exited(Some(0), false).await, AgentOutcome::Succeeded);
+        assert!(seen.terminal().is_none());
+        let carry = first.carry();
+        drop(first);
+        let mut second = Stream::new(&seen, &job, Duration::from_secs(5), carry, None, None);
+        second.terminal(Terminal::succeeded(None, None, None)).await;
+        let report = seen.terminal();
+        assert_eq!(
+            report.as_ref().and_then(|r| r.terminal_state),
+            Some(JobState::Succeeded.into())
+        );
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        let limits = report.map(|r| r.limits).unwrap_or_default();
+        assert_eq!(limits.len(), 1);
+        assert_eq!(
+            limits.first().map(|l| l.status),
+            Some(fleet_proto::v1::LimitStatus::Exhausted.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_an_exhausted_observation_keeps_the_timeout_error() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        assert!(stream.limits.observe(signal(LimitStatus::Exhausted)));
+        stream.limits.mark_exit();
+        assert_eq!(
+            stream.exited(None, true).await,
+            AgentOutcome::Failed {
+                exit_code: None,
+                error: ERR_TIMEOUT
+            }
+        );
+        let report = seen.terminal();
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        assert_eq!(report.map(|r| r.limits.len()), Some(1));
     }
 
     #[tokio::test]

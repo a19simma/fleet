@@ -487,6 +487,10 @@ impl Collector {
         self.exited = true;
     }
 
+    pub(crate) const fn reopen(&mut self) {
+        self.exited = false;
+    }
+
     pub(crate) fn blocked(&self) -> bool {
         self.held
             .values()
@@ -574,6 +578,12 @@ impl LimitSink {
     /// Records that the agent process exited. Later observations never block.
     pub fn mark_exit(&self) {
         self.lock().mark_exit();
+    }
+
+    /// Clears the exit mark before a new agent process starts, so its observations can block.
+    /// Observations kept from an earlier process keep their own mark.
+    pub fn reopen(&self) {
+        self.lock().reopen();
     }
 
     /// True when a kept `exhausted` or `disabled` observation came before agent exit.

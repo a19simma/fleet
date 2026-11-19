@@ -104,15 +104,35 @@ fn job(agent: &str) -> Job {
 struct Ran {
     outcome: Option<AgentOutcome>,
     terminal: Option<ReportJobRequest>,
+    held_blocks: bool,
     late_blocks: bool,
 }
 
+fn earlier_run() -> Signal {
+    Signal {
+        window: Window::SevenDay,
+        status: LimitStatus::Warning,
+        remaining: None,
+        limit: None,
+        utilization_bp: None,
+        reset_at_ms: None,
+        observed_at_ms: unix_ms(SystemTime::now()),
+        source: LimitSource::CliEvent,
+        reason: LimitReason::UsageLimit,
+    }
+}
+
 async fn run(agent: &str, stdout: Vec<u8>, code: i32) -> Ran {
+    run_after(agent, stdout, code, false).await
+}
+
+async fn run_after(agent: &str, stdout: Vec<u8>, code: i32, exited_before: bool) -> Ran {
     let dir = tempfile::tempdir();
     let Ok(dir) = dir else {
         return Ran {
             outcome: None,
             terminal: None,
+            held_blocks: false,
             late_blocks: false,
         };
     };
@@ -128,6 +148,10 @@ async fn run(agent: &str, stdout: Vec<u8>, code: i32) -> Ran {
         None,
     );
     stream.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+    if exited_before {
+        stream.limits.observe(earlier_run());
+        stream.limits.mark_exit();
+    }
     let (_trigger, shutdown) = Shutdown::channel();
     let outcome = runner
         .run_stream(&job, dir.path(), shutdown, &mut stream, move |_spec| {
@@ -139,6 +163,7 @@ async fn run(agent: &str, stdout: Vec<u8>, code: i32) -> Ran {
         })
         .await
         .ok();
+    let held_blocks = stream.limits.blocked();
     let now = unix_ms(SystemTime::now());
     let late = Signal {
         window: Window::SevenDay,
@@ -155,6 +180,7 @@ async fn run(agent: &str, stdout: Vec<u8>, code: i32) -> Ran {
     Ran {
         outcome,
         terminal: seen.terminal(),
+        held_blocks,
         late_blocks,
     }
 }
@@ -167,8 +193,18 @@ fn lines(lines: &[&str]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_rejected_event_on_claude_stdout_fails_an_exit_zero_run_with_credential_limit() {
+async fn a_rejected_event_on_claude_stdout_still_succeeds_an_exit_zero_run() {
     let ran = run("claude", lines(&[REJECTED, RESULT_OK]), 0).await;
+    assert_eq!(ran.outcome, Some(AgentOutcome::Succeeded));
+    assert!(ran.terminal.is_none());
+    assert!(ran.held_blocks);
+}
+
+#[tokio::test]
+async fn a_rejected_event_before_max_turns_on_exit_zero_fails_with_credential_limit() {
+    let max_turns =
+        r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s"}"#;
+    let ran = run("claude", lines(&[REJECTED, max_turns]), 0).await;
     assert_eq!(
         ran.outcome,
         Some(AgentOutcome::Failed {
@@ -181,11 +217,28 @@ async fn a_rejected_event_on_claude_stdout_fails_an_exit_zero_run_with_credentia
         terminal.error_class,
         Some(JobErrorClass::CredentialLimit.into())
     );
-    assert_eq!(terminal.limits.len(), 1);
     assert_eq!(
         terminal.limits.first().map(|l| l.kind.as_str()),
         Some("claude_subscription_token")
     );
+}
+
+#[tokio::test]
+async fn a_second_agent_run_on_a_carried_sink_can_still_block() {
+    let ran = run_after("claude", lines(&[REJECTED]), 1, true).await;
+    assert_eq!(
+        ran.outcome,
+        Some(AgentOutcome::Failed {
+            exit_code: Some(1),
+            error: ERR_CREDENTIAL_LIMIT,
+        })
+    );
+    let terminal = ran.terminal.unwrap_or_default();
+    assert_eq!(
+        terminal.error_class,
+        Some(JobErrorClass::CredentialLimit.into())
+    );
+    assert_eq!(terminal.limits.len(), 2);
 }
 
 #[tokio::test]

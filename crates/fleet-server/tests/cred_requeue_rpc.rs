@@ -188,14 +188,24 @@ fn exhausted() -> CredentialLimitObservation {
 
 impl World {
     async fn fail(&mut self, error_class: Option<i32>) -> Result<(), Status> {
+        self.end(JobState::Failed, Some("agent stopped"), error_class)
+            .await
+    }
+
+    async fn end(
+        &mut self,
+        terminal: JobState,
+        error: Option<&str>,
+        error_class: Option<i32>,
+    ) -> Result<(), Status> {
         self.worker
             .report_job(ReportJobRequest {
                 job_id: self.job.job_id.clone(),
                 attempt: self.job.attempt,
                 r#box: box_a(),
                 phase: "reported".to_owned(),
-                terminal_state: Some(JobState::Failed.into()),
-                error: Some("agent stopped".to_owned()),
+                terminal_state: Some(terminal.into()),
+                error: error.map(str::to_owned),
                 limits: vec![exhausted()],
                 error_class,
                 ..Default::default()
@@ -264,6 +274,36 @@ async fn a_credential_limit_failure_requeues_and_the_next_claim_picks_the_other_
         .await
         .unwrap();
     assert_ne!(w.picked(2).await, first);
+}
+
+#[sqlx::test]
+async fn a_success_with_an_exhausted_observation_records_the_limit_and_never_requeues(
+    pool: PgPool,
+) {
+    let mut w = world(pool).await;
+    w.end(JobState::Succeeded, None, None).await.unwrap();
+    let (state, attempt, requeues, _) = w.state().await;
+    assert_eq!((state.as_str(), attempt, requeues), ("SUCCEEDED", 1, 0));
+    let status: String = sqlx::query_scalar("SELECT status FROM credential_limits")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "exhausted");
+}
+
+#[sqlx::test]
+async fn a_success_carrying_the_limit_class_still_never_requeues(pool: PgPool) {
+    let mut w = world(pool).await;
+    w.end(
+        JobState::Succeeded,
+        None,
+        Some(JobErrorClass::CredentialLimit.into()),
+    )
+    .await
+    .unwrap();
+    let (state, attempt, requeues, _) = w.state().await;
+    assert_eq!((state.as_str(), attempt, requeues), ("SUCCEEDED", 1, 0));
+    assert_eq!(w.limit_rows().await, 1);
 }
 
 #[sqlx::test]
