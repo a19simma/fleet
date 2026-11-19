@@ -71,6 +71,8 @@ const KIMI_MEMBER: &str = "sk-kimi-abcdefghijklmnopqrstuv";
 const KIMI_PLATFORM: &str = "sk-abcdefghijklmnopqrstuvwxyz0";
 const CODEX: &str = "sk-proj-abcdefghijklmnopqrstuv";
 const CODEX_ALT: &str = "sk-proj-zyxwvutsrqponmlkjihgfe";
+const CLAUDE_WORK: &str = "sk-ant-oat01-mnopqrstuvwxyzabcdefghij";
+const CLAUDE_SPARE: &str = "sk-ant-oat01-uvwxyzabcdefghijklmnopqr";
 const FORGEJO_HOST: &str = "git.example.com";
 const OTHER_HOST: &str = "code.example.org";
 const UNREGISTERED_HOST: &str = "nowhere.example.net";
@@ -85,6 +87,8 @@ const NON_NUMERIC: &str = "12345abc";
 
 const SECRETS: &[&str] = &[
     ANT,
+    CLAUDE_WORK,
+    CLAUDE_SPARE,
     ANT_NEW,
     CLAUDE,
     PAT,
@@ -589,6 +593,10 @@ impl Rig {
     }
 
     async fn seed(&self, user: i64, kind: &str, value: &str) {
+        self.seed_labeled(user, kind, None, value).await;
+    }
+
+    async fn seed_labeled(&self, user: i64, kind: &str, label: Option<&str>, value: &str) {
         self.github.set(Gh::Accepts);
         self.service
             .put(
@@ -603,7 +611,7 @@ impl Rig {
                     } else {
                         String::new()
                     },
-                    label: None,
+                    label: label.map(ToOwned::to_owned),
                     priority: None,
                 },
             )
@@ -705,6 +713,8 @@ struct Case {
     saved: Option<(&'static str, &'static str)>,
     web_absent: bool,
     forgejo_host: bool,
+    members: &'static [(&'static str, &'static str, &'static str)],
+    web_view: fn(&str) -> String,
 }
 
 const fn case(act: Act) -> Case {
@@ -718,6 +728,8 @@ const fn case(act: Act) -> Case {
         saved: None,
         web_absent: false,
         forgejo_host: false,
+        members: &[],
+        web_view: str::to_owned,
     }
 }
 
@@ -735,7 +747,7 @@ fn value_of(kind: &str) -> &'static str {
     }
 }
 
-fn kinds_in_cli_list(out: &str) -> Vec<String> {
+fn kinds_in_cli_list(out: &str, pools: Option<&str>) -> Vec<String> {
     let mut kinds: Vec<String> = out
         .lines()
         .filter_map(|line| {
@@ -743,11 +755,32 @@ fn kinds_in_cli_list(out: &str) -> Vec<String> {
             let kind = cells.nth(1)?;
             let host = cells.nth(3)?;
             let pooled = CredentialKind::from_wire_name(kind).is_some_and(CredentialKind::is_agent);
-            Some(format!("{kind}@{}", if pooled { "" } else { host }))
+            match (pooled, pools) {
+                (true, Some(_)) => None,
+                (true, None) => Some(format!("{kind}@")),
+                (false, _) => Some(format!("{kind}@{host}")),
+            }
         })
+        .chain(pools.into_iter().flat_map(cli_pool_members))
         .collect();
     kinds.sort();
     kinds
+}
+
+fn cli_pool_members(out: &str) -> Vec<String> {
+    let mut kind = "";
+    let mut members = Vec::new();
+    for line in out.lines() {
+        if let Some(member) = line.strip_prefix('\t') {
+            if !member.starts_with('\t') {
+                let label = member.split('\t').next().unwrap_or_default();
+                members.push(format!("{kind}@{label}"));
+            }
+        } else {
+            kind = line.split('\t').next().unwrap_or_default();
+        }
+    }
+    members
 }
 
 fn prints_in_cli_list(out: &str) -> Vec<String> {
@@ -778,16 +811,34 @@ fn web_pool_members(page: &str) -> impl Iterator<Item = String> + '_ {
     page.split("id=\"pool-").skip(1).flat_map(|chunk| {
         let kind = chunk.split('"').next().unwrap_or_default();
         let section = chunk.split("</section>").next().unwrap_or_default();
-        let members = section.matches("<tr role=\"row\" data-state=").count();
-        std::iter::repeat_n(format!("{kind}@"), members)
+        section
+            .split("<tr role=\"row\" data-state=")
+            .skip(1)
+            .map(move |row| {
+                let label = row
+                    .split("<span class=\"block\">")
+                    .nth(1)
+                    .and_then(|rest| rest.split("</span>").next())
+                    .unwrap_or_default();
+                format!("{kind}@{}", unescape(label))
+            })
+            .collect::<Vec<_>>()
     })
 }
 
-fn cli_outcome(act: Act, result: &Result<(), CliError>, out: &str) -> Outcome {
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn cli_outcome(act: Act, result: &Result<(), CliError>, out: &str, pools: Option<&str>) -> Outcome {
     match result {
         Ok(()) => match act {
             Act::ListOwn | Act::ListOther | Act::ListStatic => {
-                Outcome::Listed(kinds_in_cli_list(out))
+                Outcome::Listed(kinds_in_cli_list(out, pools))
             }
             Act::Put(..) | Act::PutHost(..) | Act::PutArgv(..) => {
                 Outcome::Notice("saved".to_owned())
@@ -875,6 +926,9 @@ async fn run_case(rig: &Rig, surface: Surface, case: Case) -> Outcome {
     for kind in case.foreign {
         rig.seed(other.id, kind, value_of(kind)).await;
     }
+    for (kind, label, value) in case.members {
+        rig.seed_labeled(owner.id, kind, Some(label), value).await;
+    }
     if matches!(case.cap, Cap::Revoked) {
         rig.caps
             .revoke(rig.admin, owner.id, CAPABILITY)
@@ -895,6 +949,7 @@ async fn run_case(rig: &Rig, surface: Surface, case: Case) -> Outcome {
     } else {
         case.seed.iter().map(|kind| (*kind).to_owned()).collect()
     };
+    expected.extend(case.members.iter().map(|(kind, ..)| (*kind).to_owned()));
     expected.sort();
     assert_eq!(rig.kinds(owner.id).await, expected, "{surface} {outcome:?}");
     let mut foreign: Vec<String> = case.foreign.iter().map(|k| (*k).to_owned()).collect();
@@ -984,13 +1039,19 @@ async fn cli_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Ou
     no_secret(Surface::Cli, &shown);
     no_hostile_host(Surface::Cli, case.act, &shown);
     assert!(!shown.contains(token), "cli printed its token");
-    if matches!(case.act, Act::ListOwn | Act::ListOther) && result.is_ok() {
+    let pools = if matches!(case.act, Act::ListOwn | Act::ListOther) && result.is_ok() {
         let page = rig.get_page(owner, other, case.act).await;
         for print in prints_in_cli_list(&out) {
             assert!(page.contains(&print), "web page lacks fingerprint {print}");
         }
-    }
-    cli_outcome(case.act, &result, &out)
+        let (listed, shown) = rig.cli(token, &["credential", "pools"], b"").await;
+        assert!(listed.is_ok(), "cli pool listing failed: {listed:?}");
+        no_secret(Surface::Cli, &shown);
+        Some(shown)
+    } else {
+        None
+    };
+    cli_outcome(case.act, &result, &out, pools.as_deref())
 }
 
 impl Rig {
@@ -1005,7 +1066,7 @@ impl Rig {
 }
 
 async fn web_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Outcome {
-    let reply = match case.act {
+    let mut reply = match case.act {
         Act::ListOwn => rig.http("GET", "/credentials", owner, "").await,
         Act::ListOther => rig.http("GET", "/credentials", other, "").await,
         Act::Put(kind, value) => {
@@ -1061,6 +1122,7 @@ async fn web_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Ou
     let shown = format!("{}{}", reply.head, reply.body);
     no_secret(Surface::Web, &shown);
     no_hostile_host(Surface::Web, case.act, &shown);
+    reply.body = (case.web_view)(&reply.body);
     web_outcome(case.act, &reply)
 }
 
@@ -1248,6 +1310,145 @@ rows! {
     verify_app_no_job: "verify/github_app-no-job", DEFAULT, app_verify(Cap::Held);
     verify_app_no_cap: "verify/github_app-no-capability", DEFAULT, app_verify(Cap::Revoked);
     verify_app_no_lane: "verify/github_app-no-lane", NO_LANE, app_verify(Cap::Held);
+}
+
+const CLI_LIST_FIXTURE: &str = "1\tclaude_subscription_token\tfp1\t-\t-\t-\n2\tclaude_subscription_token\tfp2\t-\t-\t-\n3\tforgejo_pat\tfp3\t-\t-\tgit.example.com\n";
+
+const CLI_POOLS_FIXTURE: &str = "claude_subscription_token\t2 of 8\n\twork\t1\tNo data\tfp1\tnever observed\n\t\t5h\tOk\t-\t-\t-\n\tR&D <x>\t2\tNo data\tfp2\tnever observed\n";
+
+fn web_page_fixture(first: &str) -> String {
+    let row = |label: &str| {
+        format!(
+            "<tr role=\"row\" data-state=\"Ok\"><td role=\"cell\" data-label=\"Status\"><span class=\"status\">Ok</span></td><th class=\"pool-credential\" scope=\"row\"><div><span class=\"block\">{label}</span><span class=\"text-meta block\">fp</span></div></th></tr>"
+        )
+    };
+    format!(
+        "<tr data-kind=\"forgejo_pat\" data-host=\"git.example.com\"><span class=\"badge-success\"></span></tr><section id=\"pool-claude_subscription_token\" aria-labelledby=\"x\"><table>{}{}</table></section>",
+        row(first),
+        row("R&amp;D &lt;x&gt;")
+    )
+}
+
+fn mismatched(cli: &[String], web: &[String]) -> Vec<String> {
+    let cli: BTreeSet<&String> = cli.iter().collect();
+    let web: BTreeSet<&String> = web.iter().collect();
+    cli.symmetric_difference(&web)
+        .map(|key| (*key).clone())
+        .collect()
+}
+
+#[test]
+fn both_surfaces_key_pool_members_by_kind_and_label() {
+    let cli = kinds_in_cli_list(CLI_LIST_FIXTURE, Some(CLI_POOLS_FIXTURE));
+    let web = web_stored_kinds(&web_page_fixture("work"));
+    assert_eq!(
+        cli,
+        vec![
+            "claude_subscription_token@R&D <x>",
+            "claude_subscription_token@work",
+            "forgejo_pat@git.example.com",
+        ]
+    );
+    assert_eq!(web, cli);
+    assert_eq!(mismatched(&cli, &web).len(), 0);
+}
+
+const LABELED_POOL: &[(&str, &str, &str)] = &[
+    ("claude_subscription_token", "work", CLAUDE_WORK),
+    ("claude_subscription_token", "spare", CLAUDE_SPARE),
+];
+
+const LABELED_LIST: Case = Case {
+    seed: &["anthropic_api_key"],
+    members: LABELED_POOL,
+    ..case(Act::ListOwn)
+};
+
+fn swap_work_for_spare(page: &str) -> String {
+    page.replacen(
+        "<span class=\"block\">work</span>",
+        "<span class=\"block\">spare</span>",
+        1,
+    )
+}
+
+fn drop_work_label(page: &str) -> String {
+    page.replacen(
+        "<span class=\"block\">work</span>",
+        "<span class=\"block\"></span>",
+        1,
+    )
+}
+
+async fn live_labeled_list(pool: PgPool, web_view: fn(&str) -> String) -> (Outcome, Outcome) {
+    let rig = Box::pin(Rig::start(pool, DEFAULT)).await;
+    let case = Case {
+        web_view,
+        ..LABELED_LIST
+    };
+    let cli = run_case(&rig, Surface::Cli, case).await;
+    let web = run_case(&rig, Surface::Web, case).await;
+    (cli, web)
+}
+
+fn listed(outcome: &Outcome) -> Vec<String> {
+    match outcome {
+        Outcome::Listed(keys) => keys.clone(),
+        other => vec![format!("not a listing: {other:?}")],
+    }
+}
+
+#[sqlx::test]
+async fn live_list_compares_two_labeled_members_of_one_pool(pool: PgPool) {
+    let (cli, web) = live_labeled_list(pool, str::to_owned).await;
+    let want = vec![
+        "anthropic_api_key@default".to_owned(),
+        "claude_subscription_token@spare".to_owned(),
+        "claude_subscription_token@work".to_owned(),
+    ];
+    assert_eq!(listed(&cli), want);
+    assert_eq!(listed(&web), want);
+    assert!(agree(&cli, &web), "cli {cli:?} web {web:?}");
+}
+
+#[sqlx::test]
+async fn live_list_goes_red_when_the_web_swaps_a_label(pool: PgPool) {
+    let (cli, web) = live_labeled_list(pool, swap_work_for_spare).await;
+    assert!(!agree(&cli, &web), "swap passed: cli {cli:?} web {web:?}");
+    assert_eq!(
+        listed(&web),
+        vec![
+            "anthropic_api_key@default".to_owned(),
+            "claude_subscription_token@spare".to_owned(),
+            "claude_subscription_token@spare".to_owned(),
+        ]
+    );
+}
+
+#[sqlx::test]
+async fn live_list_goes_red_when_the_web_drops_a_label(pool: PgPool) {
+    let (cli, web) = live_labeled_list(pool, drop_work_label).await;
+    assert!(!agree(&cli, &web), "drop passed: cli {cli:?} web {web:?}");
+    assert_eq!(
+        mismatched(&listed(&cli), &listed(&web)),
+        vec![
+            "claude_subscription_token@".to_owned(),
+            "claude_subscription_token@work".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn a_label_the_surfaces_disagree_on_is_reported_as_a_mismatch() {
+    let cli = kinds_in_cli_list(CLI_LIST_FIXTURE, Some(CLI_POOLS_FIXTURE));
+    let web = web_stored_kinds(&web_page_fixture("home"));
+    assert_eq!(
+        mismatched(&cli, &web),
+        vec![
+            "claude_subscription_token@home".to_owned(),
+            "claude_subscription_token@work".to_owned(),
+        ]
+    );
 }
 
 #[test]
