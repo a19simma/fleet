@@ -98,7 +98,7 @@ The member status is the worst window status in the order above. A member with n
 | All disabled | Every member Disabled | `notice-error`: "Every credential in this pool needs you. Jobs of this kind fail until you enable or replace one." |
 | Mixed exhausted and disabled, 0 usable | as named | Exhausted notice, plus a second sentence: "N credentials are disabled and need you." |
 | Full | N = 8 | Count in warning colour "8 of 8, full". The kind's option in the add form is `disabled` with suffix " (full)". |
-| Limit state unavailable | Pool RPC fails but credential list succeeds | Page-level `notice-error`: "Limit state is unavailable. Showing credentials without it." Window and Observed columns are omitted. |
+| Limit state unavailable | Pool RPC fails but credential list succeeds | Page-level `notice-error`: "Limit state is unavailable. Showing credentials without it." Window and Observed columns are omitted. Not built: the page fails with an error when the pool call fails. |
 
 Loading: none. The page is server rendered. Submitting: native form submit, buttons carry no spinner. Focus: `:focus-visible` 2px link outline, 1px offset (existing rule).
 
@@ -109,7 +109,7 @@ Loading: none. The page is server rendered. Submitting: native form submit, butt
 The form sits under the heading `<h2>Add a credential</h2>` and posts to `POST /credentials/put` with these fields, in order:
 
 1. Kind: `<select>` of every kind. Agent kinds show their display names, and full pools are `disabled` with " (full)".
-2. Label: `<input type="text" required maxlength="64" autocomplete="off">`, default empty. Help text (Meta, muted, linked via `aria-describedby`): "1 to 64 printable characters. Saving an existing label replaces that credential's value." Forge kinds ignore the label.
+2. Label: `<input type="text" maxlength="64" autocomplete="off">`, default empty, not required. An empty label saves as `default`. Help text (Meta, muted, linked via `aria-describedby`): "Labels are 1 to 64 printable ASCII characters, with no space at either end. Saving an existing label replaces that credential's value. A removed label cannot be reused. Forge kinds ignore the label."
 3. Priority: `<input type="number" min="0" max="32767" step="1" value="100">`. Help: "Lower is picked first. Default 100."
 4. Host: unchanged, shown for all kinds. Agent kinds ignore it (open question 4).
 5. Value: `<input type="password" required autocomplete="off">`. Never echoed back.
@@ -118,7 +118,7 @@ The form sits under the heading `<h2>Add a credential</h2>` and posts to `POST /
 The server validates. The browser attributes only help the user. Responses:
 - `saved`: "Credential saved."
 - `pool_full` (new): "This pool already holds 8 credentials. Remove one first."
-- `label_invalid` (new): "Labels are 1 to 64 printable characters."
+- `label_invalid` (new): "Labels are 1 to 64 printable ASCII characters, with no space at either end."
 - `invalid`: existing copy.
 - `tombstoned`: existing copy.
 
@@ -201,5 +201,6 @@ Use only existing roles from `DESIGN.md`:
 3. **"Next pick" marker.** Showing which member selection would pick next is the most useful single fact on the page. Show it only when it comes from the store's own selection ordering function, so no second copy of the order exists. If T-tasks do not expose it, omit the marker and keep "U of N usable".
 4. **Host field for agent kinds.** Pools key on `(user, kind, host, label)`, and agent kinds use the default host. Recommendation: hide the Host field when an agent kind is selected. That needs script, so instead keep the field and add help text "Forge kinds only." Revisit if a JS policy appears.
 5. **Does Enable clear Exhausted too?** ADR-0086 says Enable ends Disabled. Recommendation: show Enable only on Disabled, and let Exhausted end on its own.
-6. **Label reuse after Remove.** Removal tombstones the row, and the unique key includes the label. Confirm in the store whether a tombstoned label blocks re-adding. If it does, the add form help must say "A removed label cannot be reused." The `tombstoned` notice already covers the refusal.
+6. **Label reuse after Remove.** Answered: removal tombstones the row, the unique key `(user, kind, host, label)` includes tombstoned rows, and the store refuses a put on a tombstoned label with `tombstoned`. The help says "A removed label cannot be reused." The built page help says the opposite and is wrong.
 7. **Two-line rows.** This is a declared exception to the one-line row rule. The alternative of truncating the fingerprint hides identity, which the ADR says to show. Keep two lines.
+8. **Expires and Last used on agent rows.** Open decision. The member row columns above carry neither, so the built page dropped both for agent kinds. A subscription token's expiry is then no longer visible, and the `DESIGN.md` 7-day Needs me rule has no input on this page. Either amend this spec to add Expires back, or accept the loss.
