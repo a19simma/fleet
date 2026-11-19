@@ -164,7 +164,7 @@ const fn exhausted_text(now_ms: u64) -> Signal {
     }
 }
 
-struct Strict(Value);
+pub(super) struct Strict(pub(super) Value);
 
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

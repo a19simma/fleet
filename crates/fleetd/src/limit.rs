@@ -599,6 +599,7 @@ impl LimitSink {
     }
 }
 
+pub mod anthropic;
 pub mod claude;
 
 #[cfg(test)]
