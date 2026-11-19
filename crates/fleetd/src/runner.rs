@@ -54,6 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use fleet_core::Redactor;
+use fleet_proto::pool::{ErrorClass, wire_error_class};
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
     GetJobLayersReply, GetJobLayersRequest, GetJobTranscriptReply, GetJobTranscriptRequest,
@@ -80,6 +81,7 @@ use crate::floor::{BoxCeilings, PERMISSION_MODE};
 use crate::group::GroupGuard;
 use crate::jobsock::{PerJob, ServiceName};
 use crate::layers::{self, Instructions, LayerRefusal};
+use crate::limit::LimitSink;
 use crate::now_ms;
 use crate::phase::{Clock, Phases, SystemClock, elapsed_ms};
 use crate::poller::{RunError, Shutdown};
@@ -249,6 +251,7 @@ const ERR_SHUTDOWN: &str = "agent stopped by daemon shutdown";
 const ERR_WAIT: &str = "agent could not be awaited";
 const ERR_MAX_TURNS: &str = "max turns reached";
 const ERR_BUDGET: &str = "budget exceeded";
+const ERR_CREDENTIAL_LIMIT: &str = "agent stopped on a credential limit";
 const SUBTYPE_MAX_TURNS: &str = "error_max_turns";
 const SUBTYPE_BUDGET: &str = "error_max_budget_usd";
 const ERR_JUDGE_FETCH: &str = "judge transcript could not be fetched";
@@ -881,6 +884,7 @@ struct Carry {
     feed: Option<Arc<Mutex<Feed>>>,
     result_text: Option<String>,
     model: Option<String>,
+    limits: Option<LimitSink>,
 }
 
 impl<R: Reporter> AgentRunner<R> {
@@ -1352,6 +1356,7 @@ impl<R: Reporter> AgentRunner<R> {
                         pr_url: None,
                         verdict: Some(verdict),
                         ci: None,
+                        class: None,
                     })
                     .await;
             }
@@ -1466,6 +1471,21 @@ impl<R: Reporter> AgentRunner<R> {
         self.feeds
             .clone()
             .map(|feeds| (feeds, Redactor::clone(&self.job_redactor(job_id))))
+    }
+
+    fn bind_limits(&self, job: &Job, limits: &LimitSink) {
+        if job.kind() == JobKind::Judge {
+            return;
+        }
+        let held = self
+            .credentials
+            .as_ref()
+            .and_then(|book| book.get(&job.job_id));
+        if let Some(kind) =
+            held.and_then(|held| crate::agent::model_credential_kind(&job.agent, &held))
+        {
+            limits.bind(kind);
+        }
     }
 
     fn carry_key(job: &Job) -> String {
@@ -1668,6 +1688,7 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(stop) = self.run_setup(job, shutdown.clone(), stream).await {
             return stop;
         }
+        self.bind_limits(job, &stream.limits);
         let Launched {
             stdout,
             mut proc,
@@ -1698,20 +1719,10 @@ impl<R: Reporter> AgentRunner<R> {
         }
         proc.kill();
         let _ = proc.wait().await;
+        stream.limits.mark_exit();
         self.stop_capture(job, capture).await;
         match end {
-            Ok(status) => {
-                let capped = stream.feed().result_subtype().and_then(cap_error);
-                if let Some(error) = capped {
-                    return Ok(stream.fail(status.code(), error).await);
-                }
-                match status.code() {
-                    Some(0) => Ok(AgentOutcome::Succeeded),
-                    Some(code) => Ok(stream.fail(Some(code), ERR_EXIT).await),
-                    None if proc.timed_out() => Ok(stream.fail(None, ERR_TIMEOUT).await),
-                    None => Ok(stream.fail(None, ERR_SIGNAL).await),
-                }
-            }
+            Ok(status) => Ok(stream.exited(status.code(), proc.timed_out()).await),
             Err(End::Timeout) => Ok(stream.fail(None, ERR_TIMEOUT).await),
             Err(End::Cancel) => {
                 stream.cancelled().await;
@@ -1910,15 +1921,11 @@ impl<R: Reporter> AgentRunner<R> {
                 }
                 self.report_timing(job, &redactor, &mut stream).await;
                 stream
-                    .terminal(Terminal {
-                        state: JobState::Succeeded,
-                        exit_code: Some(0),
-                        error: None,
-                        branch: published.branch.clone(),
-                        pr_url: published.pr_url.clone(),
-                        verdict: None,
+                    .terminal(Terminal::succeeded(
+                        published.branch.clone(),
+                        published.pr_url.clone(),
                         ci,
-                    })
+                    ))
                     .await;
                 Ok(FinishOutcome::Succeeded {
                     branch: published.branch,
@@ -2624,6 +2631,7 @@ struct Stream<'a, R> {
     hub: Option<Arc<HookHub>>,
     result_text: Option<String>,
     model: Option<String>,
+    limits: LimitSink,
 }
 
 /// True when `job` runs under a runner whose output the telemetry parser reads: Claude, and every
@@ -2688,6 +2696,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             hub,
             result_text: carry.result_text,
             model: carry.model,
+            limits: carry.limits.unwrap_or_default(),
         }
     }
 
@@ -2715,6 +2724,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             feed: Some(std::mem::replace(&mut self.feed, fresh_feed())),
             result_text: self.result_text.take(),
             model: self.model.take(),
+            limits: Some(std::mem::take(&mut self.limits)),
         }
     }
 
@@ -2901,6 +2911,43 @@ impl<'a, R: Reporter> Stream<'a, R> {
         request
     }
 
+    /// The outcome of an agent that exited on its own with `code`. An `exhausted` or `disabled`
+    /// observation for the agent Credential before the exit fails the Job with class
+    /// `credential_limit`, whatever the exit status or cap subtype.
+    async fn exited(&mut self, code: Option<i32>, timed_out: bool) -> AgentOutcome {
+        if self.limits.blocked() {
+            return self.fail_limit(code).await;
+        }
+        let capped = self.feed().result_subtype().and_then(cap_error);
+        if let Some(error) = capped {
+            return self.fail(code, error).await;
+        }
+        match code {
+            Some(0) => AgentOutcome::Succeeded,
+            Some(code) => self.fail(Some(code), ERR_EXIT).await,
+            None if timed_out => self.fail(None, ERR_TIMEOUT).await,
+            None => self.fail(None, ERR_SIGNAL).await,
+        }
+    }
+
+    async fn fail_limit(&mut self, exit_code: Option<i32>) -> AgentOutcome {
+        self.terminal(Terminal {
+            state: JobState::Failed,
+            exit_code,
+            error: Some(ERR_CREDENTIAL_LIMIT),
+            branch: None,
+            pr_url: None,
+            verdict: None,
+            ci: None,
+            class: Some(ErrorClass::CredentialLimit),
+        })
+        .await;
+        AgentOutcome::Failed {
+            exit_code,
+            error: ERR_CREDENTIAL_LIMIT,
+        }
+    }
+
     async fn fail(&mut self, exit_code: Option<i32>, error: &'static str) -> AgentOutcome {
         self.terminal(Terminal {
             state: JobState::Failed,
@@ -2910,6 +2957,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             pr_url: None,
             verdict: None,
             ci: None,
+            class: None,
         })
         .await;
         AgentOutcome::Failed { exit_code, error }
@@ -2929,6 +2977,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             pr_url: published.pr_url.clone(),
             verdict: None,
             ci: None,
+            class: None,
         })
         .await;
     }
@@ -2969,6 +3018,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             pr_url: None,
             verdict: None,
             ci: None,
+            class: None,
         })
         .await;
     }
@@ -2992,6 +3042,12 @@ impl<'a, R: Reporter> Stream<'a, R> {
         request.pr_url = end.pr_url;
         request.verdict = end.verdict;
         request.ci = end.ci;
+        let drained = self.limits.drain();
+        request.error_class = end
+            .class
+            .filter(|_| end.state == JobState::Failed && drained.blocked)
+            .map(|class| wire_error_class(class).into());
+        request.limits = drained.limits;
         self.pull_hooks();
         request.summary = Some(self.feed().finish(ending(end.state, end.error)));
         match Box::pin(Self::report_terminal(self.reporter, request)).await {
@@ -3046,6 +3102,22 @@ struct Terminal {
     pr_url: Option<String>,
     verdict: Option<JobVerdict>,
     ci: Option<JobCi>,
+    class: Option<ErrorClass>,
+}
+
+impl Terminal {
+    const fn succeeded(branch: Option<String>, pr_url: Option<String>, ci: Option<JobCi>) -> Self {
+        Self {
+            state: JobState::Succeeded,
+            exit_code: Some(0),
+            error: None,
+            branch,
+            pr_url,
+            verdict: None,
+            ci,
+            class: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4823,5 +4895,222 @@ mod tests {
             runner.end_job(&job);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{
+        AgentOutcome, Carry, ERR_CREDENTIAL_LIMIT, ERR_EXIT, Job, JobState, Reporter, Stream,
+    };
+    use crate::limit::{Signal, unix_ms};
+    use fleet_core::credential::CredentialKind;
+    use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
+    use fleet_proto::v1::{
+        GetJobLayersReply, GetJobLayersRequest, GetProfileBlobReply, GetProfileBlobRequest,
+        JobErrorClass, ReportJobReply, ReportJobRequest,
+    };
+    use std::future::Future;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, SystemTime};
+    use tonic::Status;
+
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<ReportJobRequest>>>);
+
+    impl Reporter for Seen {
+        fn report(
+            &self,
+            request: ReportJobRequest,
+        ) -> impl Future<Output = Result<ReportJobReply, Status>> + Send {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            std::future::ready(Ok(ReportJobReply::default()))
+        }
+
+        fn profile_blob(
+            &self,
+            _request: GetProfileBlobRequest,
+        ) -> impl Future<Output = Result<GetProfileBlobReply, Status>> + Send {
+            std::future::ready(Ok(GetProfileBlobReply::default()))
+        }
+
+        fn job_layers(
+            &self,
+            _request: GetJobLayersRequest,
+        ) -> impl Future<Output = Result<GetJobLayersReply, Status>> + Send {
+            std::future::ready(Ok(GetJobLayersReply::default()))
+        }
+    }
+
+    impl Seen {
+        fn terminal(&self) -> Option<ReportJobRequest> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|r| r.terminal_state.is_some())
+                .cloned()
+        }
+    }
+
+    fn job() -> Job {
+        Job {
+            job_id: "job1".into(),
+            attempt: 2,
+            ..Job::default()
+        }
+    }
+
+    fn signal(status: LimitStatus) -> Signal {
+        Signal {
+            window: Window::FiveHour,
+            status,
+            remaining: None,
+            limit: None,
+            utilization_bp: Some(10_000),
+            reset_at_ms: Some(unix_ms(SystemTime::now()) + 60_000),
+            observed_at_ms: unix_ms(SystemTime::now()),
+            source: LimitSource::CliEvent,
+            reason: LimitReason::UsageLimit,
+        }
+    }
+
+    fn stream<'a>(seen: &'a Seen, job: &'a Job) -> Stream<'a, Seen> {
+        Stream::new(
+            seen,
+            job,
+            Duration::from_secs(5),
+            Carry::default(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_observation_before_exit_fails_with_credential_limit() {
+        for (status, code) in [
+            (LimitStatus::Exhausted, Some(0)),
+            (LimitStatus::Disabled, Some(1)),
+        ] {
+            let seen = Seen::default();
+            let job = job();
+            let mut stream = stream(&seen, &job);
+            stream.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+            assert!(stream.limits.observe(signal(status)));
+            stream.limits.mark_exit();
+            let outcome = stream.exited(code, false).await;
+            assert_eq!(
+                outcome,
+                AgentOutcome::Failed {
+                    exit_code: code,
+                    error: ERR_CREDENTIAL_LIMIT
+                }
+            );
+            let report = seen.terminal();
+            assert_eq!(
+                report.as_ref().and_then(|r| r.terminal_state),
+                Some(JobState::Failed.into())
+            );
+            assert_eq!(
+                report.as_ref().and_then(|r| r.error_class),
+                Some(JobErrorClass::CredentialLimit.into())
+            );
+            let limits = report.map(|r| r.limits).unwrap_or_default();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(
+                limits.first().map(|l| l.kind.as_str()),
+                Some("claude_subscription_token")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_failure_without_a_blocking_observation_sends_no_class() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        assert!(stream.limits.observe(signal(LimitStatus::Warning)));
+        let _ = stream.fail_limit(Some(1)).await;
+        let report = seen.terminal();
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        assert_eq!(report.map(|r| r.limits.len()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn an_observation_after_exit_is_sent_without_a_class() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        stream.limits.mark_exit();
+        assert!(stream.limits.observe(signal(LimitStatus::Exhausted)));
+        let outcome = stream.exited(Some(3), false).await;
+        assert_eq!(
+            outcome,
+            AgentOutcome::Failed {
+                exit_code: Some(3),
+                error: ERR_EXIT
+            }
+        );
+        let report = seen.terminal();
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        assert_eq!(report.map(|r| r.limits.len()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_warning_before_a_clean_exit_succeeds_and_no_report_carries_a_class() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        stream.limits.bind(CredentialKind::CodexApiKey);
+        assert!(stream.limits.observe(signal(LimitStatus::Warning)));
+        stream.limits.mark_exit();
+        assert_eq!(stream.exited(Some(0), false).await, AgentOutcome::Succeeded);
+        assert!(seen.terminal().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_with_no_observation_leaves_class_and_limits_unset() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        stream.limits.bind(CredentialKind::KimiPlatformKey);
+        stream.limits.mark_exit();
+        let _ = stream.exited(Some(1), false).await;
+        let report = seen.terminal();
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        assert_eq!(report.map(|r| r.limits.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_unbound_sink_reports_nothing_and_never_blocks() {
+        let seen = Seen::default();
+        let job = job();
+        let mut stream = stream(&seen, &job);
+        assert!(!stream.limits.observe(signal(LimitStatus::Exhausted)));
+        stream.limits.mark_exit();
+        let _ = stream.exited(Some(1), false).await;
+        let report = seen.terminal();
+        assert_eq!(report.as_ref().and_then(|r| r.error_class), None);
+        assert_eq!(report.map(|r| r.limits.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_carried_sink_keeps_its_observations_into_the_next_stream() {
+        let seen = Seen::default();
+        let job = job();
+        let mut first = stream(&seen, &job);
+        first.limits.bind(CredentialKind::AnthropicApiKey);
+        assert!(first.limits.observe(signal(LimitStatus::Warning)));
+        let carry = first.carry();
+        drop(first);
+        let mut second = Stream::new(&seen, &job, Duration::from_secs(5), carry, None, None);
+        let _ = second.fail(None, ERR_EXIT).await;
+        assert_eq!(seen.terminal().map(|r| r.limits.len()), Some(1));
     }
 }

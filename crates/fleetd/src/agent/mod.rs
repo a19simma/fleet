@@ -74,6 +74,29 @@ pub(crate) fn holds_model_credential(agent: &str, held: &crate::cred::JobCredent
     }
 }
 
+/// The kind of the model Credential `held` gives the runner of `agent`, with the same
+/// precedence the runner uses to pick it. `None` for an unknown agent or no model Credential.
+#[must_use]
+pub(crate) fn model_credential_kind(
+    agent: &str,
+    held: &crate::cred::JobCredentials,
+) -> Option<fleet_core::credential::CredentialKind> {
+    use fleet_core::credential::CredentialKind;
+    let pick = |kinds: &[CredentialKind]| kinds.iter().copied().find(|k| held.get(*k).is_some());
+    match resolve(agent)?.name() {
+        CLAUDE => pick(&[
+            CredentialKind::AnthropicApiKey,
+            CredentialKind::ClaudeSubscriptionToken,
+        ]),
+        codex::NAME => pick(&[CredentialKind::CodexApiKey]),
+        kimi::NAME => pick(&[
+            CredentialKind::KimiMembershipKey,
+            CredentialKind::KimiPlatformKey,
+        ]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AgentRunner, resolve};

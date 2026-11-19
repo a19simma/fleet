@@ -41,6 +41,7 @@ pub mod jobenv;
 mod jobs;
 pub mod jobsock;
 pub mod layers;
+pub mod limit;
 pub mod managed_settings;
 pub mod netguard;
 pub mod otel;
