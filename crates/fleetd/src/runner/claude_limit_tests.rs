@@ -201,26 +201,58 @@ async fn a_rejected_event_on_claude_stdout_still_succeeds_an_exit_zero_run() {
 }
 
 #[tokio::test]
-async fn a_rejected_event_before_max_turns_on_exit_zero_fails_with_credential_limit() {
-    let max_turns =
-        r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s"}"#;
-    let ran = run("claude", lines(&[REJECTED, max_turns]), 0).await;
-    assert_eq!(
-        ran.outcome,
-        Some(AgentOutcome::Failed {
-            exit_code: Some(0),
-            error: ERR_CREDENTIAL_LIMIT,
-        })
-    );
-    let terminal = ran.terminal.unwrap_or_default();
-    assert_eq!(
-        terminal.error_class,
-        Some(JobErrorClass::CredentialLimit.into())
-    );
-    assert_eq!(
-        terminal.limits.first().map(|l| l.kind.as_str()),
-        Some("claude_subscription_token")
-    );
+async fn a_rejected_event_before_a_cap_result_fails_plain_and_keeps_the_limits() {
+    for (subtype, error) in [
+        ("error_max_turns", super::ERR_MAX_TURNS),
+        ("error_max_budget_usd", super::ERR_BUDGET),
+    ] {
+        let capped = format!(
+            r#"{{"type":"result","subtype":"{subtype}","is_error":true,"session_id":"s"}}"#
+        );
+        for code in [0, 1] {
+            let ran = run("claude", lines(&[REJECTED, &capped]), code).await;
+            assert_eq!(
+                ran.outcome,
+                Some(AgentOutcome::Failed {
+                    exit_code: Some(code),
+                    error,
+                }),
+                "{subtype} {code}"
+            );
+            let terminal = ran.terminal.unwrap_or_default();
+            assert_eq!(terminal.error_class, None, "{subtype} {code}");
+            assert_eq!(
+                terminal.limits.first().map(|l| l.kind.as_str()),
+                Some("claude_subscription_token"),
+                "{subtype} {code}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_401_or_403_result_on_a_failing_run_is_not_a_credential_limit() {
+    for code in [401, 403] {
+        let line = format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"api_error_status":{code},"result":"API Error","session_id":"s"}}"#
+        );
+        let ran = run("claude", lines(&[&line]), 1).await;
+        assert_eq!(
+            ran.outcome,
+            Some(AgentOutcome::Failed {
+                exit_code: Some(1),
+                error: super::ERR_EXIT,
+            }),
+            "{code}"
+        );
+        let terminal = ran.terminal.unwrap_or_default();
+        assert_eq!(terminal.error_class, None, "{code}");
+        assert_eq!(
+            terminal.limits.first().map(|l| l.status),
+            Some(fleet_proto::v1::LimitStatus::Disabled.into()),
+            "{code}"
+        );
+    }
 }
 
 #[tokio::test]

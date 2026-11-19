@@ -270,3 +270,127 @@ fn hostile_lines_drop_without_panicking() {
     );
     assert_eq!(parse_line(b"You've hit your \xff limit", NOW), None);
 }
+
+const FIVE_HOURS_MS: u64 = 5 * 60 * 60 * 1_000;
+const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const THIRTY_FIVE_DAYS_S: u64 = 35 * 24 * 60 * 60;
+const NOW_S: u64 = NOW / 1_000;
+
+fn reset_of(kind: Option<&str>, resets_at: u64) -> Option<u64> {
+    let window = kind.map_or_else(String::new, |k| format!(r#","rateLimitType":"{k}""#));
+    let line = rate_limit(&format!(
+        r#"{{"status":"rejected","resetsAt":{resets_at}{window}}}"#
+    ));
+    parse(&line).and_then(|s| s.reset_at_ms)
+}
+
+#[test]
+fn a_forged_reset_is_capped_at_the_window_length_from_the_observation() {
+    let forged = NOW_S + THIRTY_FIVE_DAYS_S;
+    for (kind, cap) in [
+        (Some("five_hour"), FIVE_HOURS_MS),
+        (Some("seven_day"), SEVEN_DAYS_MS),
+        (Some("seven_day_opus"), SEVEN_DAYS_MS),
+        (Some("seven_day_sonnet"), SEVEN_DAYS_MS),
+        (Some("seven_day_overage_included"), FIVE_HOURS_MS),
+        (Some("overage"), FIVE_HOURS_MS),
+        (None, FIVE_HOURS_MS),
+    ] {
+        assert_eq!(reset_of(kind, forged), Some(NOW + cap), "{kind:?}");
+    }
+}
+
+#[test]
+fn reset_cap_hostile_table() {
+    let five = FIVE_HOURS_MS / 1_000;
+    let seven = SEVEN_DAYS_MS / 1_000;
+    let rows: [(&str, Option<&str>, u64, Option<u64>); 12] = [
+        (
+            "five_hour inside",
+            Some("five_hour"),
+            NOW_S + 60,
+            Some(NOW + 60_000),
+        ),
+        (
+            "five_hour at cap",
+            Some("five_hour"),
+            NOW_S + five,
+            Some(NOW + FIVE_HOURS_MS),
+        ),
+        (
+            "five_hour cap plus 1s",
+            Some("five_hour"),
+            NOW_S + five + 1,
+            Some(NOW + FIVE_HOURS_MS),
+        ),
+        (
+            "five_hour 7d",
+            Some("five_hour"),
+            NOW_S + seven,
+            Some(NOW + FIVE_HOURS_MS),
+        ),
+        (
+            "seven_day at cap",
+            Some("seven_day"),
+            NOW_S + seven,
+            Some(NOW + SEVEN_DAYS_MS),
+        ),
+        (
+            "seven_day cap plus 1s",
+            Some("seven_day"),
+            NOW_S + seven + 1,
+            Some(NOW + SEVEN_DAYS_MS),
+        ),
+        (
+            "overage 6h",
+            Some("overage"),
+            NOW_S + five + 3_600,
+            Some(NOW + FIVE_HOURS_MS),
+        ),
+        (
+            "unknown 6h",
+            None,
+            NOW_S + five + 3_600,
+            Some(NOW + FIVE_HOURS_MS),
+        ),
+        (
+            "past reset kept",
+            Some("five_hour"),
+            NOW_S - 60,
+            Some(NOW - 60_000),
+        ),
+        ("zero reset kept", Some("seven_day"), 0, Some(0)),
+        (
+            "i64 max seconds",
+            Some("seven_day_opus"),
+            i64::MAX.unsigned_abs() / 1_000,
+            Some(NOW + SEVEN_DAYS_MS),
+        ),
+        ("u64 overflow drops", Some("five_hour"), u64::MAX, None),
+    ];
+    for (name, kind, resets_at, want) in rows {
+        assert_eq!(reset_of(kind, resets_at), want, "{name}");
+    }
+}
+
+#[test]
+fn the_bare_limit_text_keeps_no_reset_so_the_server_cooldown_applies() {
+    assert_eq!(parse(CLI_LIMIT_TEXT).map(|s| s.reset_at_ms), Some(None));
+    assert_eq!(parse(RESULT_LIMIT_TEXT).map(|s| s.reset_at_ms), Some(None));
+}
+
+#[test]
+fn a_401_or_403_result_reports_disabled_auth_failed() {
+    for code in [401, 403] {
+        let line = result(&format!(r#""is_error":true,"api_error_status":{code}"#));
+        assert_eq!(
+            parse(&line),
+            Some(cli(
+                Window::Unknown,
+                LimitStatus::Disabled,
+                LimitReason::AuthFailed
+            )),
+            "{code}"
+        );
+    }
+}

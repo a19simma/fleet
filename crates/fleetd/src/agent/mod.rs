@@ -85,8 +85,8 @@ pub(crate) fn model_credential_kind(
     let pick = |kinds: &[CredentialKind]| kinds.iter().copied().find(|k| held.get(*k).is_some());
     match resolve(agent)?.name() {
         CLAUDE => pick(&[
-            CredentialKind::AnthropicApiKey,
             CredentialKind::ClaudeSubscriptionToken,
+            CredentialKind::AnthropicApiKey,
         ]),
         codex::NAME => pick(&[CredentialKind::CodexApiKey]),
         kimi::NAME => pick(&[
@@ -99,7 +99,74 @@ pub(crate) fn model_credential_kind(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentRunner, resolve};
+    use fleet_core::credential::{CredentialKind, CredentialShape};
+    use fleet_proto::v1::{GetJobCredentialsReply, JobCredential};
+
+    use super::{AgentRunner, model_credential_kind, model_env, resolve};
+    use crate::agent::{API_KEY_ENV, OAUTH_TOKEN_ENV};
+    use crate::cred::JobCredentials;
+
+    fn held(kinds: &[&str]) -> Option<JobCredentials> {
+        let credentials = kinds
+            .iter()
+            .chain(&["github_pat"])
+            .map(|kind| JobCredential {
+                kind: (*kind).to_owned(),
+                shape: CredentialShape::StaticSecret.wire_name().to_owned(),
+                value: format!("fake-{kind}-value"),
+                ..JobCredential::default()
+            })
+            .collect();
+        JobCredentials::from_test_reply(GetJobCredentialsReply {
+            credentials,
+            ..GetJobCredentialsReply::default()
+        })
+        .ok()
+    }
+
+    #[test]
+    fn a_claude_job_holding_both_kinds_prefers_the_subscription_token() {
+        for kinds in [
+            ["claude_subscription_token", "anthropic_api_key"],
+            ["anthropic_api_key", "claude_subscription_token"],
+        ] {
+            let held = held(&kinds);
+            assert!(held.is_some(), "{kinds:?}");
+            let Some(held) = held else { continue };
+            assert_eq!(
+                model_credential_kind("claude", &held),
+                Some(CredentialKind::ClaudeSubscriptionToken),
+                "{kinds:?}"
+            );
+            assert_eq!(
+                model_env(&held).map(|(name, _)| name),
+                Some(OAUTH_TOKEN_ENV),
+                "{kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_job_holding_one_kind_picks_that_kind() {
+        for (kind, want, env) in [
+            (
+                "anthropic_api_key",
+                CredentialKind::AnthropicApiKey,
+                API_KEY_ENV,
+            ),
+            (
+                "claude_subscription_token",
+                CredentialKind::ClaudeSubscriptionToken,
+                OAUTH_TOKEN_ENV,
+            ),
+        ] {
+            let held = held(&[kind]);
+            assert!(held.is_some(), "{kind}");
+            let Some(held) = held else { continue };
+            assert_eq!(model_credential_kind("claude", &held), Some(want), "{kind}");
+            assert_eq!(model_env(&held).map(|(name, _)| name), Some(env), "{kind}");
+        }
+    }
 
     #[test]
     fn each_runner_declares_exact_model_hosts() {

@@ -19,15 +19,15 @@ pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The model credential `held` gives Claude Code: the environment variable name and the secret.
 ///
-/// An `anthropic_api_key` wins over a `claude_subscription_token` when both are held, so the
-/// child never sees two. `None` when `held` has neither.
+/// A `claude_subscription_token` wins over an `anthropic_api_key` when both are held, the
+/// server's pick order in ADR-0086, so the child never sees two. `None` when `held` has neither.
 #[must_use]
 pub fn model_env(held: &JobCredentials) -> Option<(&'static str, &Secret)> {
-    held.get(CredentialKind::AnthropicApiKey)
-        .map(|secret| (API_KEY_ENV, secret))
+    held.get(CredentialKind::ClaudeSubscriptionToken)
+        .map(|secret| (OAUTH_TOKEN_ENV, secret))
         .or_else(|| {
-            held.get(CredentialKind::ClaudeSubscriptionToken)
-                .map(|secret| (OAUTH_TOKEN_ENV, secret))
+            held.get(CredentialKind::AnthropicApiKey)
+                .map(|secret| (API_KEY_ENV, secret))
         })
 }
 

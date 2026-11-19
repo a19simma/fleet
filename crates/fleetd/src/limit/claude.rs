@@ -20,10 +20,14 @@
 //! matching [`Window`]. These are not stated by Claude Code 2.1.289 and are unverified.
 //!
 //! Every line passes [`MAX_JSON_LINE_BYTES`], a strict JSON parse that refuses duplicate keys at
-//! every level, and exact enum matches. Any failure drops the line.
+//! every level, and exact enum matches. Any failure drops the line. A reset further ahead than
+//! the window's own length from the observation is cut to that length, so a forged `resetsAt`
+//! cannot hold a Credential past its window: [`FIVE_HOUR_CAP`] for `five_hour`, `overage` and a
+//! missing type, [`SEVEN_DAY_CAP`] for the `seven_day` windows.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Duration;
 
 use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, MAX_UTILIZATION_BP, Window};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -40,10 +44,17 @@ pub const LIMIT_TEXT_PREFIX: &str = "You've hit your ";
 /// Most bytes between [`LIMIT_TEXT_PREFIX`] and `limit` in the limit text.
 pub const MAX_LIMIT_QUALIFIER_BYTES: usize = 32;
 
+/// Furthest reset after the observation for the five-hour and [`Window::Unknown`] windows.
+pub const FIVE_HOUR_CAP: Duration = Duration::from_secs(5 * 60 * 60);
+
+/// Furthest reset after the observation for the seven-day windows.
+pub const SEVEN_DAY_CAP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Parses one stdout line of a Claude Code run into a limit signal observed at `now_ms`.
 ///
 /// A `rate_limit_event` maps its status, window, reset and utilization. A `result` with an
-/// `api_error_status` maps through [`status_signal`], so 529 and other 5xx give nothing. An
+/// `api_error_status` maps through [`status_signal`], so 529 and other 5xx give nothing and
+/// 401 or 403 give `disabled` with `auth_failed`, which never blocks the run. An
 /// error `result` or a bare line carrying the limit text is `exhausted` with `usage_limit` and
 /// no reset. Every other line gives `None`.
 #[must_use]
@@ -85,7 +96,11 @@ fn rate_limit_event(info: &Value, now_ms: u64) -> Option<Signal> {
     };
     let reset_at_ms = match info.get("resetsAt") {
         None => None,
-        Some(value) => Some(integer(value)?.checked_mul(1_000)?),
+        Some(value) => Some(
+            integer(value)?
+                .checked_mul(1_000)?
+                .min(reset_cap(window, now_ms)),
+        ),
     };
     let utilization_bp = match info.get("utilization") {
         None => None,
@@ -120,6 +135,14 @@ fn result(object: &Map<String, Value>, now_ms: u64) -> Option<Signal> {
     let failed = object.get("is_error")?.as_bool()?;
     let text = object.get("result")?.as_str()?;
     (failed && limit_text(text)).then(|| exhausted_text(now_ms))
+}
+
+fn reset_cap(window: Window, now_ms: u64) -> u64 {
+    let cap = match window {
+        Window::SevenDay | Window::SevenDayOpus | Window::SevenDaySonnet => SEVEN_DAY_CAP,
+        _ => FIVE_HOUR_CAP,
+    };
+    now_ms.saturating_add(u64::try_from(cap.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn integer(value: &Value) -> Option<u64> {

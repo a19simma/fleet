@@ -2937,14 +2937,15 @@ impl<'a, R: Reporter> Stream<'a, R> {
     /// The outcome of an agent that exited on its own with `code`.
     ///
     /// Exit 0 without a cap subtype succeeds, even after a blocking observation, and the
-    /// observations ride on the terminal report of the finish phase. A run that fails anyway
-    /// (a non-zero exit, a signal, the max-turns or budget subtype) fails with class
-    /// `credential_limit` when an `exhausted` or `disabled` observation for the agent Credential
-    /// came before the exit. A timeout keeps its own error.
+    /// observations ride on the terminal report of the finish phase. The max-turns or budget
+    /// subtype fails with its own error whatever the exit code. A run that fails otherwise (a
+    /// non-zero exit, a signal) fails with class `credential_limit` when a blocking observation
+    /// for the agent Credential came before the exit: `exhausted`, or `disabled` for any reason
+    /// but `auth_failed`. A timeout keeps its own error.
     async fn exited(&mut self, code: Option<i32>, timed_out: bool) -> AgentOutcome {
         let capped = self.feed().result_subtype().and_then(cap_error);
         let error = match (capped, code) {
-            (Some(error), _) => error,
+            (Some(error), _) => return self.fail(code, error).await,
             (None, Some(0)) => return AgentOutcome::Succeeded,
             (None, Some(_)) => ERR_EXIT,
             (None, None) if timed_out => return self.fail(None, ERR_TIMEOUT).await,

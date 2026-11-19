@@ -352,6 +352,14 @@ pub struct JobCredentials {
 }
 
 impl JobCredentials {
+    /// Builds a holder from a fake reply in unit tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn from_test_reply(
+        reply: GetJobCredentialsReply,
+    ) -> Result<Self, CredentialFailure> {
+        Self::from_reply(reply)
+    }
+
     fn from_reply(reply: GetJobCredentialsReply) -> Result<Self, CredentialFailure> {
         let mut seen = HashSet::new();
         let mut items = Vec::with_capacity(reply.credentials.len());

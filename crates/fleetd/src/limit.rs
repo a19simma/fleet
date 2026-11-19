@@ -445,7 +445,11 @@ impl Signal {
     }
 
     const fn blocks(&self) -> bool {
-        matches!(self.status, LimitStatus::Exhausted | LimitStatus::Disabled)
+        match self.status {
+            LimitStatus::Exhausted => true,
+            LimitStatus::Disabled => !matches!(self.reason, LimitReason::AuthFailed),
+            LimitStatus::Ok | LimitStatus::Warning => false,
+        }
     }
 }
 
@@ -459,7 +463,8 @@ struct Held {
 
 /// Observations of one Job attempt for the agent Credential kind, newest per window.
 ///
-/// One entry per window keeps a drain under [`MAX_LIMIT_OBSERVATIONS`]; `cap` shrinks it in tests.
+/// A non-blocking signal never replaces a blocking one held for the same window, so a later
+/// `allowed` line cannot clear a limit seen in the same attempt. One entry per window keeps a drain under [`MAX_LIMIT_OBSERVATIONS`]; `cap` shrinks it in tests.
 #[derive(Debug)]
 pub(crate) struct Collector {
     kind: Option<CredentialKind>,
@@ -473,7 +478,8 @@ pub(crate) struct Collector {
 pub struct Drained {
     /// Wire observations, at most [`MAX_LIMIT_OBSERVATIONS`].
     pub limits: Vec<CredentialLimitObservation>,
-    /// True when an `exhausted` or `disabled` observation in `limits` came before agent exit.
+    /// True when a blocking observation in `limits` came before agent exit: `exhausted`, or
+    /// `disabled` for any reason but `auth_failed`.
     pub blocked: bool,
 }
 
@@ -497,7 +503,8 @@ impl Collector {
         }
         let key = signal.window.wire_name();
         if let Some(old) = self.held.get(key)
-            && old.signal.observed_at_ms > signal.observed_at_ms
+            && (old.signal.observed_at_ms > signal.observed_at_ms
+                || (old.signal.blocks() && !signal.blocks()))
         {
             return false;
         }
@@ -629,7 +636,8 @@ impl LimitSink {
         self.lock().reopen();
     }
 
-    /// True when a kept `exhausted` or `disabled` observation came before agent exit.
+    /// True when a kept blocking observation came before agent exit: `exhausted`, or `disabled`
+    /// for any reason but `auth_failed`.
     #[must_use]
     pub fn blocked(&self) -> bool {
         self.lock().blocked()

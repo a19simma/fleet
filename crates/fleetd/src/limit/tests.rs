@@ -401,19 +401,21 @@ fn signals_outside_the_wire_ranges_are_dropped_and_edges_kept() {
 #[test]
 fn the_newest_signal_per_window_wins() {
     let mut collector = bound(MAX_LIMIT_OBSERVATIONS);
-    assert!(collector.observe(
-        signal(Window::Tokens, LimitStatus::Exhausted, NOW_MS),
+    assert!(collector.observe(signal(Window::Tokens, LimitStatus::Ok, NOW_MS), NOW_MS));
+    assert!(!collector.observe(
+        signal(Window::Tokens, LimitStatus::Exhausted, NOW_MS - 1),
         NOW_MS
     ));
-    assert!(!collector.observe(signal(Window::Tokens, LimitStatus::Ok, NOW_MS - 1), NOW_MS));
-    assert!(collector.blocked());
-    assert!(collector.observe(signal(Window::Tokens, LimitStatus::Ok, NOW_MS + 1), NOW_MS));
     assert!(!collector.blocked());
+    assert!(collector.observe(
+        signal(Window::Tokens, LimitStatus::Warning, NOW_MS + 1),
+        NOW_MS
+    ));
     let drained = collector.drain();
     assert_eq!(drained.limits.len(), 1);
     assert_eq!(
         drained.limits.first().map(|l| l.status),
-        Some(WireStatus::Ok.into())
+        Some(WireStatus::Warning.into())
     );
 }
 
@@ -495,4 +497,72 @@ fn drained_observations_carry_the_bound_kind_and_wire_enums() {
     assert_eq!(wire.reset_at_ms, Some(NOW_MS + 1_000));
     assert_eq!(wire.observed_at_ms, NOW_MS);
     assert!(drained.blocked);
+}
+
+#[test]
+fn a_disabled_auth_failed_observation_is_kept_but_never_blocks() {
+    let mut collector = bound(4);
+    let auth = Signal {
+        reason: LimitReason::AuthFailed,
+        ..signal(Window::Unknown, LimitStatus::Disabled, NOW_MS)
+    };
+    assert!(collector.observe(auth, NOW_MS));
+    collector.mark_exit();
+    assert!(!collector.blocked());
+    let drained = collector.drain();
+    assert!(!drained.blocked);
+    assert_eq!(drained.limits.len(), 1);
+    assert_eq!(
+        drained.limits.first().map(|l| l.status),
+        Some(WireStatus::Disabled.into())
+    );
+}
+
+#[test]
+fn a_disabled_observation_with_another_reason_still_blocks() {
+    for reason in [LimitReason::SpendLimit, LimitReason::InsufficientQuota] {
+        let mut collector = bound(4);
+        let signal = Signal {
+            reason,
+            ..signal(Window::Unknown, LimitStatus::Disabled, NOW_MS)
+        };
+        assert!(collector.observe(signal, NOW_MS));
+        assert!(collector.blocked(), "{reason}");
+    }
+}
+
+#[test]
+fn a_later_non_blocking_signal_never_replaces_a_blocking_one_under_the_same_key() {
+    for held in [LimitStatus::Exhausted, LimitStatus::Disabled] {
+        for later in [LimitStatus::Ok, LimitStatus::Warning] {
+            let mut collector = bound(4);
+            assert!(collector.observe(signal(Window::Unknown, held, NOW_MS), NOW_MS));
+            assert!(!collector.observe(signal(Window::Unknown, later, NOW_MS + 1), NOW_MS + 1));
+            assert!(collector.blocked(), "{held} then {later}");
+            let drained = collector.drain();
+            assert_eq!(drained.limits.len(), 1);
+            assert_eq!(
+                drained.limits.first().map(|l| l.observed_at_ms),
+                Some(NOW_MS),
+                "{held} then {later}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_later_blocking_signal_still_replaces_a_blocking_one_under_the_same_key() {
+    let mut collector = bound(4);
+    assert!(collector.observe(
+        signal(Window::Unknown, LimitStatus::Exhausted, NOW_MS),
+        NOW_MS
+    ));
+    assert!(collector.observe(
+        signal(Window::Unknown, LimitStatus::Disabled, NOW_MS + 1),
+        NOW_MS + 1
+    ));
+    assert_eq!(
+        collector.drain().limits.first().map(|l| l.status),
+        Some(WireStatus::Disabled.into())
+    );
 }
