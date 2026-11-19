@@ -169,6 +169,12 @@ impl CredentialService {
         }
     }
 
+    /// The current instant of the credential store [`Clock`](crate::cred::clock::Clock), the
+    /// receive time of a Box limit report.
+    pub fn now(&self) -> std::time::SystemTime {
+        self.store.now()
+    }
+
     /// The [`ReportHook`](crate::store::ReportHook) that records the validated limit
     /// `observations` of a Box report and acts on its error `class` inside the report
     /// transaction (ADR-0086). See [`CredentialStore::report_hook`].

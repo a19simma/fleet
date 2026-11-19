@@ -818,7 +818,11 @@ impl FleetWorker for FleetService {
         let request = request.into_inner();
         let name = validate_box(&request.r#box)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let limits = crate::cred::limit::parse_box_report(&request.limits, SystemTime::now())
+        let received = self
+            .credentials
+            .as_ref()
+            .map_or_else(SystemTime::now, CredentialService::now);
+        let limits = crate::cred::limit::parse_box_report(&request.limits, received)
             .map_err(|err| Status::invalid_argument(err.reason()))?;
         let class = request
             .error_class

@@ -1281,6 +1281,11 @@ impl CredentialStore {
         }
     }
 
+    /// The current instant of the store [`Clock`].
+    pub fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
     /// Reads `now` for manual limit writes from `clock` instead of [`SystemClock`].
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {

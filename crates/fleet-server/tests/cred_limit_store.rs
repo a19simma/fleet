@@ -17,9 +17,9 @@ use fleet_proto::v1::{self, CredentialLimitObservation};
 use fleet_server::cred::FileSealer;
 use fleet_server::cred::clock::{Clock, ManualClock, SystemClock, unix_ms};
 use fleet_server::cred::limit::{
-    LimitError, LimitObservation, REASON_KIND, REASON_LIMIT, REASON_OBSERVED_AT, REASON_REASON,
-    REASON_REMAINING, REASON_RESET_AT, REASON_SOURCE, REASON_STATUS, REASON_TOO_MANY,
-    REASON_UTILIZATION, REASON_WINDOW, parse_report, parse_report_capped,
+    LimitError, LimitObservation, MAX_OBSERVED_AGE, REASON_KIND, REASON_LIMIT, REASON_OBSERVED_AT,
+    REASON_REASON, REASON_REMAINING, REASON_RESET_AT, REASON_SOURCE, REASON_STATUS,
+    REASON_TOO_MANY, REASON_UTILIZATION, REASON_WINDOW, parse_report, parse_report_capped,
 };
 use fleet_server::cred::store::{
     CredentialStore, PRIOR_HITS, STREAK_SCAN_CAP, StoreError, cooldown_for,
@@ -253,6 +253,28 @@ fn observed_at_in_the_future_is_clamped_to_receive_time() {
             observed_at_ms: raw,
             ..good()
         };
+        assert!(
+            LimitObservation::from_wire(&wire, received())
+                .is_ok_and(|o| Some(o.observed_at_ms()) == want)
+        );
+    }
+}
+
+#[test]
+fn observed_at_older_than_the_floor_is_clamped_to_it() {
+    let age = u64::try_from(MAX_OBSERVED_AGE.as_millis()).unwrap();
+    let floor = RECEIVED_MS - age;
+    for (raw, want) in [
+        (0, floor),
+        (floor - 1, floor),
+        (floor, floor),
+        (floor + 1, floor + 1),
+    ] {
+        let wire = CredentialLimitObservation {
+            observed_at_ms: raw,
+            ..good()
+        };
+        let want = i64::try_from(want).ok();
         assert!(
             LimitObservation::from_wire(&wire, received())
                 .is_ok_and(|o| Some(o.observed_at_ms()) == want)

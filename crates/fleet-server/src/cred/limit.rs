@@ -4,7 +4,7 @@
 //! Refusal messages are fixed and never carry the input.
 
 use std::fmt;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use fleet_core::credential::CredentialKind;
 use fleet_core::pool::{
@@ -15,6 +15,10 @@ use fleet_proto::pool::{core_reason, core_source, core_status, core_window};
 use fleet_proto::v1::CredentialLimitObservation;
 
 use super::clock::unix_ms;
+
+/// Furthest before the server receive time an observation's `observed_at` may lie. An older
+/// `observed_at` is clamped up to this floor.
+pub const MAX_OBSERVED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Refusal for an unknown Credential kind.
 pub const REASON_KIND: &str = "unknown credential kind in limit observation";
@@ -117,8 +121,9 @@ pub struct LimitObservation {
 impl LimitObservation {
     /// Validates a wire observation received at `received_at`.
     ///
-    /// `observed_at` later than `received_at` is clamped to it. A `reset_at` in the past is
-    /// kept: the state it describes has ended.
+    /// `observed_at` later than `received_at` is clamped to it, and one more than
+    /// [`MAX_OBSERVED_AGE`] before it is clamped up to `received_at` minus that age. A
+    /// `reset_at` in the past is kept: the state it describes has ended.
     ///
     /// # Errors
     ///
@@ -162,9 +167,11 @@ impl LimitObservation {
                 i64::try_from(v).map_err(|_| LimitError::ResetAt)
             })
             .transpose()?;
+        let floor_ms =
+            received_ms.saturating_sub(i64::try_from(MAX_OBSERVED_AGE.as_millis()).unwrap_or(0));
         let observed_at_ms = i64::try_from(wire.observed_at_ms)
             .map_err(|_| LimitError::ObservedAt)?
-            .min(received_ms);
+            .clamp(floor_ms, received_ms);
         Ok(Self {
             kind,
             window,
@@ -214,7 +221,26 @@ impl LimitObservation {
         self.reset_at_ms
     }
 
-    /// When fleetd saw the signal, never after receive time.
+    /// The server-made `exhausted` observation with no reset that a Credential limit failure
+    /// writes for a picked Credential no blocking observation covers: window `unknown`,
+    /// source `cli_event`, reason `cooldown`, observed at `now_ms`.
+    pub(crate) const fn cooldown(kind: CredentialKind, now_ms: i64) -> Self {
+        Self {
+            kind,
+            window: Window::Unknown,
+            status: LimitStatus::Exhausted,
+            remaining: None,
+            limit: None,
+            utilization_bp: None,
+            reset_at_ms: None,
+            observed_at_ms: now_ms,
+            source: LimitSource::CliEvent,
+            reason: LimitReason::Cooldown,
+        }
+    }
+
+    /// When fleetd saw the signal, never after receive time and never more than
+    /// [`MAX_OBSERVED_AGE`] before it.
     pub const fn observed_at_ms(&self) -> i64 {
         self.observed_at_ms
     }

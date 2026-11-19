@@ -8,7 +8,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
 use fleet_core::pool::CredentialLabel;
@@ -20,7 +20,9 @@ use fleet_proto::v1::{
 };
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
+use fleet_server::cred::clock::{Clock, ManualClock};
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
+use fleet_server::cred::limit::REASON_RESET_AT;
 use fleet_server::cred::store::CredentialStore;
 use fleet_server::cred::{CredentialService, FileSealer};
 use fleet_server::service::router_with;
@@ -83,6 +85,10 @@ struct World {
 }
 
 async fn world(pool: PgPool) -> World {
+    world_with(pool, None).await
+}
+
+async fn world_with(pool: PgPool, clock: Option<Arc<dyn Clock>>) -> World {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     let alice: i64 =
@@ -98,7 +104,10 @@ async fn world(pool: PgPool) -> World {
     std::fs::write(&path, format!("k1:{}\n", "ab".repeat(32))).unwrap();
     let sealer = FileSealer::load(&path);
     std::fs::remove_file(&path).unwrap();
-    let creds = CredentialStore::new(pool.clone(), Arc::new(sealer.unwrap()));
+    let mut creds = CredentialStore::new(pool.clone(), Arc::new(sealer.unwrap()));
+    if let Some(clock) = clock {
+        creds = creds.with_clock(clock);
+    }
     let static_secret = CredentialShape::StaticSecret;
     for (kind, value, label) in [
         (CredentialKind::GithubPat, PAT, None),
@@ -274,6 +283,21 @@ async fn a_credential_limit_failure_requeues_and_the_next_claim_picks_the_other_
         .await
         .unwrap();
     assert_ne!(w.picked(2).await, first);
+}
+
+#[sqlx::test]
+async fn report_job_reads_receive_time_from_the_store_clock(pool: PgPool) {
+    let behind = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+    let mut w = world_with(pool, Some(Arc::new(ManualClock::new(behind)))).await;
+    let err = w
+        .fail(Some(JobErrorClass::CredentialLimit.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), REASON_RESET_AT);
+    let (state, _, requeues, _) = w.state().await;
+    assert_eq!((state.as_str(), requeues), ("RUNNING", 0));
+    assert_eq!(w.limit_rows().await, 0);
 }
 
 #[sqlx::test]

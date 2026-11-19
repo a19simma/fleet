@@ -37,13 +37,13 @@ New table `credential_limits`, one row per Credential and window:
 | `remaining`, `limit` | Optional non-negative integers, as the provider reports them. |
 | `utilization` | Optional, 0 to 10000 basis points. |
 | `reset_at` | Optional instant. |
-| `observed_at` | When fleetd saw the signal (fleetd clock, clamped to server receive time). |
+| `observed_at` | When fleetd saw the signal (fleetd clock, clamped to server receive time and to at most 24 hours, `MAX_OBSERVED_AGE`, before it). |
 | `source` | `header`, `cli_event`, `error_body`, `probe`, `manual`. |
 | `reason` | Closed set: `rate_limited`, `usage_limit`, `spend_limit`, `insufficient_quota`, `auth_failed`, `cooldown`, `none`. Never provider text. |
 
 - A newer observation for one Credential and window replaces the older one only when its `observed_at` is later.
 - `disabled` means the Credential needs a human: billing, spend cap with no reset, quota at zero balance, or 401 or 403 auth failure. It ends only through `fleet credential enable` or a replace, which write `source = manual`.
-- `exhausted` with a `reset_at` ends at `reset_at`. `exhausted` with no known reset gets `reset_at = observed_at + COOLDOWN` (15 minutes, doubling per consecutive hit, capped at 6 hours) and `reason = cooldown`.
+- `exhausted` with a `reset_at` ends at `reset_at`. `exhausted` with no known reset gets `reset_at = server receive time + COOLDOWN` (15 minutes, doubling per consecutive hit, capped at 6 hours) and `reason = cooldown`. A lagging Box clock cannot store a past reset.
 - A server-side `credential_limit_events` table, insert-only like `credential_use`, keeps each observation for audit and for the page history. Retention follows job retention: the table trigger refuses every UPDATE and TRUNCATE, and refuses a DELETE unless the row's `job_id` is set and names no row in `jobs`. Events of an existing job and events with no job stay. The retention sweep deletes the events of deleted jobs in bounded batches after it prunes job telemetry. Nothing in production deletes jobs today: retention prunes job telemetry and summaries, never `jobs` rows. Until job deletion exists the sweep deletes no limit event, and every event is kept.
 
 ### Selection
@@ -80,7 +80,7 @@ fleetd parses provider signals and reports them; it never reports a raw header o
 ### Limit hit during a Job
 
 - When fleetd sees an `exhausted` or `disabled` observation for the agent Credential and the agent run then ends failed (a non-zero exit, a signal, or a max-turns or budget result), it reports the terminal state `FAILED` with error class `credential_limit` and the observations in the same `ReportJob`. An agent exit of 0 stays `SUCCEEDED` and still reports its observations, so limit state updates and no requeue happens. A timeout keeps its own error.
-- The server writes the limit state, then in the same transaction requeues the Job: state back to `QUEUED`, `attempt + 1`, `not_before` set to the earliest usable time across the pool (now, when another member is usable). Claim skips Jobs whose `not_before` is in the future.
+- The server writes the limit state, then in the same transaction requeues the Job. Inferred, not part of the design: when the picked Credential is still usable after that write, because the report carried no blocking observation for it, the server first records `exhausted` with no reset for it (window `unknown`, source `cli_event`, the cooldown above), so the requeue cannot pick it again at once. The requeue sets state back to `QUEUED`, `attempt + 1`, `not_before` set to the earliest usable time across the pool (now, when another member is usable). Claim skips Jobs whose `not_before` is in the future.
 - A Job gets at most `MAX_CREDENTIAL_REQUEUES` (3) such requeues. Past that it stays `FAILED` with the fixed error `credential limits exhausted`.
 - Inferred, not part of the design: a Job whose earliest usable time lies more than `MAX_EXHAUSTED_WAIT` (24 hours) ahead stays `FAILED` with `no usable credential`.
 - When every member is `disabled`, the Job fails at once; no requeue waits on a human.

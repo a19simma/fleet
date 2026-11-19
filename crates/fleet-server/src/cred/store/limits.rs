@@ -127,6 +127,7 @@ pub(super) async fn write_limits(
     job_id: Option<&str>,
     observations: &[LimitObservation],
     streak_cap: u32,
+    now_ms: i64,
 ) -> Result<(), StoreError> {
     for obs in observations {
         let (reset_at_ms, reason) = match (obs.status(), obs.reset_at_ms()) {
@@ -140,9 +141,7 @@ pub(super) async fn write_limits(
                     .await?;
                 let prior = earlier.iter().take_while(|hit| **hit).count();
                 let hits = u32::try_from(prior).unwrap_or(u32::MAX).saturating_add(1);
-                let reset = obs
-                    .observed_at_ms()
-                    .saturating_add(duration_ms(cooldown_for(hits)));
+                let reset = now_ms.saturating_add(duration_ms(cooldown_for(hits)));
                 (Some(reset), LimitReason::Cooldown)
             }
             (_, reset) => (reset, obs.reason()),
@@ -218,8 +217,8 @@ impl CredentialStore {
     /// Locks the pool row of the observations' kind, then for each observation upserts the
     /// window row only when its `observed_at` is later and the stored row is not `disabled`,
     /// and appends the observation as received to `credential_limit_events`. An `exhausted`
-    /// observation with no reset is stored with `reset_at` set to `observed_at` plus
-    /// [`cooldown_for`] and `reason = cooldown`. No observation, `source = manual` included, clears
+    /// observation with no reset is stored with `reset_at` set to the store [`Clock`] now plus
+    /// [`cooldown_for`] and `reason = cooldown`, so a lagging Box clock cannot store a past reset. No observation, `source = manual` included, clears
     /// `disabled`: only [`CredentialStore::enable`] and a replace through
     /// [`CredentialStore::put_labelled`] do.
     ///
@@ -258,6 +257,7 @@ impl CredentialStore {
             job_id,
             observations,
             self.streak_cap,
+            self.clock.now_ms(),
         )
         .await?;
         tx.commit().await?;

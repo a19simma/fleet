@@ -76,7 +76,10 @@ impl CredentialStore {
     /// Inside the report transaction it records each observation for the Credential that
     /// `job_credential_pick` holds for the reported attempt and the observation's exact kind;
     /// an observation of a kind outside the agent's group, with no pick, or whose picked
-    /// Credential is gone is dropped. When the report sets `FAILED`, `class` is
+    /// Credential is gone is dropped. When the report would requeue (below) and a picked live
+    /// Credential of the group is still usable after those writes, it records a server-made
+    /// `exhausted` observation with no reset for it (window `unknown`, the streak cooldown), so
+    /// the requeue cannot land on it again at once. When the report sets `FAILED`, `class` is
     /// [`ErrorClass::CredentialLimit`] and no cancel was requested, it then decides:
     ///
     /// - past [`MAX_CREDENTIAL_REQUEUES`] requeues the Job stays `FAILED` with
@@ -133,17 +136,20 @@ impl CredentialStore {
         for kind in &group {
             lock_pool(tx, user_id, *kind).await?;
         }
+        let now_ms = self.clock.now_ms();
         for kind in &group {
-            self.record_picked(tx, user_id, job, *kind, observations)
+            self.record_picked(tx, user_id, job, *kind, observations, now_ms)
                 .await?;
         }
         if !requeue {
             return Ok(());
         }
+        for kind in &group {
+            self.cool_unblocked(tx, user_id, job, *kind, now_ms).await?;
+        }
         if requeues >= self.max_requeues {
             return set_error(tx, job.job_id, ERR_LIMITS_EXHAUSTED).await;
         }
-        let now_ms = self.clock.now_ms();
         let mut usable = false;
         let mut earliest: Option<i64> = None;
         for kind in &group {
@@ -182,6 +188,7 @@ impl CredentialStore {
         job: ReportedJob<'_>,
         kind: CredentialKind,
         observations: &[LimitObservation],
+        now_ms: i64,
     ) -> Result<(), StoreError> {
         let batch: Vec<LimitObservation> = observations
             .iter()
@@ -191,26 +198,72 @@ impl CredentialStore {
         if batch.is_empty() {
             return Ok(());
         }
-        let picked: Option<i64> = sqlx::query_scalar(PICKED)
-            .bind(job.job_id)
-            .bind(job.attempt)
-            .bind(kind.wire_name())
-            .fetch_optional(&mut **tx)
-            .await?;
-        let Some(credential_id) = picked else {
+        let Some(credential_id) = picked_live(tx, user_id, job, kind).await? else {
             return Ok(());
         };
-        let live: Option<i32> = sqlx::query_scalar(LIVE_MEMBER)
-            .bind(credential_id)
-            .bind(user_id)
-            .bind(kind.wire_name())
-            .fetch_optional(&mut **tx)
-            .await?;
-        if live.is_none() {
+        write_limits(
+            tx,
+            credential_id,
+            Some(job.job_id),
+            &batch,
+            self.streak_cap,
+            now_ms,
+        )
+        .await
+    }
+
+    async fn cool_unblocked(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        user_id: i64,
+        job: ReportedJob<'_>,
+        kind: CredentialKind,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let Some(credential_id) = picked_live(tx, user_id, job, kind).await? else {
+            return Ok(());
+        };
+        let still_usable = members(tx, user_id, kind, now_ms)
+            .await?
+            .iter()
+            .any(|m| m.id == credential_id && m.usable);
+        if !still_usable {
             return Ok(());
         }
-        write_limits(tx, credential_id, Some(job.job_id), &batch, self.streak_cap).await
+        write_limits(
+            tx,
+            credential_id,
+            Some(job.job_id),
+            &[LimitObservation::cooldown(kind, now_ms)],
+            self.streak_cap,
+            now_ms,
+        )
+        .await
     }
+}
+
+async fn picked_live(
+    tx: &mut Transaction<'static, Postgres>,
+    user_id: i64,
+    job: ReportedJob<'_>,
+    kind: CredentialKind,
+) -> Result<Option<i64>, StoreError> {
+    let picked: Option<i64> = sqlx::query_scalar(PICKED)
+        .bind(job.job_id)
+        .bind(job.attempt)
+        .bind(kind.wire_name())
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(credential_id) = picked else {
+        return Ok(None);
+    };
+    let live: Option<i32> = sqlx::query_scalar(LIVE_MEMBER)
+        .bind(credential_id)
+        .bind(user_id)
+        .bind(kind.wire_name())
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(live.map(|_| credential_id))
 }
 
 async fn set_error(

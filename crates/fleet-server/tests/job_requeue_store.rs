@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::BoxName;
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
-use fleet_core::pool::CredentialLabel;
+use fleet_core::pool::{COOLDOWN_BASE, CredentialLabel};
 use fleet_proto::pool::ErrorClass;
 use fleet_proto::v1::{
     CredentialLimitObservation, JobState, LimitReason, LimitSource, LimitStatus, LimitWindow,
@@ -288,6 +288,17 @@ impl World {
             .unwrap()
     }
 
+    async fn limit_detail(&self) -> Vec<(i64, String, String, Option<i64>, String)> {
+        sqlx::query_as(
+            "SELECT credential_id, \"window\", status, \
+             round(extract(epoch FROM reset_at) * 1000)::bigint, reason \
+             FROM credential_limits ORDER BY credential_id, \"window\"",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     async fn set_requeues(&self, n: i16) {
         sqlx::query("UPDATE jobs SET credential_requeues = $1")
             .bind(n)
@@ -325,6 +336,94 @@ async fn another_usable_member_requeues_with_not_before_now(pool: PgPool) {
     assert_eq!(error, None);
     assert_eq!(phase, "reported");
     assert_eq!(w.limit_rows().await, vec![(a, "exhausted".to_owned())]);
+}
+
+fn cooldown_ms() -> i64 {
+    i64::try_from(COOLDOWN_BASE.as_millis()).unwrap()
+}
+
+#[sqlx::test]
+async fn a_cooldown_without_reset_counts_from_receive_time_not_a_lagging_observed_at(pool: PgPool) {
+    let w = world(pool, &[(SUB, OAT_A, None)], None).await;
+    w.claim().await;
+    w.fetch(1).await;
+    let a = w.credential(SUB, "default").await;
+    let now = w.now_ms();
+    let lagging = LimitObservation::from_wire(
+        &wire(SUB, LimitStatus::Exhausted, None, now - 10 * 60_000),
+        w.clock.now(),
+    )
+    .unwrap();
+    w.report(1, vec![lagging], None).await.unwrap();
+    assert_eq!(
+        w.limit_detail().await,
+        vec![(
+            a,
+            "five_hour".to_owned(),
+            "exhausted".to_owned(),
+            Some(now + cooldown_ms()),
+            "cooldown".to_owned()
+        )]
+    );
+}
+
+#[sqlx::test]
+async fn a_limit_failure_with_no_blocking_observation_cools_the_picked_credential(pool: PgPool) {
+    let w = two_subs(pool).await;
+    w.claim().await;
+    w.fetch(1).await;
+    let a = w.credential(SUB, "default").await;
+    let b = w.credential(SUB, "second").await;
+    let now = w.now_ms();
+    w.report(1, vec![], Some(ErrorClass::CredentialLimit))
+        .await
+        .unwrap();
+    assert_eq!(
+        w.limit_detail().await,
+        vec![(
+            a,
+            "unknown".to_owned(),
+            "exhausted".to_owned(),
+            Some(now + cooldown_ms()),
+            "cooldown".to_owned()
+        )]
+    );
+    assert_eq!(w.job().await.0, "QUEUED");
+    assert_eq!(w.claim().await, Some(2));
+    w.fetch(2).await;
+    assert_eq!(w.picks(2).await, vec![(b, SUB.wire_name().to_owned())]);
+}
+
+#[sqlx::test]
+async fn a_limit_failure_with_only_a_non_blocking_observation_cools_the_picked_credential(
+    pool: PgPool,
+) {
+    let w = two_subs(pool).await;
+    w.claim().await;
+    w.fetch(1).await;
+    let a = w.credential(SUB, "default").await;
+    let b = w.credential(SUB, "second").await;
+    let now = w.now_ms();
+    let warn = w.obs(SUB, LimitStatus::Warning, Some(HOUR_MS));
+    w.report(1, vec![warn], Some(ErrorClass::CredentialLimit))
+        .await
+        .unwrap();
+    let rows = w.limit_detail().await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].2, "warning");
+    assert_eq!(
+        rows[1],
+        (
+            a,
+            "unknown".to_owned(),
+            "exhausted".to_owned(),
+            Some(now + cooldown_ms()),
+            "cooldown".to_owned()
+        )
+    );
+    assert_eq!(w.claim().await, Some(2));
+    w.fetch(2).await;
+    assert_eq!(w.picks(2).await, vec![(b, SUB.wire_name().to_owned())]);
 }
 
 #[sqlx::test]
