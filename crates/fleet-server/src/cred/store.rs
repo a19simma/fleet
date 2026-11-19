@@ -964,9 +964,12 @@ pub enum StoreError {
     /// A forge kind was given a label other than `default`. Forge kinds keep one Credential
     /// per host (ADR-0086).
     ForgeLabel,
-    /// No live member of the pool is usable at selection time (ADR-0086). `earliest_reset_ms`
-    /// is the earliest instant, in milliseconds since the Unix epoch, at which a member that is
-    /// neither disabled nor expired becomes usable, or `None` when no member ever will.
+    /// No live member of the pool is usable at selection time (ADR-0086).
+    ///
+    /// `earliest_reset_ms` is the earliest instant, in milliseconds since the Unix epoch, at
+    /// which a member becomes usable. It counts only members that are neither disabled,
+    /// expired nor held by an `exhausted` window with no `reset_at`, and is `None` when no
+    /// such member exists.
     NoUsable {
         /// The agent kind whose pool has no usable member.
         kind: CredentialKind,
@@ -1181,8 +1184,8 @@ async fn require_host(
 ///
 /// A path skips the steps it does not need and never goes back to an earlier one.
 /// `put_labelled`, `delete_for_host`, `record_limits`, `enable`, `select_for_job`,
-/// `release_for_job` and the [`LimitReport`] hook follow it. Unlocked reads may come anywhere; a member set read before
-/// step 2 is never trusted for selection.
+/// `release_for_job` and the [`LimitReport`] hook follow it. Unlocked reads may come anywhere;
+/// a member set read before step 2 is never trusted for selection.
 async fn lock_pool(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
@@ -1399,8 +1402,8 @@ impl CredentialStore {
     /// same kind and host (ADR-0068).
     ///
     /// The row is keyed by `(user, kind, host, label)` with the label `default`; see
-    /// [`CredentialStore::put_labelled`] for the pool rules. `host` goes through [`credential_host`], then
-    /// the row of `git_hosts` is read under `FOR SHARE` in the same transaction: the host must
+    /// [`CredentialStore::put_labelled`] for the pool rules. `host` goes through
+    /// [`credential_host`], then the row of `git_hosts` is read under `FOR SHARE` in the same transaction: the host must
     /// exist and its kind must be [`CredentialKind::host_kind`]. One `credential_audit` row
     /// with outcome `stored` is written in the same transaction.
     ///
@@ -1823,8 +1826,8 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] when the id is unknown, owned by another user or
-    /// tombstoned, [`StoreError::Seal`] when the value cannot be opened or the stored kind is unknown, and
-    /// [`StoreError::Db`] for a database failure.
+    /// tombstoned, [`StoreError::Seal`] when the value cannot be opened or the stored kind is
+    /// unknown, and [`StoreError::Db`] for a database failure.
     pub async fn open_for_verify(
         &self,
         user_id: i64,
@@ -1864,8 +1867,8 @@ impl CredentialStore {
     /// The lease must match on job, attempt and box, and the job must be `RUNNING` with an
     /// unexpired lease. The owner and the agent come from the job row, never from the request.
     /// The reply holds one agent credential, of the most preferred kind the agent accepts that
-    /// has a usable member, plus one forge credential. One use row is written per credential, in the same transaction as the
-    /// reads on the PAT path.
+    /// has a usable member, plus one forge credential. One use row is written per credential,
+    /// in the same transaction as the reads on the PAT path.
     ///
     /// The kinds an agent accepts form one group of alternatives. The agent credential is picked
     /// by the ADR-0086 selection for the lease `attempt` (`jobs.attempt`, which each claim raises

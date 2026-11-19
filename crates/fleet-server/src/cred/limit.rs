@@ -30,9 +30,9 @@ pub const REASON_REASON: &str = "unknown limit reason";
 pub const REASON_REMAINING: &str = "limit remaining out of range";
 /// Refusal for `limit` outside the stored range.
 pub const REASON_LIMIT: &str = "limit value out of range";
-/// Refusal for utilization above 10000 basis points.
+/// Refusal for utilization above [`MAX_UTILIZATION_BP`] basis points.
 pub const REASON_UTILIZATION: &str = "limit utilization out of range";
-/// Refusal for `reset_at` more than 35 days after receive time.
+/// Refusal for `reset_at` more than [`MAX_RESET_AHEAD`] after receive time.
 pub const REASON_RESET_AT: &str = "limit reset too far ahead";
 /// Refusal for `observed_at` outside the stored range.
 pub const REASON_OBSERVED_AT: &str = "limit observation time out of range";
@@ -122,8 +122,8 @@ impl LimitObservation {
     ///
     /// # Errors
     ///
-    /// Refuses unknown enums, values beyond `i64::MAX`, utilization above 10000 basis points
-    /// and a `reset_at` more than [`MAX_RESET_AHEAD`] after `received_at`.
+    /// Refuses unknown enums, values beyond `i64::MAX`, utilization above
+    /// [`MAX_UTILIZATION_BP`] basis points and a `reset_at` more than [`MAX_RESET_AHEAD`] after `received_at`.
     pub fn from_wire(
         wire: &CredentialLimitObservation,
         received_at: SystemTime,
@@ -204,12 +204,12 @@ impl LimitObservation {
         self.limit
     }
 
-    /// Utilization in basis points, at most 10000.
+    /// Utilization in basis points, at most [`MAX_UTILIZATION_BP`].
     pub const fn utilization_bp(&self) -> Option<u16> {
         self.utilization_bp
     }
 
-    /// When the window resets, at most 35 days after receive time.
+    /// When the window resets, at most [`MAX_RESET_AHEAD`] after receive time.
     pub const fn reset_at_ms(&self) -> Option<i64> {
         self.reset_at_ms
     }

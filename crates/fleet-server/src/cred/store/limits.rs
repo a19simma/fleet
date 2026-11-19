@@ -1,7 +1,8 @@
 //! Credential limit state writes (ADR-0086).
 //!
 //! Every write takes the `credential_pools` row `FOR UPDATE` first, then the Credential row,
-//! in the order stated on `lock_pool`, then touches `credential_limits` and appends to the insert-only `credential_limit_events`.
+//! in the order stated on `lock_pool`, then touches `credential_limits` and appends to the
+//! insert-only `credential_limit_events`.
 //!
 //! The consecutive cooldown hit count is not a column. It is derived from
 //! `credential_limit_events`: the number of events for the Credential and window, observed
@@ -217,8 +218,8 @@ impl CredentialStore {
     /// Locks the pool row of the observations' kind, then for each observation upserts the
     /// window row only when its `observed_at` is later and the stored row is not `disabled`,
     /// and appends the observation as received to `credential_limit_events`. An `exhausted`
-    /// observation with no reset is stored with `reset_at` set to `observed_at` plus [`cooldown_for`]
-    /// and `reason = cooldown`. No observation, `source = manual` included, clears
+    /// observation with no reset is stored with `reset_at` set to `observed_at` plus
+    /// [`cooldown_for`] and `reason = cooldown`. No observation, `source = manual` included, clears
     /// `disabled`: only [`CredentialStore::enable`] and a replace through
     /// [`CredentialStore::put_labelled`] do.
     ///

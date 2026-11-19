@@ -11,9 +11,10 @@
 //!
 //! Header names match ASCII case-insensitively. Each value passes
 //! [`check_header_value`](super::check_header_value) at
-//! [`MAX_HEADER_VALUE_BYTES`](super::MAX_HEADER_VALUE_BYTES), then [`parse_u64`] or [`parse_rfc3339_ms`]. A missing, repeated
-//! or bad value drops that one field and keeps the rest of the response. Only the headers named
-//! here are read: never `x-api-key`, `authorization` or any other.
+//! [`MAX_HEADER_VALUE_BYTES`](super::MAX_HEADER_VALUE_BYTES), then [`parse_u64`] or
+//! [`parse_rfc3339_ms`]. A missing, repeated or bad value drops that one field and keeps the
+//! rest of the response. Only the headers named here are read: never `x-api-key`,
+//! `authorization` or any other.
 //!
 //! Inferred, not part of the design: the fleetd model proxy is a `CONNECT` tunnel that carries
 //! TLS end to end, so fleetd never sees these headers in clear. [`parse_response`] is built, not

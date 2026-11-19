@@ -87,8 +87,8 @@ impl CredentialStore {
     /// - otherwise the Job goes back to `QUEUED` with `credential_requeues` raised by one and
     ///   `not_before` set to now when a member is usable, else to the earliest instant one
     ///   becomes usable. The next claim raises `attempt` by one, so the attempt picks afresh.
-    ///   The requeue clears what the failed attempt wrote: its transcript and truncation
-    ///   marker, `transcript_bytes`, `pr_url`, the CI state and log, telemetry events and
+    ///   The requeue clears what the failed attempt wrote: its `job_transcript` rows with
+    ///   their `truncated` marker, `transcript_bytes`, `pr_url`, the CI state and log, telemetry events and
     ///   summary, timing and shell logs. Credential use rows, limit events and pick rows stay
     ///   as history.
     ///

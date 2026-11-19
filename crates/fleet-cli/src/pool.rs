@@ -69,6 +69,10 @@ fn notice(status: &tonic::Status) -> CliError {
     CliError::Credential(CredentialNotice::for_status(status))
 }
 
+/// The label of `info`, or [`DEFAULT_LABEL`] when the reply carries none.
+///
+/// The server sets the label on every Credential; only a server older than the label field
+/// leaves it out, and its one Credential per kind is the `default` member.
 fn label_of(info: &CredentialInfo) -> &str {
     info.label.as_deref().unwrap_or(DEFAULT_LABEL)
 }
@@ -239,6 +243,10 @@ pub(crate) async fn list(
     render(out, scrub, &reply, server_now(&all))
 }
 
+/// The server clock in ms: the newest `observed_at_ms + age_ms` across every window.
+///
+/// Returns 0 when no member has a window. [`render`] reads the clock only per window, so
+/// that 0 is never used.
 fn server_now(members: &[CredentialPoolMember]) -> u64 {
     members
         .iter()

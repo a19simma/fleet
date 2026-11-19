@@ -4,6 +4,9 @@
 //! turn fields into numbers only through [`parse_u64`], [`parse_rfc3339_ms`] and
 //! [`parse_go_duration`], and hand a [`Signal`] to a [`LimitSink`]. Every failure drops the
 //! observation: nothing here returns provider text.
+//!
+//! The runner feeds each agent stdout line to [`claude`], the only parser a runtime path
+//! calls. [`anthropic`], [`openai`] and [`kimi`] are built, not wired.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -618,8 +621,10 @@ impl LimitSink {
         self.lock().mark_exit();
     }
 
-    /// Clears the exit mark before a new agent process starts, so its observations can block.
-    /// Observations kept from an earlier process keep their own mark.
+    /// Clears the exit mark before the agent process starts, so its observations can block.
+    ///
+    /// The runner calls it once per Job attempt, after setup and before launch. The finish
+    /// step never relaunches the agent. Observations kept earlier keep their own mark.
     pub fn reopen(&self) {
         self.lock().reopen();
     }

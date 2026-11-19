@@ -8,20 +8,20 @@ A User stores one Credential per kind and host today (`UNIQUE (user_id, kind, ho
 
 ### Pool
 
-- A Pool is the set of live (not tombstoned) agent Credentials of one User and one kind. It has no row of its own beyond the authority row below.
+- A Pool is the set of live (not tombstoned) agent Credentials of one User and one kind. It has no row of its own beyond the authority row below. The unique key below also holds `host`, but an agent kind always stores the default host `github.com`, so every member of one Pool shares it.
 - Agent kinds get pools: `anthropic_api_key`, `claude_subscription_token`, `codex_api_key`, `kimi_membership_key`, `kimi_platform_key`, and any later agent kind. Forge kinds (`github_pat`, `github_app`, `forgejo_pat`) keep one Credential per host. ADR-0068 host binding and ADR-0058 minting are unchanged.
 - Each Credential gets a User-chosen `label` (1 to 64 bytes of printable ASCII with no space at either end, unique per User, kind and host) and a `priority` (smallint, lower first, default 100). The label is the handle in the CLI and the web page. The fingerprint stays the identity shown next to it.
-- Inferred, not part of the design: an absent or empty label means `default`. A removed (tombstoned) label stays in the unique key, so adding it again fails with the `tombstoned` refusal.
+- Inferred, not part of the design: an absent label means `default`. `fleet credential put` sends none, and the web form sends none for an empty field. An empty label on the wire is refused as invalid. Removing a Credential deletes its row, so its label can be added again. Only a Credential with mint history in `github_app_mint` is tombstoned (ADR-0058): its row stays in the unique key, and a put of it is refused with `tombstoned`.
 - The unique constraint becomes `UNIQUE (user_id, kind, host, label)`. `PutCredential` with an existing label replaces that Credential, as today; a new label adds one. A per-kind cap of 8 live Credentials (`MAX_POOL_SIZE`, one constant shared by server and CLI) bounds the pool.
 
 ### Authority row
 
 - New table `credential_pools (user_id, kind, PRIMARY KEY (user_id, kind))`. Selection and every limit-state write take `FOR UPDATE` on this row first, then read the member rows. Two claims for one User and kind serialise on it, so two attempts never both see the last unit of headroom on one Credential as free.
-- Adding or tombstoning a member takes the same lock.
+- Adding or removing a member takes the same lock.
 
 ### Service
 
-- `FleetCredentialPools` carries `ListCredentialPools` and `EnableCredential`. It sits in the Client scope and stays out of the Box scope, as ADR-0042 records. `PutCredential` carries `label` and `priority`; `DeleteCredential` tombstones a member.
+- `FleetCredentialPools` carries `ListCredentialPools` and `EnableCredential`. It sits in the Client scope and stays out of the Box scope, as ADR-0042 records. `PutCredential` carries `label` and `priority`; `DeleteCredential` removes a member.
 - The CLI has `fleet credential add <kind> --label <label> [--priority <n>]` (value on stdin), `fleet credential pools`, `fleet credential enable <kind> <label>` and `fleet credential rm <kind> <label>`. There is no `fleet credential limits` command; `pools` shows the limit state.
 - The web page follows `docs/design/credential-pools.md`.
 
@@ -52,7 +52,6 @@ At `GetJobCredentials` the server picks one agent Credential for the Job, inside
 
 Inferred, not part of the design: the Job's agent fixes the kinds it needs as one group of alternatives (claude: `anthropic_api_key` and `claude_subscription_token`; kimi: `kimi_membership_key` and `kimi_platform_key`; codex: `codex_api_key`). The server tries the group kinds that hold a live, unexpired member in the order `claude_subscription_token`, `anthropic_api_key`, `kimi_membership_key`, `kimi_platform_key`, `codex_api_key`, runs the steps below per kind, and stops at the first kind with a usable member. It locks every group kind's authority row in ascending wire-name order. Stickiness is per group, and the attempt keeps at most one agent pick per group.
 
-
 1. Lock the authority row `FOR UPDATE`.
 2. Sticky: when this Job already has a `job_credential_pick` row for this kind and that Credential is usable, return it. Refresh calls and repeat fetches in one attempt get the same Credential.
 3. Usable means: not tombstoned, not expired, no window `disabled`, and every `exhausted` window has `reset_at <= now`.
@@ -69,7 +68,7 @@ fleetd parses provider signals and reports them; it never reports a raw header o
 - New `ReportJobRequest.limits` (repeated `CredentialLimitObservation`): `kind`, `window`, `status`, `remaining`, `limit`, `utilization_bp`, `reset_at_ms`, `observed_at_ms`, `source`, `reason`. No credential id: the server resolves it from the Job's `job_credential_pick` row for that attempt and kind. A Box cannot write limit state for a Credential it was not given.
 - The server validates each field at the boundary into a `LimitObservation` type with private fields and a fallible constructor, caps the list at 32 entries per report, and refuses `reset_at` more than 35 days after receive time.
 - Sources per runner, fixed as parsers in fleetd:
-  - Claude subscription: stream-json `rate_limit_event` objects and the final `result` with `api_error_status: 429`. Built and wired: fleetd feeds each agent stdout line to `limit::claude`. Inferred, not part of the design: the event shape is unverified against Anthropic documentation and must be re-checked against the pinned Claude Code version before the parser ships.
+  - Claude subscription: stream-json `rate_limit_event` objects and the final `result` with `api_error_status: 429`. Built and wired: fleetd feeds each agent stdout line to `limit::claude`. Inferred, not part of the design: the event shape is unverified against Anthropic documentation and against the pinned Claude Code version.
   - Claude subscription fallback: the documented CLI text "You've hit your ... limit" maps to `exhausted`, `reason = usage_limit`, no reset, so the cooldown applies.
   - Built, not wired: `limit::anthropic`, `limit::openai` and `limit::kimi` below. Inferred, not part of the design: the fleetd model proxy is a `CONNECT` tunnel that carries TLS end to end, so fleetd never sees these responses in clear, and no runtime path calls these parsers.
   - Anthropic API key: `anthropic-ratelimit-*` headers seen by the fleetd model proxy (ADR-0037 P2), and `retry-after` on 429. `enforced_spend_limit_reached` maps to `disabled`, `spend_limit`.
