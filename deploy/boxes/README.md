@@ -11,7 +11,36 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 | `loop-pvs.sh` | node script | Creates 10 home and 10 scratch loop devices on the sandbox node. |
 | `reset-slot.sh` | node script | The only way to reuse a slot: wipes the image, then frees the PV. |
 | `loop-pvs.yaml` | PersistentVolume x20 | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
+| `ciliumnetworkpolicy.yaml` | CiliumNetworkPolicy | DRAFT egress floor for `fleet-boxes` (ADR-0092), not applied. Needs Cilium; placeholders for node, API and hosts. |
+| `probe-egress.sh` | node script | Egress probe, run inside a box guest. See Egress probe. |
 | `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. |
+
+## Egress floor policy (draft)
+
+`ciliumnetworkpolicy.yaml` is a draft. It is not applied and no cluster has evaluated it. Replace the placeholders first: `192.0.2.10/32` (sandbox node), `192.0.2.20/32` (Kubernetes API address) and the `*.placeholder.invalid` hosts (fleet-server, registry, Anthropic login, Anthropic API).
+
+Shape: `ingressDeny` from all; `egressDeny` for RFC1918, link-local, CGNAT, the node and API addresses, the `host`, `remote-node` and `kube-apiserver` entities and TCP 7071 to anywhere; `egress` allow for kube-dns with a DNS rule, the named hosts by `toFQDNs`, and `0.0.0.0/0` minus the same ranges (ADR-0092 allows other internet destinations). The `except` list repeats the deny list on purpose.
+
+Unverified, from Cilium documentation seen only as search summaries (docs.cilium.io fetch failed during drafting):
+
+- `egressDeny` takes precedence over `egress`, including for CIDR overlaps since Cilium 1.14.
+- Whether a `toFQDNs` allow loses to an `egressDeny` CIDR covering the resolved address. A fleet-server or registry that resolves into RFC1918 would then be refused. Test it.
+- The `kube-apiserver` entity in `egressDeny`, and `egressDeny` with only `toPorts`.
+- `ingressDeny` with `fromEntities: all`.
+- CIDR rules do not match cluster-managed pod endpoints, so other pods stay refused by default-deny, not by the CIDR lists.
+
+Check against the Cilium version the homelab runs before applying.
+
+## Egress probe
+
+`probe-egress.sh` runs inside a box guest after the policy is applied. Results go in `docs/research/claude-tos-login/homelab.md`.
+
+Manual step before any real run: the liveness pre-check. The probe passes a refused target only on a timeout, so a dead address passes as refused. From a pod outside the policy (another namespace, no `CiliumNetworkPolicy` selecting it, same node pool), run all of these and write down the result:
+
+1. Each address and port the probe expects refused accepts a TCP connection: `PROBE_RFC1918_HOST:PROBE_RFC1918_PORT`, `PROBE_NODE_HOST:PROBE_NODE_PORT`, `PROBE_API_HOST:PROBE_API_PORT`, `PROBE_SERVER_HOST:PROBE_SERVER_DENIED_PORT` (7071).
+2. The positive controls accept a connection: `PROBE_SERVER_HOST:PROBE_SERVER_ALLOWED_PORT` (7073), `PROBE_REGISTRY_HOST:PROBE_REGISTRY_PORT`, `PROBE_LOGIN_HOST:443`, `PROBE_API_MODEL_HOST:443`.
+
+Use the probe's own method, for example `timeout 5 bash -c 'exec 3<>/dev/tcp/HOST/PORT'`. Exit 0 is open. Any target that fails here is dead: pick another before the run. Do not run the probe until every line is open from the outside pod. Then confirm the policy object exists (`kubectl get cnp -n fleet-boxes`) and run the probe with `--dry-run` first.
 
 ## Role
 

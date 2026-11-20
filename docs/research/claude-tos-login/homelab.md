@@ -30,6 +30,7 @@ Each refused probe runs a registry connect first as its positive control. A rese
 
 ## Open gaps
 
+- A policy draft exists (`deploy/boxes/ciliumnetworkpolicy.yaml`), not applied. Its Cilium syntax is unverified against a live cluster.
 - The script cannot confirm that a refused target is live. Before the run, confirm from a pod outside the policy that each refused address and port accepts a connection.
 - Policy applied is inferred from the refusals plus the control. No policy object is inspected.
 - Cilium enforcement on the Kata veth is unverified until this run.

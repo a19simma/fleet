@@ -1,0 +1,68 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: fleet-boxes-floor
+  namespace: fleet-boxes
+  annotations:
+    fleet.dev/status: "DRAFT, not applied, not tested on a cluster. ADR-0092. Replace every PLACEHOLDER value before use."
+    fleet.dev/placeholders: "192.0.2.10/32 node, 192.0.2.20/32 Kubernetes API, *.placeholder.invalid hosts"
+spec:
+  endpointSelector: {}
+  ingressDeny:
+    - fromEntities:
+        - all
+  egressDeny:
+    - toCIDRSet:
+        - cidr: 10.0.0.0/8
+        - cidr: 172.16.0.0/12
+        - cidr: 192.168.0.0/16
+        - cidr: 169.254.0.0/16
+        - cidr: 100.64.0.0/10
+        - cidr: 192.0.2.10/32
+        - cidr: 192.0.2.20/32
+    - toEntities:
+        - host
+        - remote-node
+        - kube-apiserver
+    - toPorts:
+        - ports:
+            - port: "7071"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            "k8s:io.kubernetes.pod.namespace": kube-system
+            "k8s:k8s-app": kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: fleet.placeholder.invalid
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "7073"
+              protocol: TCP
+    - toFQDNs:
+        - matchName: registry.placeholder.invalid
+        - matchName: login.placeholder.invalid
+        - matchName: api.placeholder.invalid
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 169.254.0.0/16
+            - 100.64.0.0/10
+            - 192.0.2.10/32
+            - 192.0.2.20/32
