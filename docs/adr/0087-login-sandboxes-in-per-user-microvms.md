@@ -1,6 +1,6 @@
 # Login sandboxes in per-user microVMs
 
-Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts were read. Nothing is built. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
+Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
 
 ## Context
 
@@ -23,50 +23,71 @@ Sessions must also run Docker, like a CI runner, and must scale to zero with KED
 ### Sandbox
 
 - A **login sandbox** is one Kubernetes pod per Claude login, with a Kata `RuntimeClass`. The pod is a microVM with its own guest kernel. `dockerd` runs inside the guest. Once the shared-login spike passes, one login may run on up to `MAX_REPLICAS_PER_LOGIN` pods. Until then the cap is 1.
-- Guest contents: `fleetd` in a new sandbox mode, a pinned unmodified `claude`, `git`, `mise`, `dockerd` and the egress proxy of ADR-0038. The image holds no token.
+- Guest contents: systemd as PID 1, `fleetd` in a new sandbox mode, a pinned unmodified `claude`, `git`, `mise`, `dockerd` and the egress proxy of ADR-0038. The image holds no token.
 - The guest is the isolation boundary between Users. Inside the guest, ADR-0031 uid separation still applies: `fleetd`, `agent` and `user` are separate uids. Root in the guest owns the guest kernel only.
 - `dockerd` runs as root in the guest. Privilege inside the guest does not reach the host. A guest escape needs a hypervisor bug, so the VMM is the trust boundary and Kata must be kept patched. Kata 4.3.0 fixed guest-to-host escapes in the Dragonball VMM, which this ADR does not use.
 - NetworkPolicy allows the server's internal listener, the model API through the proxy, and the hosts a Job declares. The Kata networking model has no host network mode, and none is granted.
 
 ### Runtime choice
 
-The runtime is Kata with Cloud Hypervisor. QEMU is the fallback when a node OS ships only the QEMU build. Firecracker is not adopted in v1.
+The runtime is Kata with QEMU. Cloud Hypervisor is a re-test candidate on amd64 and is not adopted until it passes (SBX-K3). Firecracker is not adopted in v1.
 
-| Axis | Kata + Cloud Hypervisor | Kata + Firecracker | Kata + QEMU |
+Spike evidence, from `ralph/kata-spike`: Kata 4.3.1 on k3s v1.37.2 with containerd 2.3.7, Ubuntu 24.04 arm64 in a Lima VM with nested virtualisation, Cilium 1.20.4, Docker 29.9.3, guest kernel 6.18.56. One node, one run per cell, a dummy token and a stub `claude`.
+
+| Check | kata-qemu | kata-clh |
+|---|---|---|
+| Raw block volume attach | Works: virtio-scsi, ext4 mounts | Fails: virtio-blk uevent timeout, matching Kata issue 12662 |
+| 50 Docker builds on a block volume, 2 vCPU | 50 of 50 | Not run, block attach fails |
+| 50 Docker builds on a memory emptyDir, 2 vCPU | 50 of 50 | 0 builds: the pod never started in 2 attempts (`timed out connecting to hybrid vsocket`) |
+| Image persistence across pods on the block volume | Pass | Not run |
+| SQLite WAL on virtio-fs and on tmpfs | Pass | Not run |
+| Sandbox start | Flaky: `timed out connecting to vsock`, kubelet retries about once a minute, retried starts took 5 to 9 minutes | Flaky: the same class of timeout, two 900 s bounds exhausted |
+| `/var/lib/docker` on virtio-fs | overlay2 refused | overlay2 refused |
+
+What the arm64 result does not settle for amd64:
+
+- Issue 12662 describes a PCI address that the arm64 `virt` machine exposes differently, and it had no maintainer reply when read. An amd64 run may pass. No amd64 evidence exists.
+- The cause of the vsock timeouts is unexplained, and QEMU shows the same class of timeout. Nested virtualisation on the Lima VM, which shared 4 CPUs with the cluster, may contribute. The amd64 node is a Proxmox VM, a different nesting.
+- Timings are relative to one loaded VM.
+
+Decision: QEMU is primary. It holds the only passing results for the two things the design needs, a raw block volume and 50 clean builds, and nothing on amd64 justifies overriding that. Kata's own chart marks Cloud Hypervisor amd64 only, which keeps it a candidate, not a default. The VMM memory saving (about 145 MiB against about 267 MiB per VM, blog, one test) does not outweigh a failed gate. SBX-K3 returns Cloud Hypervisor to primary only if it passes block attach and 20 consecutive clean starts on the sandbox node.
+
+| Axis | Kata + QEMU | Kata + Cloud Hypervisor | Kata + Firecracker |
 |---|---|---|---|
-| Filesystem sharing (virtio-fs) | Yes | No | Yes |
-| Device and memory hotplug | Yes | No | Yes |
-| Block volumes | virtio-blk | virtio-blk, devmapper snapshotter required, thin-pool set up by hand on every node | virtio-blk |
-| Guest memory | Elastic, balloon with free-page reporting available | Fixed at boot | Elastic |
-| VMM memory (blog, one test) | about 145 MiB per VM | VMM under 5 MiB, guest on top | about 267 MiB per VM |
-| Host kernel | 6.8 or newer (Cloud Hypervisor README, as fetched) | Per Firecracker docs, plus SMT off for tenant separation | None stated |
-| Maintenance | Bundled in Kata 4.4.0 | `firecracker-containerd` is unmaintained since 2026-11-10. Kata 4.x notes name other VMMs first, so Firecracker support in runtime-rs is unverified | Bundled |
-| Cold start | Blog range, sub-second VM boot | Under 125 ms to init, VMM only | Blog range, about 500 ms |
+| Filesystem sharing (virtio-fs) | Yes | Yes | No |
+| Device and memory hotplug | Yes. Guest vCPUs were static in the spike | Yes | No |
+| Block volumes | virtio-scsi, worked in the spike | virtio-blk, failed on arm64 | virtio-blk, devmapper snapshotter required, thin-pool set up by hand on every node |
+| Guest memory | Elastic | Elastic, balloon with free-page reporting available | Fixed at boot |
+| VMM memory (blog, one test) | about 267 MiB per VM | about 145 MiB per VM | VMM under 5 MiB, guest on top |
+| Host kernel | None stated | 6.8 or newer (README, as fetched) | Per Firecracker docs, plus SMT off for tenant separation |
+| Maintenance | Bundled | Bundled | `firecracker-containerd` is unmaintained since 2026-11-10. Kata 4.x support is unverified |
 
-Reasons for Cloud Hypervisor:
+Firecracker stays out: no virtio-fs, no hotplug, fixed guest memory, and a devmapper thin-pool on every node. Revisit it when Kata documents it on runtime-rs and the volume path is verified.
 
-- The Kata design table marks Firecracker with no virtio-fs, no device hotplug, no CPU or memory hotplug and "Limited CRI API support". A Job running `docker build` has a variable memory need. Fixed guest memory forces the largest size on every session.
-- Two persistent volumes per sandbox (below) are block devices on both runtimes. Firecracker's block-only path needs the devmapper thin-pool on every node, an operational cost with no benefit for this workload.
-- Firecracker's boot figure is the VMM alone. A pod adds scheduling, volume attach and `dockerd` start, which dominate. The VMM saving is not visible to the User.
-- Revisit Firecracker when Kata documents it on runtime-rs and the volume path is verified.
-
-The `RuntimeClass` is named `kata-clh` (name unverified, set by the install chart). It carries `scheduling.nodeSelector` for the KVM node pool and a `overhead` entry sized from a measurement (task SBX-9).
+The `RuntimeClass` is `kata-qemu`. It carries `scheduling.nodeSelector` for the sandbox node and an `overhead` entry sized from a measurement (SBX-9). Guest size is 2 vCPU: in the spike dockerd was ready after 62 s at 2 vCPU against 169 s at 1 vCPU, and 3 vCPU was slower than 2 in one run each, reason unmeasured. Pin Kata to 4.3.1, the tested version.
 
 ### Docker in the guest
 
-- The Kata guest kernel fragments enable overlayfs, veth, bridge, nftables and NAT, namespaces including user namespaces, and cgroups. Docker needs no host device and no host socket.
-- virtio-fs cannot be the overlayfs upper layer (Kata docs). `/var/lib/docker` therefore sits on its own block device. The sandbox has two volumes: the login volume and a Docker data volume.
-- Inferred, not part of the design: the guest `iptables` legacy targets such as `xt_MASQUERADE` may be missing in the 6.18 guest kernel. Task SBX-9 runs `docker info` and a NAT test in a canary pod before the image is accepted.
-- `dockerd` starts when the first Job or shell asks for it, through socket activation inside the guest. A Job that does not use Docker never pays the start.
+- Spike result: guest kernel 6.18.56 ran `dockerd` with overlay2 on a block volume and on tmpfs, image pulls, and `docker build` with a `RUN` step. Docker needs no host device and no host socket.
+- `/var/lib/docker` sits on a block device or a memory emptyDir. On virtio-fs `dockerd` fails with `failed to mount overlay: invalid argument` (both runtimes). The sandbox therefore has two volumes: the login volume and a Docker data volume.
+- Init is systemd as PID 1 (spike variant A). It was the only variant that started reliably, 1 of 1 per runtime. A supervisor script as PID 1 (variant B) started in 7 of 14 attempts, with `failed to start containerd: timeout waiting for containerd to start`, cause unexplained. Variant A has two recorded starts, so SBX-K1 repeats the comparison on amd64.
+- Consequences of systemd as PID 1, recorded in the spike:
+  - `kubectl exec` fails on both runtimes: `Failed to attach processes to control group: Device or resource busy`. The design needs no exec, since the terminal is an outbound PTY stream. Operator access to a running guest is open (open decision 6).
+  - systemd does not pass the container environment to units, so fleetd reads its configuration and the projected ServiceAccount token from files.
+  - Unit output reaches the journal and not `kubectl logs`.
+  - Whether SIGTERM on pod deletion reaches fleetd for the drain below is untested (SBX-K1).
+- Memory and OOM limits of containers inside the guest are not enforced. `dockerd` logged `failed to enable controllers ([cpuset cpu io memory hugetlb pids rdma])` and `failed to watch oom events`. A runaway container can exhaust the guest. The guest is the cap and the harm stays inside that User's sandbox. Whether systemd cgroup delegation fixes it is untested.
+- `dockerd` starts at boot, in parallel with enrollment, as a systemd unit. It needed 62 s to 169 s to become ready in the spike, so starting it on first use would put that delay on the first Docker Job.
+- A pull-through registry mirror in the cluster, set in the guest `daemon.json`, is the second cache layer. Inferred, not part of the design: it removes repeat pulls of public base images across Users.
 
 ### Storage
 
 - **Login volume.** In the one-pod design, one ReadWriteOncePod block PVC per login, ext4, encrypted below the guest by a LUKS-capable CSI StorageClass. It holds `CLAUDE_CONFIG_DIR`. On Linux the Claude credentials file is `.credentials.json` with mode 0600 under that directory (official docs). It survives scale to zero, so a User logs in once. An ephemeral volume would force a new login at every cold start. Shared mode replaces it with a file volume that several pods mount (see Shared login).
-- **Docker data volume.** One block PVC per pod for `/var/lib/docker`, with a size cap and a prune on a schedule. It persists, so image layers survive scale to zero. Pulls dominate a Job's start after a cold sandbox. A shared cache between sandboxes is rejected: two `dockerd` processes cannot share one graph directory.
-- A pull-through registry mirror in the cluster is the second cache layer, configured in the guest `daemon.json`. Inferred, not part of the design: this removes repeat pulls across Users for public base images.
+- **Docker data volume.** One block PVC per pod for `/var/lib/docker`, with a size cap and a scheduled prune. It persists, so image layers survive scale to zero. A shared cache between sandboxes is rejected: two `dockerd` processes cannot share one graph directory. Fallback: a memory emptyDir (50 of 50 builds in the spike), lost with the sandbox, counted against guest memory.
 - The operator holds the volume key. The volume protects against other tenants and stolen backups. It does not protect against the operator. A User-held key would block unattended Jobs and is deferred (open decision 2 in the report).
 - Kata's block-backed `emptyDir` ignores size limits and `subPath` is unsupported. The design uses neither.
-- Whether the CSI block volume attaches to a Cloud Hypervisor guest as a direct-assigned device is unverified in Kata docs, which describe the path for QEMU. Task SBX-9 proves it first. Until it passes, the fallback is a virtio-fs mount for the login volume only, never for `/var/lib/docker`.
+- A raw block PV attached to a kata-qemu guest as a virtio-scsi disk in the spike. The PV was static, on a loop device, with `volumeMode: Block` and `WaitForFirstConsumer`. ext4 on it ran 50 builds and kept images across a pod replacement. Dynamic provisioning through a LUKS-capable CSI driver is unverified (SBX-H5, SBX-K2).
+- Fallback if the CSI block volume fails to attach: the login volume on virtio-fs (SQLite WAL passed there in the spike) and `/var/lib/docker` on a memory emptyDir. Never `/var/lib/docker` on virtio-fs.
 - Do not snapshot-restore a guest into several sessions. Firecracker's own docs warn that restored guests share identifiers, entropy and cryptographic tokens.
 
 ### Shared login
@@ -130,8 +151,8 @@ Spike pass and fail criteria are in the plan (SBX-S1a and SBX-S1b). Any failure 
 - A sandbox registers as an ephemeral Box with name class `sbx-<n>` (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrollSandbox` on the internal listener, the server validates it as ADR-0082 does for callers, and returns a 24 hour box token bound to the User and name. The token lives in memory. No static secret is stored in the cluster.
 - The sandbox claims only Jobs of its owner whose agent is Claude and whose selected credential is its own login. A regular Box skips a Job whose owner runs in login mode. The mode is recorded on the Job at submit.
 - Concurrency is 1 Job per pod. Parallel Jobs come from replicas of one login once the shared-login spike passes, or from more logins within `MAX_POOL_SIZE`. Replicas of one login burn the same quota, so limit state stays per login.
-- On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011).
-- The `pod` launcher replaces the systemd launcher inside the guest (amends ADR-0031). The self-update of ADR-0047 is off in sandbox mode, because the image is immutable and pins fleetd.
+- On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011). Whether SIGTERM reaches fleetd under systemd as PID 1 is untested (SBX-K1).
+- Inside the guest fleetd runs under systemd. Whether the existing systemd launcher of ADR-0031 works unchanged there, or a `pod` launcher replaces it, is unverified (SBX-K4). The self-update of ADR-0047 is off in sandbox mode, because the image is immutable and pins fleetd.
 - An agent running a Job shares the guest with the User's login volume. A compromised Job can read the login file, as a compromised Box can read the stored token today. ADR-0037 records this and the blast radius is now a full login, so the Job's uid has group read only on the login directory.
 
 ### KEDA scaling
@@ -142,7 +163,7 @@ Spike pass and fail criteria are in the plan (SBX-S1a and SBX-S1b). Any failure 
 - ScaledJob is rejected: login state, the terminal and the warm Docker volume need a long-lived pod, and each session would pay a full cold start.
 - The KEDA HTTP add-on is rejected: it is beta and pre-1.0 (v0.16.0), and whether an open WebSocket keeps a workload awake is contested.
 - Per-User cap: `MAX_SANDBOXES_PER_USER` (one constant shared by server and CLI, default 2), enforced when a login is created. It counts pods, so replicas of one login count against it. A namespace ResourceQuota bounds the cluster.
-- Cold start from zero is the sum of: the KEDA polling interval (set to 5 seconds), node capacity, pod scheduling, volume attach for two block volumes, Kata VM boot, guest `systemd` and `fleetd` start, enrollment and the first claim. No source gives a combined figure. Inferred, not part of the design: the total is in the tens of seconds, dominated by volume attach and node capacity. Task SBX-9 measures it and sets the target. The sandbox page shows progress while it starts. A queued Job tolerates the delay. A login terminal cannot, so the 10 minute grace after activity keeps a User's sandbox warm between login attempts.
+- Cold start from zero is the sum of: the KEDA polling interval (set to 5 seconds), node capacity, pod scheduling, volume attach for two block volumes, Kata VM boot, guest `systemd` and `fleetd` start, enrollment and the first claim. The spike saw sandbox start fail on `timed out connecting to vsock` and succeed on kubelet retries 5 to 9 minutes later, so the cold start has a long tail that the sum omits. The start bound is 900 s, and the scaler treats a pod pending past it as failed and surfaces the error. No source gives a combined figure. Inferred, not part of the design: the total is in the tens of seconds, dominated by volume attach and node capacity. Task SBX-9 measures it and sets the target. The sandbox page shows progress while it starts. A queued Job tolerates the delay. A login terminal cannot, so the 10 minute grace after activity keeps a User's sandbox warm between login attempts.
 - Node capacity is fixed on bare metal. The homelab does not add nodes on demand, so a session beyond the slot count waits in the queue. A deploy on a cloud provider adds the node boot time to the sum.
 
 ### Usage limits
@@ -201,7 +222,7 @@ The maintainer confirmed that the sandbox node is a VM inside Proxmox. It is not
 
 - A new tofu module in this repo, `tofu/k3s-sandbox-node`, creates the VM with the same `bpg/proxmox` provider and the same fnox-fed variables as `tofu/boxes`. The VM sits on `ssd-thin`, uses CPU type `host`, and has Proxmox ballooning off. Inferred, not part of the design: ballooning off keeps the RAM that the nested Kata guests use real.
 - Kata runs one level deeper than on the bare-metal workers: the Kata guest is the second-level guest inside the node VM. Nested guests add boot and I/O cost, and the boundary is a VM inside a VM. No source gives a figure. SBX-9 measures the cold-start and I/O cost on this node.
-- Nested virtualisation checklist (SBX-H2): host `kvm_amd` reports `nested=1` (probed on); the VM has CPU type `host`; the guest sees the `svm` flag; `/dev/kvm` exists in the guest; the guest kernel is 6.8 or newer for Cloud Hypervisor (README, as fetched); `kata-runtime check` passes. A failure on Cloud Hypervisor falls back to the QEMU build.
+- Nested virtualisation checklist (SBX-H2): host `kvm_amd` reports `nested=1` (probed on); the VM has CPU type `host`; the guest sees the `svm` flag; `/dev/kvm` exists in the guest; the guest kernel is 6.8 or newer if Cloud Hypervisor is tested (README, as fetched); `kata-runtime check` passes. The spike ran on arm64 under one level of nesting, so a pass there does not carry over: SBX-K1 repeats it on the amd64 node.
 - The node joins k3s as an agent. The homelab ansible playbook `install-k3s-worker.yml` does the join. That playbook change is a PR in the homelab repo, not here. The tofu module outputs the VM address for it.
 - Label and taint are set at join with `--node-label` and `--node-taint`, so the node never accepts another pod, not even briefly: label `fleet.sandbox/kvm=true`, taint `fleet.sandbox/dedicated=true:NoSchedule`. The `RuntimeClass` carries the matching `nodeSelector` and tolerations. DaemonSets that must run on the node (CNI, Kata install, node metrics) need the toleration.
 - Sizing is staged, because the ten box VMs hold about 40 of the 61 GB. Start the node at 8 vCPU and 16 GB while the boxes run. Raise it to 24 to 28 vCPU and 48 GB once the boxes are gone. Inferred, not part of the design: the remaining memory covers the host and the start of one stopped VM. `vcpus` and `memory_mb` are tofu variables.
@@ -225,18 +246,23 @@ The maintainer wants the ten box VMs on this host removed. Fleet's development i
 1. **Tofu module for the node (SBX-H1).** `tofu/k3s-sandbox-node`: the VM, CPU type `host`, `ssd-thin`, staged sizing, outputs for the join.
 2. **Nested virtualisation and guest kernel check (SBX-H2).** The checklist above, recorded in `homelab.md`.
 3. **Join, label, taint (SBX-H3).** The homelab ansible playbook with the label and taint flags.
-4. **Kata and RuntimeClass (SBX-H4).** Install Kata on the labelled node through kata-deploy (whether kata-deploy supports k3s with containerd 2.x is unverified, because its chart docs could not be fetched), or by hand in the k3s containerd template: k3s regenerates `config.toml` on restart, so the change goes in `config.toml.tmpl`, in config version 3. Add `kata-clh` with the node selector, tolerations and an `overhead` entry sized in SBX-9. Add `kata-qemu` the same way if needed. Run a canary pod.
-5. **Storage (SBX-H5).** List the existing StorageClasses first. Add a CSI class with raw block, LUKS, ReadWriteOncePod and expansion. Add an RWX file class only if SBX-S1a passes: Longhorn RWX, an NFS CSI driver, or Rook CephFS, chosen in SBX-S1b. The k3s default `local-path` provisioner gives neither raw block nor encryption. Raw block attach to a Cloud Hypervisor guest is the SBX-9 spike.
+4. **Kata and RuntimeClass (SBX-H4).** Install Kata on the labelled node through kata-deploy (whether kata-deploy supports k3s with containerd 2.x is unverified, because its chart docs could not be fetched), or by hand in the k3s containerd template: k3s regenerates `config.toml` on restart, so the change goes in `config.toml.tmpl`, in config version 3. Add `kata-qemu` with the node selector, tolerations and an `overhead` entry sized in SBX-9. Add `kata-clh` only for SBX-K3. Run a canary pod. Pin Kata to 4.3.1.
+5. **Storage (SBX-H5).** List the existing StorageClasses first. Add a CSI class with raw block, LUKS, ReadWriteOncePod and expansion. Add an RWX file class only if SBX-S1a passes: Longhorn RWX, an NFS CSI driver, or Rook CephFS, chosen in SBX-S1b. The k3s default `local-path` provisioner gives neither raw block nor encryption. Raw block attach is proven on kata-qemu in the spike on arm64, and SBX-K2 repeats it on amd64 with the CSI driver.
 6. **KEDA and network (SBX-H6).** Install KEDA and allow it to reach the controller's scaler Service. Confirm the CNI enforces NetworkPolicy. Set WebSocket timeouts at the ingress for the terminal path.
 7. **Platform objects (SBX-H7).** RBAC for the controller (StatefulSet, ScaledObject, PVC, TokenReview), a ResourceQuota and LimitRange for the sandbox namespace, a registry and pull secret for the sandbox image, and a pull-through registry mirror.
 8. **Optional: SVM on the large AMD worker (SBX-H8).** Enable SVM in the firmware, load `kvm_amd`, read `dmesg` if it fails. This is off the critical path. It adds a bare-metal Kata node with 32 threads and no nested cost.
 9. **Optional: the two small Intel workers (SBX-H9).** Label, taint and install Kata as extra bare-metal Kata nodes.
 10. **Retire the box VMs (SBX-H10).** Reduce the count in `tofu/boxes` in steps, then remove the module. Check `tofu/boxes-template` and `tofu/enroll` for references first. Gated on the maintainer's decision.
 
+### Build order on the sandbox node
+
+Boxes are provisioned per User, dynamically, on the sandbox node. That controller (SBX-8) comes late. Before it, the plan runs one static box pod on the node, built from the spike's image (SBX-K1). The static pod proves the runtime, the start variant, Docker and the volumes on amd64 first, so the controller automates a pod that already works. SBX-K1 to SBX-K4 are the tasks.
+
 ## Consequences
 
 - The commercial deploy needs a KVM node pool. A deploy without one cannot offer login sandboxes. Until Anthropic approves in writing, login sandboxes run only where the operator and the User are the same party, and the commercial paths are API keys and cloud-provider credentials.
 - The stored-token path ends. It is deprecated now and removed by SBX-14.
+- Container memory limits inside a box are not enforced and `kubectl exec` is unavailable, until the spike's open items are closed on amd64.
 - Fleet runs a second operator-facing runtime (Kata) and a controller crate. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
 - Per-login block volumes cost storage while a login exists, even at zero replicas.
 - ADR-0020 and ADR-0031 need amendments in the same commit that builds the code. Each amended ADR gets its status line, and the README rows, rewritten at that time.
@@ -246,4 +272,6 @@ The maintainer wants the ten box VMs on this host removed. Fleet's development i
 - The legal questions in requirements.md. The legal text settles which terms apply and does not settle the design. Build past SBX-1 waits on the answer.
 - Volume key custody and shell mode. They are open decisions 2 and 3 in `.workmux/REPORT.md`.
 - What runs the Jobs that sandboxes do not claim once the box VMs are gone, and the order of their removal.
+- The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
+- Whether Cloud Hypervisor passes on amd64 (SBX-K3).
 - Whether shared login works. SBX-S1a and SBX-S1b decide it and the RWX backend.
