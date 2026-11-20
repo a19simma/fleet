@@ -242,6 +242,31 @@ async fn a_full_node_refuses_the_add_with_the_slot_text(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn an_owner_with_a_live_box_on_a_full_node_is_told_of_the_box(pool: PgPool) {
+    let rig = rig(pool, 1, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let svc = service(&rig, MyBoxLimits::default());
+    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .await
+        .unwrap();
+    let calls = rig.fake.calls().len();
+
+    let err = svc
+        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists);
+    assert_eq!(err.message(), OWNER_HAS_BOX);
+    assert_eq!(box_rows(&rig).await, 1);
+    assert_eq!(rig.fake.calls().len(), calls);
+    let last = audit(&rig).await.pop().unwrap();
+    assert_eq!(
+        (last.0, last.1.as_str(), last.2),
+        (alice, "already_has_box", None)
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn the_per_user_and_the_global_window_refuse_with_their_own_text(pool: PgPool) {
     let rig = rig(pool, 10, true).await;
     let alice = make_user(&rig, "alice").await;

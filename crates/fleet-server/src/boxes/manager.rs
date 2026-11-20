@@ -246,8 +246,9 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     /// Creates the owner's box: a `requested` row, the home PVC, the pod, then `starting`
-    /// with the pod name and UID recorded. The slot cap and the one-live-box rule are checked
-    /// first. A failure after the row exists moves it to `failed_start`, deletes the pod when
+    /// with the pod name and UID recorded. The one-live-box rule is checked first, then the slot
+    /// cap, so an owner with a box on a full node learns of the box. The unique index
+    /// `managed_box_one_live_per_owner` stays the guard under a race. A failure after the row exists moves it to `failed_start`, deletes the pod when
     /// one may exist and returns the cause, so no row stays `requested` or `creating`.
     ///
     /// # Errors
@@ -263,6 +264,9 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     async fn create_locked(&self, owner: OwnerId) -> Result<ManagedBox, BoxManagerError> {
+        if self.store.live_for_owner(owner.get()).await?.is_some() {
+            return Err(BoxManagerError::OwnerHasLiveBox);
+        }
         let rows = usize::try_from(self.store.count_live().await?).unwrap_or(usize::MAX);
         let listed = self.platform.list_pods().await?;
         let pods = listed.iter().filter(|pod| !pod.phase.is_over()).count();
