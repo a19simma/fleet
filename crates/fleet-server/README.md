@@ -55,6 +55,8 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | `FLEET_MAX_CI_RETRIES` | Automatic CI retry cap, 0 to 5. |
 | `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN` | Listen addresses. |
 | `FLEET_EVENTS_RETENTION_DAYS`, `FLEET_SUMMARIES_RETENTION_DAYS`, `FLEET_RETENTION_INTERVAL_SECS` | Retention sweep. |
+| `FLEET_BOXES_IMAGE` | digest-pinned box image (`repo@sha256:<64 hex>`). Setting it turns Managed Boxes on (ADR-0088): the server reconciles box pods every 5 s and serves the `FleetManagedBoxes` admin RPCs. Needs `FLEET_ENROL_LISTEN` and a Kubernetes client (in-cluster or kubeconfig); startup stops otherwise. Unset leaves boxes off and the RPCs answer `FAILED_PRECONDITION`. |
+| `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS`, `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | Optional overrides of the box namespace (`fleet-boxes`), the home PVC class (`fleet-box-home`) and the scratch volume class (`fleet-box-scratch`). DNS-1123 names. Setting one without `FLEET_BOXES_IMAGE` stops startup. |
 
 `fleet-server admin` creates users, resets passkeys and grants or revokes admin by direct database access, and writes an `admin_audit` row for each action.
 

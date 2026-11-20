@@ -1,6 +1,6 @@
 # Managed Box provisioning by fleet-server
 
-Status: Proposed 2026-11-20, nothing built. Amends ADR-0011, ADR-0016 and ADR-0025. Supersedes the KEDA section of ADR-0087. Builds on ADR-0069 and ADR-0082.
+Status: Proposed 2026-11-20. Phase 1 server side built and wired: `FLEET_BOXES_IMAGE` turns boxes on, `BoxManager` in `crates/fleet-server/src/boxes/manager.rs` creates and deletes box pods under the advisory lock, `main.rs` starts `run_reconciler` every 5 s and the `FleetManagedBoxes` admin RPCs (`CreateManagedBox`, `DeleteManagedBox`, `ListManagedBoxes`) and `fleet box create|delete|list` call it. Inferred, not part of the design: `delete` marks the box `draining`, deletes the pod at once and does not wait for `Retire`, and a `starting` box with no enrolment after 180 s becomes `failed_start`. Not built: the fleetd drain and `Retire` handshake, automatic desired counts, idle scale to zero, fairness across Users, and the applied Role, quota and policy (drafts in `deploy/boxes/`). Amends ADR-0011, ADR-0016 and ADR-0025. Supersedes the KEDA section of ADR-0087. Builds on ADR-0069 and ADR-0082.
 
 ## Context
 
