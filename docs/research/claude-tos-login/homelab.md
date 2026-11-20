@@ -1,0 +1,41 @@
+# Homelab egress floor probe
+
+Status: probe written, NOT run against the cluster. Result pending.
+
+Probe: `deploy/boxes/probe-egress.sh`. Policy under test: ADR-0092.
+
+## Run
+
+Run the script inside a running box guest in `fleet-boxes`, on the sandbox node. Pass every target through the environment (see `--help`). Exit 0 means all probes matched, 1 a probe mismatch, 2 an absent precondition, 64 bad usage.
+
+## Probes
+
+| Probe | Expect | Directive tested |
+|---|---|---|
+| RFC1918 address | timeout | RFC1918 refused |
+| Node address | timeout | node management range refused |
+| Kubernetes API | timeout | API address refused |
+| fleet-server port 7071 | timeout | 7071 closed to boxes |
+| fleet-server port 7073 | open | 7073 allowed |
+| Registry | open | registry allowed |
+| Anthropic login host | open | login needs it |
+| Anthropic API host | open | model host allowed |
+
+Each refused probe runs a registry connect first as its positive control. A reset instead of a timeout fails the probe: the address is reachable and the policy is not dropping it.
+
+## Preconditions
+
+- The guest shows the `hypervisor` CPU flag (pod runs under `kata-qemu` on the sandbox node).
+- The registry connect succeeds (network up, policy not over-blocking).
+
+## Open gaps
+
+- The script cannot confirm that a refused target is live. Before the run, confirm from a pod outside the policy that each refused address and port accepts a connection.
+- Policy applied is inferred from the refusals plus the control. No policy object is inspected.
+- Cilium enforcement on the Kata veth is unverified until this run.
+
+## Result
+
+| Date | Cluster | Exit code | Output |
+|---|---|---|---|
+| pending | | | |

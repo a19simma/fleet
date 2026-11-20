@@ -1,6 +1,6 @@
 # Box network floor
 
-Status: Proposed 2026-11-20, nothing built. Amends ADR-0049 and ADR-0082. Builds on ADR-0088.
+Status: Proposed 2026-11-20, nothing built. Egress probe script written (`deploy/boxes/probe-egress.sh`), not yet run; record in `docs/research/claude-tos-login/homelab.md`. Amends ADR-0049 and ADR-0082. Builds on ADR-0088.
 
 ## Context
 
