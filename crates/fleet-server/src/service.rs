@@ -97,11 +97,19 @@ mod identity;
 mod logins;
 mod managed_boxes;
 mod my_box;
+mod shell;
 mod web_api;
 
 pub use logins::{
     LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_EXPIRY_INVALID, LOGIN_NAME_INVALID,
     LOGIN_NAME_TAKEN, LOGIN_STATE_INVALID, LOGIN_STORE_FAILED, LOGINS_NEED_USER_TOKEN,
+};
+
+pub use shell::{
+    MAX_CLIENT_KIND_BYTES, MAX_JOB_ID_BYTES, MAX_TERMINAL_DIM, SHELL_BOX_NOT_READY,
+    SHELL_BOX_TOKEN_REQUIRED, SHELL_BUSY, SHELL_FIRST_FRAME_LATE, SHELL_MESSAGE_MAX,
+    SHELL_NEEDS_USER_TOKEN, SHELL_NO_BOX, SHELL_NO_JOB, SHELL_NOT_PERMITTED, SHELL_OFF,
+    SHELL_OPEN_INVALID, SHELL_READY_INVALID, SHELL_STORE_FAILED, ShellLimits,
 };
 
 pub use my_box::{
@@ -342,6 +350,7 @@ pub struct FleetService {
     hosts: Option<HostService>,
     box_admin: Option<managed_boxes::BoxAdmin>,
     my_box: Option<my_box::MyBox>,
+    shell: Option<shell::ShellRelay>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -377,6 +386,7 @@ impl FleetService {
             hosts: None,
             box_admin: None,
             my_box: None,
+            shell: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
@@ -2262,6 +2272,7 @@ pub fn router_with_boxes(
         environments,
         UpdateRelay::default(),
         boxes,
+        None,
     ))
 }
 
@@ -2290,6 +2301,7 @@ pub fn internal_router(
             credentials,
             environments,
             update,
+            None,
             None,
         ))
 }
@@ -2445,7 +2457,7 @@ pub async fn serve_with_environments(
         store,
         auth,
         web,
-        (credentials, environments, None),
+        (credentials, environments, None, None),
         update,
         incoming,
         shutdown,
@@ -2454,7 +2466,7 @@ pub async fn serve_with_environments(
 }
 
 /// Same as [`serve_with_environments`] with the Managed Box admin RPCs backed by the third
-/// member of `services`.
+/// member of `services` and the Box shell on with the limits in the fourth.
 ///
 /// # Errors
 ///
@@ -2467,14 +2479,15 @@ pub async fn serve_with_boxes(
         Option<CredentialService>,
         Option<EnvironmentService>,
         Option<Arc<dyn BoxControl>>,
+        Option<ShellLimits>,
     ),
     update: UpdateRelay,
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let (credentials, environments, boxes) = services;
+    let (credentials, environments, boxes, shell) = services;
     serve_routes(
-        routes(store, auth, credentials, environments, update, boxes),
+        routes(store, auth, credentials, environments, update, boxes, shell),
         auth,
         web,
         incoming,
@@ -2498,7 +2511,7 @@ pub async fn serve_with_web_timeout(
     header_read_timeout: Duration,
 ) -> std::io::Result<()> {
     serve_routes(
-        routes(store, auth, None, None, UpdateRelay::default(), None),
+        routes(store, auth, None, None, UpdateRelay::default(), None, None),
         auth,
         web,
         incoming,
@@ -2533,6 +2546,7 @@ fn routes(
     environments: Option<EnvironmentService>,
     update: UpdateRelay,
     boxes: Option<Arc<dyn BoxControl>>,
+    shell: Option<ShellLimits>,
 ) -> Routes {
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
@@ -2547,6 +2561,7 @@ fn routes(
         .with_credentials(credentials)
         .with_environments(environments)
         .with_box_control(boxes)
+        .with_box_shell(shell)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2578,6 +2593,9 @@ fn routes(
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
     let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
+    let box_shell =
+        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
+            .max_decoding_message_size(SHELL_MESSAGE_MAX);
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
@@ -2606,6 +2624,7 @@ fn routes(
         .add_service(managed_boxes)
         .add_service(my_box)
         .add_service(logins)
+        .add_service(box_shell)
         .add_service(account)
         .add_service(identity)
 }

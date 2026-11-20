@@ -25,6 +25,10 @@ pub const BOXES_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_STORAGE_CLASS";
 /// `fleet-box-scratch`).
 pub const BOXES_SCRATCH_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_SCRATCH_STORAGE_CLASS";
 
+/// Variable that turns the Box shell on (`on`) or off (`off`, the default). The shell needs
+/// Managed Boxes.
+pub const BOX_SHELL_VAR: &str = "FLEET_BOX_SHELL";
+
 const NEEDS_IMAGE: &str = "requires FLEET_BOXES_IMAGE";
 
 fn present(lookup: &impl Fn(&str) -> Option<String>, var: &str) -> Option<String> {
@@ -93,6 +97,30 @@ pub(super) fn resolve(
         .map_err(|err| invalid(var_of(err), err))
 }
 
+/// Reads `FLEET_BOX_SHELL`: unset, empty or `off` is off, `on` is on.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] naming the variable for any other value, and for `on` while
+/// Managed Boxes are off.
+pub(super) fn resolve_shell(
+    lookup: &impl Fn(&str) -> Option<String>,
+    boxes_on: bool,
+) -> Result<bool, ConfigError> {
+    match present(lookup, BOX_SHELL_VAR).as_deref() {
+        None | Some("off") => Ok(false),
+        Some("on") if boxes_on => Ok(true),
+        Some("on") => Err(ConfigError::Invalid {
+            var: BOX_SHELL_VAR,
+            reason: NEEDS_IMAGE.to_owned(),
+        }),
+        Some(_) => Err(ConfigError::Invalid {
+            var: BOX_SHELL_VAR,
+            reason: "must be off or on".to_owned(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -117,6 +145,18 @@ mod tests {
         match result {
             Err(ConfigError::Invalid { var, reason }) => (var, reason),
             other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_shell_is_off_by_default_and_needs_boxes_to_turn_on() {
+        let lookup = |value: &'static str| move |_: &str| Some(value.to_owned());
+        assert!(!resolve_shell(&|_: &str| None, true).unwrap());
+        assert!(!resolve_shell(&lookup("off"), false).unwrap());
+        assert!(resolve_shell(&lookup("on"), true).unwrap());
+        for (value, boxes_on) in [("on", false), ("ON", true), ("true", true), ("1", true)] {
+            let (var, _) = var_and_reason(resolve_shell(&lookup(value), boxes_on).map(|_| None));
+            assert_eq!(var, BOX_SHELL_VAR);
         }
     }
 

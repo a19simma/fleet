@@ -40,7 +40,8 @@ use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
-    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_boxes,
+    EnrolHandler, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
+    serve_with_boxes,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -454,7 +455,12 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             &store,
             &auth,
             web,
-            (credential_service, environment_service, box_control),
+            (
+                credential_service,
+                environment_service,
+                box_control,
+                config.box_shell.then(ShellLimits::default),
+            ),
             update,
             grpc,
             stopped(stop_rx.clone()),

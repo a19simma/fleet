@@ -59,6 +59,7 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN` | Listen addresses. |
 | `FLEET_EVENTS_RETENTION_DAYS`, `FLEET_SUMMARIES_RETENTION_DAYS`, `FLEET_RETENTION_INTERVAL_SECS` | Retention sweep. |
 | `FLEET_BOXES_IMAGE` | digest-pinned box image (`repo@sha256:<64 hex>`). Setting it turns Managed Boxes on (ADR-0088): the server reconciles box pods every 5 s and serves the `FleetManagedBoxes` admin RPCs and the self-service `FleetMyBox` RPCs. Needs `FLEET_ENROL_LISTEN` and a Kubernetes client (in-cluster or kubeconfig); startup stops otherwise. Unset leaves boxes off and the RPCs answer `FAILED_PRECONDITION`. |
+| `FLEET_BOX_SHELL` | `on` or `off` (default). `on` serves the `FleetBoxShell` relay (ADR-0090): the server pairs a client `OpenShell` stream with the `ServeShell` stream fleetd opened outbound and never dials a box. Needs `FLEET_BOXES_IMAGE`; any other value stops startup. Off answers `FAILED_PRECONDITION`. |
 | `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS`, `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | Optional overrides of the box namespace (`fleet-boxes`), the home PVC class (`fleet-box-home`) and the scratch volume class (`fleet-box-scratch`). DNS-1123 names. Setting one without `FLEET_BOXES_IMAGE` stops startup. |
 
 `fleet-server admin` creates users, resets passkeys and grants or revokes admin by direct database access, and writes an `admin_audit` row for each action.

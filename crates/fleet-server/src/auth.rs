@@ -120,6 +120,14 @@ const LOGINS: &str = "/fleet.v1.FleetLogins/";
 
 const REPORT_LOGIN: &str = "/fleet.v1.FleetLogins/ReportLogin";
 
+const BOX_SHELL: &str = "/fleet.v1.FleetBoxShell/";
+
+const SERVE_SHELL: &str = "/fleet.v1.FleetBoxShell/ServeShell";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to open a shell or
+/// list shell targets.
+pub const SHELL_NEEDS_USER_TOKEN: &str = "a per-user API token is required to use a box shell";
+
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to list logins.
 pub const LOGINS_NEED_USER_TOKEN: &str = "a per-user API token is required to list your logins";
 
@@ -203,7 +211,11 @@ impl Requirement {
 }
 
 fn requirement(path: &str) -> Requirement {
-    if path.starts_with(INGEST) || path.starts_with(WORKER) || path == REPORT_LOGIN {
+    if path.starts_with(INGEST)
+        || path.starts_with(WORKER)
+        || path == REPORT_LOGIN
+        || path == SERVE_SHELL
+    {
         Requirement::Box
     } else if ADMIN_RPCS.contains(&path)
         || HOST_ADMIN_RPCS.contains(&path)
@@ -227,6 +239,8 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
     } else if path.starts_with(LOGINS) {
         Requirement::Person(LOGINS_NEED_USER_TOKEN)
+    } else if path.starts_with(BOX_SHELL) {
+        Requirement::Person(SHELL_NEEDS_USER_TOKEN)
     } else if path.starts_with(MY_BOX) {
         Requirement::Person(MY_BOX_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {

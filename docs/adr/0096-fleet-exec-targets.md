@@ -1,6 +1,6 @@
 # `fleet exec` targets
 
-Status: Proposed 2026-11-20. Built so far: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode). The relay, the CLI and the picker are not built. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
+Status: Proposed 2026-11-20. Built so far: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode). The server relay and `ListShellTargets` (`crates/fleet-server/src/service/shell.rs`, behind `FLEET_BOX_SHELL`, built not wired) are built. The CLI and the picker are not built. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
 
 ## Context
 
