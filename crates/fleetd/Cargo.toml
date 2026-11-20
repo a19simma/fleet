@@ -23,13 +23,14 @@ hyper = { version = "1.12.0", default-features = false, features = ["client", "h
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 prost.workspace = true
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-rustix.workspace = true
+rustix = { workspace = true, features = ["pty", "termios"] }
 sd-notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["migrate", "macros"] }
 tokio = { workspace = true, features = ["fs", "process"] }
+tokio-stream = { version = "0.1.19", features = ["net"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
 toml.workspace = true
 tonic.workspace = true

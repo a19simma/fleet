@@ -58,6 +58,7 @@ pub mod publish;
 pub mod revoke;
 pub mod runner;
 mod runtime;
+pub mod shell;
 pub mod shell_timing;
 mod store;
 pub mod stuck;

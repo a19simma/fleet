@@ -29,6 +29,7 @@ use crate::jobs::{self, JobPoller};
 use crate::login::{self, LoginReporter};
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
+use crate::shell::{BoxSites, ShellService, SystemdShellLauncher};
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
@@ -39,6 +40,8 @@ use crate::update::{DEFAULT_BIN_ROOT, RestartSignal, UpdateWiring, start_product
 const DEFAULT_WATCHDOG_PERIOD: Duration = Duration::from_secs(20);
 const MIN_WATCHDOG_PERIOD: Duration = Duration::from_millis(1);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const SHELL_STOP_GRACE: Duration = Duration::from_secs(3);
+const SYSTEMD_RUN_BIN: &str = "/usr/bin/systemd-run";
 const JOBS_GRACE: Duration = Duration::from_secs(15);
 const MAX_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -435,6 +438,13 @@ pub async fn run_with_env(
         &config.claude_bin,
         &renew_signal,
     );
+    let shell_task = start_shell_service(
+        managed.is_some(),
+        token.as_ref(),
+        env,
+        &config.jobs_dir,
+        &renew_signal,
+    );
     let expiry = Expiry::default();
     let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
     let outcome = run_with_hub(
@@ -454,6 +464,13 @@ pub async fn run_with_env(
     let _ = renew_stop.send(true);
     if let Some(task) = renewal.as_mut()
         && tokio::time::timeout(SHUTDOWN_GRACE, &mut *task)
+            .await
+            .is_err()
+    {
+        task.abort();
+    }
+    if let Some(mut task) = shell_task
+        && tokio::time::timeout(SHELL_STOP_GRACE, &mut task)
             .await
             .is_err()
     {
@@ -504,6 +521,31 @@ fn spawn_renewal(
             seen.notify_one();
         }
     })
+}
+
+fn start_shell_service(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    jobs_dir: &Path,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let token = token.filter(|_| managed)?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    let channel = match crate::transport::endpoint(&url, None) {
+        Ok(endpoint) => endpoint.connect_lazy(),
+        Err(err) => {
+            tracing::warn!(%err, "box shell disabled");
+            return None;
+        }
+    };
+    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemd::DEFAULT_SYSTEMCTL);
+    let service = ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir)));
+    Some(tokio::spawn(service.run(
+        channel,
+        token.clone(),
+        stop.clone(),
+    )))
 }
 
 fn start_login_reporter(
