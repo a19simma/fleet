@@ -18,7 +18,8 @@ use tonic::Status;
 use tonic::codegen::http::Request;
 
 use super::{
-    ADMIN_REQUIRED, BearerAuth, Caller, Requirement, Resolved, admin_allowed, requirement,
+    ADMIN_REQUIRED, BearerAuth, Caller, Credential, Requirement, Resolved, admin_allowed,
+    requirement,
 };
 use crate::config::Secret;
 use crate::cred::users::SessionOwner;
@@ -55,7 +56,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 ///
 /// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 44] = [
+pub const READ_RPCS: [&str; 45] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -80,6 +81,7 @@ pub const READ_RPCS: [&str; 44] = [
     "/fleet.v1.FleetHosts/ListHosts",
     "/fleet.v1.FleetHosts/ListHostRequests",
     "/fleet.v1.FleetSession/GetSession",
+    "/fleet.v1.FleetIdentity/WhoAmI",
     "/fleet.v1.FleetBoxes/ListBoxesPage",
     "/fleet.v1.FleetAccount/ListApiTokens",
     "/fleet.v1.FleetAccount/ListPasskeys",
@@ -336,6 +338,7 @@ impl BearerAuth {
             resolved: Resolved {
                 caller: Some(caller),
                 box_caller: None,
+                credential: Some(Credential::Session),
             },
             session: Some(BrowserSession {
                 caller,

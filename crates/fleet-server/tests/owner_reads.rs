@@ -547,6 +547,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetJobs", "ListJobsPage:scoped"),
     ("FleetSession", "GetSession:session-only"),
     ("FleetSession", "EndSession:session-only"),
+    ("FleetIdentity", "WhoAmI:scoped"),
     ("FleetBoxes", "ListBoxesPage:scoped"),
     ("FleetAccount", "ListApiTokens:scoped"),
     ("FleetAccount", "CreateApiToken:scoped"),

@@ -1,0 +1,134 @@
+//! `fleet auth status`: which fleet user the configured token belongs to.
+//!
+//! Prints the server URL, the user, the capabilities, the credential kind and the server
+//! version as `key<TAB>value` lines, or one JSON object with `--json`. Every failure is a fixed
+//! [`CliError::Refused`] text: no server message, no transport detail and no token reaches the
+//! terminal.
+
+use std::io::Write;
+
+use clap::Subcommand;
+use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
+use fleet_proto::v1::{AuthKind, WhoAmIReply, WhoAmIRequest};
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+use super::{Bearer, CliError, Scrub};
+
+/// A `FleetIdentity` client carrying the bearer token.
+pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<Channel, Bearer>>;
+
+/// The text for a missing, invalid or revoked token.
+pub const NOT_SIGNED_IN: &str = "the server refused the token: it is invalid or revoked";
+
+/// The text for a token the identity service does not accept.
+pub const NOT_ACCEPTED: &str = "the server does not accept this kind of token here";
+
+/// The text for a server that cannot be reached or that failed.
+pub const UNREACHABLE: &str = "the server could not be reached or failed";
+
+/// A `fleet auth` action.
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    /// Show the user, capabilities and credential kind of the configured token.
+    Status {
+        /// Print one JSON object instead of the key and value lines.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Maps a failed call to its fixed text.
+pub(crate) fn refusal(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::Unauthenticated => NOT_SIGNED_IN,
+        Code::PermissionDenied => NOT_ACCEPTED,
+        _ => UNREACHABLE,
+    })
+}
+
+const fn kind_name(kind: AuthKind) -> &'static str {
+    match kind {
+        AuthKind::SharedClientToken => "shared-client-token",
+        AuthKind::ApiToken => "api-token",
+        AuthKind::Session => "session",
+        AuthKind::Unspecified => "unknown",
+    }
+}
+
+/// Calls `WhoAmI` and prints the reply.
+///
+/// # Errors
+/// [`CliError::Refused`] with a fixed text for any failed call; [`CliError::Io`] when writing
+/// fails.
+pub(crate) async fn status(
+    client: &mut IdentityClient,
+    server: &str,
+    scrub: &Scrub,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = client
+        .who_am_i(WhoAmIRequest {})
+        .await
+        .map_err(|status| refusal(&status))?
+        .into_inner();
+    render(&reply, server, scrub, json, out)
+}
+
+fn render(
+    reply: &WhoAmIReply,
+    server: &str,
+    scrub: &Scrub,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let kind = kind_name(reply.auth_kind());
+    let capabilities: Vec<String> = reply
+        .capabilities
+        .iter()
+        .map(|name| scrub.ident(name))
+        .collect();
+    let username = scrub.ident(&reply.username);
+    let version = scrub.ident(&reply.server_version);
+    let server = scrub.ident(server);
+    let token = (reply.auth_kind() == AuthKind::ApiToken).then(|| {
+        (
+            reply.token_id,
+            scrub.ident(&reply.token_label),
+            scrub.ident(&reply.token_created_at),
+        )
+    });
+    if json {
+        let value = serde_json::json!({
+            "server": server,
+            "user_id": reply.user_id,
+            "username": username,
+            "admin": reply.is_admin,
+            "capabilities": capabilities,
+            "credential": kind,
+            "token": token.as_ref().map(|(id, label, created)| serde_json::json!({
+                "id": id,
+                "label": label,
+                "created_at": created,
+            })),
+            "server_version": version,
+        });
+        writeln!(out, "{value}")?;
+        return Ok(());
+    }
+    writeln!(out, "server\t{server}")?;
+    writeln!(out, "user_id\t{}", reply.user_id)?;
+    writeln!(out, "username\t{username}")?;
+    writeln!(out, "admin\t{}", if reply.is_admin { "yes" } else { "no" })?;
+    writeln!(out, "capabilities\t{}", capabilities.join(","))?;
+    writeln!(out, "credential\t{kind}")?;
+    if let Some((id, label, created)) = token {
+        writeln!(out, "token_id\t{id}")?;
+        writeln!(out, "token_label\t{label}")?;
+        writeln!(out, "token_created\t{created}")?;
+    }
+    writeln!(out, "server_version\t{version}")?;
+    Ok(())
+}

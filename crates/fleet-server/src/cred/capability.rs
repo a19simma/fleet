@@ -41,6 +41,8 @@ const GRANT_ROW: &str = "SELECT user_id, capability, granted_by, \
 const LIST_ROWS: &str = "SELECT user_id, capability, granted_by, \
                          (extract(epoch FROM granted_at) * 1000)::bigint \
                          FROM user_capabilities WHERE user_id = $1 ORDER BY capability";
+const HELD_NAMES: &str =
+    "SELECT capability FROM user_capabilities WHERE user_id = $1 ORDER BY capability";
 const LOCK_GRANT: &str =
     "SELECT user_id FROM user_capabilities WHERE user_id = $1 AND capability = $2 FOR UPDATE";
 const INSERT_GRANT: &str = "INSERT INTO user_capabilities (user_id, capability, granted_by) \
@@ -316,6 +318,18 @@ impl Capabilities {
             .rows_affected();
         tx.commit().await?;
         Ok(deleted == 1)
+    }
+
+    /// The names of the capabilities `user` holds, sorted. No actor check: the caller reads its
+    /// own grants.
+    ///
+    /// # Errors
+    /// [`CapabilityError::Db`].
+    pub async fn held_by(&self, user: i64) -> Result<Vec<String>, CapabilityError> {
+        Ok(sqlx::query_scalar(HELD_NAMES)
+            .bind(user)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     /// Whether `user` holds `capability`. An unknown user or capability is `false`.

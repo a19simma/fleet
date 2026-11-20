@@ -50,8 +50,9 @@ const BOOTSTRAP_ID: &str = "SELECT bootstrap_user_id()";
 const INSERT_TOKEN: &str = "\
 INSERT INTO api_tokens (user_id, hash, label) VALUES ($1, sha256($2::bytea), $3) RETURNING id";
 const FIND_TOKEN: &str = "\
-SELECT t.user_id, u.is_admin FROM api_tokens t JOIN users u ON u.id = t.user_id \
+SELECT t.user_id, u.is_admin, t.id FROM api_tokens t JOIN users u ON u.id = t.user_id \
 WHERE t.hash = sha256($1::bytea) AND t.revoked_at IS NULL";
+const USERNAME: &str = "SELECT username FROM users WHERE id = $1";
 const FIND_USER_CODE: &str = "\
 SELECT user_id FROM setup_codes \
 WHERE hash = sha256($1::bytea) AND used_at IS NULL AND expires_at > now()";
@@ -105,6 +106,8 @@ pub struct TokenOwner {
     pub user_id: i64,
     /// The `users.is_admin` flag at the time of the lookup.
     pub is_admin: bool,
+    /// The `api_tokens` row id of the token that matched.
+    pub token_id: i64,
 }
 
 /// Why a user operation failed. Messages are fixed text.
@@ -976,11 +979,27 @@ impl Users {
     ///
     /// Returns [`UserError::Db`] for a database failure.
     pub async fn resolve_token(&self, token: &[u8]) -> Result<Option<TokenOwner>, UserError> {
-        let row: Option<(i64, bool)> = sqlx::query_as(FIND_TOKEN)
+        let row: Option<(i64, bool, i64)> = sqlx::query_as(FIND_TOKEN)
             .bind(token)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(|(user_id, is_admin)| TokenOwner { user_id, is_admin }))
+        Ok(row.map(|(user_id, is_admin, token_id)| TokenOwner {
+            user_id,
+            is_admin,
+            token_id,
+        }))
+    }
+
+    /// The username of `user_id`, or `None` for an unknown user.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UserError::Db`] for a database failure.
+    pub async fn username(&self, user_id: i64) -> Result<Option<String>, UserError> {
+        Ok(sqlx::query_scalar(USERNAME)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 }
 

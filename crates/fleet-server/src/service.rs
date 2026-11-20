@@ -92,6 +92,7 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
+mod identity;
 mod web_api;
 use crate::config::Config;
 use crate::cred::capability::{self, Capabilities};
@@ -2479,6 +2480,8 @@ fn routes(
     let session = fleet_proto::v1::fleet_session_server::FleetSessionServer::new(service.clone());
     let boxes = fleet_proto::v1::fleet_boxes_server::FleetBoxesServer::new(service.clone());
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
+    let identity =
+        fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
     let profiles =
         FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
     Routes::new(ingest)
@@ -2502,6 +2505,7 @@ fn routes(
         .add_service(session)
         .add_service(boxes)
         .add_service(account)
+        .add_service(identity)
 }
 
 #[cfg(test)]

@@ -32,6 +32,12 @@ These sent earlier work back for a retry. Check each before you commit.
 6. **Drift in comments and docs.** When behaviour changes, rewrite the rustdoc that described the old behaviour, ADR status lines, and `docs/adr/README.md` rows in the same commit. On any claim or status change, grep `docs/`, `docs/plan.md`, READMEs and crate docs for the feature name and the old wording and fix every hit in one pass: scattered status lines cost A11 and A18 up to five gate rounds. An ADR says a feature is built only when a runtime path calls it; library-only code stays "built, not wired".
 7. **Lints.** CI clippy is newer than most local toolchains: no `unwrap` or `expect` in tests without `#[expect(lint, reason = "...")]`, keep the first doc paragraph short, and every new test file starts with a `//!` crate doc (`missing_docs` is `warn` in the workspace lints, so `-D warnings` fails without it), and avoid `pub` items in private modules (`unreachable_pub` and `redundant_pub_crate` conflict: use `#[expect]`). A fake in a private trait's test impl that never awaits trips `unused_async_trait_impl`: return `std::future::ready(..)` from a plain `fn`. CI clippy (1.99) also flags `assert!(x.is_empty())` (`assert_is_empty`): write `assert_eq!(x.len(), 0)`; and a by-value arg of an all-`Copy` struct (`needless_pass_by_value`): derive `Copy`.
 
+## Fleet identities
+
+- Development work runs as the fleet user `simon` with `FLEET_CLIENT_TOKEN`. Testing runs as the `claude` service user with `FLEET_AGENT_TOKEN`.
+- Read both only through `mise exec -- fnox exec -- ...` or a mise task, never print them.
+- Run `fleet auth status` (or `mise run fleet:whoami` for both) to check which identity is active.
+
 ## Style
 
 - Tracked files must not contain private hostnames, tailnet addresses and domains, home-directory paths, or box names with a digit suffix. CI greps for them and fails. Run the private-pattern grep over the diff before committing, and write "the dev box" in docs, never a box name (PF-5 failed verify on a box name in an ADR note).

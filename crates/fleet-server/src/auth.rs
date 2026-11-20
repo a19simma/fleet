@@ -62,12 +62,13 @@ const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
 const SESSION: &str = "/fleet.v1.FleetSession/";
 const ACCOUNT: &str = "/fleet.v1.FleetAccount/";
+const IDENTITY: &str = "/fleet.v1.FleetIdentity/";
 const LAYERS: &str = fleet_proto::LAYERS_PATH;
 
 /// The Job pins read, which needs a signed-in user: the shared client token names no owner.
 pub const JOB_PINS: &str = "/fleet.v1.FleetJobs/GetJobPins";
 
-const CLIENT_SERVICES: [&str; 17] = [
+const CLIENT_SERVICES: [&str; 18] = [
     "/fleet.v1.FleetQuery/",
     "/fleet.v1.FleetJobs/",
     "/fleet.v1.FleetJudge/",
@@ -84,6 +85,7 @@ const CLIENT_SERVICES: [&str; 17] = [
     BOX_TOKENS,
     "/fleet.v1.FleetBoxes/",
     ACCOUNT,
+    IDENTITY,
     LAYERS,
 ];
 
@@ -252,6 +254,21 @@ impl Caller {
     }
 }
 
+/// The credential that authenticated a client-scope request, set by [`BearerAuth`] beside the
+/// [`Caller`]. A per-Box token never yields one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// The shared `FLEET_CLIENT_TOKEN`, which acts as the `bootstrap` user.
+    SharedClientToken,
+    /// A per-user API token, by its `api_tokens` row id.
+    ApiToken {
+        /// The `api_tokens` row id.
+        token_id: i64,
+    },
+    /// A browser session.
+    Session,
+}
+
 /// The fixed `PERMISSION_DENIED` reason when a per-Box token names a different Box.
 pub const BOX_MISMATCH: &str = "token is not valid for this box";
 
@@ -290,6 +307,8 @@ pub struct Resolved {
     pub caller: Option<Caller>,
     /// The Box binding of a per-Box token.
     pub box_caller: Option<BoxCaller>,
+    /// The credential kind of a client-scope caller.
+    pub credential: Option<Credential>,
 }
 
 /// Which token a request carried.
@@ -421,12 +440,16 @@ impl BearerAuth {
         let needed = requirement(path);
         let unavailable = |_| Status::unavailable("user lookup unavailable");
         let mut box_caller = None;
+        let mut credential = None;
         let (scope, caller) = match self.scope_of(header) {
             Some(Scope::Box) => {
                 warn_shared_box_token();
                 (Scope::Box, None)
             }
-            Some(Scope::Client) => (Scope::Client, None),
+            Some(Scope::Client) => {
+                credential = Some(Credential::SharedClientToken);
+                (Scope::Client, None)
+            }
             None if header
                 .strip_prefix(b"Bearer ")
                 .is_some_and(|t| t.starts_with(BOX_TOKEN_PREFIX.as_bytes())) =>
@@ -457,8 +480,12 @@ impl BearerAuth {
                     }
                     _ => None,
                 };
-                let TokenOwner { user_id, is_admin } =
-                    found.ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
+                let TokenOwner {
+                    user_id,
+                    is_admin,
+                    token_id,
+                } = found.ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
+                credential = Some(Credential::ApiToken { token_id });
                 (Scope::Client, Some(Caller { user_id, is_admin }))
             }
         };
@@ -481,12 +508,17 @@ impl BearerAuth {
                             is_admin: false,
                         }),
                         box_caller: None,
+                        credential,
                     });
                 }
             }
             (needed, _) => return Err(needed.scope_refusal()),
         }
-        Ok(Resolved { caller, box_caller })
+        Ok(Resolved {
+            caller,
+            box_caller,
+            credential,
+        })
     }
 }
 
@@ -540,7 +572,12 @@ where
             let outcome = auth.resolve_request(request.uri().path(), &presented).await;
             match outcome {
                 Ok(Authorized {
-                    resolved: Resolved { caller, box_caller },
+                    resolved:
+                        Resolved {
+                            caller,
+                            box_caller,
+                            credential,
+                        },
                     session,
                 }) => {
                     if let Some(caller) = caller {
@@ -548,6 +585,9 @@ where
                     }
                     if let Some(box_caller) = box_caller {
                         request.extensions_mut().insert(box_caller);
+                    }
+                    if let Some(credential) = credential {
+                        request.extensions_mut().insert(credential);
                     }
                     if let Some(session) = session {
                         request.extensions_mut().insert(session);

@@ -107,6 +107,7 @@ On the internal listener `BearerAuth` resolves the session through `web_sessions
 | `DecideEdit`, `GetJobPins`, `FleetEnvironments`, `FleetBoxTokens`, `FleetLayers` (`SetPlatformLayer` excepted) | no | yes | yes | no |
 | `FleetBoxes` (`ListBoxesPage`) | yes, as the Bootstrap user | yes | yes | no |
 | `FleetAccount.ListApiTokens`, `ListPasskeys` | no | yes | yes | no |
+| `FleetIdentity.WhoAmI` | yes, as the Bootstrap user | yes | yes | no |
 | `FleetSession`, `FleetAccount.CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken`, `DeletePasskey` | no | no | yes | no |
 | Admin services, `FleetLayers.SetPlatformLayer` | no | admin user | admin user | no |
 | `FleetIngest`, `FleetWorker` | no | no | no | yes |

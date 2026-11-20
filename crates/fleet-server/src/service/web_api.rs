@@ -51,7 +51,7 @@ fn utf8(secret: &[u8]) -> Result<String, Status> {
 }
 
 impl FleetService {
-    fn users(&self) -> Users {
+    pub(super) fn users(&self) -> Users {
         Users::new(self.store.pool().clone())
     }
 }

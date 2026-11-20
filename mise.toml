@@ -39,6 +39,12 @@ run = """
 fnox exec -- sh -c 'FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" exec target/debug/fleet "$@"' sh
 """
 
+[tasks."fleet:whoami"]
+description = "Run fleet auth status under FLEET_CLIENT_TOKEN (the simon identity) and then FLEET_AGENT_TOKEN (the claude service user)"
+run = """
+fnox exec -- sh -c 'target/debug/fleet auth status; echo ---; FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" target/debug/fleet auth status'
+"""
+
 [tasks."it:linux"]
 description = "Run the fleetd uid and directory suite in a Linux container (needs docker or colima)"
 run = "cargo nextest run -p fleetd --test linux_uid --run-ignored only"

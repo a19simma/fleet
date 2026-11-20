@@ -1,5 +1,6 @@
 //! The `fleet` command line client: job submission and inspection over gRPC.
 
+pub mod auth;
 pub mod batch;
 pub mod box_token;
 pub mod catalog;
@@ -42,6 +43,7 @@ use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
 use fleet_proto::v1::fleet_edit_client::FleetEditClient;
 use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
 use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
+use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
 use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
@@ -243,6 +245,12 @@ pub enum Command {
         /// The credential action.
         #[command(subcommand)]
         action: credential::CredentialAction,
+    },
+    /// Show which fleet user the configured token belongs to.
+    Auth {
+        /// The auth action.
+        #[command(subcommand)]
+        action: auth::AuthAction,
     },
     /// Add, list and remove git hosts. Removing and approving private hosts is for admins.
     Host {
@@ -784,6 +792,7 @@ struct Session {
     pools: pool::PoolsClient,
     hosts: host::HostsClient,
     box_tokens: box_token::BoxTokensClient,
+    identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
     retro: retro::RetroClient,
@@ -970,6 +979,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
         hosts: FleetHostsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         box_tokens: FleetBoxTokensClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        identity: FleetIdentityClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         repos: FleetReposClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
@@ -1194,6 +1205,23 @@ async fn run_env(
     let call = action.prepare(stdin, tty)?;
     let mut session = session(env, timeouts).await?;
     env::execute(call, &mut session.environments, &session.scrub, out).await
+}
+
+async fn run_auth(
+    action: auth::AuthAction,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let auth::AuthAction::Status { json } = action;
+    let mut session = match session(env, timeouts).await {
+        Err(CliError::Connect(_)) => return Err(CliError::Refused(auth::UNREACHABLE)),
+        other => other?,
+    };
+    let server = env
+        .as_ref()
+        .map_or("", |resolved| resolved.config.server.as_str());
+    auth::status(&mut session.identity, server, &session.scrub, json, out).await
 }
 
 async fn run_host(
@@ -1783,6 +1811,7 @@ async fn dispatch(
         Command::Admin { action } => run_admin(action, env, timeouts, out).await?,
         Command::Credential { action } => run_credential(action, env, timeouts, stdin, out).await?,
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
+        Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,

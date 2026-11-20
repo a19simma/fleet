@@ -103,6 +103,37 @@ message EndSessionRequest {}
 
 message EndSessionReply {}
 
+// The caller's own identity. Any authenticated client-scope credential may call it: a per-user
+// API token, the shared client token, or a browser session on the internal listener. A per-Box
+// token is out of scope. The reply holds facts about the caller only and never a token value.
+service FleetIdentity {
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIReply);
+}
+
+message WhoAmIRequest {}
+
+enum AuthKind {
+  AUTH_KIND_UNSPECIFIED = 0;
+  AUTH_KIND_SHARED_CLIENT_TOKEN = 1;
+  AUTH_KIND_API_TOKEN = 2;
+  AUTH_KIND_SESSION = 3;
+}
+
+// token_id, token_label and token_created_at are set for AUTH_KIND_API_TOKEN only. The server
+// stores no token expiry and no last-use time. capabilities is sorted. The shared client token
+// acts as the bootstrap user.
+message WhoAmIReply {
+  int64 user_id = 1;
+  string username = 2;
+  bool is_admin = 3;
+  repeated string capabilities = 4;
+  AuthKind auth_kind = 5;
+  int64 token_id = 6;
+  string token_label = 7;
+  string token_created_at = 8;
+  string server_version = 9;
+}
+
 // The Boxes page read model (ADR-0071): the caller's own Boxes, named by the caller's active Box
 // tokens. Another user's job ids never appear.
 service FleetBoxes {
