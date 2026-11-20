@@ -812,6 +812,53 @@ mod tests {
     }
 
     #[test]
+    fn label_keys_are_the_wire_strings() {
+        assert_eq!(LABEL_MANAGED_BOX, "fleet.dev/managed-box");
+        assert_eq!(LABEL_OWNER, "fleet.dev/owner");
+    }
+
+    #[test]
+    fn spec_errors_have_fixed_reasons_and_display_them() {
+        assert_eq!(SpecError::InvalidBoxName.reason(), "box name invalid");
+        assert_eq!(SpecError::InvalidOwner.reason(), "box owner invalid");
+        assert_eq!(SpecError::InvalidBoxName.to_string(), "box name invalid");
+        assert_eq!(SpecError::InvalidOwner.to_string(), "box owner invalid");
+    }
+
+    #[test]
+    fn box_name_displays_its_value() {
+        assert_eq!(box_spec().box_name().to_string(), "sbx-7");
+    }
+
+    #[test]
+    fn quantities_sit_under_their_own_keys() {
+        let r = some(container().resources);
+        for map in [some(r.requests), some(r.limits)] {
+            assert_eq!(map.len(), 2);
+            assert_eq!(map.get("cpu").map(|q| q.0.as_str()), Some("1"));
+            assert_eq!(map.get("memory").map(|q| q.0.as_str()), Some("2Gi"));
+        }
+    }
+
+    #[test]
+    fn enrol_projection_is_world_readable_for_the_box_user() {
+        let projected = some(volume(VOLUME_ENROL).projected);
+        assert_eq!(projected.default_mode, Some(0o444));
+    }
+
+    #[test]
+    fn mounts_are_listed_in_the_fixed_order() {
+        let names: Vec<String> = some(container().volume_mounts)
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(
+            names,
+            [VOLUME_RUN, VOLUME_TMP, VOLUME_ENROL, VOLUME_HOME].map(str::to_owned)
+        );
+    }
+
+    #[test]
     fn pod_serialises_with_the_kube_wire_names() {
         let value = serde_json::to_value(the_pod()).unwrap_or_default();
         assert_eq!(value["apiVersion"], "v1");
