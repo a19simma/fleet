@@ -1,6 +1,6 @@
 # Box enrolment exchange
 
-Status: Proposed 2026-11-20, nothing built. Amends ADR-0069 and ADR-0082. Builds on ADR-0088.
+Status: Proposed 2026-11-20. Server exchange built and wired: `FLEET_ENROL_LISTEN` starts a listener that serves only `EnrolService.EnrolBox`, `crates/fleet-server/src/auth/enrol_verifier.rs` verifies the projected token, `Users::enrol_box` in `crates/fleet-server/src/cred/users/enrol.rs` issues the token, and migration 0060 adds `managed_box`, `system_issued` and `box_enrol_audit`. Not built: the fleetd client call, pod creation that records the pod UID, the network policy and the `infra/` listener settings. Amends ADR-0069 and ADR-0082. Builds on ADR-0088.
 
 ## Context
 
