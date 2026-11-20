@@ -28,5 +28,5 @@ The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a she
 ## Consequences
 
 - A Job-target shell can run arbitrary commands as the Job uid and can read the login directory by group (ADR-0087). Only the Job's owner or an audited admin opens it.
-- Inferred, not part of the design: the shell ends when the Job's unit stops. The build decides and records it in ADR-0090.
+- The shell ends when the Job ends.
 - `ListShellTargets` shows Job repo and login to the owner, passed through `Scrub` on the CLI.
