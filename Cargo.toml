@@ -17,6 +17,8 @@ chacha20poly1305 = "0.10.1"
 fleet-core = { path = "crates/fleet-core" }
 fleet-forge = { path = "crates/fleet-forge" }
 fleet-proto = { path = "crates/fleet-proto" }
+k8s-openapi = { version = "0.29.0", default-features = false, features = ["v1_35"] }
+kube = { version = "5.1.0", default-features = false, features = ["client", "rustls-tls", "ring"] }
 prost = "0.14"
 protoc-bin-vendored = "3.3.0"
 rustix = { version = "1.1.5", features = ["process", "fs"] }
@@ -69,6 +71,7 @@ must_use_candidate = "allow"
 missing_const_for_fn = "allow"
 multiple_crate_versions = "allow"
 cargo_common_metadata = "allow"
+redundant_feature_names = "allow"
 
 [profile.dist]
 inherits = "release"
