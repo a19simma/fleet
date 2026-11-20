@@ -9,13 +9,13 @@ A Claude login lives in one User's Managed Box (ADR-0094). A Job that uses it mu
 ## Decision
 
 - **The Job names its login.** `SubmitJob` gains `claude_login`, a nullable `jobs.claude_login text`. A Job with it set is a **Login Job**.
-- **Chosen at submit or defaulted.** `fleet submit --login <name>` names it. Without the flag the CLI uses the User's only login, refuses when the User has several and none is chosen, and refuses when the User has none. `--no-login` submits with no login, for a stored credential. The CLI resolves the default only for a Claude Job, and submits with no login when the server cannot list logins for the token. The server validates the name once at submit: the login exists, is the submitter's and is `ready`. Unknown and `auth_failed` logins are refused with fixed texts.
+- **Chosen at submit or defaulted.** `fleet submit --login <name>` names it. Without the flag the CLI uses the User's only login and refuses only when the User has several and none is chosen. A User with no login, with no box, or whose token cannot list logins submits with no login, exactly as before logins existed, and needs no flag. `--no-login` is an explicit opt-out for a User who has logins and wants a stored credential. The CLI resolves the default only for a Claude Job. The server validates the name once at submit: the login exists, is the submitter's and is `ready`. Unknown and `auth_failed` logins are refused with fixed texts.
 - **Only the owner's Managed Box claims it.** The claim filter admits a Login Job only to a box whose token is bound to the Job's owner and whose name class is `sbx-<n>` (ADR-0089). A Static Box and another User's box skip it and the Job stays queued.
 - **The runner sets the directory and no token.** fleetd sets `CLAUDE_CONFIG_DIR=~/.claude-logins/<name>` for the Job's agent and sets no token variable. The Job uid has group read on the login directory (ADR-0087). fleetd sets the group and mode 0750 on the directory only. It opens no file inside (ADR-0094), so a `.credentials.json` of mode 0600 stays unreadable to a Job uid that differs from the owner.
 - **Many Jobs per login.** Concurrent Login Jobs on one login share the directory. There is no one-per-login gate and no lock. Limit state stays per login (ADR-0087).
 - **Concurrent refresh is a spike.** T12 runs two `claude -p` processes on one directory across 2.5 access-token lifetimes on the pinned version. It blocks no task. Revisit only if heavy use shows refresh clashes. The fallback is a per-login lock file in fleetd, recorded here when built.
 - **Status.** `fleet status` shows the box and the login of a Job.
-- Inferred, not part of the design: a Login Job skips the credential pool selection of ADR-0086, because it holds no token.
+- **No pool credential.** A Login Job draws no agent credential from the pool selection of ADR-0086. `GetJobCredentials` releases only the forge credential for it and writes no `job_credential_pick` row.
 
 ## Alternatives rejected
 

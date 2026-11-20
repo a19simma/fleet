@@ -112,7 +112,7 @@ const SELECT_FOR_USE: &str = "\
 SELECT kind, ciphertext, key_id FROM credentials WHERE id = $1 AND user_id = $2 AND tombstoned_at IS NULL FOR SHARE";
 
 const SELECT_LEASE: &str = "\
-SELECT user_id, agent, repo FROM jobs \
+SELECT user_id, agent, repo, claude_login FROM jobs \
 WHERE job_id = $1 AND attempt = $2 AND box = $3 AND state = 'RUNNING' \
 AND lease_expires_at > now() FOR SHARE";
 
@@ -2001,6 +2001,10 @@ impl CredentialStore {
         let user_id: i64 = lease.try_get("user_id")?;
         let agent: String = lease.try_get("agent")?;
         let repo: String = lease.try_get("repo")?;
+        let login_job = lease
+            .try_get::<Option<String>, _>("claude_login")?
+            .is_some_and(|login| !login.is_empty());
+        let agent = if login_job { String::new() } else { agent };
         let group = agent_kinds(&agent);
         let mut pools = group.to_vec();
         pools.sort_by_key(|kind| kind.wire_name());
@@ -2030,7 +2034,14 @@ impl CredentialStore {
         if forgejo {
             let target = target.ok_or(StoreError::NoHostCredential)?;
             return self
-                .release_forgejo(tx, (job_id, attempt, group), user_id, found, host, &target)
+                .release_forgejo(
+                    tx,
+                    (job_id, attempt, group, login_job),
+                    user_id,
+                    found,
+                    host,
+                    &target,
+                )
                 .await;
         }
         let forge = found
@@ -2042,18 +2053,20 @@ impl CredentialStore {
             return Err(StoreError::NoGithub);
         };
         found.retain(|(_, kind, _)| !kind.is_forge() || *kind == forge);
-        if found.iter().all(|(_, kind, _)| kind.is_forge()) {
+        if !login_job && found.iter().all(|(_, kind, _)| kind.is_forge()) {
             return Err(StoreError::NoAgentCredential);
         }
         let forge_expired = found
             .iter()
             .any(|(_, kind, expired)| kind.is_forge() && *expired);
         found.retain(|(_, kind, expired)| kind.is_forge() || !*expired);
-        if forge_expired || found.iter().all(|(_, kind, _)| kind.is_forge()) {
+        if forge_expired || (!login_job && found.iter().all(|(_, kind, _)| kind.is_forge())) {
             return Err(StoreError::Expired);
         }
-        self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
-            .await?;
+        if !login_job {
+            self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
+                .await?;
+        }
         let lane = self.app_lane(&mut tx, user_id, forge, &found).await?;
         let mut released = Vec::with_capacity(found.len());
         let mut ids = Vec::with_capacity(found.len());
@@ -2184,7 +2197,7 @@ impl CredentialStore {
     async fn release_forgejo(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        (job_id, attempt, group): (&str, i32, &[CredentialKind]),
+        (job_id, attempt, group, login_job): (&str, i32, &[CredentialKind], bool),
         user_id: i64,
         mut found: Vec<(i64, CredentialKind, bool)>,
         mut host: ReleasedHost,
@@ -2198,15 +2211,17 @@ impl CredentialStore {
             .ok_or(StoreError::NoHostCredential)?;
         let pat_id: i64 = pat.try_get("id")?;
         let pat_expired: bool = pat.try_get("expired")?;
-        if found.is_empty() {
+        if !login_job && found.is_empty() {
             return Err(StoreError::NoAgentCredential);
         }
         found.retain(|(_, _, expired)| !*expired);
-        if pat_expired || found.is_empty() {
+        if pat_expired || (!login_job && found.is_empty()) {
             return Err(StoreError::Expired);
         }
-        self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
-            .await?;
+        if !login_job {
+            self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
+                .await?;
+        }
         let mut released = Vec::with_capacity(found.len());
         let mut ids = Vec::with_capacity(found.len() + 1);
         for (id, _, _) in found {
