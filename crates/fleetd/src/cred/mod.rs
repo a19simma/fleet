@@ -77,7 +77,6 @@ use fleet_proto::{
     GITHUB_INSTALLATION_TOKEN_KIND, MAX_CREDENTIAL_VALUE_BYTES, MAX_CREDENTIALS_PER_USER,
     MAX_HOST_APPROVED_IPS, Reason, classify,
 };
-use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -86,7 +85,7 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::netguard::is_approvable_address;
-use crate::poller::{CALL_BACKSTOP, TOKEN_ENV};
+use crate::poller::{CALL_BACKSTOP, Token};
 
 mod book;
 
@@ -712,24 +711,16 @@ fn is_app_token(value: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
-fn bearer_header(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Error> {
-    let text = Zeroizing::new(format!("Bearer {token}"));
-    let mut header: MetadataValue<_> = text.as_str().parse().map_err(|_| Error::InvalidValue {
-        name: TOKEN_ENV,
-        value: String::from("<redacted>"),
-    })?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
 #[derive(Clone)]
-struct Attach(MetadataValue<tonic::metadata::Ascii>);
+struct Attach(Token);
 
 impl Interceptor for Attach {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        request
-            .metadata_mut()
-            .insert("authorization", self.0.clone());
+        let header = self
+            .0
+            .header()
+            .map_err(|_| Status::unauthenticated("token is not usable"))?;
+        request.metadata_mut().insert("authorization", header);
         Ok(request)
     }
 }
@@ -760,9 +751,21 @@ impl CredentialClient {
     /// Returns [`Error::InvalidValue`] when the token is not a valid header value. The error
     /// never contains it.
     pub fn new(channel: Channel, token: &str) -> Result<Self, Error> {
+        Self::shared(channel, &Token::new(token))
+    }
+
+    /// Like [`CredentialClient::new`], reading the token from `token` on every call, so a renewal
+    /// reaches this client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] when the token is not a valid header value. The error
+    /// never contains it.
+    pub fn shared(channel: Channel, token: &Token) -> Result<Self, Error> {
+        token.header()?;
         Ok(Self {
             channel,
-            attach: Attach(bearer_header(token)?),
+            attach: Attach(token.clone()),
             backstop: CALL_BACKSTOP,
         })
     }
@@ -835,7 +838,7 @@ mod tests {
     use super::CredentialFailure;
     use super::{
         GITHUB_INSTALLATION_TOKEN_KIND, GetJobCredentialsReply, MAX_CREDENTIAL_LEN,
-        MAX_CREDENTIALS_PER_USER, app_tokens, bearer_header,
+        MAX_CREDENTIALS_PER_USER, app_tokens,
     };
     use fleet_proto::v1::JobCredential;
     use fleet_proto::{
@@ -1034,11 +1037,5 @@ mod tests {
             hosts: Vec::new(),
         };
         assert_eq!(held(&reply).len(), MAX_CREDENTIALS_PER_USER);
-    }
-
-    #[test]
-    fn the_authorization_header_is_sensitive() {
-        let header = bearer_header("tok-abc").map_err(|_| ());
-        assert!(header.is_ok_and(|header| header.is_sensitive()));
     }
 }

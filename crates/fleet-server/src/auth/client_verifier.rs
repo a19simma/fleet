@@ -1,9 +1,11 @@
 //! Verifies the Kubernetes projected `ServiceAccount` token a caller of the internal listener
 //! sends in [`CLIENT_HEADER`].
 //!
-//! [`ClientVerifier::verify`] checks the token locally against the API server JWKS: size and
-//! character set, the JOSE header, the key by `kid`, the signature, `iss`, `aud`, `exp`, `nbf`
-//! and the `sub` allowlist. Keys come from an injected [`KeySource`]: [`HttpsJwks`] in production.
+//! [`TokenVerifier`] checks the token locally against the API server JWKS: size and character
+//! set, the JOSE header, the key by `kid`, the signature, `iss`, `aud`, `exp` and `nbf`.
+//! [`ClientVerifier::verify`] adds the `sub` allowlist of the internal listener and
+//! [`super::enrol_verifier::EnrolVerifier`] adds the subject and pod claims of the enrolment
+//! listener. Keys come from an injected [`KeySource`]: [`HttpsJwks`] in production.
 //! An unknown `kid` refreshes the keys at most once per [`REFRESH_INTERVAL`], and a failed refresh
 //! keeps the last good keys.
 //!
@@ -82,6 +84,11 @@ pub enum Refusal {
     NotYetValid,
     /// `sub` is not on the allowlist, by exact match.
     Subject,
+    /// The `kubernetes.io` pod claims are absent, of the wrong type, empty, too long or hold a
+    /// character outside the pod name and UID grammar.
+    PodClaim,
+    /// The token is bound to another namespace or `ServiceAccount` than the listener serves.
+    Workload,
 }
 
 impl Refusal {
@@ -101,6 +108,8 @@ impl Refusal {
             Self::Expired => "client token expired",
             Self::NotYetValid => "client token not yet valid",
             Self::Subject => "client token subject not allowed",
+            Self::PodClaim => "client token pod claim refused",
+            Self::Workload => "client token workload refused",
         }
     }
 
@@ -281,6 +290,9 @@ struct Claims {
     nbf: Option<u64>,
     iss: Option<String>,
     sub: Option<String>,
+    aud: Option<serde_json::Value>,
+    #[serde(rename = "kubernetes.io")]
+    kubernetes: Option<serde_json::Value>,
 }
 
 const fn token_byte(b: u8) -> bool {
@@ -324,47 +336,50 @@ const fn refusal_of(kind: &ErrorKind) -> Refusal {
     }
 }
 
-/// Checks [`CLIENT_HEADER`] tokens against the allowlist and the keys from a [`KeySource`].
-pub struct ClientVerifier<S, C = SystemClock> {
+/// What a token that passed every JOSE and registered-claim check carries.
+#[derive(Debug, Clone)]
+pub struct Verified {
+    /// The `sub` claim.
+    pub sub: String,
+    /// How many audiences the `aud` claim lists. A string counts as one.
+    pub audiences: usize,
+    /// The `kubernetes.io` claim, when present, unparsed.
+    pub kubernetes: Option<serde_json::Value>,
+}
+
+/// Verifies projected tokens against the keys from a [`KeySource`]: everything except which
+/// audience and subject a listener accepts, which [`ClientVerifier`] and
+/// [`super::enrol_verifier::EnrolVerifier`] add.
+pub struct TokenVerifier<S, C = SystemClock> {
     source: S,
     clock: C,
     issuer: String,
-    clients: Vec<ClientSubject>,
     keys: RwLock<Arc<KeySet>>,
     last_fetch: Mutex<Option<Instant>>,
 }
 
-impl<S: KeySource> ClientVerifier<S> {
-    /// A verifier for `config`'s issuer and allowlist over `source`, on the system clock.
-    pub fn new(config: &InternalClientConfig, source: S) -> Self {
-        Self::with_clock(
-            config.issuer().to_owned(),
-            config.clients().to_vec(),
-            source,
-            SystemClock,
-        )
-    }
-}
-
-impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
-    /// A verifier with an explicit issuer, allowlist and clock.
-    pub fn with_clock(issuer: String, clients: Vec<ClientSubject>, source: S, clock: C) -> Self {
+impl<S: KeySource, C: Clock> TokenVerifier<S, C> {
+    /// A verifier for tokens issued by `issuer`.
+    pub fn new(issuer: String, source: S, clock: C) -> Self {
         Self {
             source,
             clock,
             issuer,
-            clients,
             keys: RwLock::new(Arc::new(KeySet::default())),
             last_fetch: Mutex::new(None),
         }
     }
 
-    /// Verifies the single [`CLIENT_HEADER`] in `headers` and returns the allowlisted subject.
+    /// Verifies the single [`CLIENT_HEADER`] in `headers` for `audience`.
     ///
     /// # Errors
     ///
     /// Returns the [`Refusal`]; map it with [`Refusal::status`].
-    pub async fn verify(&self, headers: &HeaderMap) -> Result<ClientSubject, Refusal> {
+    pub async fn verify_headers(
+        &self,
+        headers: &HeaderMap,
+        audience: &str,
+    ) -> Result<Verified, Refusal> {
         let mut values = headers.get_all(CLIENT_HEADER).iter();
         let Some(value) = values.next() else {
             return Err(Refusal::Missing);
@@ -372,15 +387,16 @@ impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
         if values.next().is_some() {
             return Err(Refusal::Repeated);
         }
-        self.verify_token(value.as_bytes()).await
+        self.verify_raw(value.as_bytes(), audience).await
     }
 
-    /// Verifies one raw token value.
+    /// Verifies one raw token value: size, character set, JOSE header, key, signature, `iss`,
+    /// that `aud` contains `audience`, `exp` and `nbf`. The caller checks `sub`.
     ///
     /// # Errors
     ///
     /// Returns the [`Refusal`].
-    pub async fn verify_token(&self, raw: &[u8]) -> Result<ClientSubject, Refusal> {
+    pub async fn verify_raw(&self, raw: &[u8], audience: &str) -> Result<Verified, Refusal> {
         if raw.is_empty() {
             return Err(Refusal::Missing);
         }
@@ -402,7 +418,7 @@ impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
         validation.leeway = 0;
         validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud", "sub"]);
         validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[INTERNAL_AUDIENCE]);
+        validation.set_audience(&[audience]);
         let claims = jsonwebtoken::decode::<Claims>(token, &key.key, &validation)
             .map_err(|err| refusal_of(err.kind()))?
             .claims;
@@ -418,11 +434,16 @@ impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
         if nbf > now.saturating_add(LEEWAY_SECS) {
             return Err(Refusal::NotYetValid);
         }
-        self.clients
-            .iter()
-            .find(|c| c.as_str() == sub)
-            .cloned()
-            .ok_or(Refusal::Subject)
+        let audiences = match claims.aud {
+            Some(serde_json::Value::String(_)) => 1,
+            Some(serde_json::Value::Array(list)) => list.len(),
+            _ => 0,
+        };
+        Ok(Verified {
+            sub,
+            audiences,
+            kubernetes: claims.kubernetes,
+        })
     }
 
     fn lookup(&self, kid: &str) -> Option<Arc<VerifyKey>> {
@@ -455,6 +476,65 @@ impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
         }
         drop(last);
         self.lookup(kid)
+    }
+}
+
+/// Checks [`CLIENT_HEADER`] tokens against the allowlist and the keys from a [`KeySource`].
+pub struct ClientVerifier<S, C = SystemClock> {
+    core: Arc<TokenVerifier<S, C>>,
+    clients: Vec<ClientSubject>,
+}
+
+impl<S: KeySource> ClientVerifier<S> {
+    /// A verifier for `config`'s issuer and allowlist over `source`, on the system clock.
+    pub fn new(config: &InternalClientConfig, source: S) -> Self {
+        Self::with_clock(
+            config.issuer().to_owned(),
+            config.clients().to_vec(),
+            source,
+            SystemClock,
+        )
+    }
+}
+
+impl<S: KeySource, C: Clock> ClientVerifier<S, C> {
+    /// A verifier with an explicit issuer, allowlist and clock.
+    pub fn with_clock(issuer: String, clients: Vec<ClientSubject>, source: S, clock: C) -> Self {
+        Self::with_core(Arc::new(TokenVerifier::new(issuer, source, clock)), clients)
+    }
+
+    /// A verifier over a [`TokenVerifier`] that another listener shares, so both use one key
+    /// cache and one refresh limit.
+    pub const fn with_core(core: Arc<TokenVerifier<S, C>>, clients: Vec<ClientSubject>) -> Self {
+        Self { core, clients }
+    }
+
+    /// Verifies the single [`CLIENT_HEADER`] in `headers` and returns the allowlisted subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Refusal`]; map it with [`Refusal::status`].
+    pub async fn verify(&self, headers: &HeaderMap) -> Result<ClientSubject, Refusal> {
+        let verified = self.core.verify_headers(headers, INTERNAL_AUDIENCE).await?;
+        self.allowed(&verified.sub)
+    }
+
+    /// Verifies one raw token value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Refusal`].
+    pub async fn verify_token(&self, raw: &[u8]) -> Result<ClientSubject, Refusal> {
+        let verified = self.core.verify_raw(raw, INTERNAL_AUDIENCE).await?;
+        self.allowed(&verified.sub)
+    }
+
+    fn allowed(&self, sub: &str) -> Result<ClientSubject, Refusal> {
+        self.clients
+            .iter()
+            .find(|c| c.as_str() == sub)
+            .cloned()
+            .ok_or(Refusal::Subject)
     }
 }
 

@@ -56,7 +56,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 ///
 /// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 45] = [
+pub const READ_RPCS: [&str; 46] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -83,6 +83,7 @@ pub const READ_RPCS: [&str; 45] = [
     "/fleet.v1.FleetSession/GetSession",
     "/fleet.v1.FleetIdentity/WhoAmI",
     "/fleet.v1.FleetBoxes/ListBoxesPage",
+    "/fleet.v1.FleetManagedBoxes/ListManagedBoxes",
     "/fleet.v1.FleetAccount/ListApiTokens",
     "/fleet.v1.FleetAccount/ListPasskeys",
     "/fleet.v1.FleetBoxTokens/ListBoxTokens",
@@ -106,7 +107,7 @@ pub const READ_RPCS: [&str; 45] = [
 
 /// Every RPC a session reaches that changes state. It needs a CSRF token on the session arm.
 /// The list exists so the classification test can tell a new RPC from a classified one.
-pub const WRITE_RPCS: [&str; 57] = [
+pub const WRITE_RPCS: [&str; 59] = [
     "/fleet.v1.FleetJobs/SubmitJob",
     "/fleet.v1.FleetJobs/CancelJob",
     "/fleet.v1.FleetProfiles/CreateProfile",
@@ -133,6 +134,8 @@ pub const WRITE_RPCS: [&str; 57] = [
     "/fleet.v1.FleetAccount/RevokeApiToken",
     "/fleet.v1.FleetAccount/DeletePasskey",
     "/fleet.v1.FleetAccount/CreateDeviceCode",
+    "/fleet.v1.FleetManagedBoxes/CreateManagedBox",
+    "/fleet.v1.FleetManagedBoxes/DeleteManagedBox",
     "/fleet.v1.FleetBoxTokens/IssueBoxToken",
     "/fleet.v1.FleetBoxTokens/RevokeBoxToken",
     "/fleet.v1.FleetWork/CreateWorkProject",

@@ -236,6 +236,29 @@ _Avoid_: creator, tenant
 The bearer token a Box uses with the server, `FLEET_TOKEN`, in box scope (ADR-0014, ADR-0023).
 _Avoid_: token, worker token
 
+**Managed Box**:
+A Box whose pod fleet-server creates and deletes, one per User, named `sbx-<id>` (ADR-0088, Proposed).
+_Avoid_: sandbox (outside login mode), runner pod, worker
+
+**Static Box**:
+A Box run by hand, a VM or the static pod, with a token a User issued (ADR-0069).
+_Avoid_: manual box
+
+**Box slot**:
+One unit of sandbox-node capacity, sized for one 2 vCPU, 4 GB guest. The node has 10 (ADR-0088, ADR-0091).
+
+**Box shell**:
+An interactive PTY session in a Managed Box, owner-only, relayed by the server over a stream fleetd opened (ADR-0090, Proposed).
+_Avoid_: terminal relay, exec
+
+**Enrolment exchange**:
+A projected ServiceAccount token in, a 24 hour system-issued Box token for the box's owner out, served by `EnrolBox` on port 7073 (ADR-0089, Proposed).
+_Avoid_: enrolment (alone), token review
+
+**Desired boxes**:
+The count of Managed Boxes the reconciler wants for one owner (ADR-0088, Proposed). Phase 1 sets it by admin command.
+_Avoid_: replicas, scale
+
 **Per-Box token**:
 A bearer token `fbx_...` bound to one **Box owner** and one Box name, with a mandatory expiry. It covers the Box scope for that Box only and releases only that owner's Jobs and **Credentials** (ADR-0069).
 _Avoid_: box key, worker token

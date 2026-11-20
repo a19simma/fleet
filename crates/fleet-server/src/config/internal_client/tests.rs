@@ -345,6 +345,77 @@ fn identity_without_listener_refuses() {
     );
 }
 
+const ENROL_LISTEN: &str = "0.0.0.0:7073";
+
+fn enrol_only() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (ENROL_LISTEN_VAR, ENROL_LISTEN),
+        (INTERNAL_ISSUER_VAR, ISSUER),
+    ]
+}
+
+#[test]
+fn enrol_listener_alone_needs_the_issuer_and_no_allowlist() {
+    let config = load(&enrol_only()).unwrap();
+    assert_eq!(config.internal_listen, None);
+    assert_eq!(config.enrol_listen, Some(ENROL_LISTEN.parse().unwrap()));
+    let identity = config.internal_client.unwrap();
+    assert_eq!(identity.clients().len(), 0);
+    assert_eq!(identity.issuer(), ISSUER);
+    assert_eq!(identity.jwks_url().as_str(), DEFAULT_JWKS_URL);
+}
+
+#[test]
+fn enrol_listener_without_the_issuer_refuses() {
+    assert_eq!(
+        load(&[(ENROL_LISTEN_VAR, ENROL_LISTEN)]).unwrap_err(),
+        ConfigError::Missing(INTERNAL_ISSUER_VAR)
+    );
+}
+
+#[test]
+fn an_allowlist_without_the_internal_listener_refuses_even_with_enrol_on() {
+    let mut pairs = enrol_only();
+    pairs.push((INTERNAL_CLIENTS_VAR, CLIENT));
+    assert_eq!(
+        load(&pairs).unwrap_err(),
+        ConfigError::Invalid {
+            var: INTERNAL_CLIENTS_VAR,
+            reason: InternalClientError::NoListener.reason().to_owned(),
+        }
+    );
+}
+
+#[test]
+fn both_listeners_share_one_identity() {
+    let mut pairs = full();
+    pairs.push((ENROL_LISTEN_VAR, ENROL_LISTEN));
+    let config = load(&pairs).unwrap();
+    assert!(config.internal_listen.is_some());
+    assert!(config.enrol_listen.is_some());
+    assert_eq!(config.internal_client.unwrap().clients().len(), 1);
+}
+
+#[test]
+fn the_enrol_listener_is_off_when_unset_or_empty_and_refuses_a_bad_address() {
+    assert_eq!(load(&[]).unwrap().enrol_listen, None);
+    assert_eq!(load(&[(ENROL_LISTEN_VAR, "")]).unwrap().enrol_listen, None);
+    assert!(
+        load(&[
+            (ENROL_LISTEN_VAR, "not-an-address"),
+            (INTERNAL_ISSUER_VAR, ISSUER)
+        ])
+        .is_err()
+    );
+    assert!(matches!(
+        load(&[(INTERNAL_ISSUER_VAR, ISSUER)]).unwrap_err(),
+        ConfigError::Invalid {
+            var: INTERNAL_ISSUER_VAR,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn identity_group_all_set_accepts() {
     let got = identity(&full());

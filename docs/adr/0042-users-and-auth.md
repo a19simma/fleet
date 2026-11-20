@@ -109,7 +109,7 @@ On the internal listener `BearerAuth` resolves the session through `web_sessions
 | `FleetAccount.ListApiTokens`, `ListPasskeys` | no | yes | yes | no |
 | `FleetIdentity.WhoAmI` | yes, as the Bootstrap user | yes | yes | no |
 | `FleetSession`, `FleetAccount.CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken`, `DeletePasskey` | no | no | yes | no |
-| Admin services, `FleetLayers.SetPlatformLayer` | no | admin user | admin user | no |
+| Admin services, `FleetManagedBoxes`, `FleetLayers.SetPlatformLayer` | no | admin user | admin user | no |
 | `FleetIngest`, `FleetWorker` | no | no | no | yes |
 
 Inferred, not part of the design: the rows for `FleetCredentials`, `FleetProfiles` and the other pre-existing client services follow the client scope in `requirement` (`CLIENT_SERVICES` in `crates/fleet-server/src/auth.rs`); ADR-0072 names only the person-only and admin rows.

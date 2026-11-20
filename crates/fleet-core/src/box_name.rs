@@ -4,8 +4,13 @@ use std::str::FromStr;
 use crate::Error;
 
 const PREFIX: &str = "box-";
+const MANAGED_PREFIX: &str = "sbx-";
 
-/// A validated box name: `box-` followed by one or more ASCII digits.
+/// Most digits after the prefix: the length of `u64::MAX`.
+const MAX_DIGITS: usize = 20;
+
+/// A validated box name: `box-` for a static box or `sbx-` for a Managed Box, followed by one to
+/// 20 ASCII digits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BoxName(String);
 
@@ -14,15 +19,27 @@ impl BoxName {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidBoxName`] when the name lacks the `box-` prefix, has no
-    /// digits after it, or holds anything but ASCII digits after it.
+    /// Returns [`Error::InvalidBoxName`] when the name lacks the `box-` or `sbx-` prefix, has
+    /// no digits after it, holds anything but ASCII digits after it, or has more than
+    /// 20 digits.
     pub fn new(raw: &str) -> Result<Self, Error> {
-        match raw.strip_prefix(PREFIX) {
-            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+        let digits = raw
+            .strip_prefix(PREFIX)
+            .or_else(|| raw.strip_prefix(MANAGED_PREFIX));
+        match digits {
+            Some(digits)
+                if (1..=MAX_DIGITS).contains(&digits.len())
+                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 Ok(Self(raw.to_owned()))
             }
             _ => Err(Error::InvalidBoxName(raw.to_owned())),
         }
+    }
+
+    /// Whether the name is a Managed Box name (`sbx-<digits>`), issued by the server.
+    pub fn is_managed(&self) -> bool {
+        self.0.starts_with(MANAGED_PREFIX)
     }
 
     /// The name as a string slice.
@@ -93,6 +110,64 @@ mod tests {
 
     #[test]
     fn rejects_non_ascii_digits() {
-        assert!(BoxName::new(&name("\u{0663}")).is_err());
+        for prefix in [PREFIX, MANAGED_PREFIX] {
+            assert!(BoxName::new(&format!("{prefix}\u{0663}")).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_the_managed_prefix_and_marks_it() {
+        let managed = BoxName::new(&format!("{MANAGED_PREFIX}42")).unwrap();
+        assert_eq!(managed.as_str(), "sbx-42");
+        assert!(managed.is_managed());
+        assert!(!BoxName::new(&name("42")).unwrap().is_managed());
+    }
+
+    #[test]
+    fn rejects_hostile_managed_names() {
+        let cases = [
+            "sbx-",
+            "sbx",
+            "sbx-1a",
+            "sbx--1",
+            "sbx-1 ",
+            " sbx-1",
+            "sbx-1\n",
+            "sbx-1\r\n",
+            "sbx-1\u{85}",
+            "sbx-1\u{2028}",
+            "sbx-1\0",
+            "sbx-\u{0663}",
+            "SBX-1",
+            "Sbx-1",
+            "xsbx-1",
+            "sbx:1",
+            "sbx-1/..",
+            "sbx-1@host",
+            "sbx-[::1]",
+            "sbx-1\\",
+            "sbx-\u{ff11}",
+        ];
+        for raw in cases {
+            assert!(BoxName::new(raw).is_err(), "{raw:?}");
+        }
+        for stacked in [
+            format!("{MANAGED_PREFIX}{PREFIX}1"),
+            format!("{PREFIX}{MANAGED_PREFIX}1"),
+            format!("sbx{PREFIX}1"),
+        ] {
+            assert!(BoxName::new(&stacked).is_err(), "{stacked:?}");
+        }
+        let long = format!("{MANAGED_PREFIX}{}", "1".repeat(80));
+        assert!(BoxName::new(&long).is_err());
+    }
+
+    #[test]
+    fn rejects_an_over_long_digit_run_in_either_class() {
+        for prefix in [PREFIX, MANAGED_PREFIX] {
+            let longest = format!("{prefix}{}", "7".repeat(MAX_DIGITS));
+            assert!(BoxName::new(&longest).is_ok());
+            assert!(BoxName::new(&format!("{longest}7")).is_err());
+        }
     }
 }

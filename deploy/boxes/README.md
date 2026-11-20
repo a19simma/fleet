@@ -1,0 +1,146 @@
+# Managed Box cluster manifests (drafts)
+
+Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` ships none of these kinds (ADR-0025: `infra/` carries only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount in `fleet-server`). The homelab copies these files, edits the placeholders and applies them. Design: ADR-0088 (provisioning), ADR-0089 (enrolment), ADR-0091 (storage), ADR-0092 (admission and network floor).
+
+| File | Kind | Purpose |
+|---|---|---|
+| `serviceaccount.yaml` | ServiceAccount | `fleet-box` in `fleet-boxes`. No RBAC, token automount off. |
+| `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. |
+| `resourcequota.yaml` | ResourceQuota | 10 pods, 20 PVCs. |
+| `storageclass.yaml` | StorageClass x2 | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
+| `loop-pvs.sh` | node script | Creates 10 home and 10 scratch loop devices on the sandbox node. |
+| `reset-slot.sh` | node script | The only way to reuse a slot: wipes the image, then frees the PV. |
+| `loop-pvs.yaml` | PersistentVolume x20 | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
+| `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. |
+
+## Role
+
+fleet-server (ServiceAccount `fleet-server`, namespace `fleet-server`) gets these verbs in `fleet-boxes` only:
+
+| Resource | Verbs |
+|---|---|
+| `pods` | get, list, watch, create, delete |
+| `persistentvolumeclaims` | get, list, watch, create, delete |
+| `events` | get, list, watch |
+
+It holds no `pods/exec`, `pods/attach`, `pods/portforward`, `secrets`, `serviceaccounts/token`, `pods/binding`, no `update` or `patch`, and no ClusterRole.
+
+## Check on the cluster first
+
+Run these before applying. Each one is read-only.
+
+1. The API serves the policy kind: `kubectl api-resources --api-group=admissionregistration.k8s.io` lists `validatingadmissionpolicies`. The cluster runs Kubernetes 1.35, where the kind is GA.
+2. The sandbox node carries label and taint `fleet.dev/sandbox=true` (`NoSchedule`): `kubectl get node -l fleet.dev/sandbox=true`.
+3. RuntimeClass `kata-qemu` exists and shows its overhead: `kubectl get runtimeclass kata-qemu -o yaml`.
+4. The Kata drop-in sets `privileged_without_host_devices = true`. Without it a privileged pod under Kata sees the host's device nodes. The homelab's `ansible/install-kata-sandbox.yml` sets it; confirm on the node.
+5. Namespace `fleet-boxes` exists with `pod-security.kubernetes.io/enforce: privileged` (`deploy/sandbox/namespace.yaml`), and Secret `harbor-registry` exists in it.
+6. A projected token carries the pod claims ADR-0089 depends on. Inferred, not part of the design: upstream documents `kubernetes.io.pod.name` and `kubernetes.io.pod.uid` for 1.21 and later. Decode one token from any pod with a bound projected token and confirm both claims.
+7. The existing homelab policy `sandbox-requires-kata` and `fleet-boxes-pods` do not contradict each other: `kubectl get validatingadmissionpolicy`.
+8. Node allocatable fits the overhead change below: `kubectl describe node` on the sandbox node.
+9. The static box. `fleet-box-static` is a privileged pod with a tag image, a Secret volume and the default ServiceAccount. It would fail `fleet-boxes-pods` if it were ever recreated, and its pod and PVC count against the quota (pods 10 includes it). Retire it first, or raise `pods` to 11 and `persistentvolumeclaims` to 21 while it lives.
+
+## Apply
+
+The homelab runs these in order. Do not apply anything from the fleet repo directly.
+
+1. `kubectl apply -f storageclass.yaml`
+2. On the sandbox node, as root: `sudo bash loop-pvs.sh`. It installs `/usr/local/sbin/fleet-box-slot`, creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats a home only when `blkid -p` reports no signature (status 2; any other failure aborts the unit), mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes or reformats anything with a filesystem. A loop device bound to another or a deleted file makes the unit fail. Re-running it is safe.
+3. `kubectl apply -f loop-pvs.yaml`, then `kubectl get pv` shows 20 `Available` volumes.
+4. `kubectl apply -f serviceaccount.yaml -f rbac.yaml -f resourcequota.yaml`
+5. Raise the RuntimeClass overhead (next section) through the homelab chart.
+6. In `admission-policy.yaml` replace `registry.example/fleet/fleet-box@sha256:` in the `registryPrefix` variable with the real registry path of the box image, ending in `@sha256:`. Then `kubectl apply -f admission-policy.yaml`.
+7. Verify what the Role grants and withholds:
+
+   ```
+   kubectl auth can-i create pods -n fleet-boxes --as=system:serviceaccount:fleet-server:fleet-server
+   kubectl auth can-i create pods/exec -n fleet-boxes --as=system:serviceaccount:fleet-server:fleet-server
+   kubectl auth can-i get secrets -n fleet-boxes --as=system:serviceaccount:fleet-server:fleet-server
+   kubectl auth can-i patch pods -n fleet-boxes --as=system:serviceaccount:fleet-server:fleet-server
+   ```
+
+   The first answers `yes`, the others `no`.
+8. Verify the policy denies a bad pod: `kubectl apply --dry-run=server` of a copy of `deploy/sandbox/smoke.yaml` into `fleet-boxes` must be refused with a `fleet-boxes-pods` message.
+
+Roll back by deleting the two bindings first, then the policies, then the rest.
+
+The CEL expressions are unverified against a live API server, including the `quantity()` comparisons and the `has()` chains on `ephemeral.volumeClaimTemplate`. Step 8 and a real box create are the test.
+
+## Slot reuse
+
+Inferred, not part of the design, and unverified: a local PV with no provisioner has no deleter. When a box pod ends, its ephemeral scratch PVC is deleted and the PV goes to `Released` with its old `claimRef`. It stays unusable and holds the previous box's Docker data. A home PV does the same if an admin deletes the home PVC. `reset-slot.sh` is the only reset path. Never clear `claimRef` by hand: the PV would come back `Available` with the previous user's data on it.
+
+```
+sudo bash reset-slot.sh scratch <n>
+sudo bash reset-slot.sh home <n>
+```
+
+`kind` is `home` or `scratch`, `n` is a slot number from 0 to 9 (the script's `SLOTS`, kept equal to `loop-pvs.sh`). The script prints the PV, image and unit, then refuses unless `kubectl` reports the PV `Released` or `Failed` with a `claimRef` set, so an `Available` PV that could bind mid-wipe is refused. It checks again after stopping the unit and before truncating. It stops the slot unit (unmounts a home and detaches the loop device), truncates the image to zero and back to full size, and starts the unit again, which reattaches and formats a home. A home is checked with `blkid -p`. Only then does it clear `claimRef`. Scratch needs no format: `docker-data.sh` formats the blank device in the guest. Run it on the sandbox node with `kubectl` access.
+
+An external provisioner such as the sig-storage local static provisioner would automate this and is a separate decision. Until then, 10 boxes in a row exhaust the scratch PVs unless slots are reset.
+
+## RuntimeClass overhead
+
+Change in the homelab chart `system/kata-runtime`, not here. The pod requests 1 CPU and 2Gi. Kata adds a 1 vCPU, 2 GB guest base, so each box is a 2 vCPU, 4 GB guest, plus about 256Mi and 250m of VMM and shim cost (the figures the current overhead already assumes).
+
+| | CPU | Memory |
+|---|---|---|
+| Pod requests and limits | 1 | 2Gi |
+| Current overhead | 250m | 256Mi |
+| Scheduler sees per box today | 1.25 | 2.25Gi |
+| True cost: guest 2 vCPU, 4Gi, plus 250m and 256Mi | 2.25 | 4.25Gi (4352Mi) |
+| New overhead: true cost minus requests | 1250m | 2304Mi |
+
+Ten boxes then need 22.5 CPU and 42.5Gi on a node of 24 vCPU and 48 GB. Kata overhead is scheduler accounting only, so the change moves no real limit. If node allocatable (check 8) leaves less than 42.5Gi after the system pods, the tenth box stays `Pending`; the reconciler slot cap and the quota stay at 10 either way.
+
+## fleet-server changes
+
+### Environment
+
+Names are proposed. The wiring vertical owns the final list and the parser. Every value maps to a `BoxesSettings` field in `crates/fleet-server/src/boxes/config.rs` and is validated once by `BoxesConfig::new`.
+
+| Variable | Default | Field |
+|---|---|---|
+| `FLEET_BOXES_IMAGE` | required, `<repo>@sha256:<64 hex>` | `image` |
+| `FLEET_BOXES_NAMESPACE` | `fleet-boxes` | `namespace` |
+| `FLEET_BOXES_RUNTIME_CLASS` | `kata-qemu` | `runtime_class` |
+| `FLEET_BOXES_SERVICE_ACCOUNT` | `fleet-box` | `service_account` |
+| `FLEET_BOXES_ENROL_AUDIENCE` | `fleet-server-enrol` | `enrol_audience` |
+| `FLEET_BOXES_TOKEN_EXPIRATION_SECONDS` | `600` | `token_expiration_seconds` |
+| `FLEET_BOXES_TOKEN_PATH` | `/run/box-enrol/token` | `token_path` |
+| `FLEET_BOXES_HOME_MOUNT_PATH` | `/home/box` | `home_mount_path` |
+| `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
+| `FLEET_BOXES_SCRATCH_SIZE` | `8Gi` | `scratch_size` |
+| `FLEET_BOXES_HOME_STORAGE_CLASS` | `fleet-box-home` | `home_storage_class` |
+| `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch` | `scratch_storage_class` |
+| `FLEET_BOXES_IMAGE_PULL_SECRET` | `harbor-registry` | `image_pull_secret` |
+| `FLEET_BOXES_TERMINATION_GRACE_SECONDS` | `60` | `termination_grace_seconds` |
+
+The audience, namespace, service account, storage class names and sizes must match the policy and quota in this directory. The defaults do.
+
+### Kubernetes API credential
+
+`infra/deployment.yaml` already sets `automountServiceAccountToken: false` and projects a `kube-api-access` volume at `/var/run/secrets/kubernetes.io/serviceaccount` with a `token` item (`expirationSeconds: 3600`, no `audience`, so the API server's own audience) and `ca.crt`. That token is the one the kube client needs. No second projected token and no `automountServiceAccountToken` change are required.
+
+One gap, confirmed in the source of kube-client 5.1.0 (`Config::incluster_env` calls `load_default_ns()?`, which reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`): the projection has no `namespace` file, so `kube::Client::try_default()` fails. Either add a `downwardAPI` source to the same projected volume:
+
+```
+- downwardAPI:
+    items:
+      - path: namespace
+        fieldRef:
+          fieldPath: metadata.namespace
+```
+
+or have the wiring build `kube::Config` by hand from `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, the token file and `ca.crt`. The first is an edit to a Deployment, an allowed kind in `infra/`. `infra/check-kinds.sh` accepts it. Whichever route the wiring takes, the Role above is the whole of the authority: the same token also serves the JWKS fetch.
+
+The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress only, so egress to the API server needs no change. Ingress for port 7073 from `fleet-boxes` pods is the enrolment vertical's change (ADR-0092).
+
+## Unverified
+
+- Filesystem PV for the home under Kata: served over virtio-fs, and `ReadWriteOncePod` honoured. No filesystem PV has run under Kata here yet.
+- The box image has no user and no home directory at `/home/box`. The default path is a placeholder until the image defines the user.
+- The generic ephemeral volume claim binds a pre-created `Block` local PV under `WaitForFirstConsumer`, and the Kata guest then sees `/dev/docker-data`.
+- Every CEL expression in `admission-policy.yaml`: no CEL evaluator ran here, only a YAML parse. The home claim name is not bound to the pod's `fleet.dev/owner` label: the label is a SHA-256 digest of the owner id and CEL has no hash function, so the pod and claim names cannot be tied in the policy.
+- Slot reuse, above.
+- `loop-pvs.sh` and `reset-slot.sh` were syntax-checked with `bash -n`, and the slot argument validation of `reset-slot.sh` was run against a table of hostile values. The phase checks of `reset-slot.sh` were run against stub `kubectl` and `systemctl` for `Bound`, `Available`, no `claimRef`, and a phase that turned `Bound` during the stop. Neither has run on a node.
+- YAML was checked by rendering with `kubectl kustomize` (syntax and structure only). `kubectl apply --dry-run=client` needs a reachable API server for kind discovery and cannot run here.

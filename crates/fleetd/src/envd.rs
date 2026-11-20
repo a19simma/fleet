@@ -37,7 +37,6 @@ use fleet_proto::v1::fleet_worker_client::FleetWorkerClient;
 use fleet_proto::v1::{
     EnvironmentDelivery, EnvironmentOnFail, GetJobEnvironmentReply, GetJobEnvironmentRequest,
 };
-use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -45,7 +44,7 @@ use tonic::{Request, Status};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::Error;
-use crate::poller::{CALL_BACKSTOP, TOKEN_ENV};
+use crate::poller::{CALL_BACKSTOP, Token};
 use crate::workspace::validate_job_id;
 
 /// Job failure reason for every refused environment release.
@@ -269,24 +268,16 @@ impl ReleasedEnvironment {
     }
 }
 
-fn bearer_header(token: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Error> {
-    let text = Zeroizing::new(format!("Bearer {token}"));
-    let mut header: MetadataValue<_> = text.as_str().parse().map_err(|_| Error::InvalidValue {
-        name: TOKEN_ENV,
-        value: String::from("<redacted>"),
-    })?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
 #[derive(Clone)]
-struct Attach(MetadataValue<tonic::metadata::Ascii>);
+struct Attach(Token);
 
 impl Interceptor for Attach {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        request
-            .metadata_mut()
-            .insert("authorization", self.0.clone());
+        let header = self
+            .0
+            .header()
+            .map_err(|_| Status::unauthenticated("token is not usable"))?;
+        request.metadata_mut().insert("authorization", header);
         Ok(request)
     }
 }
@@ -316,9 +307,21 @@ impl EnvironmentClient {
     /// Returns [`Error::InvalidValue`] when the token is not a valid header value. The error
     /// never contains it.
     pub fn new(channel: Channel, token: &str) -> Result<Self, Error> {
+        Self::shared(channel, &Token::new(token))
+    }
+
+    /// Like [`EnvironmentClient::new`], reading the token from `token` on every call, so a renewal
+    /// reaches this client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] when the token is not a valid header value. The error
+    /// never contains it.
+    pub fn shared(channel: Channel, token: &Token) -> Result<Self, Error> {
+        token.header()?;
         Ok(Self {
             channel,
-            attach: Attach(bearer_header(token)?),
+            attach: Attach(token.clone()),
             backstop: CALL_BACKSTOP,
         })
     }

@@ -1,8 +1,9 @@
 //! Identity of the services that may call the internal listener, from `FLEET_INTERNAL_*`.
 //!
 //! A caller on `FLEET_INTERNAL_LISTEN` presents a Kubernetes projected `ServiceAccount` token
-//! with audience [`INTERNAL_AUDIENCE`] in the `x-fleet-client` header. This module holds only
-//! the validated settings; it verifies no token.
+//! with audience [`INTERNAL_AUDIENCE`] in the `x-fleet-client` header. The enrolment listener
+//! `FLEET_ENROL_LISTEN` (ADR-0089) reads the same issuer, JWKS and token file settings and has
+//! no allowlist. This module holds only the validated settings; it verifies no token.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -11,6 +12,9 @@ use std::path::PathBuf;
 use url::Url;
 
 use super::{ConfigError, absolute, optional_address};
+
+/// Variable with the address of the enrolment listener (ADR-0089). Unset or empty: off.
+pub const ENROL_LISTEN_VAR: &str = "FLEET_ENROL_LISTEN";
 
 /// Variable with the comma-separated allowlist of `system:serviceaccount:<ns>:<sa>` subjects.
 pub const INTERNAL_CLIENTS_VAR: &str = "FLEET_INTERNAL_CLIENTS";
@@ -241,9 +245,10 @@ fn parse_https_url(raw: &str) -> Result<Url, InternalClientError> {
 
 /// Validated identity settings for the internal listener.
 ///
-/// Built only by [`crate::config::Config::from_lookup`], which refuses start when `FLEET_INTERNAL_LISTEN` is
-/// set without a non-empty allowlist and an issuer, or when any of these settings is set
-/// without the listener.
+/// Built only by [`crate::config::Config::from_lookup`], which refuses start when
+/// `FLEET_INTERNAL_LISTEN` is set without a non-empty allowlist and an issuer, when
+/// `FLEET_ENROL_LISTEN` is set without an issuer, or when any of these settings is set without
+/// a listener that uses it. The allowlist is empty only when the enrolment listener runs alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalClientConfig {
     clients: Vec<ClientSubject>,
@@ -279,23 +284,46 @@ fn file(
     )
 }
 
-/// Reads `FLEET_INTERNAL_LISTEN` and the identity settings that go with it.
+/// The listeners and shared identity [`resolve`] reads.
+pub(super) struct Resolved {
+    pub(super) internal: Option<std::net::SocketAddr>,
+    pub(super) enrol: Option<std::net::SocketAddr>,
+    pub(super) identity: Option<InternalClientConfig>,
+}
+
+/// Reads `FLEET_INTERNAL_LISTEN`, `FLEET_ENROL_LISTEN` and the identity settings that go with
+/// them.
 ///
-/// Unset and empty values are the same, except that an empty allowlist with the listener on is refused as
-/// [`InternalClientError::EmptyAllowlist`].
-pub(super) fn resolve(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<std::net::SocketAddr>, Option<InternalClientConfig>), ConfigError> {
-    let Some(listen) = optional_address(lookup, "FLEET_INTERNAL_LISTEN")? else {
-        return ALL_VARS
-            .into_iter()
-            .find(|var| lookup(var).is_some_and(|v| !v.is_empty()))
-            .map_or(Ok((None, None)), |var| {
-                Err(refuse(var, InternalClientError::NoListener))
-            });
+/// Unset and empty values are the same, except that an empty allowlist with the internal
+/// listener on is refused as [`InternalClientError::EmptyAllowlist`]. The allowlist is read only
+/// with the internal listener on and refused as [`InternalClientError::NoListener`] without it.
+pub(super) fn resolve(lookup: &impl Fn(&str) -> Option<String>) -> Result<Resolved, ConfigError> {
+    let internal = optional_address(lookup, "FLEET_INTERNAL_LISTEN")?;
+    let enrol = optional_address(lookup, ENROL_LISTEN_VAR)?;
+    let set = |var: &str| lookup(var).is_some_and(|v| !v.is_empty());
+    if internal.is_none() {
+        let stray = if enrol.is_none() {
+            ALL_VARS.into_iter().find(|var| set(var))
+        } else {
+            set(INTERNAL_CLIENTS_VAR).then_some(INTERNAL_CLIENTS_VAR)
+        };
+        if let Some(var) = stray {
+            return Err(refuse(var, InternalClientError::NoListener));
+        }
+    }
+    if internal.is_none() && enrol.is_none() {
+        return Ok(Resolved {
+            internal,
+            enrol,
+            identity: None,
+        });
+    }
+    let clients = if internal.is_some() {
+        let raw = lookup(INTERNAL_CLIENTS_VAR).ok_or(ConfigError::Missing(INTERNAL_CLIENTS_VAR))?;
+        parse_clients(&raw).map_err(|err| refuse(INTERNAL_CLIENTS_VAR, err))?
+    } else {
+        Vec::new()
     };
-    let clients = lookup(INTERNAL_CLIENTS_VAR).ok_or(ConfigError::Missing(INTERNAL_CLIENTS_VAR))?;
-    let clients = parse_clients(&clients).map_err(|err| refuse(INTERNAL_CLIENTS_VAR, err))?;
     let issuer = lookup(INTERNAL_ISSUER_VAR)
         .filter(|v| !v.is_empty())
         .ok_or(ConfigError::Missing(INTERNAL_ISSUER_VAR))?;
@@ -311,11 +339,16 @@ pub(super) fn resolve(
         ca_file: file(lookup, INTERNAL_CA_FILE_VAR, DEFAULT_CA_FILE)?,
         token_file: file(lookup, INTERNAL_TOKEN_FILE_VAR, DEFAULT_TOKEN_FILE)?,
     };
-    Ok((Some(listen), Some(identity)))
+    Ok(Resolved {
+        internal,
+        enrol,
+        identity: Some(identity),
+    })
 }
 
 impl InternalClientConfig {
-    /// Subjects allowed to call, from [`INTERNAL_CLIENTS_VAR`]. Never empty, no duplicates.
+    /// Subjects allowed to call, from [`INTERNAL_CLIENTS_VAR`]. No duplicates. Empty only when
+    /// the internal listener is off and the enrolment listener runs alone.
     pub fn clients(&self) -> &[ClientSubject] {
         &self.clients
     }

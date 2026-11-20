@@ -40,6 +40,7 @@ use tonic::{Code, Request, Status};
 use crate::Error;
 use crate::backoff::{Backoff, Random, SystemRandom};
 use crate::runner::Reporter;
+pub use crate::token::Token;
 use crate::transport::endpoint;
 
 /// Environment variable that enables the poller and names the server.
@@ -207,23 +208,6 @@ pub trait JobRunner: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), RunError>> + Send;
 }
 
-/// A bearer token whose `Debug` output hides the value.
-#[derive(Clone)]
-pub struct Token(String);
-
-impl Token {
-    /// Wraps a token value.
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(<redacted>)")
-    }
-}
-
 /// A failed `ClaimJob` call. Only the gRPC status code is kept, never the server's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimError {
@@ -266,15 +250,18 @@ type Attach = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
 
 type Client = FleetWorkerClient<InterceptedService<Channel, Attach>>;
 
-fn attach_client(channel: Channel, header: MetadataValue<tonic::metadata::Ascii>) -> Client {
+fn attach_client(channel: Channel, token: &Token) -> Result<Client, Error> {
+    token.header()?;
+    let token = token.clone();
     let attach: Attach = Box::new(move |mut request| {
-        request
-            .metadata_mut()
-            .insert("authorization", header.clone());
+        let header = token
+            .header()
+            .map_err(|_| Status::unauthenticated("token is not usable"))?;
+        request.metadata_mut().insert("authorization", header);
         Ok(request)
     });
-    FleetWorkerClient::with_interceptor(channel, attach)
-        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES)
+    Ok(FleetWorkerClient::with_interceptor(channel, attach)
+        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES))
 }
 
 /// Sends job reports to the Fleet server over `ReportJob` with the bearer token attached.
@@ -295,7 +282,7 @@ impl GrpcReporter {
     ///
     /// Fails when the token is not a valid header value. The error never contains it.
     pub fn new(channel: Channel, token: &Token) -> Result<Self, Error> {
-        let client = attach_client(channel, bearer_header(token)?);
+        let client = attach_client(channel, token)?;
         Ok(Self {
             client: tokio::sync::Mutex::new(client),
         })
@@ -427,7 +414,7 @@ impl GrpcTimingTransport {
     ///
     /// Fails when the token is not a valid header value. The error never contains it.
     pub fn new(channel: Channel, token: &Token) -> Result<Self, Error> {
-        let client = attach_client(channel, bearer_header(token)?);
+        let client = attach_client(channel, token)?;
         Ok(Self {
             client: tokio::sync::Mutex::new(client),
         })
@@ -695,8 +682,7 @@ impl<R: JobRunner, G: Random> Poller<R, G> {
         runner: R,
         random: PollRandom<G>,
     ) -> Result<Self, Error> {
-        let header = bearer_header(token)?;
-        let client = attach_client(channel, header);
+        let client = attach_client(channel, token)?;
         Ok(Self {
             client,
             box_name,
@@ -893,28 +879,9 @@ pub fn channel_with_ca(url: &str, ca_pem: Option<&[u8]>) -> Result<Channel, Erro
     Ok(endpoint.connect_lazy())
 }
 
-fn bearer_header(token: &Token) -> Result<MetadataValue<tonic::metadata::Ascii>, Error> {
-    let mut header: MetadataValue<_> = format!("Bearer {}", token.0)
-        .parse()
-        .map_err(|_| invalid(TOKEN_ENV))?;
-    header.set_sensitive(true);
-    Ok(header)
-}
-
 fn invalid(name: &'static str) -> Error {
     Error::InvalidValue {
         name,
         value: String::from("<redacted>"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_authorization_header_is_sensitive() {
-        let header = bearer_header(&Token::new("tok-abc")).map_err(|_| ());
-        assert!(header.is_ok_and(|header| header.is_sensitive()));
     }
 }

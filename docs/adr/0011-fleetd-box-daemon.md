@@ -1,6 +1,6 @@
 # fleetd box daemon
 
-Status: Accepted. The "No git" rule is superseded in part by ADR-0020 and ADR-0024 (built, run by the daemon).
+Status: Accepted. Amended by ADR-0088 (Proposed): a Managed Box drains and calls `Retire`, and a retired box does not turn `lost`. The "No git" rule is superseded in part by ADR-0020 and ADR-0024 (built, run by the daemon).
 
 Hooks, workmux and pueue each hold part of what a Box is doing. workmux has no status-change or exit hook, and a `claude -p` run reports its cost only in its own output. Today the laptop reads Box state over ssh, so state exists only while the laptop is awake and polling.
 

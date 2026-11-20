@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fleet_core::{HookAllowlist, Identity, Redactor};
@@ -10,13 +10,16 @@ use sd_notify::NotifyState;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Error;
 use crate::app::{AppState, hook_router, hook_socket_router, socket_router};
+use crate::backoff::SystemRandom;
 use crate::config::Config;
+use crate::enrol::{EnrolFailure, Enrolment, GrpcEnroller, Timing};
+use crate::enrol_store::{DEFAULT_PATH as SAVED_TOKEN_PATH, TokenStore};
 use crate::env_launcher::{DEFAULT_RUN_ROOT, SystemdSetupLauncher};
 use crate::events::Limits;
 use crate::heartbeat::Heartbeat;
@@ -24,6 +27,7 @@ use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
 use crate::jobs::{self, JobPoller};
 use crate::managed_settings;
+use crate::poller::SERVER_URL_ENV;
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
@@ -354,7 +358,18 @@ pub async fn run_with_env(
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let identity = read_identity(config.box_name.as_deref());
+    tokio::pin!(shutdown);
+    let managed =
+        match enrol_at_boot(&config, check_managed_env(&config, env), shutdown.as_mut()).await? {
+            Booted::Stopped => return Ok(()),
+            Booted::Managed(enrolment) => Some(*enrolment),
+            Booted::Static => None,
+        };
+    let identity = match &managed {
+        Some(enrolment) => read_identity(Some(enrolment.box_name())),
+        None => read_identity(config.box_name.as_deref()),
+    };
+    let token = managed.as_ref().map(Enrolment::token);
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
     for warning in &config.warnings {
         tracing::warn!("{warning}");
@@ -369,7 +384,10 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let heartbeat = match Heartbeat::from_env(env) {
+    let heartbeat = match token.as_ref().map_or_else(
+        || Heartbeat::from_env(env),
+        |token| Heartbeat::from_env_shared(env, token),
+    ) {
         Ok(target) => target.map(|target| match update.health.clone() {
             Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
             None => target,
@@ -395,6 +413,7 @@ pub async fn run_with_env(
     let jobs = match jobs::build(
         &config,
         env,
+        token.as_ref(),
         &identity.box_name,
         redactor.clone(),
         hub.clone(),
@@ -406,6 +425,9 @@ pub async fn run_with_env(
             None
         }
     };
+    let (renew_stop, renew_signal) = watch::channel(false);
+    let expiry = Expiry::default();
+    let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
     let outcome = run_with_hub(
         config,
         store,
@@ -417,13 +439,104 @@ pub async fn run_with_env(
         update,
         Path::new(systemd::DEFAULT_RUN_DIR),
         Path::new(managed_settings::DEFAULT_PATH),
-        shutdown,
+        expiry.or_expired(shutdown),
     )
     .await;
+    let _ = renew_stop.send(true);
+    if let Some(task) = renewal.as_mut()
+        && tokio::time::timeout(SHUTDOWN_GRACE, &mut *task)
+            .await
+            .is_err()
+    {
+        task.abort();
+    }
     if let Some(task) = updater_task {
         task.abort();
     }
-    outcome
+    expiry.finish(outcome)
+}
+
+#[derive(Default)]
+struct Expiry {
+    failure: Arc<OnceLock<EnrolFailure>>,
+    seen: Arc<Notify>,
+}
+
+impl Expiry {
+    async fn or_expired(&self, shutdown: impl Future<Output = ()>) {
+        tokio::select! {
+            () = shutdown => {}
+            () = self.seen.notified() => {}
+        }
+    }
+
+    fn finish(&self, outcome: Result<(), Error>) -> Result<(), Error> {
+        outcome.and_then(|()| {
+            self.failure
+                .get()
+                .map_or(Ok(()), |failure| Err(Error::Enrol(*failure)))
+        })
+    }
+}
+
+fn spawn_renewal(
+    enrolment: Enrolment<GrpcEnroller>,
+    stop: watch::Receiver<bool>,
+    expiry: &Expiry,
+) -> JoinHandle<()> {
+    let failure = expiry.failure.clone();
+    let seen = expiry.seen.clone();
+    tokio::spawn(async move {
+        if let Err(err) = enrolment.renew(wait_for(stop)).await {
+            let _ = failure.set(err);
+            seen.notify_one();
+        }
+    })
+}
+
+enum Booted {
+    Static,
+    Managed(Box<Enrolment<GrpcEnroller>>),
+    Stopped,
+}
+
+fn check_managed_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
+    if config.managed.is_none() {
+        return Ok(());
+    }
+    if env(crate::poller::TOKEN_ENV).is_some_and(|token| !token.is_empty()) {
+        return Err(Error::Managed(
+            "FLEET_TOKEN is set; a managed box enrols for its token",
+        ));
+    }
+    if env(SERVER_URL_ENV).is_none_or(|url| url.is_empty()) {
+        return Err(Error::Managed("FLEET_SERVER_URL is not set"));
+    }
+    Ok(())
+}
+
+async fn enrol_at_boot(
+    config: &Config,
+    checked: Result<(), Error>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Booted, Error> {
+    checked?;
+    let Some(managed) = &config.managed else {
+        tracing::info!("static box: using the configured box token, no enrolment");
+        return Ok(Booted::Static);
+    };
+    tracing::info!("managed box: enrolling for a box token");
+    let booted = Enrolment::boot_with_store(
+        GrpcEnroller::new(&managed.enrol_url)?,
+        managed.token_file.clone(),
+        Some(TokenStore::new(SAVED_TOKEN_PATH)),
+        SystemRandom::new(),
+        Timing::default(),
+    );
+    tokio::select! {
+        enrolled = booted => enrolled.map(|enrolment| Booted::Managed(Box::new(enrolment))).map_err(Error::Enrol),
+        () = shutdown => Ok(Booted::Stopped),
+    }
 }
 
 type Bound = (TcpListener, SocketAddr, UnixListener, Option<UnixListener>);
@@ -1002,7 +1115,7 @@ mod tests {
 
     fn fake_systemctl() -> &'static Path {
         use std::os::unix::fs::PermissionsExt;
-        static DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+        static DIR: OnceLock<TempDir> = OnceLock::new();
         let dir = DIR.get_or_init(|| {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("systemctl");
@@ -1130,6 +1243,27 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         let out = String::from_utf8(sink.0.lock().unwrap().clone())?;
         assert!(out.contains("WARN") && out.contains("http hooks"), "{out}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boot_logs_the_chosen_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut config = test_config(&dir, 0)?;
+        config.managed = None;
+        let booted = enrol_at_boot(&config, Ok(()), std::future::pending()).await?;
+        assert!(matches!(booted, Booted::Static));
+        let out = String::from_utf8(sink.0.lock().unwrap().clone())?;
+        assert!(
+            out.contains("static box: using the configured box token"),
+            "{out}"
+        );
         Ok(())
     }
 

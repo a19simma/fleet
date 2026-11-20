@@ -12,7 +12,11 @@ use axum::Router;
 use axum::routing::get;
 use fleet_server::auth::BearerAuth;
 use fleet_server::auth::client_identity::ClientIdentity;
-use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks};
+use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks, SystemClock, TokenVerifier};
+use fleet_server::auth::enrol_verifier::EnrolVerifier;
+use fleet_server::boxes::{
+    BoxControl, BoxManager, KubePlatform, RECONCILE_INTERVAL, run_reconciler,
+};
 use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
     Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds,
@@ -30,11 +34,14 @@ use fleet_server::cred::release::ReleaseFetcher;
 use fleet_server::cred::repo_store::RepoStore;
 use fleet_server::cred::repo_verify::{GithubVerifier, RepoVerifiers};
 use fleet_server::cred::store::{AppIdCheck, AppLane, CredentialStore};
+use fleet_server::cred::users::EnrolTtl;
 use fleet_server::cred::{CredentialService, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
-use fleet_server::service::{UpdateRelay, build_web, serve_internal, serve_with_environments};
+use fleet_server::service::{
+    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_boxes,
+};
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
 use fleet_server::update_feed::{FeedCache, FeedPoller, FeedSource, ReleaseFeed, SystemJitter};
@@ -49,6 +56,60 @@ use tracing_subscriber::EnvFilter;
 const MAX_CONNECTIONS: u32 = 10;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_TIMEOUT_MS: &str = "10000";
+
+/// The only text of a refused start when boxes are on and no cluster client can be built.
+const BOXES_CLIENT_FAILED: &str = "cannot build the Kubernetes client for managed boxes";
+
+/// What `FLEET_BOXES_IMAGE` turns on: the control handle for the admin RPCs and the reconciler
+/// task. Both are `None` while boxes are off.
+struct Boxes {
+    control: Option<Arc<dyn BoxControl>>,
+    reconciler: Option<JoinHandle<()>>,
+}
+
+/// Builds the box manager over the cluster client from `client` and starts its reconciler,
+/// which ends when `stop_rx` holds `true`. Does nothing while `config.boxes` is `None`.
+///
+/// # Errors
+///
+/// Returns [`BOXES_CLIENT_FAILED`] when `client` fails. The cause is dropped so no cluster
+/// detail reaches the message.
+async fn managed_boxes<E>(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    stop_rx: watch::Receiver<bool>,
+    client: impl Future<Output = Result<kube::Client, E>>,
+) -> Result<Boxes, BoxError> {
+    let Some(boxes) = config.boxes.clone() else {
+        return Ok(Boxes {
+            control: None,
+            reconciler: None,
+        });
+    };
+    let client = client
+        .await
+        .map_err(|_| BoxError::from(BOXES_CLIENT_FAILED))?;
+    let platform = KubePlatform::new(client, boxes.clone());
+    let manager = Arc::new(BoxManager::new(pool.clone(), platform, boxes));
+    let reconciler = tokio::spawn(run_reconciler(
+        Arc::clone(&manager),
+        RECONCILE_INTERVAL,
+        stop_rx,
+    ));
+    tracing::info!("managed boxes on");
+    Ok(Boxes {
+        control: Some(manager),
+        reconciler: Some(reconciler),
+    })
+}
+
+async fn join_reconciler(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task
+        && let Err(err) = task.await
+    {
+        tracing::error!(panicked = err.is_panic(), "box reconciler task died");
+    }
+}
 
 async fn termination() {
     let terminate = async {
@@ -297,10 +358,32 @@ async fn run() -> Result<(), BoxError> {
     run_with(Config::from_env()?).await
 }
 
+/// Spawns the reaper and the retention sweep, both ending when `stop_rx` flips.
+fn spawn_sweeps(
+    store: &Store,
+    config: &Config,
+    stop_rx: &watch::Receiver<bool>,
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let reaper = tokio::spawn(run_reaper(
+        store.clone(),
+        DEFAULT_REAP_PERIOD,
+        stop_rx.clone(),
+        None,
+    ));
+    let retention = tokio::spawn(run_retention(
+        store.clone(),
+        config.retention,
+        config.retention_interval,
+        stop_rx.clone(),
+        None,
+    ));
+    (reaper, retention)
+}
+
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
-    let client = internal_identity(&config)?;
+    let Identities { client, enrol } = identities(&config)?;
     let github_app = load_github_app(&config).await?;
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
@@ -327,12 +410,14 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
     let internal = bind_internal(config.internal_listen, client).await?;
+    let enrol = bind_internal(config.enrol_listen, enrol).await?;
     let health = TcpListener::bind(config.health_listen).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         grpc = %config.listen,
         health = %config.health_listen,
         internal = ?config.internal_listen,
+        enrol = ?config.enrol_listen,
         "fleet-server started"
     );
 
@@ -345,20 +430,13 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         signal_stop.send_replace(true);
     });
 
-    let reaper = tokio::spawn(run_reaper(
-        store.clone(),
-        DEFAULT_REAP_PERIOD,
-        stop_rx.clone(),
-        None,
-    ));
-    let retention = tokio::spawn(run_retention(
-        store.clone(),
-        config.retention,
-        config.retention_interval,
-        stop_rx.clone(),
-        None,
-    ));
+    let (reaper, retention) = spawn_sweeps(&store, &config, &stop_rx);
     let (update, feed_task) = update_relay(&config, &pool, stop_rx.clone())?;
+    let Boxes {
+        control: box_control,
+        reconciler,
+    } = managed_boxes(&config, &pool, stop_rx.clone(), kube::Client::try_default()).await?;
+    let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
     let internal_server = internal_server(
         Internal {
@@ -372,12 +450,11 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         stop_rx.clone(),
     );
     let grpc_server = async {
-        serve_with_environments(
+        serve_with_boxes(
             &store,
             &auth,
             web,
-            credential_service,
-            environment_service,
+            (credential_service, environment_service, box_control),
             update,
             grpc,
             stopped(stop_rx.clone()),
@@ -392,13 +469,15 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             .await
             .map_err(BoxError::from)
     };
-    let served =
-        async { tokio::try_join!(grpc_server, internal_server, health_server).map(|_| ()) };
+    let served = async {
+        tokio::try_join!(grpc_server, internal_server, enrol_server, health_server).map(|_| ())
+    };
     let result = supervise(served, reaper, &stop_tx).await;
     if let Err(err) = retention.await {
         tracing::error!(panicked = err.is_panic(), "retention task died");
     }
     join_feed(feed_task).await;
+    join_reconciler(reconciler).await;
     result?;
     tracing::info!("fleet-server stopped");
     Ok(())
@@ -422,21 +501,71 @@ async fn bind_internal<C>(
 const INTERNAL_WITHOUT_CLIENTS: &str =
     "FLEET_INTERNAL_LISTEN is set without FLEET_INTERNAL_CLIENTS: refusing to start";
 
-/// Builds the client identity check of the internal listener: a [`ClientVerifier`] over the API
-/// server JWKS for the configured issuer and allowlist. `None` when the listener is off.
+/// Refused start: the enrolment listener is on and no issuer and JWKS settings are configured.
+const ENROL_WITHOUT_IDENTITY: &str =
+    "FLEET_ENROL_LISTEN is set without FLEET_INTERNAL_ISSUER: refusing to start";
+
+/// The token verifiers of the listeners that are on. Both share one key cache.
+struct Identities {
+    client: Option<ClientIdentity>,
+    enrol: Option<EnrolVerifier<HttpsJwks, SystemClock>>,
+}
+
+/// Builds the verifiers over one [`TokenVerifier`] on the API server JWKS: a [`ClientVerifier`]
+/// for the internal listener's allowlist and an [`EnrolVerifier`] for the enrolment listener.
+/// Each is `None` when its listener is off.
 ///
 /// # Errors
 ///
-/// Refuses with [`INTERNAL_WITHOUT_CLIENTS`] when the listener is on without an allowlist.
-fn internal_identity(config: &Config) -> Result<Option<ClientIdentity>, BoxError> {
-    match (config.internal_listen, config.internal_client.as_ref()) {
-        (None, _) => Ok(None),
-        (Some(_), Some(identity)) => Ok(Some(ClientIdentity::new(ClientVerifier::new(
-            identity,
-            HttpsJwks::new(identity),
-        )))),
-        (Some(_), None) => Err(INTERNAL_WITHOUT_CLIENTS.into()),
+/// Refuses with [`INTERNAL_WITHOUT_CLIENTS`] when the internal listener is on without an
+/// allowlist, and with [`ENROL_WITHOUT_IDENTITY`] when the enrolment listener is on without the
+/// issuer settings.
+fn identities(config: &Config) -> Result<Identities, BoxError> {
+    let identity = config.internal_client.as_ref();
+    if config.internal_listen.is_some() && identity.is_none() {
+        return Err(INTERNAL_WITHOUT_CLIENTS.into());
     }
+    if config.enrol_listen.is_some() && identity.is_none() {
+        return Err(ENROL_WITHOUT_IDENTITY.into());
+    }
+    let Some(identity) = identity else {
+        return Ok(Identities {
+            client: None,
+            enrol: None,
+        });
+    };
+    let core = Arc::new(TokenVerifier::new(
+        identity.issuer().to_owned(),
+        HttpsJwks::new(identity),
+        SystemClock,
+    ));
+    Ok(Identities {
+        client: config.internal_listen.map(|_| {
+            ClientIdentity::new(ClientVerifier::with_core(
+                Arc::clone(&core),
+                identity.clients().to_vec(),
+            ))
+        }),
+        enrol: config.enrol_listen.map(|_| EnrolVerifier::new(core)),
+    })
+}
+
+/// Serves the enrolment listener until `stop` flips, or resolves at once when
+/// `FLEET_ENROL_LISTEN` is unset.
+fn enrol_server(
+    users: Users,
+    incoming: Option<(TcpIncoming, EnrolVerifier<HttpsJwks, SystemClock>)>,
+    stop: watch::Receiver<bool>,
+) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>> {
+    Box::pin(async move {
+        let Some((incoming, verifier)) = incoming else {
+            return Ok(());
+        };
+        let handler = EnrolHandler::new(users, Arc::new(verifier), EnrolTtl::default());
+        serve_enrol(handler, incoming, stopped(stop))
+            .await
+            .map_err(BoxError::from)
+    })
 }
 
 /// Logs a warning for each listener bound off the loopback interface.
@@ -699,12 +828,10 @@ mod tests {
 
     #[test]
     fn internal_identity_is_built_only_for_a_configured_listener() {
-        assert!(
-            internal_identity(&internal_config(false))
-                .unwrap()
-                .is_none()
-        );
-        assert!(internal_identity(&internal_config(true)).unwrap().is_some());
+        let off = identities(&internal_config(false)).unwrap();
+        assert!(off.client.is_none() && off.enrol.is_none());
+        let on = identities(&internal_config(true)).unwrap();
+        assert!(on.client.is_some() && on.enrol.is_none());
     }
 
     #[tokio::test]
@@ -715,6 +842,37 @@ mod tests {
         assert_eq!(err.to_string(), INTERNAL_WITHOUT_CLIENTS);
         let configured = run_with(internal_config(true)).await.unwrap_err();
         assert_ne!(configured.to_string(), INTERNAL_WITHOUT_CLIENTS);
+    }
+
+    fn enrol_config() -> Config {
+        Config::from_lookup(|var| match var {
+            "FLEET_DATABASE_URL" => Some("postgres://127.0.0.1:1/db".to_owned()),
+            "FLEET_TOKEN" => Some(TOKEN.to_owned()),
+            "FLEET_ENROL_LISTEN" => Some("127.0.0.1:0".to_owned()),
+            "FLEET_INTERNAL_ISSUER" => {
+                Some("https://kubernetes.default.svc.cluster.local".to_owned())
+            }
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn enrol_verifier_is_built_only_for_a_configured_enrol_listener() {
+        let on = identities(&enrol_config()).unwrap();
+        assert!(on.enrol.is_some() && on.client.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_an_enrol_listener_without_the_issuer_settings() {
+        let mut config = enrol_config();
+        config.internal_client = None;
+        assert_eq!(
+            run_with(config).await.unwrap_err().to_string(),
+            ENROL_WITHOUT_IDENTITY
+        );
+        let configured = run_with(enrol_config()).await.unwrap_err();
+        assert_ne!(configured.to_string(), ENROL_WITHOUT_IDENTITY);
     }
 
     fn unreachable_db(repo_hosts: Option<&'static str>) -> Config {
@@ -743,9 +901,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_logs_the_repo_hosts_warning_before_connecting() {
-        let set = run_logged(unreachable_db(Some(""))).await;
+        let set = Box::pin(run_logged(unreachable_db(Some("")))).await;
         assert_eq!(set.matches("FLEET_REPO_HOSTS is set").count(), 1, "{set}");
-        let unset = run_logged(unreachable_db(None)).await;
+        let unset = Box::pin(run_logged(unreachable_db(None))).await;
         assert_eq!(unset.matches("FLEET_REPO_HOSTS").count(), 0, "{unset}");
     }
 
@@ -1045,5 +1203,69 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 0);
         }
+    }
+
+    const IMAGE: &str = "registry.example.org/fleet/box@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn boxes_config() -> Config {
+        let mut config = config(None);
+        config.boxes = Some(
+            fleet_server::boxes::BoxesConfig::new(fleet_server::boxes::BoxesSettings::defaults(
+                IMAGE,
+            ))
+            .unwrap(),
+        );
+        config
+    }
+
+    fn lazy_pool() -> sqlx::PgPool {
+        sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/db").unwrap()
+    }
+
+    fn mock_client() -> kube::Client {
+        use axum::http::{Request, Response};
+        use kube::client::Body;
+        let (service, _handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        kube::Client::new(service, "fleet-boxes")
+    }
+
+    #[tokio::test]
+    async fn boxes_off_builds_nothing_and_never_asks_for_a_client() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let built = managed_boxes(&config(None), &lazy_pool(), stop_rx, async {
+            Err::<kube::Client, _>("unreachable")
+        })
+        .await
+        .unwrap();
+        assert!(built.control.is_none() && built.reconciler.is_none());
+    }
+
+    #[tokio::test]
+    async fn boxes_on_without_a_cluster_client_refuses_start_with_a_fixed_message() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let err = managed_boxes(&boxes_config(), &lazy_pool(), stop_rx, async {
+            Err::<kube::Client, _>("kubeconfig at /secret/path is unreadable")
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), BOXES_CLIENT_FAILED);
+    }
+
+    #[tokio::test]
+    async fn boxes_on_starts_a_reconciler_that_ends_on_the_stop_flag() {
+        let (stop_tx, stop_rx) = watch::channel(true);
+        let built = managed_boxes(&boxes_config(), &lazy_pool(), stop_rx, async {
+            Ok::<_, std::convert::Infallible>(mock_client())
+        })
+        .await
+        .unwrap();
+        assert!(built.control.is_some());
+        let task = built.reconciler.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stop_tx);
     }
 }

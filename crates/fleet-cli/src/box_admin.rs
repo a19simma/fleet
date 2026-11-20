@@ -1,0 +1,156 @@
+//! `fleet box create|delete|list`: admin control of Managed Boxes (ADR-0088).
+//!
+//! Every server-supplied field prints through [`Scrub`]. A refusal prints fixed text and never a
+//! server message or an input. The caller needs an admin API token: the static client token
+//! names no person and is refused by the server.
+
+use std::io::Write;
+
+use clap::Subcommand;
+use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
+use fleet_proto::v1::{
+    CreateManagedBoxRequest, DeleteManagedBoxRequest, ListManagedBoxesRequest, ManagedBoxInfo,
+};
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+use super::{Bearer, CliError, Scrub};
+
+/// A `FleetManagedBoxes` client carrying the bearer token.
+pub(crate) type ManagedBoxesClient = FleetManagedBoxesClient<InterceptedService<Channel, Bearer>>;
+
+const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\tretired";
+
+/// A `fleet box` action.
+#[derive(Debug, Subcommand)]
+pub enum BoxAction {
+    /// Start a box for a user. Needs an admin token.
+    Create {
+        /// The user's numeric id.
+        #[arg(long = "for", value_name = "USER", allow_hyphen_values = true)]
+        user: String,
+    },
+    /// Stop a box and revoke its tokens. The home volume stays.
+    Delete {
+        /// Box id, as listed.
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// List the most recent boxes: id, name, user, state, times and retire reason.
+    List,
+}
+
+fn refuse(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "an admin API token is required to manage boxes",
+        Code::FailedPrecondition => "managed boxes are off on this server",
+        Code::InvalidArgument => "the server refused the id",
+        Code::NotFound => "no such user or box",
+        Code::AlreadyExists => "the user already has a box",
+        Code::ResourceExhausted => "no free box slot",
+        Code::Aborted => "another box operation is running, retry",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server or the cluster is unavailable",
+        _ => "the request failed",
+    })
+}
+
+/// Checks a user or box id before any request.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] naming `what` unless the text is plain digits that fit a positive
+/// `i64`. The message never repeats the value.
+pub(crate) fn parse_id(what: &str, text: &str) -> Result<u64, CliError> {
+    Some(text)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .and_then(|id| u64::try_from(id).ok())
+        .ok_or_else(|| CliError::Usage(format!("{what}: a positive whole number")))
+}
+
+fn row(scrub: &Scrub, info: &ManagedBoxInfo) -> String {
+    let optional = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), |v| scrub.ident(v))
+    };
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        info.id,
+        scrub.ident(&info.name),
+        info.owner_user_id,
+        scrub.ident(&info.state),
+        scrub.ident(&info.created_at),
+        optional(&info.ready_at),
+        scrub.ident(&info.last_activity_at),
+        optional(&info.retire_reason),
+    )
+}
+
+/// Creates the user's box and prints its row.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn create(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    user_id: u64,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .create_managed_box(CreateManagedBoxRequest { user_id })
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{}", row(scrub, &info))?;
+    Ok(())
+}
+
+/// Deletes the box and prints its final row.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn delete(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    id: u64,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .delete_managed_box(DeleteManagedBoxRequest { id })
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{}", row(scrub, &info))?;
+    Ok(())
+}
+
+/// Prints the header and one line per box.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn list(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = client
+        .list_managed_boxes(ListManagedBoxesRequest {})
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{HEADER}")?;
+    for info in &reply.boxes {
+        writeln!(out, "{}", row(scrub, info))?;
+    }
+    Ok(())
+}

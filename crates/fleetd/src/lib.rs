@@ -21,6 +21,9 @@ mod config;
 pub mod connect_proxy;
 pub mod cred;
 mod dump;
+pub mod enrol;
+pub mod enrol_config;
+pub mod enrol_store;
 pub mod env_launcher;
 pub mod env_setup;
 pub mod envd;
@@ -60,6 +63,7 @@ pub mod stuck;
 mod system;
 pub mod systemd;
 pub mod telemetry;
+pub mod token;
 pub mod toolhook;
 pub mod tools;
 pub mod transport;
@@ -73,6 +77,7 @@ pub use config::{
     SecretsFile,
 };
 pub use dump::dump;
+pub use enrol_config::ManagedConfig;
 pub use error::Error;
 pub use events::{Enqueued, Limits, OVERFLOW_KIND, QueuedEvent};
 pub use hook::{forward_hook, run_hook};

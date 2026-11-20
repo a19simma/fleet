@@ -11,11 +11,11 @@ use fleet_proto::v1::fleet_ingest_client::FleetIngestClient;
 use fleet_proto::v1::{HeartbeatReply, HeartbeatRequest};
 use tokio::time::{Instant, MissedTickBehavior};
 use tonic::Request;
-use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::Channel;
 
 use crate::Store;
 use crate::system::now_ms;
+use crate::token::Token;
 use crate::transport::endpoint;
 
 /// Time between heartbeats. The server marks a box stale after 90 seconds of silence.
@@ -87,7 +87,7 @@ impl std::error::Error for TargetError {}
 /// A server to heartbeat to, with the bearer token for it.
 pub struct Heartbeat {
     channel: Channel,
-    authorization: MetadataValue<Ascii>,
+    token: Token,
     period: Duration,
     on_success: Option<Arc<dyn Fn() + Send + Sync>>,
     on_reply: Option<ReplyHook>,
@@ -123,16 +123,24 @@ impl Heartbeat {
     /// Fails when the URL is not an endpoint, or the token is empty or not valid in a
     /// header.
     pub fn new_with_ca(url: &str, token: &str, ca_pem: Option<&[u8]>) -> Result<Self, TargetError> {
+        Self::shared(url, &Token::new(token), ca_pem)
+    }
+
+    /// Like [`Heartbeat::new_with_ca`], reading the token from `token` on every call, so a
+    /// renewal reaches this target.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the URL is not an endpoint, or the token is empty or not valid in a header.
+    pub fn shared(url: &str, token: &Token, ca_pem: Option<&[u8]>) -> Result<Self, TargetError> {
         let endpoint = endpoint(url, ca_pem).map_err(|_| TargetError::InvalidUrl)?;
-        if token.is_empty() {
+        if token.current().is_empty() {
             return Err(TargetError::MissingToken);
         }
-        let mut authorization = MetadataValue::try_from(format!("Bearer {token}"))
-            .map_err(|_| TargetError::InvalidToken)?;
-        authorization.set_sensitive(true);
+        token.header().map_err(|_| TargetError::InvalidToken)?;
         Ok(Self {
             channel: endpoint.connect_lazy(),
-            authorization,
+            token: token.clone(),
             period: HEARTBEAT_PERIOD,
             on_success: None,
             on_reply: None,
@@ -177,6 +185,21 @@ impl Heartbeat {
         Self::new(&url, &token).map(Some)
     }
 
+    /// Like [`Heartbeat::from_env`], with the token read from `token` instead of `FLEET_TOKEN`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the URL is set and [`Heartbeat::shared`] rejects it or the token.
+    pub fn from_env_shared(
+        env: &dyn Fn(&str) -> Option<String>,
+        token: &Token,
+    ) -> Result<Option<Self>, TargetError> {
+        let Some(url) = env("FLEET_SERVER_URL").filter(|url| !url.is_empty()) else {
+            return Ok(None);
+        };
+        Self::shared(&url, token, None).map(Some)
+    }
+
     /// Sends a heartbeat now and then once per period until `shutdown` resolves.
     ///
     /// A failed call logs a warning with the status code only and waits for the next
@@ -206,10 +229,14 @@ impl Heartbeat {
     }
 
     async fn send(&self, client: &mut FleetIngestClient<Channel>, request: HeartbeatRequest) {
+        let Ok(authorization) = self.token.header() else {
+            tracing::warn!("heartbeat failed: token is not usable");
+            return;
+        };
         let mut request = Request::new(request);
         request
             .metadata_mut()
-            .insert("authorization", self.authorization.clone());
+            .insert("authorization", authorization);
         match tokio::time::timeout(REQUEST_TIMEOUT, client.heartbeat(request)).await {
             Ok(Ok(reply)) => {
                 if let Some(hook) = &self.on_success {

@@ -1,0 +1,120 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fleet-boxes-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  variables:
+    - name: registryPrefix
+      expression: "'registry.example/fleet/fleet-box@sha256:'"
+    - name: spec
+      expression: "object.spec"
+  validations:
+    - expression: "variables.spec.containers.size() == 1"
+      message: "a box pod has exactly one container"
+    - expression: "!has(variables.spec.initContainers) || variables.spec.initContainers.size() == 0"
+      message: "a box pod has no init containers"
+    - expression: "!has(variables.spec.ephemeralContainers) || variables.spec.ephemeralContainers.size() == 0"
+      message: "a box pod has no ephemeral containers"
+    - expression: "has(variables.spec.runtimeClassName) && variables.spec.runtimeClassName == 'kata-qemu'"
+      message: "runtimeClassName must be kata-qemu"
+    - expression: "has(variables.spec.serviceAccountName) && variables.spec.serviceAccountName == 'fleet-box'"
+      message: "serviceAccountName must be fleet-box"
+    - expression: "has(variables.spec.automountServiceAccountToken) && variables.spec.automountServiceAccountToken == false"
+      message: "automountServiceAccountToken must be false"
+    - expression: "variables.spec.containers.all(c, c.image.startsWith(variables.registryPrefix) && c.image.matches('@sha256:[0-9a-f]{64}$'))"
+      message: "the image must be digest pinned from the box registry"
+    - expression: "!has(variables.spec.hostNetwork) || variables.spec.hostNetwork == false"
+      message: "hostNetwork is not allowed"
+    - expression: "!has(variables.spec.hostPID) || variables.spec.hostPID == false"
+      message: "hostPID is not allowed"
+    - expression: "!has(variables.spec.hostIPC) || variables.spec.hostIPC == false"
+      message: "hostIPC is not allowed"
+    - expression: "!has(variables.spec.nodeName) || variables.spec.nodeName == ''"
+      message: "nodeName is not allowed"
+    - expression: "variables.spec.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
+      message: "hostPort is not allowed"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, has(v.emptyDir) || has(v.projected) || has(v.persistentVolumeClaim) || has(v.ephemeral))"
+      message: "volumes are limited to emptyDir, projected, persistentVolumeClaim and ephemeral"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.projected) || v.projected.sources.all(s, has(s.serviceAccountToken) && s.serviceAccountToken.audience == 'fleet-server-enrol'))"
+      message: "a projected volume holds only a fleet-server-enrol token"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.ephemeral) || (has(v.ephemeral.volumeClaimTemplate.spec.storageClassName) && v.ephemeral.volumeClaimTemplate.spec.storageClassName == 'fleet-box-scratch'))"
+      message: "an ephemeral volume uses the fleet-box-scratch class"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.persistentVolumeClaim) || v.persistentVolumeClaim.claimName.matches('^home-[0-9]+$'))"
+      message: "a claim volume names a home PVC"
+    - expression: "variables.spec.containers.all(c, (!has(c.command) || c.command == ['/sbin/init']) && !has(c.args) && !has(c.envFrom) && !has(c.lifecycle))"
+      message: "a box container runs /sbin/init with no args, envFrom or hooks"
+    - expression: "variables.spec.containers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom)))"
+      message: "a box container env holds literal values only"
+    - expression: "!has(variables.spec.hostAliases) || variables.spec.hostAliases.size() == 0"
+      message: "hostAliases is not allowed"
+    - expression: "!has(variables.spec.dnsConfig)"
+      message: "dnsConfig is not allowed"
+    - expression: "!has(variables.spec.dnsPolicy) || variables.spec.dnsPolicy == 'ClusterFirst'"
+      message: "dnsPolicy must be ClusterFirst"
+    - expression: "!has(variables.spec.hostUsers) || variables.spec.hostUsers == false"
+      message: "hostUsers true is not allowed"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.projected) || v.projected.sources.all(s, has(s.serviceAccountToken.expirationSeconds) && s.serviceAccountToken.expirationSeconds <= 3600))"
+      message: "a projected token expires within 3600 seconds"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.ephemeral) || (!has(v.ephemeral.volumeClaimTemplate.spec.volumeName) && !has(v.ephemeral.volumeClaimTemplate.spec.dataSource) && !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef)))"
+      message: "an ephemeral volume pins no volume and has no data source"
+    - expression: "variables.spec.containers.all(c, has(c.resources) && has(c.resources.requests) && has(c.resources.limits) && 'cpu' in c.resources.requests && 'memory' in c.resources.requests && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)"
+      message: "requests and limits for cpu and memory are required"
+    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['cpu']).compareTo(quantity('1')) == 0 && quantity(c.resources.limits['cpu']).compareTo(quantity('1')) == 0)"
+      message: "cpu requests and limits must be 1"
+    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['memory']).compareTo(quantity('2Gi')) == 0 && quantity(c.resources.limits['memory']).compareTo(quantity('2Gi')) == 0)"
+      message: "memory requests and limits must be 2Gi"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fleet-boxes-pods
+spec:
+  policyName: fleet-boxes-pods
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: fleet-boxes
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fleet-boxes-claims
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["persistentvolumeclaims"]
+  validations:
+    - expression: "has(object.spec.storageClassName) && object.spec.storageClassName in ['fleet-box-home', 'fleet-box-scratch']"
+      message: "storageClassName must be fleet-box-home or fleet-box-scratch"
+    - expression: "!has(object.spec.volumeName) && !has(object.spec.dataSource) && !has(object.spec.dataSourceRef)"
+      message: "a claim pins no volume and has no data source"
+    - expression: "has(object.spec.resources.requests) && 'storage' in object.spec.resources.requests && quantity(object.spec.resources.requests['storage']).compareTo(quantity('8Gi')) <= 0"
+      message: "a claim requests at most 8Gi"
+    - expression: "object.spec.storageClassName != 'fleet-box-home' || (quantity(object.spec.resources.requests['storage']).compareTo(quantity('2Gi')) <= 0 && object.spec.accessModes == ['ReadWriteOncePod'] && (!has(object.spec.volumeMode) || object.spec.volumeMode == 'Filesystem'))"
+      message: "a home claim is ReadWriteOncePod, Filesystem and at most 2Gi"
+    - expression: "object.spec.storageClassName != 'fleet-box-scratch' || (has(object.spec.volumeMode) && object.spec.volumeMode == 'Block')"
+      message: "a scratch claim is volumeMode Block"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fleet-boxes-claims
+spec:
+  policyName: fleet-boxes-claims
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: fleet-boxes

@@ -18,6 +18,8 @@ chacha20poly1305.workspace = true
 fleet-core.workspace = true
 fleet-forge.workspace = true
 fleet-proto.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -46,7 +48,12 @@ url = "2.5.8"
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 base64 = "0.22"
 
+[features]
+test-support = []
+
 [dev-dependencies]
+fleet-server = { path = ".", features = ["test-support"] }
+tower-test = "0.4.0"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }

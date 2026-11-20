@@ -1,6 +1,6 @@
 # Job queue, claim and lease
 
-Status: Accepted. The pueue runner, `CLAIMED` state, heartbeat lease and `retry_on_lost` are superseded by ADR-0020 (built, run by the daemon) and ADR-0021 (built in the server and the daemon).
+Status: Accepted. Amended by ADR-0088: the KEDA seam is replaced by a reconciler in fleet-server that drives box pods from its own queue state, and the pull-only rule holds. The pueue runner, `CLAIMED` state, heartbeat lease and `retry_on_lost` are superseded by ADR-0020 (built, run by the daemon) and ADR-0021 (built in the server and the daemon).
 
 A KEDA work queue will later feed Jobs, each a prompt. The first design choices fix how a Box gets work and how a lost Box is told from a slow one.
 

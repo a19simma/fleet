@@ -1,0 +1,419 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-0
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop30
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-1
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop31
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-2
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop32
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-3
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop33
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-4
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop34
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-5
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop35
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-6
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop36
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-7
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop37
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-8
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop38
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-scratch-9
+spec:
+  capacity:
+    storage: 8Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-scratch
+  volumeMode: Block
+  local:
+    path: /dev/loop39
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-0
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/0
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-1
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/1
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-2
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/2
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-3
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/3
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-4
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/4
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-5
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/5
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-6
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/6
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-7
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/7
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-8
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/8
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: fleet-box-home-9
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: ["ReadWriteOncePod"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fleet-box-home
+  volumeMode: Filesystem
+  local:
+    path: /var/lib/fleet-box/home/9
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: fleet.dev/sandbox
+              operator: In
+              values: ["true"]
