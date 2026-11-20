@@ -1,7 +1,11 @@
 //! Managed Box rows and the enrolment exchange store (ADR-0088, ADR-0089). They need a
 //! Postgres superuser URL in `DATABASE_URL`.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code asserts by panicking"
+)]
 
 use fleet_core::BoxName;
 use fleet_core::box_token::ENROL_MAX_HOURS;

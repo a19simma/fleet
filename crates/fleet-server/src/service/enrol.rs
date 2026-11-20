@@ -55,7 +55,6 @@ impl<S, C> EnrolHandler<S, C> {
             ttl,
         }
     }
-
 }
 
 impl<S, C> EnrolHandler<S, C>
