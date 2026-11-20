@@ -3,11 +3,7 @@
 //! RPC is served. The tests need a Postgres superuser URL in `DATABASE_URL` and live in their
 //! own binary because each binds sockets.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "test code asserts by panicking"
-)]
+#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
