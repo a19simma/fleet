@@ -84,6 +84,21 @@ run = """
 fnox exec --if-missing error -- tofu -chdir=tofu/boxes apply
 """
 
+[tasks."sandbox:enroll"]
+description = "Issue a box token (BOX_N, default 11) for the static sandbox box and store it with the box identity as the fleet-box-static-identity Secret"
+run = """
+fnox exec --if-missing error -- bash -o pipefail -c 'BOX_N=${BOX_N:-11}; kubectl get ns fleet-boxes >/dev/null 2>&1 || kubectl apply -f deploy/sandbox/namespace.yaml; FLEET_CLIENT_TOKEN="$FLEET_AGENT_TOKEN" target/debug/fleet box-token issue box-$BOX_N --label kata-static | { printf "FLEET_TOKEN="; cat; } | kubectl -n fleet-boxes create secret generic fleet-box-static-identity --dry-run=client -o yaml --from-file=secrets.env=/dev/stdin --from-literal=box.env="FLEET_BOX_NAME=box-$BOX_N
+FLEET_SERVER_URL=$FLEET_SERVER_URL" | kubectl apply -f -'
+"""
+
+[tasks."sandbox:apply"]
+description = "Apply the namespace, pull secret copy and static box manifests for the sandbox node"
+run = """
+kubectl apply -f deploy/sandbox/namespace.yaml
+kubectl -n fleet-server get secret harbor-registry -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d["metadata"]; d["metadata"]={"name":m["name"],"namespace":"fleet-boxes"}; json.dump(d,sys.stdout)' | kubectl apply -f -
+kubectl apply -f deploy/sandbox/box.yaml
+"""
+
 [tasks."tofu:validate"]
 description = "Validate the Boxes root without a backend"
 run = """

@@ -1,0 +1,12 @@
+[Unit]
+Description=Format and mount the docker block volume
+Before=dockerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/docker-data.sh
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=dockerd.service

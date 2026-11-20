@@ -1,0 +1,13 @@
+[Unit]
+Description=Install the box identity from the mounted Kubernetes Secret
+Before=fleetd.service
+ConditionPathExists=/run/box-identity/secrets.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/box-enroll.sh
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=fleetd.service
