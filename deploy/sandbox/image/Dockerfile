@@ -27,6 +27,10 @@ RUN base="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}" \
  && ln -sfn /opt/claude/${CLAUDE_VERSION}/claude /usr/local/bin/claude-real \
  && rm /tmp/manifest.json /tmp/claude
 
+ARG BOX_SERVER_URL=
+ARG BOX_ENROL_URL=
+ARG BOX_ALLOW_PLAINTEXT=
+
 COPY fleetd /usr/local/bin/fleetd
 COPY deploy/ /tmp/deploy/
 
@@ -43,7 +47,11 @@ RUN chmod 0755 /usr/local/bin/fleetd \
  && systemd-tmpfiles --create \
  && printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\nclaude_bin = "/usr/local/bin/claude-real"\nagent_env_passthrough = ["DISABLE_UPDATES"]\njobs_dir = "/var/lib/fleet/jobs"\n' >/etc/fleetd/config.toml \
  && cat /tmp/deploy/box-config.toml >>/etc/fleetd/config.toml \
- && echo 'DISABLE_UPDATES=1' >/etc/swarm/box.env \
+ && { echo 'DISABLE_UPDATES=1'; \
+       if [ -n "$BOX_SERVER_URL" ] && [ -n "$BOX_ENROL_URL" ]; then \
+         echo "FLEET_SERVER_URL=$BOX_SERVER_URL"; echo 'FLEETD_MANAGED=1'; echo "FLEETD_ENROL_URL=$BOX_ENROL_URL"; \
+         if [ "$BOX_ALLOW_PLAINTEXT" = 1 ]; then echo 'FLEETD_ALLOW_PLAINTEXT_CREDENTIALS=1'; fi; \
+       fi; } >/etc/swarm/box.env \
  && rm -rf /tmp/deploy
 
 COPY box-enroll.sh /usr/local/bin/box-enroll.sh
