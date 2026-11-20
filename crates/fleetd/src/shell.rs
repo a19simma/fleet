@@ -7,6 +7,10 @@
 //! idle and hard limits, a close frame and the owner's shutdown all end the session and kill the
 //! unit. The service never logs a byte of PTY traffic.
 //!
+//! A Job-target session also ends when the Job's `fleet-agent@<id>.service` unit is no longer
+//! live. The check is the [`JobLiveness`] seam, polled by a watcher task the session aborts on
+//! every exit. The session then reports [`ShellEndReason::Exited`] with no exit code.
+//!
 //! The launcher ([`ShellLauncher`]) and the target lookup ([`ShellSites`]) are seams. The
 //! systemd launcher is the box implementation; [`LocalLauncher`] runs a plain program on a PTY
 //! for tests and hosts without systemd. [`ShellService::serve_session`] works on channels, so a
@@ -35,7 +39,7 @@ use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{ShellBoxFrame, ShellBoxReady, ShellEndReason, ShellEnded, ShellRelayFrame};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
@@ -43,7 +47,7 @@ use tonic::transport::Channel;
 use tonic::{Request, Status};
 
 use crate::system::{fresh_id, now_ms};
-use crate::systemd::Ctl;
+use crate::systemd::{Ctl, is_live, unit_name};
 use crate::token::Token;
 
 /// Account the box target runs as.
@@ -71,6 +75,10 @@ const JOB_SLICE: &str = "system-fleet\\x2dagent.slice";
 const EXIT_POLLS: u32 = 40;
 const EXIT_POLL: Duration = Duration::from_millis(50);
 const TERM: &str = "xterm-256color";
+/// Delay between liveness checks of a Job-target session.
+pub const JOB_POLL: Duration = Duration::from_secs(2);
+
+const SHOW_CAP: usize = 4096;
 
 /// Where one shell runs and as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +148,50 @@ pub trait ShellLauncher: Send + Sync {
 pub trait ShellSites: Send + Sync {
     /// The site for `target`, `None` when the target is unknown, unsafe or absent.
     fn resolve(&self, target: &Target) -> Option<ShellSite>;
+}
+
+/// Says whether a Job still runs. The seam between a Job-target session and the jobs runtime.
+pub trait JobLiveness: Send + Sync {
+    /// Whether the Job `job_id` still has a live unit. Blocks for one `systemctl` call.
+    fn is_live(&self, job_id: &str) -> bool;
+}
+
+/// The production [`JobLiveness`]: the Job's `fleet-agent@<id>.service` unit through `systemctl`.
+///
+/// A failed call counts as live, so a `systemctl` fault never kills a session.
+#[derive(Debug, Clone)]
+pub struct SystemdJobLiveness {
+    ctl: Ctl,
+}
+
+impl SystemdJobLiveness {
+    /// Checks units through the absolute `systemctl` path.
+    #[must_use]
+    pub fn new(systemctl: impl Into<PathBuf>) -> Self {
+        Self {
+            ctl: Ctl::new(systemctl),
+        }
+    }
+}
+
+impl JobLiveness for SystemdJobLiveness {
+    fn is_live(&self, job_id: &str) -> bool {
+        if !self.ctl.is_absolute() {
+            return true;
+        }
+        let unit = unit_name(job_id);
+        let output = self
+            .ctl
+            .command(&["show", &unit, "-p", "ActiveState"])
+            .stdout(Stdio::piped())
+            .output();
+        match output {
+            Ok(out) if out.status.success() && out.stdout.len() <= SHOW_CAP => {
+                String::from_utf8(out.stdout).map_or(true, |show| is_live(&show))
+            }
+            _ => true,
+        }
+    }
 }
 
 struct Pty {
@@ -471,9 +523,42 @@ fn spawn_writer(mut file: File, mut rx: mpsc::Receiver<Vec<u8>>) -> JoinHandle<(
     })
 }
 
+fn spawn_job_watch(
+    liveness: Arc<dyn JobLiveness>,
+    job_id: String,
+    poll: Duration,
+) -> (JoinHandle<()>, oneshot::Receiver<()>) {
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(poll).await;
+            let liveness = Arc::clone(&liveness);
+            let id = job_id.clone();
+            let live = tokio::task::spawn_blocking(move || liveness.is_live(&id))
+                .await
+                .unwrap_or(true);
+            if !live {
+                let _ = tx.send(());
+                return;
+            }
+        }
+    });
+    (task, rx)
+}
+
+async fn job_ended(rx: &mut Option<oneshot::Receiver<()>>) {
+    if let Some(rx) = rx
+        && rx.await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// How a session ends from the service's side.
 enum Finish {
     Report(ShellEndReason),
+    JobEnded,
     Lost,
 }
 
@@ -482,6 +567,8 @@ pub struct ShellService {
     launcher: Arc<dyn ShellLauncher>,
     sites: Arc<dyn ShellSites>,
     limits: ShellLimits,
+    liveness: Option<Arc<dyn JobLiveness>>,
+    job_poll: Duration,
 }
 
 impl fmt::Debug for ShellService {
@@ -498,7 +585,17 @@ impl ShellService {
             launcher,
             sites,
             limits: ShellLimits::default(),
+            liveness: None,
+            job_poll: JOB_POLL,
         }
+    }
+
+    /// Ends a Job-target session when `liveness` reports the Job gone, checked every `poll`.
+    #[must_use]
+    pub fn with_job_liveness(mut self, liveness: Arc<dyn JobLiveness>, poll: Duration) -> Self {
+        self.liveness = Some(liveness);
+        self.job_poll = poll;
+        self
     }
 
     /// Replaces the session limits.
@@ -536,6 +633,10 @@ impl ShellService {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;
             return false;
         };
+        let job_id = match &target {
+            Target::Job(job) => Some(job.job_id.clone()),
+            Target::BoxHome(_) => None,
+        };
         let Some(site) = self.sites.resolve(&target) else {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;
             return false;
@@ -553,13 +654,14 @@ impl ShellService {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;
             return false;
         };
-        self.pump(process, relay, out, shutdown).await;
+        self.pump(process, job_id, relay, out, shutdown).await;
         true
     }
 
     async fn pump(
         &self,
         process: ShellProcess,
+        job_id: Option<String>,
         mut relay: mpsc::Receiver<Result<ShellRelayFrame, Status>>,
         out: mpsc::Sender<ShellBoxFrame>,
         mut shutdown: watch::Receiver<bool>,
@@ -575,11 +677,19 @@ impl ShellService {
         let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
         let reader = spawn_reader(read_file, output_tx);
         let writer = spawn_writer(write_file, input_rx);
+        let watch = job_id
+            .zip(self.liveness.clone())
+            .map(|(id, liveness)| spawn_job_watch(liveness, id, self.job_poll));
+        let (watcher, mut job_end) = match watch {
+            Some((task, rx)) => (Some(task), Some(rx)),
+            None => (None, None),
+        };
         let hard = Instant::now() + self.limits.hard;
         let mut idle_at = Instant::now() + self.limits.idle;
         let finish = loop {
             tokio::select! {
                 () = stop_signal(&mut shutdown) => break Finish::Report(ShellEndReason::BoxGone),
+                () = job_ended(&mut job_end) => break Finish::JobEnded,
                 () = tokio::time::sleep_until(hard) => {
                     break Finish::Report(ShellEndReason::HardLimit);
                 }
@@ -628,12 +738,21 @@ impl ShellService {
             }
         }
         unit.stop();
+        if let Some(task) = watcher {
+            task.abort();
+        }
         drop(input_tx);
         reader.abort();
         writer.abort();
         drop(master);
-        if let Finish::Report(reason) = finish {
-            let _ = out.send(ended(reason, code)).await;
+        match finish {
+            Finish::Report(reason) => {
+                let _ = out.send(ended(reason, code)).await;
+            }
+            Finish::JobEnded => {
+                let _ = out.send(ended(ShellEndReason::Exited, None)).await;
+            }
+            Finish::Lost => {}
         }
     }
 

@@ -1,6 +1,6 @@
 # `fleet exec` targets
 
-Status: Proposed 2026-11-20. Built so far: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode). The server relay and `ListShellTargets` (`crates/fleet-server/src/service/shell.rs`, behind `FLEET_BOX_SHELL`, built not wired) are built. The CLI and the picker are not built. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
+Status: Proposed 2026-11-20. Built so far: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode), including the end of a Job-target shell when the Job ends. The server relay and `ListShellTargets` (`crates/fleet-server/src/service/shell.rs`, behind `FLEET_BOX_SHELL`, built not wired) are built. The CLI and the picker are not built. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
 
 ## Context
 
@@ -15,7 +15,7 @@ The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a she
 - **Terminal.** The raw-mode terminal is restored on every exit path, including panic and SIGINT.
 - **Refusals.** No box, Job not running, and Job of another User each get a fixed text with no client value. The Job id the User typed is never echoed.
 - **Check ownership.** The server owns the running-state and ownership checks at open. It re-reads the caller's user row and the Job row `FOR SHARE` and accepts a Job-target open only for a `RUNNING` Job of the box owner on that box. An unknown Job id, a Job that is not running, and a Job of another User all return the same fixed `NOT_FOUND` text, so ids cannot be probed. fleetd does not check that the Job is running or who owns it: it opens whatever Job directory the server names.
-- **Job end.** fleetd owns ending the shell when the Job ends. Built so far: the server check only. fleetd does not yet end the shell when the Job ends, so a shell opened on a running Job stays until idle, cap or close.
+- **Job end.** fleetd owns ending the shell when the Job ends. The server checks at open. fleetd polls the Job's `fleet-agent@<id>.service` unit every 2 seconds through the `JobLiveness` seam and ends the session with reason `EXITED` and no exit code when the unit is no longer live. A failed `systemctl` call counts as live.
 - **Admin.** An admin opens another User's box or Job only with `--as-admin` and the audit row records the override (ADR-0090).
 - **Picker crate.** Inferred, not part of the design: `nucleo-picker` 0.12.2. Its licence, its MSRV against the workspace `rust-version` and its Windows behaviour are unverified. `skim` 5.9.0 is the alternative.
 - All caps, the idle limit, the one-session-per-box rule and the audit of ADR-0090 apply to both targets.
@@ -30,5 +30,5 @@ The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a she
 ## Consequences
 
 - A Job-target shell can run arbitrary commands as the Job uid and can read the login directory by group (ADR-0087). Only the Job's owner or an audited admin opens it.
-- The shell ends when the Job ends. fleetd owns this and does not build it yet.
+- The shell ends when the Job ends. fleetd owns this and builds it.
 - `ListShellTargets` shows Job repo and login to the owner, passed through `Scrub` on the CLI.

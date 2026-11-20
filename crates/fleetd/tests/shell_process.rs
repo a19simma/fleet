@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -21,8 +22,8 @@ use fleet_proto::v1::{
     ShellStart, ShellTarget,
 };
 use fleetd::shell::{
-    BoxSites, LocalLauncher, ShellLauncher, ShellProcess, ShellService, ShellSite, ShellSites,
-    ShellSpec, SystemdShellLauncher,
+    BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellProcess, ShellService, ShellSite,
+    ShellSites, ShellSpec, SystemdShellLauncher,
 };
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
@@ -213,6 +214,59 @@ async fn pty_round_trip_then_close_ends_the_unit() -> TestResult {
     assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
     assert!(tokio::time::timeout(WIDE, harness.session).await??);
     assert_gone(pid).await
+}
+
+struct Flag(Arc<AtomicBool>);
+
+impl JobLiveness for Flag {
+    fn is_live(&self, _job_id: &str) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn job_start_frame() -> ShellRelayFrame {
+    ShellRelayFrame {
+        frame: Some(RelayFrame::Start(ShellStart {
+            target: Some(ShellTarget {
+                target: Some(Target::Job(ShellJobTarget {
+                    job_id: "job-1".to_owned(),
+                })),
+            }),
+            cols: 100,
+            rows: 30,
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_job_shell_ends_as_exited_when_the_job_ends_and_a_box_shell_does_not() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let live = Arc::new(AtomicBool::new(true));
+    let pid_file = dir.path().join("pid");
+    let script = format!("echo $$ > {}; exec cat", pid_file.display());
+    let service = ShellService::new(
+        Arc::new(LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), script])),
+        Arc::new(FixedSites(site())),
+    )
+    .with_job_liveness(Arc::new(Flag(Arc::clone(&live))), Duration::from_millis(50));
+    let (relay, relay_rx) = mpsc::channel(8);
+    let (out_tx, mut out) = mpsc::channel(64);
+    let (_stop, stop_rx) = watch::channel(false);
+    let session =
+        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
+    relay.send(Ok(job_start_frame())).await?;
+    relay.send(Ok(data(b"hello-shell\n"))).await?;
+    read_until(&mut out, "hello-shell").await?;
+    let pid = pid_of(&pid_file).await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!session.is_finished());
+    live.store(false, Ordering::SeqCst);
+    let end = next_ended(&mut out).await?;
+    assert_eq!(end.reason, i32::from(ShellEndReason::Exited));
+    assert_eq!(end.exit_code, None);
+    assert!(tokio::time::timeout(WIDE, session).await??);
+    assert_gone(pid).await?;
+    assert_silent_end(&mut out).await
 }
 
 #[tokio::test]

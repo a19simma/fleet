@@ -29,7 +29,7 @@ use crate::jobs::{self, JobPoller};
 use crate::login::{self, LoginReporter};
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
-use crate::shell::{BoxSites, ShellService, SystemdShellLauncher};
+use crate::shell::{BoxSites, JOB_POLL, ShellService, SystemdJobLiveness, SystemdShellLauncher};
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
@@ -540,7 +540,11 @@ fn start_shell_service(
         }
     };
     let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemd::DEFAULT_SYSTEMCTL);
-    let service = ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir)));
+    let service = ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir)))
+        .with_job_liveness(
+            Arc::new(SystemdJobLiveness::new(systemd::DEFAULT_SYSTEMCTL)),
+            JOB_POLL,
+        );
     Some(tokio::spawn(service.run(
         channel,
         token.clone(),

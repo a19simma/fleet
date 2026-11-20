@@ -651,7 +651,7 @@ impl Ctl {
     }
 }
 
-fn is_live(show: &str) -> bool {
+pub(crate) fn is_live(show: &str) -> bool {
     show.lines()
         .filter_map(|line| line.strip_prefix("ActiveState="))
         .any(|state| !matches!(state, "inactive" | "failed"))
@@ -663,7 +663,7 @@ fn is_failed(show: &str) -> bool {
         .any(|state| state == "failed")
 }
 
-fn unit_name(id: &str) -> String {
+pub(crate) fn unit_name(id: &str) -> String {
     format!("fleet-agent@{id}.service")
 }
 
