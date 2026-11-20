@@ -23,7 +23,7 @@ use fleet_proto::v1::{
     ShellResize, ShellServerFrame, ShellStart, ShellTarget, ShellTargetInfo, shell_box_frame,
     shell_client_frame, shell_relay_frame, shell_server_frame, shell_target,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tonic::codegen::BoxStream;
@@ -458,18 +458,22 @@ impl ShellRelay {
         }
     }
 
-    async fn find_box(&self, caller: Caller, open: &Open) -> Result<BoxRow, Status> {
+    async fn find_box(
+        conn: &mut PgConnection,
+        caller: Caller,
+        open: &Open,
+    ) -> Result<BoxRow, Status> {
         let row: Option<(i64, String, i64, String)> = match &open.box_name {
             None => {
                 sqlx::query_as(FIND_OWN_BOX)
                     .bind(caller.user_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(conn)
                     .await
             }
             Some(name) => {
                 sqlx::query_as(FIND_BOX)
                     .bind(name)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(conn)
                     .await
             }
         }
@@ -486,11 +490,17 @@ impl ShellRelay {
         }
     }
 
-    async fn authorise(&self, caller: Caller, open: Open) -> Result<Plan, Status> {
+    /// Authorises `open` for `caller` on `tx`. A Job target takes `FOR SHARE` on the Job row and
+    /// the caller's user row, and the lock lasts until the caller commits or drops `tx`.
+    async fn authorise(
+        tx: &mut Transaction<'_, Postgres>,
+        caller: Caller,
+        open: Open,
+    ) -> Result<Plan, Status> {
         if open.as_admin && !caller.is_admin {
             return Err(Status::permission_denied(ADMIN_REQUIRED));
         }
-        let row = self.find_box(caller, &open).await?;
+        let row = Self::find_box(&mut **tx, caller, &open).await?;
         let owner = row.owner == caller.user_id;
         if !owner && !open.as_admin {
             return Err(Status::permission_denied(SHELL_NOT_PERMITTED));
@@ -504,7 +514,7 @@ impl ShellRelay {
                 .bind(&row.name)
                 .bind(row.owner)
                 .bind(caller.user_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(store_failed)?;
             if running.is_none() {
@@ -520,7 +530,7 @@ impl ShellRelay {
         })
     }
 
-    async fn record_start(&self, plan: &Plan) -> Result<i64, Status> {
+    async fn record_start(tx: &mut Transaction<'_, Postgres>, plan: &Plan) -> Result<i64, Status> {
         let (kind, job) = match &plan.open.target {
             TargetKind::BoxHome => ("box", None),
             TargetKind::Job(id) => ("job", Some(id.as_str())),
@@ -532,7 +542,7 @@ impl ShellRelay {
             .bind(job)
             .bind(&plan.open.client_kind)
             .bind(plan.admin_override)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut **tx)
             .await
             .map_err(store_failed)
     }
@@ -849,12 +859,14 @@ impl FleetBoxShell for FleetService {
         let caller = user_of(&request)?;
         let mut inbound = request.into_inner();
         let open = relay.read_open(&mut inbound).await?;
-        let plan = relay.authorise(caller, open).await?;
+        let mut tx = relay.pool.begin().await.map_err(store_failed)?;
+        let plan = ShellRelay::authorise(&mut tx, caller, open).await?;
         let guard = relay
             .hub
             .claim(&plan.box_name)
             .ok_or_else(|| Status::already_exists(SHELL_BUSY))?;
-        let session = relay.record_start(&plan).await?;
+        let session = ShellRelay::record_start(&mut tx, &plan).await?;
+        tx.commit().await.map_err(store_failed)?;
         let (out, replies) = mpsc::channel(CHANNEL_DEPTH);
         tokio::spawn(relay.run(session, plan, guard, inbound, out));
         Ok(Response::new(Box::pin(ReceiverStream::new(replies))))
@@ -890,6 +902,9 @@ impl FleetBoxShell for FleetService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const NOT_YET: Duration = Duration::from_millis(500);
 
     fn open(box_name: &str, job_id: Option<&str>, client_kind: &str, cols: u32) -> ShellOpen {
         ShellOpen {
@@ -957,5 +972,56 @@ mod tests {
             80,
         ));
         assert!(accepted.is_ok_and(|parsed| parsed.box_name.as_deref() == Some("sbx-12")));
+    }
+
+    #[sqlx::test]
+    #[expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+    async fn job_open_holds_the_job_row_until_the_audit_row_commits(pool: PgPool) {
+        let owner: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, is_admin) VALUES ('alice', false) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let box_name: String = sqlx::query_scalar(
+            "INSERT INTO managed_box (owner_user_id, state, ready_at) \
+             VALUES ($1, 'ready', now()) RETURNING name",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, box, user_id) \
+             VALUES ('held-job', 'p', 'r', 'main', 'b', false, 'RUNNING', $1, $2)",
+        )
+        .bind(&box_name)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let caller = Caller {
+            user_id: owner,
+            is_admin: false,
+        };
+        let parsed = Open::parse(open("", Some("held-job"), "fleet-cli", 80)).unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let plan = ShellRelay::authorise(&mut tx, caller, parsed)
+            .await
+            .unwrap();
+        ShellRelay::record_start(&mut tx, &plan).await.unwrap();
+        let other = pool.clone();
+        let mut finish = tokio::spawn(async move {
+            sqlx::query("UPDATE jobs SET state = 'SUCCEEDED' WHERE job_id = 'held-job'")
+                .execute(&other)
+                .await
+        });
+        assert!(
+            timeout(NOT_YET, &mut finish).await.is_err(),
+            "the job left running while the open transaction held its row"
+        );
+        tx.commit().await.unwrap();
+        let done = timeout(WAIT, finish).await.unwrap().unwrap().unwrap();
+        assert_eq!(done.rows_affected(), 1);
     }
 }
