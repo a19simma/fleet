@@ -365,6 +365,26 @@ type AgedRow = (
     i64,
 );
 
+async fn close_tokens(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &BoxName,
+) -> Result<u64, ManagedBoxError> {
+    let closed: Vec<(i64, i64, bool)> = sqlx::query_as(CLOSE_NAME_TOKENS)
+        .bind(name.as_str())
+        .fetch_all(&mut **tx)
+        .await?;
+    for (id, user_id, expired) in &closed {
+        sqlx::query(AUDIT_TOKEN_CLOSE)
+            .bind(id)
+            .bind(user_id)
+            .bind(name.as_str())
+            .bind(if *expired { "expired" } else { "revoke" })
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(u64::try_from(closed.len()).unwrap_or(u64::MAX))
+}
+
 fn row(r: Row) -> Result<ManagedBox, ManagedBoxError> {
     let (
         id,
@@ -495,6 +515,47 @@ impl ManagedBoxes {
         }
     }
 
+    /// Moves a row like [`ManagedBoxes::set_state`] and closes every active box token of its
+    /// name in the same transaction. The conditional update takes the row lock first, so a
+    /// renewal that commits before it is revoked here and one that starts after it finds the
+    /// row over. A failure of either step leaves both unchanged.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`ManagedBoxes::set_state`], and [`ManagedBoxError::Db`] when the tokens
+    /// cannot close.
+    pub async fn retire_revoking(
+        &self,
+        id: i64,
+        to: ManagedBoxState,
+        reason: Option<&RetireReason>,
+    ) -> Result<ManagedBox, ManagedBoxError> {
+        let from: Vec<&str> = ManagedBoxState::ALL
+            .into_iter()
+            .filter(|s| s.can_move_to(to))
+            .map(ManagedBoxState::as_str)
+            .collect();
+        if from.is_empty() {
+            return Err(ManagedBoxError::BadTransition);
+        }
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<Row> = sqlx::query_as(SET_STATE)
+            .bind(id)
+            .bind(to.as_str())
+            .bind(reason.map(RetireReason::as_str))
+            .bind(&from)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(updated) = updated else {
+            drop(tx);
+            return Err(self.missing_or_stuck(id).await);
+        };
+        let moved = row(updated)?;
+        close_tokens(&mut tx, &moved.name).await?;
+        tx.commit().await?;
+        Ok(moved)
+    }
+
     /// Sets `last_activity_at` to now on a `ready` row. Returns whether a row changed.
     ///
     /// # Errors
@@ -610,21 +671,9 @@ impl ManagedBoxes {
     /// Returns [`ManagedBoxError::Db`].
     pub async fn revoke_box_tokens(&self, name: &BoxName) -> Result<u64, ManagedBoxError> {
         let mut tx = self.pool.begin().await?;
-        let closed: Vec<(i64, i64, bool)> = sqlx::query_as(CLOSE_NAME_TOKENS)
-            .bind(name.as_str())
-            .fetch_all(&mut *tx)
-            .await?;
-        for (id, user_id, expired) in &closed {
-            sqlx::query(AUDIT_TOKEN_CLOSE)
-                .bind(id)
-                .bind(user_id)
-                .bind(name.as_str())
-                .bind(if *expired { "expired" } else { "revoke" })
-                .execute(&mut *tx)
-                .await?;
-        }
+        let closed = close_tokens(&mut tx, name).await?;
         tx.commit().await?;
-        Ok(u64::try_from(closed.len()).unwrap_or(u64::MAX))
+        Ok(closed)
     }
 
     async fn missing_or_stuck(&self, id: i64) -> ManagedBoxError {

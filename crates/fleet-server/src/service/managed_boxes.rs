@@ -19,7 +19,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tonic::{Request, Response, Status};
 
 use super::{FleetService, admin_of};
-use crate::boxes::{BoxControl, BoxManagerError, OwnerId};
+use crate::boxes::{BoxControl, BoxManagerError, OwnerId, PlatformError};
 use crate::cred::capability::lock_admin;
 use crate::managed_box::ManagedBox;
 
@@ -107,34 +107,52 @@ impl BoxAdmin {
         Ok(())
     }
 
+    async fn audit_and_commit(
+        mut tx: Transaction<'static, Postgres>,
+        action: &str,
+        row: &ManagedBox,
+        actor: i64,
+    ) -> Result<(), Status> {
+        Self::audit(&mut tx, action, row, actor).await?;
+        tx.commit()
+            .await
+            .map_err(|_| Status::internal(STORE_FAILED))
+    }
+
     async fn create(&self, actor: i64, user_id: u64) -> Result<ManagedBoxInfo, Status> {
         let owner = id_of(user_id)
             .and_then(|id| OwnerId::new(id).map_err(|_| Status::invalid_argument(INVALID_ID)))?;
-        let mut tx = self.locked(actor).await?;
+        let tx = self.locked(actor).await?;
         let row = self
             .control
             .create_for_user(owner)
             .await
             .map_err(|err| status_of(&err))?;
-        Self::audit(&mut tx, "box_create", &row, actor).await?;
-        tx.commit()
-            .await
-            .map_err(|_| Status::internal(STORE_FAILED))?;
+        if let Err(status) = Self::audit_and_commit(tx, "box_create", &row, actor).await {
+            tracing::error!(
+                box_id = row.id,
+                "box created without an audit row, deleting it"
+            );
+            if self.control.delete_box(row.id).await.is_err() {
+                tracing::error!(box_id = row.id, "box left behind after a failed audit");
+            }
+            return Err(status);
+        }
         info_of(&row)
     }
 
     async fn delete(&self, actor: i64, box_id: u64) -> Result<ManagedBoxInfo, Status> {
         let id = id_of(box_id)?;
-        let mut tx = self.locked(actor).await?;
+        let tx = self.locked(actor).await?;
         let row = self
             .control
             .delete_box(id)
             .await
             .map_err(|err| status_of(&err))?;
-        Self::audit(&mut tx, "box_delete", &row, actor).await?;
-        tx.commit()
-            .await
-            .map_err(|_| Status::internal(STORE_FAILED))?;
+        if let Err(status) = Self::audit_and_commit(tx, "box_delete", &row, actor).await {
+            tracing::error!(box_id = row.id, "box deleted without an audit row");
+            return Err(status);
+        }
         info_of(&row)
     }
 
@@ -157,7 +175,9 @@ fn id_of(raw: u64) -> Result<i64, Status> {
 fn status_of(err: &BoxManagerError) -> Status {
     match err {
         BoxManagerError::Busy => Status::aborted(BOXES_BUSY),
-        BoxManagerError::AtCapacity => Status::resource_exhausted(NO_FREE_SLOT),
+        BoxManagerError::AtCapacity | BoxManagerError::Platform(PlatformError::QuotaExceeded) => {
+            Status::resource_exhausted(NO_FREE_SLOT)
+        }
         BoxManagerError::NoSuchOwner => Status::not_found(NO_SUCH_USER),
         BoxManagerError::OwnerHasLiveBox => Status::already_exists(OWNER_HAS_BOX),
         BoxManagerError::NoSuchBox => Status::not_found(NO_SUCH_BOX),

@@ -120,8 +120,8 @@ use crate::timing;
 use crate::update_feed::FeedCache;
 use crate::web::{Dispatch, HEADER_READ_TIMEOUT, Web, WebAuth, serve};
 pub use enrol::{
-    ENROL_REFUSED_MESSAGE, EnrolHandler, MAX_ENROL_MESSAGE_BYTES, MAX_PRESENTED_TOKEN_BYTES,
-    enrol_router, serve_enrol,
+    ENROL_RATE_LIMIT, ENROL_RATE_LIMITED_MESSAGE, ENROL_RATE_WINDOW, ENROL_REFUSED_MESSAGE,
+    EnrolHandler, MAX_ENROL_MESSAGE_BYTES, MAX_PRESENTED_TOKEN_BYTES, enrol_router, serve_enrol,
 };
 use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
 

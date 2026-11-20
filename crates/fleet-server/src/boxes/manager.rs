@@ -112,17 +112,19 @@ enum Why {
     CreateInterrupted,
     StartTimeout,
     PodMissing,
+    PodFailed,
     Deleted,
 }
 
 impl Why {
     #[cfg(test)]
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::CreateFailed,
         Self::PodRecordFailed,
         Self::CreateInterrupted,
         Self::StartTimeout,
         Self::PodMissing,
+        Self::PodFailed,
         Self::Deleted,
     ];
 
@@ -133,6 +135,7 @@ impl Why {
             Self::CreateInterrupted => "create_interrupted",
             Self::StartTimeout => "start_timeout",
             Self::PodMissing => "pod_missing",
+            Self::PodFailed => "pod_failed",
             Self::Deleted => "deleted",
         }
     }
@@ -260,8 +263,15 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     async fn create_locked(&self, owner: OwnerId) -> Result<ManagedBox, BoxManagerError> {
-        let live = self.store.count_live().await?;
-        if usize::try_from(live).unwrap_or(usize::MAX) >= self.slots {
+        let rows = usize::try_from(self.store.count_live().await?).unwrap_or(usize::MAX);
+        let pods = self
+            .platform
+            .list_pods()
+            .await?
+            .iter()
+            .filter(|pod| !pod.phase.is_over())
+            .count();
+        if rows.max(pods) >= self.slots {
             return Err(BoxManagerError::AtCapacity);
         }
         let row = self.store.create(owner.get()).await?;
@@ -360,10 +370,9 @@ impl<P: BoxPlatform> BoxManager<P> {
         let name = ManagedBoxName::new(row.name.as_str())
             .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
         self.platform.delete_pod(&name).await?;
-        self.store.revoke_box_tokens(&row.name).await?;
         Ok(self
             .store
-            .set_state(
+            .retire_revoking(
                 row.id,
                 ManagedBoxState::Gone,
                 Why::Deleted.reason().as_ref(),
@@ -386,8 +395,12 @@ impl<P: BoxPlatform> BoxManager<P> {
     ///   delete its pod if one exists.
     /// - A `starting` row older than the start bound: move to `failed_start`, then delete the
     ///   pod. A row that enrolled in the meantime is left alone.
-    /// - A `starting` or `ready` row whose pod is gone: close its box tokens, move to `lost`.
-    /// - A `draining` row whose pod is gone: move to `gone`.
+    /// - A `starting` row whose pod ended (phase `Failed` or `Succeeded`): move to
+    ///   `failed_start`, then delete the pod.
+    /// - A `starting` or `ready` row whose pod is gone or ended: move to `lost` and close its
+    ///   box tokens in one transaction, then delete the pod.
+    /// - A `draining` row with a pod: delete the pod again.
+    /// - A `draining` row whose pod is gone: move to `gone` and close its box tokens.
     /// - A labelled pod with no live row: delete it.
     ///
     /// An item that fails is counted in [`ReconcileReport::errors`] and retried next pass.
@@ -442,36 +455,69 @@ impl<P: BoxPlatform> BoxManager<P> {
                 self.fail_start(row, pod, Why::CreateInterrupted, report)
                     .await
             }
+            (ManagedBoxState::Starting, Some(pod)) if pod.phase.is_over() => {
+                self.fail_start(row, Some(pod), Why::PodFailed, report)
+                    .await
+            }
             (ManagedBoxState::Starting, Some(pod)) if age > self.start_bound_secs => {
                 self.fail_start(row, Some(pod), Why::StartTimeout, report)
                     .await
             }
             (ManagedBoxState::Starting | ManagedBoxState::Ready, None) => {
-                self.store.revoke_box_tokens(&row.name).await?;
-                self.store
-                    .set_state(
-                        row.id,
-                        ManagedBoxState::Lost,
-                        Why::PodMissing.reason().as_ref(),
-                    )
-                    .await?;
-                report.lost += 1;
-                Ok(())
+                self.lose(row, None, report).await
+            }
+            (ManagedBoxState::Starting | ManagedBoxState::Ready, Some(pod))
+                if pod.phase.is_over() =>
+            {
+                self.lose(row, Some(pod), report).await
+            }
+            (ManagedBoxState::Draining, Some(pod)) => {
+                Ok(self.platform.delete_pod(&pod.box_name).await?)
             }
             (ManagedBoxState::Draining, None) => {
-                self.store.revoke_box_tokens(&row.name).await?;
-                self.store
-                    .set_state(
+                match self
+                    .store
+                    .retire_revoking(
                         row.id,
                         ManagedBoxState::Gone,
                         Why::Deleted.reason().as_ref(),
                     )
-                    .await?;
-                report.gone += 1;
+                    .await
+                {
+                    Ok(_) => report.gone += 1,
+                    Err(ManagedBoxError::BadTransition) => {}
+                    Err(e) => return Err(e.into()),
+                }
                 Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    async fn lose(
+        &self,
+        row: &ManagedBox,
+        pod: Option<&PodInfo>,
+        report: &mut ReconcileReport,
+    ) -> Result<(), BoxManagerError> {
+        match self
+            .store
+            .retire_revoking(
+                row.id,
+                ManagedBoxState::Lost,
+                Why::PodMissing.reason().as_ref(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(ManagedBoxError::BadTransition) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        report.lost += 1;
+        if let Some(pod) = pod {
+            self.platform.delete_pod(&pod.box_name).await?;
+        }
+        Ok(())
     }
 
     async fn fail_start(

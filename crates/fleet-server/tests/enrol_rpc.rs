@@ -19,7 +19,8 @@ use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::{EnrolTtl, Users};
 use fleet_server::managed_box::{ManagedBoxState, ManagedBoxes, PodName, PodUid};
 use fleet_server::service::{
-    ENROL_REFUSED_MESSAGE, EnrolHandler, MAX_PRESENTED_TOKEN_BYTES, serve_enrol,
+    ENROL_RATE_LIMITED_MESSAGE, ENROL_REFUSED_MESSAGE, EnrolHandler, MAX_PRESENTED_TOKEN_BYTES,
+    serve_enrol,
 };
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -88,6 +89,10 @@ struct Rig {
 }
 
 async fn start(pool: PgPool) -> Rig {
+    start_with(pool, None).await
+}
+
+async fn start_with(pool: PgPool, limit: Option<(u32, std::time::Duration)>) -> Rig {
     fleet_server::store::Store::new(pool.clone())
         .migrate()
         .await
@@ -100,7 +105,10 @@ async fn start(pool: PgPool) -> Rig {
         Keys(body),
         SystemClock,
     )));
-    let handler = EnrolHandler::new(users.clone(), Arc::new(verifier), EnrolTtl::default());
+    let mut handler = EnrolHandler::new(users.clone(), Arc::new(verifier), EnrolTtl::default());
+    if let Some((max, window)) = limit {
+        handler = handler.with_rate_limit(max, window);
+    }
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
     tokio::spawn(serve_enrol(handler, incoming, std::future::pending()));
@@ -242,7 +250,19 @@ async fn a_token_for_the_wrong_audience_or_subject_is_refused(pool: PgPool) {
         rig.boxes.get(id).await.unwrap().unwrap().state,
         ManagedBoxState::Starting
     );
-    assert_eq!(rig.audit_reasons().await, vec!["identity"; 9]);
+    assert_eq!(rig.audit_reasons().await.len(), 0);
+}
+
+#[sqlx::test]
+async fn requests_over_the_global_budget_get_the_fixed_refusal(pool: PgPool) {
+    let rig = start_with(pool, Some((3, std::time::Duration::from_secs(3600)))).await;
+    for _ in 0..3 {
+        assert_refused(rig.enrol(Some("not.a.jwt"), None).await);
+    }
+    let status = rig.enrol(Some("not.a.jwt"), None).await.err().unwrap();
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    assert_eq!(status.message(), ENROL_RATE_LIMITED_MESSAGE);
+    assert_eq!(rig.audit_reasons().await.len(), 0);
 }
 
 #[sqlx::test]

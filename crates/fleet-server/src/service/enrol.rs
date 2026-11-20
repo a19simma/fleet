@@ -4,10 +4,17 @@
 //! [`EnrolVerifier`], then calls [`Users::enrol_box`] for the bound pod. [`enrol_router`] adds
 //! only [`EnrolServiceServer`], so every other RPC path answers `UNIMPLEMENTED` on this port.
 //!
+//! A global budget of [`ENROL_RATE_LIMIT`] requests per [`ENROL_RATE_WINDOW`] answers the rest
+//! `RESOURCE_EXHAUSTED` with [`ENROL_RATE_LIMITED_MESSAGE`]. A refusal at the identity check
+//! writes no audit row, since any host that reaches the port can cause one: it bumps a counter
+//! and logs one line per 64. Refusals after the identity check keep their `box_enrol_audit` row.
+//!
 //! Every refusal is `UNAUTHENTICATED` with [`ENROL_REFUSED_MESSAGE`]. No status or log line
 //! carries the projected token, the presented box token, the pod name or the pod UID.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use fleet_core::box_token::is_token;
 use fleet_proto::v1::enrol_service_server::{EnrolService, EnrolServiceServer};
@@ -29,11 +36,55 @@ pub const MAX_PRESENTED_TOKEN_BYTES: usize = 256;
 /// Largest request message the enrolment service decodes, in bytes.
 pub const MAX_ENROL_MESSAGE_BYTES: usize = 1024;
 
+/// `RESOURCE_EXHAUSTED` text when the listener's global request budget is spent.
+pub const ENROL_RATE_LIMITED_MESSAGE: &str = "enrolment rate limited";
+
+/// Requests the listener accepts per [`ENROL_RATE_WINDOW`], all callers together. Ten box pods
+/// renew about once an hour, so the budget is far above real load.
+pub const ENROL_RATE_LIMIT: u32 = 120;
+
+/// The window of [`ENROL_RATE_LIMIT`].
+pub const ENROL_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// One log line per this many identity refusals.
+const IDENTITY_LOG_EVERY: u64 = 64;
+
+#[derive(Debug)]
+struct Budget {
+    max: u32,
+    window: Duration,
+    state: Mutex<(Instant, u32)>,
+}
+
+impl Budget {
+    fn new(max: u32, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            state: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    fn take(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0.elapsed() >= self.window {
+            *state = (Instant::now(), 0);
+        }
+        if state.1 >= self.max {
+            return false;
+        }
+        state.1 += 1;
+        true
+    }
+}
+
 /// Serves `EnrolBox` for one verifier and one user store.
 pub struct EnrolHandler<S, C> {
     users: Users,
     verifier: Arc<EnrolVerifier<S, C>>,
     ttl: EnrolTtl,
+    budget: Arc<Budget>,
+    identity_refused: Arc<AtomicU64>,
 }
 
 impl<S, C> Clone for EnrolHandler<S, C> {
@@ -42,17 +93,33 @@ impl<S, C> Clone for EnrolHandler<S, C> {
             users: self.users.clone(),
             verifier: Arc::clone(&self.verifier),
             ttl: self.ttl,
+            budget: Arc::clone(&self.budget),
+            identity_refused: Arc::clone(&self.identity_refused),
         }
     }
 }
 
 impl<S, C> EnrolHandler<S, C> {
+    /// The same handler with another request budget per window.
+    #[must_use]
+    pub fn with_rate_limit(mut self, max: u32, window: Duration) -> Self {
+        self.budget = Arc::new(Budget::new(max, window));
+        self
+    }
+
+    /// How many requests this server process refused at the identity check.
+    pub fn identity_refusals(&self) -> u64 {
+        self.identity_refused.load(Ordering::Relaxed)
+    }
+
     /// A handler that issues tokens living `ttl`.
-    pub const fn new(users: Users, verifier: Arc<EnrolVerifier<S, C>>, ttl: EnrolTtl) -> Self {
+    pub fn new(users: Users, verifier: Arc<EnrolVerifier<S, C>>, ttl: EnrolTtl) -> Self {
         Self {
             users,
             verifier,
             ttl,
+            budget: Arc::new(Budget::new(ENROL_RATE_LIMIT, ENROL_RATE_WINDOW)),
+            identity_refused: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -80,12 +147,22 @@ where
         &self,
         request: Request<EnrolBoxRequest>,
     ) -> Result<Response<EnrolBoxResponse>, Status> {
+        if !self.budget.take() {
+            return Err(Status::resource_exhausted(ENROL_RATE_LIMITED_MESSAGE));
+        }
         let headers = request.metadata().clone().into_headers();
         let pod = match self.verifier.verify(&headers).await {
             Ok(pod) => pod,
             Err(refusal) => {
-                tracing::warn!(reason = refusal.reason(), "enrolment identity refused");
-                return Err(self.refuse(EnrolReason::Identity).await);
+                let seen = self.identity_refused.fetch_add(1, Ordering::Relaxed);
+                if seen.is_multiple_of(IDENTITY_LOG_EVERY) {
+                    tracing::warn!(
+                        reason = refusal.reason(),
+                        refused_total = seen + 1,
+                        "enrolment identity refused"
+                    );
+                }
+                return Err(Status::unauthenticated(ENROL_REFUSED_MESSAGE));
             }
         };
         let presented = request.into_inner().box_token;

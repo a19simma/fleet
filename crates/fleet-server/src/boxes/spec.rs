@@ -717,7 +717,6 @@ mod tests {
     fn config_values_flow_through() -> Result<(), crate::boxes::ConfigError> {
         let mut settings = BoxesSettings::defaults(IMAGE);
         settings.namespace = "other-ns".into();
-        settings.runtime_class = "kata-other".into();
         settings.service_account = "other-sa".into();
         settings.enrol_audience = "other-aud".into();
         settings.token_expiration_seconds = 900;
@@ -734,7 +733,6 @@ mod tests {
         assert_eq!(p.metadata.namespace.as_deref(), Some("other-ns"));
         let json = serde_json::to_string(&p).unwrap_or_default();
         for want in [
-            "kata-other",
             "other-sa",
             "other-aud",
             "\"expirationSeconds\":900",

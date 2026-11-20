@@ -1,8 +1,11 @@
 //! [`BoxPlatform`] over a `kube::Client`.
 //!
 //! Every call runs under a timeout. API errors map to [`PlatformError`] by status code only: 409
-//! is `AlreadyExists`, 401 and 403 are `Unauthorized`, other 4xx are `Rejected`, 5xx and
-//! transport failures are `Unavailable`, an unparseable success body is `InvalidResponse`.
+//! is `AlreadyExists`, 403 whose message says `exceeded quota` is `QuotaExceeded`, 401 and
+//! other 403 are `Unauthorized`, 408 and 429 are `Unavailable`, other 4xx are `Rejected`, 5xx
+//! and transport failures are `Unavailable`, an unparseable success body is `InvalidResponse`.
+//! A labelled pod that does not parse as a box pod is skipped and counted in a warning, so one
+//! foreign pod cannot stop the reconcile pass.
 //!
 //! `kube` does not cap response sizes. Inferred, not part of the design: the namespace holds at
 //! most a few dozen objects behind a `limit` of [`MAX_LISTED_PODS`], so an unbounded body needs a
@@ -25,6 +28,8 @@ pub const FIELD_MANAGER: &str = "fleet-server";
 /// Default timeout of one API call.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
+const QUOTA_MARKER: &str = "exceeded quota";
+
 enum Failure {
     Timeout,
     Kube(kube::Error),
@@ -44,7 +49,9 @@ impl Failure {
             Self::Kube(kube::Error::SerdeError(_)) => PlatformError::InvalidResponse,
             Self::Kube(kube::Error::Api(response)) => match response.code {
                 409 => PlatformError::AlreadyExists,
+                403 if response.message.contains(QUOTA_MARKER) => PlatformError::QuotaExceeded,
                 401 | 403 => PlatformError::Unauthorized,
+                408 | 429 => PlatformError::Unavailable,
                 400..=499 => PlatformError::Rejected,
                 _ => PlatformError::Unavailable,
             },
@@ -199,7 +206,20 @@ impl BoxPlatform for KubePlatform {
         if continues || list.items.len() > MAX_LISTED_PODS as usize {
             return Err(PlatformError::TooManyPods);
         }
-        list.items.into_iter().map(pod_info).collect()
+        let mut skipped = 0_u32;
+        let pods: Vec<PodInfo> = list
+            .items
+            .into_iter()
+            .filter_map(|pod| {
+                pod_info(pod)
+                    .inspect_err(|_| skipped = skipped.saturating_add(1))
+                    .ok()
+            })
+            .collect();
+        if skipped > 0 {
+            tracing::warn!(skipped, "labelled pods skipped: not a valid box pod");
+        }
+        Ok(pods)
     }
 }
 
@@ -403,7 +423,8 @@ mod tests {
             (404, PlatformError::Rejected),
             (409, PlatformError::AlreadyExists),
             (422, PlatformError::Rejected),
-            (429, PlatformError::Rejected),
+            (408, PlatformError::Unavailable),
+            (429, PlatformError::Unavailable),
             (500, PlatformError::Unavailable),
             (503, PlatformError::Unavailable),
         ];
@@ -418,6 +439,27 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_quota_refusal_is_not_an_auth_failure() {
+        let (platform, handle) = fixture();
+        let body = json!({
+            "apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "Forbidden",
+            "message": "pods \"sbx-9\" is forbidden: exceeded quota: pods, limited: pods=10",
+            "code": 403,
+        })
+        .to_string()
+        .into_bytes();
+        let _server = serve(handle, vec![respond(403, &body)]);
+        let got = platform.create_pod(&box_spec()).await;
+        assert_eq!(got, Err(PlatformError::QuotaExceeded));
+        assert!(
+            !got.err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("sbx-9")
+        );
     }
 
     #[tokio::test]
@@ -672,7 +714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_pods_fails_closed_on_a_malformed_item() {
+    async fn list_pods_skips_a_malformed_item_and_keeps_the_rest() {
         let bad = [
             item("sbx-1", None, Some("sbx-1"), Some("Running")),
             item("sbx-1", Some("u"), None, Some("Running")),
@@ -681,16 +723,20 @@ mod tests {
             json!({"metadata": {"uid": "u", "labels": {LABEL_MANAGED_BOX: "sbx-1"}}}),
         ];
         for pod in bad {
+            let good = item("sbx-2", Some("u2"), Some("sbx-2"), Some("Running"));
             let (platform, handle) = fixture();
             let _server = serve(
                 handle,
-                vec![respond(200, &listed(std::slice::from_ref(&pod), None))],
+                vec![respond(200, &listed(&[pod.clone(), good], None))],
             );
-            assert_eq!(
-                platform.list_pods().await,
-                Err(PlatformError::InvalidResponse),
-                "{pod}"
-            );
+            let names: Vec<String> = platform
+                .list_pods()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            assert_eq!(names, ["sbx-2"], "{pod}");
         }
     }
 

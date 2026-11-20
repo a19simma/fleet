@@ -222,6 +222,40 @@ async fn create_list_delete_cycle_audits_each_write(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn a_failed_audit_write_does_not_leave_a_created_box_behind(pool: PgPool) {
+    let rig = start(pool, 10, true).await;
+    let (_, token) = make_user(&rig, "root", true).await;
+    let (alice, _) = make_user(&rig, "alice", false).await;
+    sqlx::query(
+        "CREATE FUNCTION block_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'blocked'; END $$",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER block_audit BEFORE INSERT ON admin_audit FOR EACH ROW \
+         WHEN (NEW.action = 'box_create') EXECUTE FUNCTION block_audit()",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let err = client(&rig)
+        .create_managed_box(bearer(create(alice), &token))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Internal);
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM managed_box WHERE state NOT IN ('gone', 'failed_start', 'lost')",
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0);
+    assert_eq!(rig.fake.pod_names().len(), 0);
+}
+
+#[sqlx::test(migrations = false)]
 async fn only_an_admin_user_token_passes(pool: PgPool) {
     let rig = start(pool, 10, true).await;
     let (_, plain) = make_user(&rig, "plain", false).await;

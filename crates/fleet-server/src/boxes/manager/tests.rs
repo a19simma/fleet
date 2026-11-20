@@ -217,7 +217,10 @@ async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
     assert!(row.pod_uid.as_deref().is_some_and(|uid| !uid.is_empty()));
     assert_eq!(rig.fake.pod_names(), [row.name.as_str().to_owned()]);
     assert!(rig.fake.has_home_pvc(alice));
-    assert_eq!(rig.fake.calls(), [Op::EnsureHomePvc, Op::CreatePod]);
+    assert_eq!(
+        rig.fake.calls(),
+        [Op::ListPods, Op::EnsureHomePvc, Op::CreatePod]
+    );
     assert_eq!(rig.store.get(row.id).await.unwrap().unwrap(), row);
 }
 
@@ -236,7 +239,7 @@ async fn a_user_with_a_live_box_gets_a_distinct_error_and_no_second_pod(pool: Pg
 }
 
 #[sqlx::test]
-async fn an_unknown_owner_is_refused_before_the_platform_is_touched(pool: PgPool) {
+async fn an_unknown_owner_is_refused_before_the_platform_is_changed(pool: PgPool) {
     let rig = rig(pool);
     let missing = OwnerId::new(987_654).unwrap();
     let result = rig.manager.create_for_user(missing).await;
@@ -244,7 +247,7 @@ async fn an_unknown_owner_is_refused_before_the_platform_is_touched(pool: PgPool
         matches!(result, Err(BoxManagerError::NoSuchOwner)),
         "{result:?}"
     );
-    assert_eq!(rig.fake.calls(), []);
+    assert_eq!(rig.fake.calls(), [Op::ListPods]);
     assert_eq!(rig.store.count_live().await.unwrap(), 0);
 }
 
@@ -260,7 +263,7 @@ async fn the_slot_cap_refuses_before_any_row_or_platform_call(pool: PgPool) {
         matches!(refused, Err(BoxManagerError::AtCapacity)),
         "{refused:?}"
     );
-    assert_eq!(rig.fake.calls().len(), calls);
+    assert_eq!(rig.fake.calls().len(), calls + 1);
     assert!(!rig.fake.has_home_pvc(bob));
     assert_eq!(rig.store.list_for_owner(bob.get()).await.unwrap(), []);
     rig.manager.delete_box(first.id).await.unwrap();
@@ -310,7 +313,12 @@ async fn a_failing_pod_create_after_the_pvc_cleans_up_and_keeps_the_pvc(pool: Pg
     assert!(rig.fake.has_home_pvc(alice));
     assert_eq!(
         rig.fake.calls(),
-        [Op::EnsureHomePvc, Op::CreatePod, Op::DeletePod]
+        [
+            Op::ListPods,
+            Op::EnsureHomePvc,
+            Op::CreatePod,
+            Op::DeletePod
+        ]
     );
     assert_eq!(stuck_rows(&rig).await, 0);
     assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
@@ -705,7 +713,102 @@ async fn reconcile_finishes_a_draining_box_whose_pod_is_gone_and_spares_one_with
     );
     assert_eq!(state(&rig, a.id).await, ManagedBoxState::Gone);
     assert_eq!(state(&rig, b.id).await, ManagedBoxState::Draining);
+    assert_eq!(rig.fake.pod_names().len(), 0);
+}
+
+#[sqlx::test]
+async fn reconcile_retries_the_pod_delete_of_a_draining_box_then_finishes_it(pool: PgPool) {
+    let rig = rig(pool);
+    let row = ready(&rig, user(&rig, "alice").await).await;
+    rig.fake
+        .inject_error(Op::DeletePod, PlatformError::Unavailable);
+    assert!(rig.manager.delete_box(row.id).await.is_err());
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Draining);
     assert_eq!(rig.fake.pod_names().len(), 1);
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(rig.fake.pod_names().len(), 0);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Draining);
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.gone, 1);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Gone);
+    assert_eq!(active_tokens(&rig, row.name.as_str()).await, 0);
+}
+
+#[sqlx::test]
+async fn reconcile_treats_a_failed_or_succeeded_pod_as_gone(pool: PgPool) {
+    let rig = rig(pool);
+    let enrolled = ready(&rig, user(&rig, "alice").await).await;
+    let waiting = rig
+        .manager
+        .create_for_user(user(&rig, "bob").await)
+        .await
+        .unwrap();
+    assert!(rig.fake.set_phase(enrolled.name.as_str(), PodPhase::Failed));
+    assert!(
+        rig.fake
+            .set_phase(waiting.name.as_str(), PodPhase::Succeeded)
+    );
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        report,
+        ReconcileReport {
+            lost: 1,
+            failed_start: 1,
+            ..ReconcileReport::default()
+        }
+    );
+    assert_eq!(state(&rig, enrolled.id).await, ManagedBoxState::Lost);
+    assert_eq!(state(&rig, waiting.id).await, ManagedBoxState::FailedStart);
+    assert_eq!(active_tokens(&rig, enrolled.name.as_str()).await, 0);
+    assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
+    let owner = user(&rig, "carol").await;
+    assert!(rig.manager.create_for_user(owner).await.is_ok());
+}
+
+#[sqlx::test]
+async fn a_failed_state_move_leaves_the_tokens_of_a_lost_box_untouched(pool: PgPool) {
+    let rig = rig(pool);
+    let row = ready(&rig, user(&rig, "alice").await).await;
+    rig.fake.delete_pod(&pod_name(&row)).await.unwrap();
+    sqlx::query(
+        "CREATE FUNCTION block_lost() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'blocked'; END $$",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER block_lost BEFORE UPDATE ON managed_box FOR EACH ROW \
+         WHEN (NEW.state = 'lost') EXECUTE FUNCTION block_lost()",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.errors, 1);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert_eq!(active_tokens(&rig, row.name.as_str()).await, 1);
+}
+
+#[sqlx::test]
+async fn pods_the_rows_do_not_cover_still_take_a_slot(pool: PgPool) {
+    let rig = rig_with(pool, 1, None);
+    rig.fake
+        .create_pod(&spec_for("sbx-99999", 7))
+        .await
+        .unwrap();
+    let alice = user(&rig, "alice").await;
+    let refused = rig.manager.create_for_user(alice).await;
+    assert!(
+        matches!(refused, Err(BoxManagerError::AtCapacity)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        rig.store.list_for_owner(alice.get()).await.unwrap().len(),
+        0
+    );
+    rig.fake.set_phase("sbx-99999", PodPhase::Succeeded);
+    assert!(rig.manager.create_for_user(alice).await.is_ok());
 }
 
 #[sqlx::test]

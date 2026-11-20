@@ -28,7 +28,7 @@ pub const MAX_LISTED_PODS: u32 = 100;
 pub enum PlatformError {
     /// The object exists already (HTTP 409).
     AlreadyExists,
-    /// The API server refused the credentials or the Role (HTTP 401 or 403).
+    /// The API server refused the credentials or the Role (HTTP 401 or 403, not a quota refusal).
     Unauthorized,
     /// The API server rejected the request or an admission policy refused the object.
     Rejected,
@@ -40,6 +40,8 @@ pub enum PlatformError {
     InvalidResponse,
     /// More than [`MAX_LISTED_PODS`] box pods exist, or the list continues.
     TooManyPods,
+    /// The namespace `ResourceQuota` refused the object (HTTP 403 `exceeded quota`).
+    QuotaExceeded,
 }
 
 impl PlatformError {
@@ -53,6 +55,7 @@ impl PlatformError {
             Self::Timeout => "platform call timed out",
             Self::InvalidResponse => "platform response invalid",
             Self::TooManyPods => "platform lists too many box pods",
+            Self::QuotaExceeded => "platform quota exceeded",
         }
     }
 }
@@ -90,6 +93,11 @@ pub enum PodPhase {
 }
 
 impl PodPhase {
+    /// Whether the pod ended: it runs no container and the quota no longer counts it.
+    pub const fn is_over(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed)
+    }
+
     /// Maps the API server's phase string.
     pub fn parse(phase: Option<&str>) -> Self {
         match phase {
@@ -170,6 +178,7 @@ mod tests {
             PlatformError::Timeout,
             PlatformError::InvalidResponse,
             PlatformError::TooManyPods,
+            PlatformError::QuotaExceeded,
         ];
         let reasons: std::collections::BTreeSet<&str> = all.iter().map(|e| e.reason()).collect();
         assert_eq!(reasons.len(), all.len());

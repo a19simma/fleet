@@ -25,6 +25,10 @@ pub const MAX_TOKEN_EXPIRATION_SECONDS: i64 = 86_400;
 /// Longest accepted pod termination grace period, in seconds.
 pub const MAX_TERMINATION_GRACE_SECONDS: i64 = 3600;
 
+/// The `RuntimeClass` values [`BoxesConfig::new`] accepts. A box pod is privileged inside its
+/// guest, so only the Kata class that isolates it from the node may run it.
+pub const ALLOWED_RUNTIME_CLASSES: [&str; 1] = ["kata-qemu"];
+
 const DIGEST_PREFIX: &str = "sha256:";
 const DIGEST_HEX_LEN: usize = 64;
 
@@ -322,6 +326,9 @@ impl BoxesConfig {
         } = settings;
         let image = ImageRef::new(&image)?;
         let bad = ConfigError::InvalidField;
+        if !ALLOWED_RUNTIME_CLASSES.contains(&runtime_class.as_str()) {
+            return Err(bad("runtime_class"));
+        }
         for (field, value) in [
             ("namespace", &namespace),
             ("runtime_class", &runtime_class),
@@ -632,10 +639,11 @@ mod tests {
     #[test]
     fn each_bad_field_is_refused_by_name() {
         type Edit = fn(&mut BoxesSettings);
-        let table: [(&str, Edit); 14] = [
+        let table: [(&str, Edit); 15] = [
             ("namespace", |s| s.namespace = "Fleet-Boxes".into()),
             ("namespace", |s| s.namespace = String::new()),
             ("runtime_class", |s| s.runtime_class = "kata qemu".into()),
+            ("runtime_class", |s| s.runtime_class = "kata-other".into()),
             ("service_account", |s| s.service_account = "-box".into()),
             ("home_storage_class", |s| {
                 s.home_storage_class = "a\nb".into();
