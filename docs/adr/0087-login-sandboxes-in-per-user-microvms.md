@@ -1,6 +1,6 @@
 # Login sandboxes in per-user microVMs
 
-Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amended 2026-11-20 by the owner's route B decision: login sandboxes are built now without waiting for Anthropic (see Route B). Amended 2026-11-20 after the user's decisions: the login sandbox is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
+Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amended 2026-11-20 by the owner's route B decision: Claude logins are built now without waiting for Anthropic (see Route B). Amended 2026-11-20 after the user's decisions: the login is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amended 2026-11-20 by the Phase 2 decisions: the owner's route B decision replaces Gate L (see Route B), login mode is built in Phase 2 and no longer waits for a later phase, the web terminal and the `/sandbox` page (SBX-6c) leave the plan because the `fleet box setup` wizard is the login path, and the term "login sandbox" is retired in favour of "Claude login". The title and filename keep the old term. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
 
 ## Context
 
@@ -14,7 +14,7 @@ The legal texts were read in full on 2026-11-20 (requirements.md, "What the lega
 - Consumer Terms section 11 (EEA text) says: "You agree that you will not use our Services for any commercial or business purposes".
 - The Usage Policy bars "services that route requests through consumer subscriptions" when the means are unauthorized.
 
-None of the three texts mentions a hosted, unmodified Claude Code binary that the user signs in to. That carve-out is in the Claude Code docs only. The legal text neither permits nor bars the design. The owner decided on 2026-11-20 to build login sandboxes now (Route B below). The API key path is the commercial path the legal text clearly allows.
+None of the three texts mentions a hosted, unmodified Claude Code binary that the user signs in to. That carve-out is in the Claude Code docs only. The legal text neither permits nor bars the design. The owner decided on 2026-11-20 to build Claude logins now (Route B below). The API key path is the commercial path the legal text clearly allows.
 
 Sessions must also run Docker, like a CI runner, and must scale to zero. The fleet-server reconciler of ADR-0088 does the scaling.
 
@@ -24,27 +24,29 @@ Sessions must also run Docker, like a CI runner, and must scale to zero. The fle
 
 Amended 2026-11-20. The unit is one Managed Box per User (ADR-0088), not one pod per Claude login.
 
-- A **login sandbox** is one Claude login inside the User's Managed Box. It has no pod. Each login has its own `CLAUDE_CONFIG_DIR`, `~/.claude-logins/<name>/`, on the User's persistent home (ADR-0091). A User may add several logins. The User runs the login in the Box shell (ADR-0090) and the credentials never pass through the server.
-- Several concurrent Jobs may use one login. They run in the same box and share the same directory. Phase 1 builds only the home layout that allows this. Login mode itself is a later phase.
+- A **Claude login** is one named `CLAUDE_CONFIG_DIR` inside the User's Managed Box. It has no pod. The term "login sandbox" is retired. Each login has its own `CLAUDE_CONFIG_DIR`, `~/.claude-logins/<name>/`, on the User's persistent home (ADR-0091). A User may add several logins. The User signs in through the Box shell (ADR-0090), started by the `fleet box setup` wizard (see Guided flow), and the credentials never pass through the server. The server records the login by name and state only (ADR-0094).
+- Several concurrent Jobs may use one login. They run in the same box and share the same directory. Phase 1 builds only the home layout that allows this. Login mode is built in Phase 2 (ADR-0094, ADR-0095).
 - The Managed Box is a Kata microVM with its own guest kernel. `dockerd` runs inside the guest. The box is 2 vCPU and 4 GB for every User. Resource tiers are future work and a seam only.
 - Guest contents: systemd as PID 1, `fleetd` in managed mode, a pinned unmodified `claude`, `git`, `mise`, `dockerd` and the egress proxy of ADR-0038. The image holds no token.
 - The guest is the isolation boundary between Users. Inside the guest, ADR-0031 uid separation still applies: `fleetd`, `agent` and `user` are separate uids. Root in the guest owns the guest kernel only.
 - `dockerd` runs as root in the guest. Privilege inside the guest does not reach the host. A guest escape needs a hypervisor bug, so the VMM is the trust boundary and Kata must be kept patched. Kata 4.3.0 fixed guest-to-host escapes in the Dragonball VMM, which this ADR does not use.
 - Egress follows ADR-0092. The Kata networking model has no host network mode, and none is granted.
-- A User holds at most 5 logins. The shared constant is `MAX_LOGINS_PER_USER = 5`. The server enforces it when a login is created, in Phase 5. Nothing enforces it yet.
+- A User holds at most 5 logins. The shared constant is `MAX_LOGINS_PER_USER = 5`. The server enforces it when a login is created, in Phase 2 (ADR-0094). Nothing enforces it yet.
 
 ### Route B
 
-Decided by the owner on 2026-11-20. The legal gate (Gate L) is lifted: building login sandboxes does not wait for an answer from Anthropic. Four invariants bound the route:
+Decided by the owner on 2026-11-20. Route B is accepted for the alpha stage of managed-boxes. The earlier blocking legal gate, named Gate L, no longer exists: building Claude logins does not wait for an answer from Anthropic. The owner's decision replaces it. Four invariants bound the route:
 
 - The box runs the unmodified `claude` binary.
 - The user completes the login themselves inside their own box.
 - Fleet never stores Claude tokens in its database or any server-side store.
 - The login lives only on the box's persistent home, so a box behaves like the user's own VM and not like API-key usage.
 
-Trigger for written approval: the owner contacts Anthropic sales once fleet reaches real commercial use, not before. The request carries questions 1, 2, 3, 7 and 10 to 14 in requirements.md. The trigger replaces the blocking gate and blocks no task.
+Trigger for written approval: the owner contacts Anthropic sales once fleet reaches real commercial use, not before. The request carries questions 1, 2, 3, 7 and 10 to 14 in requirements.md. The trigger replaces the blocking gate and blocks no task. The deprecation of the stored-token path stays in force.
 
 Out of scope for this route: SBX-16 `fleet setup-token`, which stores a token in the credential pool. The existing stored-token path (`FLEET_STORED_CLAUDE_TOKEN`, see Migration) keeps its deprecation plan.
+
+The wizard starts `claude` in the Box shell for the User, and the User completes sign-in in their own browser. Inferred, not part of the design: Anthropic may read a wizard that types the sign-in command as automation next to sign-in. This is unverified and belongs to the written-approval request above.
 
 ### Runtime choice
 
@@ -114,31 +116,34 @@ Amended 2026-11-20. Superseded by the one-box-per-User decision. All Jobs of a U
 
 What remains:
 
-- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Phase 5 verifies it on the pinned version before login mode allows concurrent Jobs per login.
-- Stale token detection stays: the box runs `claude auth status` on the login, exit 1 or a `loginExpiresAt` in the past marks the resident credential `auth_failed` and starts a relogin in the Box shell. A transient network error leaves the login as it is. The CLI's own error strings are recorded by the Phase 5 spike and used as the classifier.
+- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Many Jobs per login are allowed from Phase 2 with no one-per-login gate (ADR-0095). The concurrent-refresh spike (T12) runs on the pinned version in parallel and blocks no task. Revisit only if heavy use shows refresh clashes, then record a per-login lock in fleetd in ADR-0095.
+- Stale token detection stays: the box runs `claude auth status` on the login, exit 1 or a `loginExpiresAt` in the past marks the resident credential `auth_failed` and starts a relogin in the Box shell. A transient network error leaves the login as it is. The CLI's own error strings are recorded by the Phase 2 login task and used as the classifier.
 - A dead refresh token has no automatic repair. Recovery is a relogin in the shell.
 
 ### Guided flow
 
-- The User opens the sandbox page and starts a login. The server wakes the User's box (the reconciler of ADR-0088) and shows "starting".
-- Path: browser xterm.js to a WebSocket on the server (session cookie, CSRF token, Origin check), to a relay in the server, to a bidirectional gRPC stream the box fleetd opened outbound, to a PTY. The relay is the Box shell of ADR-0090. The server never connects to a sandbox. The ADR-0016 pull-only rule holds.
+Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web terminal and the `/sandbox` page (SBX-6c) are out of the plan. The browser path of the earlier design is deleted.
+
+- The User runs `fleet box setup`. The wizard adds the User's box if it is missing (ADR-0093) and waits for `ready` (ADR-0088).
+- Path: the CLI opens a gRPC bidirectional stream to the relay in the server, which pairs it with a stream the box fleetd opened outbound, which feeds a PTY. The relay is the Box shell of ADR-0090. The server never connects to a box. The ADR-0016 pull-only rule holds.
+- The wizard names the login, sends `CLAUDE_CONFIG_DIR=~/.claude-logins/<name> claude auth login` into the shell and hands the PTY to the User. The User completes sign-in in their own browser.
 - Claude Code's headless login prints a URL. The User opens it in their own browser, signs in, and pastes the code the browser shows. `claude auth login` reads the code from standard input (official docs). There is no device-code flow.
 - The relay sees the login URL and the pasted code. The token exchange runs inside the guest and the token is written only to the login volume. The code is single use and bound to a PKCE verifier held in the guest (inferred from standard OAuth, not verified for Claude). Fleet never runs `claude setup-token`, which prints a token.
 - Relay rules: no logging or storage of bytes, one session per sandbox, frame and rate caps, a 15 minute idle limit, a 2 hour hard limit, every read bounded by `take(cap + 1)`, a fixed error string with no client value echoed.
 - Login completion: fleetd runs a status check and reports only the exit result. The server then creates a resident credential. In the one-pod design fleetd never reads the credentials file. In shared mode fleetd reads it inside the guest to derive the reader copy, and the bytes stay in the guest.
-- Login expiry: Claude Code warns that a stored login ends and that unattended sessions stop without another credential. fleetd runs `claude auth status` on a schedule and reports the end time. The sandbox page asks the User to log in again before it ends.
-- The shell is a general owner-only Box shell (ADR-0090), enabled after the egress rules of ADR-0092 exist. The login terminal is that shell.
+- Login expiry: Claude Code warns that a stored login ends and that unattended sessions stop without another credential. fleetd runs `claude auth status` on a schedule and reports the end time. `fleet box setup` and `fleet box logins` tell the User to log in again before it ends.
+- The shell is a general owner-only Box shell (ADR-0090), enabled after the egress rules of ADR-0092 exist. The login runs in that shell.
 
 ### Resident credential
 
 - New kind `claude_login` with shape `resident`: a row with label, priority, pool membership and login state, and no ciphertext. The `ciphertext` column becomes nullable under a CHECK that ties it to the shape (amends ADR-0040).
 - It is a member of the Claude pool of ADR-0086. Selection treats a resident member like any other: order, limit state, the authority row lock. `GetJobCredentials` returns a marker instead of a value (amends ADR-0033).
-- The Claude runner (ADR-0044) sets no token variable for this kind. In the one-pod design it links the login file from the persistent volume into the per-job config directory under a lock around refresh. Inferred, not part of the design: the lock is needed if refresh tokens are single use, which is unverified. In shared mode a reader runs on the derived copy and only the lease holder uses the shared file (Shared login).
+- The Claude runner (ADR-0044) sets no token variable for this kind. Amended by ADR-0095: it sets `CLAUDE_CONFIG_DIR` to the login directory and links nothing, with no lock. The earlier text: in the one-pod design it linked the login file from the persistent volume into the per-job config directory under a lock around refresh. Inferred, not part of the design: the lock is needed if refresh tokens are single use, which is unverified. In shared mode a reader runs on the derived copy and only the lease holder uses the shared file (Shared login).
 
 ### How Jobs run
 
 - A Managed Box registers as a Box with name class `sbx-<n>` (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrolBox` on port 7073, the server validates the token locally as ADR-0082 does (JWKS, not TokenReview), matches the pod UID it recorded at create, and returns a 24 hour box token bound to the box's owner. The token lives in memory. No static secret is stored in the cluster. See ADR-0089.
-- The box claims only Jobs of its owner. A Job in login mode uses one of the owner's logins by directory. A regular Box skips a Job whose owner runs in login mode. The mode is recorded on the Job at submit.
+- The box claims only Jobs of its owner. A Job in login mode uses one of the owner's logins by directory. A Static Box skips a login Job. The Job carries `claude_login` from submit (ADR-0095).
 - Several Jobs run concurrently in the one box, within its 2 vCPU and 4 GB. Concurrent Jobs on one login burn the same quota, so limit state stays per login.
 - On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011). Whether SIGTERM reaches fleetd under systemd as PID 1 is untested (SBX-K1).
 - Inside the guest fleetd runs under systemd. Whether the existing systemd launcher of ADR-0031 works unchanged there, or a `pod` launcher replaces it, is unverified (SBX-K4). The self-update of ADR-0047 is off in sandbox mode, because the image is immutable and pins fleetd.
@@ -234,7 +239,7 @@ The maintainer wants the ten box VMs on this host removed. Fleet's development i
 3. **Join, label, taint (SBX-H3).** The homelab ansible playbook with the label and taint flags.
 4. **Kata and RuntimeClass (SBX-H4).** Install Kata on the labelled node through kata-deploy (whether kata-deploy supports k3s with containerd 2.x is unverified, because its chart docs could not be fetched), or by hand in the k3s containerd template: k3s regenerates `config.toml` on restart, so the change goes in `config.toml.tmpl`, in config version 3. Add `kata-qemu` with the node selector, tolerations and an `overhead` entry sized in SBX-9. Add `kata-clh` only for SBX-K3. Run a canary pod. Pin Kata to 4.3.1.
 5. **Storage (SBX-H5).** List the existing StorageClasses first. Add a CSI class with raw block, LUKS, ReadWriteOncePod and expansion. Add an RWX file class only if SBX-S1a passes: Longhorn RWX, an NFS CSI driver, or Rook CephFS, chosen in SBX-S1b. The k3s default `local-path` provisioner gives neither raw block nor encryption. Raw block attach is proven on kata-qemu in the spike on arm64, and SBX-K2 repeats it on amd64 with the CSI driver.
-6. **KEDA and network (SBX-H6).** Install KEDA and allow it to reach the controller's scaler Service. Confirm the CNI enforces NetworkPolicy. Set WebSocket timeouts at the ingress for the terminal path.
+6. **KEDA and network (SBX-H6).** Install KEDA and allow it to reach the controller's scaler Service. Confirm the CNI enforces NetworkPolicy. The shell path is gRPC, so no WebSocket timeouts are set.
 7. **Platform objects (SBX-H7).** RBAC for the controller (StatefulSet, ScaledObject, PVC, TokenReview), a ResourceQuota and LimitRange for the sandbox namespace, a registry and pull secret for the sandbox image, and a pull-through registry mirror.
 8. **Optional: SVM on the large AMD worker (SBX-H8).** Enable SVM in the firmware, load `kvm_amd`, read `dmesg` if it fails. This is off the critical path. It adds a bare-metal Kata node with 32 threads and no nested cost.
 9. **Optional: the two small Intel workers (SBX-H9).** Label, taint and install Kata as extra bare-metal Kata nodes.
@@ -246,7 +251,7 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 
 ## Consequences
 
-- The commercial deploy needs a KVM node pool. A deploy without one cannot offer login sandboxes. Login sandboxes are built without written approval from Anthropic (Route B). The owner requests approval once fleet reaches real commercial use. The paths the legal text clearly allows for commercial use stay API keys and cloud-provider credentials.
+- The commercial deploy needs a KVM node pool. A deploy without one cannot offer Claude logins. Claude logins are built without written approval from Anthropic (Route B). The owner requests approval once fleet reaches real commercial use. The paths the legal text clearly allows for commercial use stay API keys and cloud-provider credentials.
 - The stored-token path ends. It is deprecated now and removed by SBX-14.
 - Container memory limits inside a box are not enforced and `kubectl exec` is unavailable, until the spike's open items are closed on amd64.
 - Fleet runs a second operator-facing runtime (Kata) and a reconciler in fleet-server. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
@@ -260,4 +265,4 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 - What runs the Jobs that sandboxes do not claim once the box VMs are gone, and the order of their removal.
 - The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
 - Whether Cloud Hypervisor passes on amd64 (SBX-K3).
-- Whether Claude Code coordinates refresh across processes on one host. The Phase 5 spike decides it.
+- Whether Claude Code coordinates refresh across processes on one host. The T12 spike records it and blocks no task (ADR-0095).

@@ -1,0 +1,44 @@
+# Self-service Managed Box creation
+
+Status: Proposed 2026-11-20, nothing built. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
+
+## Context
+
+ADR-0088 built admin-only create: an admin runs `fleet box create` for a named User. A User who wants a Managed Box must ask an admin. The owner decided on 2026-11-20 that any signed-in User adds their own box with `fleet box add`, with no capability gate.
+
+The admin RPCs carry a target user field. A self-service call must not carry one, because a field a client fills is a field a client can forge. The owner of the new box is the User behind the token.
+
+## Decision
+
+- **Open to every signed-in User.** No capability gate and no invitation. A User is signed in when the call carries a per-user API token.
+- **Own RPC on a non-admin service.** `AddMyBox` and `GetMyBox` live on a new `FleetMyBox` service. The request holds no user field. The owner is the User behind the token. A Static Box token, a Per-Box token and the shared client token are refused, because none of them names a User who may own a box.
+- **One live box per User, enforced by an index.** A partial unique index on `managed_box(owner_user_id) WHERE state NOT IN ('gone','failed_start','lost')` is the guard. The existing `OWNER_HAS_BOX` check gives the fixed refusal text on the common path. Under a race the index decides, and a test that drops the index goes red. A `failed_start` or `lost` box frees the index, so the User adds again.
+- **Slot-full refusal reused.** `BoxManager::create_for_user` is the one create path. Ten live boxes refuse the eleventh with the existing no-free-slot result.
+- **Rate limits.** 3 adds per User per hour and 20 adds per hour across all Users. Both are injected parameters of the service, defaults in server config. The shape follows `EnrolService::with_rate_limit`. Inferred, not part of the design: the windows live in process memory and reset on a server restart, as the enrolment windows do.
+- **Fixed refusals.** No client value reaches a `Status`.
+
+| Refusal | Code |
+|---|---|
+| User already has a live box | `ALREADY_EXISTS` |
+| No free box slot | `RESOURCE_EXHAUSTED` |
+| Per-User or global rate limit | `RESOURCE_EXHAUSTED`, text distinct from no-free-slot |
+| Boxes are off (`FLEET_BOXES_IMAGE` unset) | `FAILED_PRECONDITION` |
+| Token names no User | `PERMISSION_DENIED` |
+
+- **User audit table.** Every add, accepted or refused, writes a row to a new `box_user_audit` table in the same transaction as the box row. The row holds the User id, the outcome, the box id when one exists and the time. It holds no client-supplied string. Admin create keeps its existing audit.
+- **Idempotent CLI.** `fleet box add` prints the box name and state. On `ALREADY_EXISTS` it prints the existing box, "you already have box sbx-N", and exits 0.
+- Delete stays admin-only. A User cannot delete their own box in Phase 2.
+
+## Alternatives rejected
+
+- A capability gate (`box-create`) granted by an admin. The owner decided against it: it keeps an admin in the path of every new User, and the ten-slot cap and the rate limits already bound the cost.
+- A `user` field on the admin RPC, checked against the token. One service would hold two trust levels, and a missed check turns self-service into admin create.
+- A lock-only guard for one box per User. A lock covers one server process and the reconciler. The index covers every writer.
+- A waitlist or invitation. It adds state and an admin step for a node that has ten slots and no scale to zero.
+
+## Consequences
+
+- Ten Users fill the node. With no idle scale to zero (ADR-0088), the eleventh sees the no-free-slot refusal until an admin deletes a box.
+- A User who repeats add and admin-delete cycles hits the per-User limit first. The global limit bounds the burst across Users.
+- The refusal rows and the audit table give the signals a reviewer reads: adds per hour and refusals by kind.
+- Open product question: whether a User may delete their own box. Phase 2 leaves it with admins.

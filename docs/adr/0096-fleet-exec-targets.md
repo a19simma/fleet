@@ -1,0 +1,32 @@
+# `fleet exec` targets
+
+Status: Proposed 2026-11-20, nothing built. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
+
+## Context
+
+The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a shell inside a running Job, at the Job's workdir, to look at what an agent is doing. The Job workdir is owned by the Job uid (ADR-0031). The first text of ADR-0090 ran every shell as `user` with a uid different from the Job uid, which cannot write the Job's files. The owner decided on 2026-11-20 (Q4) that a shell opened in a Job runs as that Job's uid.
+
+## Decision
+
+- **Command.** `fleet exec` opens a shell. It lists targets with `ListShellTargets`: the User's own box and that box's running Jobs, each with id, repo, login and age. An admin gets every box.
+- **Box target.** Opens the Box shell in the User's home, as the `user` uid.
+- **Job target.** Opens the Box shell in the Job's workdir, as the Job's uid (ADR-0031). Inferred, not part of the design: the shell runs in the Job's unit slice with the home directory not mounted writable.
+- **Choosing.** One target, or an explicit `fleet exec <job-id>`, skips the picker. With several targets and a terminal on standard input, a fuzzy picker returns the chosen target. Non-terminal standard input with several targets refuses with a fixed message. The picker sits behind a trait and the selection logic is a pure function.
+- **Terminal.** The raw-mode terminal is restored on every exit path, including panic and SIGINT.
+- **Refusals.** No box, Job not running, and Job of another User each get a fixed text with no client value. The Job id the User typed is never echoed.
+- **Admin.** An admin opens another User's box or Job only with `--as-admin` and the audit row records the override (ADR-0090).
+- **Picker crate.** Inferred, not part of the design: `nucleo-picker` 0.12.2. Its licence, its MSRV against the workspace `rust-version` and its Windows behaviour are unverified. `skim` 5.9.0 is the alternative.
+- All caps, the idle limit, the one-session-per-box rule and the audit of ADR-0090 apply to both targets.
+
+## Alternatives rejected
+
+- Run the Job-target shell as `user` and grant `user` access to the workdir by group. It adds a second owner to every Job directory and weakens the uid split of ADR-0031. The owner chose the Job uid.
+- Run both targets as the Job uid. The box target has no Job and its home belongs to `user`.
+- Separate commands for box and Job shells. The picker unifies them and the explicit job id covers scripts.
+- `kubectl exec`. It fails under systemd as PID 1 and needs `pods/exec` in the server Role (ADR-0090).
+
+## Consequences
+
+- A Job-target shell can run arbitrary commands as the Job uid and can read the login directory by group (ADR-0087). Only the Job's owner or an audited admin opens it.
+- Inferred, not part of the design: the shell ends when the Job's unit stops. The build decides and records it in ADR-0090.
+- `ListShellTargets` shows Job repo and login to the owner, passed through `Scrub` on the CLI.

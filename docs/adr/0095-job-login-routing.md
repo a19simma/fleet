@@ -1,0 +1,31 @@
+# Job login routing
+
+Status: Proposed 2026-11-20, nothing built. Builds on ADR-0069, ADR-0087, ADR-0089 and ADR-0094. Amends ADR-0044 (the Claude runner sets no token variable for a login Job).
+
+## Context
+
+A Claude login lives in one User's Managed Box (ADR-0094). A Job that uses it must run in that box, as that User, with the matching config directory. The earlier text of ADR-0087 had the runner link the login file into a per-job directory under a lock. The owner decided on 2026-11-20 that many Jobs per login run at once, with no one-per-login gate.
+
+## Decision
+
+- **The Job names its login.** `SubmitJob` gains `claude_login`, a nullable `jobs.claude_login text`. A Job with it set is a **Login Job**.
+- **Chosen at submit or defaulted.** `fleet submit --login <name>` names it. Without the flag the CLI uses the User's only login, refuses when the User has several and none is chosen, and refuses when the User has none. The server validates the name once at submit: the login exists, is the submitter's and is `ready`. Unknown and `auth_failed` logins are refused with fixed texts.
+- **Only the owner's Managed Box claims it.** The claim filter admits a Login Job only to a box whose token is bound to the Job's owner and whose name class is `sbx-<n>` (ADR-0089). A Static Box and another User's box skip it and the Job stays queued.
+- **The runner sets the directory and no token.** fleetd sets `CLAUDE_CONFIG_DIR=~/.claude-logins/<name>` for the Job's agent and sets no token variable. The Job uid has group read on the login directory (ADR-0087).
+- **Many Jobs per login.** Concurrent Login Jobs on one login share the directory. There is no one-per-login gate and no lock. Limit state stays per login (ADR-0087).
+- **Concurrent refresh is a spike.** T12 runs two `claude -p` processes on one directory across 2.5 access-token lifetimes on the pinned version. It blocks no task. Revisit only if heavy use shows refresh clashes. The fallback is a per-login lock file in fleetd, recorded here when built.
+- **Status.** `fleet status` shows the box and the login of a Job.
+- Inferred, not part of the design: a Login Job skips the credential pool selection of ADR-0086, because it holds no token.
+
+## Alternatives rejected
+
+- One Job per login at a time. The owner decided against the gate: it queues a User's Jobs behind each other for a risk that is unverified.
+- A lock file in fleetd now. It serialises Jobs for a clash nobody has seen. It stays the fallback.
+- A per-job copy of the login directory. It copies a secret into every Job directory and breaks coherent refresh.
+- A token variable from a stored token. That is the path ADR-0087 deprecates.
+
+## Consequences
+
+- A Login Job waits while its owner's box is not `ready`. It never runs on a Static Box.
+- Two Jobs may refresh one login at the same moment. If Claude Code does not coordinate this, a Job can fail with an auth error and the login can go `auth_failed` until the User signs in again. The T12 spike measures it.
+- The Job table, the claim query and the submit validation change in one migration and one claim-path test set. A security-boundary test shows a Static Box and another User's box never claim a Login Job.

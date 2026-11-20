@@ -238,7 +238,21 @@ _Avoid_: token, worker token
 
 **Managed Box**:
 A Box whose pod fleet-server creates and deletes, one per User, named `sbx-<id>` (ADR-0088, Proposed).
-_Avoid_: sandbox (outside login mode), runner pod, worker
+_Avoid_: sandbox (outside login mode), runner pod, worker, self-service box
+
+The act of creating one for yourself is "add a box", `fleet box add` (ADR-0093, Proposed).
+
+**Claude login**:
+One named `CLAUDE_CONFIG_DIR` in a User's Managed Box home, recorded on the server as a resident credential with no secret (ADR-0094, Proposed).
+_Avoid_: login sandbox (retired), session, token
+
+**Login Job**:
+A Job with `claude_login` set. Only the owner's Managed Box claims it (ADR-0095, Proposed).
+_Avoid_: login-mode Job
+
+**Box setup**:
+The `fleet box setup` wizard: it adds the box, adds a Claude login in the Box shell and runs a smoke Job. Idempotent, a re-run does only what is missing.
+_Avoid_: onboarding, provisioning
 
 **Static Box**:
 A Box run by hand, a VM or the static pod, with a token a User issued (ADR-0069).
@@ -249,7 +263,11 @@ One unit of sandbox-node capacity, sized for one 2 vCPU, 4 GB guest. The node ha
 
 **Box shell**:
 An interactive PTY session in a Managed Box, owner-only, relayed by the server over a stream fleetd opened (ADR-0090, Proposed).
-_Avoid_: terminal relay, exec
+_Avoid_: terminal relay, exec, web terminal
+
+**Shell target**:
+A Managed Box (its home) or a running Job (its workdir) that `fleet exec` opens a Box shell in (ADR-0096, Proposed).
+_Avoid_: exec target
 
 **Enrolment exchange**:
 A projected ServiceAccount token in, a 24 hour system-issued Box token for the box's owner out, served by `EnrolBox` on port 7073 (ADR-0089, Proposed).
