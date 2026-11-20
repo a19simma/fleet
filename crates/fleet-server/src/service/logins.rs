@@ -1,0 +1,136 @@
+//! The `FleetLogins` RPCs (ADR-0094): fleetd reports the state of a Claude login, a User lists
+//! theirs.
+//!
+//! `ReportLogin` needs a per-Box token ([`BoxCaller`]); a request without one, such as the shared
+//! box token, is refused. The owner is the token's user, and [`Logins::report`] refuses a box that
+//! user does not own. The request carries no user and no box. Every refusal carries a fixed
+//! message: no client value reaches a status.
+
+use fleet_core::LoginName;
+use fleet_proto::v1::fleet_logins_server::FleetLogins;
+use fleet_proto::v1::{
+    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginState, ReportLoginRequest,
+};
+use tonic::{Request, Response, Status};
+
+use super::FleetService;
+use crate::auth::{BoxCaller, Caller, Credential};
+use crate::cred::logins::{LoginError, LoginRow, LoginStateKind, Logins, MAX_EXPIRES_MS};
+
+/// `PERMISSION_DENIED` text when the request has no per-Box token or the box is not the token
+/// user's.
+pub const LOGIN_BOX_NOT_OWNED: &str = "a box token of the box's owner is required";
+
+/// `PERMISSION_DENIED` text when `ListLogins` has no per-user token.
+pub const LOGINS_NEED_USER_TOKEN: &str = crate::auth::LOGINS_NEED_USER_TOKEN;
+
+/// `RESOURCE_EXHAUSTED` text when the user already holds the most logins.
+pub const LOGIN_CAP_REACHED: &str = "login limit reached";
+
+/// `ALREADY_EXISTS` text when a pending report names an existing login.
+pub const LOGIN_NAME_TAKEN: &str = "login name already exists";
+
+/// `INVALID_ARGUMENT` text for a bad login name.
+pub const LOGIN_NAME_INVALID: &str = "login name is not valid";
+
+/// `INVALID_ARGUMENT` text for an unspecified or unknown state.
+pub const LOGIN_STATE_INVALID: &str = "login state is not valid";
+
+/// `INVALID_ARGUMENT` text for an expiry past [`MAX_EXPIRES_MS`].
+pub const LOGIN_EXPIRY_INVALID: &str = "login expiry is not valid";
+
+/// `INTERNAL` text when the login store fails.
+pub const LOGIN_STORE_FAILED: &str = "login store error";
+
+fn status_of(err: LoginError) -> Status {
+    match err {
+        LoginError::NotOwner => Status::permission_denied(LOGIN_BOX_NOT_OWNED),
+        LoginError::CapReached => Status::resource_exhausted(LOGIN_CAP_REACHED),
+        LoginError::NameTaken => Status::already_exists(LOGIN_NAME_TAKEN),
+        _ => Status::internal(LOGIN_STORE_FAILED),
+    }
+}
+
+fn state_of(state: i32) -> Result<LoginStateKind, Status> {
+    match LoginState::try_from(state) {
+        Ok(LoginState::Pending) => Ok(LoginStateKind::Pending),
+        Ok(LoginState::Ready) => Ok(LoginStateKind::Ready),
+        Ok(LoginState::AuthFailed) => Ok(LoginStateKind::AuthFailed),
+        _ => Err(Status::invalid_argument(LOGIN_STATE_INVALID)),
+    }
+}
+
+const fn wire_state(state: LoginStateKind) -> LoginState {
+    match state {
+        LoginStateKind::Pending => LoginState::Pending,
+        LoginStateKind::Ready => LoginState::Ready,
+        LoginStateKind::AuthFailed => LoginState::AuthFailed,
+    }
+}
+
+fn info_of(row: LoginRow) -> ClaudeLoginInfo {
+    ClaudeLoginInfo {
+        name: row.name,
+        state: wire_state(row.state).into(),
+        created_at_ms: row.created_at_ms,
+        last_checked_at_ms: row.last_checked_at_ms,
+        expires_at_ms: row.expires_at_ms,
+    }
+}
+
+fn user_of<T>(request: &Request<T>) -> Result<i64, Status> {
+    request
+        .extensions()
+        .get::<Caller>()
+        .filter(|_| {
+            request.extensions().get::<Credential>() != Some(&Credential::SharedClientToken)
+        })
+        .map(|caller| caller.user_id)
+        .ok_or_else(|| Status::permission_denied(LOGINS_NEED_USER_TOKEN))
+}
+
+#[tonic::async_trait]
+impl FleetLogins for FleetService {
+    async fn report_login(
+        &self,
+        request: Request<ReportLoginRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        let bound = request
+            .extensions()
+            .get::<BoxCaller>()
+            .cloned()
+            .ok_or_else(|| Status::permission_denied(LOGIN_BOX_NOT_OWNED))?;
+        let message = request.get_ref();
+        let name = LoginName::new(&message.name)
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        let state = state_of(message.state)?;
+        if message.expires_at_ms.is_some_and(|ms| ms > MAX_EXPIRES_MS) {
+            return Err(Status::invalid_argument(LOGIN_EXPIRY_INVALID));
+        }
+        Logins::new(self.store.pool().clone())
+            .report(
+                bound.user_id,
+                &bound.box_name,
+                &name,
+                state,
+                message.expires_at_ms,
+            )
+            .await
+            .map(|row| Response::new(info_of(row)))
+            .map_err(status_of)
+    }
+
+    async fn list_logins(
+        &self,
+        request: Request<ListLoginsRequest>,
+    ) -> Result<Response<ListLoginsReply>, Status> {
+        let user = user_of(&request)?;
+        let rows = Logins::new(self.store.pool().clone())
+            .list(user)
+            .await
+            .map_err(status_of)?;
+        Ok(Response::new(ListLoginsReply {
+            logins: rows.into_iter().map(info_of).collect(),
+        }))
+    }
+}

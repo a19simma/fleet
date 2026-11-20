@@ -1,4 +1,4 @@
-//! `fleet box add|status` for a User's own Managed Box (ADR-0093) and `fleet box
+//! `fleet box add|status|logins` for a User's own Managed Box (ADR-0093) and `fleet box
 //! create|delete|list` for admin control (ADR-0088).
 //!
 //! Every server-supplied field prints through [`Scrub`]. A refusal prints fixed text and never a
@@ -9,11 +9,14 @@
 use std::io::Write;
 
 use clap::Subcommand;
+use fleet_core::stamp::utc_stamp;
+use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
-    AddMyBoxRequest, CreateManagedBoxRequest, DeleteManagedBoxRequest, GetMyBoxRequest,
-    ListManagedBoxesRequest, ManagedBoxInfo, MyBoxInfo,
+    AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
+    GetMyBoxRequest, ListLoginsRequest, ListManagedBoxesRequest, LoginState, ManagedBoxInfo,
+    MyBoxInfo,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -27,6 +30,11 @@ pub(crate) type ManagedBoxesClient = FleetManagedBoxesClient<InterceptedService<
 /// A `FleetMyBox` client carrying the bearer token.
 pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<Channel, Bearer>>;
 
+/// A `FleetLogins` client carrying the bearer token.
+pub(crate) type LoginsClient = FleetLoginsClient<InterceptedService<Channel, Bearer>>;
+
+const LOGINS_HEADER: &str = "name\tstate\tchecked\texpires";
+
 const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\tretired";
 
 /// A `fleet box` action.
@@ -36,6 +44,8 @@ pub enum BoxAction {
     Add,
     /// Show your own box: its name and state. Needs a per-user API token.
     Status,
+    /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
+    Logins,
     /// Start a box for a user. Needs an admin token.
     Create {
         /// The user's numeric id.
@@ -63,6 +73,62 @@ fn refuse_own(status: &Status) -> CliError {
         Code::Unavailable => "the server or the cluster is unavailable",
         _ => "the request failed",
     })
+}
+
+fn refuse_logins(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "a per-user API token is required to list your logins",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server is unavailable",
+        _ => "the request failed",
+    })
+}
+
+fn stamp_ms(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "-".to_owned(), utc_stamp)
+}
+
+fn state_name(info: &ClaudeLoginInfo) -> &'static str {
+    match LoginState::try_from(info.state) {
+        Ok(LoginState::Pending) => "pending",
+        Ok(LoginState::Ready) => "ready",
+        Ok(LoginState::AuthFailed) => "auth_failed",
+        _ => "unknown",
+    }
+}
+
+fn login_row(scrub: &Scrub, info: &ClaudeLoginInfo) -> String {
+    format!(
+        "{}\t{}\t{}\t{}",
+        scrub.ident(&info.name),
+        state_name(info),
+        stamp_ms(info.last_checked_at_ms),
+        stamp_ms(info.expires_at_ms),
+    )
+}
+
+/// Prints the header and one line per Claude login of the caller. A login that is `auth_failed`
+/// or past its expiry needs a new sign-in in the box shell.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn logins(
+    client: &mut LoginsClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = client
+        .list_logins(ListLoginsRequest {})
+        .await
+        .map_err(|s| refuse_logins(&s))?
+        .into_inner();
+    writeln!(out, "{LOGINS_HEADER}")?;
+    for info in &reply.logins {
+        writeln!(out, "{}", login_row(scrub, info))?;
+    }
+    Ok(())
 }
 
 fn refuse(status: &Status) -> CliError {

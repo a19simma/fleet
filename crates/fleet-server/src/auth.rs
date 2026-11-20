@@ -116,6 +116,13 @@ pub const BOX_TOKENS_NEED_USER_TOKEN: &str =
 
 const MY_BOX: &str = "/fleet.v1.FleetMyBox/";
 
+const LOGINS: &str = "/fleet.v1.FleetLogins/";
+
+const REPORT_LOGIN: &str = "/fleet.v1.FleetLogins/ReportLogin";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to list logins.
+pub const LOGINS_NEED_USER_TOKEN: &str = "a per-user API token is required to list your logins";
+
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the
 /// self-service box RPCs.
 pub const MY_BOX_NEEDS_USER_TOKEN: &str = "a per-user API token is required to manage your box";
@@ -196,7 +203,7 @@ impl Requirement {
 }
 
 fn requirement(path: &str) -> Requirement {
-    if path.starts_with(INGEST) || path.starts_with(WORKER) {
+    if path.starts_with(INGEST) || path.starts_with(WORKER) || path == REPORT_LOGIN {
         Requirement::Box
     } else if ADMIN_RPCS.contains(&path)
         || HOST_ADMIN_RPCS.contains(&path)
@@ -218,6 +225,8 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
     } else if path.starts_with(BOX_TOKENS) {
         Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(LOGINS) {
+        Requirement::Person(LOGINS_NEED_USER_TOKEN)
     } else if path.starts_with(MY_BOX) {
         Requirement::Person(MY_BOX_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {

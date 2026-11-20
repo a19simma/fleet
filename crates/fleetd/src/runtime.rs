@@ -26,11 +26,13 @@ use crate::heartbeat::Heartbeat;
 use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
 use crate::jobs::{self, JobPoller};
+use crate::login::{self, LoginReporter};
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
+use crate::token::Token;
 use crate::toolhook::HookHub;
 use crate::update::{DEFAULT_BIN_ROOT, RestartSignal, UpdateWiring, start_production};
 
@@ -426,6 +428,13 @@ pub async fn run_with_env(
         }
     };
     let (renew_stop, renew_signal) = watch::channel(false);
+    let login_task = start_login_reporter(
+        managed.is_some(),
+        token.as_ref(),
+        env,
+        &config.claude_bin,
+        &renew_signal,
+    );
     let expiry = Expiry::default();
     let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
     let outcome = run_with_hub(
@@ -451,6 +460,9 @@ pub async fn run_with_env(
         task.abort();
     }
     if let Some(task) = updater_task {
+        task.abort();
+    }
+    if let Some(task) = login_task {
         task.abort();
     }
     expiry.finish(outcome)
@@ -492,6 +504,25 @@ fn spawn_renewal(
             seen.notify_one();
         }
     })
+}
+
+fn start_login_reporter(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    claude_bin: &Path,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let token = token.filter(|_| managed)?;
+    let root = env(login::LOGINS_DIR_ENV).filter(|root| !root.is_empty())?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    match LoginReporter::new(&url, token, claude_bin.to_path_buf(), PathBuf::from(root)) {
+        Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
+        Err(err) => {
+            tracing::warn!(%err, "login reports disabled");
+            None
+        }
+    }
 }
 
 enum Booted {

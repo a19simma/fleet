@@ -47,6 +47,7 @@ use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
 use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
 use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
+use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
@@ -805,6 +806,7 @@ struct Session {
     box_tokens: box_token::BoxTokensClient,
     managed_boxes: box_cmd::ManagedBoxesClient,
     my_box: box_cmd::MyBoxClient,
+    logins: box_cmd::LoginsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
@@ -996,6 +998,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
         managed_boxes: FleetManagedBoxesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         my_box: FleetMyBoxClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         identity: FleetIdentityClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
@@ -1298,6 +1302,10 @@ async fn run_box_admin(
         box_cmd::BoxAction::Status => {
             let mut session = session(env, timeouts).await?;
             box_cmd::status(&mut session.my_box, &session.scrub, out).await
+        }
+        box_cmd::BoxAction::Logins => {
+            let mut session = session(env, timeouts).await?;
+            box_cmd::logins(&mut session.logins, &session.scrub, out).await
         }
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;

@@ -1,6 +1,6 @@
 # Claude login registry
 
-Status: Proposed 2026-11-20, nothing built. Builds on ADR-0087, ADR-0090 and ADR-0091. Builds on ADR-0040.
+Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and no image sets it yet, so no runtime path reports a login. Nothing yet routes a Job to a login (ADR-0095). Builds on ADR-0087, ADR-0090 and ADR-0091. Builds on ADR-0040.
 
 ## Context
 
@@ -15,6 +15,7 @@ ADR-0087 puts each Claude login in `~/.claude-logins/<name>/` on the User's home
 - **States.** `ready` and `auth_failed` come from ADR-0087. Inferred, not part of the design: a `pending` state covers the time between the wizard naming a login and the first successful report.
 - **Owner binding.** `ReportLogin` accepts only the box token of the box's owner. A token of another User's box is refused and the row stays unchanged.
 - **Listing.** `ListLogins` and `fleet box logins` print name, state and expiry. Every printed server field goes through `Scrub`.
+- **Report rules.** Inferred, not part of the design: a report for an existing name updates state, check time and expiry. A `pending` report for an existing name is refused as a name collision. A `ready` or `auth_failed` report for a new name creates the row, subject to the cap. The row lives in `credentials` with `host = 'claude'` and the name in `label`. `ListCredentials` skips `claude_login` rows. Pool membership of a login (ADR-0086) is not built.
 - **Removal.** Removing a login removes the row. Removing the directory is a Box shell action by the User. Inferred, not part of the design: Phase 2 builds no `fleet box logins remove`.
 
 ## Alternatives rejected

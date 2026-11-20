@@ -87,12 +87,12 @@ const STORE_SEALED: &str = "UPDATE credentials SET ciphertext = $1, key_id = $2 
 const LIST: &str = "\
 SELECT id, kind, shape, fingerprint, login, host, label, priority, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
-FROM credentials WHERE user_id = $1 AND tombstoned_at IS NULL ORDER BY id";
+FROM credentials WHERE user_id = $1 AND kind <> 'claude_login' AND tombstoned_at IS NULL ORDER BY id";
 
 const LIST_FOR_HOST: &str = "\
 SELECT id, kind, shape, fingerprint, login, host, label, priority, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
-FROM credentials WHERE user_id = $1 AND host = $2 AND tombstoned_at IS NULL ORDER BY id";
+FROM credentials WHERE user_id = $1 AND host = $2 AND kind <> 'claude_login' AND tombstoned_at IS NULL ORDER BY id";
 
 const DELETE: &str = "DELETE FROM credentials WHERE id = $1 AND user_id = $2";
 

@@ -94,9 +94,15 @@ use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod enrol;
 mod identity;
+mod logins;
 mod managed_boxes;
 mod my_box;
 mod web_api;
+
+pub use logins::{
+    LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_EXPIRY_INVALID, LOGIN_NAME_INVALID,
+    LOGIN_NAME_TAKEN, LOGIN_STATE_INVALID, LOGIN_STORE_FAILED, LOGINS_NEED_USER_TOKEN,
+};
 
 pub use my_box::{
     ADD_RATE_LIMITED, DEFAULT_ADD_WINDOW, DEFAULT_ADDS_GLOBAL, DEFAULT_ADDS_PER_USER, MyBoxLimits,
@@ -2571,6 +2577,7 @@ fn routes(
     let managed_boxes =
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
+    let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
@@ -2598,6 +2605,7 @@ fn routes(
         .add_service(boxes)
         .add_service(managed_boxes)
         .add_service(my_box)
+        .add_service(logins)
         .add_service(account)
         .add_service(identity)
 }
