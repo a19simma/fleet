@@ -10,6 +10,7 @@ pub mod hosts;
 pub mod inline_review;
 pub mod jobs;
 pub mod layers;
+pub mod managed_box;
 pub mod profiles;
 pub mod projection;
 pub mod reaper;

@@ -19,7 +19,8 @@ pub const BOOTSTRAP_USERNAME: &str = "bootstrap";
 /// The longest accepted username in bytes, matching the table check.
 pub const MAX_USERNAME_LEN: usize = 64;
 
-/// The most active per-Box tokens one user holds.
+/// The most active user-issued per-Box tokens one user holds. Tokens the enrolment exchange
+/// issues to a Managed Box do not count.
 pub const MAX_ACTIVE_BOX_TOKENS: i64 = 20;
 
 /// Most live (unrevoked) API tokens one user may hold.
@@ -78,7 +79,8 @@ const EXPIRE_BOX_TOKENS: &str = "\
 UPDATE box_tokens SET revoked_at = expires_at \
 WHERE box_name = $1 AND revoked_at IS NULL AND expires_at <= now() RETURNING id, user_id";
 const COUNT_BOX_TOKENS: &str = "\
-SELECT count(*) FROM box_tokens WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()";
+SELECT count(*) FROM box_tokens \
+WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() AND NOT system_issued";
 const INSERT_BOX_TOKEN: &str = "\
 INSERT INTO box_tokens (user_id, box_name, hash, label, expires_at) \
 VALUES ($1, $2, sha256($3::bytea), $4, now() + make_interval(days => $5)) \
@@ -386,6 +388,9 @@ impl SetupRedemption {
 }
 
 mod account;
+mod enrol;
+
+pub use enrol::{EnrolError, EnrolReason, EnrolTtl, Enrolled};
 
 pub use account::{
     ApiTokenLabel, ApiTokenRow, MAX_API_TOKEN_LABEL_CHARS, NEW_DEVICE_CODE_TTL_MINUTES, PasskeyRow,
@@ -784,7 +789,9 @@ impl Users {
     /// # Errors
     ///
     /// Returns [`UserError::NoSuchUser`], [`UserError::BoxNameTaken`] when an active token holds
-    /// the name, [`UserError::TooManyBoxTokens`] at the cap and [`UserError::Db`].
+    /// the name or the name is a Managed Box name (`sbx-`, issued only by the enrolment
+    /// exchange), [`UserError::TooManyBoxTokens`] at the cap of user-issued tokens and
+    /// [`UserError::Db`].
     pub async fn issue_box_token(
         &self,
         user_id: i64,
@@ -792,6 +799,9 @@ impl Users {
         label: &BoxTokenLabel,
         ttl: BoxTokenTtl,
     ) -> Result<NewBoxToken, UserError> {
+        if box_name.is_managed() {
+            return Err(UserError::BoxNameTaken);
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::query(LOCK_BOX_TOKEN_OWNER)
             .bind(user_id)

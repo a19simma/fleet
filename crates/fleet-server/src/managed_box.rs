@@ -1,0 +1,644 @@
+//! Managed Box state (ADR-0088): the `managed_box` table and the validated pod identity a
+//! box enrols with (ADR-0089).
+//!
+//! [`ManagedBoxes`] creates a row for an owner, records the pod the server created, moves the
+//! state and reads rows. A user has at most one live row: the partial unique index
+//! `managed_box_one_live_per_owner` refuses a second. The row name is `sbx-<id>` and the
+//! database derives it from the id, so no row exists without it. The move to `ready` belongs
+//! to [`crate::cred::users::Users::enrol_box`] and [`ManagedBoxes::set_state`] refuses it.
+
+use std::fmt;
+
+use fleet_core::BoxName;
+use sqlx::PgPool;
+
+/// Longest pod name, in bytes: a DNS-1123 subdomain.
+pub const MAX_POD_NAME_BYTES: usize = 253;
+
+/// Longest pod UID, in bytes. Kubernetes UIDs are 36-character UUIDs.
+pub const MAX_POD_UID_BYTES: usize = 64;
+
+/// Longest retire reason, in bytes.
+pub const MAX_RETIRE_REASON_BYTES: usize = 64;
+
+macro_rules! columns {
+    () => {
+        "id, owner_user_id, name, pod_name, pod_uid, state, created_at::text, \
+         ready_at::text, last_activity_at::text, retire_reason"
+    };
+}
+
+const INSERT: &str = concat!(
+    "INSERT INTO managed_box (owner_user_id) VALUES ($1) RETURNING ",
+    columns!()
+);
+const RECORD_POD: &str = concat!(
+    "UPDATE managed_box SET pod_name = $2, pod_uid = $3, state = 'starting' \
+     WHERE id = $1 AND state IN ('requested', 'creating') RETURNING ",
+    columns!()
+);
+const SET_STATE: &str = concat!(
+    "UPDATE managed_box SET state = $2, retire_reason = coalesce($3, retire_reason) \
+     WHERE id = $1 AND state = ANY($4) RETURNING ",
+    columns!()
+);
+const GET: &str = concat!("SELECT ", columns!(), " FROM managed_box WHERE id = $1");
+const LIST_FOR_OWNER: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM managed_box WHERE owner_user_id = $1 ORDER BY id"
+);
+const LIVE_FOR_OWNER: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM managed_box WHERE owner_user_id = $1 \
+     AND state NOT IN ('gone', 'failed_start', 'lost')"
+);
+
+/// Why a pod name, pod UID or retire reason was refused. It carries none of the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedBoxValueError {
+    /// The pod name is empty, longer than [`MAX_POD_NAME_BYTES`], holds a byte outside
+    /// lowercase letters, digits, `-` and `.`, or starts or ends with `-` or `.`.
+    PodName,
+    /// The pod UID is empty, longer than [`MAX_POD_UID_BYTES`] or holds a byte outside ASCII
+    /// letters, digits and `-`.
+    PodUid,
+    /// The retire reason is empty, longer than [`MAX_RETIRE_REASON_BYTES`] or holds a byte
+    /// outside lowercase letters and `_`.
+    RetireReason,
+}
+
+impl ManagedBoxValueError {
+    /// A fixed reason for logs and tests.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::PodName => "invalid pod name",
+            Self::PodUid => "invalid pod uid",
+            Self::RetireReason => "invalid retire reason",
+        }
+    }
+}
+
+impl fmt::Display for ManagedBoxValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for ManagedBoxValueError {}
+
+/// A validated pod name: a DNS-1123 subdomain of at most [`MAX_POD_NAME_BYTES`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodName(String);
+
+impl PodName {
+    /// Validates a pod name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxValueError::PodName`].
+    pub fn new(raw: &str) -> Result<Self, ManagedBoxValueError> {
+        let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        let bytes = raw.as_bytes();
+        if bytes.len() > MAX_POD_NAME_BYTES
+            || !edge(bytes.first())
+            || !edge(bytes.last())
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+        {
+            return Err(ManagedBoxValueError::PodName);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The pod name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A validated pod UID: 1 to [`MAX_POD_UID_BYTES`] ASCII letters, digits and `-`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodUid(String);
+
+impl PodUid {
+    /// Validates a pod UID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxValueError::PodUid`].
+    pub fn new(raw: &str) -> Result<Self, ManagedBoxValueError> {
+        if raw.is_empty()
+            || raw.len() > MAX_POD_UID_BYTES
+            || !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ManagedBoxValueError::PodUid);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The pod UID.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A validated retire reason: 1 to [`MAX_RETIRE_REASON_BYTES`] lowercase letters and `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireReason(String);
+
+impl RetireReason {
+    /// Validates a retire reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxValueError::RetireReason`].
+    pub fn new(raw: &str) -> Result<Self, ManagedBoxValueError> {
+        if raw.is_empty()
+            || raw.len() > MAX_RETIRE_REASON_BYTES
+            || !raw.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            return Err(ManagedBoxValueError::RetireReason);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The retire reason.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Where a Managed Box is in its life (ADR-0088).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedBoxState {
+    /// The row exists and no pod does.
+    Requested,
+    /// The server is creating the pod.
+    Creating,
+    /// The pod exists and has not enrolled.
+    Starting,
+    /// The pod enrolled and serves its owner's queue.
+    Ready,
+    /// The box is retiring.
+    Draining,
+    /// The pod is deleted.
+    Gone,
+    /// The pod never enrolled.
+    FailedStart,
+    /// The pod vanished without a retire.
+    Lost,
+}
+
+impl ManagedBoxState {
+    /// Every state.
+    pub const ALL: [Self; 8] = [
+        Self::Requested,
+        Self::Creating,
+        Self::Starting,
+        Self::Ready,
+        Self::Draining,
+        Self::Gone,
+        Self::FailedStart,
+        Self::Lost,
+    ];
+
+    /// The text the `state` column holds.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Creating => "creating",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Draining => "draining",
+            Self::Gone => "gone",
+            Self::FailedStart => "failed_start",
+            Self::Lost => "lost",
+        }
+    }
+
+    /// Parses the `state` column text.
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == raw)
+    }
+
+    /// Whether the box is over: `gone`, `failed_start` or `lost`. A terminal row frees its
+    /// owner's one live slot.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Gone | Self::FailedStart | Self::Lost)
+    }
+
+    /// Whether [`ManagedBoxes::set_state`] may move a row from `self` to `to`.
+    ///
+    /// `ready` and `requested` are never targets: enrolment owns the first and creation the
+    /// second.
+    pub const fn can_move_to(self, to: Self) -> bool {
+        use ManagedBoxState::{
+            Creating, Draining, FailedStart, Gone, Lost, Ready, Requested, Starting,
+        };
+        matches!(
+            (self, to),
+            (Requested, Creating | FailedStart | Gone)
+                | (Creating, Starting | FailedStart | Gone | Lost)
+                | (Starting, FailedStart | Draining | Gone | Lost)
+                | (Ready, Draining | Gone | Lost)
+                | (Draining, Gone | Lost)
+        )
+    }
+}
+
+/// Why a Managed Box operation failed. Messages are fixed text.
+#[derive(Debug)]
+pub enum ManagedBoxError {
+    /// No user has the owner id.
+    NoSuchOwner,
+    /// The owner already has a live Managed Box.
+    OwnerHasLiveBox,
+    /// No Managed Box has the id.
+    NoSuchBox,
+    /// The row is not in a state the operation moves from, or the target is not allowed.
+    BadTransition,
+    /// Another row already records this pod UID.
+    PodUidTaken,
+    /// The database failed.
+    Db(sqlx::Error),
+}
+
+impl fmt::Display for ManagedBoxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoSuchOwner => "no such user",
+            Self::OwnerHasLiveBox => "the user already has a managed box",
+            Self::NoSuchBox => "no such managed box",
+            Self::BadTransition => "managed box state change refused",
+            Self::PodUidTaken => "pod uid already recorded",
+            Self::Db(_) => "managed box database error",
+        })
+    }
+}
+
+impl std::error::Error for ManagedBoxError {}
+
+impl From<sqlx::Error> for ManagedBoxError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+/// One `managed_box` row. Times are as Postgres renders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedBox {
+    /// Row id.
+    pub id: i64,
+    /// The user the box serves.
+    pub owner_user_id: i64,
+    /// The box name, `sbx-<id>`.
+    pub name: BoxName,
+    /// The pod the server created, once recorded.
+    pub pod_name: Option<String>,
+    /// The UID of that pod, once recorded.
+    pub pod_uid: Option<String>,
+    /// The state.
+    pub state: ManagedBoxState,
+    /// Creation time.
+    pub created_at: String,
+    /// When the box first enrolled.
+    pub ready_at: Option<String>,
+    /// The last activity time.
+    pub last_activity_at: String,
+    /// Why the box retired, once it did.
+    pub retire_reason: Option<String>,
+}
+
+type Row = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+fn row(r: Row) -> Result<ManagedBox, ManagedBoxError> {
+    let (
+        id,
+        owner_user_id,
+        name,
+        pod_name,
+        pod_uid,
+        state,
+        created_at,
+        ready_at,
+        last_activity_at,
+        retire_reason,
+    ) = r;
+    let corrupt = || ManagedBoxError::Db(sqlx::Error::Decode("managed_box row".into()));
+    Ok(ManagedBox {
+        id,
+        owner_user_id,
+        name: BoxName::new(&name).map_err(|_| corrupt())?,
+        pod_name,
+        pod_uid,
+        state: ManagedBoxState::parse(&state).ok_or_else(corrupt)?,
+        created_at,
+        ready_at,
+        last_activity_at,
+        retire_reason,
+    })
+}
+
+/// Reads and writes `managed_box` rows.
+#[derive(Clone)]
+pub struct ManagedBoxes {
+    pool: PgPool,
+}
+
+impl ManagedBoxes {
+    /// A store over `pool`.
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Inserts a `requested` row for `owner_user_id`. The database sets the name to
+    /// `sbx-<id>` in the same statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::OwnerHasLiveBox`] when the owner has a non-terminal row,
+    /// [`ManagedBoxError::NoSuchOwner`] and [`ManagedBoxError::Db`].
+    pub async fn create(&self, owner_user_id: i64) -> Result<ManagedBox, ManagedBoxError> {
+        let inserted: Row = sqlx::query_as(INSERT)
+            .bind(owner_user_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(db) if db.is_unique_violation() => {
+                    ManagedBoxError::OwnerHasLiveBox
+                }
+                sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
+                    ManagedBoxError::NoSuchOwner
+                }
+                _ => ManagedBoxError::Db(e),
+            })?;
+        row(inserted)
+    }
+
+    /// Records the pod the server created and moves `requested` or `creating` to `starting`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::NoSuchBox`], [`ManagedBoxError::BadTransition`] from any
+    /// other state, [`ManagedBoxError::PodUidTaken`] and [`ManagedBoxError::Db`].
+    pub async fn record_pod(
+        &self,
+        id: i64,
+        pod_name: &PodName,
+        pod_uid: &PodUid,
+    ) -> Result<ManagedBox, ManagedBoxError> {
+        let updated: Option<Row> = sqlx::query_as(RECORD_POD)
+            .bind(id)
+            .bind(pod_name.as_str())
+            .bind(pod_uid.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(db) if db.is_unique_violation() => {
+                    ManagedBoxError::PodUidTaken
+                }
+                _ => ManagedBoxError::Db(e),
+            })?;
+        match updated {
+            Some(r) => row(r),
+            None => Err(self.missing_or_stuck(id).await),
+        }
+    }
+
+    /// Moves a row to `to` when [`ManagedBoxState::can_move_to`] allows it from the row's
+    /// current state, and records `reason` when given. The move is one conditional update, so
+    /// two callers cannot both move the same row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::BadTransition`] when `to` is `ready` or `requested` or the
+    /// row is in a state that cannot move there, [`ManagedBoxError::NoSuchBox`] and
+    /// [`ManagedBoxError::Db`].
+    pub async fn set_state(
+        &self,
+        id: i64,
+        to: ManagedBoxState,
+        reason: Option<&RetireReason>,
+    ) -> Result<ManagedBox, ManagedBoxError> {
+        let from: Vec<&str> = ManagedBoxState::ALL
+            .into_iter()
+            .filter(|s| s.can_move_to(to))
+            .map(ManagedBoxState::as_str)
+            .collect();
+        if from.is_empty() {
+            return Err(ManagedBoxError::BadTransition);
+        }
+        let updated: Option<Row> = sqlx::query_as(SET_STATE)
+            .bind(id)
+            .bind(to.as_str())
+            .bind(reason.map(RetireReason::as_str))
+            .bind(&from)
+            .fetch_optional(&self.pool)
+            .await?;
+        match updated {
+            Some(r) => row(r),
+            None => Err(self.missing_or_stuck(id).await),
+        }
+    }
+
+    /// Sets `last_activity_at` to now on a `ready` row. Returns whether a row changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn touch_activity(&self, id: i64) -> Result<bool, ManagedBoxError> {
+        let done = sqlx::query(
+            "UPDATE managed_box SET last_activity_at = now() WHERE id = $1 AND state = 'ready'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The row with `id`, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn get(&self, id: i64) -> Result<Option<ManagedBox>, ManagedBoxError> {
+        sqlx::query_as(GET)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row)
+            .transpose()
+    }
+
+    /// Every row of `owner_user_id`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn list_for_owner(
+        &self,
+        owner_user_id: i64,
+    ) -> Result<Vec<ManagedBox>, ManagedBoxError> {
+        sqlx::query_as(LIST_FOR_OWNER)
+            .bind(owner_user_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(row)
+            .collect()
+    }
+
+    /// The owner's non-terminal row, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn live_for_owner(
+        &self,
+        owner_user_id: i64,
+    ) -> Result<Option<ManagedBox>, ManagedBoxError> {
+        sqlx::query_as(LIVE_FOR_OWNER)
+            .bind(owner_user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row)
+            .transpose()
+    }
+
+    async fn missing_or_stuck(&self, id: i64) -> ManagedBoxError {
+        match sqlx::query_scalar::<_, i64>("SELECT id FROM managed_box WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+        {
+            Ok(Some(_)) => ManagedBoxError::BadTransition,
+            Ok(None) => ManagedBoxError::NoSuchBox,
+            Err(e) => ManagedBoxError::Db(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_names_follow_dns_1123() {
+        for ok in ["a", "sbx-1-pod", "a.b-c", &"a".repeat(MAX_POD_NAME_BYTES)] {
+            assert!(PodName::new(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            ".a",
+            "a.",
+            "A",
+            "a b",
+            "a\n",
+            "a\r\n",
+            "a\u{85}",
+            "a\u{2028}",
+            "a\0",
+            "a_b",
+            "a/b",
+            "a:b",
+            "caf\u{e9}",
+            &"a".repeat(MAX_POD_NAME_BYTES + 1),
+        ] {
+            assert_eq!(
+                PodName::new(bad),
+                Err(ManagedBoxValueError::PodName),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pod_uids_are_bounded_ascii() {
+        let uuid = "3f2b8c1e-9d4a-4e6f-8a1b-0c2d3e4f5a6b";
+        assert!(PodUid::new(uuid).is_ok());
+        assert!(PodUid::new(&"a".repeat(MAX_POD_UID_BYTES)).is_ok());
+        for bad in [
+            "",
+            " ",
+            "a b",
+            "a\n",
+            "a\0",
+            "a\u{2028}",
+            "a_b",
+            "a:b",
+            "\u{ff11}",
+            &"a".repeat(MAX_POD_UID_BYTES + 1),
+        ] {
+            assert_eq!(
+                PodUid::new(bad),
+                Err(ManagedBoxValueError::PodUid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retire_reasons_are_lowercase_words() {
+        assert!(RetireReason::new("idle_timeout").is_ok());
+        for bad in [
+            "",
+            "Idle",
+            "a-b",
+            "a b",
+            "a1",
+            &"a".repeat(MAX_RETIRE_REASON_BYTES + 1),
+        ] {
+            assert_eq!(
+                RetireReason::new(bad),
+                Err(ManagedBoxValueError::RetireReason),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_text_round_trips_and_terminal_states_are_marked() {
+        for s in ManagedBoxState::ALL {
+            assert_eq!(ManagedBoxState::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(ManagedBoxState::parse("Ready"), None);
+        let terminal: Vec<_> = ManagedBoxState::ALL
+            .into_iter()
+            .filter(|s| s.is_terminal())
+            .map(ManagedBoxState::as_str)
+            .collect();
+        assert_eq!(terminal, ["gone", "failed_start", "lost"]);
+    }
+
+    #[test]
+    fn transitions_never_leave_a_terminal_state_or_target_ready() {
+        for from in ManagedBoxState::ALL {
+            for to in ManagedBoxState::ALL {
+                if from.is_terminal() {
+                    assert!(!from.can_move_to(to));
+                }
+                if matches!(to, ManagedBoxState::Ready | ManagedBoxState::Requested) {
+                    assert!(!from.can_move_to(to));
+                }
+            }
+        }
+        assert!(ManagedBoxState::Ready.can_move_to(ManagedBoxState::Draining));
+        assert!(!ManagedBoxState::Draining.can_move_to(ManagedBoxState::Starting));
+    }
+}
