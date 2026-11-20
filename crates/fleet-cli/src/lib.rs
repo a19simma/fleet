@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod batch;
+pub mod box_admin;
 pub mod box_token;
 pub mod catalog;
 pub mod config;
@@ -46,6 +47,7 @@ use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
 use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
 use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
+use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::fleet_query_client::FleetQueryClient;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -257,6 +259,13 @@ pub enum Command {
         /// The host action.
         #[command(subcommand)]
         action: host::HostAction,
+    },
+    /// Create, delete and list Managed Boxes. Needs an admin API token.
+    #[command(name = "box")]
+    BoxAdmin {
+        /// The box action.
+        #[command(subcommand)]
+        action: box_admin::BoxAction,
     },
     /// Issue, list and revoke per-box tokens. Needs a per-user API token.
     #[command(name = "box-token")]
@@ -792,6 +801,7 @@ struct Session {
     pools: pool::PoolsClient,
     hosts: host::HostsClient,
     box_tokens: box_token::BoxTokensClient,
+    managed_boxes: box_admin::ManagedBoxesClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
@@ -979,6 +989,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
         hosts: FleetHostsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         box_tokens: FleetBoxTokensClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        managed_boxes: FleetManagedBoxesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         identity: FleetIdentityClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
@@ -1263,6 +1275,30 @@ async fn run_host(
         host::HostAction::Requests { .. } => {
             let mut session = session(env, timeouts).await?;
             host::requests(&mut session.hosts, &session.scrub, out).await
+        }
+    }
+}
+
+async fn run_box_admin(
+    action: box_admin::BoxAction,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match action {
+        box_admin::BoxAction::Create { user } => {
+            let user_id = box_admin::parse_id("for", &user)?;
+            let mut session = session(env, timeouts).await?;
+            box_admin::create(&mut session.managed_boxes, &session.scrub, user_id, out).await
+        }
+        box_admin::BoxAction::Delete { id } => {
+            let id = box_admin::parse_id("id", &id)?;
+            let mut session = session(env, timeouts).await?;
+            box_admin::delete(&mut session.managed_boxes, &session.scrub, id, out).await
+        }
+        box_admin::BoxAction::List => {
+            let mut session = session(env, timeouts).await?;
+            box_admin::list(&mut session.managed_boxes, &session.scrub, out).await
         }
     }
 }
@@ -1813,6 +1849,7 @@ async fn dispatch(
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
+        Command::BoxAdmin { action } => run_box_admin(action, env, timeouts, out).await?,
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,
         Command::Work(args) => run_work(args, env, timeouts, stdin, out).await?,
