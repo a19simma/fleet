@@ -150,8 +150,11 @@ impl BoxAdmin {
             .await
             .map_err(|err| status_of(&err))?;
         if let Err(status) = Self::audit_and_commit(tx, "box_delete", &row, actor).await {
-            tracing::error!(box_id = row.id, "box deleted without an audit row");
-            return Err(status);
+            tracing::error!(
+                box_id = row.id,
+                code = ?status.code(),
+                "box deleted without an audit row"
+            );
         }
         info_of(&row)
     }

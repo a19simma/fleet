@@ -14,6 +14,7 @@ pub use manager::{
 #[cfg(any(test, feature = "test-support"))]
 pub use platform::FakePlatform;
 pub use platform::{
-    BoxPlatform, CreatedPod, KubePlatform, MAX_LISTED_PODS, PlatformError, PodInfo, PodPhase,
+    BoxPlatform, CreatedPod, KubePlatform, MAX_LISTED_PODS, PlatformError, PodInfo, PodList,
+    PodPhase,
 };
 pub use spec::{BoxSpec, ManagedBoxName, OwnerId, SpecError};

@@ -18,7 +18,7 @@ use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use kube::api::{DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 
-use super::{BoxPlatform, CreatedPod, MAX_LISTED_PODS, PlatformError, PodInfo, PodPhase};
+use super::{BoxPlatform, CreatedPod, MAX_LISTED_PODS, PlatformError, PodInfo, PodList, PodPhase};
 use crate::boxes::config::BoxesConfig;
 use crate::boxes::spec::{self, BoxSpec, LABEL_MANAGED_BOX, ManagedBoxName, OwnerId};
 
@@ -190,7 +190,7 @@ impl BoxPlatform for KubePlatform {
         )
     }
 
-    async fn list_pods(&self) -> Result<Vec<PodInfo>, PlatformError> {
+    async fn list_pods(&self) -> Result<PodList, PlatformError> {
         let params = ListParams::default()
             .labels(LABEL_MANAGED_BOX)
             .limit(MAX_LISTED_PODS);
@@ -219,7 +219,7 @@ impl BoxPlatform for KubePlatform {
         if skipped > 0 {
             tracing::warn!(skipped, "labelled pods skipped: not a valid box pod");
         }
-        Ok(pods)
+        Ok(PodList { pods, skipped })
     }
 }
 

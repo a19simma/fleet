@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
     BoxPlatform, BoxSpec, CreatedPod, MAX_LISTED_PODS, ManagedBoxName, OwnerId, PlatformError,
-    PodInfo, PodPhase,
+    PodInfo, PodList, PodPhase,
 };
 
 /// A platform operation an error can be queued for.
@@ -41,6 +41,7 @@ struct State {
     next_uid: u64,
     errors: HashMap<Op, VecDeque<PlatformError>>,
     calls: Vec<Op>,
+    skipped: u32,
 }
 
 /// An in-memory cluster of box pods and home PVCs.
@@ -53,6 +54,11 @@ impl FakePlatform {
     /// An empty cluster.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes later [`BoxPlatform::list_pods`] calls report `count` unreadable labelled pods.
+    pub fn set_skipped(&self, count: u32) {
+        self.lock().skipped = count;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -154,21 +160,24 @@ impl BoxPlatform for FakePlatform {
         std::future::ready(result)
     }
 
-    fn list_pods(&self) -> impl Future<Output = Result<Vec<PodInfo>, PlatformError>> + Send {
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         let result = self.enter(Op::ListPods).and_then(|state| {
             if state.pods.len() > MAX_LISTED_PODS as usize {
                 return Err(PlatformError::TooManyPods);
             }
-            Ok(state
-                .pods
-                .iter()
-                .map(|(name, pod)| PodInfo {
-                    name: name.clone(),
-                    uid: pod.uid.clone(),
-                    phase: pod.phase,
-                    box_name: pod.box_name.clone(),
-                })
-                .collect())
+            Ok(PodList {
+                pods: state
+                    .pods
+                    .iter()
+                    .map(|(name, pod)| PodInfo {
+                        name: name.clone(),
+                        uid: pod.uid.clone(),
+                        phase: pod.phase,
+                        box_name: pod.box_name.clone(),
+                    })
+                    .collect(),
+                skipped: state.skipped,
+            })
         });
         std::future::ready(result)
     }

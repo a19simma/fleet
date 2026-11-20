@@ -11,7 +11,7 @@ use tokio::time::{sleep, timeout};
 use super::*;
 use crate::boxes::config::BoxesSettings;
 use crate::boxes::platform::fake::Op;
-use crate::boxes::platform::{FakePlatform, PodPhase};
+use crate::boxes::platform::{FakePlatform, PodList, PodPhase};
 use crate::cred::admin::{AdminCommand, run};
 use crate::cred::users::{EnrolTtl, Users};
 
@@ -61,7 +61,7 @@ impl BoxPlatform for Probe {
         self.inner.delete_home_pvc(owner)
     }
 
-    fn list_pods(&self) -> impl Future<Output = Result<Vec<PodInfo>, PlatformError>> + Send {
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         self.inner.list_pods()
     }
 }
@@ -584,6 +584,18 @@ async fn reconcile_leaves_a_box_that_enrolled_and_runs_quiet(pool: PgPool) {
     assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
     assert_eq!(active_tokens(&rig, row.name.as_str()).await, 1);
     assert_eq!(rig.fake.pod_names().len(), 1);
+}
+
+#[sqlx::test]
+async fn reconcile_leaves_rows_alone_while_a_labelled_pod_was_skipped(pool: PgPool) {
+    let rig = rig(pool);
+    let row = ready(&rig, user(&rig, "alice").await).await;
+    rig.fake.delete_pod(&pod_name(&row)).await.unwrap();
+    rig.fake.set_skipped(1);
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert!(report.is_quiet(), "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert_eq!(active_tokens(&rig, row.name.as_str()).await, 1);
 }
 
 #[sqlx::test]

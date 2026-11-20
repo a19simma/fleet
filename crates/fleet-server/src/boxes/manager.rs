@@ -264,13 +264,9 @@ impl<P: BoxPlatform> BoxManager<P> {
 
     async fn create_locked(&self, owner: OwnerId) -> Result<ManagedBox, BoxManagerError> {
         let rows = usize::try_from(self.store.count_live().await?).unwrap_or(usize::MAX);
-        let pods = self
-            .platform
-            .list_pods()
-            .await?
-            .iter()
-            .filter(|pod| !pod.phase.is_over())
-            .count();
+        let listed = self.platform.list_pods().await?;
+        let pods = listed.iter().filter(|pod| !pod.phase.is_over()).count();
+        let pods = pods.saturating_add(usize::try_from(listed.skipped).unwrap_or(usize::MAX));
         if rows.max(pods) >= self.slots {
             return Err(BoxManagerError::AtCapacity);
         }
@@ -402,6 +398,8 @@ impl<P: BoxPlatform> BoxManager<P> {
     /// - A `draining` row with a pod: delete the pod again.
     /// - A `draining` row whose pod is gone: move to `gone` and close its box tokens.
     /// - A labelled pod with no live row: delete it.
+    /// - A pass whose listing skipped an unreadable labelled pod changes nothing, since its row
+    ///   could not be told apart from a missing pod.
     ///
     /// An item that fails is counted in [`ReconcileReport::errors`] and retried next pass.
     ///
@@ -417,8 +415,16 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     async fn reconcile_locked(&self) -> Result<ReconcileReport, BoxManagerError> {
-        let pods = self.platform.list_pods().await?;
+        let listed = self.platform.list_pods().await?;
+        let pods = listed.pods;
         let rows = self.store.live_with_age().await?;
+        if listed.skipped > 0 {
+            tracing::warn!(
+                skipped = listed.skipped,
+                "box rows left alone: a labelled pod could not be read"
+            );
+            return Ok(ReconcileReport::default());
+        }
         let by_name: HashMap<&str, &PodInfo> =
             pods.iter().map(|p| (p.box_name.as_str(), p)).collect();
         let mut report = ReconcileReport::default();

@@ -14,7 +14,7 @@ use fleet_server::auth::{ADMIN_REQUIRED, BearerAuth, Caller};
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
     BoxControl, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
-    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodInfo,
+    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
 };
 use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run};
@@ -62,7 +62,7 @@ impl BoxPlatform for Shared {
         self.0.delete_home_pvc(owner)
     }
 
-    fn list_pods(&self) -> impl Future<Output = Result<Vec<PodInfo>, PlatformError>> + Send {
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         self.0.list_pods()
     }
 }
@@ -252,6 +252,37 @@ async fn a_failed_audit_write_does_not_leave_a_created_box_behind(pool: PgPool) 
     .await
     .unwrap();
     assert_eq!(live, 0);
+    assert_eq!(rig.fake.pod_names().len(), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_failed_delete_audit_write_still_answers_ok_so_a_retry_is_not_needed(pool: PgPool) {
+    let rig = start(pool, 10, true).await;
+    let (_, token) = make_user(&rig, "root", true).await;
+    let (alice, _) = make_user(&rig, "alice", false).await;
+    let made = client(&rig)
+        .create_managed_box(bearer(create(alice), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    sqlx::query(
+        "CREATE FUNCTION block_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'blocked'; END $$",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER block_audit BEFORE INSERT ON admin_audit FOR EACH ROW \
+         WHEN (NEW.action = 'box_delete') EXECUTE FUNCTION block_audit()",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let deleted = client(&rig)
+        .delete_managed_box(bearer(delete(made.id), &token))
+        .await;
+    assert!(deleted.is_ok(), "{deleted:?}");
     assert_eq!(rig.fake.pod_names().len(), 0);
 }
 

@@ -123,6 +123,24 @@ pub struct PodInfo {
     pub box_name: ManagedBoxName,
 }
 
+/// The pods one [`BoxPlatform::list_pods`] call returned and how many labelled pods it could not
+/// read. Derefs to the readable pods.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodList {
+    /// The readable box pods.
+    pub pods: Vec<PodInfo>,
+    /// Labelled pods that were not a valid box pod. Their rows must not be judged gone.
+    pub skipped: u32,
+}
+
+impl std::ops::Deref for PodList {
+    type Target = [PodInfo];
+
+    fn deref(&self) -> &[PodInfo] {
+        &self.pods
+    }
+}
+
 /// What the reconciler needs from the cluster. Implemented by [`KubePlatform`] and `FakePlatform`.
 pub trait BoxPlatform: Send + Sync {
     /// Creates the owner's home PVC. An existing PVC is success.
@@ -150,7 +168,7 @@ pub trait BoxPlatform: Send + Sync {
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
     /// Lists pods that carry the `fleet.dev/managed-box` label, at most [`MAX_LISTED_PODS`].
-    fn list_pods(&self) -> impl Future<Output = Result<Vec<PodInfo>, PlatformError>> + Send;
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send;
 }
 
 #[cfg(test)]

@@ -4,14 +4,18 @@
 //! [`EnrolVerifier`], then calls [`Users::enrol_box`] for the bound pod. [`enrol_router`] adds
 //! only [`EnrolServiceServer`], so every other RPC path answers `UNIMPLEMENTED` on this port.
 //!
-//! A global budget of [`ENROL_RATE_LIMIT`] requests per [`ENROL_RATE_WINDOW`] answers the rest
-//! `RESOURCE_EXHAUSTED` with [`ENROL_RATE_LIMITED_MESSAGE`]. A refusal at the identity check
-//! writes no audit row, since any host that reaches the port can cause one: it bumps a counter
-//! and logs one line per 64. Refusals after the identity check keep their `box_enrol_audit` row.
+//! The identity check runs first. A verified request is charged to its pod UID's budget of
+//! [`ENROL_POD_RATE_LIMIT`] requests per [`ENROL_RATE_WINDOW`]; a request that fails the check
+//! is charged to a global bucket of [`ENROL_ANON_RATE_LIMIT`] per window. Either bucket, once
+//! spent, answers `RESOURCE_EXHAUSTED` with [`ENROL_RATE_LIMITED_MESSAGE`], and a flood of bad
+//! tokens never blocks a verified pod. A refusal at the identity check writes no audit row,
+//! since any host that reaches the port can cause one: it bumps a counter and logs one line per
+//! 64. Refusals after the identity check keep their `box_enrol_audit` row.
 //!
 //! Every refusal is `UNAUTHENTICATED` with [`ENROL_REFUSED_MESSAGE`]. No status or log line
 //! carries the projected token, the presented box token, the pod name or the pod UID.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -39,15 +43,48 @@ pub const MAX_ENROL_MESSAGE_BYTES: usize = 1024;
 /// `RESOURCE_EXHAUSTED` text when the listener's global request budget is spent.
 pub const ENROL_RATE_LIMITED_MESSAGE: &str = "enrolment rate limited";
 
-/// Requests the listener accepts per [`ENROL_RATE_WINDOW`], all callers together. Ten box pods
-/// renew about once an hour, so the budget is far above real load.
-pub const ENROL_RATE_LIMIT: u32 = 120;
+/// Requests one verified pod may send per [`ENROL_RATE_WINDOW`]. A pod renews about once an
+/// hour, so the budget is far above real load.
+pub const ENROL_POD_RATE_LIMIT: u32 = 12;
 
-/// The window of [`ENROL_RATE_LIMIT`].
+/// Requests that fail the identity check the listener answers per [`ENROL_RATE_WINDOW`], all
+/// callers together.
+pub const ENROL_ANON_RATE_LIMIT: u32 = 60;
+
+/// The window of [`ENROL_POD_RATE_LIMIT`] and [`ENROL_ANON_RATE_LIMIT`].
 pub const ENROL_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// One log line per this many identity refusals.
 const IDENTITY_LOG_EVERY: u64 = 64;
+
+#[derive(Debug)]
+struct PodBudgets {
+    max: u32,
+    window: Duration,
+    state: Mutex<(Instant, HashMap<String, u32>)>,
+}
+
+impl PodBudgets {
+    fn new(max: u32, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            state: Mutex::new((Instant::now(), HashMap::new())),
+        }
+    }
+
+    fn take(&self, uid: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0.elapsed() >= self.window {
+            *state = (Instant::now(), HashMap::new());
+        }
+        if state.1.get(uid).copied().unwrap_or(0) >= self.max {
+            return false;
+        }
+        *state.1.entry(uid.to_owned()).or_insert(0) += 1;
+        true
+    }
+}
 
 #[derive(Debug)]
 struct Budget {
@@ -83,7 +120,8 @@ pub struct EnrolHandler<S, C> {
     users: Users,
     verifier: Arc<EnrolVerifier<S, C>>,
     ttl: EnrolTtl,
-    budget: Arc<Budget>,
+    pod_budgets: Arc<PodBudgets>,
+    anon_budget: Arc<Budget>,
     identity_refused: Arc<AtomicU64>,
 }
 
@@ -93,17 +131,19 @@ impl<S, C> Clone for EnrolHandler<S, C> {
             users: self.users.clone(),
             verifier: Arc::clone(&self.verifier),
             ttl: self.ttl,
-            budget: Arc::clone(&self.budget),
+            pod_budgets: Arc::clone(&self.pod_budgets),
+            anon_budget: Arc::clone(&self.anon_budget),
             identity_refused: Arc::clone(&self.identity_refused),
         }
     }
 }
 
 impl<S, C> EnrolHandler<S, C> {
-    /// The same handler with another request budget per window.
+    /// The same handler with another per-pod and anonymous request budget per window.
     #[must_use]
-    pub fn with_rate_limit(mut self, max: u32, window: Duration) -> Self {
-        self.budget = Arc::new(Budget::new(max, window));
+    pub fn with_rate_limits(mut self, pod_max: u32, anon_max: u32, window: Duration) -> Self {
+        self.pod_budgets = Arc::new(PodBudgets::new(pod_max, window));
+        self.anon_budget = Arc::new(Budget::new(anon_max, window));
         self
     }
 
@@ -118,7 +158,8 @@ impl<S, C> EnrolHandler<S, C> {
             users,
             verifier,
             ttl,
-            budget: Arc::new(Budget::new(ENROL_RATE_LIMIT, ENROL_RATE_WINDOW)),
+            pod_budgets: Arc::new(PodBudgets::new(ENROL_POD_RATE_LIMIT, ENROL_RATE_WINDOW)),
+            anon_budget: Arc::new(Budget::new(ENROL_ANON_RATE_LIMIT, ENROL_RATE_WINDOW)),
             identity_refused: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -147,9 +188,6 @@ where
         &self,
         request: Request<EnrolBoxRequest>,
     ) -> Result<Response<EnrolBoxResponse>, Status> {
-        if !self.budget.take() {
-            return Err(Status::resource_exhausted(ENROL_RATE_LIMITED_MESSAGE));
-        }
         let headers = request.metadata().clone().into_headers();
         let pod = match self.verifier.verify(&headers).await {
             Ok(pod) => pod,
@@ -162,9 +200,15 @@ where
                         "enrolment identity refused"
                     );
                 }
+                if !self.anon_budget.take() {
+                    return Err(Status::resource_exhausted(ENROL_RATE_LIMITED_MESSAGE));
+                }
                 return Err(Status::unauthenticated(ENROL_REFUSED_MESSAGE));
             }
         };
+        if !self.pod_budgets.take(pod.uid.as_str()) {
+            return Err(Status::resource_exhausted(ENROL_RATE_LIMITED_MESSAGE));
+        }
         let presented = request.into_inner().box_token;
         let presented = match presented.as_deref() {
             None => None,
