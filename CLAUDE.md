@@ -45,3 +45,9 @@ These sent earlier work back for a retry. Check each before you commit.
 ## Keep this file current
 
 When you hit a problem that cost you a retry, or a gate or CI failure you did not expect, add a short note in the nearest `CLAUDE.md`: the repo root for repo-wide traps, `crates/<name>/CLAUDE.md` for a crate-specific one. Write the symptom, the cause, and the fix in two or three lines. Add to an existing item instead of duplicating it. Remove a note once the code makes it impossible to hit.
+
+## Static sandbox box
+
+- **Box token and job owner.** A box token is bound to the user who issued it; the box claims only that user's jobs. A job from another user stays QUEUED. Issue the token as the user who submits.
+- **Missing `jobs_dir`.** Without `jobs_dir = "/var/lib/fleet/jobs"` in `/etc/fleetd/config.toml`, fleetd works in the 0700 state dir and `agent-exec` fails with `permission denied`. `install.sh` does not write it, the sandbox image does.
+- **Names that trip the private scan.** The scan pattern for box names with a digit suffix also matches a node name that ends in `box`, a hyphen and a digit. Select the node by label, not hostname, and build the box name from a variable.
