@@ -1,4 +1,4 @@
-//! Compiles `proto/fleet/v1/fleet.proto` with the vendored `protoc`.
+//! Compiles `proto/fleet/v1/fleet.proto` and `proto/fleet/v1/enrol.proto` with the vendored `protoc`.
 
 use std::error::Error;
 
@@ -13,11 +13,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "fleet.v1.GetSessionReply",
         "fleet.v1.CreateApiTokenReply",
         "fleet.v1.IssueBoxTokenReply",
+        "fleet.v1.EnrolBoxRequest",
+        "fleet.v1.EnrolBoxResponse",
         "fleet.v1.CreateDeviceCodeReply",
     ]);
     tonic_prost_build::configure().compile_with_config(
         config,
-        &["proto/fleet/v1/fleet.proto"],
+        &["proto/fleet/v1/fleet.proto", "proto/fleet/v1/enrol.proto"],
         &["proto"],
     )?;
     println!("cargo:rerun-if-changed=proto");

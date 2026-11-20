@@ -1,6 +1,7 @@
 //! Wire types shared by fleetd, the server and the CLI.
 //!
-//! The `fleet.v1` package is generated from `proto/fleet/v1/fleet.proto`. [`convert`]
+//! The `fleet.v1` package is generated from `proto/fleet/v1/fleet.proto` and
+//! `proto/fleet/v1/enrol.proto`. [`convert`]
 //! maps its [`v1::Envelope`] to and from [`fleet_core::Envelope`].
 
 mod classify;

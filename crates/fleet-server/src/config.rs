@@ -54,10 +54,10 @@ mod internal_client;
 mod web_origins;
 
 pub use internal_client::{
-    ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, INTERNAL_AUDIENCE,
-    INTERNAL_CA_FILE_VAR, INTERNAL_CLIENTS_VAR, INTERNAL_ISSUER_VAR, INTERNAL_JWKS_URL_VAR,
-    INTERNAL_TOKEN_FILE_VAR, InternalClientConfig, InternalClientError, MAX_INTERNAL_CLIENTS,
-    MAX_INTERNAL_CLIENTS_VALUE_LEN, MAX_SUBJECT_LABEL_LEN, MAX_URL_LEN,
+    ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, ENROL_LISTEN_VAR,
+    INTERNAL_AUDIENCE, INTERNAL_CA_FILE_VAR, INTERNAL_CLIENTS_VAR, INTERNAL_ISSUER_VAR,
+    INTERNAL_JWKS_URL_VAR, INTERNAL_TOKEN_FILE_VAR, InternalClientConfig, InternalClientError,
+    MAX_INTERNAL_CLIENTS, MAX_INTERNAL_CLIENTS_VALUE_LEN, MAX_SUBJECT_LABEL_LEN, MAX_URL_LEN,
 };
 
 /// Why start was refused when `FLEET_WEB_RP_ID` is not the host of `FLEET_WEB_ORIGIN` while
@@ -667,10 +667,15 @@ pub struct Config {
     /// Address of the internal gRPC listener, from `FLEET_INTERNAL_LISTEN`. Only this listener
     /// accepts a browser session (ADR-0042). `None` when unset or empty: no internal listener.
     pub internal_listen: Option<SocketAddr>,
+    /// Address of the enrolment listener, from `FLEET_ENROL_LISTEN` (ADR-0089). It serves only
+    /// `EnrolBox` and verifies with [`Self::internal_client`]'s issuer and JWKS settings, so
+    /// it refuses start without them. `None` when unset or empty: no enrolment listener.
+    pub enrol_listen: Option<SocketAddr>,
     /// Who may call the internal listener (`FLEET_INTERNAL_CLIENTS`, `FLEET_INTERNAL_ISSUER`,
     /// `FLEET_INTERNAL_JWKS_URL`, `FLEET_INTERNAL_CA_FILE`, `FLEET_INTERNAL_TOKEN_FILE`). `Some`
-    /// exactly when [`Self::internal_listen`] is: the listener without a non-empty allowlist and
-    /// an issuer refuses start, and so does any of these settings without the listener.
+    /// exactly when [`Self::internal_listen`] or [`Self::enrol_listen`] is: the internal listener
+    /// without a non-empty allowlist and an issuer refuses start, the enrolment listener without
+    /// an issuer does too, and so does any of these settings without a listener that uses it.
     pub internal_client: Option<InternalClientConfig>,
     /// Postgres connection URL.
     pub database_url: Secret,
@@ -1157,8 +1162,9 @@ impl Config {
     /// [`UpdateRepo::parse`] and `FLEET_UPDATE_HOST` must pass [`UpdateHost::parse`]; the two are
     /// set together or not at all, must not be set with `FLEET_UPDATE_MANIFEST`, and
     /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900. `FLEET_INTERNAL_LISTEN`
-    /// requires a non-empty `FLEET_INTERNAL_CLIENTS` and an `https` `FLEET_INTERNAL_ISSUER`, and any
-    /// `FLEET_INTERNAL_*` identity setting without the listener refuses start.
+    /// requires a non-empty `FLEET_INTERNAL_CLIENTS` and an `https` `FLEET_INTERNAL_ISSUER`.
+    /// `FLEET_ENROL_LISTEN` requires the `https` `FLEET_INTERNAL_ISSUER` and no allowlist. Any
+    /// `FLEET_INTERNAL_*` identity setting without a listener that uses it refuses start.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|var| std::env::var(var).ok())
     }
@@ -1218,7 +1224,7 @@ impl Config {
             web_origin.as_deref(),
             web_rp_id.as_deref(),
         )?;
-        let (internal_listen, internal_client) = internal_client::resolve(&lookup)?;
+        let listeners = internal_client::resolve(&lookup)?;
         let update_poll = Duration::from_secs(number(
             &lookup,
             UPDATE_POLL_VAR,
@@ -1228,8 +1234,9 @@ impl Config {
         Ok(Self {
             listen: address(&lookup, "FLEET_LISTEN", DEFAULT_LISTEN)?,
             health_listen: address(&lookup, "FLEET_HEALTH_LISTEN", DEFAULT_HEALTH_LISTEN)?,
-            internal_listen,
-            internal_client,
+            internal_listen: listeners.internal,
+            enrol_listen: listeners.enrol,
+            internal_client: listeners.identity,
             database_url: Secret::new(database_url),
             token,
             client_token,

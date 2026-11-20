@@ -12,7 +12,8 @@ use axum::Router;
 use axum::routing::get;
 use fleet_server::auth::BearerAuth;
 use fleet_server::auth::client_identity::ClientIdentity;
-use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks};
+use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks, SystemClock, TokenVerifier};
+use fleet_server::auth::enrol_verifier::EnrolVerifier;
 use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
     Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds,
@@ -30,11 +31,14 @@ use fleet_server::cred::release::ReleaseFetcher;
 use fleet_server::cred::repo_store::RepoStore;
 use fleet_server::cred::repo_verify::{GithubVerifier, RepoVerifiers};
 use fleet_server::cred::store::{AppIdCheck, AppLane, CredentialStore};
+use fleet_server::cred::users::EnrolTtl;
 use fleet_server::cred::{CredentialService, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
-use fleet_server::service::{UpdateRelay, build_web, serve_internal, serve_with_environments};
+use fleet_server::service::{
+    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_environments,
+};
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
 use fleet_server::update_feed::{FeedCache, FeedPoller, FeedSource, ReleaseFeed, SystemJitter};
@@ -300,7 +304,7 @@ async fn run() -> Result<(), BoxError> {
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
-    let client = internal_identity(&config)?;
+    let Identities { client, enrol } = identities(&config)?;
     let github_app = load_github_app(&config).await?;
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
@@ -327,12 +331,14 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
     let internal = bind_internal(config.internal_listen, client).await?;
+    let enrol = bind_internal(config.enrol_listen, enrol).await?;
     let health = TcpListener::bind(config.health_listen).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         grpc = %config.listen,
         health = %config.health_listen,
         internal = ?config.internal_listen,
+        enrol = ?config.enrol_listen,
         "fleet-server started"
     );
 
@@ -359,6 +365,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         None,
     ));
     let (update, feed_task) = update_relay(&config, &pool, stop_rx.clone())?;
+    let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
     let internal_server = internal_server(
         Internal {
@@ -392,8 +399,9 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             .await
             .map_err(BoxError::from)
     };
-    let served =
-        async { tokio::try_join!(grpc_server, internal_server, health_server).map(|_| ()) };
+    let served = async {
+        tokio::try_join!(grpc_server, internal_server, enrol_server, health_server).map(|_| ())
+    };
     let result = supervise(served, reaper, &stop_tx).await;
     if let Err(err) = retention.await {
         tracing::error!(panicked = err.is_panic(), "retention task died");
@@ -422,21 +430,71 @@ async fn bind_internal<C>(
 const INTERNAL_WITHOUT_CLIENTS: &str =
     "FLEET_INTERNAL_LISTEN is set without FLEET_INTERNAL_CLIENTS: refusing to start";
 
-/// Builds the client identity check of the internal listener: a [`ClientVerifier`] over the API
-/// server JWKS for the configured issuer and allowlist. `None` when the listener is off.
+/// Refused start: the enrolment listener is on and no issuer and JWKS settings are configured.
+const ENROL_WITHOUT_IDENTITY: &str =
+    "FLEET_ENROL_LISTEN is set without FLEET_INTERNAL_ISSUER: refusing to start";
+
+/// The token verifiers of the listeners that are on. Both share one key cache.
+struct Identities {
+    client: Option<ClientIdentity>,
+    enrol: Option<EnrolVerifier<HttpsJwks, SystemClock>>,
+}
+
+/// Builds the verifiers over one [`TokenVerifier`] on the API server JWKS: a [`ClientVerifier`]
+/// for the internal listener's allowlist and an [`EnrolVerifier`] for the enrolment listener.
+/// Each is `None` when its listener is off.
 ///
 /// # Errors
 ///
-/// Refuses with [`INTERNAL_WITHOUT_CLIENTS`] when the listener is on without an allowlist.
-fn internal_identity(config: &Config) -> Result<Option<ClientIdentity>, BoxError> {
-    match (config.internal_listen, config.internal_client.as_ref()) {
-        (None, _) => Ok(None),
-        (Some(_), Some(identity)) => Ok(Some(ClientIdentity::new(ClientVerifier::new(
-            identity,
-            HttpsJwks::new(identity),
-        )))),
-        (Some(_), None) => Err(INTERNAL_WITHOUT_CLIENTS.into()),
+/// Refuses with [`INTERNAL_WITHOUT_CLIENTS`] when the internal listener is on without an
+/// allowlist, and with [`ENROL_WITHOUT_IDENTITY`] when the enrolment listener is on without the
+/// issuer settings.
+fn identities(config: &Config) -> Result<Identities, BoxError> {
+    let identity = config.internal_client.as_ref();
+    if config.internal_listen.is_some() && identity.is_none() {
+        return Err(INTERNAL_WITHOUT_CLIENTS.into());
     }
+    if config.enrol_listen.is_some() && identity.is_none() {
+        return Err(ENROL_WITHOUT_IDENTITY.into());
+    }
+    let Some(identity) = identity else {
+        return Ok(Identities {
+            client: None,
+            enrol: None,
+        });
+    };
+    let core = Arc::new(TokenVerifier::new(
+        identity.issuer().to_owned(),
+        HttpsJwks::new(identity),
+        SystemClock,
+    ));
+    Ok(Identities {
+        client: config.internal_listen.map(|_| {
+            ClientIdentity::new(ClientVerifier::with_core(
+                Arc::clone(&core),
+                identity.clients().to_vec(),
+            ))
+        }),
+        enrol: config.enrol_listen.map(|_| EnrolVerifier::new(core)),
+    })
+}
+
+/// Serves the enrolment listener until `stop` flips, or resolves at once when
+/// `FLEET_ENROL_LISTEN` is unset.
+fn enrol_server(
+    users: Users,
+    incoming: Option<(TcpIncoming, EnrolVerifier<HttpsJwks, SystemClock>)>,
+    stop: watch::Receiver<bool>,
+) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>> {
+    Box::pin(async move {
+        let Some((incoming, verifier)) = incoming else {
+            return Ok(());
+        };
+        let handler = EnrolHandler::new(users, Arc::new(verifier), EnrolTtl::default());
+        serve_enrol(handler, incoming, stopped(stop))
+            .await
+            .map_err(BoxError::from)
+    })
 }
 
 /// Logs a warning for each listener bound off the loopback interface.
@@ -699,12 +757,10 @@ mod tests {
 
     #[test]
     fn internal_identity_is_built_only_for_a_configured_listener() {
-        assert!(
-            internal_identity(&internal_config(false))
-                .unwrap()
-                .is_none()
-        );
-        assert!(internal_identity(&internal_config(true)).unwrap().is_some());
+        let off = identities(&internal_config(false)).unwrap();
+        assert!(off.client.is_none() && off.enrol.is_none());
+        let on = identities(&internal_config(true)).unwrap();
+        assert!(on.client.is_some() && on.enrol.is_none());
     }
 
     #[tokio::test]
@@ -715,6 +771,37 @@ mod tests {
         assert_eq!(err.to_string(), INTERNAL_WITHOUT_CLIENTS);
         let configured = run_with(internal_config(true)).await.unwrap_err();
         assert_ne!(configured.to_string(), INTERNAL_WITHOUT_CLIENTS);
+    }
+
+    fn enrol_config() -> Config {
+        Config::from_lookup(|var| match var {
+            "FLEET_DATABASE_URL" => Some("postgres://127.0.0.1:1/db".to_owned()),
+            "FLEET_TOKEN" => Some(TOKEN.to_owned()),
+            "FLEET_ENROL_LISTEN" => Some("127.0.0.1:0".to_owned()),
+            "FLEET_INTERNAL_ISSUER" => {
+                Some("https://kubernetes.default.svc.cluster.local".to_owned())
+            }
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn enrol_verifier_is_built_only_for_a_configured_enrol_listener() {
+        let on = identities(&enrol_config()).unwrap();
+        assert!(on.enrol.is_some() && on.client.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_an_enrol_listener_without_the_issuer_settings() {
+        let mut config = enrol_config();
+        config.internal_client = None;
+        assert_eq!(
+            run_with(config).await.unwrap_err().to_string(),
+            ENROL_WITHOUT_IDENTITY
+        );
+        let configured = run_with(enrol_config()).await.unwrap_err();
+        assert_ne!(configured.to_string(), ENROL_WITHOUT_IDENTITY);
     }
 
     fn unreachable_db(repo_hosts: Option<&'static str>) -> Config {

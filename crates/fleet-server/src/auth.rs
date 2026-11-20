@@ -31,6 +31,7 @@
 
 pub mod client_identity;
 pub mod client_verifier;
+pub mod enrol_verifier;
 mod session;
 
 pub use session::{

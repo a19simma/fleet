@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+// Served only on the enrolment listener (FLEET_ENROL_LISTEN, ADR-0089). The caller's
+// projected ServiceAccount token travels in the x-fleet-client metadata header, never in a
+// message.
+service EnrolService {
+  rpc EnrolBox(EnrolBoxRequest) returns (EnrolBoxResponse);
+}
+
+// box_token is the current per-Box token. It is required to renew a box that already enrolled
+// and ignored on the first enrol.
+message EnrolBoxRequest {
+  optional string box_token = 1;
+}
+
+// The only message that carries the new box token.
+message EnrolBoxResponse {
+  string box_name = 1;
+  string box_token = 2;
+  int64 expires_at_unix = 3;
+}
