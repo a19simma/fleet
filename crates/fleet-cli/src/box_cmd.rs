@@ -85,7 +85,6 @@ fn refuse_logins(status: &Status) -> CliError {
     })
 }
 
-const NO_LOGINS: &str = "you have no Claude login, run: fleet box setup, or submit with --no-login";
 const MANY_LOGINS: &str = "you have several Claude logins, choose one with --login <name>";
 const BAD_LOGIN_NAME: &str = "login name is invalid";
 
@@ -127,7 +126,7 @@ impl LoginChoice {
 
 fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
     match logins {
-        [] => Err(CliError::Refused(NO_LOGINS)),
+        [] => Ok(String::new()),
         [only] => Ok(only.name.clone()),
         _ => Err(CliError::Refused(MANY_LOGINS)),
     }
@@ -135,12 +134,14 @@ fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
 
 /// The `claude_login` field of a submit. Empty means no login.
 ///
-/// A server that cannot list logins for this token (`UNIMPLEMENTED` from an older server,
-/// `PERMISSION_DENIED` for the shared client token) leaves the Job with no login.
+/// A User with no login, and a server that cannot list logins for this token (`UNIMPLEMENTED`
+/// from an older server, `PERMISSION_DENIED` for the shared client token, `NOT_FOUND` or
+/// `FAILED_PRECONDITION` without a box), leave the Job with no login: the submit is the one
+/// made before logins existed.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Refused`] with fixed text when the User has no login or several and chose
+/// Returns [`CliError::Refused`] with fixed text when the User has several logins and chose
 /// none, and the refusal of [`logins`] for any other server error.
 pub(crate) async fn submit_login(
     client: &mut LoginsClient,
@@ -152,7 +153,13 @@ pub(crate) async fn submit_login(
         LoginChoice::Only => match client.list_logins(ListLoginsRequest {}).await {
             Ok(reply) => only_login(&reply.into_inner().logins),
             Err(status)
-                if matches!(status.code(), Code::Unimplemented | Code::PermissionDenied) =>
+                if matches!(
+                    status.code(),
+                    Code::Unimplemented
+                        | Code::PermissionDenied
+                        | Code::NotFound
+                        | Code::FailedPrecondition
+                ) =>
             {
                 Ok(String::new())
             }
@@ -380,7 +387,7 @@ pub(crate) async fn list(
 
 #[cfg(test)]
 mod login_choice_tests {
-    //! Refusals of the default login choice on `fleet submit`.
+    //! The default login choice on `fleet submit`.
 
     use super::*;
 
@@ -392,8 +399,8 @@ mod login_choice_tests {
     }
 
     #[test]
-    fn the_default_login_is_refused_with_none_or_several() {
-        assert!(matches!(only_login(&[]), Err(CliError::Refused(NO_LOGINS))));
+    fn the_default_login_is_empty_with_none_and_refused_with_several() {
+        assert_eq!(only_login(&[]).ok().as_deref(), Some(""));
         assert!(matches!(
             only_login(&[info("work"), info("home")]),
             Err(CliError::Refused(MANY_LOGINS))
