@@ -1220,6 +1220,7 @@ dependencies = [
  "fleet-core",
  "fleet-forge",
  "fleet-proto",
+ "fleet-server",
  "http-body-util",
  "hyper",
  "hyper-util",

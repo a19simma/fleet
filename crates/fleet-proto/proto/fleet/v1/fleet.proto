@@ -2283,3 +2283,36 @@ message EnableCredentialRequest {
 message EnableCredentialReply {
   CredentialPoolMember member = 1;
 }
+
+// Managed Boxes the server runs as pods (ADR-0088). Admin only. Every RPC answers
+// FAILED_PRECONDITION while the server runs without FLEET_BOXES_IMAGE.
+service FleetManagedBoxes {
+  rpc CreateManagedBox(CreateManagedBoxRequest) returns (ManagedBoxInfo);
+  rpc DeleteManagedBox(DeleteManagedBoxRequest) returns (ManagedBoxInfo);
+  rpc ListManagedBoxes(ListManagedBoxesRequest) returns (ListManagedBoxesReply);
+}
+
+message CreateManagedBoxRequest {
+  uint64 user_id = 1;
+}
+
+message DeleteManagedBoxRequest {
+  uint64 id = 1;
+}
+
+message ListManagedBoxesRequest {}
+
+message ListManagedBoxesReply {
+  repeated ManagedBoxInfo boxes = 1;
+}
+
+message ManagedBoxInfo {
+  uint64 id = 1;
+  uint64 owner_user_id = 2;
+  string name = 3;
+  string state = 4;
+  string created_at = 5;
+  optional string ready_at = 6;
+  string last_activity_at = 7;
+  optional string retire_reason = 8;
+}

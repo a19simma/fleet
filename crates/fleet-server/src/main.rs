@@ -14,6 +14,9 @@ use fleet_server::auth::BearerAuth;
 use fleet_server::auth::client_identity::ClientIdentity;
 use fleet_server::auth::client_verifier::{ClientVerifier, HttpsJwks, SystemClock, TokenVerifier};
 use fleet_server::auth::enrol_verifier::EnrolVerifier;
+use fleet_server::boxes::{
+    BoxControl, BoxManager, KubePlatform, RECONCILE_INTERVAL, run_reconciler,
+};
 use fleet_server::catalog_convert::{Mode, Report, convert};
 use fleet_server::config::{
     Config, CredentialsState, Forge, RepoHosts, UpdateSource, exposed_binds,
@@ -37,7 +40,7 @@ use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
-    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_environments,
+    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_boxes,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -53,6 +56,60 @@ use tracing_subscriber::EnvFilter;
 const MAX_CONNECTIONS: u32 = 10;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_TIMEOUT_MS: &str = "10000";
+
+/// The only text of a refused start when boxes are on and no cluster client can be built.
+const BOXES_CLIENT_FAILED: &str = "cannot build the Kubernetes client for managed boxes";
+
+/// What `FLEET_BOXES_IMAGE` turns on: the control handle for the admin RPCs and the reconciler
+/// task. Both are `None` while boxes are off.
+struct Boxes {
+    control: Option<Arc<dyn BoxControl>>,
+    reconciler: Option<JoinHandle<()>>,
+}
+
+/// Builds the box manager over the cluster client from `client` and starts its reconciler,
+/// which ends when `stop_rx` holds `true`. Does nothing while `config.boxes` is `None`.
+///
+/// # Errors
+///
+/// Returns [`BOXES_CLIENT_FAILED`] when `client` fails. The cause is dropped so no cluster
+/// detail reaches the message.
+async fn managed_boxes<E>(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    stop_rx: watch::Receiver<bool>,
+    client: impl Future<Output = Result<kube::Client, E>>,
+) -> Result<Boxes, BoxError> {
+    let Some(boxes) = config.boxes.clone() else {
+        return Ok(Boxes {
+            control: None,
+            reconciler: None,
+        });
+    };
+    let client = client
+        .await
+        .map_err(|_| BoxError::from(BOXES_CLIENT_FAILED))?;
+    let platform = KubePlatform::new(client, boxes.clone());
+    let manager = Arc::new(BoxManager::new(pool.clone(), platform, boxes));
+    let reconciler = tokio::spawn(run_reconciler(
+        Arc::clone(&manager),
+        RECONCILE_INTERVAL,
+        stop_rx,
+    ));
+    tracing::info!("managed boxes on");
+    Ok(Boxes {
+        control: Some(manager),
+        reconciler: Some(reconciler),
+    })
+}
+
+async fn join_reconciler(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task
+        && let Err(err) = task.await
+    {
+        tracing::error!(panicked = err.is_panic(), "box reconciler task died");
+    }
+}
 
 async fn termination() {
     let terminate = async {
@@ -301,6 +358,28 @@ async fn run() -> Result<(), BoxError> {
     run_with(Config::from_env()?).await
 }
 
+/// Spawns the reaper and the retention sweep, both ending when `stop_rx` flips.
+fn spawn_sweeps(
+    store: &Store,
+    config: &Config,
+    stop_rx: &watch::Receiver<bool>,
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let reaper = tokio::spawn(run_reaper(
+        store.clone(),
+        DEFAULT_REAP_PERIOD,
+        stop_rx.clone(),
+        None,
+    ));
+    let retention = tokio::spawn(run_retention(
+        store.clone(),
+        config.retention,
+        config.retention_interval,
+        stop_rx.clone(),
+        None,
+    ));
+    (reaper, retention)
+}
+
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
@@ -351,20 +430,12 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         signal_stop.send_replace(true);
     });
 
-    let reaper = tokio::spawn(run_reaper(
-        store.clone(),
-        DEFAULT_REAP_PERIOD,
-        stop_rx.clone(),
-        None,
-    ));
-    let retention = tokio::spawn(run_retention(
-        store.clone(),
-        config.retention,
-        config.retention_interval,
-        stop_rx.clone(),
-        None,
-    ));
+    let (reaper, retention) = spawn_sweeps(&store, &config, &stop_rx);
     let (update, feed_task) = update_relay(&config, &pool, stop_rx.clone())?;
+    let Boxes {
+        control: box_control,
+        reconciler,
+    } = managed_boxes(&config, &pool, stop_rx.clone(), kube::Client::try_default()).await?;
     let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
     let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
     let internal_server = internal_server(
@@ -379,12 +450,11 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         stop_rx.clone(),
     );
     let grpc_server = async {
-        serve_with_environments(
+        serve_with_boxes(
             &store,
             &auth,
             web,
-            credential_service,
-            environment_service,
+            (credential_service, environment_service, box_control),
             update,
             grpc,
             stopped(stop_rx.clone()),
@@ -407,6 +477,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         tracing::error!(panicked = err.is_panic(), "retention task died");
     }
     join_feed(feed_task).await;
+    join_reconciler(reconciler).await;
     result?;
     tracing::info!("fleet-server stopped");
     Ok(())
@@ -830,9 +901,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_logs_the_repo_hosts_warning_before_connecting() {
-        let set = run_logged(unreachable_db(Some(""))).await;
+        let set = Box::pin(run_logged(unreachable_db(Some("")))).await;
         assert_eq!(set.matches("FLEET_REPO_HOSTS is set").count(), 1, "{set}");
-        let unset = run_logged(unreachable_db(None)).await;
+        let unset = Box::pin(run_logged(unreachable_db(None))).await;
         assert_eq!(unset.matches("FLEET_REPO_HOSTS").count(), 0, "{unset}");
     }
 
@@ -1132,5 +1203,69 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 0);
         }
+    }
+
+    const IMAGE: &str = "registry.example.org/fleet/box@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn boxes_config() -> Config {
+        let mut config = config(None);
+        config.boxes = Some(
+            fleet_server::boxes::BoxesConfig::new(fleet_server::boxes::BoxesSettings::defaults(
+                IMAGE,
+            ))
+            .unwrap(),
+        );
+        config
+    }
+
+    fn lazy_pool() -> sqlx::PgPool {
+        sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/db").unwrap()
+    }
+
+    fn mock_client() -> kube::Client {
+        use axum::http::{Request, Response};
+        use kube::client::Body;
+        let (service, _handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        kube::Client::new(service, "fleet-boxes")
+    }
+
+    #[tokio::test]
+    async fn boxes_off_builds_nothing_and_never_asks_for_a_client() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let built = managed_boxes(&config(None), &lazy_pool(), stop_rx, async {
+            Err::<kube::Client, _>("unreachable")
+        })
+        .await
+        .unwrap();
+        assert!(built.control.is_none() && built.reconciler.is_none());
+    }
+
+    #[tokio::test]
+    async fn boxes_on_without_a_cluster_client_refuses_start_with_a_fixed_message() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let err = managed_boxes(&boxes_config(), &lazy_pool(), stop_rx, async {
+            Err::<kube::Client, _>("kubeconfig at /secret/path is unreadable")
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), BOXES_CLIENT_FAILED);
+    }
+
+    #[tokio::test]
+    async fn boxes_on_starts_a_reconciler_that_ends_on_the_stop_flag() {
+        let (stop_tx, stop_rx) = watch::channel(true);
+        let built = managed_boxes(&boxes_config(), &lazy_pool(), stop_rx, async {
+            Ok::<_, std::convert::Infallible>(mock_client())
+        })
+        .await
+        .unwrap();
+        assert!(built.control.is_some());
+        let task = built.reconciler.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stop_tx);
     }
 }

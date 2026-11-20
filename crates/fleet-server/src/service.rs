@@ -94,8 +94,15 @@ use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod enrol;
 mod identity;
+mod managed_boxes;
 mod web_api;
 
+pub use managed_boxes::{
+    BOXES_BUSY, BOXES_OFF, INVALID_ID, NO_FREE_SLOT, NO_SUCH_BOX, NO_SUCH_USER, OWNER_HAS_BOX,
+    PLATFORM_FAILED, STORE_FAILED,
+};
+
+use crate::boxes::BoxControl;
 use crate::config::Config;
 use crate::cred::capability::{self, Capabilities};
 use crate::cred::limiter::Limiter;
@@ -320,6 +327,7 @@ pub struct FleetService {
     credentials: Option<CredentialService>,
     environments: Option<EnvironmentService>,
     hosts: Option<HostService>,
+    box_admin: Option<managed_boxes::BoxAdmin>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -353,6 +361,7 @@ impl FleetService {
             credentials: None,
             environments: None,
             hosts: None,
+            box_admin: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
@@ -394,6 +403,15 @@ impl FleetService {
     #[must_use]
     pub fn with_hosts(mut self, hosts: Option<HostService>) -> Self {
         self.hosts = hosts;
+        self
+    }
+
+    /// Enables the Managed Box admin RPCs, backed by `control`. Without it they answer
+    /// `FAILED_PRECONDITION`.
+    #[must_use]
+    pub fn with_box_control(mut self, control: Option<Arc<dyn BoxControl>>) -> Self {
+        self.box_admin =
+            control.map(|control| managed_boxes::BoxAdmin::new(self.store.pool().clone(), control));
         self
     }
 
@@ -2208,12 +2226,24 @@ pub fn router_with_environments(
     credentials: Option<CredentialService>,
     environments: Option<EnvironmentService>,
 ) -> Router<Stack<BearerAuth, Identity>> {
+    router_with_boxes(store, auth, credentials, environments, None)
+}
+
+/// Same as [`router_with_environments`] with the Managed Box admin RPCs backed by `boxes`.
+pub fn router_with_boxes(
+    store: &Store,
+    auth: &BearerAuth,
+    credentials: Option<CredentialService>,
+    environments: Option<EnvironmentService>,
+    boxes: Option<Arc<dyn BoxControl>>,
+) -> Router<Stack<BearerAuth, Identity>> {
     server().layer(auth.clone()).add_routes(routes(
         store,
         auth,
         credentials,
         environments,
         UpdateRelay::default(),
+        boxes,
     ))
 }
 
@@ -2236,7 +2266,14 @@ pub fn internal_router(
     server()
         .layer(client.clone())
         .layer(auth.clone())
-        .add_routes(routes(store, &auth, credentials, environments, update))
+        .add_routes(routes(
+            store,
+            &auth,
+            credentials,
+            environments,
+            update,
+            None,
+        ))
 }
 
 /// Serves [`internal_router`] until `shutdown` resolves: the gRPC services behind the client
@@ -2386,8 +2423,40 @@ pub async fn serve_with_environments(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_with_boxes(
+        store,
+        auth,
+        web,
+        (credentials, environments, None),
+        update,
+        incoming,
+        shutdown,
+    )
+    .await
+}
+
+/// Same as [`serve_with_environments`] with the Managed Box admin RPCs backed by the third
+/// member of `services`.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the server.
+pub async fn serve_with_boxes(
+    store: &Store,
+    auth: &BearerAuth,
+    web: Web,
+    services: (
+        Option<CredentialService>,
+        Option<EnvironmentService>,
+        Option<Arc<dyn BoxControl>>,
+    ),
+    update: UpdateRelay,
+    incoming: TcpIncoming,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    let (credentials, environments, boxes) = services;
     serve_routes(
-        routes(store, auth, credentials, environments, update),
+        routes(store, auth, credentials, environments, update, boxes),
         auth,
         web,
         incoming,
@@ -2411,7 +2480,7 @@ pub async fn serve_with_web_timeout(
     header_read_timeout: Duration,
 ) -> std::io::Result<()> {
     serve_routes(
-        routes(store, auth, None, None, UpdateRelay::default()),
+        routes(store, auth, None, None, UpdateRelay::default(), None),
         auth,
         web,
         incoming,
@@ -2445,6 +2514,7 @@ fn routes(
     credentials: Option<CredentialService>,
     environments: Option<EnvironmentService>,
     update: UpdateRelay,
+    boxes: Option<Arc<dyn BoxControl>>,
 ) -> Routes {
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
@@ -2458,6 +2528,7 @@ fn routes(
         .with_hosts(hosts)
         .with_credentials(credentials)
         .with_environments(environments)
+        .with_box_control(boxes)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2485,6 +2556,8 @@ fn routes(
     let capability_admin = FleetCapabilityAdminServer::new(service.clone());
     let session = fleet_proto::v1::fleet_session_server::FleetSessionServer::new(service.clone());
     let boxes = fleet_proto::v1::fleet_boxes_server::FleetBoxesServer::new(service.clone());
+    let managed_boxes =
+        fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
@@ -2510,6 +2583,7 @@ fn routes(
         .add_service(capability_admin)
         .add_service(session)
         .add_service(boxes)
+        .add_service(managed_boxes)
         .add_service(account)
         .add_service(identity)
 }

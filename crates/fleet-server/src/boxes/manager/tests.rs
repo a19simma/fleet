@@ -1,8 +1,6 @@
 //! Tests for the box manager: create, delete, the advisory lock and the reconcile pass. They
 //! need a Postgres superuser URL in `DATABASE_URL`.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -142,12 +140,14 @@ async fn token_audit(rig: &Rig, name: &str) -> Vec<String> {
 }
 
 async fn backdate(rig: &Rig, id: i64, seconds: i32) {
-    sqlx::query("UPDATE managed_box SET created_at = now() - make_interval(secs => $2) WHERE id = $1")
-        .bind(id)
-        .bind(f64::from(seconds))
-        .execute(&rig.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE managed_box SET created_at = now() - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(f64::from(seconds))
+    .execute(&rig.pool)
+    .await
+    .unwrap();
 }
 
 async fn ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
@@ -217,10 +217,7 @@ async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
     assert!(row.pod_uid.as_deref().is_some_and(|uid| !uid.is_empty()));
     assert_eq!(rig.fake.pod_names(), [row.name.as_str().to_owned()]);
     assert!(rig.fake.has_home_pvc(alice));
-    assert_eq!(
-        rig.fake.calls(),
-        [Op::EnsureHomePvc, Op::CreatePod]
-    );
+    assert_eq!(rig.fake.calls(), [Op::EnsureHomePvc, Op::CreatePod]);
     assert_eq!(rig.store.get(row.id).await.unwrap().unwrap(), row);
 }
 
@@ -230,7 +227,10 @@ async fn a_user_with_a_live_box_gets_a_distinct_error_and_no_second_pod(pool: Pg
     let alice = user(&rig, "alice").await;
     rig.manager.create_for_user(alice).await.unwrap();
     let again = rig.manager.create_for_user(alice).await;
-    assert!(matches!(again, Err(BoxManagerError::OwnerHasLiveBox)), "{again:?}");
+    assert!(
+        matches!(again, Err(BoxManagerError::OwnerHasLiveBox)),
+        "{again:?}"
+    );
     assert_eq!(rig.fake.pod_names().len(), 1);
     assert_eq!(stuck_rows(&rig).await, 0);
 }
@@ -240,7 +240,10 @@ async fn an_unknown_owner_is_refused_before_the_platform_is_touched(pool: PgPool
     let rig = rig(pool);
     let missing = OwnerId::new(987_654).unwrap();
     let result = rig.manager.create_for_user(missing).await;
-    assert!(matches!(result, Err(BoxManagerError::NoSuchOwner)), "{result:?}");
+    assert!(
+        matches!(result, Err(BoxManagerError::NoSuchOwner)),
+        "{result:?}"
+    );
     assert_eq!(rig.fake.calls(), []);
     assert_eq!(rig.store.count_live().await.unwrap(), 0);
 }
@@ -253,7 +256,10 @@ async fn the_slot_cap_refuses_before_any_row_or_platform_call(pool: PgPool) {
     let first = rig.manager.create_for_user(alice).await.unwrap();
     let calls = rig.fake.calls().len();
     let refused = rig.manager.create_for_user(bob).await;
-    assert!(matches!(refused, Err(BoxManagerError::AtCapacity)), "{refused:?}");
+    assert!(
+        matches!(refused, Err(BoxManagerError::AtCapacity)),
+        "{refused:?}"
+    );
     assert_eq!(rig.fake.calls().len(), calls);
     assert!(!rig.fake.has_home_pvc(bob));
     assert_eq!(rig.store.list_for_owner(bob.get()).await.unwrap(), []);
@@ -269,7 +275,10 @@ async fn a_failing_pvc_marks_failed_start_and_frees_the_owner(pool: PgPool) {
         .inject_error(Op::EnsureHomePvc, PlatformError::Unavailable);
     let failed = rig.manager.create_for_user(alice).await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Platform(PlatformError::Unavailable))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::Unavailable))
+        ),
         "{failed:?}"
     );
     let rows = rig.store.list_for_owner(alice.get()).await.unwrap();
@@ -289,7 +298,10 @@ async fn a_failing_pod_create_after_the_pvc_cleans_up_and_keeps_the_pvc(pool: Pg
         .inject_error(Op::CreatePod, PlatformError::Rejected);
     let failed = rig.manager.create_for_user(alice).await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Platform(PlatformError::Rejected))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::Rejected))
+        ),
         "{failed:?}"
     );
     let rows = rig.store.list_for_owner(alice.get()).await.unwrap();
@@ -320,7 +332,10 @@ async fn a_failing_record_after_the_pod_exists_deletes_the_pod(pool: PgPool) {
         .unwrap();
     let failed = rig.manager.create_for_user(alice).await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Store(ManagedBoxError::PodUidTaken))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Store(ManagedBoxError::PodUidTaken))
+        ),
         "{failed:?}"
     );
     assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
@@ -335,13 +350,15 @@ async fn a_failing_record_after_the_pod_exists_deletes_the_pod(pool: PgPool) {
 async fn a_failed_cleanup_delete_still_returns_the_original_cause(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    rig.fake
-        .inject_error(Op::CreatePod, PlatformError::Timeout);
+    rig.fake.inject_error(Op::CreatePod, PlatformError::Timeout);
     rig.fake
         .inject_error(Op::DeletePod, PlatformError::Unavailable);
     let failed = rig.manager.create_for_user(alice).await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Platform(PlatformError::Timeout))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::Timeout))
+        ),
         "{failed:?}"
     );
     let rows = rig.store.list_for_owner(alice.get()).await.unwrap();
@@ -360,7 +377,10 @@ async fn delete_drains_deletes_the_pod_revokes_tokens_and_keeps_the_pvc(pool: Pg
     assert!(rig.fake.has_home_pvc(alice));
     assert!(!rig.fake.calls().contains(&Op::DeleteHomePvc));
     assert_eq!(active_tokens(&rig, row.name.as_str()).await, 0);
-    assert_eq!(token_audit(&rig, row.name.as_str()).await, ["issue", "revoke"]);
+    assert_eq!(
+        token_audit(&rig, row.name.as_str()).await,
+        ["issue", "revoke"]
+    );
     assert_eq!(rig.store.live_for_owner(alice.get()).await.unwrap(), None);
 }
 
@@ -374,14 +394,20 @@ async fn delete_is_idempotent_and_survives_a_missing_pod(pool: PgPool) {
     assert_eq!(first.state, ManagedBoxState::Gone);
     let second = rig.manager.delete_box(row.id).await.unwrap();
     assert_eq!(second.state, ManagedBoxState::Gone);
-    assert_eq!(token_audit(&rig, row.name.as_str()).await, ["issue", "revoke"]);
+    assert_eq!(
+        token_audit(&rig, row.name.as_str()).await,
+        ["issue", "revoke"]
+    );
 }
 
 #[sqlx::test]
 async fn delete_of_an_unknown_box_is_no_such_box(pool: PgPool) {
     let rig = rig(pool);
     let result = rig.manager.delete_box(424_242).await;
-    assert!(matches!(result, Err(BoxManagerError::NoSuchBox)), "{result:?}");
+    assert!(
+        matches!(result, Err(BoxManagerError::NoSuchBox)),
+        "{result:?}"
+    );
 }
 
 #[sqlx::test]
@@ -393,7 +419,10 @@ async fn a_failed_pod_delete_leaves_draining_with_tokens_and_a_repeat_finishes(p
         .inject_error(Op::DeletePod, PlatformError::Unavailable);
     let failed = rig.manager.delete_box(row.id).await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Platform(PlatformError::Unavailable))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::Unavailable))
+        ),
         "{failed:?}"
     );
     assert_eq!(state(&rig, row.id).await, ManagedBoxState::Draining);
@@ -507,8 +536,16 @@ async fn a_second_call_during_a_running_create_is_busy_and_the_lock_is_released_
 #[sqlx::test]
 async fn reconcile_fails_a_starting_box_past_the_bound_and_spares_a_fresh_one(pool: PgPool) {
     let rig = rig(pool);
-    let slow = rig.manager.create_for_user(user(&rig, "alice").await).await.unwrap();
-    let fresh = rig.manager.create_for_user(user(&rig, "bob").await).await.unwrap();
+    let slow = rig
+        .manager
+        .create_for_user(user(&rig, "alice").await)
+        .await
+        .unwrap();
+    let fresh = rig
+        .manager
+        .create_for_user(user(&rig, "bob").await)
+        .await
+        .unwrap();
     backdate(&rig, slow.id, i32::try_from(START_BOUND_SECS).unwrap() + 30).await;
     backdate(&rig, fresh.id, 10).await;
     let report = rig.manager.reconcile_once().await.unwrap();
@@ -520,7 +557,10 @@ async fn reconcile_fails_a_starting_box_past_the_bound_and_spares_a_fresh_one(po
         }
     );
     assert_eq!(state(&rig, slow.id).await, ManagedBoxState::FailedStart);
-    assert_eq!(reason(&rig, slow.id).await.as_deref(), Some("start_timeout"));
+    assert_eq!(
+        reason(&rig, slow.id).await.as_deref(),
+        Some("start_timeout")
+    );
     assert_eq!(state(&rig, fresh.id).await, ManagedBoxState::Starting);
     assert_eq!(rig.fake.pod_names(), [fresh.name.as_str().to_owned()]);
 }
@@ -542,7 +582,11 @@ async fn reconcile_leaves_a_box_that_enrolled_and_runs_quiet(pool: PgPool) {
 async fn reconcile_marks_lost_when_the_pod_vanished_and_revokes_tokens(pool: PgPool) {
     let rig = rig(pool);
     let enrolled = ready(&rig, user(&rig, "alice").await).await;
-    let waiting = rig.manager.create_for_user(user(&rig, "bob").await).await.unwrap();
+    let waiting = rig
+        .manager
+        .create_for_user(user(&rig, "bob").await)
+        .await
+        .unwrap();
     rig.fake.delete_pod(&pod_name(&enrolled)).await.unwrap();
     rig.fake.delete_pod(&pod_name(&waiting)).await.unwrap();
     let report = rig.manager.reconcile_once().await.unwrap();
@@ -555,7 +599,10 @@ async fn reconcile_marks_lost_when_the_pod_vanished_and_revokes_tokens(pool: PgP
     );
     assert_eq!(state(&rig, enrolled.id).await, ManagedBoxState::Lost);
     assert_eq!(state(&rig, waiting.id).await, ManagedBoxState::Lost);
-    assert_eq!(reason(&rig, enrolled.id).await.as_deref(), Some("pod_missing"));
+    assert_eq!(
+        reason(&rig, enrolled.id).await.as_deref(),
+        Some("pod_missing")
+    );
     assert_eq!(active_tokens(&rig, enrolled.name.as_str()).await, 0);
     assert_eq!(
         token_audit(&rig, enrolled.name.as_str()).await,
@@ -567,10 +614,16 @@ async fn reconcile_marks_lost_when_the_pod_vanished_and_revokes_tokens(pool: PgP
 async fn reconcile_deletes_labelled_pods_with_no_live_row(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    rig.fake.create_pod(&spec_for("sbx-99999", 7)).await.unwrap();
+    rig.fake
+        .create_pod(&spec_for("sbx-99999", 7))
+        .await
+        .unwrap();
     let retired = rig.manager.create_for_user(alice).await.unwrap();
     rig.manager.delete_box(retired.id).await.unwrap();
-    rig.fake.create_pod(&pod_spec(&retired, alice)).await.unwrap();
+    rig.fake
+        .create_pod(&pod_spec(&retired, alice))
+        .await
+        .unwrap();
     assert_eq!(rig.fake.pod_names().len(), 2);
     let report = rig.manager.reconcile_once().await.unwrap();
     assert_eq!(
@@ -598,7 +651,10 @@ async fn reconcile_fails_interrupted_creates_and_deletes_their_pods(pool: PgPool
         .set_state(creating.id, ManagedBoxState::Creating, None)
         .await
         .unwrap();
-    rig.fake.create_pod(&pod_spec(&creating, bob)).await.unwrap();
+    rig.fake
+        .create_pod(&pod_spec(&creating, bob))
+        .await
+        .unwrap();
     let report = rig.manager.reconcile_once().await.unwrap();
     assert_eq!(
         report,
@@ -622,8 +678,16 @@ async fn reconcile_finishes_a_draining_box_whose_pod_is_gone_and_spares_one_with
     pool: PgPool,
 ) {
     let rig = rig(pool);
-    let a = rig.manager.create_for_user(user(&rig, "alice").await).await.unwrap();
-    let b = rig.manager.create_for_user(user(&rig, "bob").await).await.unwrap();
+    let a = rig
+        .manager
+        .create_for_user(user(&rig, "alice").await)
+        .await
+        .unwrap();
+    let b = rig
+        .manager
+        .create_for_user(user(&rig, "bob").await)
+        .await
+        .unwrap();
     for row in [&a, &b] {
         rig.store
             .set_state(row.id, ManagedBoxState::Draining, None)
@@ -647,13 +711,20 @@ async fn reconcile_finishes_a_draining_box_whose_pod_is_gone_and_spares_one_with
 #[sqlx::test]
 async fn reconcile_changes_nothing_when_the_pods_cannot_be_listed(pool: PgPool) {
     let rig = rig(pool);
-    let row = rig.manager.create_for_user(user(&rig, "alice").await).await.unwrap();
+    let row = rig
+        .manager
+        .create_for_user(user(&rig, "alice").await)
+        .await
+        .unwrap();
     rig.fake.delete_pod(&pod_name(&row)).await.unwrap();
     rig.fake
         .inject_error(Op::ListPods, PlatformError::Unavailable);
     let failed = rig.manager.reconcile_once().await;
     assert!(
-        matches!(failed, Err(BoxManagerError::Platform(PlatformError::Unavailable))),
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::Unavailable))
+        ),
         "{failed:?}"
     );
     assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
@@ -664,7 +735,11 @@ async fn reconcile_changes_nothing_when_the_pods_cannot_be_listed(pool: PgPool) 
 #[sqlx::test]
 async fn a_failed_pod_delete_is_counted_and_retried_next_pass(pool: PgPool) {
     let rig = rig(pool);
-    let slow = rig.manager.create_for_user(user(&rig, "alice").await).await.unwrap();
+    let slow = rig
+        .manager
+        .create_for_user(user(&rig, "alice").await)
+        .await
+        .unwrap();
     backdate(&rig, slow.id, i32::try_from(START_BOUND_SECS).unwrap() + 30).await;
     rig.fake
         .inject_error(Op::DeletePod, PlatformError::Unavailable);
@@ -686,8 +761,15 @@ async fn a_failed_pod_delete_is_counted_and_retried_next_pass(pool: PgPool) {
 #[sqlx::test]
 async fn a_failed_orphan_delete_does_not_stop_the_other_work(pool: PgPool) {
     let rig = rig(pool);
-    let waiting = rig.manager.create_for_user(user(&rig, "alice").await).await.unwrap();
-    rig.fake.create_pod(&spec_for("sbx-99998", 3)).await.unwrap();
+    let waiting = rig
+        .manager
+        .create_for_user(user(&rig, "alice").await)
+        .await
+        .unwrap();
+    rig.fake
+        .create_pod(&spec_for("sbx-99998", 3))
+        .await
+        .unwrap();
     rig.fake.delete_pod(&pod_name(&waiting)).await.unwrap();
     rig.fake
         .inject_error(Op::DeletePod, PlatformError::Unavailable);
@@ -700,7 +782,10 @@ async fn a_failed_orphan_delete_does_not_stop_the_other_work(pool: PgPool) {
 #[sqlx::test]
 async fn the_reconciler_runs_passes_and_stops_on_the_shutdown_flag(pool: PgPool) {
     let rig = rig(pool);
-    rig.fake.create_pod(&spec_for("sbx-99997", 3)).await.unwrap();
+    rig.fake
+        .create_pod(&spec_for("sbx-99997", 3))
+        .await
+        .unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(run_reconciler(
         Arc::clone(&rig.manager),
@@ -740,7 +825,11 @@ async fn the_reconciler_stops_at_once_while_its_next_tick_is_pending(pool: PgPoo
     stop_tx.send_replace(true);
     timeout(OUTER, task).await.unwrap().unwrap();
     assert_eq!(
-        rig.fake.calls().iter().filter(|op| **op == Op::ListPods).count(),
+        rig.fake
+            .calls()
+            .iter()
+            .filter(|op| **op == Op::ListPods)
+            .count(),
         1
     );
 }

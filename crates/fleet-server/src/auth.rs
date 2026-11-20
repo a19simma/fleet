@@ -15,9 +15,9 @@
 //! session-only paths, `FleetSession`, `CreateDeviceCode`, `CreateApiToken`, `RevokeApiToken` and
 //! `DeletePasskey`, refuse every bearer token with [`SESSION_REQUIRED`].
 //!
-//! The admin RPCs in [`ADMIN_RPCS`], [`HOST_ADMIN_RPCS`] and [`LAYER_ADMIN_RPCS`] pass only for a caller whose
-//! `users.is_admin` is set, read on every request with no cache, so a demotion bites on the next
-//! call. Everyone else, and any admin-service path outside the list, gets [`ADMIN_REQUIRED`]. A
+//! The admin RPCs in [`ADMIN_RPCS`], [`HOST_ADMIN_RPCS`], [`LAYER_ADMIN_RPCS`] and
+//! [`MANAGED_BOX_ADMIN_RPCS`] pass only for a caller whose `users.is_admin` is set, read on
+//! every request with no cache, so a demotion bites on the next call. Everyone else, and any admin-service path outside the list, gets [`ADMIN_REQUIRED`]. A
 //! bad or revoked token is `UNAUTHENTICATED` before the path is looked at.
 //!
 //! The resolved user rides the request as a [`Caller`] extension. `FLEET_CLIENT_TOKEN` maps to
@@ -142,6 +142,13 @@ pub const ADMIN_RPCS: [&str; 3] = [
     "/fleet.v1.FleetCapabilityAdmin/ListCapabilities",
 ];
 
+/// The three `FleetManagedBoxes` RPCs, all admin only (ADR-0088).
+pub const MANAGED_BOX_ADMIN_RPCS: [&str; 3] = [
+    "/fleet.v1.FleetManagedBoxes/CreateManagedBox",
+    "/fleet.v1.FleetManagedBoxes/DeleteManagedBox",
+    "/fleet.v1.FleetManagedBoxes/ListManagedBoxes",
+];
+
 /// The four `FleetHosts` RPCs that need an admin. The other `FleetHosts` RPCs need any User.
 pub const HOST_ADMIN_RPCS: [&str; 4] = [
     "/fleet.v1.FleetHosts/RemoveHost",
@@ -188,6 +195,7 @@ fn requirement(path: &str) -> Requirement {
     } else if ADMIN_RPCS.contains(&path)
         || HOST_ADMIN_RPCS.contains(&path)
         || LAYER_ADMIN_RPCS.contains(&path)
+        || MANAGED_BOX_ADMIN_RPCS.contains(&path)
     {
         Requirement::Admin
     } else if path.starts_with(fleet_proto::CAPABILITY_ADMIN_PATH) {

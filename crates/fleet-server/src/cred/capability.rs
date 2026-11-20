@@ -144,7 +144,7 @@ fn grant_of((user_id, capability, granted_by, granted_at_ms): GrantTuple) -> Gra
     }
 }
 
-async fn lock_admin(
+pub(crate) async fn lock_admin(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor: i64,
 ) -> Result<(), CapabilityError> {

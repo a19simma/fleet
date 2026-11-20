@@ -176,7 +176,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// platform.
 pub trait BoxControl: Send + Sync {
     /// See [`BoxManager::create_for_user`].
-    fn create_for_user(&self, owner: OwnerId) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
+    fn create_for_user(&self, owner: OwnerId)
+    -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
 
     /// See [`BoxManager::delete_box`].
     fn delete_box(&self, box_id: i64) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
@@ -362,7 +363,11 @@ impl<P: BoxPlatform> BoxManager<P> {
         self.store.revoke_box_tokens(&row.name).await?;
         Ok(self
             .store
-            .set_state(row.id, ManagedBoxState::Gone, Why::Deleted.reason().as_ref())
+            .set_state(
+                row.id,
+                ManagedBoxState::Gone,
+                Why::Deleted.reason().as_ref(),
+            )
             .await?)
     }
 
@@ -411,7 +416,8 @@ impl<P: BoxPlatform> BoxManager<P> {
                 tracing::warn!(box_id = row.id, reason = %e, "box reconcile step failed");
             }
         }
-        let live: std::collections::HashSet<&str> = rows.iter().map(|(r, _)| r.name.as_str()).collect();
+        let live: std::collections::HashSet<&str> =
+            rows.iter().map(|(r, _)| r.name.as_str()).collect();
         for pod in pods.iter().filter(|p| !live.contains(p.box_name.as_str())) {
             match self.platform.delete_pod(&pod.box_name).await {
                 Ok(()) => report.orphans_deleted += 1,
@@ -443,7 +449,11 @@ impl<P: BoxPlatform> BoxManager<P> {
             (ManagedBoxState::Starting | ManagedBoxState::Ready, None) => {
                 self.store.revoke_box_tokens(&row.name).await?;
                 self.store
-                    .set_state(row.id, ManagedBoxState::Lost, Why::PodMissing.reason().as_ref())
+                    .set_state(
+                        row.id,
+                        ManagedBoxState::Lost,
+                        Why::PodMissing.reason().as_ref(),
+                    )
                     .await?;
                 report.lost += 1;
                 Ok(())
@@ -451,7 +461,11 @@ impl<P: BoxPlatform> BoxManager<P> {
             (ManagedBoxState::Draining, None) => {
                 self.store.revoke_box_tokens(&row.name).await?;
                 self.store
-                    .set_state(row.id, ManagedBoxState::Gone, Why::Deleted.reason().as_ref())
+                    .set_state(
+                        row.id,
+                        ManagedBoxState::Gone,
+                        Why::Deleted.reason().as_ref(),
+                    )
                     .await?;
                 report.gone += 1;
                 Ok(())
@@ -490,7 +504,10 @@ impl<P: BoxPlatform> BoxManager<P> {
 }
 
 impl<P: BoxPlatform + 'static> BoxControl for BoxManager<P> {
-    fn create_for_user(&self, owner: OwnerId) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>> {
+    fn create_for_user(
+        &self,
+        owner: OwnerId,
+    ) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>> {
         Box::pin(Self::create_for_user(self, owner))
     }
 

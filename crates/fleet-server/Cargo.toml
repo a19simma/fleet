@@ -52,6 +52,7 @@ base64 = "0.22"
 test-support = []
 
 [dev-dependencies]
+fleet-server = { path = ".", features = ["test-support"] }
 tower-test = "0.4.0"
 tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
