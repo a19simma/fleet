@@ -77,7 +77,7 @@ fn sign(signer: &Signer, claims: &Value) -> String {
 
 fn with_kube(edit: impl FnOnce(&mut Value)) -> Value {
     let mut c = claims();
-    edit(&mut c["kubernetes.io"]);
+    edit(c.get_mut("kubernetes.io").unwrap());
     c
 }
 
