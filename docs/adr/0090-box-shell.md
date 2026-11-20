@@ -27,7 +27,7 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 - A session ends with one `ended` frame to the client and a `close` frame to fleetd. The reasons are `EXITED` (fleetd sent `ended`; its `exit_code` is relayed), `CLIENT_CLOSED`, `IDLE`, `HARD_LIMIT`, `BOX_GONE`, `PAIRING_EXPIRED` and `REFUSED` (oversize data frame, client frame rate over the cap, a malformed or repeated `open`). A box-side `ended` with reason `IDLE` or `HARD_LIMIT` keeps that reason in the audit row.
 - Data frames over `SHELL_FRAME_MAX` from either side end the session. The decoder limit is `SHELL_FRAME_MAX` plus 4096 bytes of framing. Limits are injected through `ShellLimits`; the server default is the `fleet-core` constants, 60 s pairing and 200 client frames per second.
 - The `shell_session` row holds user, box, target kind, Job id, `client_kind`, `admin_override`, start, end, end reason and the two byte counts. `admin_override` is true when the caller does not own the box. A row is closed once and never deleted.
-- A Job-target `open` is accepted only for a `RUNNING` Job of the box owner on that box. The server does not watch the Job afterwards: fleetd ends the shell when the Job ends.
+- A Job-target `open` is accepted only for a `RUNNING` Job of the box owner on that box. The server checks at open only and does not watch the Job afterwards. fleetd is to end the shell when the Job ends (ADR-0096), which is not built. fleetd does not re-check ownership.
 
 ## Consequences
 

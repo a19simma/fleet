@@ -61,7 +61,9 @@ pub const SHELL_FIRST_FRAME_LATE: &str = "first frame did not arrive in time";
 /// `NOT_FOUND` text when the caller has no managed box and named none.
 pub const SHELL_NO_BOX: &str = "you have no managed box";
 
-/// `NOT_FOUND` text when the Job is not running in the box.
+/// `NOT_FOUND` text when the Job is unknown, not running, or not the box owner's Job.
+///
+/// One text for all three, so a Job id cannot be probed.
 pub const SHELL_NO_JOB: &str = "job is not running in this box";
 
 /// `FAILED_PRECONDITION` text when the box is not `ready`.
@@ -91,8 +93,9 @@ WHERE owner_user_id = $1 AND state NOT IN ('gone', 'failed_start', 'lost')";
 const FIND_BOX: &str = "SELECT id, name, owner_user_id, state FROM managed_box WHERE name = $1";
 const FIND_SERVING_BOX: &str = "SELECT id FROM managed_box \
 WHERE name = $1 AND owner_user_id = $2 AND state = 'ready'";
-const FIND_JOB: &str = "SELECT 1 FROM jobs \
-WHERE job_id = $1 AND box = $2 AND state = 'RUNNING' AND user_id = $3";
+const FIND_JOB: &str = "SELECT 1 FROM jobs j JOIN users u ON u.id = $4 \
+WHERE j.job_id = $1 AND j.box = $2 AND j.state = 'RUNNING' AND j.user_id = $3 \
+FOR SHARE OF j, u";
 const START: &str = "INSERT INTO shell_session \
 (user_id, managed_box_id, target_kind, job_id, client_kind, admin_override) \
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id";
@@ -500,6 +503,7 @@ impl ShellRelay {
                 .bind(job_id)
                 .bind(&row.name)
                 .bind(row.owner)
+                .bind(caller.user_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(store_failed)?;

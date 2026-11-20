@@ -14,12 +14,14 @@ use std::time::Duration;
 use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer;
 use fleet_proto::v1::{
-    ShellBoxFrame, ShellBoxReady, ShellClientFrame, ShellEndReason, ShellEnded, ShellOpen,
-    shell_box_frame, shell_client_frame, shell_relay_frame, shell_server_frame,
+    ShellBoxFrame, ShellBoxReady, ShellClientFrame, ShellEndReason, ShellEnded, ShellJobTarget,
+    ShellOpen, ShellTarget, shell_box_frame, shell_client_frame, shell_relay_frame,
+    shell_server_frame, shell_target,
 };
 use fleet_server::auth::{ADMIN_REQUIRED, BoxCaller, Caller, Credential};
 use fleet_server::service::{
-    FleetService, SHELL_BUSY, SHELL_MESSAGE_MAX, SHELL_NOT_PERMITTED, SHELL_OFF, ShellLimits,
+    FleetService, SHELL_BUSY, SHELL_MESSAGE_MAX, SHELL_NO_JOB, SHELL_NOT_PERMITTED, SHELL_OFF,
+    ShellLimits,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -167,6 +169,68 @@ fn data_frame(bytes: &[u8]) -> ShellClientFrame {
     }
 }
 
+fn job_open_frame(box_name: &str, as_admin: bool, job_id: &str) -> ShellClientFrame {
+    let Some(shell_client_frame::Frame::Open(mut open)) = open_frame(box_name, as_admin).frame
+    else {
+        unreachable!("open_frame builds an open frame")
+    };
+    open.target = Some(ShellTarget {
+        target: Some(shell_target::Target::Job(ShellJobTarget {
+            job_id: job_id.to_owned(),
+        })),
+    });
+    ShellClientFrame {
+        frame: Some(shell_client_frame::Frame::Open(open)),
+    }
+}
+
+async fn insert_job(rig: &Rig, job_id: &str, user: i64, state: &str) {
+    sqlx::query(
+        "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, box, user_id) \
+         VALUES ($1, 'p', 'r', 'main', 'b', false, $2, $3, $4)",
+    )
+    .bind(job_id)
+    .bind(state)
+    .bind(&rig.box_name)
+    .bind(user)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+async fn refused_job(rig: &Rig, caller: (i64, bool), as_admin: bool, job_id: &str) {
+    let refused = Session::open(rig, caller, job_open_frame(&rig.box_name, as_admin, job_id))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code(), Code::NotFound);
+    assert_eq!(refused.message(), SHELL_NO_JOB);
+}
+
+async fn control_job_opens(rig: &Rig, job_id: &str) {
+    let mut session = Session::open(
+        rig,
+        (rig.alice, false),
+        job_open_frame(&rig.box_name, false, job_id),
+    )
+    .await
+    .unwrap();
+    session.opened().await;
+    session.echoed(b"x").await;
+    let Session { tx, mut replies } = session;
+    drop(tx);
+    while tokio::time::timeout(WAIT, replies.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some()
+    {}
+    let rows = audit(rig).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "job");
+    assert_eq!(rows[0].0, rig.alice);
+}
+
 struct Session {
     tx: tokio::sync::mpsc::Sender<ShellClientFrame>,
     replies: Streaming<fleet_proto::v1::ShellServerFrame>,
@@ -301,6 +365,33 @@ async fn owner_shell_relays_bytes_and_audits_counts_only(pool: PgPool) {
             5
         )]
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_job_that_is_not_running_is_refused(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    let _peer = fleetd(&rig).await;
+    insert_job(&rig, "job-done", rig.alice, "SUCCEEDED").await;
+    insert_job(&rig, "job-queued", rig.alice, "QUEUED").await;
+    insert_job(&rig, "job-live", rig.alice, "RUNNING").await;
+    refused_job(&rig, (rig.alice, false), false, "job-done").await;
+    refused_job(&rig, (rig.alice, false), false, "job-queued").await;
+    refused_job(&rig, (rig.alice, false), false, "job-unknown").await;
+    assert_eq!(audit(&rig).await.len(), 0);
+    control_job_opens(&rig, "job-live").await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn another_users_job_is_refused_with_the_unknown_job_text(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    let _peer = fleetd(&rig).await;
+    insert_job(&rig, "job-bobs", rig.bob, "RUNNING").await;
+    insert_job(&rig, "job-live", rig.alice, "RUNNING").await;
+    refused_job(&rig, (rig.alice, false), false, "job-bobs").await;
+    refused_job(&rig, (rig.carol, true), true, "job-bobs").await;
+    refused_job(&rig, (rig.bob, false), false, "job-live").await;
+    assert_eq!(audit(&rig).await.len(), 0);
+    control_job_opens(&rig, "job-live").await;
 }
 
 #[sqlx::test(migrations = false)]
