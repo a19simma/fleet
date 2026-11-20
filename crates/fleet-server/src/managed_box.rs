@@ -21,6 +21,13 @@ pub const MAX_POD_UID_BYTES: usize = 64;
 /// Longest retire reason, in bytes.
 pub const MAX_RETIRE_REASON_BYTES: usize = 64;
 
+/// Most rows [`ManagedBoxes::live_with_age`] returns. The slot cap keeps the real count far
+/// below it.
+pub const MAX_LIVE_ROWS: i64 = 1000;
+
+/// Most rows [`ManagedBoxes::list_recent`] returns.
+pub const MAX_LISTED_ROWS: i64 = 200;
+
 macro_rules! columns {
     () => {
         "id, owner_user_id, name, pod_name, pod_uid, state, created_at::text, \
@@ -54,6 +61,25 @@ const LIVE_FOR_OWNER: &str = concat!(
     " FROM managed_box WHERE owner_user_id = $1 \
      AND state NOT IN ('gone', 'failed_start', 'lost')"
 );
+
+const COUNT_LIVE: &str =
+    "SELECT count(*) FROM managed_box WHERE state NOT IN ('gone', 'failed_start', 'lost')";
+const LIVE_WITH_AGE: &str = concat!(
+    "SELECT ",
+    columns!(),
+    ", extract(epoch FROM now() - created_at)::bigint FROM managed_box \
+     WHERE state NOT IN ('gone', 'failed_start', 'lost') ORDER BY id LIMIT $1"
+);
+const LIST_RECENT: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM managed_box ORDER BY id DESC LIMIT $1"
+);
+const CLOSE_NAME_TOKENS: &str = "\
+UPDATE box_tokens SET revoked_at = least(now(), expires_at) \
+WHERE box_name = $1 AND revoked_at IS NULL RETURNING id, user_id, expires_at <= now()";
+const AUDIT_TOKEN_CLOSE: &str =
+    "INSERT INTO box_token_audit (token_id, user_id, box_name, action) VALUES ($1, $2, $3, $4)";
 
 /// Why a pod name, pod UID or retire reason was refused. It carries none of the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +351,20 @@ type Row = (
     Option<String>,
 );
 
+type AgedRow = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+);
+
 fn row(r: Row) -> Result<ManagedBox, ManagedBoxError> {
     let (
         id,
@@ -517,6 +557,74 @@ impl ManagedBoxes {
             .await?
             .map(row)
             .transpose()
+    }
+
+    /// How many rows are not terminal. This is the number of box slots in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn count_live(&self) -> Result<i64, ManagedBoxError> {
+        Ok(sqlx::query_scalar(COUNT_LIVE).fetch_one(&self.pool).await?)
+    }
+
+    /// Every non-terminal row with its age in whole seconds on the database clock, oldest
+    /// first, at most [`MAX_LIVE_ROWS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn live_with_age(&self) -> Result<Vec<(ManagedBox, i64)>, ManagedBoxError> {
+        let rows: Vec<AgedRow> = sqlx::query_as(LIVE_WITH_AGE)
+            .bind(MAX_LIVE_ROWS)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|(a, b, c, d, e, f, g, h, i, j, age)| {
+                row((a, b, c, d, e, f, g, h, i, j)).map(|found| (found, age))
+            })
+            .collect()
+    }
+
+    /// The newest rows, newest first, at most [`MAX_LISTED_ROWS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn list_recent(&self) -> Result<Vec<ManagedBox>, ManagedBoxError> {
+        sqlx::query_as(LIST_RECENT)
+            .bind(MAX_LISTED_ROWS)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(row)
+            .collect()
+    }
+
+    /// Closes every active box token bound to `name` and writes one `box_token_audit` row per
+    /// token in the same transaction. Returns how many tokens closed. A box that is over must
+    /// not keep a credential that still works.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn revoke_box_tokens(&self, name: &BoxName) -> Result<u64, ManagedBoxError> {
+        let mut tx = self.pool.begin().await?;
+        let closed: Vec<(i64, i64, bool)> = sqlx::query_as(CLOSE_NAME_TOKENS)
+            .bind(name.as_str())
+            .fetch_all(&mut *tx)
+            .await?;
+        for (id, user_id, expired) in &closed {
+            sqlx::query(AUDIT_TOKEN_CLOSE)
+                .bind(id)
+                .bind(user_id)
+                .bind(name.as_str())
+                .bind(if *expired { "expired" } else { "revoke" })
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(u64::try_from(closed.len()).unwrap_or(u64::MAX))
     }
 
     async fn missing_or_stuck(&self, id: i64) -> ManagedBoxError {
