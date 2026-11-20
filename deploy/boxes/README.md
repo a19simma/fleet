@@ -9,8 +9,9 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 | `resourcequota.yaml` | ResourceQuota | 10 pods, 20 PVCs. |
 | `storageclass.yaml` | StorageClass x2 | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
 | `loop-pvs.sh` | node script | Creates 10 home and 10 scratch loop devices on the sandbox node. |
+| `reset-slot.sh` | node script | The only way to reuse a slot: wipes the image, then frees the PV. |
 | `loop-pvs.yaml` | PersistentVolume x20 | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
-| `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`. |
+| `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. |
 
 ## Role
 
@@ -43,7 +44,7 @@ Run these before applying. Each one is read-only.
 The homelab runs these in order. Do not apply anything from the fleet repo directly.
 
 1. `kubectl apply -f storageclass.yaml`
-2. On the sandbox node, as root: `sudo bash loop-pvs.sh`. It creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats and mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes anything. Re-running it is safe.
+2. On the sandbox node, as root: `sudo bash loop-pvs.sh`. It installs `/usr/local/sbin/fleet-box-slot`, creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats a home only when `blkid -p` reports no signature (status 2; any other failure aborts the unit), mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes or reformats anything with a filesystem. A loop device bound to another or a deleted file makes the unit fail. Re-running it is safe.
 3. `kubectl apply -f loop-pvs.yaml`, then `kubectl get pv` shows 20 `Available` volumes.
 4. `kubectl apply -f serviceaccount.yaml -f rbac.yaml -f resourcequota.yaml`
 5. Raise the RuntimeClass overhead (next section) through the homelab chart.
@@ -66,10 +67,14 @@ The CEL expressions are unverified against a live API server, including the `qua
 
 ## Slot reuse
 
-Inferred, not part of the design, and unverified: a local PV with no provisioner has no deleter. When a box pod ends, its ephemeral scratch PVC is deleted and the PV goes to `Released` with its old `claimRef`. It stays unusable and holds the previous box's Docker data. A home PV does the same if an admin deletes the home PVC. Phase 1 resets a slot by hand after the PVC is gone:
+Inferred, not part of the design, and unverified: a local PV with no provisioner has no deleter. When a box pod ends, its ephemeral scratch PVC is deleted and the PV goes to `Released` with its old `claimRef`. It stays unusable and holds the previous box's Docker data. A home PV does the same if an admin deletes the home PVC. `reset-slot.sh` is the only reset path. Never clear `claimRef` by hand: the PV would come back `Available` with the previous user's data on it.
 
-1. On the node, zero the image: `truncate -s 0 /var/lib/fleet-box/scratch/<slot>.img` then `truncate -s 8G /var/lib/fleet-box/scratch/<slot>.img`, then `losetup -c /dev/loop<30+slot>` (homes: `home-img`, 2G, `/dev/loop<40+slot>`, and reformat after `umount`).
-2. `kubectl patch pv fleet-box-scratch-<slot> --type=merge -p '{"spec":{"claimRef":null}}'`.
+```
+sudo bash reset-slot.sh scratch <n>
+sudo bash reset-slot.sh home <n>
+```
+
+`kind` is `home` or `scratch`, `n` is a slot number from 0 to 9 (the script's `SLOTS`, kept equal to `loop-pvs.sh`). The script prints the PV, image and unit, then refuses if `kubectl` reports the PV `Bound`. It stops the slot unit (unmounts a home and detaches the loop device), truncates the image to zero and back to full size, and starts the unit again, which reattaches and formats a home. A home is checked with `blkid -p`. Only then does it clear `claimRef`. Scratch needs no format: `docker-data.sh` formats the blank device in the guest. Run it on the sandbox node with `kubectl` access.
 
 An external provisioner such as the sig-storage local static provisioner would automate this and is a separate decision. Until then, 10 boxes in a row exhaust the scratch PVs unless slots are reset.
 
@@ -135,7 +140,7 @@ The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress on
 - Filesystem PV for the home under Kata: served over virtio-fs, and `ReadWriteOncePod` honoured. No filesystem PV has run under Kata here yet.
 - The box image has no user and no home directory at `/home/box`. The default path is a placeholder until the image defines the user.
 - The generic ephemeral volume claim binds a pre-created `Block` local PV under `WaitForFirstConsumer`, and the Kata guest then sees `/dev/docker-data`.
-- Every CEL expression in `admission-policy.yaml`.
+- Every CEL expression in `admission-policy.yaml`: no CEL evaluator ran here, only a YAML parse. The home claim name is not bound to the pod's `fleet.dev/owner` label: the label is a SHA-256 digest of the owner id and CEL has no hash function, so the pod and claim names cannot be tied in the policy.
 - Slot reuse, above.
-- `loop-pvs.sh` was syntax-checked with `bash -n`. It has not run on a node.
+- `loop-pvs.sh` and `reset-slot.sh` were syntax-checked with `bash -n`, and the slot argument validation of `reset-slot.sh` was run against a table of hostile values. Neither has run on a node.
 - YAML was checked by rendering with `kubectl kustomize` (syntax and structure only). `kubectl apply --dry-run=client` needs a reachable API server for kind discovery and cannot run here.
