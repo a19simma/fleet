@@ -129,7 +129,7 @@ Questions 1 to 7 are from the first pass. Questions 8 and 9 are narrowed by the 
 13. Does one login running on several pods in Fleet's cluster, with Fleet holding the volume key, "make your Account available to anyone else"? Does a derived access-token copy distributed to reader pods count as intermediating a credential?
 14. What is the Consumer Terms text for a consumer outside the EEA and Switzerland, and does it differ on automated access, commercial use or credential sharing?
 
-Recommendation: send questions 1, 2, 3, 7, 10, 11, 12, 13 and 14 to Anthropic sales before building past the design. Until an answer arrives, the API key and cloud-provider paths are the only commercial paths the legal text clearly allows.
+Recommendation: send questions 1, 2, 3, 7, 10, 11, 12, 13 and 14 to Anthropic sales. Amended 2026-11-20 by the owner's Route B decision (ADR-0087): building does not wait for the answer, and the owner sends the questions once fleet reaches real commercial use. Until an answer arrives, the API key and cloud-provider paths are the only commercial paths the legal text clearly allows.
 
 ## Verified and unverified
 

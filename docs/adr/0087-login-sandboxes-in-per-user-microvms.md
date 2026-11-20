@@ -1,6 +1,6 @@
 # Login sandboxes in per-user microVMs
 
-Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amended 2026-11-20 after the user's decisions: the login sandbox is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
+Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amended 2026-11-20 by the owner's route B decision: login sandboxes are built now without waiting for Anthropic (see Route B). Amended 2026-11-20 after the user's decisions: the login sandbox is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
 
 ## Context
 
@@ -14,7 +14,7 @@ The legal texts were read in full on 2026-11-20 (requirements.md, "What the lega
 - Consumer Terms section 11 (EEA text) says: "You agree that you will not use our Services for any commercial or business purposes".
 - The Usage Policy bars "services that route requests through consumer subscriptions" when the means are unauthorized.
 
-None of the three texts mentions a hosted, unmodified Claude Code binary that the user signs in to. That carve-out is in the Claude Code docs only. The legal text neither permits nor bars the design. This ADR therefore treats login sandboxes as dependent on written approval from Anthropic. It records the design, and building past SBX-1 waits for the answer (Gate L). The API key path is the commercial path the legal text clearly allows.
+None of the three texts mentions a hosted, unmodified Claude Code binary that the user signs in to. That carve-out is in the Claude Code docs only. The legal text neither permits nor bars the design. The owner decided on 2026-11-20 to build login sandboxes now (Route B below). The API key path is the commercial path the legal text clearly allows.
 
 Sessions must also run Docker, like a CI runner, and must scale to zero. The fleet-server reconciler of ADR-0088 does the scaling.
 
@@ -31,7 +31,20 @@ Amended 2026-11-20. The unit is one Managed Box per User (ADR-0088), not one pod
 - The guest is the isolation boundary between Users. Inside the guest, ADR-0031 uid separation still applies: `fleetd`, `agent` and `user` are separate uids. Root in the guest owns the guest kernel only.
 - `dockerd` runs as root in the guest. Privilege inside the guest does not reach the host. A guest escape needs a hypervisor bug, so the VMM is the trust boundary and Kata must be kept patched. Kata 4.3.0 fixed guest-to-host escapes in the Dragonball VMM, which this ADR does not use.
 - Egress follows ADR-0092. The Kata networking model has no host network mode, and none is granted.
-- A User holds at most 5 logins. The shared constant is `MAX_LOGINS_PER_USER = 5`. The server enforces it when a login is created, in Phase 5 behind Gate L. Nothing enforces it yet.
+- A User holds at most 5 logins. The shared constant is `MAX_LOGINS_PER_USER = 5`. The server enforces it when a login is created, in Phase 5. Nothing enforces it yet.
+
+### Route B
+
+Decided by the owner on 2026-11-20. The legal gate (Gate L) is lifted: building login sandboxes does not wait for an answer from Anthropic. Four invariants bound the route:
+
+- The box runs the unmodified `claude` binary.
+- The user completes the login themselves inside their own box.
+- Fleet never stores Claude tokens in its database or any server-side store.
+- The login lives only on the box's persistent home, so a box behaves like the user's own VM and not like API-key usage.
+
+Trigger for written approval: the owner contacts Anthropic sales once fleet reaches real commercial use, not before. The request carries questions 1, 2, 3, 7 and 10 to 14 in requirements.md. The trigger replaces the blocking gate and blocks no task.
+
+Out of scope for this route: SBX-16 `fleet setup-token`, which stores a token in the credential pool. The existing stored-token path (`FLEET_STORED_CLAUDE_TOKEN`, see Migration) keeps its deprecation plan.
 
 ### Runtime choice
 
@@ -151,7 +164,7 @@ Amended 2026-11-20. KEDA is dropped. The fleet-server reconciler of ADR-0088 cre
 - Both credential kinds coexist while the login path is unproven. `claude_subscription_token` and `claude_login` are both offered.
 - The stored path is deprecated in three steps, not kept as a permanent flag:
   1. Notice. The web page and the `PutCredential` reply mark `claude_subscription_token` deprecated and state the removal condition.
-  2. Switch. A temporary server flag, `FLEET_STORED_CLAUDE_TOKEN`, gates the stored path and defaults on. A deploy turns it off once the login path is proven: SBX-9 passes, Gate L has an answer and the maintainer approves. With the flag off, `PutCredential` refuses the kind and the UI hides it. `fleet-server admin purge-claude-tokens` deletes stored tokens and records a notice for each owner.
+  2. Switch. A temporary server flag, `FLEET_STORED_CLAUDE_TOKEN`, gates the stored path and defaults on. A deploy turns it off once the login path is proven: SBX-9 passes and the maintainer approves. With the flag off, `PutCredential` refuses the kind and the UI hides it. `fleet-server admin purge-claude-tokens` deletes stored tokens and records a notice for each owner.
   3. Removal. Task SBX-14 deletes the kind, the flag, the purge command and the notice code after one release with the flag off, with the maintainer's approval. A self-hosted deploy then moves to the login path or an API key. Existing stored tokens stop working at this step.
 - `anthropic_api_key` stays. A User-supplied API key is inside the own-key carve-out.
 
@@ -233,7 +246,7 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 
 ## Consequences
 
-- The commercial deploy needs a KVM node pool. A deploy without one cannot offer login sandboxes. Until Anthropic approves in writing, login sandboxes run only where the operator and the User are the same party, and the commercial paths are API keys and cloud-provider credentials.
+- The commercial deploy needs a KVM node pool. A deploy without one cannot offer login sandboxes. Login sandboxes are built without written approval from Anthropic (Route B). The owner requests approval once fleet reaches real commercial use. The paths the legal text clearly allows for commercial use stay API keys and cloud-provider credentials.
 - The stored-token path ends. It is deprecated now and removed by SBX-14.
 - Container memory limits inside a box are not enforced and `kubectl exec` is unavailable, until the spike's open items are closed on amd64.
 - Fleet runs a second operator-facing runtime (Kata) and a reconciler in fleet-server. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
@@ -242,7 +255,7 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 
 ## Not decided here
 
-- The legal questions in requirements.md. The legal text settles which terms apply and does not settle the design. Build past SBX-1 waits on the answer.
+- The answers to the legal questions in requirements.md. The legal text settles which terms apply and does not settle the design. The owner requests them once fleet reaches real commercial use (Route B), and no task waits on them.
 - Volume key custody and shell mode. They are open decisions 2 and 3 in `.workmux/REPORT.md`.
 - What runs the Jobs that sandboxes do not claim once the box VMs are gone, and the order of their removal.
 - The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
