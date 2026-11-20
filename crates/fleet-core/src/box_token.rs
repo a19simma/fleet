@@ -11,6 +11,12 @@ pub const DEFAULT_DAYS: u32 = 90;
 /// The longest lifetime of a per-Box token in days.
 pub const MAX_DAYS: u32 = 365;
 
+/// The default lifetime of an enrolment token in hours (ADR-0089).
+pub const ENROL_DEFAULT_HOURS: u32 = 24;
+
+/// The longest lifetime of an enrolment token in hours.
+pub const ENROL_MAX_HOURS: u32 = 72;
+
 /// Whether `raw` is a usable label: at most [`MAX_LABEL_CHARS`] characters and no control or
 /// hostile character. An empty label is usable.
 #[must_use]
@@ -25,6 +31,12 @@ pub fn label_is_valid(raw: &str) -> bool {
 #[must_use]
 pub const fn days_are_valid(days: u32) -> bool {
     matches!(days, 1..=MAX_DAYS)
+}
+
+/// Whether `hours` is a usable enrolment token lifetime: 1 to [`ENROL_MAX_HOURS`].
+#[must_use]
+pub const fn hours_are_valid(hours: u32) -> bool {
+    matches!(hours, 1..=ENROL_MAX_HOURS)
 }
 
 /// Whether `text` is exactly one per-Box token: the prefix and [`BOX_TOKEN_HEX_LEN`] lowercase
@@ -69,6 +81,15 @@ mod tests {
         assert!(days_are_valid(1));
         assert!(days_are_valid(MAX_DAYS));
         assert!(!days_are_valid(MAX_DAYS + 1));
+    }
+
+    #[test]
+    fn the_enrolment_lifetime_runs_from_one_hour_to_the_maximum() {
+        assert!(!hours_are_valid(0));
+        assert!(hours_are_valid(1));
+        assert!(hours_are_valid(ENROL_DEFAULT_HOURS));
+        assert!(hours_are_valid(ENROL_MAX_HOURS));
+        assert!(!hours_are_valid(ENROL_MAX_HOURS + 1));
     }
 
     #[test]
