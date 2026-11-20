@@ -4,61 +4,102 @@ Design: `docs/adr/0087-login-sandboxes-in-per-user-microvms.md`. Requirements: `
 
 ## Gates
 
-- **Gate L (legal).** Questions 1, 2, 3 and 7 in requirements.md go to Anthropic sales. Tasks SBX-2 onward wait for the answer. SBX-0, SBX-1 and the homelab tasks SBX-H1 to SBX-H4 carry no legal risk and start now.
-- **Gate D (design).** The user approves ADR-0087 before any code.
+- **Gate L (legal).** Questions 1, 2, 3, 7 and 10 to 14 in requirements.md go to Anthropic sales. The legal text, read on 2026-11-20, settles that the Consumer Terms and the Usage Policy govern a consumer login, and it holds clauses against a commercial service built on one. Tasks SBX-2 onward wait for a written answer. SBX-0, SBX-1, the homelab tasks SBX-H1 to SBX-H7 and the spike SBX-S1a carry no legal gate, with the exception below.
+- **Gate D (design).** The maintainer approves ADR-0087 before any code.
+- **Gate R (box retirement).** The maintainer decides what runs the Jobs that sandboxes do not claim, before SBX-H10 removes the last box VM.
+- Spike exception: SBX-S1a and SBX-S1b run scripted `claude -p` calls on a subscription login. That is the activity question 10 asks about. The maintainer approves each run and supplies a login of their own. No agent reads the credentials file. The run checks exit codes and file modification times only.
 
 ## Dependency graph
 
 ```
 SBX-0 -> SBX-1 -> [Gate D, Gate L] -> SBX-2 -> SBX-3 -> SBX-4 -> SBX-5 -> SBX-6b -> SBX-7
                                          \-> SBX-6a -> SBX-6c        SBX-3,4 -> SBX-8
-SBX-H1 -> SBX-H2 -> SBX-H3 -> SBX-H4 -> SBX-9 (needs SBX-5, SBX-8, SBX-H5, SBX-H6, SBX-H7)
-SBX-5, SBX-7 -> SBX-10        SBX-3 -> SBX-11
+SBX-0 -> SBX-S1a -> SBX-S1b (needs SBX-H4, SBX-H5) -> [pass] -> SBX-12 (needs SBX-3, SBX-4) -> SBX-13 (needs SBX-5)
+SBX-H1 -> SBX-H2 -> SBX-H3 -> SBX-H4 -> SBX-H5, SBX-H6, SBX-H7
+SBX-9 needs SBX-5, SBX-8, SBX-H5, SBX-H6, SBX-H7
+SBX-5, SBX-7 -> SBX-10        SBX-3 -> SBX-11 -> [SBX-9 pass, Gate L answer] -> SBX-14
+SBX-9, Gate R -> SBX-H10      SBX-H8 and SBX-H9 are optional and block nothing
 ```
 
-Parallel waves after the gates: SBX-2; then SBX-3, SBX-6a; then SBX-4, SBX-6a; then SBX-5, SBX-8. The homelab tasks run beside all of them.
+Parallel waves after the gates: SBX-2; then SBX-3, SBX-6a; then SBX-4, SBX-6a; then SBX-5, SBX-8, SBX-12. The spike and the homelab tasks run beside all of them, and start before the gates.
 
 ## Spikes and research
 
 | ID | Slice | Output | Dep |
 |---|---|---|---|
-| SBX-0 | One researcher per open item: Claude CLI headless login and the credentials path on the pinned version, whether refresh tokens are single use, `claude auth status` output, kata-deploy on k3s with containerd 2.x, Cloud Hypervisor raw block attach through CSI, Kata `overhead` sizing, Firecracker support in Kata 4.x runtime-rs. | A findings file in this directory, every claim linked and quoted | none |
-| SBX-1 | Fold SBX-0 findings into ADR-0087. Draft the amendments to ADR-0011, 0020, 0031, 0033, 0040, 0043, 0044, 0069 and 0086 as Proposed notes. Add `to-glossary` terms: Login sandbox, Resident credential, Sandbox Box, Terminal relay. Update `docs/plan.md` decision 5 (KEDA seam unparked) and the ADR README row. | Docs only | 0 |
+| SBX-0 | One researcher per open item: Claude CLI headless login and the credentials path on the pinned version, whether refresh tokens are single use, how long an access token lives, `claude auth status` output and whether it refreshes, the CLI's error strings for an expired and a revoked login, kata-deploy on k3s with containerd 2.x, Cloud Hypervisor raw block attach through CSI, Kata `overhead` sizing, Firecracker support in Kata 4.x runtime-rs. | A findings file in this directory, every claim linked and quoted | none |
+| SBX-1 | Fold SBX-0 and the legal reading into ADR-0087. Draft the amendments to ADR-0011, 0020, 0031, 0033, 0040, 0043, 0044, 0069 and 0086 as Proposed notes. Add `to-glossary` terms: Login sandbox, Resident credential, Sandbox Box, Terminal relay, Login lease. Update `docs/plan.md` decision 5 (KEDA seam unparked) and the ADR README row. | Docs only | 0 |
+| SBX-S1a | Shared-login refresh spike on plain containers, no Kata. Criteria below. | A results file in this directory, with the pass or fail verdict per probe | 0 |
+| SBX-S1b | The same probes on Kata pods on the sandbox node, with each RWX candidate. Picks the RWX backend. | Results file, the chosen backend or the fallback verdict | S1a pass, H4, H5 |
 
-## Homelab (the homelab repo, a separate PR)
+### SBX-S1a pass and fail criteria
 
-Each task there lands in the homelab repo, not in Fleet. The Fleet lane records the result in `docs/research/claude-tos-login/homelab.md`.
+Setup: one container image with the pinned `claude`. One container holds the lease and two are readers. The shared login directory is a volume mounted read-write in the holder and read-only in the readers. The maintainer logs in once in the holder. The lease is a stand-in file or a local service with the semantics of ADR-0087 (TTL 60 seconds, renew every 20, fencing counter). Each probe has a positive control and fails when its precondition is absent.
+
+| Probe | Action | Pass |
+|---|---|---|
+| P1 premise control | Two containers run on two copies of the same login with no coordination. Both run a job every 5 minutes for 2.5 access-token lifetimes. The lifetime is measured here. | Recorded, either result. If at least one container gets an authentication error, refresh tokens are single use and the lease is needed. If none fails, the lease tasks SBX-12 and SBX-13 are dropped as unnecessary. |
+| P2 reader copy | A reader runs on a derived copy with the refresh token removed, mounted read-only. | A job succeeds while the access token is valid. After expiry the job ends with an authentication error, the process neither hangs nor crashes, and the file's modification time is unchanged. |
+| P3 shared run | The holder and two readers each run a job every 5 minutes for the longer of 8 hours and 2.5 access-token lifetimes. Readers re-read the shared file every 5 seconds. | Zero unrecoverable authentication errors. `claude auth status` exits 0 on all three at the end. At least 2 refreshes happened, and every change of the file's modification time came from the holder. |
+| P4 holder loss | SIGKILL the holder during a run. | A reader takes the lease and refreshes within 120 seconds. At most one Job fails. No relogin. |
+| P5 refresh trigger | Near expiry, run `claude auth status` alone on an idle holder, then a minimal request. | Recorded: which one extends the login. Sets the idle refresher rule in SBX-13. |
+
+Verdict: S1a passes when P2, P3 and P4 pass. Any failure in P2, P3 or P4, or a P3 run that needs a relogin, fails the spike. A failure sets `MAX_REPLICAS_PER_LOGIN = 1`, drops SBX-12 and SBX-13, and leaves the one-pod design as the only one.
+
+### SBX-S1b pass and fail criteria
+
+Repeat P3 and P4 on Kata pods with a candidate RWX volume (Longhorn RWX, an NFS CSI driver, Rook CephFS, one at a time). Add two probes:
+
+| Probe | Action | Pass |
+|---|---|---|
+| P6 visibility | The holder writes a marker file on the RWX volume. | Every reader sees it within 10 seconds. |
+| P7 scale-down | Scale the StatefulSet from 3 to 1 while the holder runs Jobs. | The holder is never the removed pod. The remaining pod keeps the lease. |
+
+S1b passes for a backend when P3, P4, P6 and P7 pass on it. The first passing backend in the order Longhorn RWX, NFS CSI, Rook CephFS is chosen. If none passes, the verdict is the fallback.
+
+## Homelab and tofu
+
+H1 lands in this repo under `tofu/`. H3 to H9 land in the homelab repo as separate PRs. The Fleet lane records each result in `docs/research/claude-tos-login/homelab.md`. The sandbox node is a VM inside Proxmox, not the Proxmox host.
 
 | ID | Slice | Dep |
 |---|---|---|
-| SBX-H1 | Enable SVM in the BIOS of the large AMD worker, `modprobe kvm_amd`, read `dmesg` for the real error if it fails, confirm `/dev/kvm`. Record the host kernel version and `kata-runtime check` on every KVM node. | none |
-| SBX-H2 | Install Kata on the KVM nodes through kata-deploy, or by hand in the k3s containerd template (config version 3) if kata-deploy does not support k3s. One node first, then the rest. | H1 |
-| SBX-H3 | Label and taint KVM nodes. Add the arch selector that excludes the Pi nodes. | H1 |
-| SBX-H4 | Add the `kata-clh` RuntimeClass (and `kata-qemu` for any node under kernel 6.8) with scheduling and a first `overhead`. Run a canary pod. | H2, H3 |
-| SBX-H5 | List the StorageClasses. Add a CSI class with raw block, LUKS, ReadWriteOncePod and expansion. | H4 |
+| SBX-H1 | New module `tofu/k3s-sandbox-node`: the VM through the `bpg/proxmox` provider with the same fnox-fed variables as `tofu/boxes`, CPU type `host`, disk on `ssd-thin`, ballooning off, variables `vcpus` and `memory_mb` (start 8 vCPU and 16 GB, raise to 24 to 28 vCPU and 48 GB after the boxes go), outputs for the join. Avoid the `fast` pool, which is 87% full. | none |
+| SBX-H2 | Nested virtualisation and guest kernel check: host `nested=1`, guest `svm` flag, `/dev/kvm` in the guest, guest kernel 6.8 or newer, `kata-runtime check`. Record the result. If Cloud Hypervisor fails nested, plan on the QEMU build. | H1 |
+| SBX-H3 | Join the VM to k3s through the homelab ansible `install-k3s-worker.yml`, with `--node-label fleet.sandbox/kvm=true` and `--node-taint fleet.sandbox/dedicated=true:NoSchedule`. Add tolerations to the DaemonSets that must run there. | H2 |
+| SBX-H4 | Install Kata on the node (kata-deploy, or the k3s containerd template in config version 3). Add `kata-clh` (and `kata-qemu` if needed) with the node selector, tolerations and a first `overhead`. Run a canary pod. | H3 |
+| SBX-H5 | List the StorageClasses. Add a CSI class with raw block, LUKS, ReadWriteOncePod and expansion. Add the RWX file class that SBX-S1b chooses, if S1a passed. | H4 |
 | SBX-H6 | Install KEDA. Confirm NetworkPolicy enforcement. Set WebSocket timeouts at the ingress. | H4 |
 | SBX-H7 | Sandbox namespace: RBAC, ResourceQuota, LimitRange, registry pull secret, pull-through registry mirror. | H4 |
+| SBX-H8 | Optional. Enable SVM in the firmware of the large AMD worker, `modprobe kvm_amd`, read `dmesg` if it fails, confirm `/dev/kvm`, then repeat H3 and H4 on it. | none |
+| SBX-H9 | Optional. Label, taint and install Kata on the two small Intel workers. | H4 |
+| SBX-H10 | Retire the dev agent box VMs. Reduce the count in `tofu/boxes` in steps once the sandbox path runs a Job end to end (SBX-9 passed), raise the node size, then remove the module. Check `tofu/boxes-template` and `tofu/enroll` for references first. | SBX-9, Gate R |
 
 ## Fleet implementation
 
 | ID | Slice | Files | Dep |
 |---|---|---|---|
-| SBX-2 | Core types and proto. `BoxName` gains the `sbx-<digits>` class. `CredentialKind::ClaudeLogin` with shape `resident`, in the Claude pool group. `MAX_SANDBOXES_PER_USER` as one shared constant. Additive proto fields and messages: `EnrollSandbox`, `Retire`, the terminal stream, the resident marker in the release reply. | `crates/fleet-core/src/` (box name, credential, pool), `crates/fleet-proto/proto/` | 1, Gate L |
-| SBX-3 | Server schema and selection. Migration: nullable ciphertext with a CHECK tied to shape, `sandboxes` table, `box_kind`, `jobs.claude_source`. Resident branch in selection and in `GetJobCredentials`. Claim routing rule. `FLEET_STORED_CLAUDE_TOKEN` flag and the `PutCredential` refusal. | `crates/fleet-server/src/` (cred, store, jobs, config) | 2 |
+| SBX-2 | Core types and proto. `BoxName` gains the `sbx-<digits>` class. `CredentialKind::ClaudeLogin` with shape `resident`, in the Claude pool group. `MAX_SANDBOXES_PER_USER` and `MAX_REPLICAS_PER_LOGIN` (default 1) as shared constants. Additive proto fields and messages: `EnrollSandbox`, `Retire`, the terminal stream, the resident marker in the release reply. | `crates/fleet-core/src/` (box name, credential, pool), `crates/fleet-proto/proto/` | 1, Gate L |
+| SBX-3 | Server schema and selection. Migration: nullable ciphertext with a CHECK tied to shape, `sandboxes` table, `box_kind`, `jobs.claude_source`. Resident branch in selection and in `GetJobCredentials`. Claim routing rule. `FLEET_STORED_CLAUDE_TOKEN` flag and the `PutCredential` refusal, marked temporary in its doc comment. | `crates/fleet-server/src/` (cred, store, jobs, config) | 2 |
 | SBX-4 | `EnrollSandbox` (TokenReview of the projected token, 24 hour box token bound to User and name, older token revoked) and `Retire`. Amend the ADR-0069 caps. Sandbox tokens sit outside the 20-token cap. | `crates/fleet-server/src/auth/`, `service/` | 3 |
 | SBX-5 | fleetd sandbox mode: config, enrollment loop, resident runner credential (link the login file into the per-job config dir, lock around refresh), `pod` launcher, no self-update, drain and `Retire`. | `crates/fleetd/src/` (config, runner, agent, app) | 2, 4 |
 | SBX-6a | Terminal relay in the server: the stream RPC, a session table with a 60 second pairing expiry, caps (frame, rate, one session, 15 minute idle, 2 hour hard), no byte logging, a fake sandbox peer for tests. Hostile-input table first. | `crates/fleet-server/src/service/`, `web/` | 2 |
 | SBX-6b | fleetd PTY service, login mode only, and the login completion check by exit result. | `crates/fleetd/src/` (new `pty.rs`) | 2, 5 |
-| SBX-6c | Web terminal and the `/sandbox` page. A `designer` spec comes first, an audit after. CSP, CSRF token, Origin check on the WebSocket. Boxes page filters out sandboxes (ADR-0071). Copy avoids the product name "Claude Code". | `crates/fleet-server/src/web/` | 6a |
+| SBX-6c | Web terminal and the `/sandbox` page. A `designer` spec comes first, an audit after. CSP, CSRF token, Origin check on the WebSocket. Boxes page filters out sandboxes (ADR-0071). Copy avoids the product name "Claude Code" and any use of Anthropic's name or logo that needs permission (Consumer Terms, section 13). | `crates/fleet-server/src/web/` | 6a |
 | SBX-7 | Login flow state machine. The `claude_login` row on completion. Relogin on `auth_failed` and on the scheduled login-end check. Pool page rows and copy about the shared quota. | `crates/fleet-server/src/cred/`, `web/` | 3, 6a, 6b |
-| SBX-8 | Controller crate `fleet-sandbox`: kube-rs reconcile of the StatefulSet, the two PVCs and the ScaledObject per login. KEDA external scaler over gRPC with `IsActive` from the server's `desired(login)`. Per-User cap enforced at login creation. | new `crates/fleet-sandbox/` | 3, 4 |
-| SBX-9 | Sandbox image and manifests. Probe script for each directive on the real node: RuntimeClass, block attach (raw PVC to a Cloud Hypervisor guest), `docker info` and a NAT test in the guest, `selectPolicy: Disabled` against the 1 to 0 step. Cold-start measurement per stage, `overhead` sizing, and the target set from the numbers. | `deploy/sandbox/`, a Dockerfile | 5, 8, H5, H6, H7 |
+| SBX-8 | Controller crate `fleet-sandbox`: kube-rs reconcile of the StatefulSet, the PVCs and the ScaledObject per login, with `maxReplicaCount` from `MAX_REPLICAS_PER_LOGIN`. KEDA external scaler over gRPC: `IsActive` and the replica-count metric from the server's `desired(login)`. Per-User cap enforced at login creation and counted in pods. | new `crates/fleet-sandbox/` | 3, 4 |
+| SBX-9 | Sandbox image and manifests. Probe script for each directive on the real node: RuntimeClass, block attach (raw PVC to a Cloud Hypervisor guest), `docker info` and a NAT test in the guest, `selectPolicy: Disabled` against the 1 to 0 step. Cold-start measurement per stage, with the nested-guest overhead called out. `overhead` sizing, and the target set from the numbers. | `deploy/sandbox/`, a Dockerfile | 5, 8, H5, H6, H7 |
 | SBX-10 | Extra usage signals: hook scrape of terminal usage, and the in-guest probe reporting numbers only. | `crates/fleetd/src/limit/` | 5, 7 |
-| SBX-11 | `fleet-server admin purge-claude-tokens` with owner notices. Docs-drift sweep: grep `docs/`, `docs/plan.md`, READMEs and crate docs for `claude_subscription_token` and the old wording. ADR status lines and README rows. | `crates/fleet-server/src/main.rs`, `docs/` | 3 |
+| SBX-11 | Deprecation of the stored path. Notice in the web page and in the `PutCredential` reply. `fleet-server admin purge-claude-tokens` with owner notices. Docs-drift sweep: grep `docs/`, `docs/plan.md`, READMEs and crate docs for `claude_subscription_token` and the old wording. ADR status lines and README rows. | `crates/fleet-server/src/main.rs`, `docs/` | 3 |
+| SBX-12 | Login lease in the server (only if S1a and S1b pass). Migration `login_lease` (login id, holder box name, fencing counter, expiry). RPC `LoginLease` for acquire, renew and release, under `FOR UPDATE` on the `claude_login` credential row. Lowest-ordinal preference. TTL and renewal interval are injected parameters. | `crates/fleet-server/src/` (store, service), `crates/fleet-proto/proto/` | S1b pass, 3, 4 |
+| SBX-13 | fleetd refresher and reader roles (only if S1a and S1b pass). Lease loop, self-fencing at half the TTL, derived-copy writer on guest tmpfs polled every 5 seconds, stale-token state machine, `auth_failed` reported by the holder only, error classifier built from the SBX-0 strings, the idle refresher rule from P5, lease release in `preStop`. | `crates/fleetd/src/` (new `login_share.rs`, runner) | 5, 12 |
+| SBX-14 | Final removal of the stored path. Delete `CredentialKind::ClaudeSubscriptionToken`, the `FLEET_STORED_CLAUDE_TOKEN` flag, the purge command and the notice code. Add a migration that drops the stored rows. Rewrite every ADR status line, `docs/adr/README.md` row and doc that names the kind. Runs one release after the flag defaults off, with the maintainer's approval. | `crates/`, `docs/` | 11, SBX-9 pass, Gate L answer |
 
 ## Test notes per task
 
 - SBX-3, SBX-4: `#[sqlx::test]` with Postgres 17. Selection tests keep the authority row lock. A test per branch of the claim routing rule.
 - SBX-6a: a hostile-input table (oversize frame, partial frame, wrong session id, expired pairing, second session, idle and hard limits). A test that no byte is written to a log or table.
-- SBX-5, SBX-8: real time with a 5 second wait and a 500 ms not-yet check, per the repo's timing rule. No paused time around sqlx or sockets.
-- SBX-9 is the only task that needs the homelab. Its probes run through `mise` tasks, and no secret value is read.
+- SBX-5, SBX-8, SBX-12, SBX-13: real time with a 5 second wait and a 500 ms not-yet check, per the repo's timing rule. No paused time around sqlx or sockets. The lease TTL is an injected parameter and tests use a shrunk value.
+- SBX-12: two acquirers race for one lease, an expired lease is taken, a renew with a stale fencing counter is refused and the lease row is unchanged, a release hands over without waiting for the TTL.
+- SBX-13: the derived copy round-trips through the real `claude`, because the credentials file is another tool's format. A negative test per reader rule: a reader never writes the shared file, a reader never marks a login failed alone, a holder that cannot renew stops its `claude` processes.
+- SBX-14: grep the whole tree for the old kind name and fix every hit.
+- SBX-9 and both spikes are the only tasks that need the homelab. Their probes run through `mise` tasks, and no secret value is read.
