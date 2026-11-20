@@ -45,6 +45,20 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// The process exit status: [`crate::enrol::TERMINAL_EXIT_STATUS`] when a restart cannot
+    /// help, 1 otherwise.
+    pub fn exit_status(&self) -> u8 {
+        match self {
+            Self::Enrol(
+                crate::enrol::EnrolFailure::TokenExpired
+                | crate::enrol::EnrolFailure::Rpc(tonic::Code::Unauthenticated),
+            ) => crate::enrol::TERMINAL_EXIT_STATUS,
+            _ => 1,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

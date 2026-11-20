@@ -74,7 +74,7 @@ sudo bash reset-slot.sh scratch <n>
 sudo bash reset-slot.sh home <n>
 ```
 
-`kind` is `home` or `scratch`, `n` is a slot number from 0 to 9 (the script's `SLOTS`, kept equal to `loop-pvs.sh`). The script prints the PV, image and unit, then refuses if `kubectl` reports the PV `Bound`. It stops the slot unit (unmounts a home and detaches the loop device), truncates the image to zero and back to full size, and starts the unit again, which reattaches and formats a home. A home is checked with `blkid -p`. Only then does it clear `claimRef`. Scratch needs no format: `docker-data.sh` formats the blank device in the guest. Run it on the sandbox node with `kubectl` access.
+`kind` is `home` or `scratch`, `n` is a slot number from 0 to 9 (the script's `SLOTS`, kept equal to `loop-pvs.sh`). The script prints the PV, image and unit, then refuses unless `kubectl` reports the PV `Released` or `Failed` with a `claimRef` set, so an `Available` PV that could bind mid-wipe is refused. It checks again after stopping the unit and before truncating. It stops the slot unit (unmounts a home and detaches the loop device), truncates the image to zero and back to full size, and starts the unit again, which reattaches and formats a home. A home is checked with `blkid -p`. Only then does it clear `claimRef`. Scratch needs no format: `docker-data.sh` formats the blank device in the guest. Run it on the sandbox node with `kubectl` access.
 
 An external provisioner such as the sig-storage local static provisioner would automate this and is a separate decision. Until then, 10 boxes in a row exhaust the scratch PVs unless slots are reset.
 
@@ -142,5 +142,5 @@ The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress on
 - The generic ephemeral volume claim binds a pre-created `Block` local PV under `WaitForFirstConsumer`, and the Kata guest then sees `/dev/docker-data`.
 - Every CEL expression in `admission-policy.yaml`: no CEL evaluator ran here, only a YAML parse. The home claim name is not bound to the pod's `fleet.dev/owner` label: the label is a SHA-256 digest of the owner id and CEL has no hash function, so the pod and claim names cannot be tied in the policy.
 - Slot reuse, above.
-- `loop-pvs.sh` and `reset-slot.sh` were syntax-checked with `bash -n`, and the slot argument validation of `reset-slot.sh` was run against a table of hostile values. Neither has run on a node.
+- `loop-pvs.sh` and `reset-slot.sh` were syntax-checked with `bash -n`, and the slot argument validation of `reset-slot.sh` was run against a table of hostile values. The phase checks of `reset-slot.sh` were run against stub `kubectl` and `systemctl` for `Bound`, `Available`, no `claimRef`, and a phase that turned `Bound` during the stop. Neither has run on a node.
 - YAML was checked by rendering with `kubectl kustomize` (syntax and structure only). `kubectl apply --dry-run=client` needs a reachable API server for kind discovery and cannot run here.

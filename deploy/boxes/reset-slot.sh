@@ -36,13 +36,23 @@ echo "resetting $pv: image $img, unit $unit"
 
 [ -f "$img" ] || { echo "image missing" >&2; exit 1; }
 
-phase=$(kubectl get pv "$pv" -o jsonpath='{.status.phase}')
-if [ "$phase" = "Bound" ]; then
-  echo "$pv is Bound, refusing" >&2
-  exit 1
-fi
+require_released() {
+  local phase claim
+  phase=$(kubectl get pv "$pv" -o jsonpath='{.status.phase}')
+  claim=$(kubectl get pv "$pv" -o jsonpath='{.spec.claimRef.name}')
+  case "$phase" in
+    Released | Failed) ;;
+    *) echo "$pv is $phase, refusing: only Released or Failed" >&2; exit 1 ;;
+  esac
+  if [ -z "$claim" ]; then
+    echo "$pv has no claimRef, refusing" >&2
+    exit 1
+  fi
+}
 
+require_released
 systemctl stop "$unit"
+require_released
 truncate -s 0 "$img"
 truncate -s "$size" "$img"
 systemctl start "$unit"
