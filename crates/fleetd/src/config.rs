@@ -5,6 +5,7 @@ use fleet_core::model_allowlist::ModelAllowlist;
 use serde::Deserialize;
 
 use crate::Error;
+use crate::enrol_config::{ManagedConfig, resolve_managed};
 use crate::fetch_policy::{FetchCaps, FetchPolicy, HostPattern};
 use crate::jobenv::TelemetryRefused;
 use crate::runner::{
@@ -113,6 +114,9 @@ struct FileConfig {
     update_trust_root: Option<PathBuf>,
     update_hosts: Option<serde::de::IgnoredAny>,
     mise: Option<MisePinsConfig>,
+    managed: Option<bool>,
+    enrol_url: Option<String>,
+    enrol_token_file: Option<PathBuf>,
 }
 
 /// How agents are started.
@@ -282,6 +286,10 @@ pub struct Config {
     /// 0700 and files 0400 owned by that uid, which needs `CAP_CHOWN` and `CAP_DAC_OVERRIDE`
     /// in fleetd. Root and `u32::MAX` are refused.
     pub job_uid: Option<u32>,
+    /// Managed-box enrolment, `None` unless `managed = true` or `FLEETD_MANAGED=1`. The box
+    /// name then comes from `EnrolBox` and a configured `box_name` is refused. See
+    /// [`ManagedConfig`] for the URL and the projected token file.
+    pub managed: Option<ManagedConfig>,
 }
 
 impl Config {
@@ -412,6 +420,14 @@ impl Config {
         )?;
         let (agent_launcher, systemctl_path) =
             resolve_launcher(&env, file.agent_launcher, file.systemctl_path)?;
+        let box_name = env("FLEET_BOX_NAME")
+            .or(file.box_name)
+            .filter(|n| !n.is_empty());
+        let managed = resolve_managed(
+            &env,
+            (file.managed, file.enrol_url, file.enrol_token_file),
+            box_name.as_deref(),
+        )?;
         Ok(Self {
             http_port,
             socket_path,
@@ -420,9 +436,7 @@ impl Config {
             queue_max_age,
             hook_events: file.hook_events.unwrap_or_else(default_hook_events),
             secrets_file,
-            box_name: env("FLEET_BOX_NAME")
-                .or(file.box_name)
-                .filter(|n| !n.is_empty()),
+            box_name,
             dedupe_window: Duration::from_secs(
                 file.dedupe_window_secs.unwrap_or(DEFAULT_DEDUPE_SECS),
             ),
@@ -460,6 +474,7 @@ impl Config {
             update_trust_source,
             warnings,
             mise: file.mise,
+            managed,
         })
     }
 }

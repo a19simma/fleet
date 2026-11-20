@@ -34,6 +34,10 @@ pub enum Error {
     /// The server answered a call with a gRPC error. Display shows the code only, never the
     /// server's message, and the status is not exposed as the error source.
     Rpc(Box<tonic::Status>),
+    /// The first enrolment of a managed box failed until its boot deadline.
+    Enrol(crate::enrol::EnrolFailure),
+    /// Managed mode cannot start. The text is fixed and holds no operator value.
+    Managed(&'static str),
     /// The server acknowledged no event that was sent, so the queue cannot advance.
     AckIgnored {
         /// The `acked_through_seq` the server returned.
@@ -53,6 +57,8 @@ impl fmt::Display for Error {
             Self::Json(err) => write!(f, "json error: {err}"),
             Self::ReadOnly => write!(f, "queue was opened read-only"),
             Self::Rpc(status) => write!(f, "server call failed with code {:?}", status.code()),
+            Self::Enrol(failure) => write!(f, "managed box could not enrol: {failure}"),
+            Self::Managed(reason) => write!(f, "managed mode: {reason}"),
             Self::AckIgnored { acked_through } => {
                 write!(
                     f,
@@ -71,9 +77,12 @@ impl std::error::Error for Error {
             Self::Db(err) => Some(err),
             Self::Migrate(err) => Some(err),
             Self::Json(err) => Some(err),
-            Self::InvalidValue { .. } | Self::ReadOnly | Self::Rpc(_) | Self::AckIgnored { .. } => {
-                None
-            }
+            Self::InvalidValue { .. }
+            | Self::ReadOnly
+            | Self::Rpc(_)
+            | Self::Managed(_)
+            | Self::Enrol(_)
+            | Self::AckIgnored { .. } => None,
         }
     }
 }

@@ -16,7 +16,9 @@ use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::Error;
 use crate::app::{AppState, hook_router, hook_socket_router, socket_router};
+use crate::backoff::SystemRandom;
 use crate::config::Config;
+use crate::enrol::{Enrolment, GrpcEnroller, Timing};
 use crate::env_launcher::{DEFAULT_RUN_ROOT, SystemdSetupLauncher};
 use crate::events::Limits;
 use crate::heartbeat::Heartbeat;
@@ -24,6 +26,7 @@ use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
 use crate::jobs::{self, JobPoller};
 use crate::managed_settings;
+use crate::poller::SERVER_URL_ENV;
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
@@ -354,7 +357,18 @@ pub async fn run_with_env(
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let identity = read_identity(config.box_name.as_deref());
+    tokio::pin!(shutdown);
+    let managed =
+        match enrol_at_boot(&config, check_managed_env(&config, env), shutdown.as_mut()).await? {
+            Booted::Stopped => return Ok(()),
+            Booted::Managed(enrolment) => Some(*enrolment),
+            Booted::Static => None,
+        };
+    let identity = match &managed {
+        Some(enrolment) => read_identity(Some(enrolment.box_name())),
+        None => read_identity(config.box_name.as_deref()),
+    };
+    let token = managed.as_ref().map(Enrolment::token);
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
     for warning in &config.warnings {
         tracing::warn!("{warning}");
@@ -369,7 +383,10 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let heartbeat = match Heartbeat::from_env(env) {
+    let heartbeat = match token.as_ref().map_or_else(
+        || Heartbeat::from_env(env),
+        |token| Heartbeat::from_env_shared(env, token),
+    ) {
         Ok(target) => target.map(|target| match update.health.clone() {
             Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
             None => target,
@@ -395,6 +412,7 @@ pub async fn run_with_env(
     let jobs = match jobs::build(
         &config,
         env,
+        token.as_ref(),
         &identity.box_name,
         redactor.clone(),
         hub.clone(),
@@ -406,6 +424,9 @@ pub async fn run_with_env(
             None
         }
     };
+    let (renew_stop, renew_signal) = watch::channel(false);
+    let mut renewal =
+        managed.map(|enrolment| tokio::spawn(enrolment.renew(wait_for(renew_signal))));
     let outcome = run_with_hub(
         config,
         store,
@@ -420,10 +441,60 @@ pub async fn run_with_env(
         shutdown,
     )
     .await;
+    let _ = renew_stop.send(true);
+    if let Some(task) = renewal.as_mut()
+        && tokio::time::timeout(SHUTDOWN_GRACE, &mut *task)
+            .await
+            .is_err()
+    {
+        task.abort();
+    }
     if let Some(task) = updater_task {
         task.abort();
     }
     outcome
+}
+
+enum Booted {
+    Static,
+    Managed(Box<Enrolment<GrpcEnroller>>),
+    Stopped,
+}
+
+fn check_managed_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
+    if config.managed.is_none() {
+        return Ok(());
+    }
+    if env(crate::poller::TOKEN_ENV).is_some_and(|token| !token.is_empty()) {
+        return Err(Error::Managed(
+            "FLEET_TOKEN is set; a managed box enrols for its token",
+        ));
+    }
+    if env(SERVER_URL_ENV).is_none_or(|url| url.is_empty()) {
+        return Err(Error::Managed("FLEET_SERVER_URL is not set"));
+    }
+    Ok(())
+}
+
+async fn enrol_at_boot(
+    config: &Config,
+    checked: Result<(), Error>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Booted, Error> {
+    checked?;
+    let Some(managed) = &config.managed else {
+        return Ok(Booted::Static);
+    };
+    let booted = Enrolment::boot(
+        GrpcEnroller::new(&managed.enrol_url)?,
+        managed.token_file.clone(),
+        SystemRandom::new(),
+        Timing::default(),
+    );
+    tokio::select! {
+        enrolled = booted => enrolled.map(|enrolment| Booted::Managed(Box::new(enrolment))).map_err(Error::Enrol),
+        () = shutdown => Ok(Booted::Stopped),
+    }
 }
 
 type Bound = (TcpListener, SocketAddr, UnixListener, Option<UnixListener>);

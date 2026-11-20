@@ -793,7 +793,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// Whether the credential channel may use `url`: `https`, or `http` to a loopback host, or
 /// `http` with `opt_in`. The host is the URI authority host, so userinfo, a path or a
 /// lookalike label never counts as loopback. Anything that does not parse is refused.
-fn credential_channel_allowed(url: &str, opt_in: bool) -> bool {
+pub(crate) fn credential_channel_allowed(url: &str, opt_in: bool) -> bool {
     let Ok(uri) = url.parse::<Uri>() else {
         return false;
     };
@@ -1095,12 +1095,17 @@ pub(crate) fn setup_wiring(
 
 /// Builds the poller when `FLEET_SERVER_URL` is set and non-empty, else `None`.
 ///
+/// Every gRPC client reads `token` at call time when it is given, so a renewal reaches the
+/// reporter, the credential and environment clients, the timing transport and the claim loop.
+/// Without it the clients share one handle over `FLEET_TOKEN`.
+///
 /// # Errors
 ///
-/// Fails when the URL or `FLEET_TOKEN` is unusable. The error never holds either value.
+/// Fails when the URL or the token is unusable. The error never holds either value.
 pub(crate) fn build(
     config: &Config,
     env: &dyn Fn(&str) -> Option<String>,
+    token: Option<&Token>,
     box_name: &str,
     redactor: Redactor,
     hub: Arc<HookHub>,
@@ -1120,21 +1125,23 @@ pub(crate) fn build(
             value: String::from("<redacted>"),
         });
     }
-    let raw_token =
-        env(TOKEN_ENV)
+    let token = match token {
+        Some(shared) => shared.clone(),
+        None => env(TOKEN_ENV)
             .filter(|token| !token.is_empty())
+            .map(Token::new)
             .ok_or(Error::InvalidValue {
                 name: TOKEN_ENV,
                 value: String::from("<redacted>"),
-            })?;
-    let token = Token::new(raw_token.clone());
+            })?,
+    };
     let channel: Channel = channel(&url)?;
     let reporter = GrpcReporter::new(channel.clone(), &token)?;
     let book = Arc::new(
-        CredentialBook::new(CredentialClient::new(channel.clone(), &raw_token)?)
+        CredentialBook::new(CredentialClient::shared(channel.clone(), &token)?)
             .with_revoker(Arc::new(crate::revoke::Revoker::github())),
     );
-    let environment = Arc::new(EnvironmentClient::new(channel.clone(), &raw_token)?);
+    let environment = Arc::new(EnvironmentClient::shared(channel.clone(), &token)?);
     let mut run = agent_binaries(config);
     run.jobs_dir = Some(config.jobs_dir.clone());
     run.job_gid = job_gid(config)?;
@@ -1513,6 +1520,7 @@ mod tests {
         Ok(build(
             &config,
             &env,
+            None,
             "box",
             Redactor::default(),
             HookHub::new(),
@@ -1533,6 +1541,7 @@ mod tests {
         let poller = build(
             &config,
             &env,
+            None,
             "box",
             Redactor::default(),
             HookHub::new(),
@@ -1561,6 +1570,7 @@ mod tests {
         Ok(build(
             &config,
             &env,
+            None,
             "box",
             Redactor::default(),
             HookHub::new(),
@@ -1632,6 +1642,7 @@ mod tests {
         let mut poller = build(
             &config,
             &env,
+            None,
             "box",
             Redactor::default(),
             HookHub::new(),
