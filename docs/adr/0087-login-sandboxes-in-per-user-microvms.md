@@ -1,6 +1,6 @@
 # Login sandboxes in per-user microVMs
 
-Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
+Status: Proposed 2026-11-20, revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Nothing is built. Amended 2026-11-20 after the user's decisions: the login sandbox is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`.
 
 ## Context
 
@@ -16,17 +16,22 @@ The legal texts were read in full on 2026-11-20 (requirements.md, "What the lega
 
 None of the three texts mentions a hosted, unmodified Claude Code binary that the user signs in to. That carve-out is in the Claude Code docs only. The legal text neither permits nor bars the design. This ADR therefore treats login sandboxes as dependent on written approval from Anthropic. It records the design, and building past SBX-1 waits for the answer (Gate L). The API key path is the commercial path the legal text clearly allows.
 
-Sessions must also run Docker, like a CI runner, and must scale to zero with KEDA.
+Sessions must also run Docker, like a CI runner, and must scale to zero. The fleet-server reconciler of ADR-0088 does the scaling.
 
 ## Decision
 
 ### Sandbox
 
-- A **login sandbox** is one Kubernetes pod per Claude login, with a Kata `RuntimeClass`. The pod is a microVM with its own guest kernel. `dockerd` runs inside the guest. Once the shared-login spike passes, one login may run on up to `MAX_REPLICAS_PER_LOGIN` pods. Until then the cap is 1.
-- Guest contents: systemd as PID 1, `fleetd` in a new sandbox mode, a pinned unmodified `claude`, `git`, `mise`, `dockerd` and the egress proxy of ADR-0038. The image holds no token.
+Amended 2026-11-20. The unit is one Managed Box per User (ADR-0088), not one pod per Claude login.
+
+- A **login sandbox** is one Claude login inside the User's Managed Box. It has no pod. Each login has its own `CLAUDE_CONFIG_DIR`, `~/.claude-logins/<name>/`, on the User's persistent home (ADR-0091). A User may add several logins. The User runs the login in the Box shell (ADR-0090) and the credentials never pass through the server.
+- Several concurrent Jobs may use one login. They run in the same box and share the same directory. Phase 1 builds only the home layout that allows this. Login mode itself is a later phase.
+- The Managed Box is a Kata microVM with its own guest kernel. `dockerd` runs inside the guest. The box is 2 vCPU and 4 GB for every User. Resource tiers are future work and a seam only.
+- Guest contents: systemd as PID 1, `fleetd` in managed mode, a pinned unmodified `claude`, `git`, `mise`, `dockerd` and the egress proxy of ADR-0038. The image holds no token.
 - The guest is the isolation boundary between Users. Inside the guest, ADR-0031 uid separation still applies: `fleetd`, `agent` and `user` are separate uids. Root in the guest owns the guest kernel only.
 - `dockerd` runs as root in the guest. Privilege inside the guest does not reach the host. A guest escape needs a hypervisor bug, so the VMM is the trust boundary and Kata must be kept patched. Kata 4.3.0 fixed guest-to-host escapes in the Dragonball VMM, which this ADR does not use.
-- NetworkPolicy allows the server's internal listener, the model API through the proxy, and the hosts a Job declares. The Kata networking model has no host network mode, and none is granted.
+- Egress follows ADR-0092. The Kata networking model has no host network mode, and none is granted.
+- The cap on logins per User is open. It waits on the legal route (Gate L).
 
 ### Runtime choice
 
@@ -82,8 +87,8 @@ The `RuntimeClass` is `kata-qemu`. It carries `scheduling.nodeSelector` for the 
 
 ### Storage
 
-- **Login volume.** In the one-pod design, one ReadWriteOncePod block PVC per login, ext4, encrypted below the guest by a LUKS-capable CSI StorageClass. It holds `CLAUDE_CONFIG_DIR`. On Linux the Claude credentials file is `.credentials.json` with mode 0600 under that directory (official docs). It survives scale to zero, so a User logs in once. An ephemeral volume would force a new login at every cold start. Shared mode replaces it with a file volume that several pods mount (see Shared login).
-- **Docker data volume.** One block PVC per pod for `/var/lib/docker`, with a size cap and a scheduled prune. It persists, so image layers survive scale to zero. A shared cache between sandboxes is rejected: two `dockerd` processes cannot share one graph directory. Fallback: a memory emptyDir (50 of 50 builds in the spike), lost with the sandbox, counted against guest memory.
+- **Login volume.** Superseded by ADR-0091: logins live under `~/.claude-logins/<name>/` on the User's persistent home volume, one volume per User, on the loop-device PV of the root disk with no LUKS-capable CSI class. The paragraph below describes the earlier design. The volume holds `CLAUDE_CONFIG_DIR`. On Linux the Claude credentials file is `.credentials.json` with mode 0600 under that directory (official docs). It survives scale to zero, so a User logs in once. An ephemeral volume would force a new login at every cold start. Shared mode replaces it with a file volume that several pods mount (see Shared login).
+- **Docker data volume.** Superseded by ADR-0091: Docker data is ephemeral scratch and the image cache is lost with the box. The earlier design was one block PVC per pod for `/var/lib/docker`, with a size cap and a scheduled prune, persisting across scale to zero. A shared cache between sandboxes is rejected: two `dockerd` processes cannot share one graph directory. Fallback: a memory emptyDir (50 of 50 builds in the spike), lost with the sandbox, counted against guest memory.
 - The operator holds the volume key. The volume protects against other tenants and stolen backups. It does not protect against the operator. A User-held key would block unattended Jobs and is deferred (open decision 2 in the report).
 - Kata's block-backed `emptyDir` ignores size limits and `subPath` is unsupported. The design uses neither.
 - A raw block PV attached to a kata-qemu guest as a virtio-scsi disk in the spike. The PV was static, on a loop device, with `volumeMode: Block` and `WaitForFirstConsumer`. ext4 on it ran 50 builds and kept images across a pod replacement. Dynamic provisioning through a LUKS-capable CSI driver is unverified (SBX-H5, SBX-K2).
@@ -92,53 +97,24 @@ The `RuntimeClass` is `kata-qemu`. It carries `scheduling.nodeSelector` for the 
 
 ### Shared login
 
-Status: unverified until spike SBX-S1 passes. The fallback is the one-pod design in the rest of this ADR with `MAX_REPLICAS_PER_LOGIN = 1`.
+Amended 2026-11-20. Superseded by the one-box-per-User decision. All Jobs of a User, and all logins of a User, run in one Managed Box, so no second pod ever refreshes the same login. The `login_lease` table, the `LoginLease` RPC, the refresher and reader roles, the derived reader copy, the RWX file volume and `MAX_REPLICAS_PER_LOGIN` are dropped, and so are tasks SBX-12, SBX-13, SBX-S1a and SBX-S1b.
 
-Goal: several pods serve one login, so one User's Jobs run in parallel on one subscription.
+What remains:
 
-Claims the design rests on. All are from a maintainer comment and issue reports, and none is verified on the pinned `claude` version:
-
-- Refresh tokens are single use and rotate. A second process that refreshes the same login holds a dead token afterwards.
-- Claude Code takes a cross-process lock around refresh (maintainer, v2.1.136, worded for MCP), and races are still reported.
-- There is no read-only credentials mode.
-
-Design:
-
-- **One refresher.** A lease row in Postgres, `login_lease` (login id, holder box name, fencing counter, expiry), names the refresher. A sandbox acquires and renews it through a new RPC on its box token: TTL 60 seconds, renewed every 20 seconds. The acquire runs under `FOR UPDATE` on the `claude_login` credential row. The lease lives in the server because `flock` does not span guests: Kata shares host mounts through virtio-fs, where a lock is local to one guest.
-- **Readers get a derived copy.** Every pod mounts the login file volume. The refresher runs `claude` against the shared directory. A reader's fleetd reads the file inside the guest, drops the refresh token, and writes the result to guest tmpfs. The reader's `claude` uses that copy as `CLAUDE_CONFIG_DIR`, so it cannot refresh. The bytes never leave the guest and never reach the server. Whether `claude` runs on a file without a refresh token is a spike question.
-- **Preferred holder.** Only the lowest ordinal takes a free lease at once. Other pods wait one TTL before they take an expired lease. StatefulSet scale-down removes the highest ordinal, so the holder is the last to go. On SIGTERM the holder releases the lease in its `preStop` hook, and the next pod takes over without waiting for the TTL.
-- **Self-fencing.** A holder that cannot renew within half the TTL stops every `claude` process that could refresh. This narrows the window in which a partitioned holder and a new holder both refresh.
-- **Idle refresher.** Refresh happens when `claude` makes a request near expiry. A holder with no Job of its own still has to keep the shared login live for the readers. Whether `claude auth status` refreshes, or a minimal request is needed, is a spike question. A minimal request costs quota.
-
-Stale token detection and recovery:
-
-1. A reader treats its copy as stale when the file's expiry has passed or is within a margin, or when `claude` reports an authentication error. It then re-reads the shared file and retries the Job step once.
-2. If the copy is still stale and the holder's lease expired, the reader takes the lease and becomes the refresher.
-3. A reader never marks a login failed alone. The holder runs `claude auth status`. Exit 1, or a `loginExpiresAt` in the past, marks the resident credential `auth_failed` and starts a relogin. A transient network error leaves the login as it is. The CLI's own error strings for expired and revoked logins are recorded by SBX-S1 and used as the classifier. None is invented here.
-4. A race that kills the refresh token (a refresh by a process that did not hold the lease) shows up as step 3 on every pod. Recovery is a relogin through the terminal. No automatic path repairs a dead refresh token.
-
-Volume choice:
-
-| Option | Verdict | Reason |
-|---|---|---|
-| ReadWriteOncePod block per login | Fallback, one pod | One pod mounts it. No sharing. |
-| Raw block, ReadWriteMany, across guests | Rejected | The Kata design doc calls it unsafe: two guests write one block device with no cluster filesystem. |
-| RWX file volume mounted into the guest (Longhorn RWX over its NFS share manager, an NFS CSI driver, or Rook CephFS) | Candidate, chosen by SBX-S1b | Several pods mount it. Longhorn and the NFS CSI driver are the cheapest on one node. Encryption comes from LUKS under the NFS server's volume on Longhorn. |
-
-The design does not rely on `flock` between guests, because the lease is in the server. Inferred, not part of the design: the login file is small and rarely written, so an NFS file volume carries no performance risk. The Docker data volume stays one block PVC per pod from the StatefulSet claim template, and is never shared.
-
-Spike pass and fail criteria are in the plan (SBX-S1a and SBX-S1b). Any failure keeps `MAX_REPLICAS_PER_LOGIN = 1`, drops SBX-12 and SBX-13, and leaves the rest of this ADR unchanged.
+- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Phase 5 verifies it on the pinned version before login mode allows concurrent Jobs per login.
+- Stale token detection stays: the box runs `claude auth status` on the login, exit 1 or a `loginExpiresAt` in the past marks the resident credential `auth_failed` and starts a relogin in the Box shell. A transient network error leaves the login as it is. The CLI's own error strings are recorded by the Phase 5 spike and used as the classifier.
+- A dead refresh token has no automatic repair. Recovery is a relogin in the shell.
 
 ### Guided flow
 
-- The User opens the sandbox page and starts a login. The server wakes the sandbox (KEDA below) and shows "starting".
-- Path: browser xterm.js to a WebSocket on the server (session cookie, CSRF token, Origin check), to a relay in the server, to a bidirectional gRPC stream the sandbox fleetd opened outbound, to a PTY. The server never connects to a sandbox. The ADR-0016 pull-only rule holds.
+- The User opens the sandbox page and starts a login. The server wakes the User's box (the reconciler of ADR-0088) and shows "starting".
+- Path: browser xterm.js to a WebSocket on the server (session cookie, CSRF token, Origin check), to a relay in the server, to a bidirectional gRPC stream the box fleetd opened outbound, to a PTY. The relay is the Box shell of ADR-0090. The server never connects to a sandbox. The ADR-0016 pull-only rule holds.
 - Claude Code's headless login prints a URL. The User opens it in their own browser, signs in, and pastes the code the browser shows. `claude auth login` reads the code from standard input (official docs). There is no device-code flow.
 - The relay sees the login URL and the pasted code. The token exchange runs inside the guest and the token is written only to the login volume. The code is single use and bound to a PKCE verifier held in the guest (inferred from standard OAuth, not verified for Claude). Fleet never runs `claude setup-token`, which prints a token.
 - Relay rules: no logging or storage of bytes, one session per sandbox, frame and rate caps, a 15 minute idle limit, a 2 hour hard limit, every read bounded by `take(cap + 1)`, a fixed error string with no client value echoed.
 - Login completion: fleetd runs a status check and reports only the exit result. The server then creates a resident credential. In the one-pod design fleetd never reads the credentials file. In shared mode fleetd reads it inside the guest to derive the reader copy, and the bytes stay in the guest.
 - Login expiry: Claude Code warns that a stored login ends and that unattended sessions stop without another credential. fleetd runs `claude auth status` on a schedule and reports the end time. The sandbox page asks the User to log in again before it ends.
-- v1 offers the login terminal only. A general shell is deferred (open decision 3).
+- The shell is a general owner-only Box shell (ADR-0090), enabled after the egress rules of ADR-0092 exist. The login terminal is that shell.
 
 ### Resident credential
 
@@ -148,23 +124,20 @@ Spike pass and fail criteria are in the plan (SBX-S1a and SBX-S1b). Any failure 
 
 ### How Jobs run
 
-- A sandbox registers as an ephemeral Box with name class `sbx-<n>` (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrollSandbox` on the internal listener, the server validates it as ADR-0082 does for callers, and returns a 24 hour box token bound to the User and name. The token lives in memory. No static secret is stored in the cluster.
-- The sandbox claims only Jobs of its owner whose agent is Claude and whose selected credential is its own login. A regular Box skips a Job whose owner runs in login mode. The mode is recorded on the Job at submit.
-- Concurrency is 1 Job per pod. Parallel Jobs come from replicas of one login once the shared-login spike passes, or from more logins within `MAX_POOL_SIZE`. Replicas of one login burn the same quota, so limit state stays per login.
+- A Managed Box registers as a Box with name class `sbx-<n>` (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrolBox` on port 7073, the server validates the token locally as ADR-0082 does (JWKS, not TokenReview), matches the pod UID it recorded at create, and returns a 24 hour box token bound to the box's owner. The token lives in memory. No static secret is stored in the cluster. See ADR-0089.
+- The box claims only Jobs of its owner. A Job in login mode uses one of the owner's logins by directory. A regular Box skips a Job whose owner runs in login mode. The mode is recorded on the Job at submit.
+- Several Jobs run concurrently in the one box, within its 2 vCPU and 4 GB. Concurrent Jobs on one login burn the same quota, so limit state stays per login.
 - On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011). Whether SIGTERM reaches fleetd under systemd as PID 1 is untested (SBX-K1).
 - Inside the guest fleetd runs under systemd. Whether the existing systemd launcher of ADR-0031 works unchanged there, or a `pod` launcher replaces it, is unverified (SBX-K4). The self-update of ADR-0047 is off in sandbox mode, because the image is immutable and pins fleetd.
 - An agent running a Job shares the guest with the User's login volume. A compromised Job can read the login file, as a compromised Box can read the stored token today. ADR-0037 records this and the blast radius is now a full login, so the Job's uid has group read only on the login directory.
 
-### KEDA scaling
+### Scaling
 
-- One ScaledObject per login, `minReplicaCount: 0`, `maxReplicaCount: MAX_REPLICAS_PER_LOGIN`, `scaleTargetRef` a StatefulSet. The cap is a constant shared by server and controller, default 1, and the effective cap is the smaller of it and the per-User sandbox cap. A controller crate (`fleet-sandbox`) creates and deletes them and serves a KEDA external scaler.
-- Trigger: `external`. The scaler asks the server how many replicas the login wants and returns that number as the metric value. It wants at least 1 while any of these holds: a queued Job for the owner picks this login first under ADR-0086 ordering and the login is usable, a Job runs on the sandbox, a terminal session is open, or 10 minutes have passed since the last activity. Above 1, it wants one replica per queued Job that picks this login, up to the cap. The Postgres scaler cannot express the pool order or limit state.
-- Keep-alive: only the trigger holds 1 against 0. With N replicas, the HPA owns 1 to N and removes the highest ordinal first, which is never the lease holder (Shared login). KEDA documents that it owns 0 to 1 and the HPA owns 1 to N, and `pod-deletion-cost` only biases which pod the HPA removes. A `preStop` hook and `terminationGracePeriodSeconds` delay the kill of a pod that is draining. Whether an HPA `scaleDown.selectPolicy: Disabled` leaves the 1 to 0 step intact is unverified. Task SBX-9 tests it on a dev cluster.
-- ScaledJob is rejected: login state, the terminal and the warm Docker volume need a long-lived pod, and each session would pay a full cold start.
-- The KEDA HTTP add-on is rejected: it is beta and pre-1.0 (v0.16.0), and whether an open WebSocket keeps a workload awake is contested.
-- Per-User cap: `MAX_SANDBOXES_PER_USER` (one constant shared by server and CLI, default 2), enforced when a login is created. It counts pods, so replicas of one login count against it. A namespace ResourceQuota bounds the cluster.
-- Cold start from zero is the sum of: the KEDA polling interval (set to 5 seconds), node capacity, pod scheduling, volume attach for two block volumes, Kata VM boot, guest `systemd` and `fleetd` start, enrollment and the first claim. The spike saw sandbox start fail on `timed out connecting to vsock` and succeed on kubelet retries 5 to 9 minutes later, so the cold start has a long tail that the sum omits. The start bound is 900 s, and the scaler treats a pod pending past it as failed and surfaces the error. No source gives a combined figure. Inferred, not part of the design: the total is in the tens of seconds, dominated by volume attach and node capacity. Task SBX-9 measures it and sets the target. The sandbox page shows progress while it starts. A queued Job tolerates the delay. A login terminal cannot, so the 10 minute grace after activity keeps a User's sandbox warm between login attempts.
-- Node capacity is fixed on bare metal. The homelab does not add nodes on demand, so a session beyond the slot count waits in the queue. A deploy on a cloud provider adds the node boot time to the sum.
+Amended 2026-11-20. KEDA is dropped. The fleet-server reconciler of ADR-0088 creates and deletes box pods from the server's own queue state, under a Postgres advisory lock, in the one namespace `fleet-boxes`. There is no ScaledObject, no external scaler, no `fleet-sandbox` crate and no HPA. ScaledJob and the KEDA HTTP add-on stay rejected: the home, the shell and the warm login need a long-lived pod, and each session would pay a full cold start.
+
+- Per-User cap: one box per User. A ResourceQuota `pods: 10` in `fleet-boxes` and the slot cap of ADR-0091 bound the cluster.
+- Cold start from zero is the sum of: the reconcile tick, node capacity, pod scheduling, volume attach, Kata VM boot, guest `systemd` and `fleetd` start, enrolment and the first claim. The spike saw sandbox start fail on `timed out connecting to vsock` and succeed on kubelet retries 5 to 9 minutes later, so the cold start has a long tail. The static box measured 10 s cached and 17 s on a first pull. The start bound and the idle grace are set by ADR-0088.
+- Node capacity is fixed. The homelab does not add nodes on demand, so a session beyond the slot count waits in the queue.
 
 ### Usage limits
 
@@ -237,8 +210,8 @@ The maintainer wants the ten box VMs on this host removed. Fleet's development i
 
 ### Capacity
 
-- A session with `dockerd` and a build needs at least 2 vCPU in the guest plus the VMM and node overhead. Inferred, not part of the design: the node at 8 vCPU holds two sandboxes, and at 24 vCPU about ten.
-- `maxReplicaCount` budgets and a namespace ResourceQuota cap the cluster at the node's slots. `MAX_SANDBOXES_PER_USER` starts at 1 while the node is small.
+- A session with `dockerd` and a build needs at least 2 vCPU in the guest plus the VMM and node overhead. The sandbox node has 24 vCPU and 48 GB and holds 10 boxes (ADR-0088).
+- The reconciler slot cap and a namespace ResourceQuota cap the cluster at the node's slots. `MAX_SANDBOXES_PER_USER` starts at 1 while the node is small.
 - The sandbox node is one VM that does not scale on demand. The node-scale-up stage drops out of the cold-start sum, and a session beyond the slot count waits in the queue.
 
 ### Changes
@@ -263,8 +236,8 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 - The commercial deploy needs a KVM node pool. A deploy without one cannot offer login sandboxes. Until Anthropic approves in writing, login sandboxes run only where the operator and the User are the same party, and the commercial paths are API keys and cloud-provider credentials.
 - The stored-token path ends. It is deprecated now and removed by SBX-14.
 - Container memory limits inside a box are not enforced and `kubectl exec` is unavailable, until the spike's open items are closed on amd64.
-- Fleet runs a second operator-facing runtime (Kata) and a controller crate. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
-- Per-login block volumes cost storage while a login exists, even at zero replicas.
+- Fleet runs a second operator-facing runtime (Kata) and a reconciler in fleet-server. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
+- Each User's persistent home costs storage while the User has a box, even at zero pods.
 - ADR-0020 and ADR-0031 need amendments in the same commit that builds the code. Each amended ADR gets its status line, and the README rows, rewritten at that time.
 
 ## Not decided here
@@ -274,4 +247,5 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 - What runs the Jobs that sandboxes do not claim once the box VMs are gone, and the order of their removal.
 - The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
 - Whether Cloud Hypervisor passes on amd64 (SBX-K3).
-- Whether shared login works. SBX-S1a and SBX-S1b decide it and the RWX backend.
+- Whether Claude Code coordinates refresh across processes on one host. The Phase 5 spike decides it.
+- The cap on logins per User.
