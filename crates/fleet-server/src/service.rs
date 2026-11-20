@@ -95,7 +95,13 @@ use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCal
 mod enrol;
 mod identity;
 mod managed_boxes;
+mod my_box;
 mod web_api;
+
+pub use my_box::{
+    ADD_RATE_LIMITED, DEFAULT_ADD_WINDOW, DEFAULT_ADDS_GLOBAL, DEFAULT_ADDS_PER_USER, MyBoxLimits,
+    NEEDS_USER_TOKEN, NO_BOX_YET,
+};
 
 pub use managed_boxes::{
     BOXES_BUSY, BOXES_OFF, INVALID_ID, NO_FREE_SLOT, NO_SUCH_BOX, NO_SUCH_USER, OWNER_HAS_BOX,
@@ -329,6 +335,7 @@ pub struct FleetService {
     environments: Option<EnvironmentService>,
     hosts: Option<HostService>,
     box_admin: Option<managed_boxes::BoxAdmin>,
+    my_box: Option<my_box::MyBox>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -363,6 +370,7 @@ impl FleetService {
             environments: None,
             hosts: None,
             box_admin: None,
+            my_box: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
@@ -407,12 +415,15 @@ impl FleetService {
         self
     }
 
-    /// Enables the Managed Box admin RPCs, backed by `control`. Without it they answer
-    /// `FAILED_PRECONDITION`.
+    /// Enables the Managed Box admin RPCs and the self-service `FleetMyBox` RPCs, backed by
+    /// `control`. Without it they answer `FAILED_PRECONDITION`.
     #[must_use]
     pub fn with_box_control(mut self, control: Option<Arc<dyn BoxControl>>) -> Self {
-        self.box_admin =
-            control.map(|control| managed_boxes::BoxAdmin::new(self.store.pool().clone(), control));
+        let pool = self.store.pool().clone();
+        self.box_admin = control
+            .clone()
+            .map(|control| managed_boxes::BoxAdmin::new(pool.clone(), control));
+        self.my_box = control.map(|control| my_box::MyBox::new(pool, control));
         self
     }
 
@@ -2559,6 +2570,7 @@ fn routes(
     let boxes = fleet_proto::v1::fleet_boxes_server::FleetBoxesServer::new(service.clone());
     let managed_boxes =
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
+    let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
@@ -2585,6 +2597,7 @@ fn routes(
         .add_service(session)
         .add_service(boxes)
         .add_service(managed_boxes)
+        .add_service(my_box)
         .add_service(account)
         .add_service(identity)
 }

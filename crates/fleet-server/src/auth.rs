@@ -114,6 +114,12 @@ pub const ACCOUNT_NEEDS_USER: &str = "a per-user API token or a session is requi
 pub const BOX_TOKENS_NEED_USER_TOKEN: &str =
     "a per-user API token is required to manage box tokens";
 
+const MY_BOX: &str = "/fleet.v1.FleetMyBox/";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the
+/// self-service box RPCs.
+pub const MY_BOX_NEEDS_USER_TOKEN: &str = "a per-user API token is required to manage your box";
+
 /// The one edit RPC that needs a signed-in user.
 pub const DECIDE_EDIT: &str = "/fleet.v1.FleetEdit/DecideEdit";
 
@@ -212,6 +218,8 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
     } else if path.starts_with(BOX_TOKENS) {
         Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(MY_BOX) {
+        Requirement::Person(MY_BOX_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {
         Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
     } else if path.starts_with(ACCOUNT) {

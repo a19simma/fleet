@@ -1,15 +1,19 @@
-//! `fleet box create|delete|list`: admin control of Managed Boxes (ADR-0088).
+//! `fleet box add|status` for a User's own Managed Box (ADR-0093) and `fleet box
+//! create|delete|list` for admin control (ADR-0088).
 //!
 //! Every server-supplied field prints through [`Scrub`]. A refusal prints fixed text and never a
-//! server message or an input. The caller needs an admin API token: the static client token
-//! names no person and is refused by the server.
+//! server message or an input. `add` and `status` need a per-user API token. The admin actions
+//! need an admin API token. The static client token names no person and is refused by the
+//! server.
 
 use std::io::Write;
 
 use clap::Subcommand;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
+use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
-    CreateManagedBoxRequest, DeleteManagedBoxRequest, ListManagedBoxesRequest, ManagedBoxInfo,
+    AddMyBoxRequest, CreateManagedBoxRequest, DeleteManagedBoxRequest, GetMyBoxRequest,
+    ListManagedBoxesRequest, ManagedBoxInfo, MyBoxInfo,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -20,11 +24,18 @@ use super::{Bearer, CliError, Scrub};
 /// A `FleetManagedBoxes` client carrying the bearer token.
 pub(crate) type ManagedBoxesClient = FleetManagedBoxesClient<InterceptedService<Channel, Bearer>>;
 
+/// A `FleetMyBox` client carrying the bearer token.
+pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<Channel, Bearer>>;
+
 const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\tretired";
 
 /// A `fleet box` action.
 #[derive(Debug, Subcommand)]
 pub enum BoxAction {
+    /// Add your own box. Prints its name and state. Needs a per-user API token.
+    Add,
+    /// Show your own box: its name and state. Needs a per-user API token.
+    Status,
     /// Start a box for a user. Needs an admin token.
     Create {
         /// The user's numeric id.
@@ -39,6 +50,19 @@ pub enum BoxAction {
     },
     /// List the most recent boxes: id, name, user, state, times and retire reason.
     List,
+}
+
+fn refuse_own(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "a per-user API token is required to manage your box",
+        Code::FailedPrecondition => "managed boxes are off on this server",
+        Code::NotFound => "you have no box, run: fleet box add",
+        Code::ResourceExhausted => "no free box slot, or too many adds, try again later",
+        Code::Aborted => "another box operation is running, retry",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server or the cluster is unavailable",
+        _ => "the request failed",
+    })
 }
 
 fn refuse(status: &Status) -> CliError {
@@ -69,6 +93,62 @@ pub(crate) fn parse_id(what: &str, text: &str) -> Result<u64, CliError> {
         .filter(|id| *id > 0)
         .and_then(|id| u64::try_from(id).ok())
         .ok_or_else(|| CliError::Usage(format!("{what}: a positive whole number")))
+}
+
+fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
+    format!("{}\t{}", scrub.ident(&info.name), scrub.ident(&info.state))
+}
+
+/// Adds the caller's box and prints its name and state. When the caller already has a box it
+/// prints that box and succeeds, so a re-run is harmless.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn add(
+    client: &mut MyBoxClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match client.add_my_box(AddMyBoxRequest {}).await {
+        Ok(reply) => writeln!(out, "{}", own_row(scrub, &reply.into_inner()))?,
+        Err(status) if status.code() == Code::AlreadyExists => {
+            let info = client
+                .get_my_box(GetMyBoxRequest {})
+                .await
+                .map_err(|s| refuse_own(&s))?
+                .into_inner();
+            writeln!(
+                out,
+                "you already have box {} ({})",
+                scrub.ident(&info.name),
+                scrub.ident(&info.state)
+            )?;
+        }
+        Err(status) => return Err(refuse_own(&status)),
+    }
+    Ok(())
+}
+
+/// Prints the caller's box name and state.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn status(
+    client: &mut MyBoxClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .get_my_box(GetMyBoxRequest {})
+        .await
+        .map_err(|s| refuse_own(&s))?
+        .into_inner();
+    writeln!(out, "{}", own_row(scrub, &info))?;
+    Ok(())
 }
 
 fn row(scrub: &Scrub, info: &ManagedBoxInfo) -> String {

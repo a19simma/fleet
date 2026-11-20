@@ -1,6 +1,6 @@
 # Self-service Managed Box creation
 
-Status: Proposed 2026-11-20, nothing built. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
+Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add` and `fleet box status`. The partial unique index is migration 0060. Inferred, not part of the design: the add windows are constants of `MyBoxLimits`, not server config, and a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
 
 ## Context
 
@@ -14,7 +14,7 @@ The admin RPCs carry a target user field. A self-service call must not carry one
 - **Own RPC on a non-admin service.** `AddMyBox` and `GetMyBox` live on a new `FleetMyBox` service. The request holds no user field. The owner is the User behind the token. A Static Box token, a Per-Box token and the shared client token are refused, because none of them names a User who may own a box.
 - **One live box per User, enforced by an index.** A partial unique index on `managed_box(owner_user_id) WHERE state NOT IN ('gone','failed_start','lost')` is the guard. The existing `OWNER_HAS_BOX` check gives the fixed refusal text on the common path. Under a race the index decides, and a test that drops the index goes red. A `failed_start` or `lost` box frees the index, so the User adds again.
 - **Slot-full refusal reused.** `BoxManager::create_for_user` is the one create path. Ten live boxes refuse the eleventh with the existing no-free-slot result.
-- **Rate limits.** 3 adds per User per hour and 20 adds per hour across all Users. Both are injected parameters of the service, defaults in server config. The shape follows `EnrolService::with_rate_limit`. Inferred, not part of the design: the windows live in process memory and reset on a server restart, as the enrolment windows do.
+- **Rate limits.** 3 adds per User per hour and 20 adds per hour across all Users. Both are injected parameters of the service, set through `FleetService::with_my_box_limits`, with the defaults as constants. The windows are sliding windows like `cred::limiter`. Inferred, not part of the design: the windows live in process memory and reset on a server restart. An add refused for an existing box, a full node or a busy lock gives its slot back, so a repeated `fleet box add` does not use the User's budget.
 - **Fixed refusals.** No client value reaches a `Status`.
 
 | Refusal | Code |
