@@ -29,7 +29,6 @@ RUN base="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}" \
 
 ARG BOX_SERVER_URL=
 ARG BOX_ENROL_URL=
-ARG BOX_ALLOW_PLAINTEXT=
 
 COPY fleetd /usr/local/bin/fleetd
 COPY deploy/ /tmp/deploy/
@@ -50,7 +49,6 @@ RUN chmod 0755 /usr/local/bin/fleetd \
  && { echo 'DISABLE_UPDATES=1'; \
        if [ -n "$BOX_SERVER_URL" ] && [ -n "$BOX_ENROL_URL" ]; then \
          echo "FLEET_SERVER_URL=$BOX_SERVER_URL"; echo 'FLEETD_MANAGED=1'; echo "FLEETD_ENROL_URL=$BOX_ENROL_URL"; \
-         if [ "$BOX_ALLOW_PLAINTEXT" = 1 ]; then echo 'FLEETD_ALLOW_PLAINTEXT_CREDENTIALS=1'; fi; \
        fi; } >/etc/swarm/box.env \
  && rm -rf /tmp/deploy
 
@@ -60,11 +58,7 @@ COPY docker-data.sh /usr/local/bin/docker-data.sh
 COPY dockerd.service box-enroll.service docker-data.service /etc/systemd/system/
 
 RUN chmod 0755 /usr/local/bin/box-enroll.sh /usr/local/bin/docker-data.sh \
- && mkdir -p /etc/systemd/system/multi-user.target.wants \
- && ln -sf /etc/systemd/system/dockerd.service /etc/systemd/system/multi-user.target.wants/dockerd.service \
- && ln -sf /etc/systemd/system/docker-data.service /etc/systemd/system/multi-user.target.wants/docker-data.service \
- && ln -sf /etc/systemd/system/box-enroll.service /etc/systemd/system/multi-user.target.wants/box-enroll.service \
- && ln -sf /etc/systemd/system/fleetd.service /etc/systemd/system/multi-user.target.wants/fleetd.service \
+ && systemctl enable dockerd.service docker-data.service box-enroll.service fleetd.service \
  && systemctl mask systemd-resolved.service systemd-timesyncd.service getty.target console-getty.service
 
 STOPSIGNAL SIGRTMIN+3

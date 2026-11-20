@@ -6,7 +6,9 @@
 //! projected token and the current box token, and swaps the new value into the shared handle.
 //!
 //! A failed renewal keeps the last good token and retries on the full-jitter schedule of
-//! [`crate::backoff`], reset only after a success. Each attempt, the file read included, has a
+//! [`crate::backoff`], reset only after a success. The retries end when the token expires:
+//! [`Enrolment::renew`] logs once at error level and returns [`EnrolFailure::TokenExpired`], so
+//! fleetd exits non-zero and systemd restarts the unit. Each attempt, the file read included, has a
 //! deadline. The wait before a renewal comes from the server's expiry, so it is clamped to
 //! [`Timing::min_wait`] and [`Timing::max_wait`]. The renewal task arms its timers inside its own
 //! future: dropping it, or completing `stop`, leaves nothing running.
@@ -14,9 +16,13 @@
 //! No token, file content or server text reaches an error or a log line. A failure is a
 //! [`EnrolFailure`] with a fixed text, and a gRPC failure keeps its status code only.
 //!
-//! Inferred, not part of the design: a restarted fleetd holds no box token, and the server
-//! refuses an enrol of a `ready` box that presents none, so a restart inside a live pod cannot
-//! enrol again.
+//! [`Enrolment::boot_with_store`] saves each token through [`TokenStore`] and presents the saved,
+//! unexpired token as the current one on the next boot, so a fleetd restart inside a live pod
+//! enrols again. The server refuses a `ready` box that presents no token. A saved token the
+//! server refuses is deleted and the boot continues without it.
+//!
+//! Inferred, not part of the design: a token that expired while the server was unreachable
+//! leaves a `ready` box that no restart can enrol again, and only an admin delete frees it.
 
 use std::fmt;
 use std::future::Future;
@@ -36,6 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 use crate::backoff::{Backoff, Random, SystemRandom};
+use crate::enrol_store::TokenStore;
 use crate::token::Token;
 use crate::transport::endpoint;
 
@@ -47,6 +54,12 @@ pub const MAX_TOKEN_FILE_BYTES: usize = 8 * 1024;
 
 /// Largest `EnrolBox` reply fleetd decodes, in bytes.
 pub const MAX_REPLY_BYTES: usize = 4 * 1024;
+
+/// `TimeoutStartSec` of `deploy/fleetd-systemd.service`, in seconds.
+///
+/// It must exceed [`Timing::boot`] plus one [`Timing::attempt`], or systemd kills fleetd before
+/// the boot deadline reports. A test reads the unit file and compares.
+pub const UNIT_START_TIMEOUT_SECS: u64 = 180;
 
 /// Waits and deadlines of the enrolment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +86,12 @@ impl Default for Timing {
 }
 
 impl Timing {
-    /// The wait before the next renewal: two thirds of `valid_for`, clamped.
+    /// The wait before the next renewal: two thirds of `valid_for`, clamped to
+    /// [`Timing::min_wait`] and [`Timing::max_wait`], and never past nine tenths of `valid_for`.
     pub fn renew_wait(&self, valid_for: Duration) -> Duration {
-        (valid_for / 3 * 2).clamp(self.min_wait, self.max_wait.max(self.min_wait))
+        (valid_for / 3 * 2)
+            .clamp(self.min_wait, self.max_wait.max(self.min_wait))
+            .min(valid_for * 9 / 10)
     }
 }
 
@@ -99,6 +115,8 @@ pub enum EnrolFailure {
     TimedOut,
     /// The reply did not hold a usable box name, token and expiry, or named another box.
     BadReply,
+    /// The box token expired and every renewal failed.
+    TokenExpired,
 }
 
 impl fmt::Display for EnrolFailure {
@@ -112,6 +130,7 @@ impl fmt::Display for EnrolFailure {
             Self::Rpc(code) => write!(f, "enrolment failed with status {code:?}"),
             Self::TimedOut => f.write_str("enrolment timed out"),
             Self::BadReply => f.write_str("enrolment reply is not usable"),
+            Self::TokenExpired => f.write_str("box token expired and could not be renewed"),
         }
     }
 }
@@ -224,7 +243,7 @@ impl Enroller for GrpcEnroller {
 /// Reads the projected token: at most [`MAX_TOKEN_FILE_BYTES`], trimmed, compact JWT alphabet
 /// only, so no byte can reach a header or a log as anything but a token character.
 ///
-/// The read is a plain blocking read of a small file on a memory-backed volume.
+/// Blocking: [`attempt`] runs it on the blocking pool so its deadline holds.
 fn read_projected(path: &Path) -> Result<Zeroizing<String>, EnrolFailure> {
     let file = std::fs::File::open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -262,7 +281,10 @@ async fn attempt<E: Enroller>(
     limit: Duration,
 ) -> Result<Enrolled, EnrolFailure> {
     tokio::time::timeout(limit, async {
-        let projected = read_projected(file)?;
+        let path = file.to_owned();
+        let projected = tokio::task::spawn_blocking(move || read_projected(&path))
+            .await
+            .map_err(|_| EnrolFailure::TokenFileUnreadable)??;
         enroller.enrol(projected.as_str(), current).await
     })
     .await
@@ -276,8 +298,18 @@ pub struct Enrolment<E, G = SystemRandom> {
     token: Token,
     box_name: String,
     valid_for: Duration,
+    expires_at: Instant,
+    store: Option<TokenStore>,
     backoff: Backoff<G>,
     timing: Timing,
+}
+
+fn save(store: Option<&TokenStore>, token: &str, valid_for: Duration) {
+    let Some(store) = store else { return };
+    let expires = unix_now().saturating_add(i64::try_from(valid_for.as_secs()).unwrap_or(0));
+    if store.save(token, expires).is_err() {
+        tracing::warn!("box token could not be saved, a restart will not re-enrol");
+    }
 }
 
 impl<E, G> fmt::Debug for Enrolment<E, G> {
@@ -302,12 +334,32 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
         random: G,
         timing: Timing,
     ) -> Result<Self, EnrolFailure> {
+        Self::boot_with_store(enroller, token_file, None, random, timing).await
+    }
+
+    /// Enrols like [`Enrolment::boot`], presenting the token saved in `store` as the current
+    /// one when it is unexpired, and saving every token it receives. A saved token the server
+    /// answers with `Unauthenticated` is deleted and the next attempt presents none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last [`EnrolFailure`] once the boot deadline passed.
+    pub async fn boot_with_store(
+        enroller: E,
+        token_file: PathBuf,
+        store: Option<TokenStore>,
+        random: G,
+        timing: Timing,
+    ) -> Result<Self, EnrolFailure> {
         let mut backoff = Backoff::standard(random);
         let deadline = Instant::now() + timing.boot;
+        let mut saved = store.as_ref().and_then(|store| store.load(unix_now()));
         loop {
-            match attempt(&enroller, &token_file, None, timing.attempt).await {
+            let current = saved.as_ref().map(|token| token.as_str());
+            match attempt(&enroller, &token_file, current, timing.attempt).await {
                 Ok(reply) => {
                     tracing::info!(box_name = %reply.box_name, "box enrolled");
+                    save(store.as_ref(), reply.token.as_str(), reply.valid_for);
                     backoff.reset();
                     return Ok(Self {
                         enroller,
@@ -315,12 +367,21 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
                         token: Token::new(reply.token.as_str()),
                         box_name: reply.box_name,
                         valid_for: reply.valid_for,
+                        expires_at: Instant::now() + reply.valid_for,
+                        store,
                         backoff,
                         timing,
                     });
                 }
                 Err(failure) => {
                     tracing::warn!(%failure, "enrolment failed");
+                    if saved.is_some() && failure == EnrolFailure::Rpc(Code::Unauthenticated) {
+                        tracing::warn!("saved box token refused, enrolling without it");
+                        saved = None;
+                        if let Some(store) = &store {
+                            store.remove();
+                        }
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(failure);
@@ -347,17 +408,22 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
     /// token and the current box token. A success swaps the new token into the shared handle and
     /// resets the backoff. A failure keeps the current token, logs the fixed failure and retries
     /// after the next backoff delay. A reply that names another box counts as a failure.
-    pub async fn renew(mut self, stop: impl Future<Output = ()>) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnrolFailure::TokenExpired`] when a renewal fails after the token's expiry,
+    /// after one error log line and removing the saved token.
+    pub async fn renew(mut self, stop: impl Future<Output = ()>) -> Result<(), EnrolFailure> {
         tokio::pin!(stop);
         let mut wait = self.timing.renew_wait(self.valid_for);
         loop {
             tokio::select! {
-                () = &mut stop => return,
+                () = &mut stop => return Ok(()),
                 () = tokio::time::sleep(wait) => {}
             }
             let current = self.token.current();
             let renewed = tokio::select! {
-                () = &mut stop => return,
+                () = &mut stop => return Ok(()),
                 renewed = attempt(
                     &self.enroller,
                     &self.token_file,
@@ -369,12 +435,25 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
             match renewed {
                 Ok(enrolled) if enrolled.box_name == self.box_name => {
                     self.token.set(enrolled.token.as_str());
+                    save(
+                        self.store.as_ref(),
+                        enrolled.token.as_str(),
+                        enrolled.valid_for,
+                    );
+                    self.expires_at = Instant::now() + enrolled.valid_for;
                     self.backoff.reset();
                     wait = self.timing.renew_wait(enrolled.valid_for);
                     tracing::info!("box token renewed");
                 }
                 other => {
                     let failure = other.err().unwrap_or(EnrolFailure::BadReply);
+                    if Instant::now() >= self.expires_at {
+                        tracing::error!("box token expired and could not be renewed");
+                        if let Some(store) = &self.store {
+                            store.remove();
+                        }
+                        return Err(EnrolFailure::TokenExpired);
+                    }
                     wait = self.backoff.next_delay();
                     tracing::warn!(%failure, "box token renewal failed, keeping the current token");
                 }
@@ -469,7 +548,11 @@ mod tests {
         );
         assert_eq!(
             timing.renew_wait(Duration::from_secs(3)),
-            Duration::from_secs(30)
+            Duration::from_millis(2_700)
+        );
+        assert_eq!(
+            timing.renew_wait(Duration::from_secs(20)),
+            Duration::from_secs(18)
         );
         assert_eq!(
             timing.renew_wait(Duration::from_secs(10 * 86_400)),
@@ -660,7 +743,7 @@ mod tests {
         assert_eq!(calls[2].2 - calls[1].2, Duration::from_secs(2_000));
         assert_eq!(token.current().as_str(), "bt-3");
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
     }
 
     #[tokio::test(start_paused = true)]
@@ -688,7 +771,7 @@ mod tests {
         assert_eq!(calls[3].2 - calls[2].2, Duration::from_secs(1));
         assert_eq!(calls[3].1.as_deref(), Some("bt-1"));
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
     }
 
     #[tokio::test(start_paused = true)]
@@ -714,7 +797,7 @@ mod tests {
         assert_eq!(calls[4].2 - calls[3].2, Duration::from_secs(200));
         assert_eq!(calls[5].2 - calls[4].2, Duration::from_millis(500));
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
     }
 
     #[tokio::test(start_paused = true)]
@@ -733,7 +816,7 @@ mod tests {
         assert!(fake.calls().len() >= 2);
         assert_eq!(token.current().as_str(), "bt-1");
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
     }
 
     #[tokio::test(start_paused = true)]
@@ -748,7 +831,7 @@ mod tests {
         }));
         tokio::time::sleep(Duration::from_secs(10)).await;
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
         tokio::time::sleep(Duration::from_secs(100_000)).await;
         assert_eq!(fake.calls().len(), 1);
     }
@@ -770,6 +853,8 @@ mod tests {
             token: enrolment.token,
             box_name: enrolment.box_name,
             valid_for: enrolment.valid_for,
+            expires_at: enrolment.expires_at,
+            store: None,
             backoff: enrolment.backoff,
             timing: enrolment.timing,
         };
@@ -780,9 +865,67 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(205)).await;
         assert_eq!(fake.calls().len(), 2);
         let _ = stop.send(());
-        task.await.expect("renew ends");
+        task.await.expect("renew ends").expect("renewed until stop");
         tokio::time::sleep(Duration::from_secs(100_000)).await;
         assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[test]
+    fn the_unit_start_timeout_covers_the_boot_deadline_and_one_attempt() {
+        let unit = include_str!("../../../deploy/fleetd-systemd.service");
+        let secs: u64 = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("TimeoutStartSec="))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("TimeoutStartSec in seconds");
+        assert_eq!(secs, UNIT_START_TIMEOUT_SECS);
+        let timing = Timing::default();
+        assert!(Duration::from_secs(secs) > timing.boot + timing.attempt);
+    }
+
+    fn real(n: u64) -> String {
+        format!("fbx_{n:064x}")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_saved_token_is_deleted_and_the_boot_goes_on_without_it() {
+        let (_dir, path) = file("proj1");
+        let store_dir = tempfile::tempdir().expect("dir");
+        let store_path = store_dir.path().join("box-token");
+        let store = TokenStore::new(&store_path);
+        store.save(&real(1), unix_now() + 1_000).expect("save");
+        let fake = Fake::default();
+        fake.push(Err(EnrolFailure::Rpc(Code::Unauthenticated)));
+        fake.push(Ok(reply("alpha", &real(2), 86_400)));
+        let enrolment = Enrolment::boot_with_store(
+            fake.clone(),
+            path,
+            Some(store.clone()),
+            Fixed(0.5),
+            Timing::default(),
+        )
+        .await
+        .expect("boot");
+        let calls = fake.calls();
+        assert_eq!(calls[0].1.as_deref(), Some(real(1).as_str()));
+        assert_eq!(calls[1].1, None);
+        assert_eq!(enrolment.token().current().as_str(), real(2));
+        assert_eq!(store.load(unix_now()).expect("saved").as_str(), real(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_ends_with_a_terminal_failure_once_the_token_expired() {
+        let (_dir, path) = file("proj1");
+        let fake = Fake::default();
+        fake.push(Ok(reply("alpha", "bt-1", 300)));
+        let enrolment = booted(&fake, &path).await;
+        let start = Instant::now();
+        let got = enrolment.renew(std::future::pending()).await;
+        assert_eq!(got, Err(EnrolFailure::TokenExpired));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_secs(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(300 + 400), "{elapsed:?}");
+        assert!(fake.calls().len() > 2);
     }
 
     #[test]

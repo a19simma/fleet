@@ -20,7 +20,6 @@ cp "$ROOT/target/$TARGET/release/fleetd" "$CTX/fleetd"
 docker buildx build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX" \
   --build-arg "BOX_SERVER_URL=${BOX_SERVER_URL:-}" \
   --build-arg "BOX_ENROL_URL=${BOX_ENROL_URL:-}" \
-  --build-arg "BOX_ALLOW_PLAINTEXT=${BOX_ALLOW_PLAINTEXT:-}" \
   --load
 echo "built $IMAGE (context $CTX)"
 

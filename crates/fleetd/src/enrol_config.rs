@@ -30,8 +30,9 @@ pub const TOKEN_FILE_ENV: &str = "FLEETD_ENROL_TOKEN_FILE";
 /// Where and how a managed box enrols.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedConfig {
-    /// The `EnrolService` URL. `https`, or `http` for a loopback host or when
-    /// `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS=1`, because the projected token travels in it.
+    /// The `EnrolService` URL. `https`, or `http` for a loopback host, because the projected
+    /// token and the box token travel in it. `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` is refused
+    /// in managed mode.
     pub enrol_url: String,
     /// The absolute path of the projected token file.
     pub token_file: PathBuf,
@@ -89,8 +90,12 @@ pub(crate) fn resolve_managed(
     let enrol_url = env(ENROL_URL_ENV)
         .or(enrol_url)
         .ok_or(Error::Managed("enrol_url is not set"))?;
-    let opt_in = env(ALLOW_PLAINTEXT_ENV).is_some_and(|value| value == "1");
-    if !url_is_valid(&enrol_url, opt_in) {
+    if env(ALLOW_PLAINTEXT_ENV).is_some_and(|value| !value.is_empty()) {
+        return Err(Error::Managed(
+            "FLEETD_ALLOW_PLAINTEXT_CREDENTIALS is not allowed in managed mode",
+        ));
+    }
+    if !url_is_valid(&enrol_url, false) {
         return Err(redacted(ENROL_URL_ENV));
     }
     let token_file = env(TOKEN_FILE_ENV)
@@ -258,16 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_off_loopback_needs_the_opt_in_value_exactly() {
+    fn plaintext_off_loopback_is_refused_and_so_is_the_opt_in() {
         let url = "http://fleet-server.svc:7073";
-        for opt in ["", "0", "true", "yes", "11"] {
-            let mut pairs = on(url);
-            pairs.push((ALLOW_PLAINTEXT_ENV, opt));
-            assert!(resolve(&pairs).is_err(), "{opt:?}");
+        assert!(resolve(&on(url)).is_err());
+        for opt in ["0", "1", "true", "yes", "11"] {
+            for target in [url, "https://enrol.example", "http://127.0.0.1:7073"] {
+                let mut pairs = on(target);
+                pairs.push((ALLOW_PLAINTEXT_ENV, opt));
+                let text = resolve(&pairs).err().map(|e| e.to_string());
+                assert_eq!(
+                    text.as_deref(),
+                    Some(
+                        "managed mode: FLEETD_ALLOW_PLAINTEXT_CREDENTIALS is not allowed in managed mode"
+                    ),
+                    "{opt:?} {target}"
+                );
+            }
         }
-        let mut pairs = on(url);
-        pairs.push((ALLOW_PLAINTEXT_ENV, "1"));
-        assert!(resolve(&pairs).is_ok_and(|c| c.is_some()));
     }
 
     #[test]

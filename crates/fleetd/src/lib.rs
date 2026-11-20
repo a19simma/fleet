@@ -23,6 +23,7 @@ pub mod cred;
 mod dump;
 pub mod enrol;
 pub mod enrol_config;
+pub mod enrol_store;
 pub mod env_launcher;
 pub mod env_setup;
 pub mod envd;

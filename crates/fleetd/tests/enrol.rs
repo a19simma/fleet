@@ -16,6 +16,7 @@ use fleet_proto::v1::{
 };
 use fleetd::backoff::SystemRandom;
 use fleetd::enrol::{CLIENT_HEADER, EnrolFailure, Enrolment, GrpcEnroller, Timing};
+use fleetd::enrol_store::TokenStore;
 use fleetd::{Config, Error, run_with_env};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -27,6 +28,10 @@ const WIDE: Duration = Duration::from_secs(20);
 
 type Seen = (Option<String>, Option<String>);
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag switches one stub behaviour"
+)]
 #[derive(Clone, Default)]
 struct Stub {
     ttl_secs: i64,
@@ -35,6 +40,7 @@ struct Stub {
     refuse: bool,
     garbage: bool,
     hang: bool,
+    ready_rule: bool,
     issued: Arc<AtomicUsize>,
     enrols: Arc<Mutex<Vec<Seen>>>,
     heartbeats: Arc<Mutex<Vec<Option<String>>>>,
@@ -65,10 +71,13 @@ impl EnrolService for Stub {
             .get(CLIENT_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        self.enrols
-            .lock()
-            .unwrap()
-            .push((header, request.into_inner().box_token));
+        let presented = request.into_inner().box_token;
+        let refused_as_ready =
+            self.ready_rule && self.issued.load(Ordering::SeqCst) > 0 && presented.is_none();
+        self.enrols.lock().unwrap().push((header, presented));
+        if refused_as_ready {
+            return Err(Status::unauthenticated("SECRETTEXT box is ready"));
+        }
         if self.hang {
             std::future::pending::<()>().await;
         }
@@ -213,7 +222,11 @@ async fn boot_and_renewal_hand_every_consumer_the_new_token() {
     .await
     .unwrap();
     let _ = stop.send(());
-    tokio::time::timeout(WIDE, task).await.unwrap().unwrap();
+    tokio::time::timeout(WIDE, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let enrols = stub.enrols.lock().unwrap().clone();
     assert_eq!(enrols[1], (Some("proj".to_owned()), Some(token(1))));
 }
@@ -380,4 +393,66 @@ async fn shutdown_during_boot_returns_cleanly() {
     };
     let got = run_with_env(config, &env, tokio::time::sleep(Duration::from_millis(500))).await;
     assert!(got.is_ok());
+}
+
+#[tokio::test]
+async fn a_restarted_boot_presents_the_saved_token_and_a_ready_box_enrols_again() {
+    let mut ready = stub(86_400);
+    ready.ready_rule = true;
+    let addr = serve(ready.clone());
+    let (_dir, path) = token_file("proj");
+    let store_dir = TempDir::new().unwrap();
+    let store = TokenStore::new(store_dir.path().join("box-token"));
+    let boot = |path: std::path::PathBuf| {
+        tokio::time::timeout(
+            WIDE,
+            Enrolment::boot_with_store(
+                GrpcEnroller::new(&format!("http://{addr}")).unwrap(),
+                path,
+                Some(store.clone()),
+                SystemRandom::new(),
+                fast(),
+            ),
+        )
+    };
+    let first = boot(path.clone()).await.unwrap().unwrap();
+    assert_eq!(first.token().current().as_str(), token(1));
+    drop(first);
+    let second = boot(path).await.unwrap().unwrap();
+    assert_eq!(second.token().current().as_str(), token(2));
+    let enrols = ready.enrols.lock().unwrap().clone();
+    assert_eq!(enrols.len(), 2);
+    assert_eq!(enrols[1], (Some("proj".to_owned()), Some(token(1))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_file_that_blocks_on_open_still_hits_the_attempt_deadline() {
+    let dir = TempDir::new().unwrap();
+    let fifo = dir.path().join("token");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let addr = serve(stub(86_400));
+    let target = fifo.clone();
+    let attempt = tokio::spawn(async move {
+        Enrolment::boot(
+            GrpcEnroller::new(&format!("http://{addr}")).unwrap(),
+            target,
+            SystemRandom::new(),
+            Timing {
+                attempt: Duration::from_millis(300),
+                boot: Duration::from_millis(1),
+                ..fast()
+            },
+        )
+        .await
+        .err()
+    });
+    let got = tokio::time::timeout(Duration::from_secs(5), attempt).await;
+    drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+    assert_eq!(got.unwrap().unwrap(), Some(EnrolFailure::TimedOut));
 }

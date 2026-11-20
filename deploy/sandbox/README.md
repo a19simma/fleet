@@ -34,12 +34,15 @@ BOX_SERVER_URL=https://fleet.example BOX_ENROL_URL=https://fleet-enrol.example:7
 | --- | --- | --- |
 | `BOX_SERVER_URL` | `FLEET_SERVER_URL` | The server the box reports to. |
 | `BOX_ENROL_URL` | `FLEETD_MANAGED=1`, `FLEETD_ENROL_URL` | The enrol listener. Both variables must be set, else the image stays static-only. |
-| `BOX_ALLOW_PLAINTEXT=1` | `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS=1` | Allows an `http://` enrol URL off loopback. |
 
-The same keys work in `/etc/fleetd/config.toml` as `managed`, `enrol_url` and `enrol_token_file`; `managed-config.example.toml` shows them. fleetd refuses to start with `FLEET_TOKEN` set in managed mode.
+The same keys work in `/etc/fleetd/config.toml` as `managed`, `enrol_url` and `enrol_token_file`; `managed-config.example.toml` shows them. fleetd refuses to start with `FLEET_TOKEN` or `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` set in managed mode, so the enrol URL is `https` or loopback. fleetd logs `managed box` or `static box` at start, which tells a static pod with a misnamed Secret key from a managed one.
+
+fleetd saves the box token in `/run/fleetd/box-token` (`0600`, tmpfs) and presents it after a service restart, because the server refuses a re-enrol of a ready box that presents no token. The unit sets `TimeoutStartSec=180`, above the 120 s boot deadline plus one 30 s attempt. When renewal fails past the token's 24 h expiry, fleetd exits non-zero and systemd restarts it. Inferred, not part of the design: a ready box whose token expired cannot enrol again, and only an admin delete frees it.
 
 The static path stays. `box-enroll` still runs when the Secret is mounted and rewrites `box.env` without the managed keys, so a box with a Secret behaves as before.
 
 ## Boot
 
-systemd starts `box-enroll` (copies the mounted Secret into `/etc/swarm`), `docker-data` (formats and mounts the raw block volume at `/var/lib/docker`), `dockerd` and `fleetd`. fleetd runs agents through `fleet-agent@.service`. `kubectl exec` fails with systemd as PID 1.
+systemd starts `box-enroll` (copies the mounted Secret into `/etc/swarm`), `docker-data` (formats the raw block volume with `mkfs.ext4 -F` on every pod start, since scratch is per pod, and mounts it at `/var/lib/docker`), `dockerd` and `fleetd`. fleetd runs agents through `fleet-agent@.service`. `kubectl exec` fails with systemd as PID 1.
+
+The image build runs `systemctl enable` for the four units, so `RequiredBy=` takes effect: a failed `docker-data` stops `dockerd`, and a failed `box-enroll` stops `fleetd`. A `box-enroll` skipped by its condition (no Secret mounted, the managed case) counts as success.
