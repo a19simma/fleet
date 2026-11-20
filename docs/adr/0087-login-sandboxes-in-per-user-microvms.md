@@ -31,7 +31,7 @@ Amended 2026-11-20. The unit is one Managed Box per User (ADR-0088), not one pod
 - The guest is the isolation boundary between Users. Inside the guest, ADR-0031 uid separation still applies: `fleetd`, `agent` and `user` are separate uids. Root in the guest owns the guest kernel only.
 - `dockerd` runs as root in the guest. Privilege inside the guest does not reach the host. A guest escape needs a hypervisor bug, so the VMM is the trust boundary and Kata must be kept patched. Kata 4.3.0 fixed guest-to-host escapes in the Dragonball VMM, which this ADR does not use.
 - Egress follows ADR-0092. The Kata networking model has no host network mode, and none is granted.
-- The cap on logins per User is open. It waits on the legal route (Gate L).
+- A User holds at most 5 logins. The shared constant is `MAX_LOGINS_PER_USER = 5`. The server enforces it when a login is created, in Phase 5 behind Gate L. Nothing enforces it yet.
 
 ### Runtime choice
 
@@ -248,4 +248,3 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 - The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
 - Whether Cloud Hypervisor passes on amd64 (SBX-K3).
 - Whether Claude Code coordinates refresh across processes on one host. The Phase 5 spike decides it.
-- The cap on logins per User.
