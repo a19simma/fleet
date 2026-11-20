@@ -471,6 +471,46 @@ async fn runner_env_is_an_allowlist_with_a_home_under_the_job_dir() -> TestResul
 }
 
 #[tokio::test]
+async fn a_login_job_runs_in_its_login_directory_with_no_token_variable() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        let mut cfg = config(false);
+        cfg.logins_dir = Some(logins.path().to_path_buf());
+        cfg.env_passthrough = vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()];
+        cfg.base_env.extend([
+            ("ANTHROPIC_API_KEY".into(), "key-pass".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "auth-pass".into()),
+        ]);
+        let (agent, mut rx) = runner(cfg, 0);
+        let login_job = Job {
+            claude_login: "work".into(),
+            ..job("env:")
+        };
+        let outcome = agent.run(&login_job, dir.path(), shutdown).await?;
+        assert_eq!(outcome, AgentOutcome::Succeeded);
+        let all = text(&drain(&mut rx));
+        let env = env_map(&all);
+        let want = logins.path().join("work");
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            Some(&&*want.to_string_lossy())
+        );
+        for name in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ] {
+            assert!(!env.contains_key(name), "{name} leaked");
+        }
+        assert!(!all.contains("-pass"));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
 async fn runner_skips_permissions_only_on_a_disposable_box() -> TestResult {
     common::bounded(Box::pin(async {
         let dir = TempDir::new()?;

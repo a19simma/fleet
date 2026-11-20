@@ -101,7 +101,7 @@ const START: &str = "INSERT INTO shell_session \
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id";
 const END: &str = "UPDATE shell_session SET ended_at = now(), end_reason = $2, \
 bytes_to_box = $3, bytes_from_box = $4 WHERE id = $1 AND ended_at IS NULL";
-const TARGETS: &str = "SELECT b.name, j.job_id, j.repo, \
+const TARGETS: &str = "SELECT b.name, j.job_id, j.repo, j.claude_login, \
 COALESCE((EXTRACT(EPOCH FROM now() - b.ready_at) * 1000)::bigint, 0), \
 COALESCE((EXTRACT(EPOCH FROM now() - j.claimed_at) * 1000)::bigint, 0) \
 FROM managed_box b \
@@ -759,7 +759,14 @@ impl ShellRelay {
         if as_admin && !caller.is_admin {
             return Err(Status::permission_denied(ADMIN_REQUIRED));
         }
-        let rows: Vec<(String, Option<String>, Option<String>, i64, i64)> = sqlx::query_as(TARGETS)
+        let rows: Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        )> = sqlx::query_as(TARGETS)
             .bind(as_admin)
             .bind(caller.user_id)
             .bind(MAX_TARGET_ROWS)
@@ -769,7 +776,7 @@ impl ShellRelay {
         let age = |ms: i64| u64::try_from(ms).unwrap_or(0);
         let mut listed = Vec::new();
         let mut previous: Option<String> = None;
-        for (box_name, job_id, repo, box_age, job_age) in rows {
+        for (box_name, job_id, repo, login, box_age, job_age) in rows {
             if previous.as_deref() != Some(box_name.as_str()) {
                 listed.push(ShellTargetInfo {
                     box_name: box_name.clone(),
@@ -789,7 +796,7 @@ impl ShellRelay {
                         target: Some(shell_target::Target::Job(ShellJobTarget { job_id })),
                     }),
                     repo: repo.unwrap_or_default(),
-                    claude_login: String::new(),
+                    claude_login: login.unwrap_or_default(),
                     age_ms: age(job_age),
                 });
             }

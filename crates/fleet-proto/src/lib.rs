@@ -399,6 +399,14 @@ pub const ERR_CAPABILITY_NOT_GRANTED: &str = "credential kind needs a capability
 /// mismatch.
 pub const ERR_LEASE_MISMATCH: &str = "lease does not match";
 
+/// `NOT_FOUND` message of a submit that names a login the submitter does not hold. An unknown
+/// name and another User's name give this one text (ADR-0095).
+pub const ERR_LOGIN_NOT_FOUND: &str = "login not found";
+
+/// `FAILED_PRECONDITION` message of a submit that names a login whose state is not `ready`
+/// (ADR-0095).
+pub const ERR_LOGIN_NOT_READY: &str = "login is not ready, sign in again";
+
 /// `PERMISSION_DENIED` message of `GetJobEnvironment`.
 ///
 /// A wrong box, a wrong attempt, a job that is not running, an expired lease, an unknown job, a

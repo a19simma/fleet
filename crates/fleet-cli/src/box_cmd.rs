@@ -9,6 +9,7 @@
 use std::io::Write;
 
 use clap::Subcommand;
+use fleet_core::LoginName;
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
@@ -82,6 +83,82 @@ fn refuse_logins(status: &Status) -> CliError {
         Code::Unavailable => "the server is unavailable",
         _ => "the request failed",
     })
+}
+
+const NO_LOGINS: &str = "you have no Claude login, run: fleet box setup, or submit with --no-login";
+const MANY_LOGINS: &str = "you have several Claude logins, choose one with --login <name>";
+const BAD_LOGIN_NAME: &str = "login name is invalid";
+
+/// Which Claude login a submit names, decided before any request goes out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginChoice {
+    /// The Job carries no login.
+    Skip,
+    /// The User's only login, found with `ListLogins`.
+    Only,
+    /// The login the User named, already checked against the name rule.
+    Named(LoginName),
+}
+
+impl LoginChoice {
+    /// Reads the `--login` and `--no-login` flags of a submit.
+    ///
+    /// A Job for an agent other than Claude never gets a login.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] with fixed text when the name breaks the [`LoginName`] rule.
+    pub(crate) fn from_flags(
+        login: Option<&str>,
+        no_login: bool,
+        agent: Option<&str>,
+    ) -> Result<Self, CliError> {
+        if no_login || agent.is_some_and(|agent| agent != "claude") {
+            return Ok(Self::Skip);
+        }
+        match login {
+            Some(raw) => LoginName::new(raw)
+                .map(Self::Named)
+                .map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into())),
+            None => Ok(Self::Only),
+        }
+    }
+}
+
+fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
+    match logins {
+        [] => Err(CliError::Refused(NO_LOGINS)),
+        [only] => Ok(only.name.clone()),
+        _ => Err(CliError::Refused(MANY_LOGINS)),
+    }
+}
+
+/// The `claude_login` field of a submit. Empty means no login.
+///
+/// A server that cannot list logins for this token (`UNIMPLEMENTED` from an older server,
+/// `PERMISSION_DENIED` for the shared client token) leaves the Job with no login.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when the User has no login or several and chose
+/// none, and the refusal of [`logins`] for any other server error.
+pub(crate) async fn submit_login(
+    client: &mut LoginsClient,
+    choice: &LoginChoice,
+) -> Result<String, CliError> {
+    match choice {
+        LoginChoice::Skip => Ok(String::new()),
+        LoginChoice::Named(name) => Ok(name.as_str().to_owned()),
+        LoginChoice::Only => match client.list_logins(ListLoginsRequest {}).await {
+            Ok(reply) => only_login(&reply.into_inner().logins),
+            Err(status)
+                if matches!(status.code(), Code::Unimplemented | Code::PermissionDenied) =>
+            {
+                Ok(String::new())
+            }
+            Err(status) => Err(refuse_logins(&status)),
+        },
+    }
 }
 
 fn stamp_ms(ms: Option<u64>) -> String {
@@ -299,4 +376,28 @@ pub(crate) async fn list(
         writeln!(out, "{}", row(scrub, info))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod login_choice_tests {
+    //! Refusals of the default login choice on `fleet submit`.
+
+    use super::*;
+
+    fn info(name: &str) -> ClaudeLoginInfo {
+        ClaudeLoginInfo {
+            name: name.to_owned(),
+            ..ClaudeLoginInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_default_login_is_refused_with_none_or_several() {
+        assert!(matches!(only_login(&[]), Err(CliError::Refused(NO_LOGINS))));
+        assert!(matches!(
+            only_login(&[info("work"), info("home")]),
+            Err(CliError::Refused(MANY_LOGINS))
+        ));
+        assert_eq!(only_login(&[info("work")]).ok().as_deref(), Some("work"));
+    }
 }

@@ -34,6 +34,9 @@ impl<R: Reporter> AgentRunner<R> {
         if crate::agent::resolve(&job.agent).is_none() {
             return Some(crate::agent::ERR_UNKNOWN_AGENT);
         }
+        if self.login_dir(job).is_err() {
+            return Some(super::ERR_LOGIN);
+        }
         if !Self::is_kimi(job) {
             return None;
         }

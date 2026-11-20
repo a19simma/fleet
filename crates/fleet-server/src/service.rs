@@ -1864,6 +1864,8 @@ fn jobs_error(err: &StoreError) -> Status {
         StoreError::EnvironmentWithoutVersion => {
             Status::not_found(fleet_proto::ERR_ENV_VERSION_NOT_FOUND)
         }
+        StoreError::UnknownLogin => Status::not_found(fleet_proto::ERR_LOGIN_NOT_FOUND),
+        StoreError::LoginNotReady => Status::failed_precondition(fleet_proto::ERR_LOGIN_NOT_READY),
         StoreError::EnvironmentScriptsNotGranted => {
             Status::permission_denied(fleet_proto::ERR_ENV_SCRIPTS_NOT_GRANTED)
         }

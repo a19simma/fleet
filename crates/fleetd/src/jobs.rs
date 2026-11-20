@@ -1145,6 +1145,9 @@ pub(crate) fn build(
     let mut run = agent_binaries(config);
     run.jobs_dir = Some(config.jobs_dir.clone());
     run.job_gid = job_gid(config)?;
+    run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
     apply_limits(&mut run, config);
     run.env_passthrough
         .clone_from(&config.agent_env_passthrough);

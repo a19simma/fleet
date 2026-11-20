@@ -759,6 +759,9 @@ message Job {
   // Set by the server alone: the layer pins the claim stored on the Job (ADR-0080). Unset when
   // the server stored none. The server ignores it on input.
   JobLayerPins layer_pins = 36;
+  // Set by the server alone: the Claude login name of a Login Job (ADR-0095). Empty for a Job with
+  // no login. The server ignores it on input.
+  string claude_login = 37;
 }
 
 // The layer pins of one Job. `platform` is unset when the Job pins no Platform layer;

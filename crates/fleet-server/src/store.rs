@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::model_allowlist::{ModelAllowlist, ModelDenied};
-use fleet_core::{BoxName, Envelope, EventId, SCHEMA_VERSION};
+use fleet_core::{BoxName, Envelope, EventId, LoginName, SCHEMA_VERSION};
 use fleet_proto::v1::{
     BoxStatus, BoxView, CiRetry, CiState, GetJobTranscriptReply, GetProfileBlobReply,
     GetStatsReply, GetStatsRequest, HeartbeatRequest, Job, JobCi, JobKind, JobState, JobVerdict,
@@ -99,6 +99,7 @@ macro_rules! job_columns {
 progress, phase, branch, pr_url, error, exit_code, cancel_requested, batch_id, \
 kind, user_id, agent, profile_tools_granted, (environment_id IS NOT NULL) AS has_environment, target_job_id, parent_job_id, ci_retry_attempt, ci_retry, ci_state, ci_url, profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
 platform_layer_version, platform_layer_hash, platform_off, box_layer_version, box_layer_hash, \
+claude_login, \
 (EXTRACT(EPOCH FROM lease_expires_at) * 1000)::bigint AS lease_ms, \
 (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_ms, \
 (EXTRACT(EPOCH FROM claimed_at) * 1000)::bigint AS claimed_ms, \
@@ -207,12 +208,16 @@ const SELECT_JOB_BY_KEY: &str = concat!(
 
 const INSERT_JOB: &str = concat!(
     "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
-agent, environment_id, environment_version, ",
+agent, environment_id, environment_version, claude_login, ",
     platform_pin_columns!(),
-    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, ",
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $12, ",
     platform_pin!("$11::boolean", "2147483647"),
     ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
 );
+
+const LOGIN_STATE: &str = "SELECT login_state FROM credentials \
+WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' AND label = $2 \
+AND tombstoned_at IS NULL FOR SHARE";
 
 const STORED_PIN: &str = "SELECT environment_id, environment_version, profile_id, profile_hash, \
 platform_off FROM jobs WHERE idempotency_key = $1";
@@ -224,9 +229,9 @@ const KEY_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_ke
 const INSERT_JOB_WITH_PROFILE: &str = concat!(
     "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, user_id, \
 agent, profile_name, profile_id, profile_version, profile_hash, profile_tools_granted, \
-environment_id, environment_version, ",
+environment_id, environment_version, claude_login, ",
     platform_pin_columns!(),
-    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ",
+    ") VALUES ($1, $2, $3, $4, $5, 'swarm/' || $1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $17, ",
     platform_pin!("$16::boolean", "2147483647"),
     ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
 );
@@ -299,6 +304,8 @@ claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
 box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
+AND (claude_login IS NULL OR ($3::bigint IS NOT NULL AND EXISTS ( \
+SELECT 1 FROM managed_box mb WHERE mb.name = $1 AND mb.owner_user_id = $3))) \
 AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
@@ -593,6 +600,12 @@ pub enum StoreError {
     /// A submit named an Environment whose latest version holds a script and the submitter no
     /// longer holds `env:scripts`. The handler maps this to gRPC `PERMISSION_DENIED`.
     EnvironmentScriptsNotGranted,
+    /// A submit named a login the submitter does not hold, or came from the legacy path that has
+    /// no user. The handler maps this to gRPC `NOT_FOUND`.
+    UnknownLogin,
+    /// A submit named a login whose state is not `ready`. The handler maps this to gRPC
+    /// `FAILED_PRECONDITION`.
+    LoginNotReady,
 }
 
 impl fmt::Display for StoreError {
@@ -621,6 +634,8 @@ impl fmt::Display for StoreError {
             Self::EnvironmentScriptsNotGranted => {
                 f.write_str(fleet_proto::ERR_ENV_SCRIPTS_NOT_GRANTED)
             }
+            Self::UnknownLogin => f.write_str(fleet_proto::ERR_LOGIN_NOT_FOUND),
+            Self::LoginNotReady => f.write_str(fleet_proto::ERR_LOGIN_NOT_READY),
         }
     }
 }
@@ -648,7 +663,9 @@ impl std::error::Error for StoreError {
             | Self::CatalogTooLarge
             | Self::UnknownEnvironment
             | Self::EnvironmentWithoutVersion
-            | Self::EnvironmentScriptsNotGranted => None,
+            | Self::EnvironmentScriptsNotGranted
+            | Self::UnknownLogin
+            | Self::LoginNotReady => None,
         }
     }
 }
@@ -868,6 +885,9 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
         agent: row.try_get("agent")?,
         profile_tools_granted: row.try_get("profile_tools_granted")?,
         has_environment: row.try_get("has_environment")?,
+        claude_login: row
+            .try_get::<Option<String>, _>("claude_login")?
+            .unwrap_or_default(),
         ci_retry_attempt: u32::try_from(row.try_get::<i32, _>("ci_retry_attempt")?)
             .map_err(|_| StoreError::OutOfRange("ci retry attempt"))?,
         ci_retry: row
@@ -1421,6 +1441,18 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         if !stored {
+            if let Some(login) = &job.login {
+                let state: Option<String> = sqlx::query_scalar(LOGIN_STATE)
+                    .bind(owner)
+                    .bind(login.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                match state.as_deref() {
+                    None => return Err(StoreError::UnknownLogin),
+                    Some("ready") => {}
+                    Some(_) => return Err(StoreError::LoginNotReady),
+                }
+            }
             let profile = match &job.profile {
                 Some(name) => Some((name, self.pin_profile(&mut tx, caller, name).await?)),
                 None => None,
@@ -1458,6 +1490,7 @@ impl Store {
                     .bind(environment_id)
                     .bind(version)
                     .bind(platform_off)
+                    .bind(job.login.as_ref().map(LoginName::as_str))
                     .execute(&mut *tx)
                     .await?;
             } else {
@@ -1473,6 +1506,7 @@ impl Store {
                     .bind(environment_id)
                     .bind(version)
                     .bind(platform_off)
+                    .bind(job.login.as_ref().map(LoginName::as_str))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -1559,6 +1593,9 @@ impl Store {
             if matches!(job.environment, EnvRequest::Named(_)) {
                 return Err(StoreError::UnknownEnvironment);
             }
+            if job.login.is_some() {
+                return Err(StoreError::UnknownLogin);
+            }
             sqlx::query(INSERT_JOB)
                 .bind(id)
                 .bind(&job.key)
@@ -1571,6 +1608,7 @@ impl Store {
                 .bind(None::<i64>)
                 .bind(None::<i32>)
                 .bind(job.platform_off)
+                .bind(None::<&str>)
                 .execute(&self.pool)
                 .await?;
         }
@@ -1589,6 +1627,8 @@ impl Store {
             || stored.open_pr != job.open_pr
             || stored.target_job_id != job.target_job_id
             || stored.profile.as_ref().map(|p| p.name.as_str()) != job.profile.as_deref()
+            || (job.target_job_id.is_none()
+                && stored.claude_login != job.login.as_ref().map_or("", LoginName::as_str))
         {
             return Err(StoreError::KeyConflict);
         }

@@ -142,6 +142,12 @@ pub enum Command {
         /// Run the job without the Platform layer. Discouraged: prints a warning.
         #[arg(long)]
         no_platform_layer: bool,
+        /// Claude login the job runs under. Without it the only login is used.
+        #[arg(long, value_name = "NAME", conflicts_with = "no_login")]
+        login: Option<String>,
+        /// Run the job with no Claude login, for a stored credential.
+        #[arg(long)]
+        no_login: bool,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -925,6 +931,19 @@ fn write_status(out: &mut impl Write, scrub: &Scrub, job: &Job) -> std::io::Resu
     writeln!(out, "id: {}", scrub.ident(&job.job_id))?;
     writeln!(out, "state: {}", state_name(job))?;
     writeln!(out, "phase: {}", scrub.ident(&job.phase))?;
+    writeln!(
+        out,
+        "box: {}",
+        ident_or_dash(scrub, Some(&job.r#box).filter(|name| !name.is_empty()))
+    )?;
+    writeln!(
+        out,
+        "login: {}",
+        ident_or_dash(
+            scrub,
+            Some(&job.claude_login).filter(|name| !name.is_empty())
+        )
+    )?;
     writeln!(out, "branch: {}", ident_or_dash(scrub, job.branch.as_ref()))?;
     writeln!(out, "pr_url: {}", ident_or_dash(scrub, job.pr_url.as_ref()))?;
     writeln!(out, "exit_code: {}", or_dash(job.exit_code.as_ref()))?;
@@ -1787,12 +1806,18 @@ async fn dispatch(
             env: environment,
             no_env,
             no_platform_layer,
+            login,
+            no_login,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
+            let choice =
+                box_cmd::LoginChoice::from_flags(login.as_deref(), no_login, agent.as_deref())?;
             let prompt = read_prompt(prompt, stdin)?;
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;
+            let mut logins = session.logins;
+            let claude_login = box_cmd::submit_login(&mut logins, &choice).await?;
             let mut client = session.jobs;
             let job = client
                 .submit_job(SubmitJobRequest {
@@ -1805,7 +1830,7 @@ async fn dispatch(
                     profile: String::new(),
                     environment,
                     platform_off: no_platform_layer,
-                    claude_login: String::new(),
+                    claude_login,
                 })
                 .await?
                 .into_inner();
