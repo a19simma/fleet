@@ -16,6 +16,7 @@ pub mod graph;
 pub mod host;
 mod id;
 pub mod layer;
+pub mod login;
 pub mod model_allowlist;
 mod normalize;
 pub mod pool;
@@ -23,6 +24,7 @@ pub mod pool;
 pub mod profile;
 mod redact;
 pub mod repo;
+pub mod shell;
 pub mod stamp;
 pub mod text;
 pub mod timing;
@@ -40,6 +42,7 @@ pub use layer::{
     BoxLayer, BoxLayerMode, Composed, LayerError, LayerHash, MAX_INSTRUCTION_BYTES,
     MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
 };
+pub use login::{LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES, MAX_LOGINS_PER_USER};
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use pool::{
     COOLDOWN_BASE, COOLDOWN_CAP, CredentialLabel, LabelError, LimitReason, LimitSource,
@@ -57,6 +60,7 @@ pub use redact::{
     BOX_TOKEN_HEX_LEN, BOX_TOKEN_PREFIX, INSTALLATION_TOKEN_MIN_BODY, MIN_SECRET_LEN, PLACEHOLDER,
     Redactor,
 };
+pub use shell::{SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
 pub use validate::{
     ENV_FLAG_ALLOWLIST, MAX_BUDGET_CENTS, MAX_COMPONENT_BYTES, MAX_ENTRIES, MAX_FILE_BYTES,
     MAX_MODEL_BYTES, MAX_PATH_BYTES, MAX_RULE_BYTES, MAX_RULES, MAX_SKILL_NAME_LEN, MAX_TOOLS,

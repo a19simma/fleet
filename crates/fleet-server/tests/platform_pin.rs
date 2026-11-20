@@ -57,6 +57,7 @@ fn submit(key: &str, platform_off: bool) -> SubmitJobRequest {
         profile: String::new(),
         environment: String::new(),
         platform_off,
+        claude_login: String::new(),
     }
 }
 

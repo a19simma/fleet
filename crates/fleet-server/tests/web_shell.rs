@@ -1031,6 +1031,7 @@ async fn the_job_transcript_page_has_no_inline_style_and_known_classes(pool: PgP
         profile: String::new(),
         environment: String::new(),
         platform_off: false,
+        claude_login: String::new(),
     };
     let id = h
         .store

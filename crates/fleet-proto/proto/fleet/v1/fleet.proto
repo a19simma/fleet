@@ -883,6 +883,9 @@ message SubmitJobRequest {
   // Turns the Platform layer off for this Job (ADR-0080). False keeps the Profile's choice: it
   // never turns on a layer the Profile turned off.
   bool platform_off = 9;
+  // Claude login name (ADR-0095), validated with LoginName. Empty means no login: the CLI picks
+  // the default and the server refuses an unknown or auth_failed login.
+  string claude_login = 10;
 }
 
 message SubmitJudgeRequest {
@@ -2315,4 +2318,177 @@ message ManagedBoxInfo {
   optional string ready_at = 6;
   string last_activity_at = 7;
   optional string retire_reason = 8;
+}
+
+// Self-service Managed Box (ADR-0093). The request names no user: the owner is the User behind
+// the per-user API token. Static Box, Per-Box and shared client tokens are refused.
+service FleetMyBox {
+  rpc AddMyBox(AddMyBoxRequest) returns (MyBoxInfo);
+  rpc GetMyBox(GetMyBoxRequest) returns (MyBoxInfo);
+}
+
+message AddMyBoxRequest {}
+
+message GetMyBoxRequest {}
+
+// The caller's own live Managed Box. `state` is the ADR-0088 state name.
+message MyBoxInfo {
+  string name = 1;
+  string state = 2;
+  string created_at = 3;
+  optional string ready_at = 4;
+}
+
+// Claude login registry (ADR-0094). ReportLogin takes the box token of the box's owner. The
+// registry holds names, states and times, never a credential or file bytes.
+service FleetLogins {
+  rpc ReportLogin(ReportLoginRequest) returns (ClaudeLoginInfo);
+  rpc ListLogins(ListLoginsRequest) returns (ListLoginsReply);
+}
+
+enum LoginState {
+  LOGIN_STATE_UNSPECIFIED = 0;
+  LOGIN_STATE_PENDING = 1;
+  LOGIN_STATE_READY = 2;
+  LOGIN_STATE_AUTH_FAILED = 3;
+}
+
+// `name` must pass LoginName in fleet-core. `state` is the result of `claude auth status`.
+// `expires_at_ms` is `loginExpiresAt` when fleetd reports one.
+message ReportLoginRequest {
+  string name = 1;
+  LoginState state = 2;
+  optional uint64 expires_at_ms = 3;
+}
+
+message ClaudeLoginInfo {
+  string name = 1;
+  LoginState state = 2;
+  uint64 created_at_ms = 3;
+  optional uint64 last_checked_at_ms = 4;
+  optional uint64 expires_at_ms = 5;
+}
+
+message ListLoginsRequest {}
+
+message ListLoginsReply {
+  repeated ClaudeLoginInfo logins = 1;
+}
+
+// Box shell (ADR-0090, ADR-0096). The server relays between the client's OpenShell stream and
+// the ServeShell stream fleetd opened outbound. Data payloads are at most SHELL_FRAME_MAX bytes.
+service FleetBoxShell {
+  rpc OpenShell(stream ShellClientFrame) returns (stream ShellServerFrame);
+  rpc ServeShell(stream ShellBoxFrame) returns (stream ShellRelayFrame);
+  rpc ListShellTargets(ListShellTargetsRequest) returns (ListShellTargetsReply);
+}
+
+// The box home directory, run as the `user` uid.
+message ShellBoxHome {}
+
+// One running Job's workdir, run as that Job's uid.
+message ShellJobTarget {
+  string job_id = 1;
+}
+
+message ShellTarget {
+  oneof target {
+    ShellBoxHome box_home = 1;
+    ShellJobTarget job = 2;
+  }
+}
+
+// First client frame. An empty `box_name` means the caller's own box. `as_admin` is the
+// explicit admin override and is audited.
+message ShellOpen {
+  string box_name = 1;
+  ShellTarget target = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+  bool as_admin = 5;
+  string client_kind = 6;
+}
+
+message ShellResize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message ShellClientFrame {
+  oneof frame {
+    ShellOpen open = 1;
+    bytes data = 2;
+    ShellResize resize = 3;
+  }
+}
+
+// The session is paired with fleetd and the PTY is running.
+message ShellOpened {}
+
+enum ShellEndReason {
+  SHELL_END_REASON_UNSPECIFIED = 0;
+  SHELL_END_REASON_EXITED = 1;
+  SHELL_END_REASON_CLIENT_CLOSED = 2;
+  SHELL_END_REASON_IDLE = 3;
+  SHELL_END_REASON_HARD_LIMIT = 4;
+  SHELL_END_REASON_BOX_GONE = 5;
+  SHELL_END_REASON_PAIRING_EXPIRED = 6;
+  SHELL_END_REASON_REFUSED = 7;
+}
+
+message ShellEnded {
+  ShellEndReason reason = 1;
+  optional int32 exit_code = 2;
+}
+
+message ShellServerFrame {
+  oneof frame {
+    ShellOpened opened = 1;
+    bytes data = 2;
+    ShellEnded ended = 3;
+  }
+}
+
+// fleetd to server. `ready` is the first frame: the box offers to take one session.
+message ShellBoxReady {}
+
+message ShellBoxFrame {
+  oneof frame {
+    ShellBoxReady ready = 1;
+    bytes data = 2;
+    ShellEnded ended = 3;
+  }
+}
+
+message ShellStart {
+  ShellTarget target = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+// Server to fleetd.
+message ShellRelayFrame {
+  oneof frame {
+    ShellStart start = 1;
+    bytes data = 2;
+    ShellResize resize = 3;
+    ShellEnded close = 4;
+  }
+}
+
+// `as_admin` lists every box and needs the admin override.
+message ListShellTargetsRequest {
+  bool as_admin = 1;
+}
+
+message ShellTargetInfo {
+  string box_name = 1;
+  ShellTarget target = 2;
+  string repo = 3;
+  string claude_login = 4;
+  uint64 age_ms = 5;
+}
+
+message ListShellTargetsReply {
+  repeated ShellTargetInfo targets = 1;
 }

@@ -154,6 +154,7 @@ async fn world_with(pool: PgPool, clock: Option<Arc<dyn Clock>>) -> World {
                 profile: String::new(),
                 environment: String::new(),
                 platform_off: false,
+                claude_login: String::new(),
             },
         )
         .await

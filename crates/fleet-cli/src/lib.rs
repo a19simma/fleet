@@ -1784,6 +1784,7 @@ async fn dispatch(
                     profile: String::new(),
                     environment,
                     platform_off: no_platform_layer,
+                    claude_login: String::new(),
                 })
                 .await?
                 .into_inner();

@@ -237,6 +237,7 @@ async fn shell_log_refuses_a_job_leased_to_another_box(pool: PgPool) {
                 profile: String::new(),
                 environment: String::new(),
                 platform_off: false,
+                claude_login: String::new(),
             },
         )
         .await
