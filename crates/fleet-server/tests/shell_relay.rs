@@ -391,7 +391,16 @@ async fn another_users_job_is_refused_with_the_unknown_job_text(pool: PgPool) {
     insert_job(&rig, "job-live", rig.alice, "RUNNING").await;
     refused_job(&rig, (rig.alice, false), false, "job-bobs").await;
     refused_job(&rig, (rig.carol, true), true, "job-bobs").await;
-    refused_job(&rig, (rig.bob, false), false, "job-live").await;
+    let foreign_box = Session::open(
+        &rig,
+        (rig.bob, false),
+        job_open_frame(&rig.box_name, false, "job-live"),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(foreign_box.code(), Code::PermissionDenied);
+    assert_eq!(foreign_box.message(), SHELL_NOT_PERMITTED);
     assert_eq!(audit(&rig).await.len(), 0);
     control_job_opens(&rig, "job-live").await;
 }
