@@ -9,6 +9,7 @@ pub mod config;
 pub mod credential;
 pub mod edit;
 pub mod env;
+pub mod exec;
 pub mod host;
 pub mod inline_review;
 pub mod layer;
@@ -38,6 +39,7 @@ use clap::{Parser, Subcommand};
 use fleet_core::environment::EnvironmentName;
 use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
+use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
 use fleet_proto::v1::fleet_credential_pools_client::FleetCredentialPoolsClient;
 use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
@@ -111,6 +113,8 @@ It runs without the shared Platform instructions, and the Job records platform=o
 pub enum Command {
     /// List every box and what it is doing.
     List,
+    /// Open a shell in your box or in one of its running jobs. Needs a per-user API token.
+    Exec(exec::ExecArgs),
     /// Submit a job and print its id.
     Submit {
         /// Repository the job works in.
@@ -525,6 +529,8 @@ pub enum CliError {
     Credential(CredentialNotice),
     /// A command was refused with fixed text that is not a credential notice.
     Refused(&'static str),
+    /// A shell opened by `fleet exec` exited with this non-zero status.
+    ShellExit(u8),
     /// A local conflict with fixed text: a held store lock, an existing name, the active ref
     /// or a Baseline.
     Conflict(&'static str),
@@ -561,6 +567,7 @@ impl CliError {
             Self::NoTimingReport => 3,
             Self::Conflict(_) => 4,
             Self::Content(_) => 5,
+            Self::ShellExit(code) => *code,
             Self::Connect(_)
             | Self::Rpc(_)
             | Self::Io(_)
@@ -770,6 +777,7 @@ impl fmt::Display for CliError {
             ),
             Self::Io(e) => write!(f, "{e}"),
             Self::JobEnded(state) => write!(f, "job ended {state}"),
+            Self::ShellExit(code) => write!(f, "shell exited with status {code}"),
             Self::NoTimingReport => write!(f, "no timing report for this job"),
             Self::Credential(notice) => f.write_str(notice.text()),
             Self::TokenNotDelivered { id } => write!(
@@ -821,6 +829,7 @@ struct Session {
     retro: retro::RetroClient,
     edit: edit::EditClient,
     environments: env::EnvironmentsClient,
+    shell: exec::ShellClient,
     layers: layer::LayersClient,
     inline: inline_review::InlineClient,
     scrub: Scrub,
@@ -840,15 +849,25 @@ impl tonic::service::Interceptor for Bearer {
 }
 
 async fn open_channel(config: &Config, timeouts: bool) -> Result<Channel, CliError> {
+    open_channel_with(config, timeouts, true).await
+}
+
+async fn open_channel_with(
+    config: &Config,
+    timeouts: bool,
+    request_timeout: bool,
+) -> Result<Channel, CliError> {
     let mut endpoint = Endpoint::from_shared(config.server.clone())
         .map_err(|e| CliError::Connect(e.to_string()))?;
     if timeouts {
         endpoint = endpoint
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
+        if request_timeout {
+            endpoint = endpoint.timeout(REQUEST_TIMEOUT);
+        }
     }
     if config.uses_tls() {
         let mut tls = ClientTlsConfig::new().with_webpki_roots();
@@ -991,12 +1010,20 @@ fn resolve(
 }
 
 async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> {
+    session_with(env, timeouts, true).await
+}
+
+async fn session_with(
+    env: &Resolution,
+    timeouts: bool,
+    request_timeout: bool,
+) -> Result<Session, CliError> {
     let resolved = env.as_ref().map_err(Clone::clone)?;
     let config = &resolved.config;
     if let Some(warning) = config.token_warning() {
         let _ = writeln!(std::io::stderr(), "fleet: warning: {warning}");
     }
-    let channel = open_channel(config, timeouts).await?;
+    let channel = open_channel_with(config, timeouts, request_timeout).await?;
     let token = bearer(config)?;
     Ok(Session {
         scrub: resolved.scrub.clone(),
@@ -1036,6 +1063,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
         inline: FleetProfilesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(fleet_proto::MAX_INLINE_REPLY_BYTES),
+        shell: FleetBoxShellClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })
@@ -1798,6 +1827,18 @@ async fn dispatch(
         Command::Watch { id } => {
             let mut session = session(env, timeouts).await?;
             watch::watch(&mut session.jobs, &session.scrub, &id, out).await?;
+        }
+        Command::Exec(args) => {
+            let mut session = session_with(env, timeouts, false).await?;
+            let deadline = timeouts.then_some(REQUEST_TIMEOUT);
+            exec::command(
+                args,
+                &mut session.shell,
+                &session.scrub,
+                (tty, deadline),
+                (stdin, out),
+            )
+            .await?;
         }
         Command::Submit {
             repo,

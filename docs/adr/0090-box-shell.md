@@ -1,6 +1,6 @@
 # Box shell
 
-Status: Proposed 2026-11-20. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`) is built, not wired: the flag defaults to off, and fleetd's `ServeShell` loop and the `fleet exec` client are not built. Phase 1 builds none of it. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the Job's uid. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092.
+Status: Proposed 2026-11-20. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`) is built, not wired: the flag defaults to off, fleetd's `ServeShell` loop and the `fleet exec` client (ADR-0096) are built, and the flag keeps the whole path off until it is enabled. Phase 1 builds none of it. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the Job's uid. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092.
 
 ## Context
 
