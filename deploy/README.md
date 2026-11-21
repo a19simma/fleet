@@ -367,6 +367,7 @@ Set these in `/etc/fleetd/config.toml`, which must be root-owned, mode 0644, not
 | `hook_socket_uid` | `FLEETD_HOOK_SOCKET_UID` | the numeric uid of `fleetd` (`id -u fleetd`) |
 | `hook_socket_group` | `FLEETD_HOOK_SOCKET_GROUP` | `"fleet-work"` |
 | `job_group` | `FLEETD_JOB_GROUP` | `"fleet-work"` |
+| `job_user` | `FLEETD_JOB_USER` | unset, which refuses every Job-target shell. The account whose uid and gid a Job-target shell runs as (ADR-0090). fleetd refuses uid 0 and its own uid |
 | `tool_cache_uid` | `FLEETD_TOOL_CACHE_UID` | the numeric uid of `fleet-job` (`id -u fleet-job`), required when `[mise]` is set |
 | `jobs_dir` | `FLEETD_JOBS_DIR` | `"/var/lib/fleet/jobs"` |
 | `claude_bin` | none | `"/usr/local/bin/claude-real"`, required: an unset or relative value stops startup in this mode |
@@ -378,6 +379,7 @@ hook_socket = "/run/fleet/hook/hook.sock"
 hook_socket_uid = 996
 hook_socket_group = "fleet-work"
 job_group = "fleet-work"
+job_user = "fleet-job"
 jobs_dir = "/var/lib/fleet/jobs"
 claude_bin = "/usr/local/bin/claude-real"
 ```

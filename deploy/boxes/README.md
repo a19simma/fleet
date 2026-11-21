@@ -164,6 +164,12 @@ or have the wiring build `kube::Config` by hand from `KUBERNETES_SERVICE_HOST`, 
 
 The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress only, so egress to the API server needs no change. Ingress for port 7073 from `fleet-boxes` pods is the enrolment vertical's change (ADR-0092).
 
+## Blocked: Job-target shell and the logins root
+
+`deploy/fleetd-systemd.service` sets `ProtectHome=yes`. The logins root is `~/.claude-logins/<name>/` (ADR-0087), under `/home`, so fleetd cannot see it under that unit. Job login routing and the login directory share (ADR-0095) stay blocked on a systemd box until the unit or the logins root moves. The shipped unit sandbox is unchanged here.
+
+The polkit draft `deploy/polkit/60-fleet-shell.rules.draft` is not applied. It allows `fleetd` to start, stop, kill and reset `fleet-shell@<id>.service` only. Polkit cannot see the `User=` of a transient unit, so it cannot forbid `User=root` or `User=fleetd`: fleetd enforces that before it calls `systemd-run`.
+
 ## Unverified
 
 - Filesystem PV for the home under Kata: served over virtio-fs, and `ReadWriteOncePod` honoured. No filesystem PV has run under Kata here yet.
