@@ -394,6 +394,28 @@ else
   echo "ok: relative --root rejected"
 fi
 
+deploy_dir=$(cd "$here/.." && pwd)
+shipped_line() {
+  file=$1
+  line=$2
+  if grep -qx -e "$line" "$deploy_dir/$file"; then
+    echo "ok: $file carries $line"
+  else
+    echo "FAIL: $file lacks the line $line" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+shipped_line fleetd-systemd.service 'ProtectHome=tmpfs'
+shipped_line fleetd-systemd.service 'BindReadOnlyPaths=-/home/user/.claude-logins'
+shipped_line fleet-agent@.service 'ProtectHome=tmpfs'
+shipped_line fleet-agent@.service 'SupplementaryGroups=fleet-login'
+shipped_line fleet-agent@.service 'BindPaths=-/home/user/.claude-logins'
+shipped_line fleet-agent@.service 'ReadWritePaths=-/home/user/.claude-logins'
+shipped_line sysusers.d/fleet.conf 'g fleet-login -'
+shipped_line sysusers.d/fleet.conf 'm fleet-job fleet-login'
+shipped_line tmpfiles.d/fleet.conf 'd /home/user/.claude-logins 2775 root fleet-login -'
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed" >&2
   exit 1
