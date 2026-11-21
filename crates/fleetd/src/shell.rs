@@ -59,6 +59,10 @@ pub const DEFAULT_SHELL: &str = "/bin/bash";
 /// First reconnect delay after a failed `ServeShell` stream.
 pub const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 
+/// How long a finished session waits for the server to close its stream, so the end frame
+/// queued last is flushed before the call is dropped.
+const END_DRAIN: Duration = Duration::from_secs(5);
+
 /// Longest reconnect delay.
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -819,7 +823,9 @@ impl ShellService {
         tokio::pin!(bridge);
         tokio::pin!(session);
         tokio::select! {
-            _ = &mut session => {}
+            _ = &mut session => {
+                let _ = tokio::time::timeout(END_DRAIN, &mut bridge).await;
+            }
             () = &mut bridge => {
                 session.await;
             }

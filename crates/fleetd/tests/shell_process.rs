@@ -14,21 +14,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use fleet_proto::v1::fleet_box_shell_server::{FleetBoxShell, FleetBoxShellServer};
 use fleet_proto::v1::shell_box_frame::Frame as BoxFrame;
 use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{
-    ShellBoxFrame, ShellBoxHome, ShellEndReason, ShellEnded, ShellJobTarget, ShellRelayFrame,
-    ShellStart, ShellTarget,
+    ListShellTargetsReply, ListShellTargetsRequest, ShellBoxFrame, ShellBoxHome, ShellClientFrame,
+    ShellEndReason, ShellEnded, ShellJobTarget, ShellRelayFrame, ShellServerFrame, ShellStart,
+    ShellTarget,
 };
 use fleetd::shell::{
     BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellProcess, ShellService, ShellSite,
     ShellSites, ShellSpec, SystemdShellLauncher,
 };
+use fleetd::token::Token;
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
-use tokio::sync::{mpsc, watch};
-use tonic::Status;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::codegen::BoxStream;
+use tonic::{Request, Response, Status, Streaming};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type Relay = mpsc::Sender<Result<ShellRelayFrame, Status>>;
@@ -214,6 +219,86 @@ async fn pty_round_trip_then_close_ends_the_unit() -> TestResult {
     assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
     assert!(tokio::time::timeout(WIDE, harness.session).await??);
     assert_gone(pid).await
+}
+
+struct LateReader(Mutex<Option<oneshot::Sender<Option<ShellEnded>>>>);
+
+#[tonic::async_trait]
+impl FleetBoxShell for LateReader {
+    type OpenShellStream = BoxStream<ShellServerFrame>;
+    type ServeShellStream = BoxStream<ShellRelayFrame>;
+
+    async fn open_shell(
+        &self,
+        _request: Request<Streaming<ShellClientFrame>>,
+    ) -> Result<Response<Self::OpenShellStream>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn list_shell_targets(
+        &self,
+        _request: Request<ListShellTargetsRequest>,
+    ) -> Result<Response<ListShellTargetsReply>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn serve_shell(
+        &self,
+        request: Request<Streaming<ShellBoxFrame>>,
+    ) -> Result<Response<Self::ServeShellStream>, Status> {
+        let mut inbound = request.into_inner();
+        let report = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = inbound.message().await;
+            let _ = tx.send(Ok(start_frame())).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut seen = None;
+            while let Ok(Some(frame)) = inbound.message().await {
+                if let Some(BoxFrame::Ended(ended)) = frame.frame {
+                    seen = Some(ended);
+                    break;
+                }
+            }
+            if let Some(report) = report {
+                let _ = report.send(seen);
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+#[tokio::test]
+async fn a_shell_that_exits_at_once_still_delivers_its_end_to_a_slow_reader() -> TestResult {
+    let (report, reported) = oneshot::channel();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(FleetBoxShellServer::new(LateReader(Mutex::new(Some(
+                report,
+            )))))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(url)?
+        .connect()
+        .await?;
+    let launcher = LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), "exit 0".to_owned()]);
+    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())));
+    let (stop, stop_rx) = watch::channel(false);
+    let offer = tokio::spawn(async move {
+        service
+            .run(channel, Token::new("shell-test-token"), stop_rx)
+            .await;
+    });
+    let ended = tokio::time::timeout(WIDE, reported)
+        .await??
+        .ok_or("the box stream closed without an end frame")?;
+    assert_eq!(ended.reason, i32::from(ShellEndReason::Exited));
+    let _ = stop.send(true);
+    tokio::time::timeout(WIDE, offer).await??;
+    server.abort();
+    Ok(())
 }
 
 struct Flag(Arc<AtomicBool>);
