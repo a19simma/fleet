@@ -165,3 +165,35 @@ async fn a_token_of_another_user_cannot_report_for_the_box(pool: PgPool) {
     assert_eq!(fresh.code(), Code::PermissionDenied);
     assert_eq!(rows(&pool).await, before);
 }
+
+#[sqlx::test]
+async fn concurrent_reports_at_four_logins_end_at_the_cap(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for n in 0..4 {
+        svc.report_login(report(alice, &sbx, &format!("l{n}"), LoginState::Ready))
+            .await
+            .unwrap();
+    }
+    let attempts: Vec<_> = ["x", "y", "z"]
+        .into_iter()
+        .map(|name| {
+            let svc = svc.clone();
+            let request = report(alice, &sbx, name, LoginState::Ready);
+            tokio::spawn(async move { svc.report_login(request).await })
+        })
+        .collect();
+    let mut won = 0;
+    for attempt in attempts {
+        match attempt.await.unwrap() {
+            Ok(_) => won += 1,
+            Err(refused) => {
+                assert_eq!(refused.code(), Code::ResourceExhausted);
+                assert_eq!(refused.message(), LOGIN_CAP_REACHED);
+            }
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(rows(&pool).await.len(), 5);
+}
