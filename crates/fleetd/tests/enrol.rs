@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fleet_proto::EnrolRefusal;
 use fleet_proto::v1::enrol_service_server::{EnrolService, EnrolServiceServer};
 use fleet_proto::v1::fleet_ingest_server::{FleetIngest, FleetIngestServer};
 use fleet_proto::v1::{
@@ -38,10 +39,14 @@ struct Stub {
     name: String,
     reply_name: Option<String>,
     refuse: bool,
+    refusal: Option<EnrolRefusal>,
+    bare_refusals: usize,
+    marked_after: Option<usize>,
     garbage: bool,
     hang: bool,
     ready_rule: bool,
     issued: Arc<AtomicUsize>,
+    attempts: Arc<AtomicUsize>,
     enrols: Arc<Mutex<Vec<Seen>>>,
     heartbeats: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -82,7 +87,20 @@ impl EnrolService for Stub {
             std::future::pending::<()>().await;
         }
         if self.refuse {
-            return Err(Status::unauthenticated("SECRETTEXT enrolment refused"));
+            return Err(self.refusal.map_or_else(
+                || Status::unauthenticated("SECRETTEXT enrolment refused"),
+                |marker| marker.status("SECRETTEXT enrolment refused"),
+            ));
+        }
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.bare_refusals {
+            return Err(Status::unauthenticated("SECRETTEXT proxy restarting"));
+        }
+        if self
+            .marked_after
+            .is_some_and(|after| self.issued.load(Ordering::SeqCst) >= after)
+        {
+            return Err(EnrolRefusal::BoxTokenInvalid.status("SECRETTEXT token revoked"));
         }
         let n = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(Response::new(EnrolBoxResponse {
@@ -248,6 +266,85 @@ async fn a_refusal_is_retried_and_never_echoes_the_server_text() {
     assert_eq!(failure, EnrolFailure::Rpc(Code::Unauthenticated));
     assert!(!format!("{failure} {failure:?}").contains("SECRETTEXT"));
     assert!(refusing.enrols.lock().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn a_marked_refusal_stops_the_boot_at_once_for_every_marker() {
+    for marker in EnrolRefusal::ALL {
+        let mut refusing = stub(86_400);
+        refusing.refuse = true;
+        refusing.refusal = Some(marker);
+        let addr = serve(refusing.clone());
+        let (_dir, path) = token_file("proj");
+        let got = tokio::time::timeout(
+            WIDE,
+            Enrolment::boot(
+                GrpcEnroller::new(&format!("http://{addr}")).unwrap(),
+                path,
+                SystemRandom::new(),
+                Timing {
+                    boot: Duration::from_secs(15),
+                    ..fast()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let failure = got.err().unwrap();
+        assert_eq!(failure, EnrolFailure::Refused(marker));
+        assert!(!format!("{failure} {failure:?}").contains("SECRETTEXT"));
+        assert_eq!(refusing.enrols.lock().unwrap().len(), 1, "{marker:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_bare_unauthenticated_is_retried_until_the_server_answers() {
+    let mut restarting = stub(86_400);
+    restarting.bare_refusals = 2;
+    let addr = serve(restarting.clone());
+    let (_dir, path) = token_file("proj");
+    let enrolment = tokio::time::timeout(
+        WIDE,
+        Enrolment::boot(
+            GrpcEnroller::new(&format!("http://{addr}")).unwrap(),
+            path,
+            SystemRandom::new(),
+            Timing {
+                boot: Duration::from_secs(15),
+                ..fast()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(enrolment.token().current().as_str(), token(1));
+    assert_eq!(restarting.enrols.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_marked_refusal_ends_the_renewal_without_another_call() {
+    let mut revoking = stub(3);
+    revoking.marked_after = Some(1);
+    let addr = serve(revoking.clone());
+    let (_dir, path) = token_file("proj");
+    let enrolment = Enrolment::boot(
+        GrpcEnroller::new(&format!("http://{addr}")).unwrap(),
+        path,
+        SystemRandom::new(),
+        fast(),
+    )
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(WIDE, enrolment.renew(std::future::pending()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ended.err(),
+        Some(EnrolFailure::Refused(EnrolRefusal::BoxTokenInvalid))
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(revoking.enrols.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

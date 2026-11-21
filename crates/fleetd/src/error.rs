@@ -51,8 +51,7 @@ impl Error {
     pub fn exit_status(&self) -> u8 {
         match self {
             Self::Enrol(
-                crate::enrol::EnrolFailure::TokenExpired
-                | crate::enrol::EnrolFailure::Rpc(tonic::Code::Unauthenticated),
+                crate::enrol::EnrolFailure::TokenExpired | crate::enrol::EnrolFailure::Refused(_),
             ) => crate::enrol::TERMINAL_EXIT_STATUS,
             _ => 1,
         }
