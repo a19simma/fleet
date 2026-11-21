@@ -243,24 +243,6 @@ impl FromStr for CredentialLabel {
 mod tests {
     use super::*;
 
-    fn round_trip<T: Copy + PartialEq + fmt::Debug + fmt::Display>(
-        all: &[T],
-        table: &[(T, &str)],
-        wire: fn(T) -> &'static str,
-        parse: fn(&str) -> Option<T>,
-    ) {
-        assert_eq!(all.len(), table.len());
-        for (i, &(v, name)) in table.iter().enumerate() {
-            assert_eq!(all.get(i), Some(&v));
-            assert_eq!(wire(v), name);
-            assert_eq!(v.to_string(), name);
-            assert_eq!(parse(name), Some(v));
-            assert_eq!(parse(&name.to_uppercase()), None);
-            assert_eq!(parse(&format!("{name} ")), None);
-        }
-        assert_eq!(parse(""), None);
-    }
-
     #[test]
     fn pool_constants_match_adr() {
         assert_eq!(MAX_POOL_SIZE, 8);
@@ -269,78 +251,6 @@ mod tests {
         assert_eq!(COOLDOWN_BASE, Duration::from_mins(15));
         assert_eq!(COOLDOWN_CAP, Duration::from_secs(21_600));
         assert_eq!(MAX_LABEL_BYTES, 64);
-    }
-
-    #[test]
-    fn window_round_trips_every_variant() {
-        round_trip(
-            Window::ALL,
-            &[
-                (Window::FiveHour, "five_hour"),
-                (Window::SevenDay, "seven_day"),
-                (Window::SevenDayOpus, "seven_day_opus"),
-                (Window::SevenDaySonnet, "seven_day_sonnet"),
-                (Window::Requests, "requests"),
-                (Window::Tokens, "tokens"),
-                (Window::InputTokens, "input_tokens"),
-                (Window::OutputTokens, "output_tokens"),
-                (Window::Primary, "primary"),
-                (Window::Secondary, "secondary"),
-                (Window::Balance, "balance"),
-                (Window::Unknown, "unknown"),
-            ],
-            Window::wire_name,
-            Window::from_wire_name,
-        );
-    }
-
-    #[test]
-    fn limit_status_round_trips_every_variant() {
-        round_trip(
-            LimitStatus::ALL,
-            &[
-                (LimitStatus::Ok, "ok"),
-                (LimitStatus::Warning, "warning"),
-                (LimitStatus::Exhausted, "exhausted"),
-                (LimitStatus::Disabled, "disabled"),
-            ],
-            LimitStatus::wire_name,
-            LimitStatus::from_wire_name,
-        );
-    }
-
-    #[test]
-    fn limit_source_round_trips_every_variant() {
-        round_trip(
-            LimitSource::ALL,
-            &[
-                (LimitSource::Header, "header"),
-                (LimitSource::CliEvent, "cli_event"),
-                (LimitSource::ErrorBody, "error_body"),
-                (LimitSource::Probe, "probe"),
-                (LimitSource::Manual, "manual"),
-            ],
-            LimitSource::wire_name,
-            LimitSource::from_wire_name,
-        );
-    }
-
-    #[test]
-    fn limit_reason_round_trips_every_variant() {
-        round_trip(
-            LimitReason::ALL,
-            &[
-                (LimitReason::RateLimited, "rate_limited"),
-                (LimitReason::UsageLimit, "usage_limit"),
-                (LimitReason::SpendLimit, "spend_limit"),
-                (LimitReason::InsufficientQuota, "insufficient_quota"),
-                (LimitReason::AuthFailed, "auth_failed"),
-                (LimitReason::Cooldown, "cooldown"),
-                (LimitReason::None, "none"),
-            ],
-            LimitReason::wire_name,
-            LimitReason::from_wire_name,
-        );
     }
 
     #[test]

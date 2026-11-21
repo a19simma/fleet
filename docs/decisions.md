@@ -260,3 +260,35 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** A. `linux_uid` and `fleet-forge` `live` stay separate because mise runs them by name. Shared `fleetd` helpers are declared once in `tests/it/main.rs` (clippy `duplicate_mod`).
 **By:** agent.
 
+
+## 2026-11-21: test-diet phase 2 step 2, fleet-core cut
+
+**Question:** two DELETE rows named a `fleet-proto` test file as cover, chosen from file names. Do they hold?
+**Why it arose:** the red proof deletes the production check and expects the named test to fail.
+**Options:** (A) delete the unit tests; (B) reclassify per row after the red proof.
+**Answer:** B. `catalog_contract` fails when `CatalogKind::Skill` renames, so the `kind_wire_names` unit test is deleted. `credential_host` never calls `host_kind` or `needs_host`, so those rows became CONVERT and sit in the new `credential_kind` table test in `fleet-core/tests/it`.
+**By:** agent.
+
+**Question:** the envelope and `Source` JSON rows were marked covered by the fleetd ingest and forwarder tests. Do they hold?
+**Why it arose:** removing `skip_serializing_if` from an optional field and breaking `Source::from_str` left every ingest, forwarder, peek, heartbeat and store test green.
+**Options:** (A) delete anyway; (B) convert into a `fleet-core` feature test.
+**Answer:** B. `envelope_wire` pins source names, the `box` key, optional field omission and an old record without the newer fields. The box rename, the `Source` serde rename and the `EventId` string form stay covered by the fleetd tests and their unit tests are deleted.
+**By:** agent.
+
+**Question:** keep `pool::tests::pool_constants_match_adr`, which the table deletes?
+**Why it arose:** no test pins the numeric values of `MAX_CREDENTIAL_REQUEUES`, `MAX_EXHAUSTED_WAIT` or the pool `MAX_LABEL_BYTES`; server tests use the constants symbolically.
+**Options:** (A) delete and lose the ADR value guard; (B) keep the one test.
+**Answer:** B. It is a type-level pin of ADR values and costs one test. The four enum round-trip tests are deleted: a renamed wire name fails the `cred_limit_*` server tests on the database CHECK constraints.
+**By:** agent.
+
+**Question:** keep `transcript::tests::fallback_is_built_once_per_line`?
+**Why it arose:** it guards a build-once optimisation behind a `cfg(test)` counter. Removing the optimisation changes no output, so no other test can go red.
+**Options:** (A) delete and lose the guard; (B) keep as is.
+**Answer:** B. A red proof is impossible, so the brief forbids the delete.
+**By:** agent.
+
+**Question:** delete `repo::tests::verdict_holds_its_fields`?
+**Why it arose:** it checks the derives of a plain struct.
+**Options:** (A) delete; (B) keep.
+**Answer:** A. Dropping `Clone`, `PartialEq` and `Eq` from `RepoVerdict` fails the build of `fleet-server`, which uses them in production code.
+**By:** agent.

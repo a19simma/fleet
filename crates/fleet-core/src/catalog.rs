@@ -498,19 +498,6 @@ mod tests {
         assert!(!err.to_string().contains("Secret"));
     }
 
-    #[test]
-    fn kind_wire_names() {
-        let names = [
-            (CatalogKind::Skill, "skill"),
-            (CatalogKind::Subagent, "subagent"),
-            (CatalogKind::Tool, "tool"),
-            (CatalogKind::Context, "context"),
-        ];
-        for (kind, want) in names {
-            assert_eq!(kind.to_string(), want);
-        }
-    }
-
     fn entry(kind: CatalogKind, id: &str, name: &str, enabled: bool) -> CatalogEntry {
         let item = CatalogItem::new(kind, id, name, "1.0.0").unwrap_or_else(|_| unreachable!());
         CatalogEntry::new(item, enabled)

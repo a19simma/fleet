@@ -755,16 +755,4 @@ mod tests {
         assert!(!err.to_string().contains("hunter2"));
         assert!(!format!("{err:?}").contains("hunter2"));
     }
-
-    #[test]
-    fn verdict_holds_its_fields() {
-        let v = RepoVerdict {
-            canonical_path: "o/r".into(),
-            read: true,
-            push: None,
-            login: Some("bot".into()),
-        };
-        assert_eq!(v.clone(), v);
-        assert_eq!(v.push, None);
-    }
 }

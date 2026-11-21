@@ -491,46 +491,6 @@ pub fn fingerprint(secret: &Secret) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn is_agent_anthropic_api_key() {
-        assert!(CredentialKind::AnthropicApiKey.is_agent());
-    }
-
-    #[test]
-    fn is_agent_claude_subscription_token() {
-        assert!(CredentialKind::ClaudeSubscriptionToken.is_agent());
-    }
-
-    #[test]
-    fn is_agent_codex_api_key() {
-        assert!(CredentialKind::CodexApiKey.is_agent());
-    }
-
-    #[test]
-    fn is_agent_kimi_membership_key() {
-        assert!(CredentialKind::KimiMembershipKey.is_agent());
-    }
-
-    #[test]
-    fn is_agent_kimi_platform_key() {
-        assert!(CredentialKind::KimiPlatformKey.is_agent());
-    }
-
-    #[test]
-    fn is_agent_github_pat() {
-        assert!(!CredentialKind::GithubPat.is_agent());
-    }
-
-    #[test]
-    fn is_agent_github_app() {
-        assert!(!CredentialKind::GithubApp.is_agent());
-    }
-
-    #[test]
-    fn is_agent_forgejo_pat() {
-        assert!(!CredentialKind::ForgejoPat.is_agent());
-    }
-
     use std::fmt::Write as _;
 
     use super::*;
@@ -540,19 +500,6 @@ mod tests {
     const STATIC: CredentialShape = CredentialShape::StaticSecret;
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-
-    #[test]
-    fn github_app_is_listed_and_installation_token_is_not() {
-        assert!(CredentialKind::ALL.contains(&CredentialKind::GithubApp));
-        assert_eq!(
-            CredentialKind::from_wire_name("github_app"),
-            Some(CredentialKind::GithubApp)
-        );
-        assert_eq!(
-            CredentialKind::from_wire_name("github_installation_token"),
-            None
-        );
-    }
 
     const BOT_EMAIL: &str = "12345+fleet-bot[bot]@users.noreply.github.com";
 
@@ -702,14 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn only_github_kinds_are_forge() {
-        for kind in CredentialKind::ALL {
-            let want = matches!(kind, CredentialKind::GithubPat | CredentialKind::GithubApp);
-            assert_eq!(kind.is_forge(), want, "{}", kind.wire_name());
-        }
-    }
-
-    #[test]
     fn installation_id_accepts_valid_values() {
         assert_eq!(parse_installation_id("1"), Ok(1));
         assert_eq!(parse_installation_id("12345678"), Ok(12_345_678));
@@ -772,33 +711,6 @@ mod tests {
                 "{input:?}"
             );
         }
-    }
-
-    #[test]
-    fn wire_names_round_trip_for_every_kind() {
-        let names: Vec<_> = CredentialKind::ALL.iter().map(|k| k.wire_name()).collect();
-        assert_eq!(
-            names,
-            [
-                "anthropic_api_key",
-                "claude_subscription_token",
-                "github_pat",
-                "github_app",
-                "forgejo_pat",
-                "kimi_membership_key",
-                "kimi_platform_key",
-                "codex_api_key"
-            ]
-        );
-        for kind in CredentialKind::ALL {
-            assert_eq!(CredentialKind::from_wire_name(kind.wire_name()), Some(kind));
-        }
-        assert_eq!(CredentialKind::from_wire_name("nope"), None);
-        assert_eq!(
-            CredentialShape::RefreshingFile.wire_name(),
-            "refreshing_file"
-        );
-        assert_eq!(STATIC.wire_name(), "static_secret");
     }
 
     #[test]
@@ -1056,21 +968,6 @@ mod tests {
             "forgejo_pat must be 40 lowercase hex characters"
         );
         assert!(!CredentialKind::ForgejoPat.is_forge());
-    }
-
-    #[test]
-    fn host_kind_and_host_need_follow_the_kind() {
-        for kind in CredentialKind::ALL {
-            let forgejo = kind == CredentialKind::ForgejoPat;
-            assert_eq!(kind.needs_host(), forgejo, "{}", kind.wire_name());
-            let want = if forgejo {
-                HostKind::Forgejo
-            } else {
-                HostKind::Github
-            };
-            assert_eq!(kind.host_kind(), want, "{}", kind.wire_name());
-        }
-        assert_eq!(GITHUB_HOST, "github.com");
     }
 
     #[test]
