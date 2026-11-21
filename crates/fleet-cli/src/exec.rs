@@ -8,6 +8,14 @@
 //! bytes arrive, so a terminal program works; no byte of it is logged. The terminal leaves raw
 //! mode on every exit path through a drop guard, including a panic and a signal.
 //!
+//! Signal handlers for resize and stop requests are set up once the server has accepted the
+//! open, so Ctrl-C and SIGTERM keep their default effect while the targets are listed and the
+//! picker runs. Shell output goes through the [`OutputFilter`] with `--as-admin` (off with
+//! `--raw-output`) or with `--filter-output`; otherwise it is written as it arrives. A data
+//! frame over `SHELL_FRAME_MAX` is refused. When a shell that opened ends, for any reason, the
+//! terminal gets a reset sequence that leaves the alternate screen and the mouse, bracketed
+//! paste and hidden-cursor modes.
+//!
 //! The picker is a `nucleo-picker` fuzzy finder drawn on standard error. It needs a terminal on
 //! standard input and standard error and a `TERM` that is set and not `dumb`. Without them, or
 //! when the fuzzy picker cannot start, a numbered list on the terminal takes its place. The
@@ -26,14 +34,14 @@ use fleet_proto::v1::shell_server_frame::Frame as ServerFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{
     ListShellTargetsRequest, ShellBoxHome, ShellClientFrame, ShellEndReason, ShellEnded,
-    ShellJobTarget, ShellOpen, ShellResize, ShellTarget, ShellTargetInfo,
+    ShellJobTarget, ShellOpen, ShellResize, ShellServerFrame, ShellTarget, ShellTargetInfo,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
-use tonic::{Code, Status};
+use tonic::{Code, Status, Streaming};
 
 use super::{Bearer, CliError, Scrub};
 
@@ -85,6 +93,20 @@ pub struct ExecArgs {
     /// Use the admin override: list and open any box. The audit row records it.
     #[arg(long)]
     pub as_admin: bool,
+    /// Write shell output to the terminal as it arrives, even with `--as-admin`.
+    #[arg(long, conflicts_with = "filter_output")]
+    pub raw_output: bool,
+    /// Drop terminal control strings and reply-eliciting sequences from shell output.
+    #[arg(long)]
+    pub filter_output: bool,
+}
+
+impl ExecArgs {
+    /// True when shell output goes through the [`OutputFilter`]: always with `--filter-output`,
+    /// and with `--as-admin` unless `--raw-output` is given.
+    pub(crate) const fn filters_output(&self) -> bool {
+        self.filter_output || (self.as_admin && !self.raw_output)
+    }
 }
 
 /// One thing a shell can open in: a box home or a running Job.
@@ -329,6 +351,15 @@ pub(crate) trait Terminal {
 
     /// Waits for the next resize or stop request.
     fn event(&mut self) -> impl Future<Output = Event> + Send;
+
+    /// Starts listening for resize and stop requests. The shell loop calls it once the server
+    /// has accepted the open, so a stop request before that keeps its default effect and no
+    /// stale request reaches the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Io`] when a signal handler cannot be set up.
+    fn watch(&mut self) -> Result<(), CliError>;
 }
 
 struct RawGuard<T: Terminal> {
@@ -366,6 +397,161 @@ pub(crate) struct Console<T, F, O> {
 pub(crate) struct Settings {
     pub(crate) interactive: bool,
     pub(crate) deadline: Option<Duration>,
+    pub(crate) filter_output: bool,
+}
+
+const FRAME_TOO_LARGE: &str = "the shell sent an oversized frame";
+const TERMINAL_RESET: &[u8] = b"\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?25h\x1b[0m";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FilterState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Str,
+    StrEsc,
+    StrC2,
+    C2,
+}
+
+const CSI_HOLD_MAX: usize = 64;
+
+/// Drops from shell output what lets a program inside the box drive the local terminal: OSC,
+/// DCS, APC, PM and SOS strings, and the CSI sequences that make a terminal reply on standard
+/// input (`t`, `n` and `c` finals) together with `ESC Z`. Colour, cursor and text pass.
+///
+/// The state survives between frames, so a sequence split across two frames is dropped whole.
+/// The C1 forms are recognised only as UTF-8 (`C2 xx`): a raw `0x80..=0x9f` byte is a UTF-8
+/// continuation byte and passes. A sequence still open at [`OutputFilter::finish`] is dropped.
+#[derive(Debug, Default)]
+pub(crate) struct OutputFilter {
+    state: FilterState,
+    held: Vec<u8>,
+}
+
+impl OutputFilter {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            self.step(byte, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.state = FilterState::Ground;
+        self.held.clear();
+    }
+
+    fn open_csi(&mut self, introducer: &[u8]) {
+        self.held.clear();
+        self.held.extend_from_slice(introducer);
+        self.state = FilterState::Csi;
+    }
+
+    fn step(&mut self, byte: u8, out: &mut Vec<u8>) {
+        match self.state {
+            FilterState::Ground => match byte {
+                0x1b => self.state = FilterState::Esc,
+                0xc2 => self.state = FilterState::C2,
+                _ => out.push(byte),
+            },
+            FilterState::C2 => match byte {
+                0x9d | 0x90 | 0x9f | 0x9e | 0x98 => self.state = FilterState::Str,
+                0x9b => self.open_csi(&[0xc2, 0x9b]),
+                _ => {
+                    out.push(0xc2);
+                    self.state = FilterState::Ground;
+                    self.step(byte, out);
+                }
+            },
+            FilterState::Esc => match byte {
+                b']' | b'P' | b'_' | b'^' | b'X' => self.state = FilterState::Str,
+                b'[' => self.open_csi(&[0x1b, b'[']),
+                b'Z' | 0x18 | 0x1a => self.state = FilterState::Ground,
+                0x1b => out.push(0x1b),
+                _ => {
+                    out.extend_from_slice(&[0x1b, byte]);
+                    self.state = FilterState::Ground;
+                }
+            },
+            FilterState::Csi => self.step_csi(byte, out),
+            FilterState::Str => match byte {
+                0x07 | 0x18 | 0x1a => self.state = FilterState::Ground,
+                0x1b => self.state = FilterState::StrEsc,
+                0xc2 => self.state = FilterState::StrC2,
+                _ => {}
+            },
+            FilterState::StrC2 => {
+                if byte == 0x9c {
+                    self.state = FilterState::Ground;
+                } else {
+                    self.state = FilterState::Str;
+                    self.step(byte, out);
+                }
+            }
+            FilterState::StrEsc => match byte {
+                b'\\' => self.state = FilterState::Ground,
+                0x1b => {}
+                _ => {
+                    self.state = FilterState::Esc;
+                    self.step(byte, out);
+                }
+            },
+        }
+    }
+
+    fn step_csi(&mut self, byte: u8, out: &mut Vec<u8>) {
+        match byte {
+            0x40..=0x7e => {
+                self.held.push(byte);
+                if !matches!(byte, b't' | b'n' | b'c') {
+                    out.append(&mut self.held);
+                }
+                self.finish();
+            }
+            0x20..=0x3f => {
+                self.held.push(byte);
+                if self.held.len() > CSI_HOLD_MAX {
+                    self.finish();
+                }
+            }
+            0x1b => {
+                self.finish();
+                self.state = FilterState::Esc;
+            }
+            _ => self.finish(),
+        }
+    }
+}
+
+struct Display<O> {
+    out: O,
+    filter: Option<OutputFilter>,
+}
+
+impl<O: AsyncWrite + Unpin> Display<O> {
+    async fn data(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+        if bytes.len() > SHELL_FRAME_MAX {
+            return Err(CliError::Refused(FRAME_TOO_LARGE));
+        }
+        let filtered = self.filter.as_mut().map(|filter| filter.feed(bytes));
+        let shown = filtered.as_deref().unwrap_or(bytes);
+        if !shown.is_empty() {
+            self.out.write_all(shown).await?;
+            self.out.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn reset(&mut self) {
+        if let Some(filter) = self.filter.as_mut() {
+            filter.finish();
+        }
+        let _ = self.out.write_all(TERMINAL_RESET).await;
+        let _ = self.out.flush().await;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,11 +627,20 @@ fn refuse_stream(status: &Status) -> CliError {
     })
 }
 
+fn exit_status(code: i32) -> u8 {
+    let status = if code < 0 {
+        128i32.saturating_add(code.saturating_neg())
+    } else {
+        code
+    };
+    u8::try_from(status.min(255)).unwrap_or(255)
+}
+
 fn ended(frame: &ShellEnded) -> Result<(), CliError> {
     match ShellEndReason::try_from(frame.reason) {
         Ok(ShellEndReason::Exited) => match frame.exit_code {
             Some(0) => Ok(()),
-            Some(code) => Err(CliError::ShellExit(u8::try_from(code).unwrap_or(1))),
+            Some(code) => Err(CliError::ShellExit(exit_status(code))),
             None => Err(CliError::Refused(NO_EXIT_CODE)),
         },
         Ok(ShellEndReason::ClientClosed) => Err(CliError::Refused(END_CLOSED)),
@@ -508,12 +703,12 @@ where
     F: FnOnce() -> mpsc::Receiver<Vec<u8>>,
     O: AsyncWrite + Unpin,
 {
-    let mut typed_ahead = Some(typed_ahead).filter(|bytes| !bytes.is_empty());
+    let typed_ahead = Some(typed_ahead).filter(|bytes| !bytes.is_empty());
     let (chosen, as_admin) = open;
     let Console {
         term,
         input,
-        mut output,
+        output,
     } = console;
     let size = dims(term.size());
     let mut guard = RawGuard { term, raw: false };
@@ -529,45 +724,87 @@ where
     .await?
     .map_err(|status| refuse_open(&status, chosen.job_id.is_some()))?
     .into_inner();
-    let mut input = Some(input);
-    let mut typed: Option<mpsc::Receiver<Vec<u8>>> = None;
+    guard.term.watch()?;
+    let mut display = Display {
+        out: output,
+        filter: settings.filter_output.then(OutputFilter::default),
+    };
+    let mut flow = Flow {
+        opened: false,
+        resize_pending: false,
+        input: Some(input),
+        typed: None,
+        typed_ahead,
+    };
+    let result = relay(&mut inbound, &frames, &mut guard, &mut display, &mut flow).await;
+    if flow.opened {
+        display.reset().await;
+    }
+    result
+}
+
+struct Flow<F> {
+    opened: bool,
+    resize_pending: bool,
+    input: Option<F>,
+    typed: Option<mpsc::Receiver<Vec<u8>>>,
+    typed_ahead: Option<Vec<u8>>,
+}
+
+async fn relay<T, F, O>(
+    inbound: &mut Streaming<ShellServerFrame>,
+    frames: &mpsc::Sender<ShellClientFrame>,
+    guard: &mut RawGuard<T>,
+    display: &mut Display<O>,
+    flow: &mut Flow<F>,
+) -> Result<(), CliError>
+where
+    T: Terminal,
+    F: FnOnce() -> mpsc::Receiver<Vec<u8>>,
+    O: AsyncWrite + Unpin,
+{
     loop {
         tokio::select! {
             frame = inbound.message() => {
                 let frame = frame.map_err(|status| refuse_stream(&status))?;
                 match frame.ok_or(CliError::Refused(CLOSED))?.frame {
-                    Some(ServerFrame::Opened(_)) => {
+                    Some(ServerFrame::Opened(_)) if !flow.opened => {
+                        flow.opened = true;
                         guard.enter()?;
-                        if let Some(bytes) = typed_ahead.take() {
+                        if let Some(bytes) = flow.typed_ahead.take() {
                             for piece in bytes.chunks(SHELL_FRAME_MAX) {
-                                send(&frames, ClientFrame::Data(piece.to_vec())).await?;
+                                send(frames, ClientFrame::Data(piece.to_vec())).await?;
                             }
                         }
-                        typed = input.take().map(|start| start());
+                        if let Some(start) = flow.input.take() {
+                            flow.typed = Some(start());
+                        }
+                        if std::mem::take(&mut flow.resize_pending) {
+                            let (cols, rows) = dims(guard.term.size());
+                            send(frames, ClientFrame::Resize(ShellResize { cols, rows })).await?;
+                        }
                     }
-                    Some(ServerFrame::Data(bytes)) => {
-                        output.write_all(&bytes).await?;
-                        output.flush().await?;
-                    }
+                    Some(ServerFrame::Data(bytes)) => display.data(&bytes).await?,
                     Some(ServerFrame::Ended(frame)) => return ended(&frame),
-                    None => {}
+                    Some(ServerFrame::Opened(_)) | None => {}
                 }
             }
-            chunk = async { typed.as_mut()?.recv().await }, if typed.is_some() => {
+            chunk = async { flow.typed.as_mut()?.recv().await }, if flow.typed.is_some() => {
                 match chunk {
                     Some(bytes) => {
                         for piece in bytes.chunks(SHELL_FRAME_MAX) {
-                            send(&frames, ClientFrame::Data(piece.to_vec())).await?;
+                            send(frames, ClientFrame::Data(piece.to_vec())).await?;
                         }
                     }
-                    None => typed = None,
+                    None => flow.typed = None,
                 }
             }
             event = guard.term.event() => match event {
-                Event::Resized => {
+                Event::Resized if flow.opened => {
                     let (cols, rows) = dims(guard.term.size());
-                    send(&frames, ClientFrame::Resize(ShellResize { cols, rows })).await?;
+                    send(frames, ClientFrame::Resize(ShellResize { cols, rows })).await?;
                 }
+                Event::Resized => flow.resize_pending = true,
                 Event::Interrupted => return Err(CliError::Refused(INTERRUPTED)),
             },
         }
@@ -594,7 +831,9 @@ where
     F: FnOnce() -> mpsc::Receiver<Vec<u8>>,
     O: AsyncWrite + Unpin,
 {
-    let ExecArgs { job_id, as_admin } = args;
+    let ExecArgs {
+        job_id, as_admin, ..
+    } = args;
     let chosen = match job_id {
         Some(job_id) if !as_admin => Chosen {
             box_name: String::new(),
@@ -637,7 +876,7 @@ pub(crate) async fn open_home(
     typed_ahead: Vec<u8>,
 ) -> Result<(), CliError> {
     let console = Console {
-        term: system::SystemTerminal::new(tty)?,
+        term: system::SystemTerminal::new(tty),
         input: system::start_input,
         output: tokio::io::stdout(),
     };
@@ -648,6 +887,7 @@ pub(crate) async fn open_home(
     let settings = Settings {
         interactive: tty,
         deadline,
+        filter_output: false,
     };
     session(client, (&chosen, false), settings, console, typed_ahead).await
 }
@@ -679,20 +919,22 @@ mod system {
     pub(super) struct SystemTerminal {
         tty: bool,
         saved: Option<Termios>,
+        signals: Option<Signals>,
+    }
+
+    struct Signals {
         winch: Signal,
         interrupt: Signal,
         terminate: Signal,
     }
 
     impl SystemTerminal {
-        pub(super) fn new(tty: bool) -> Result<Self, CliError> {
-            Ok(Self {
+        pub(super) const fn new(tty: bool) -> Self {
+            Self {
                 tty,
                 saved: None,
-                winch: signal(SignalKind::window_change())?,
-                interrupt: signal(SignalKind::interrupt())?,
-                terminate: signal(SignalKind::terminate())?,
-            })
+                signals: None,
+            }
         }
     }
 
@@ -725,11 +967,25 @@ mod system {
             }
         }
 
+        fn watch(&mut self) -> Result<(), CliError> {
+            if self.signals.is_none() {
+                self.signals = Some(Signals {
+                    winch: signal(SignalKind::window_change())?,
+                    interrupt: signal(SignalKind::interrupt())?,
+                    terminate: signal(SignalKind::terminate())?,
+                });
+            }
+            Ok(())
+        }
+
         async fn event(&mut self) -> Event {
+            let Some(signals) = self.signals.as_mut() else {
+                return std::future::pending().await;
+            };
             tokio::select! {
-                _ = self.winch.recv() => Event::Resized,
-                _ = self.interrupt.recv() => Event::Interrupted,
-                _ = self.terminate.recv() => Event::Interrupted,
+                _ = signals.winch.recv() => Event::Resized,
+                _ = signals.interrupt.recv() => Event::Interrupted,
+                _ = signals.terminate.recv() => Event::Interrupted,
             }
         }
     }
@@ -770,7 +1026,7 @@ pub(crate) async fn command(
     (stdin, out): (&mut impl Read, &mut impl Write),
 ) -> Result<(), CliError> {
     let console = Console {
-        term: system::SystemTerminal::new(tty)?,
+        term: system::SystemTerminal::new(tty),
         input: system::start_input,
         output: tokio::io::stdout(),
     };
@@ -786,6 +1042,7 @@ pub(crate) async fn command(
     let settings = Settings {
         interactive: tty,
         deadline,
+        filter_output: args.filters_output(),
     };
     run(shell, scrub, args, &mut picker, settings, console).await
 }
@@ -1032,6 +1289,7 @@ mod tests {
 
     struct Fake {
         log: Arc<Mutex<Vec<&'static str>>>,
+        resize: bool,
     }
 
     impl Terminal for Fake {
@@ -1051,7 +1309,19 @@ mod tests {
         }
 
         fn event(&mut self) -> impl Future<Output = Event> + Send {
-            std::future::pending()
+            let fire = std::mem::take(&mut self.resize);
+            async move {
+                if fire {
+                    Event::Resized
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+
+        fn watch(&mut self) -> Result<(), CliError> {
+            self.log.lock().unwrap().push("watch");
+            Ok(())
         }
     }
 
@@ -1070,13 +1340,17 @@ mod tests {
         let mut client = FleetBoxShellClient::with_interceptor(channel, bearer);
         let log = Arc::new(Mutex::new(Vec::new()));
         let console = Console {
-            term: Fake { log: log.clone() },
+            term: Fake {
+                log: log.clone(),
+                resize: false,
+            },
             input: || mpsc::channel(1).1,
             output: Vec::new(),
         };
         let settings = Settings {
             interactive: false,
             deadline: None,
+            filter_output: false,
         };
         let chosen = Chosen {
             box_name: String::new(),
@@ -1084,6 +1358,382 @@ mod tests {
         };
         let result = session(&mut client, (&chosen, false), settings, console, Vec::new()).await;
         assert!(matches!(result, Err(CliError::Refused(STREAM_FAILED))));
-        assert_eq!(*log.lock().unwrap(), ["enter", "leave"]);
+        assert_eq!(*log.lock().unwrap(), ["watch", "enter", "leave"]);
+    }
+
+    struct Pick(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Picker for Pick {
+        fn pick(&mut self, _: &[String]) -> Result<Option<usize>, CliError> {
+            self.0.lock().unwrap().push("pick");
+            Ok(Some(0))
+        }
+    }
+
+    fn target(job: Option<&str>) -> ShellTargetInfo {
+        let target = job.map_or_else(
+            || Target::BoxHome(ShellBoxHome {}),
+            |id| {
+                Target::Job(ShellJobTarget {
+                    job_id: id.to_owned(),
+                })
+            },
+        );
+        ShellTargetInfo {
+            box_name: "sbx".to_owned(),
+            target: Some(ShellTarget {
+                target: Some(target),
+            }),
+            ..ShellTargetInfo::default()
+        }
+    }
+
+    fn exited(code: Option<i32>) -> ServerFrame {
+        ServerFrame::Ended(ShellEnded {
+            reason: ShellEndReason::Exited as i32,
+            exit_code: code,
+            ..ShellEnded::default()
+        })
+    }
+
+    async fn connect(url: String) -> ShellClient {
+        let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
+        let bearer = Bearer(MetadataValue::from_static("Bearer t"));
+        FleetBoxShellClient::with_interceptor(channel, bearer)
+    }
+
+    #[tokio::test]
+    async fn signals_are_armed_only_after_the_shell_opens() {
+        let opened = ShellServerFrame {
+            frame: Some(ServerFrame::Opened(ShellOpened {})),
+        };
+        let ended = ShellServerFrame {
+            frame: Some(exited(Some(0))),
+        };
+        let url = serve(stub(
+            vec![target(None), target(Some("j1"))],
+            Ok(vec![Ok(opened), Ok(ended)]),
+        ))
+        .await;
+        let mut client = connect(url).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let console = Console {
+            term: Fake {
+                log: log.clone(),
+                resize: false,
+            },
+            input: || mpsc::channel(1).1,
+            output: Vec::new(),
+        };
+        let settings = Settings {
+            interactive: true,
+            deadline: None,
+            filter_output: false,
+        };
+        let args = ExecArgs {
+            job_id: None,
+            as_admin: false,
+            raw_output: false,
+            filter_output: false,
+        };
+        run(
+            &mut client,
+            &Scrub::default(),
+            args,
+            &mut Pick(log.clone()),
+            settings,
+            console,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["pick", "watch", "enter", "leave"]);
+    }
+
+    #[test]
+    fn exit_codes_map_to_a_shell_status() {
+        let code = |exit_code| {
+            ended(&ShellEnded {
+                reason: ShellEndReason::Exited as i32,
+                exit_code,
+                ..ShellEnded::default()
+            })
+        };
+        assert!(code(Some(0)).is_ok());
+        assert!(matches!(code(Some(1)), Err(CliError::ShellExit(1))));
+        assert!(matches!(code(Some(255)), Err(CliError::ShellExit(255))));
+        assert!(matches!(code(Some(256)), Err(CliError::ShellExit(255))));
+        assert!(matches!(code(Some(-9)), Err(CliError::ShellExit(137))));
+        assert!(matches!(code(None), Err(CliError::Refused(NO_EXIT_CODE))));
+    }
+
+    #[derive(Clone)]
+    struct Scripted {
+        frames: Vec<(u64, ServerFrame)>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl FleetBoxShell for Scripted {
+        type OpenShellStream = BoxStream<ShellServerFrame>;
+        type ServeShellStream = BoxStream<ShellRelayFrame>;
+
+        async fn open_shell(
+            &self,
+            request: Request<Streaming<ShellClientFrame>>,
+        ) -> Result<Response<Self::OpenShellStream>, Status> {
+            let mut inbound = request.into_inner();
+            let (tx, rx) = mpsc::channel(8);
+            let seen = self.seen.clone();
+            let script = self.frames.clone();
+            tokio::spawn(async move {
+                let reader_seen = seen.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(frame)) = inbound.message().await {
+                        let line = match frame.frame {
+                            Some(ClientFrame::Open(_)) => "open".to_owned(),
+                            Some(ClientFrame::Resize(_)) => "resize".to_owned(),
+                            Some(ClientFrame::Data(bytes)) => {
+                                format!("data:{}", String::from_utf8_lossy(&bytes))
+                            }
+                            _ => "other".to_owned(),
+                        };
+                        reader_seen.lock().unwrap().push(line);
+                    }
+                });
+                for (delay, frame) in script {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if matches!(frame, ServerFrame::Opened(_)) {
+                        seen.lock().unwrap().push("opened-sent".to_owned());
+                    }
+                    let frame = ShellServerFrame { frame: Some(frame) };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+
+        async fn serve_shell(
+            &self,
+            _: Request<Streaming<ShellBoxFrame>>,
+        ) -> Result<Response<Self::ServeShellStream>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn list_shell_targets(
+            &self,
+            _: Request<ListShellTargetsRequest>,
+        ) -> Result<Response<ListShellTargetsReply>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    fn opened_frame() -> ServerFrame {
+        ServerFrame::Opened(ShellOpened {})
+    }
+
+    async fn drive<O: AsyncWrite + Unpin>(
+        frames: Vec<(u64, ServerFrame)>,
+        term: Fake,
+        input: impl FnOnce() -> mpsc::Receiver<Vec<u8>>,
+        (output, filter_output): (O, bool),
+    ) -> (Result<(), CliError>, Vec<String>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let scripted = Scripted {
+            frames,
+            seen: seen.clone(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FleetBoxShellServer::new(scripted))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = connect(url).await;
+        let console = Console {
+            term,
+            input,
+            output,
+        };
+        let settings = Settings {
+            interactive: false,
+            deadline: None,
+            filter_output,
+        };
+        let chosen = Chosen {
+            box_name: String::new(),
+            job_id: None,
+        };
+        let result = session(&mut client, (&chosen, false), settings, console, Vec::new()).await;
+        let seen = seen.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    fn fake(resize: bool) -> Fake {
+        Fake {
+            log: Arc::default(),
+            resize,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_opened_frame_keeps_the_stdin_reader() {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = tx.send(b"x".to_vec()).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let script = vec![
+            (0, opened_frame()),
+            (0, opened_frame()),
+            (1500, exited(Some(0))),
+        ];
+        let (result, seen) = drive(script, fake(false), move || rx, (Vec::new(), false)).await;
+        result.unwrap();
+        assert!(seen.contains(&"data:x".to_owned()), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_resize_before_opened_is_held_until_the_shell_opens() {
+        let script = vec![(400, opened_frame()), (400, exited(Some(0)))];
+        let (result, seen) = drive(
+            script,
+            fake(true),
+            || mpsc::channel(1).1,
+            (Vec::new(), false),
+        )
+        .await;
+        result.unwrap();
+        let position = |name: &str| seen.iter().position(|line| line == name);
+        let opened = position("opened-sent").unwrap();
+        let resize = position("resize").unwrap();
+        assert!(resize > opened, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_data_frame_is_refused() {
+        let script = vec![
+            (0, opened_frame()),
+            (0, ServerFrame::Data(vec![b'x'; SHELL_FRAME_MAX + 1])),
+            (0, exited(Some(0))),
+        ];
+        let mut out = Vec::new();
+        let (result, _) = drive(
+            script,
+            fake(false),
+            || mpsc::channel(1).1,
+            (&mut out, false),
+        )
+        .await;
+        assert!(matches!(result, Err(CliError::Refused(FRAME_TOO_LARGE))));
+        assert_eq!(out.len(), TERMINAL_RESET.len());
+    }
+
+    #[tokio::test]
+    async fn the_session_end_resets_the_terminal_and_drops_an_unterminated_string() {
+        let script = |filter| {
+            (
+                vec![
+                    (0, opened_frame()),
+                    (0, ServerFrame::Data(b"ok\x1b]0;evil".to_vec())),
+                    (0, exited(Some(0))),
+                ],
+                filter,
+            )
+        };
+        let mut expected = b"ok".to_vec();
+        expected.extend_from_slice(TERMINAL_RESET);
+        let (frames, filter) = script(true);
+        let mut filtered = Vec::new();
+        let (result, _) = drive(
+            frames,
+            fake(false),
+            || mpsc::channel(1).1,
+            (&mut filtered, filter),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(filtered, expected);
+        let (frames, filter) = script(false);
+        let mut raw = Vec::new();
+        let (result, _) = drive(
+            frames,
+            fake(false),
+            || mpsc::channel(1).1,
+            (&mut raw, filter),
+        )
+        .await;
+        result.unwrap();
+        let mut expected = b"ok\x1b]0;evil".to_vec();
+        expected.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(raw, expected);
+    }
+
+    fn filtered(frames: &[&[u8]]) -> Vec<u8> {
+        let mut filter = OutputFilter::default();
+        let mut out = Vec::new();
+        for frame in frames {
+            out.extend(filter.feed(frame));
+        }
+        filter.finish();
+        out
+    }
+
+    fn at_every_cut(sample: &[u8], expected: &[u8]) {
+        for cut in 0..=sample.len() {
+            let got = filtered(&[&sample[..cut], &sample[cut..]]);
+            assert_eq!(got, expected, "cut {cut} of {sample:?}");
+        }
+    }
+
+    #[test]
+    fn the_filter_drops_control_strings_split_at_every_byte() {
+        let hostile: [&[u8]; 10] = [
+            b"a\x1b]52;c;ZXZpbA==\x07b",
+            b"a\x1b]0;title\x1b\\b",
+            b"a\x1b[21tb",
+            b"a\x1b[?6nb",
+            b"a\x1bP1$rpayload\x1b\\b",
+            b"a\x1b_apc\x1b\\b",
+            b"a\x1b^pm\x07b",
+            b"a\x1bXsos\x1b\\b",
+            "a\u{9d}0;t\x07b".as_bytes(),
+            "a\u{9b}21tb".as_bytes(),
+        ];
+        for sample in hostile {
+            at_every_cut(sample, b"ab");
+        }
+    }
+
+    #[test]
+    fn the_filter_passes_colour_cursor_and_text() {
+        let plain = "\x1b[1;31mred\x1b[0m\x1b[2J\x1b[10;5H\x1b(Bé\u{a9}x".as_bytes();
+        at_every_cut(plain, plain);
+    }
+
+    #[test]
+    fn the_filter_drops_an_unterminated_string_at_session_end() {
+        assert_eq!(filtered(&[b"hi\x1b]0;evi", b"l"]), b"hi");
+        assert_eq!(filtered(&[b"hi\x1b[2"]), b"hi");
+    }
+
+    #[test]
+    fn output_is_filtered_by_default_only_for_an_admin() {
+        let args = |extra: &[&str]| {
+            let mut full = vec!["fleet", "exec"];
+            full.extend_from_slice(extra);
+            match Cli::try_parse_from(full).unwrap().command {
+                crate::Command::Exec(args) => args,
+                _ => unreachable!(),
+            }
+        };
+        assert!(!args(&[]).filters_output());
+        assert!(args(&["--as-admin"]).filters_output());
+        assert!(!args(&["--as-admin", "--raw-output"]).filters_output());
+        assert!(args(&["--filter-output"]).filters_output());
+        assert!(Cli::try_parse_from(["fleet", "exec", "--raw-output", "--filter-output"]).is_err());
     }
 }
