@@ -1,5 +1,6 @@
 //! Integration tests for fleet-proto, built as one binary.
 
+mod cap_contract;
 mod capability_contract;
 mod catalog_contract;
 mod ci_retry;
@@ -10,6 +11,7 @@ mod credential_notice;
 mod edit_contract;
 mod enrol_refusal;
 mod env_contract;
+mod envelope_convert;
 mod host_contract;
 mod job_state;
 mod lease_contract;
@@ -24,5 +26,6 @@ mod shell_log_contract;
 mod stamp;
 mod submit_profile_contract;
 mod timing_caps;
+mod timing_convert;
 mod update_manifest;
 mod work_contract;

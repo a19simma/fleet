@@ -292,3 +292,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) delete; (B) keep.
 **Answer:** A. Dropping `Clone`, `PartialEq` and `Eq` from `RepoVerdict` fails the build of `fleet-server`, which uses them in production code.
 **By:** agent.
+
+**Question:** the proto envelope, timing summary and shell command round-trip units were marked covered by fleetd, server and CLI tests. Do they hold?
+**Why it arose:** dropping optional fields from the wire conversion left those tests green, so the cover was not real.
+**Options:** (A) delete anyway; (B) convert into `fleet-proto/tests/it`.
+**Answer:** B. `envelope_convert` and `timing_convert` round-trip every optional field set and unset, through protobuf encoding, and pin the queued event shape. Nine units are deleted. The refusal, cap and hostile-text tables stay as unit tests.
+**By:** agent.
+
+**Question:** keep `cap_tests`, which compares proto caps with constants in `fleet-cli` and `fleet-server` sources?
+**Why it arose:** the module reads other crates by `include_str!`, which only a sibling crate test can do without a cycle.
+**Options:** (A) keep; (B) convert into `fleet-proto/tests/it` with the same reads; (C) delete.
+**Answer:** B. `cap_contract` holds the four checks, and each fails when its constant moves. The unit module is deleted.
+**By:** agent.
