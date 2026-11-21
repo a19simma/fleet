@@ -26,7 +26,7 @@ The Fleet server behind `FLEET_SERVER_URL` (in `fnox.toml`) is the development i
 
 - Remotes: `origin` is Forgejo (`git@git.simonmalm.com:simon/fleet.git`, ssh); `github` is a GitHub mirror. Tags and releases go to `origin`.
 - Run status and logs: `fj -H git.simonmalm.com actions tasks -r simon/fleet`.
-- Forgejo workflows live in `.forgejo/workflows/` and use `runs-on: docker`. The maintainer names the native ARM runner labels as `ubuntu-arm` and `docker-arm`; no workflow on `main` targets them yet.
+- Forgejo workflows live in `.forgejo/workflows/` and run on `docker` (amd64). Native arm64 runners carry `docker-arm` and `ubuntu-arm` (pi-worker nodes, at most 2 pods); the arm64 legs of `image.yml` use `docker-arm`.
 - `mise run ui:css:check` builds `ui/` and fails when a Svelte template class is missing from the built CSS. CI runs it on both forges.
 
 ## Git

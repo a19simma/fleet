@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: docker
+    runs-on: ${{ matrix.arch == 'arm64' && 'docker-arm' || 'docker' }}
     env:
       DOCKER_BUILDKIT: '1'
       ARCH: ${{ matrix.arch }}
@@ -67,7 +67,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: docker
+    runs-on: ${{ matrix.arch == 'arm64' && 'docker-arm' || 'docker' }}
     env:
       DOCKER_BUILDKIT: '1'
       ARCH: ${{ matrix.arch }}
