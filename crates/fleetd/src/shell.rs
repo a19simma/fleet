@@ -376,7 +376,7 @@ fn passwd_uid_home(text: &str, name: &str) -> Option<(u32, PathBuf)> {
             return None;
         }
         let uid = fields.nth(1)?.parse().ok()?;
-        let home = fields.nth(1)?;
+        let home = fields.nth(2)?;
         Some((uid, PathBuf::from(home)))
     })
 }
