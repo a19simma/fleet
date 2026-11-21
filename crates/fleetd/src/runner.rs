@@ -65,6 +65,7 @@ use fleet_proto::{
     MAX_CHUNKS_PER_REPORT, MAX_MODEL_BYTES, MAX_TRANSCRIPT_BYTES, MAX_VERDICT_REASON_BYTES,
     MAX_VERDICT_SCORE, is_plain_text,
 };
+use rustix::fs::Mode;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -82,6 +83,7 @@ use crate::group::GroupGuard;
 use crate::jobsock::{PerJob, ServiceName};
 use crate::layers::{self, Instructions, LayerRefusal};
 use crate::limit::LimitSink;
+use crate::login::open_login_dir;
 use crate::now_ms;
 use crate::phase::{Clock, Phases, SystemClock, elapsed_ms};
 use crate::poller::{RunError, Shutdown};
@@ -870,6 +872,7 @@ pub struct AgentRunner<R> {
     phases: Mutex<HashMap<String, Phases>>,
     profiles: Mutex<HashMap<String, Loaded>>,
     notes: Mutex<HashMap<String, Vec<pb::JobEvent>>>,
+    shared_logins: Mutex<SharedLogins>,
     tool_paths: Mutex<HashMap<String, String>>,
     tool_preflight: Option<ToolPreflight>,
     setup: Option<Arc<EnvSetup>>,
@@ -952,6 +955,7 @@ impl<R: Reporter> AgentRunner<R> {
             phases: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
             notes: Mutex::new(HashMap::new()),
+            shared_logins: Mutex::new(SharedLogins::default()),
             tool_paths: Mutex::new(HashMap::new()),
             tool_preflight: None,
             setup: None,
@@ -1469,6 +1473,7 @@ impl<R: Reporter> AgentRunner<R> {
         self.forget_job_redactor(&job.job_id);
         self.forget_codex_home(job);
         self.forget_kimi_home(job);
+        self.release_login_dir(job);
         if let Some(feeds) = &self.feeds {
             feeds.forget(&job.job_id);
         }
@@ -2368,14 +2373,67 @@ impl<R: Reporter> AgentRunner<R> {
         Ok(Some(root.join(name.as_str())))
     }
 
-    /// Gives the Job group read on its login directory (ADR-0087). With no `job_gid` the directory
-    /// stays as it is.
+    /// Gives the Job group read on its login directory (ADR-0087) and records the Job as a holder.
+    /// With no `job_gid` the directory stays as it is.
+    ///
+    /// The directory is opened with [`open_login_dir`], so a symlink at the login name refuses
+    /// the Job, and the group and mode change through the open descriptor.
+    ///
+    /// Open, not part of the design: who owns the logins directory, and how a Job uid reads a
+    /// `.credentials.json` of mode 0600 (ADR-0095). A directory fleetd cannot `fchown` refuses the
+    /// Job with the fixed login refusal.
     fn share_login_dir(&self, job: &Job) -> io::Result<()> {
         let (Ok(Some(dir)), Some(gid)) = (self.login_dir(job), self.config.job_gid) else {
             return Ok(());
         };
-        std::os::unix::fs::chown(&dir, None, Some(gid))?;
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o750))
+        let name = LoginName::new(&job.claude_login)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let root = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let fd = open_login_dir(root, &name)?;
+        rustix::fs::fchown(&fd, None, Some(rustix::fs::Gid::from_raw(gid)))?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o750))?;
+        self.hold_login_dir(job, dir);
+        Ok(())
+    }
+
+    fn hold_login_dir(&self, job: &Job, dir: PathBuf) {
+        let mut shared = self
+            .shared_logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = Self::carry_key(job);
+        if let std::collections::hash_map::Entry::Vacant(slot) = shared.by_job.entry(key) {
+            slot.insert(dir.clone());
+            *shared.holders.entry(dir).or_insert(0) += 1;
+        }
+    }
+
+    /// Drops the Job as a holder of its login directory and, when no sibling Job holds it, sets
+    /// the mode back to 0700. A failure logs a fixed message and leaves the mode as it is.
+    fn release_login_dir(&self, job: &Job) {
+        let dir = {
+            let mut shared = self
+                .shared_logins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(dir) = shared.by_job.remove(&Self::carry_key(job)) else {
+                return;
+            };
+            let count = shared.holders.entry(dir.clone()).or_insert(1);
+            *count = count.saturating_sub(1);
+            if *count > 0 {
+                return;
+            }
+            shared.holders.remove(&dir);
+            dir
+        };
+        let reverted = LoginName::new(&job.claude_login)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+            .and_then(|name| open_login_dir(dir.parent().unwrap_or(&dir), &name))
+            .and_then(|fd| Ok(rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))?));
+        if reverted.is_err() {
+            tracing::warn!("login directory mode could not be reverted");
+        }
     }
 
     fn claude_spec(&self, job: &Job, cwd: &Path, home: &Path) -> AgentSpec {
@@ -2489,6 +2547,13 @@ impl<R: Reporter> AgentRunner<R> {
         }
         env
     }
+}
+
+/// The login directories shared with the Job group and the Jobs that hold each.
+#[derive(Debug, Default)]
+struct SharedLogins {
+    by_job: HashMap<String, PathBuf>,
+    holders: HashMap<PathBuf, usize>,
 }
 
 /// A Login Job names a login the runner cannot place: a name that breaks the [`LoginName`] rule, or

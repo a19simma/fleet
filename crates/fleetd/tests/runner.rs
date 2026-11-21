@@ -2500,3 +2500,89 @@ mod agent_exec_telemetry {
         .await
     }
 }
+
+const LOGIN_REFUSED: &str = "login directory is not available";
+
+fn own_gid() -> u32 {
+    rustix::process::getgid().as_raw()
+}
+
+fn login_config(logins: &Path) -> RunConfig {
+    let mut cfg = config(false);
+    cfg.logins_dir = Some(logins.to_path_buf());
+    cfg.job_gid = Some(own_gid());
+    cfg
+}
+
+fn mode_of(path: &Path) -> Result<u32, std::io::Error> {
+    Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
+}
+
+fn private_dir(path: &Path) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+fn login_job(id: &str) -> Job {
+    Job {
+        job_id: id.into(),
+        claude_login: "work".into(),
+        ..job("env:")
+    }
+}
+
+#[tokio::test]
+async fn a_symlinked_login_name_fails_the_job_and_leaves_the_target_alone() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        let target = TempDir::new()?;
+        private_dir(target.path())?;
+        std::os::unix::fs::symlink(target.path(), logins.path().join("work"))?;
+        let before = std::fs::metadata(target.path())?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        let (agent, mut rx) = runner(login_config(logins.path()), 0);
+        let outcome = agent.run(&login_job("job1"), dir.path(), shutdown).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        let all = drain(&mut rx);
+        assert!(
+            all.iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{all:?}"
+        );
+        let after = std::fs::metadata(target.path())?;
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::gid(&after),
+            std::os::unix::fs::MetadataExt::gid(&before)
+        );
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_real_login_directory_is_shared_and_reverted_when_the_last_job_ends() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        let login = logins.path().join("work");
+        private_dir(&login)?;
+        let (agent, _rx) = runner(login_config(logins.path()), 0);
+        let (first, second) = (login_job("job1"), login_job("job2"));
+        for job in [&first, &second] {
+            let (_trigger, shutdown) = Shutdown::channel();
+            let outcome = agent.run(job, dir.path(), shutdown).await?;
+            assert_eq!(outcome, AgentOutcome::Succeeded);
+        }
+        assert_eq!(mode_of(&login)?, 0o750);
+        agent.end_job(&first);
+        assert_eq!(mode_of(&login)?, 0o750);
+        agent.end_job(&second);
+        assert_eq!(mode_of(&login)?, 0o700);
+        agent.end_job(&second);
+        assert_eq!(mode_of(&login)?, 0o700);
+        Ok(())
+    }))
+    .await
+}

@@ -4,12 +4,14 @@
 //! `claude auth status` with `CLAUDE_CONFIG_DIR` set to it and reports the result to
 //! `ReportLogin`: `ready` for exit 0, `auth_failed` for exit 1 or an expiry in the past, and
 //! `loginExpiresAt` when the status output carries one. Any other outcome (a spawn failure, a
-//! timeout, another exit code) reports nothing, so a transient error leaves the registered
-//! state as it was. fleetd lists directory names and never opens `.credentials.json` or any other
+//! timeout, another exit code, a name that is not a plain directory) reports nothing, so a
+//! transient error leaves the registered state as it was. fleetd lists directory names and never opens `.credentials.json` or any other
 //! file in a login directory. The child runs with a cleared environment: no Fleet token reaches
 //! it.
 
 use std::fmt;
+use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -17,9 +19,10 @@ use std::time::{Duration, Instant};
 use fleet_core::LoginName;
 use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::{LoginState, ReportLoginRequest};
+use rustix::fs::{Mode, OFlags};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Interval, MissedTickBehavior};
 use tonic::Request;
 use tonic::transport::Channel;
 
@@ -45,7 +48,8 @@ pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Most bytes of status output that are parsed. Longer output is ignored.
 pub const STATUS_OUTPUT_CAP: usize = 16 * 1024;
 
-/// Most directory entries one sweep looks at.
+/// Most login directories one sweep checks, counted after non-directories and invalid names are
+/// filtered out.
 pub const MAX_SWEEP_ENTRIES: usize = 64;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,6 +68,11 @@ pub enum Check {
     Unknown,
 }
 
+/// Reads `loginExpiresAt` from the status output.
+///
+/// Inferred, not part of the design: the value is milliseconds since the epoch, the unit of
+/// [`Check::Ready::expires_at_ms`] and of `ReportLoginRequest.expires_at_ms`. No capture of a
+/// real `claude auth status` output confirms it.
 fn parse_expiry(stdout: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(stdout)
         .ok()?
@@ -90,7 +99,11 @@ pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
     }
 }
 
-async fn run_status(claude_bin: &Path, config_dir: &Path) -> Option<(Option<i32>, Vec<u8>)> {
+async fn run_status(
+    claude_bin: &Path,
+    config_dir: &Path,
+    limit: Duration,
+) -> Option<(Option<i32>, Vec<u8>)> {
     let mut command = Command::new(claude_bin);
     command
         .args(["auth", "status"])
@@ -99,6 +112,7 @@ async fn run_status(claude_bin: &Path, config_dir: &Path) -> Option<(Option<i32>
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true);
     for name in ["PATH", "HOME"] {
         if let Some(value) = std::env::var_os(name) {
@@ -106,6 +120,10 @@ async fn run_status(claude_bin: &Path, config_dir: &Path) -> Option<(Option<i32>
         }
     }
     let mut child = command.spawn().ok()?;
+    let group = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw);
     let mut stdout = child.stdout.take()?;
     let work = async {
         let mut buf = Vec::new();
@@ -114,26 +132,49 @@ async fn run_status(claude_bin: &Path, config_dir: &Path) -> Option<(Option<i32>
             .take(cap.saturating_add(1))
             .read_to_end(&mut buf)
             .await;
+        drop(stdout);
         if buf.len() > STATUS_OUTPUT_CAP {
             buf.clear();
         }
         let status = child.wait().await.ok()?;
         Some((status.code(), buf))
     };
-    let outcome = tokio::time::timeout(STATUS_TIMEOUT, work)
-        .await
-        .ok()
-        .flatten();
-    drop(stdout);
+    let outcome = tokio::time::timeout(limit, work).await.ok().flatten();
+    if let Some(group) = group {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
     outcome
 }
 
 /// Runs `claude auth status` for the login directory `config_dir` and classifies the result.
 pub async fn check(claude_bin: &Path, config_dir: &Path) -> Check {
-    match run_status(claude_bin, config_dir).await {
+    match run_status(claude_bin, config_dir, STATUS_TIMEOUT).await {
         Some((code, stdout)) => classify(code, &stdout, now_ms()),
         None => Check::Unknown,
     }
+}
+
+/// Opens the login directory `name` under `root` without following a symlink at `name`.
+///
+/// The root is opened as a directory and the name is opened relative to it with `O_NOFOLLOW` and
+/// `O_DIRECTORY`, so the result is a directory and never the target of a link. The owner is not
+/// checked here: who owns the logins directory in production is open (ADR-0095), and `fchown` on
+/// the descriptor fails when fleetd is not the owner.
+///
+/// # Errors
+///
+/// Fails when the root or the name cannot be opened, or the name is a symlink or not a
+/// directory.
+pub(crate) fn open_login_dir(root: &Path, name: &LoginName) -> io::Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let root = rustix::fs::open(root, flags, Mode::empty())?;
+    let dir = rustix::fs::openat(
+        &root,
+        name.as_str(),
+        flags | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    Ok(dir)
 }
 
 fn login_names(root: &Path) -> Vec<LoginName> {
@@ -142,7 +183,6 @@ fn login_names(root: &Path) -> Vec<LoginName> {
     };
     let mut names: Vec<LoginName> = entries
         .filter_map(Result::ok)
-        .take(MAX_SWEEP_ENTRIES)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             entry
@@ -150,6 +190,7 @@ fn login_names(root: &Path) -> Vec<LoginName> {
                 .to_str()
                 .and_then(|n| LoginName::new(n).ok())
         })
+        .take(MAX_SWEEP_ENTRIES)
         .collect();
     names.sort();
     names
@@ -209,6 +250,17 @@ impl Watch {
             entry.1 = ready;
         }
     }
+}
+
+/// The full and the fast sweep timers. The full one ticks at once; the fast one first ticks after
+/// `watch_period`, so startup runs one sweep and not two.
+fn intervals(period: Duration, watch_period: Duration) -> (Interval, Interval) {
+    let mut full = tokio::time::interval(period);
+    full.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut fast =
+        tokio::time::interval_at(tokio::time::Instant::now() + watch_period, watch_period);
+    fast.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    (full, fast)
 }
 
 /// Sweeps the logins root and reports each login to the server.
@@ -277,10 +329,7 @@ impl LoginReporter {
     /// sweeps, a login that is not yet ready is checked every watch period for the watch
     /// window after it first appears, so a sign-in just finished is reported in seconds.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
-        let mut full = tokio::time::interval(self.period);
-        full.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut fast = tokio::time::interval(self.watch_period);
-        fast.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let (mut full, mut fast) = intervals(self.period, self.watch_period);
         let mut watch = Watch::new(self.watch_window);
         tokio::pin!(shutdown);
         loop {
@@ -310,6 +359,9 @@ impl LoginReporter {
         let names = if everything { all } else { pending };
         for name in names {
             let dir = self.root.join(name.as_str());
+            if open_login_dir(&self.root, &name).is_err() {
+                continue;
+            }
             let (state, expires_at_ms) = match check(&self.claude_bin, &dir).await {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
@@ -372,5 +424,125 @@ mod tests {
 
         let fresh = [name("later")];
         assert_eq!(watch.pending(&fresh, late), fresh.to_vec());
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn fake_claude() -> &'static Path {
+        use std::os::unix::fs::PermissionsExt;
+        static DIR: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
+        let (_, path) = DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap_or_else(|_| std::process::abort());
+            let path = dir.path().join("claude");
+            let body = "#!/bin/sh\nmode=$(cat \"$CLAUDE_CONFIG_DIR/mode\")\ncase \"$mode\" in\nflood) head -c 1048576 /dev/zero; exit 0;;\norphan) sleep 300 >/dev/null 2>&1 &\necho $! > \"$CLAUDE_CONFIG_DIR/pid\"; sleep 300;;\nesac\n";
+            std::fs::write(&path, body).unwrap_or_else(|_| std::process::abort());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|_| std::process::abort());
+            (dir, path)
+        });
+        path
+    }
+
+    fn alive(pid: u32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        stat.map_or_else(
+            || {
+                i32::try_from(pid)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+                    .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+            },
+            |stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+            },
+        )
+    }
+
+    #[test]
+    fn the_sweep_cap_counts_login_directories_only() -> TestResult {
+        let root = tempfile::tempdir()?;
+        for n in 0..2000 {
+            std::fs::write(root.path().join(format!("file{n}")), b"")?;
+        }
+        std::fs::create_dir(root.path().join("work"))?;
+        assert_eq!(login_names(root.path()), vec![name("work")]);
+        let many = tempfile::tempdir()?;
+        for n in 0..(MAX_SWEEP_ENTRIES + 10) {
+            std::fs::create_dir(many.path().join(format!("login{n}")))?;
+        }
+        assert_eq!(login_names(many.path()).len(), MAX_SWEEP_ENTRIES);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_runs_one_sweep_not_two() {
+        let (mut full, mut fast) = intervals(Duration::from_secs(1800), Duration::from_secs(10));
+        full.tick().await;
+        let early = tokio::time::timeout(Duration::from_secs(1), fast.tick()).await;
+        assert!(early.is_err());
+        fast.tick().await;
+    }
+
+    #[test]
+    fn the_expiry_is_read_as_milliseconds_unchanged() {
+        let ms = 1_900_000_000_000_u64;
+        let out = format!("{{\"loginExpiresAt\": {ms}}}");
+        assert_eq!(parse_expiry(out.as_bytes()), Some(ms));
+        assert_eq!(
+            classify(Some(0), out.as_bytes(), ms - 1),
+            Check::Ready {
+                expires_at_ms: Some(ms)
+            }
+        );
+        assert_eq!(classify(Some(0), out.as_bytes(), ms), Check::AuthFailed);
+        assert_eq!(parse_expiry(b"{\"loginExpiresAt\": \"soon\"}"), None);
+    }
+
+    #[tokio::test]
+    async fn a_status_run_that_floods_stdout_ends_without_waiting_for_the_timeout() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("mode"), "flood")?;
+        let outcome = run_status(fake_claude(), dir.path(), Duration::from_secs(8)).await;
+        assert!(outcome.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_status_run_kills_its_whole_process_group() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("mode"), "orphan")?;
+        let outcome = run_status(fake_claude(), dir.path(), Duration::from_secs(3)).await;
+        assert!(outcome.is_none());
+        let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))?
+            .trim()
+            .parse()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let still = alive(pid);
+        if still
+            && let Some(pid) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        assert!(!still);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_directory_opens_but_a_symlink_to_one_does_not() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("work"))?;
+        std::os::unix::fs::symlink(target.path(), root.path().join("link"))?;
+        assert!(open_login_dir(root.path(), &name("work")).is_ok());
+        assert!(open_login_dir(root.path(), &name("link")).is_err());
+        assert!(open_login_dir(root.path(), &name("absent")).is_err());
+        Ok(())
     }
 }
