@@ -119,3 +119,39 @@ async fn replacing_a_kind_at_the_cap_is_allowed(pool: PgPool) {
         .unwrap_err();
     assert!(matches!(err, StoreError::TooMany));
 }
+
+#[sqlx::test]
+async fn a_login_row_neither_counts_toward_the_cap_nor_deletes_as_a_credential(pool: PgPool) {
+    let store = store(&pool, 1).await;
+    let uid = user(&pool).await;
+    let login: i64 = sqlx::query_scalar(
+        "INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, host, \
+         label, login_state) VALUES ($1, 'claude_login', 'resident', NULL, NULL, '', 'claude', \
+         'work', 'ready') RETURNING id",
+    )
+    .bind(uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (kind, value) = KEYS[0];
+    store
+        .put(
+            uid,
+            kind,
+            CredentialShape::StaticSecret,
+            Secret::new(value.to_owned()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let err = store.delete(uid, login).await.unwrap_err();
+    assert!(matches!(err, StoreError::NotFound), "{err:?}");
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM credentials WHERE kind = 'claude_login' AND tombstoned_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 1);
+}

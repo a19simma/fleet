@@ -56,7 +56,7 @@ const LOCK_USER: &str = "SELECT pg_advisory_xact_lock($1)";
 
 const COUNT_OTHERS: &str = "\
 SELECT count(*) FROM credentials WHERE user_id = $1 AND NOT (kind = $2 AND host = $3 AND label = $4) \
-AND tombstoned_at IS NULL";
+AND kind <> 'claude_login' AND tombstoned_at IS NULL";
 
 const ENSURE_POOL: &str =
     "INSERT INTO credential_pools (user_id, kind) VALUES ($1, $2) ON CONFLICT DO NOTHING";
@@ -68,7 +68,8 @@ const COUNT_POOL_OTHERS: &str = "\
 SELECT count(*) FROM credentials WHERE user_id = $1 AND kind = $2 AND label <> $3 AND tombstoned_at IS NULL";
 
 const KIND_OF_LIVE: &str =
-    "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND tombstoned_at IS NULL";
+    "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND kind <> 'claude_login' \
+     AND tombstoned_at IS NULL";
 
 const HOST_KIND_FOR_SHARE: &str = "SELECT kind FROM git_hosts WHERE host = $1 FOR SHARE";
 
