@@ -1590,6 +1590,24 @@ fn install_unit_runs_the_locked_bundled_mise_as_fleet_job_with_safe_mode() {
 }
 
 #[test]
+fn agent_unit_leaves_proc_meminfo_readable_and_other_pids_hidden() {
+    let agent = unit_directives("fleet-agent@.service");
+    assert!(has_line(&agent, "ProtectProc=invisible"));
+    assert!(
+        !agent
+            .iter()
+            .any(|l| l.replace(' ', "").starts_with("ProcSubset="))
+    );
+    let install_sh = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/box/install.sh"),
+    )
+    .unwrap_or_default();
+    assert!(!install_sh.contains("ProcSubset"));
+    assert!(install_sh.contains("head -n 1 /proc/meminfo"));
+    assert_eq!(install_sh.matches("systemd-run --wait").count(), 1);
+}
+
+#[test]
 fn install_unit_runs_the_same_fleetd_binary_as_the_agent_unit_with_its_own_subcommand() {
     let install = unit_directives(INSTALL_UNIT);
     let agent = unit_directives("fleet-agent@.service");

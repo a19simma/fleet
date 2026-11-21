@@ -388,5 +388,5 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 **Question:** how do jobs read `/proc/meminfo`? It came up because `ProcSubset=pid` in `fleet-agent@.service` removes every non-pid procfs entry.
 **Options:** (A) probe `BindReadOnlyPaths=/proc/meminfo` beside `ProcSubset=pid` on a Box; (B) drop `ProcSubset=pid`; (C) leave it.
-**Answer:** none yet. B weakens a hardening layer and A could not be probed without root. Waiting on the maintainer.
-**By:** agent. **Record:** `.workmux/REPORT.md`.
+**Answer:** B. Drop `ProcSubset=pid` from `fleet-agent@.service` and the install smoke command. The setup and install units keep it. Fleet is closed pre-alpha, so the weaker layer is taken.
+**By:** user via coordinator. **Record:** ADR-0099.
