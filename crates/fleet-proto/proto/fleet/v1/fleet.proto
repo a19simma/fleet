@@ -119,9 +119,9 @@ enum AuthKind {
   AUTH_KIND_SESSION = 3;
 }
 
-// token_id, token_label and token_created_at are set for AUTH_KIND_API_TOKEN only. The server
-// reports no token expiry and stores no last-use time. capabilities is sorted. The shared client token
-// acts as the bootstrap user.
+// token_id, token_label, token_created_at and token_expires_at are set for AUTH_KIND_API_TOKEN
+// only, and token_expires_at is empty for a token that never expires. The server stores no
+// last-use time. capabilities is sorted. The shared client token acts as the bootstrap user.
 message WhoAmIReply {
   int64 user_id = 1;
   string username = 2;
@@ -132,6 +132,7 @@ message WhoAmIReply {
   string token_label = 7;
   string token_created_at = 8;
   string server_version = 9;
+  string token_expires_at = 10;
 }
 
 // The Boxes page read model (ADR-0071): the caller's own Boxes, named by the caller's active Box
@@ -2523,12 +2524,14 @@ message StartCliLoginRequest {
 }
 
 // A loopback reply sets handle. A device reply sets sign_in_code, poll_secret and interval_secs.
+// web_origin is the origin of the web UI where the User approves; both replies set it.
 message StartCliLoginReply {
   string handle = 1;
   string sign_in_code = 2;
   string poll_secret = 3;
   uint32 interval_secs = 4;
   uint32 expires_in_secs = 5;
+  string web_origin = 6;
 }
 
 message PollCliLoginRequest {

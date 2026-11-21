@@ -353,6 +353,7 @@ pub struct FleetService {
     box_admin: Option<managed_boxes::BoxAdmin>,
     my_box: Option<my_box::MyBox>,
     cli_logins: crate::cred::cli_login::CliLogins,
+    web_origin: Option<String>,
     shell: Option<shell::ShellRelay>,
     capabilities: Capabilities,
     update: UpdateRelay,
@@ -383,6 +384,7 @@ impl FleetService {
     pub fn new(store: Store) -> Self {
         Self {
             capabilities: Capabilities::new(store.pool().clone()),
+            web_origin: None,
             cli_logins: crate::cred::cli_login::CliLogins::new(
                 store.pool().clone(),
                 Arc::new(crate::cred::clock::SystemClock),
@@ -400,6 +402,13 @@ impl FleetService {
                 .with_installation_tokens()
                 .with_box_tokens(),
         }
+    }
+
+    /// Sets the web UI origin that CLI sign-in replies carry.
+    #[must_use]
+    pub fn with_web_origin(mut self, origin: Option<&str>) -> Self {
+        self.web_origin = origin.map(str::to_owned);
+        self
     }
 
     /// Replaces the CLI sign-in store, for tests that drive its clock or limits.
@@ -2577,6 +2586,7 @@ fn routes(
     };
     let service = FleetService::new(store.clone())
         .with_work_redactor(auth.redactor())
+        .with_web_origin(auth.web_origin())
         .with_hosts(hosts)
         .with_credentials(credentials)
         .with_environments(environments)

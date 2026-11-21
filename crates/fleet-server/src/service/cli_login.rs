@@ -59,6 +59,10 @@ impl FleetCliLogin for FleetService {
             .copied()
             .unwrap_or(ClientAddr(None));
         let key = ClientKey::new(addr.0);
+        let web_origin = self
+            .web_origin
+            .clone()
+            .ok_or_else(|| refusal(&CliLoginError::Unavailable))?;
         let body = request.get_ref();
         let label = CliLabel::sanitize(&body.label);
         let reply = match CliLoginFlow::try_from(body.flow) {
@@ -74,6 +78,7 @@ impl FleetCliLogin for FleetService {
                 StartCliLoginReply {
                     handle: utf8(started.handle.expose())?,
                     expires_in_secs: clamp_secs(started.expires_in_secs),
+                    web_origin,
                     ..StartCliLoginReply::default()
                 }
             }
@@ -88,6 +93,7 @@ impl FleetCliLogin for FleetService {
                     poll_secret: utf8(started.poll_secret.expose())?,
                     interval_secs: secs(started.interval_secs),
                     expires_in_secs: clamp_secs(started.expires_in_secs),
+                    web_origin,
                     ..StartCliLoginReply::default()
                 }
             }

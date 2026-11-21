@@ -397,10 +397,15 @@ fn bearer_auth(config: &Config, users: Users) -> BearerAuth {
     BearerAuth::new(&config.token, config.client_token.as_ref())
         .with_users(users)
         .with_trusted_hops(config.trusted_proxy_hops)
+        .with_web_origin(config.web_origin.clone())
 }
 
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
+    Box::pin(run_boxed(config)).await
+}
+
+async fn run_boxed(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
     let Identities { client, enrol } = identities(&config)?;
     let github_app = load_github_app(&config).await?;

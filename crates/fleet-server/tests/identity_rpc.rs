@@ -191,6 +191,31 @@ async fn an_api_token_names_its_user_capabilities_and_token(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_token_reports_its_expiry_and_a_forever_token_reports_none(pool: PgPool) {
+    let rig = start(pool).await;
+    let (forever, forever_token) = api_token(&rig, rig.alice, "forever").await;
+    let (expiring, expiring_token) = api_token(&rig, rig.alice, "expiring").await;
+    sqlx::query("UPDATE api_tokens SET expires_at = '2031-03-04 05:06:00+00' WHERE id = $1")
+        .bind(expiring)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let reply = client(rig.public)
+        .who_am_i(bearer(&expiring_token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.token_expires_at, "2031-03-04 05:06 UTC");
+    let reply = client(rig.public)
+        .who_am_i(bearer(&forever_token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.token_id, forever);
+    assert_eq!(reply.token_expires_at, "");
+}
+
+#[sqlx::test]
 async fn an_admin_token_reports_the_admin_flag(pool: PgPool) {
     let rig = start(pool).await;
     sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")

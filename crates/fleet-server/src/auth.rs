@@ -392,6 +392,7 @@ pub struct BearerAuth {
     users: Option<Users>,
     session_arm: bool,
     trusted_hops: usize,
+    web_origin: Option<String>,
 }
 
 /// The client address of an anonymous request, set by [`BearerAuth`]. `None` when the peer is
@@ -409,6 +410,7 @@ impl BearerAuth {
             users: None,
             session_arm: false,
             trusted_hops: 0,
+            web_origin: None,
         }
     }
 
@@ -457,6 +459,19 @@ impl BearerAuth {
     pub fn with_users(mut self, users: Users) -> Self {
         self.users = Some(users);
         self
+    }
+
+    /// Sets the public origin of the web UI that `StartCliLogin` hands to the CLI. Without it
+    /// the sign-in RPCs answer `UNAVAILABLE`.
+    #[must_use]
+    pub fn with_web_origin(mut self, origin: Option<String>) -> Self {
+        self.web_origin = origin;
+        self
+    }
+
+    /// The public origin of the web UI, when set.
+    pub fn web_origin(&self) -> Option<&str> {
+        self.web_origin.as_deref()
     }
 
     /// Accepts `x-fleet-session`. Only the internal listener is built with this; without it a

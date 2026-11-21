@@ -787,6 +787,7 @@ impl std::fmt::Debug for v1::StartCliLoginReply {
             .field("poll_secret", &"<redacted>")
             .field("interval_secs", &self.interval_secs)
             .field("expires_in_secs", &self.expires_in_secs)
+            .field("web_origin", &self.web_origin)
             .finish()
     }
 }

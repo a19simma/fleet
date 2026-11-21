@@ -40,6 +40,7 @@ use tonic::{Code, Request};
 const BOX: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT: &str = "client-token-0123456789abcdef012345";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const WEB_ORIGIN: &str = "https://fleet.example";
 const COOKIE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Rig {
@@ -58,7 +59,10 @@ async fn start(pool: PgPool) -> Rig {
     .with_users(Users::new(pool.clone()));
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
-    tokio::spawn(router(&store, &auth).serve_with_incoming(incoming));
+    tokio::spawn(
+        router(&store, &auth.with_web_origin(Some(WEB_ORIGIN.to_owned())))
+            .serve_with_incoming(incoming),
+    );
     let alice = run(&pool, &AdminCommand::CreateUser("alice".into()), "op")
         .await
         .unwrap()
@@ -319,4 +323,47 @@ async fn the_token_cap_reaches_the_client_as_a_fixed_message(pool: PgPool) {
         .unwrap_err();
     assert_eq!(refused.code(), Code::ResourceExhausted);
     assert_eq!(refused.message(), ERR_CAP);
+}
+
+#[sqlx::test]
+async fn a_start_names_the_web_origin_for_both_flows(pool: PgPool) {
+    let rig = start(pool).await;
+    let mut login = FleetCliLoginClient::new(channel(rig.addr));
+    let loopback = login
+        .start_cli_login(loopback_start())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(loopback.web_origin, WEB_ORIGIN);
+    let device = login
+        .start_cli_login(device_start())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(device.web_origin, WEB_ORIGIN);
+}
+
+#[sqlx::test]
+async fn a_server_without_a_web_origin_refuses_a_start_and_stores_nothing(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    let auth = BearerAuth::new(
+        &Token::new(BOX.to_owned()).unwrap(),
+        Some(&Token::new(CLIENT.to_owned()).unwrap()),
+    )
+    .with_users(Users::new(pool.clone()));
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    tokio::spawn(router(&store, &auth).serve_with_incoming(incoming));
+    let mut login = FleetCliLoginClient::new(channel(addr));
+    for request in [loopback_start(), device_start()] {
+        let status = login.start_cli_login(request).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "sign-in not available");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM cli_login_request")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
