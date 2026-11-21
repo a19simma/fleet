@@ -49,7 +49,9 @@ fleetd = { path = ".", features = ["testing"] }
 ring = "0.17.14"
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 fleet-cli = { path = "../fleet-cli" }
-fleet-server = { path = "../fleet-server" }
+fleet-server = { path = "../fleet-server", features = ["test-support"] }
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
+rustix = { workspace = true, features = ["stdio", "pty", "termios", "fs"] }
 tempfile.workspace = true
 unicode-general-category = "1.1.0"
 tokio = { workspace = true, features = ["test-util"] }

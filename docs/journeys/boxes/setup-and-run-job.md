@@ -1,6 +1,6 @@
 # Journey: set up a box and run a Job in it
 
-Status: draft, awaiting the owner's confirmation before the journey test is written. Stage: alpha (docs/features.md).
+Status: journey test written, step 1 not yet covered (`fleet auth login` is not built, the test starts from an issued per-user token). Stage: alpha (docs/features.md).
 
 - **User**: a signed-up fleet User with no box and a Claude Pro or Max account.
 - **Critical**: yes. Failure stops the product for every User on Managed Boxes. The feature is alpha, so no probe and no SLO run yet. They start when the feature reaches beta (see Readiness review).
@@ -16,14 +16,14 @@ Status: draft, awaiting the owner's confirmation before the journey test is writ
 | 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard starts `claude` in the Box shell and the `claude` login prompt shows a URL |
 | 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; wizard prints "login personal ready (1 of 5)" |
 | 5 | Sees the Git and secrets step, which changes nothing | "git access and secrets: skipped, add later with: fleet repo add <url>, fleet env --help" |
-| 6 | Lets the wizard run the smoke Job on the first runnable registered repository (or `--repo <url>`) | "smoke job <id> queued", "running in sbx-N with login personal", "succeeded" and the Job's last progress line; with no repository "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run" |
-| 7 | Submits a Job: `fleet submit --repo <url> --login personal --no-pr "<prompt>"` | Job id; `fleet watch <id>` ends with "succeeded" |
-| 8 | Runs `fleet exec` while the Job runs | Picker lists `sbx-N (home)` and the Job row (id, repo, login, age); choosing the Job opens a shell whose `pwd` is the Job workdir |
-| 9 | Runs `fleet box setup` again and answers n to "add another Claude login?" | "box sbx-N ok", "logins ok (1 of 5)"; nothing is created except a new smoke Job (none with `--no-smoke`) |
+| 6 | Lets the wizard run the smoke Job on the first runnable registered repository (or `--repo <url>`; `--base <ref>` sets the ref it branches from, default `main`) | "smoke job <id> queued", "running in sbx-N with login personal", "succeeded" and the Job's last progress line; with no repository "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run" |
+| 7 | Submits a Job: `fleet submit --repo <url> --login personal --no-pr "<prompt>"` | Job id; `fleet watch <id>` ends with the state SUCCEEDED |
+| 8 | Runs `fleet exec` while the Job runs | Numbered picker with the box row (`1) box sbx-N  age 21s`) and the Job row (`2) job <id>  box sbx-N  repo <url>  login personal  age 0s`), then `choose 1-2: `; choosing the Job opens a shell whose `pwd` is the Job workdir, choosing the box opens a shell in the box home; `exit` ends the shell. Another user's `fleet exec <id>` is refused with "no running job with that id in your box" |
+| 9 | Runs `fleet box setup` again and answers n to "add another Claude login?" | "box sbx-N ok", "logins ok (1 of 5)", the Git and secrets line, then "smoke job skipped (--no-smoke)" or a new smoke Job, and "setup complete"; no box, login or credential is created |
 
 ## Journey test
 
-Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of Kubernetes, real fleetd in managed mode enrolling with a test-signed projected token, fake `claude` (scripted `auth login`, `auth status`, `-p`), local PTY, shell unit through the launcher seam (real systemd under `it:linux`). Asserts every "User sees" row, step 9 asserts zero mutating RPCs. Not covered: Kata, Cilium, Anthropic sign-in, k8s scheduling.
+Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of Kubernetes, real fleetd in managed mode enrolling with a test-signed projected token, fake `claude` (scripted `auth login`, `auth status`, `-p`), local PTY, shell unit through the launcher seam (real systemd under `it:linux`). Asserts every "User sees" row from step 2 on, and that step 9 with `--no-smoke` adds no box, login or Job and makes no platform call. Refusals asserted: a static token cannot add a box, a stranger cannot exec a foreign Job, a submit with an unknown login creates no Job. Not covered: step 1 (`fleet auth login`), Kata, Cilium, Anthropic sign-in, k8s scheduling, real systemd.
 
 ## Readiness review
 
