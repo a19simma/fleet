@@ -102,3 +102,56 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - A job that names no login goes to the user's least-used ready login. **By:** agent.
 - Idle logins get a scheduled in-box `claude auth status` check, with no prompts sent. **By:** agent.
 - The box home volume key holder is option A from `docs/research/claude-tos-login/plan.md`. **By:** agent.
+
+## 2026-11-21: round 2 build choices
+
+**Question:** which uid runs `claude auth status` for a login? It came up because a Job that refreshes the token may leave `.credentials.json` as the Job account's 0600 file, which the box user could not read. That rests on third-party reports only.
+**Options:** (A) the box user, as the user ordered; (B) the Job account, which can read the file either way and still keeps the check out of fleetd.
+**Answer:** A as the default, with the uid as one config value (`login_status_user`). ADR-0094 records the risk as unverified. A live-host `strace` of a forced refresh settles it; switch to B if the file turns out Job-owned.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** where do the unit files put the logins root, given the image has no box user yet?
+**Answer:** `/home/user/.claude-logins`, overridable by a drop-in for an image that differs.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** one group per owner, or one static group per box?
+**Options:** (A) one static `fleet-login` group per box; (B) a second unit template for Login Jobs so only they see the login.
+**Answer:** A. A box has one owner and one Job account, and ADR-0087 already accepts that a compromised Job can read the login. B stays open for later.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** how long does a token from `fleet auth login` live? It came up because `api_tokens` has no expiry and a CLI token sits in a file on a laptop.
+**Options:** (A) 90 days, no refresh; (B) no expiry; (C) a sliding window with a refresh secret.
+**Answer:** A.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how many live CLI tokens may one user hold?
+**Options:** (A) refuse at 10 with a message to revoke one; (B) revoke the oldest silently.
+**Answer:** A. B would log another machine out without telling the user.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** the sign-in RPCs must be callable without a credential, on the public listener. Allow that?
+**Options:** (A) serve them there with per-IP limits and a cap that fails closed; (B) require a client token, which defeats the sign-in.
+**Answer:** A. It adds a surface and weakens no existing boundary. A live check of the real client IP behind the ingress is required before beta.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** can `fleet auth logout` revoke the token on the server?
+**Options:** (A) add `RevokeOwnCliToken`, where a token revokes only itself; (B) delete the local copy only.
+**Answer:** A. A token that can revoke only itself adds no privilege.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** macOS Keychain may prompt on every run for an unsigned binary. Ship it?
+**Answer:** yes, as designed. The repeat prompt is a known issue until the binary is signed, and one real Mac is checked before beta.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how is a real enrolment refusal marked on the wire?
+**Options:** (A) the binary `grpc-status-details-bin` field; (B) a metadata key.
+**Answer:** B, `x-fleet-enrol-refusal`. The binary field must hold a `google.rpc.Status` proto, so raw text there breaks other clients. fleetd stops only on `Unauthenticated` with exactly one known value. A marked refusal during renewal exits at once with status 78. A boot that ends on its deadline with a bare `Unauthenticated` exits 1 so systemd restarts it.
+**By:** agent. **Record:** ADR-0089.
+
+**Question:** should `fleet box setup`'s home-shell helper (`open_home`) filter output, now that every user is filtered?
+**Answer:** yes, with no raw opt-out.
+**By:** agent. **Record:** ADR-0096.
+
+**Question:** the 1.99 `clippy::duration_suboptimal_units` lint failed six constants and two test asserts in `fleet-core`. Allow it or rewrite?
+**Answer:** rewrite them with `from_mins` and `from_hours`. The workspace rule is no `allow`.
+**By:** agent.
