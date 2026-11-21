@@ -63,3 +63,7 @@ jobs:
         working-directory: src/ui
       - run: npm test
         working-directory: src/ui
+      - run: npm run build
+        working-directory: src/ui
+      - run: npm run css:classes
+        working-directory: src/ui

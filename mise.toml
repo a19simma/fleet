@@ -66,6 +66,11 @@ fi
 rm -f "$tmp"
 """
 
+[tasks."ui:css:check"]
+description = "Build the SvelteKit UI and fail when a template class is missing from the built CSS"
+dir = "ui"
+run = "npm run build && npm run css:classes"
+
 [tasks."tofu:init"]
 description = "Init the Boxes root; state lives outside the repo at ~/.local/state/fleet/tofu/boxes.tfstate"
 run = """

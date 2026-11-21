@@ -84,6 +84,7 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run build
+      - run: npm run css:classes
       - run: npx playwright install --with-deps chromium firefox
       - run: npm run test:e2e
         env:

@@ -18,6 +18,7 @@
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
 		"lint": "prettier --check . && eslint .",
 		"test": "vitest run",
+		"css:classes": "node scripts/check-css-classes.mjs",
 		"test:e2e": "playwright test",
 		"gen": "buf generate --template buf.gen.yaml ../crates/fleet-proto/proto",
 		"gen:check": "npm run gen && git diff --exit-code -- src/lib/gen"

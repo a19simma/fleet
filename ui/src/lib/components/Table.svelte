@@ -31,7 +31,7 @@ of the table when there are no rows. Links live in cells, never on rows.
 	{@render empty()}
 {:else}
 	<div class="relative overflow-x-auto" role="region" aria-label="{caption}, scrollable" tabindex="0">
-		<table class="w-full border-collapse text-left {compact ? 'table-compact' : ''}">
+		<table class="w-full border-collapse text-left">
 			<caption id={captionId} class={captionHidden ? 'sr-only' : 'pb-2 text-left font-semibold'}>{caption}</caption>
 			<thead>
 				<tr class="border-b border-line">
