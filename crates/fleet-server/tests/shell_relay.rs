@@ -7,6 +7,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,7 +46,7 @@ struct Rig {
     box_name: String,
 }
 
-fn identify(mut request: Request<()>) -> Result<Request<()>, Status> {
+fn identify(mut request: Request<()>) -> Request<()> {
     let text = |name: &str| {
         request
             .metadata()
@@ -72,7 +73,7 @@ fn identify(mut request: Request<()>) -> Result<Request<()>, Status> {
             box_name,
         });
     }
-    Ok(request)
+    request
 }
 
 fn shrunk() -> ShellLimits {
@@ -110,7 +111,9 @@ async fn start(pool: PgPool, limits: Option<ShellLimits>) -> Rig {
     let addr: SocketAddr = incoming.local_addr().unwrap();
     tokio::spawn(
         Server::builder()
-            .add_service(InterceptedService::new(server, identify))
+            .add_service(InterceptedService::new(server, |request| {
+                Ok(identify(request))
+            }))
             .serve_with_incoming(incoming),
     );
     let channel = Endpoint::from_shared(format!("http://{addr}"))
@@ -227,8 +230,9 @@ async fn control_job_opens(rig: &Rig, job_id: &str) {
     {}
     let rows = audit(rig).await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].1, "job");
-    assert_eq!(rows[0].0, rig.alice);
+    let row = rows.first().unwrap();
+    assert_eq!(row.1, "job");
+    assert_eq!(row.0, rig.alice);
 }
 
 struct Session {
@@ -266,10 +270,8 @@ impl Session {
 
     async fn echoed(&mut self, sent: &[u8]) {
         self.tx.send(data_frame(sent)).await.unwrap();
-        match self.next().await {
-            shell_server_frame::Frame::Data(got) => assert_eq!(got, sent),
-            _ => panic!("expected the echoed data"),
-        }
+        let frame = self.next().await;
+        assert!(matches!(frame, shell_server_frame::Frame::Data(ref got) if got == sent));
     }
 
     async fn ended(&mut self) -> ShellEnded {
@@ -567,7 +569,7 @@ struct Fields(String);
 
 impl tracing::field::Visit for Fields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.push_str(&format!("{}={value:?} ", field.name()));
+        let _ = write!(self.0, "{}={value:?} ", field.name());
     }
 }
 
@@ -583,7 +585,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 fn leaks(text: &str) -> bool {

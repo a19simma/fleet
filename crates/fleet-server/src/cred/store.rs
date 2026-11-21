@@ -800,6 +800,30 @@ fn hostless_host() -> ReleasedHost {
     }
 }
 
+fn select_github_lane(
+    found: &mut Vec<(i64, CredentialKind, bool)>,
+    login_job: bool,
+) -> Result<CredentialKind, StoreError> {
+    let forge = found
+        .iter()
+        .map(|(_, kind, _)| *kind)
+        .filter(|kind| kind.is_forge())
+        .min_by_key(|kind| *kind != CredentialKind::GithubApp)
+        .ok_or(StoreError::NoGithub)?;
+    found.retain(|(_, kind, _)| !kind.is_forge() || *kind == forge);
+    if !login_job && found.iter().all(|(_, kind, _)| kind.is_forge()) {
+        return Err(StoreError::NoAgentCredential);
+    }
+    let forge_expired = found
+        .iter()
+        .any(|(_, kind, expired)| kind.is_forge() && *expired);
+    found.retain(|(_, kind, expired)| kind.is_forge() || !*expired);
+    if forge_expired || (!login_job && found.iter().all(|(_, kind, _)| kind.is_forge())) {
+        return Err(StoreError::Expired);
+    }
+    Ok(forge)
+}
+
 fn plain_release(kind: CredentialKind, value: Secret) -> ReleasedCredential {
     ReleasedCredential {
         kind,
@@ -2044,25 +2068,7 @@ impl CredentialStore {
                 )
                 .await;
         }
-        let forge = found
-            .iter()
-            .map(|(_, kind, _)| *kind)
-            .filter(|kind| kind.is_forge())
-            .min_by_key(|kind| *kind != CredentialKind::GithubApp);
-        let Some(forge) = forge else {
-            return Err(StoreError::NoGithub);
-        };
-        found.retain(|(_, kind, _)| !kind.is_forge() || *kind == forge);
-        if !login_job && found.iter().all(|(_, kind, _)| kind.is_forge()) {
-            return Err(StoreError::NoAgentCredential);
-        }
-        let forge_expired = found
-            .iter()
-            .any(|(_, kind, expired)| kind.is_forge() && *expired);
-        found.retain(|(_, kind, expired)| kind.is_forge() || !*expired);
-        if forge_expired || (!login_job && found.iter().all(|(_, kind, _)| kind.is_forge())) {
-            return Err(StoreError::Expired);
-        }
+        let forge = select_github_lane(&mut found, login_job)?;
         if !login_job {
             self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
                 .await?;

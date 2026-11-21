@@ -282,6 +282,14 @@ impl Plan {
 }
 
 type RelayItem = Result<ShellRelayFrame, Status>;
+type TargetRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
 type ServerItem = Result<ShellServerFrame, Status>;
 
 enum BoxEvent {
@@ -500,7 +508,7 @@ impl ShellRelay {
         if open.as_admin && !caller.is_admin {
             return Err(Status::permission_denied(ADMIN_REQUIRED));
         }
-        let row = Self::find_box(&mut **tx, caller, &open).await?;
+        let row = Self::find_box(tx, caller, &open).await?;
         let owner = row.owner == caller.user_id;
         if !owner && !open.as_admin {
             return Err(Status::permission_denied(SHELL_NOT_PERMITTED));
@@ -573,8 +581,8 @@ impl ShellRelay {
             }
             tokio::select! {
                 () = sleep_until(deadline) => return Err(EndReason::PairingExpired),
-                changed = changes.changed() => {
-                    if changed.is_err() {
+                signal = changes.changed() => {
+                    if signal.is_err() {
                         return Err(EndReason::BoxGone);
                     }
                 }
@@ -769,14 +777,7 @@ impl ShellRelay {
         if as_admin && !caller.is_admin {
             return Err(Status::permission_denied(ADMIN_REQUIRED));
         }
-        let rows: Vec<(
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i64,
-            i64,
-        )> = sqlx::query_as(TARGETS)
+        let rows: Vec<TargetRow> = sqlx::query_as(TARGETS)
             .bind(as_admin)
             .bind(caller.user_id)
             .bind(MAX_TARGET_ROWS)
@@ -975,7 +976,6 @@ mod tests {
     }
 
     #[sqlx::test]
-    #[expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
     async fn job_open_holds_the_job_row_until_the_audit_row_commits(pool: PgPool) {
         let owner: i64 = sqlx::query_scalar(
             "INSERT INTO users (username, is_admin) VALUES ('alice', false) RETURNING id",

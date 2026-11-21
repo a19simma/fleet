@@ -647,8 +647,8 @@ impl ShellService {
             cols: clamp_dimension(start.cols, DEFAULT_COLS),
             rows: clamp_dimension(start.rows, DEFAULT_ROWS),
         };
-        let launcher = Arc::clone(&self.launcher);
-        let launched = tokio::task::spawn_blocking(move || launcher.launch(&spec)).await;
+        let blocking = Arc::clone(&self.launcher);
+        let launched = tokio::task::spawn_blocking(move || blocking.launch(&spec)).await;
         let Ok(Ok(process)) = launched else {
             tracing::warn!("shell launch failed");
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;

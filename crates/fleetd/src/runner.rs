@@ -2440,6 +2440,20 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
+        let env = self.claude_env(job, home);
+        AgentSpec {
+            argv,
+            env,
+            cwd: cwd.to_path_buf(),
+            stamp: VersionStamp {
+                bundle_sha: self.bundle_sha(job),
+                ..VersionStamp::default()
+            },
+            otel: !judge,
+        }
+    }
+
+    fn claude_env(&self, job: &Job, home: &Path) -> BTreeMap<OsString, OsString> {
         let mut env: BTreeMap<OsString, OsString> = self
             .config
             .base_env
@@ -2473,16 +2487,7 @@ impl<R: Reporter> AgentRunner<R> {
             }
             env.insert("CLAUDE_CONFIG_DIR".into(), dir.into_os_string());
         }
-        AgentSpec {
-            argv,
-            env,
-            cwd: cwd.to_path_buf(),
-            stamp: VersionStamp {
-                bundle_sha: self.bundle_sha(job),
-                ..VersionStamp::default()
-            },
-            otel: !judge,
-        }
+        env
     }
 }
 

@@ -2467,6 +2467,15 @@ pub async fn serve_with_environments(
     .await
 }
 
+/// The optional services [`serve_with_boxes`] wires: credentials, environments, box control and
+/// the shell limits.
+pub type BoxServices = (
+    Option<CredentialService>,
+    Option<EnvironmentService>,
+    Option<Arc<dyn BoxControl>>,
+    Option<ShellLimits>,
+);
+
 /// Same as [`serve_with_environments`] with the Managed Box admin RPCs backed by the third
 /// member of `services` and the Box shell on with the limits in the fourth.
 ///
@@ -2477,12 +2486,7 @@ pub async fn serve_with_boxes(
     store: &Store,
     auth: &BearerAuth,
     web: Web,
-    services: (
-        Option<CredentialService>,
-        Option<EnvironmentService>,
-        Option<Arc<dyn BoxControl>>,
-        Option<ShellLimits>,
-    ),
+    services: BoxServices,
     update: UpdateRelay,
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,

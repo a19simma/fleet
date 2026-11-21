@@ -353,6 +353,26 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     run_with_env(config, &|name| std::env::var(name).ok(), shutdown).await
 }
 
+fn heartbeat_target(
+    env: &dyn Fn(&str) -> Option<String>,
+    token: Option<&Token>,
+    update: &UpdateWiring,
+) -> Option<Heartbeat> {
+    match token.map_or_else(
+        || Heartbeat::from_env(env),
+        |token| Heartbeat::from_env_shared(env, token),
+    ) {
+        Ok(target) => target.map(|target| match update.health.clone() {
+            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
+            None => target,
+        }),
+        Err(err) => {
+            tracing::warn!(%err, "heartbeat disabled");
+            None
+        }
+    }
+}
+
 /// Runs the daemon like [`run`], reading `FLEET_SERVER_URL` and `FLEET_TOKEN` through `env`.
 ///
 /// # Errors
@@ -389,19 +409,7 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let heartbeat = match token.as_ref().map_or_else(
-        || Heartbeat::from_env(env),
-        |token| Heartbeat::from_env_shared(env, token),
-    ) {
-        Ok(target) => target.map(|target| match update.health.clone() {
-            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
-            None => target,
-        }),
-        Err(err) => {
-            tracing::warn!(%err, "heartbeat disabled");
-            None
-        }
-    };
+    let heartbeat = heartbeat_target(env, token.as_ref(), &update);
     let (heartbeat, updater_task) = start_updater(
         heartbeat,
         || {
@@ -462,7 +470,15 @@ pub async fn run_with_env(
     )
     .await;
     let _ = renew_stop.send(true);
-    if let Some(task) = renewal.as_mut()
+    stop_tasks(renewal.as_mut(), shell_task).await;
+    for task in [updater_task, login_task].into_iter().flatten() {
+        task.abort();
+    }
+    expiry.finish(outcome)
+}
+
+async fn stop_tasks(renewal: Option<&mut JoinHandle<()>>, shell_task: Option<JoinHandle<()>>) {
+    if let Some(task) = renewal
         && tokio::time::timeout(SHUTDOWN_GRACE, &mut *task)
             .await
             .is_err()
@@ -476,13 +492,6 @@ pub async fn run_with_env(
     {
         task.abort();
     }
-    if let Some(task) = updater_task {
-        task.abort();
-    }
-    if let Some(task) = login_task {
-        task.abort();
-    }
-    expiry.finish(outcome)
 }
 
 #[derive(Default)]

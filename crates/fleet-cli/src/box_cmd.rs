@@ -115,12 +115,11 @@ impl LoginChoice {
         if no_login || agent.is_some_and(|agent| agent != "claude") {
             return Ok(Self::Skip);
         }
-        match login {
-            Some(raw) => LoginName::new(raw)
+        login.map_or(Ok(Self::Only), |raw| {
+            LoginName::new(raw)
                 .map(Self::Named)
-                .map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into())),
-            None => Ok(Self::Only),
-        }
+                .map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into()))
+        })
     }
 }
 

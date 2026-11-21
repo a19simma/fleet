@@ -114,9 +114,9 @@ impl Entry {
     fn label(&self, scrub: &Scrub) -> String {
         let age = age(self.age_ms);
         let box_name = scrub.ident(&self.box_name);
-        match &self.job_id {
-            None => format!("box {box_name}  age {age}"),
-            Some(id) => {
+        self.job_id.as_ref().map_or_else(
+            || format!("box {box_name}  age {age}"),
+            |id| {
                 let login = if self.login.is_empty() {
                     "-".to_owned()
                 } else {
@@ -127,8 +127,8 @@ impl Entry {
                     scrub.ident(id),
                     scrub.free(&self.repo),
                 )
-            }
-        }
+            },
+        )
     }
 }
 
@@ -194,19 +194,7 @@ impl<R: Read, W: Write> Picker for NumberedPicker<'_, R, W> {
         }
         write!(self.out, "choose 1-{}: ", labels.len())?;
         self.out.flush()?;
-        let mut answer = Vec::new();
-        for byte in self
-            .input
-            .by_ref()
-            .take(u64::try_from(MAX_ANSWER_BYTES).unwrap_or(16) + 1)
-            .bytes()
-        {
-            let byte = byte?;
-            if byte == b'\n' {
-                break;
-            }
-            answer.push(byte);
-        }
+        let answer = read_answer(&mut *self.input)?;
         let text = answer.trim_ascii();
         if text.is_empty() {
             return Ok(None);
@@ -219,6 +207,22 @@ impl<R: Read, W: Write> Picker for NumberedPicker<'_, R, W> {
             .ok_or(CliError::Refused(BAD_CHOICE))?;
         Ok(Some(number - 1))
     }
+}
+
+fn read_answer(input: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let cap = MAX_ANSWER_BYTES + 1;
+    let mut answer = Vec::new();
+    let mut byte = [0u8; 1];
+    while answer.len() < cap {
+        match input.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => answer.push(byte[0]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(answer)
 }
 
 /// What a terminal reports while a shell runs.
@@ -531,8 +535,6 @@ where
 
 #[cfg(unix)]
 mod system {
-    use std::future::Future;
-
     use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
     use tokio::signal::unix::{Signal, SignalKind, signal};
     use tokio::sync::mpsc;
@@ -589,13 +591,11 @@ mod system {
             }
         }
 
-        fn event(&mut self) -> impl Future<Output = Event> + Send {
-            async {
-                tokio::select! {
-                    _ = self.winch.recv() => Event::Resized,
-                    _ = self.interrupt.recv() => Event::Interrupted,
-                    _ = self.terminate.recv() => Event::Interrupted,
-                }
+        async fn event(&mut self) -> Event {
+            tokio::select! {
+                _ = self.winch.recv() => Event::Resized,
+                _ = self.interrupt.recv() => Event::Interrupted,
+                _ = self.terminate.recv() => Event::Interrupted,
             }
         }
     }
@@ -669,8 +669,6 @@ pub(crate) async fn command(
 mod tests {
     //! Target selection, the fixed refusals against an in-process `FleetBoxShell` stub, and the
     //! terminal restore on a failing shell.
-
-    #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
     use std::sync::{Arc, Mutex};
 
@@ -838,7 +836,7 @@ mod tests {
         let refused = exec(stub, &["j1"]).await;
         assert!(matches!(refused, CliError::Refused(NO_JOB)));
         assert!(!refused.to_string().contains("j1"));
-        let opens = opens.lock().unwrap();
+        let opens = opens.lock().unwrap().clone();
         assert_eq!(opens.len(), 1);
         assert_eq!(opens[0].box_name, "");
         assert!(!opens[0].as_admin);
@@ -883,7 +881,9 @@ mod tests {
         }
 
         fn enter_raw(&mut self) -> Result<(), CliError> {
-            self.log.lock().unwrap().push("enter");
+            if let Ok(mut log) = self.log.lock() {
+                log.push("enter");
+            }
             Ok(())
         }
 

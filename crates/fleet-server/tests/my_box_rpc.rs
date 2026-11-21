@@ -15,7 +15,7 @@ use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
 use fleet_server::auth::{BearerAuth, Caller, Credential, MY_BOX_NEEDS_USER_TOKEN, OUT_OF_SCOPE};
 use fleet_server::boxes::{
     BoxControl, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
-    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodInfo,
+    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
 };
 use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run};
@@ -66,7 +66,7 @@ impl BoxPlatform for Shared {
         self.0.delete_home_pvc(owner)
     }
 
-    fn list_pods(&self) -> impl Future<Output = Result<Vec<PodInfo>, PlatformError>> + Send {
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         self.0.list_pods()
     }
 }

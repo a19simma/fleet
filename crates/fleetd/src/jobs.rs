@@ -1093,6 +1093,24 @@ pub(crate) fn setup_wiring(
     (end, Some(setup))
 }
 
+fn resolve_token(
+    shared: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Token, Error> {
+    shared.map_or_else(
+        || {
+            env(TOKEN_ENV)
+                .filter(|token| !token.is_empty())
+                .map(Token::new)
+                .ok_or(Error::InvalidValue {
+                    name: TOKEN_ENV,
+                    value: String::from("<redacted>"),
+                })
+        },
+        |shared| Ok(shared.clone()),
+    )
+}
+
 /// Builds the poller when `FLEET_SERVER_URL` is set and non-empty, else `None`.
 ///
 /// Every gRPC client reads `token` at call time when it is given, so a renewal reaches the
@@ -1125,16 +1143,7 @@ pub(crate) fn build(
             value: String::from("<redacted>"),
         });
     }
-    let token = match token {
-        Some(shared) => shared.clone(),
-        None => env(TOKEN_ENV)
-            .filter(|token| !token.is_empty())
-            .map(Token::new)
-            .ok_or(Error::InvalidValue {
-                name: TOKEN_ENV,
-                value: String::from("<redacted>"),
-            })?,
-    };
+    let token = resolve_token(token, env)?;
     let channel: Channel = channel(&url)?;
     let reporter = GrpcReporter::new(channel.clone(), &token)?;
     let book = Arc::new(
