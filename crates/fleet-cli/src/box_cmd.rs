@@ -57,6 +57,14 @@ pub enum BoxAction {
         /// Repository URL for the smoke Job. Without it the first registered repository is used.
         #[arg(long, value_name = "URL")]
         repo: Option<String>,
+        /// Ref the smoke Job branches from.
+        #[arg(
+            long,
+            value_name = "REF",
+            default_value = "main",
+            allow_hyphen_values = true
+        )]
+        base: String,
     },
     /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
     Logins,

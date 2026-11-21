@@ -1356,6 +1356,7 @@ async fn run_box_admin(
             no_smoke,
             login,
             repo,
+            base,
         } => {
             let login = login
                 .as_deref()
@@ -1366,6 +1367,7 @@ async fn run_box_admin(
                 smoke: !no_smoke,
                 login,
                 repo,
+                base,
                 interactive: tty,
             };
             let session = session_with(env, timeouts, false).await?;
@@ -1962,7 +1964,7 @@ async fn dispatch(
         Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
         Command::BoxAdmin { action } => {
-            run_box_admin(action, env, (timeouts, tty), stdin, out).await?;
+            Box::pin(run_box_admin(action, env, (timeouts, tty), stdin, out)).await?;
         }
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,

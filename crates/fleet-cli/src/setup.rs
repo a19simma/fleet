@@ -149,10 +149,11 @@ pub(crate) trait ShellApi {
 pub(crate) trait JobApi {
     /// The first runnable registered repository as a URL, or `None`.
     fn default_repo(&mut self) -> impl Future<Output = Result<Option<String>, CliError>> + Send;
-    /// Submits a read-only Job on `repo` with `login` and returns its id.
+    /// Submits a read-only Job on `repo`, branching from `base`, with `login` and returns its id.
     fn submit(
         &mut self,
         repo: &str,
+        base: &str,
         login: &LoginName,
     ) -> impl Future<Output = Result<String, CliError>> + Send;
     /// Reads the Job.
@@ -185,6 +186,7 @@ pub(crate) struct Options {
     pub(crate) smoke: bool,
     pub(crate) login: Option<LoginName>,
     pub(crate) repo: Option<String>,
+    pub(crate) base: String,
     pub(crate) interactive: bool,
 }
 
@@ -455,7 +457,7 @@ async fn smoke_step<J: JobApi>(
         )?;
         return Ok(());
     };
-    let id = api.submit(&repo, login).await?;
+    let id = api.submit(&repo, &options.base, login).await?;
     let shown = scrub.ident(&id);
     writeln!(out, "smoke job {shown} queued")?;
     let following = async {
@@ -640,12 +642,17 @@ impl JobApi for RealJobs {
             .map(|info| format!("https://{}/{}", info.host, info.path)))
     }
 
-    async fn submit(&mut self, repo: &str, login: &LoginName) -> Result<String, CliError> {
+    async fn submit(
+        &mut self,
+        repo: &str,
+        base: &str,
+        login: &LoginName,
+    ) -> Result<String, CliError> {
         let request = SubmitJobRequest {
             idempotency_key: batch::fresh_key(),
             prompt: SMOKE_PROMPT.to_owned(),
             repo: repo.to_owned(),
-            base_ref: String::new(),
+            base_ref: base.to_owned(),
             open_pr: false,
             agent: String::new(),
             profile: String::new(),
@@ -868,9 +875,17 @@ mod tests {
         fn submit(
             &mut self,
             _: &str,
+            base: &str,
             _: &LoginName,
         ) -> impl Future<Output = Result<String, CliError>> + Send {
-            note(&self.log, "submit");
+            note(
+                &self.log,
+                match base {
+                    "main" => "submit",
+                    "trunk" => "submit trunk",
+                    _ => "submit unexpected",
+                },
+            );
             std::future::ready(Ok("j-1".to_owned()))
         }
 
@@ -912,6 +927,7 @@ mod tests {
                 .transpose()
                 .map_err(|err| CliError::Usage(err.to_string()))?,
             repo: None,
+            base: "main".to_owned(),
             interactive: true,
         })
     }
@@ -992,6 +1008,23 @@ mod tests {
             "{text}"
         );
         assert_eq!(seen(&log), ["add", "shell", "submit"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_smoke_job_branches_from_the_requested_base() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("personal", LoginPhase::Ready)]],
+            vec![Some("")],
+        );
+        let mut options = options(true, None)?;
+        options.base = "trunk".to_owned();
+        let (result, text) = run_wizard(&mut deps, &options).await;
+        result?;
+        assert_eq!(seen(&log), ["submit trunk"], "{text}");
         Ok(())
     }
 
