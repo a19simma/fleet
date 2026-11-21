@@ -7,6 +7,7 @@
 use fleet_core::BoxName;
 use fleet_proto::v1::SubmitJobRequest;
 use fleet_proto::{ERR_LOGIN_NOT_FOUND, ERR_LOGIN_NOT_READY};
+use fleet_server::jobs::JobInvalid;
 use fleet_server::store::{Store, StoreError};
 use sqlx::PgPool;
 
@@ -158,4 +159,59 @@ async fn only_the_owners_managed_box_claims_a_login_job(pool: PgPool) {
         .unwrap();
     assert_eq!(got.job_id, job.job_id);
     assert_eq!(got.claude_login, "work");
+}
+
+#[sqlx::test]
+async fn submit_refuses_a_login_for_an_agent_other_than_claude(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    login(&pool, alice, "work", "ready").await;
+    for agent in ["codex", "kimi"] {
+        let mut request = submit("a", "work");
+        agent.clone_into(&mut request.agent);
+        let err = store
+            .submit_job_for(Some(alice), &request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidJob(JobInvalid::Login)),
+            "{err:?}"
+        );
+    }
+    let mut request = submit("a", "work");
+    "claude".clone_into(&mut request.agent);
+    store
+        .submit_job_for(Some(alice), &request)
+        .await
+        .unwrap();
+    assert_eq!(job_count(&pool).await, 1);
+}
+
+#[sqlx::test]
+async fn a_login_resubmit_returns_the_job_and_another_login_conflicts(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    login(&pool, alice, "work", "ready").await;
+    login(&pool, alice, "play", "ready").await;
+    let first = store
+        .submit_job_for(Some(alice), &submit("a", "work"))
+        .await
+        .unwrap();
+    let again = store
+        .submit_job_for(Some(alice), &submit("a", "work"))
+        .await
+        .unwrap();
+    assert_eq!(first.job_id, again.job_id);
+    assert_eq!(again.claude_login, "work");
+    let err = store
+        .submit_job_for(Some(alice), &submit("a", "play"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::KeyConflict), "{err:?}");
+    let err = store
+        .submit_job_for(Some(alice), &submit("a", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::KeyConflict), "{err:?}");
+    assert_eq!(job_count(&pool).await, 1);
 }

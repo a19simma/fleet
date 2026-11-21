@@ -94,7 +94,8 @@ pub enum JobInvalid {
     Profile,
     /// The environment field is neither empty, `-` nor a valid Environment name.
     Environment,
-    /// The login name breaks the [`LoginName`] rule.
+    /// The login name breaks the [`LoginName`] rule, or the job names a login for an agent
+    /// other than [`DEFAULT_AGENT`].
     Login,
 }
 
@@ -276,6 +277,9 @@ pub fn validate_submit(request: &SubmitJobRequest) -> Result<NewJob, JobInvalid>
     let login = if request.claude_login.is_empty() {
         None
     } else {
+        if agent != DEFAULT_AGENT {
+            return Err(JobInvalid::Login);
+        }
         Some(LoginName::new(&request.claude_login).map_err(|_| JobInvalid::Login)?)
     };
     Ok(NewJob {
