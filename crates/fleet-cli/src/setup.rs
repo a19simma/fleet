@@ -5,8 +5,9 @@
 //! [`box_phase`] are the pure checks. The acts run behind the [`BoxApi`], [`LoginApi`],
 //! [`ShellApi`], [`JobApi`] and [`Prompt`] traits, so the whole flow runs against fakes.
 //!
-//! The wizard types one command into the Box shell, `claude auth login` with a
-//! `CLAUDE_CONFIG_DIR`, then hands the terminal to the User, who signs in with their own
+//! The wizard types one command into the Box shell: it makes the login directory shared with the
+//! group `fleet-login`, runs `claude auth login` with a `CLAUDE_CONFIG_DIR`, and opens the written
+//! files to the group (ADR-0095). Then it hands the terminal to the User, who signs in with their own
 //! browser and pastes the code themselves. It never types a code or a token and never reads a
 //! credential file. The step ends when fleetd reports the login `ready`, seen through
 //! `ListLogins`. Every server field prints through [`Scrub`]. A refusal is fixed text and holds
@@ -204,10 +205,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             poll: Duration::from_secs(2),
-            box_wait: Duration::from_secs(600),
-            login_wait: Duration::from_secs(1200),
-            login_grace: Duration::from_secs(60),
-            job_wait: Duration::from_secs(900),
+            box_wait: Duration::from_mins(10),
+            login_wait: Duration::from_mins(20),
+            login_grace: Duration::from_mins(1),
+            job_wait: Duration::from_mins(15),
         }
     }
 }
@@ -617,10 +618,15 @@ impl LoginApi for RealLogins {
     }
 }
 
-/// The one line typed into the box shell. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so
-/// the line holds no shell metacharacter.
+/// The one line typed into the box shell (ADR-0095). It makes the login directory with mode 2770,
+/// so it takes the group `fleet-login` from the setgid logins root, signs in, then opens the files
+/// Claude wrote to the group with `chmod -R g+rwX`, because Claude writes `.credentials.json` with
+/// mode 0600. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
+/// metacharacter.
 fn sign_in_command(name: &LoginName) -> String {
-    format!("CLAUDE_CONFIG_DIR=~/.claude-logins/{name} claude auth login\n")
+    format!(
+        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; chmod -R g+rwX \"$d\"\n"
+    )
 }
 
 /// Whether an error is a lost connection or a missed deadline, worth one more poll.
@@ -1409,7 +1415,8 @@ mod tests {
     }
 
     #[test]
-    fn the_typed_sign_in_command_holds_only_allowlisted_bytes() -> TestResult {
+    fn the_typed_sign_in_command_creates_the_shared_directory_then_signs_in_then_opens_it_to_the_group()
+    -> TestResult {
         let mut names: Vec<String> = (b'a'..=b'z')
             .chain(b'0'..=b'9')
             .map(|byte| format!("x{}", char::from(byte)))
@@ -1418,13 +1425,10 @@ mod tests {
         names.push("a".repeat(fleet_core::MAX_LOGIN_NAME_BYTES));
         for name in names {
             let command = sign_in_command(&LoginName::new(&name)?);
-            let body = command.strip_suffix('\n').ok_or("no newline")?;
-            assert!(
-                body.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_=~/.- ".contains(c)),
-                "{command:?}"
+            assert_eq!(
+                command.replace(&name, "N"),
+                "d=~/.claude-logins/N; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; chmod -R g+rwX \"$d\"\n"
             );
-            assert_eq!(command.matches('\n').count(), 1, "{command:?}");
         }
         Ok(())
     }
