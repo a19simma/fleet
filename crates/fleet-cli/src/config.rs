@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use tonic::codegen::http::Uri;
 
+use crate::token_store::{StoredToken, TokenSource};
+
 /// Environment variable holding the client bearer token.
 pub const TOKEN_VAR: &str = "FLEET_CLIENT_TOKEN";
 /// Environment variable holding the server URL.
@@ -28,12 +30,15 @@ pub enum ConfigError {
     InvalidServer,
     /// Plain http to a non-loopback host while a token is set, without `--insecure`.
     InsecureHttp,
+    /// No token in the environment, the keychain or the token file.
+    NotSignedIn,
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(name) => write!(f, "{name} is not set"),
+            Self::NotSignedIn => write!(f, "not signed in, run `fleet auth login`"),
             Self::InvalidServer => write!(f, "server URL must be an http or https URL"),
             Self::InsecureHttp => write!(
                 f,
@@ -55,29 +60,84 @@ pub struct Config {
     pub ca_cert: Option<PathBuf>,
     tls: bool,
     token: String,
+    token_source: TokenSource,
     token_warning: Option<String>,
 }
 
-fn non_empty(value: Option<String>) -> Option<String> {
+pub(crate) fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
 /// Path of the token file: `$XDG_CONFIG_HOME/fleet/token`, else `$HOME/.config/fleet/token`.
+/// A relative base is made absolute here, once, against the current directory.
 pub fn token_path(lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let base = match non_empty(lookup(XDG_VAR)) {
         Some(xdg) => PathBuf::from(xdg),
         None => PathBuf::from(non_empty(lookup(HOME_VAR))?).join(".config"),
     };
-    Some(base.join("fleet").join("token"))
+    let path = base.join("fleet").join("token");
+    Some(std::path::absolute(&path).unwrap_or(path))
 }
 
-struct TokenFile {
-    token: String,
-    warning: Option<String>,
+/// The canonical server origin that names the keychain entry: lowercase scheme and host and a
+/// port only when it is not the scheme default. `None` when the server is unset or not an
+/// http or https URL.
+pub fn server_account(
+    server_flag: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let server =
+        non_empty(server_flag.map(str::to_owned)).or_else(|| non_empty(lookup(SERVER_VAR)))?;
+    let uri: Uri = server.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let host = uri.host()?.to_ascii_lowercase();
+    let port = uri.port_u16().filter(|port| *port != default_port);
+    Some(port.map_or_else(
+        || format!("{scheme}://{host}"),
+        |port| format!("{scheme}://{host}:{port}"),
+    ))
+}
+
+/// The variables the client reads, copied once so that an async caller holds no lookup
+/// closure across an await.
+#[derive(Debug, Clone)]
+pub struct EnvSnapshot(Vec<(&'static str, Option<String>)>);
+
+impl EnvSnapshot {
+    /// Reads every variable the client uses through `lookup`.
+    pub fn capture(lookup: &impl Fn(&str) -> Option<String>) -> Self {
+        Self(
+            [
+                TOKEN_VAR,
+                SERVER_VAR,
+                CA_VAR,
+                INSECURE_VAR,
+                XDG_VAR,
+                HOME_VAR,
+            ]
+            .into_iter()
+            .map(|name| (name, lookup(name)))
+            .collect(),
+        )
+    }
+
+    /// The value captured for `name`.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(known, _)| *known == name)
+            .and_then(|(_, value)| value.clone())
+    }
 }
 
 #[cfg(unix)]
-fn permissive_mode_warning(path: &std::path::Path) -> Option<String> {
+pub(crate) fn permissive_mode_warning(path: &std::path::Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode();
     (mode & 0o077 != 0).then(|| {
@@ -90,18 +150,19 @@ fn permissive_mode_warning(path: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn permissive_mode_warning(_: &std::path::Path) -> Option<String> {
+pub(crate) fn permissive_mode_warning(_: &std::path::Path) -> Option<String> {
     None
 }
 
-fn read_token_file(lookup: &impl Fn(&str) -> Option<String>) -> Option<TokenFile> {
+fn read_token_file(lookup: &impl Fn(&str) -> Option<String>) -> Option<StoredToken> {
     let path = token_path(lookup)?;
     let text = std::fs::read_to_string(&path).ok()?;
     let token = non_empty(text.lines().next().map(|l| l.trim().to_owned()))?;
-    Some(TokenFile {
+    Some(StoredToken::new(
         token,
-        warning: permissive_mode_warning(&path),
-    })
+        TokenSource::File,
+        permissive_mode_warning(&path),
+    ))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -115,7 +176,9 @@ fn is_loopback_host(host: &str) -> bool {
 impl Config {
     /// Builds a config from the `--server` and `--insecure` flags and a variable lookup.
     ///
-    /// The token comes from `FLEET_CLIENT_TOKEN`, else the first line of the token file.
+    /// The token comes from `FLEET_CLIENT_TOKEN`, else the first line of the token file. This
+    /// path is synchronous and never reads the keychain; the binary uses
+    /// [`Config::from_lookup_with`] with the result of [`crate::token_store::resolve_token`].
     ///
     /// # Errors
     /// Returns [`ConfigError`] when the server URL or token is missing, the URL is not
@@ -125,15 +188,37 @@ impl Config {
         insecure_flag: bool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
+        let stored = if non_empty(lookup(TOKEN_VAR)).is_some() {
+            None
+        } else {
+            read_token_file(&lookup)
+        };
+        Self::from_lookup_with(server_flag, insecure_flag, lookup, stored)
+    }
+
+    /// Like [`Config::from_lookup`], with the token a store returned for the case that
+    /// `FLEET_CLIENT_TOKEN` is unset. The environment variable wins over `stored`.
+    ///
+    /// # Errors
+    /// The errors of [`Config::from_lookup`]: [`ConfigError::Missing`] when neither the
+    /// environment nor `stored` has a token.
+    pub fn from_lookup_with(
+        server_flag: Option<String>,
+        insecure_flag: bool,
+        lookup: impl Fn(&str) -> Option<String>,
+        stored: Option<StoredToken>,
+    ) -> Result<Self, ConfigError> {
         let server = non_empty(server_flag)
             .or_else(|| non_empty(lookup(SERVER_VAR)))
             .ok_or(ConfigError::Missing(SERVER_VAR))?;
-        let (token, token_warning) = if let Some(env_token) = non_empty(lookup(TOKEN_VAR)) {
-            (env_token.trim().to_owned(), None)
-        } else {
-            let file = read_token_file(&lookup).ok_or(ConfigError::Missing(TOKEN_VAR))?;
-            (file.token, file.warning)
-        };
+        let (token, token_source, token_warning) =
+            if let Some(env_token) = non_empty(lookup(TOKEN_VAR)) {
+                (env_token.trim().to_owned(), TokenSource::Env, None)
+            } else {
+                let stored = stored.ok_or(ConfigError::Missing(TOKEN_VAR))?;
+                let source = stored.source();
+                (stored.token().to_owned(), source, stored.into_warning())
+            };
         let ca_cert = non_empty(lookup(CA_VAR)).map(PathBuf::from);
         let insecure = insecure_flag || lookup(INSECURE_VAR).as_deref() == Some("1");
         let uri: Uri = server.parse().map_err(|_| ConfigError::InvalidServer)?;
@@ -154,6 +239,7 @@ impl Config {
             ca_cert,
             tls,
             token,
+            token_source,
             token_warning,
         })
     }
@@ -161,6 +247,12 @@ impl Config {
     /// Whether the server URL uses https.
     pub(crate) fn uses_tls(&self) -> bool {
         self.tls
+    }
+
+    /// Where the token came from.
+    #[must_use]
+    pub const fn token_source(&self) -> TokenSource {
+        self.token_source
     }
 
     /// A warning about the token file, set when the token came from a file that group or
@@ -182,6 +274,7 @@ impl fmt::Debug for Config {
             .field("ca_cert", &self.ca_cert)
             .field("tls", &self.tls)
             .field("token", &"[REDACTED]")
+            .field("token_source", &self.token_source)
             .field("token_warning", &self.token_warning)
             .finish()
     }

@@ -28,6 +28,7 @@ pub mod setup;
 pub mod stats;
 pub mod telemetry;
 pub mod timing;
+pub mod token_store;
 pub mod watch;
 pub mod work;
 
@@ -69,6 +70,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 pub use config::{Config, ConfigError};
+use token_store::StoreSet;
 
 const MAX_SERVER_TEXT: usize = 200;
 const ELLIPSIS: char = '\u{2026}';
@@ -994,20 +996,38 @@ fn read_prompt(prompt: String, stdin: &mut impl Read) -> Result<String, CliError
 struct Resolved {
     config: Config,
     scrub: Scrub,
+    shadowed_login: bool,
 }
 
 /// The outcome of resolving the flags and the variable lookup once per run. Every command and
 /// the error scrubber share it, so the token is read once.
 type Resolution = Result<Resolved, ConfigError>;
 
-fn resolve(
+async fn resolve(
     server: Option<String>,
     insecure: bool,
-    lookup: impl Fn(&str) -> Option<String>,
+    env: &config::EnvSnapshot,
+    stores: &StoreSet,
+    probe_shadow: bool,
 ) -> Resolution {
-    Config::from_lookup(server, insecure, lookup).map(|config| {
-        let scrub = Scrub::of(&config);
-        Resolved { config, scrub }
+    let lookup = |name: &str| env.get(name);
+    let account = config::server_account(server.as_deref(), &lookup);
+    let found = match &account {
+        Some(account) => token_store::resolve_token(stores, env, account).await,
+        None => None,
+    };
+    let config = Config::from_lookup_with(server, insecure, lookup, found)?;
+    let shadowed_login = match &account {
+        Some(account) if probe_shadow && config.token_source() == token_store::TokenSource::Env => {
+            token_store::has_stored_login(stores, account).await
+        }
+        _ => false,
+    };
+    let scrub = Scrub::of(&config);
+    Ok(Resolved {
+        config,
+        scrub,
+        shadowed_login,
     })
 }
 
@@ -1287,6 +1307,16 @@ async fn run_auth(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let auth::AuthAction::Status { json } = action;
+    if matches!(env, Err(ConfigError::Missing(name)) if *name == config::TOKEN_VAR) {
+        return Err(CliError::Config(ConfigError::NotSignedIn));
+    }
+    if env.as_ref().is_ok_and(|resolved| resolved.shadowed_login) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: warning: {} overrides the stored login; unset it to use the stored login",
+            config::TOKEN_VAR
+        );
+    }
     let mut session = match session(env, timeouts).await {
         Err(CliError::Connect(_)) => return Err(CliError::Refused(auth::UNREACHABLE)),
         other => other?,
@@ -1294,7 +1324,20 @@ async fn run_auth(
     let server = env
         .as_ref()
         .map_or("", |resolved| resolved.config.server.as_str());
-    auth::status(&mut session.identity, server, &session.scrub, json, out).await
+    let source = env
+        .as_ref()
+        .map_or(token_store::TokenSource::Env, |resolved| {
+            resolved.config.token_source()
+        });
+    auth::status(
+        &mut session.identity,
+        server,
+        &session.scrub,
+        json,
+        source,
+        out,
+    )
+    .await
 }
 
 async fn run_host(
@@ -1790,18 +1833,62 @@ pub async fn run_with_tty(
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let stores = StoreSet::system(config::token_path(&lookup));
+    let flags = Flags {
+        timeouts,
+        color,
+        tty,
+    };
+    run_flags(cli, lookup, &stores, flags, stdin, out).await
+}
+
+/// Like [`run_with`], with the token stores injected instead of the OS keychain and the token
+/// file.
+///
+/// Test seam. Not part of the stable interface.
+///
+/// # Errors
+/// Returns [`CliError`] on the same conditions as [`run`].
+#[doc(hidden)]
+pub async fn run_with_stores(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    timeouts: bool,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let flags = Flags {
+        timeouts,
+        color: false,
+        tty: false,
+    };
+    run_flags(cli, lookup, stores, flags, stdin, out).await
+}
+
+async fn run_flags(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    flags: Flags,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     let Cli {
         server,
         insecure,
         command,
     } = cli;
     let local = profile::local::LocalEnv::from_lookup(&lookup);
-    let env = resolve(server, insecure, lookup);
-    let flags = Flags {
-        timeouts,
-        color,
-        tty,
-    };
+    let snapshot = config::EnvSnapshot::capture(&lookup);
+    drop(lookup);
+    let probe_shadow = matches!(
+        command,
+        Command::Auth {
+            action: auth::AuthAction::Status { .. }
+        }
+    );
+    let env = resolve(server, insecure, &snapshot, stores, probe_shadow).await;
     Box::pin(dispatch(command, &env, &local, flags, stdin, out))
         .await
         .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))

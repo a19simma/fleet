@@ -1,7 +1,7 @@
 //! `fleet auth status`: which fleet user the configured token belongs to.
 //!
-//! Prints the server URL, the user, the capabilities, the credential kind and the server
-//! version as `key<TAB>value` lines, or one JSON object with `--json`. Every failure is a fixed
+//! Prints the server URL, the user, the capabilities, the credential kind, the token source
+//! (`env`, `keychain` or `file`) and the server version as `key<TAB>value` lines, or one JSON object with `--json`. Every failure is a fixed
 //! [`CliError::Refused`] text: no server message, no transport detail and no token reaches the
 //! terminal.
 
@@ -15,6 +15,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
+use crate::token_store::TokenSource;
 
 /// A `FleetIdentity` client carrying the bearer token.
 pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<Channel, Bearer>>;
@@ -67,6 +68,7 @@ pub(crate) async fn status(
     server: &str,
     scrub: &Scrub,
     json: bool,
+    source: TokenSource,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let reply = client
@@ -74,14 +76,14 @@ pub(crate) async fn status(
         .await
         .map_err(|status| refusal(&status))?
         .into_inner();
-    render(&reply, server, scrub, json, out)
+    render(&reply, server, scrub, (json, source), out)
 }
 
 fn render(
     reply: &WhoAmIReply,
     server: &str,
     scrub: &Scrub,
-    json: bool,
+    (json, source): (bool, TokenSource),
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let kind = kind_name(reply.auth_kind());
@@ -108,6 +110,7 @@ fn render(
             "admin": reply.is_admin,
             "capabilities": capabilities,
             "credential": kind,
+            "token_source": source.name(),
             "token": token.as_ref().map(|(id, label, created)| serde_json::json!({
                 "id": id,
                 "label": label,
@@ -124,6 +127,7 @@ fn render(
     writeln!(out, "admin\t{}", if reply.is_admin { "yes" } else { "no" })?;
     writeln!(out, "capabilities\t{}", capabilities.join(","))?;
     writeln!(out, "credential\t{kind}")?;
+    writeln!(out, "token_source\t{source}")?;
     if let Some((id, label, created)) = token {
         writeln!(out, "token_id\t{id}")?;
         writeln!(out, "token_label\t{label}")?;
