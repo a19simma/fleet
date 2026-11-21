@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
 
 use fleet_proto::v1::AddMyBoxRequest;
 use fleet_proto::v1::GetMyBoxRequest;
@@ -22,11 +23,12 @@ use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::Users;
 use fleet_server::service::{
-    ADD_RATE_LIMITED, BOXES_OFF, FleetService, MyBoxLimits, NO_FREE_SLOT, OWNER_HAS_BOX,
-    router_with_boxes,
+    ADD_RATE_LIMITED, BOXES_OFF, DEFAULT_ATTEMPTS_PER_USER, FleetService, MyBoxLimits,
+    NO_FREE_SLOT, OWNER_HAS_BOX, router_with_boxes,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tonic::metadata::MetadataValue;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint};
@@ -115,7 +117,48 @@ fn limits(per_user: usize, global: usize) -> MyBoxLimits {
     MyBoxLimits {
         per_user,
         global,
+        attempts_per_user: DEFAULT_ATTEMPTS_PER_USER,
         window: Duration::from_secs(3600),
+    }
+}
+
+struct Gated {
+    inner: Arc<FakePlatform>,
+    entered: Arc<Notify>,
+    gate: Arc<Semaphore>,
+}
+
+impl BoxPlatform for Gated {
+    fn ensure_home_pvc(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.inner.ensure_home_pvc(spec)
+    }
+
+    async fn create_pod(&self, spec: &BoxSpec) -> Result<CreatedPod, PlatformError> {
+        self.entered.notify_one();
+        let permit = self.gate.acquire().await;
+        drop(permit);
+        self.inner.create_pod(spec).await
+    }
+
+    fn delete_pod(
+        &self,
+        name: &ManagedBoxName,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.inner.delete_pod(name)
+    }
+
+    fn delete_home_pvc(
+        &self,
+        owner: OwnerId,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.inner.delete_home_pvc(owner)
+    }
+
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
+        self.inner.list_pods()
     }
 }
 
@@ -436,4 +479,105 @@ async fn two_concurrent_adds_by_one_user_end_with_one_box(pool: PgPool) {
     );
     assert_eq!(box_rows(&rig).await, 1);
     assert_eq!(rig.fake.pod_names().len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(pool: PgPool) {
+    let rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let svc = service(
+        &rig,
+        MyBoxLimits {
+            attempts_per_user: 3,
+            ..MyBoxLimits::default()
+        },
+    );
+    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .await
+        .unwrap();
+    let calls = rig.fake.calls().len();
+
+    let mut codes = Vec::new();
+    for _ in 0..5 {
+        let err = svc
+            .add_my_box(as_user(AddMyBoxRequest {}, alice))
+            .await
+            .unwrap_err();
+        codes.push((err.code(), err.message().to_owned()));
+    }
+    let taken = (Code::AlreadyExists, OWNER_HAS_BOX.to_owned());
+    let limited = (Code::ResourceExhausted, ADD_RATE_LIMITED.to_owned());
+    assert_eq!(
+        codes,
+        [taken.clone(), taken, limited.clone(), limited.clone(), limited]
+    );
+    assert_eq!(rig.fake.calls().len(), calls);
+    let outcomes: Vec<String> = audit(&rig).await.into_iter().map(|row| row.1).collect();
+    assert_eq!(
+        outcomes,
+        ["added", "already_has_box", "already_has_box", "rate_limited"]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_add_needs_at_most_two_pool_connections(pool: PgPool) {
+    let seed = rig(pool.clone(), 10, true).await;
+    let alice = make_user(&seed, "alice").await;
+    let small = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let rig = rig(small, 10, true).await;
+    let svc = service(&rig, MyBoxLimits::default());
+
+    let made = svc
+        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(made.state, "starting");
+    assert_eq!(audit(&rig).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_dropped_add_still_writes_its_audit_row(pool: PgPool) {
+    let mut rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Semaphore::new(0));
+    let control: Arc<dyn BoxControl> = Arc::new(
+        BoxManager::new(
+            rig.pool.clone(),
+            Gated {
+                inner: Arc::clone(&rig.fake),
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            },
+            config(),
+        )
+        .with_slots(10),
+    );
+    rig.control = Some(control);
+    let svc = service(&rig, MyBoxLimits::default());
+    let call = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.add_my_box(as_user(AddMyBoxRequest {}, alice)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    gate.add_permits(1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while audit(&rig).await.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(box_rows(&rig).await, 1);
+    let rows = audit(&rig).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].0, rows[0].1.as_str()), (alice, "added"));
 }

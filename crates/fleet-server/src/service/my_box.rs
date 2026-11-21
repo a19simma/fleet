@@ -4,10 +4,16 @@
 //! request with no `Caller`, or one carried by the shared client token, is refused with
 //! [`NEEDS_USER_TOKEN`]. Each add re-reads the actor row under `FOR SHARE`, reserves a slot in
 //! the per-User and global windows of [`MyBoxLimits`], calls [`BoxControl::create_for_user`]
-//! and writes one `box_user_audit` row before the transaction commits, for a refusal as well
-//! as for a success. One live box per User is guarded by the partial unique index
-//! `managed_box_one_live_per_owner`. Every refusal carries a fixed message: no client value
-//! reaches a status.
+//! and writes one `box_user_audit` row, for a refusal as well as for a success.
+//!
+//! Every add first spends one slot of the per-User attempt window, which no outcome refunds, so
+//! a flood of refused adds stops at [`DEFAULT_ATTEMPTS_PER_USER`] and writes at most one
+//! `rate_limited` audit row per User and window. A User who holds a live box is refused before
+//! any transaction or platform call. The actor check, the create and the audit write each use
+//! their own short pool connection, and the whole attempt runs in a spawned task so a client
+//! that drops its request cannot lose the audit row of a box that was created. One live box per
+//! User is guarded by the partial unique index `managed_box_one_live_per_owner`. Every refusal
+//! carries a fixed message: no client value reaches a status.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -16,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
 use fleet_proto::v1::{AddMyBoxRequest, GetMyBoxRequest, MyBoxInfo};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
@@ -40,6 +46,9 @@ pub const DEFAULT_ADDS_PER_USER: usize = 3;
 /// Adds all Users together may make in one window, by default.
 pub const DEFAULT_ADDS_GLOBAL: usize = 20;
 
+/// Add attempts one User may make in one window, by default. No outcome refunds an attempt.
+pub const DEFAULT_ATTEMPTS_PER_USER: usize = 10;
+
 /// The default window length.
 pub const DEFAULT_ADD_WINDOW: Duration = Duration::from_secs(60 * 60);
 
@@ -54,6 +63,8 @@ pub struct MyBoxLimits {
     pub per_user: usize,
     /// Adds all Users together may make in one window.
     pub global: usize,
+    /// Add attempts one User may make in one window, whatever the outcome.
+    pub attempts_per_user: usize,
     /// The sliding window length.
     pub window: Duration,
 }
@@ -63,6 +74,7 @@ impl Default for MyBoxLimits {
         Self {
             per_user: DEFAULT_ADDS_PER_USER,
             global: DEFAULT_ADDS_GLOBAL,
+            attempts_per_user: DEFAULT_ATTEMPTS_PER_USER,
             window: DEFAULT_ADD_WINDOW,
         }
     }
@@ -72,6 +84,8 @@ impl Default for MyBoxLimits {
 struct Windows {
     global: VecDeque<Instant>,
     per_user: HashMap<i64, VecDeque<Instant>>,
+    attempts: HashMap<i64, VecDeque<Instant>>,
+    limited_audit: HashMap<i64, Instant>,
 }
 
 fn live(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
@@ -108,15 +122,43 @@ impl AddLimiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn prune(state: &mut Windows, now: Instant, window: Duration) {
+        live(&mut state.global, now, window);
+        for map in [&mut state.per_user, &mut state.attempts] {
+            map.retain(|_, queue| {
+                live(queue, now, window);
+                !queue.is_empty()
+            });
+        }
+        state
+            .limited_audit
+            .retain(|_, at| now.saturating_duration_since(*at) < window);
+    }
+
+    fn attempt(&self, user: i64) -> bool {
+        let now = Instant::now();
+        let mut state = self.lock();
+        Self::prune(&mut state, now, self.limits.window);
+        let queue = state.attempts.entry(user).or_default();
+        if queue.len() >= self.limits.attempts_per_user {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+
+    fn first_limited(&self, user: i64) -> bool {
+        let now = Instant::now();
+        let mut state = self.lock();
+        Self::prune(&mut state, now, self.limits.window);
+        state.limited_audit.insert(user, now).is_none()
+    }
+
     fn reserve(&self, user: i64) -> Option<Instant> {
         let now = Instant::now();
         let window = self.limits.window;
         let mut state = self.lock();
-        live(&mut state.global, now, window);
-        state.per_user.retain(|_, queue| {
-            live(queue, now, window);
-            !queue.is_empty()
-        });
+        Self::prune(&mut state, now, window);
         if state.global.len() >= self.limits.global
             || state.per_user.get(&user).map_or(0, VecDeque::len) >= self.limits.per_user
         {
@@ -199,7 +241,7 @@ impl MyBox {
         self
     }
 
-    async fn locked(&self, user: i64) -> Result<Transaction<'static, Postgres>, Status> {
+    async fn require_user(&self, user: i64) -> Result<(), Status> {
         let failed = |_: sqlx::Error| Status::internal(STORE_FAILED);
         let mut tx = self.pool.begin().await.map_err(failed)?;
         let found: Option<i64> = sqlx::query_scalar(LOCK_USER)
@@ -207,12 +249,37 @@ impl MyBox {
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
         found
-            .map(|_| tx)
+            .map(|_| ())
             .ok_or_else(|| Status::permission_denied(NEEDS_USER_TOKEN))
     }
 
-    async fn attempt(&self, user: i64, owner: OwnerId) -> Result<ManagedBox, Refusal> {
+    async fn record(
+        &self,
+        user: i64,
+        outcome: &'static str,
+        box_id: Option<i64>,
+    ) -> Result<(), Status> {
+        sqlx::query(AUDIT)
+            .bind(user)
+            .bind(outcome)
+            .bind(box_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|_| Status::internal(STORE_FAILED))
+    }
+
+    async fn refuse(&self, user: i64, refusal: Refusal) -> Status {
+        let audited = !matches!(refusal, Refusal::RateLimited) || self.limiter.first_limited(user);
+        if audited && let Err(status) = self.record(user, refusal.outcome(), None).await {
+            return status;
+        }
+        refusal.status()
+    }
+
+    async fn create(&self, user: i64, owner: OwnerId) -> Result<ManagedBox, Refusal> {
         let slot = self.limiter.reserve(user).ok_or(Refusal::RateLimited)?;
         match self.control.create_for_user(owner).await {
             Ok(row) => Ok(row),
@@ -225,28 +292,34 @@ impl MyBox {
         }
     }
 
+    async fn attempt(&self, user: i64, owner: OwnerId) -> Result<MyBoxInfo, Status> {
+        if !self.limiter.attempt(user) {
+            return Err(self.refuse(user, Refusal::RateLimited).await);
+        }
+        let live = ManagedBoxes::new(self.pool.clone())
+            .live_for_owner(user)
+            .await
+            .map_err(|_| Status::internal(STORE_FAILED))?;
+        if live.is_some() {
+            let refusal = Refusal::Box(BoxManagerError::OwnerHasLiveBox);
+            return Err(self.refuse(user, refusal).await);
+        }
+        self.require_user(user).await?;
+        match self.create(user, owner).await {
+            Ok(row) => {
+                self.record(user, "added", Some(row.id)).await?;
+                Ok(info_of(&row))
+            }
+            Err(refusal) => Err(self.refuse(user, refusal).await),
+        }
+    }
+
     async fn add(&self, user: i64) -> Result<MyBoxInfo, Status> {
         let owner = OwnerId::new(user).map_err(|_| Status::permission_denied(NEEDS_USER_TOKEN))?;
-        let mut tx = self.locked(user).await?;
-        let result = self.attempt(user, owner).await;
-        let (outcome, box_id) = match &result {
-            Ok(row) => ("added", Some(row.id)),
-            Err(refusal) => (refusal.outcome(), None),
-        };
-        sqlx::query(AUDIT)
-            .bind(user)
-            .bind(outcome)
-            .bind(box_id)
-            .execute(&mut *tx)
+        let this = self.clone();
+        tokio::spawn(async move { this.attempt(user, owner).await })
             .await
-            .map_err(|_| Status::internal(STORE_FAILED))?;
-        tx.commit()
-            .await
-            .map_err(|_| Status::internal(STORE_FAILED))?;
-        match result {
-            Ok(row) => Ok(info_of(&row)),
-            Err(refusal) => Err(refusal.status()),
-        }
+            .map_err(|_| Status::internal(STORE_FAILED))?
     }
 
     async fn get(&self, user: i64) -> Result<MyBoxInfo, Status> {
