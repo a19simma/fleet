@@ -14,6 +14,21 @@ A mise task that needs a secret runs its command through `fnox exec --`, as `mis
 
 The Fleet server behind `FLEET_SERVER_URL` (in `fnox.toml`) is the development instance, not production. An agent may deploy to it, grant flags on it with `fleet-server admin` and release builds to it without asking. The maintainer says when a production instance exists and when a real release happens; until then nothing here is production. An agent acts on the dev instance as the `claude` service user, an admin with its own API token. It never uses the maintainer's passkey or session.
 
+## Dev environment
+
+- `https://fleet.simonmalm.com` is the development server (`FLEET_SERVER_URL` in `fnox.toml`), not production.
+- The dev box takes ssh as `agent@<dev box>`. Its hostname has a digit suffix, which the private-pattern scan rejects, so ask the maintainer or read `fleet list`.
+- Client tokens: the CLI reads `FLEET_CLIENT_TOKEN` (user `simon`) and `mise run fleet:agent` maps `FLEET_AGENT_TOKEN` (service user `claude`) onto it. `FLEET_TOKEN` is the box-scope token `fleetd` reads; the CLI ignores it.
+- Credentials reach a command only through `fnox exec --` or a mise task (`mise run fleet`, `fleet:agent`, `fleet:whoami`). Never print or read the secret values.
+- `mise run fleet:whoami` prints user, token kind and server version for both identities (`fleet auth status`, WhoAmI RPC). Build `target/debug/fleet` first.
+
+## Forge
+
+- Remotes: `origin` is Forgejo (`git@git.simonmalm.com:simon/fleet.git`, ssh); `github` is a GitHub mirror. Tags and releases go to `origin`.
+- Run status and logs: `fj -H git.simonmalm.com actions tasks -r simon/fleet`.
+- Forgejo workflows live in `.forgejo/workflows/` and use `runs-on: docker`. The maintainer names the native ARM runner labels as `ubuntu-arm` and `docker-arm`; no workflow on `main` targets them yet.
+- `mise run ui:css:check` builds `ui/` and fails when a Svelte template class is missing from the built CSS. CI runs it on both forges.
+
 ## Git
 
 This file overrides the global "never push, create no tags" rule for this repo. An agent may push the default branch (`main`) to `origin` and create and push release tags (`vX.Y.Z`, matching `release.yml` and `image.yml`) without asking. The default branch only takes fast-forward merges of verified work. A tag points at a commit that passed the full verify.
