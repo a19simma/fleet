@@ -271,7 +271,7 @@ async fn submit_opens_a_pr_by_default_and_not_with_no_pr() -> TestResult {
     assert!(sent[0].open_pr);
     assert!(!sent[1].open_pr);
     assert_eq!(sent[0].base_ref, "main");
-    assert_eq!(sent[0].repo, "o/r");
+    assert_eq!(sent[0].repo, "https://github.com/o/r");
     Ok(())
 }
 

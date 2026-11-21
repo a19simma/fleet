@@ -277,7 +277,6 @@ mod tests {
             "o/r?x",
             "o/r#x",
             "o/%41",
-            "o\\r",
             "o/r\n",
             "o/r\r\n",
             "o/r\u{85}",
@@ -308,8 +307,8 @@ mod tests {
             assert!(expand_short(&bad).is_err());
         }
         for (short, full) in [
-            ("o/r", "github.com/o/r"),
-            ("Octo/Hello.git", "github.com/Octo/Hello"),
+            ("o/r", "https://github.com/o/r"),
+            ("Octo/Hello.git", "https://github.com/Octo/Hello"),
         ] {
             assert_eq!(expand_short(short).ok().as_deref(), Some(full));
         }
@@ -319,6 +318,7 @@ mod tests {
             "git.example.com/o/r",
             "o//r",
             "o/r/",
+            "o\\r",
         ] {
             assert_eq!(expand_short(full).ok().as_deref(), Some(full));
         }
