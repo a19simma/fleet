@@ -125,12 +125,16 @@ impl FleetLogins for FleetService {
         request: Request<ListLoginsRequest>,
     ) -> Result<Response<ListLoginsReply>, Status> {
         let user = user_of(&request)?;
-        let rows = Logins::new(self.store.pool().clone())
-            .list(user)
+        let logins = Logins::new(self.store.pool().clone());
+        let rows = logins.list(user).await.map_err(status_of)?;
+        let default_login = logins
+            .default_login(user)
             .await
-            .map_err(status_of)?;
+            .map_err(status_of)?
+            .unwrap_or_default();
         Ok(Response::new(ListLoginsReply {
             logins: rows.into_iter().map(info_of).collect(),
+            default_login,
         }))
     }
 }

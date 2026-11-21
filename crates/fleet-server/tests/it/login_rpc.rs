@@ -197,3 +197,83 @@ async fn concurrent_reports_at_four_logins_end_at_the_cap(pool: PgPool) {
     assert_eq!(won, 1);
     assert_eq!(rows(&pool).await.len(), 5);
 }
+
+#[sqlx::test]
+async fn the_default_login_is_the_ready_one_with_the_fewest_active_jobs(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for (name, state) in [
+        ("broken", LoginState::AuthFailed),
+        ("busy", LoginState::Ready),
+        ("quiet", LoginState::Ready),
+        ("fresh", LoginState::Ready),
+    ] {
+        svc.report_login(report(alice, &sbx, name, state))
+            .await
+            .unwrap();
+    }
+    for (job, login, state) in [
+        ("j1", "busy", "RUNNING"),
+        ("j2", "busy", "QUEUED"),
+        ("j3", "quiet", "RUNNING"),
+        ("j4", "quiet", "SUCCEEDED"),
+        ("j5", "fresh", "SUCCEEDED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, user_id, \
+             claude_login) VALUES ($1, 'p', 'r', 'main', 'b', false, $2, $3, $4)",
+        )
+        .bind(job)
+        .bind(state)
+        .bind(alice)
+        .bind(login)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let default = || async {
+        let mut list = Request::new(ListLoginsRequest {});
+        list.extensions_mut().insert(Caller {
+            user_id: alice,
+            is_admin: false,
+        });
+        svc.list_logins(list)
+            .await
+            .unwrap()
+            .into_inner()
+            .default_login
+    };
+    assert_eq!(default().await, "fresh");
+    sqlx::query("UPDATE jobs SET state = 'RUNNING' WHERE job_id = 'j5'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET state = 'SUCCEEDED' WHERE job_id IN ('j1', 'j2')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(default().await, "busy");
+}
+
+#[sqlx::test]
+async fn no_default_login_exists_while_none_is_ready(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "old", LoginState::Ready))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE credentials SET expires_at = now() - interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut list = Request::new(ListLoginsRequest {});
+    list.extensions_mut().insert(Caller {
+        user_id: alice,
+        is_admin: false,
+    });
+    let listed = svc.list_logins(list).await.unwrap().into_inner();
+    assert_eq!(listed.logins.len(), 1);
+    assert_eq!(listed.default_login, "");
+}

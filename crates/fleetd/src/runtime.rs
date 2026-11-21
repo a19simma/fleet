@@ -454,14 +454,16 @@ pub async fn run_with_shell(
         },
         |target, sink| target.with_on_reply(move |reply| sink.offer(reply)),
     );
-    let hub = HookHub::new();
+    let shared = jobs::JobShared::new();
+    let hub = shared.hub.clone();
+    let busy_logins = shared.busy_logins.clone();
     let jobs = match jobs::build(
         &config,
         env,
         token.as_ref(),
         &identity.box_name,
         redactor.clone(),
-        hub.clone(),
+        shared,
         &update,
     ) {
         Ok(poller) => poller,
@@ -477,6 +479,7 @@ pub async fn run_with_shell(
         env,
         &config,
         &renew_signal,
+        busy_logins,
     );
     let shell_task =
         start_shell_service(managed.is_some(), token.as_ref(), env, shell, &renew_signal);
@@ -588,6 +591,7 @@ fn start_login_reporter(
     env: &dyn Fn(&str) -> Option<String>,
     config: &Config,
     stop: &watch::Receiver<bool>,
+    busy_logins: login::BusyLogins,
 ) -> Option<JoinHandle<()>> {
     let token = token.filter(|_| managed)?;
     let root = env(login::LOGINS_DIR_ENV).filter(|root| !root.is_empty())?;
@@ -613,7 +617,7 @@ fn start_login_reporter(
         Some(runner) => reporter.with_runner(runner),
         None => reporter,
     });
-    match reporter.map(|reporter| reporter.with_access(access)) {
+    match reporter.map(|reporter| reporter.with_access(access).with_busy(busy_logins)) {
         Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
         Err(err) => {
             tracing::warn!(%err, "login reports disabled");

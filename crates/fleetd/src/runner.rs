@@ -458,6 +458,8 @@ pub struct RunConfig {
     /// Owner and group a login directory must carry, from `login_user` and `login_group`. Unset
     /// refuses every Login Job.
     pub login_access: Option<crate::login::LoginAccess>,
+    /// The logins Jobs run on now, shared with the login reporter so it checks idle logins only.
+    pub busy_logins: crate::login::BusyLogins,
 }
 
 impl RunConfig {
@@ -493,6 +495,7 @@ impl RunConfig {
             model_allowlist: None,
             logins_dir: None,
             login_access: None,
+            busy_logins: crate::login::BusyLogins::default(),
         }
     }
 }
@@ -1673,10 +1676,11 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(refusal) = self.agent_refusal(job) {
             return Ok(stream.fail(None, refusal).await);
         }
-        if self.verify_login(job).is_err() {
+        let Ok(verified) = self.verify_login(job) else {
             tracing::warn!("login directory is not available");
             return Ok(stream.fail(None, ERR_LOGIN).await);
-        }
+        };
+        let _busy = verified.map(|name| self.config.busy_logins.hold(name));
         let root = self.jobs_root(cwd);
         let created = self.with_bundle(job, |bundle| {
             JobDir::create_shared(root, &job.job_id, bundle, self.config.job_gid, Some(cwd))
@@ -2376,16 +2380,17 @@ impl<R: Reporter> AgentRunner<R> {
     ///
     /// A Job with no login passes. A Login Job needs `login_access` and a directory that
     /// [`crate::login::verify`] accepts, so a symlink, a wrong owner or group, or a bit for others
-    /// refuses the Job. fleetd changes no owner or mode.
-    fn verify_login(&self, job: &Job) -> Result<(), LoginUnavailable> {
+    /// refuses the Job. fleetd changes no owner or mode. A verified login returns its validated
+    /// name, `None` is a Job with no login.
+    fn verify_login(&self, job: &Job) -> Result<Option<LoginName>, LoginUnavailable> {
         let Some(dir) = self.login_dir(job)? else {
-            return Ok(());
+            return Ok(None);
         };
         let name = LoginName::new(&job.claude_login).map_err(|_| LoginUnavailable)?;
         let root = dir.parent().ok_or(LoginUnavailable)?;
         let access = self.config.login_access.ok_or(LoginUnavailable)?;
         crate::login::verify(root, &name, access)
-            .map(|_| ())
+            .map(|_| Some(name))
             .map_err(|_| LoginUnavailable)
     }
 

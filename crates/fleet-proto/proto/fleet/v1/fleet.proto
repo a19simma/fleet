@@ -2377,6 +2377,9 @@ message ListLoginsRequest {}
 
 message ListLoginsReply {
   repeated ClaudeLoginInfo logins = 1;
+  // The ready login a Job with no named login takes (ADR-0099): fewest queued and running Jobs,
+  // then least recently used. Empty when no login is ready.
+  string default_login = 2;
 }
 
 // Box shell (ADR-0090, ADR-0096). The server relays between the client's OpenShell stream and

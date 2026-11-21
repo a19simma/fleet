@@ -14,9 +14,11 @@
 //! (anthropics/claude-code issue 105093) and may run `apiKeyHelper` (issue 97770). fleetd opens
 //! no file in the login directory itself, but the `claude` it runs does.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use fleet_core::LoginName;
@@ -314,18 +316,71 @@ impl fmt::Display for ReporterError {
 
 impl std::error::Error for ReporterError {}
 
+/// The logins a Job is running on, shared by the runner and the reporter.
+///
+/// The runner holds a [`BusyGuard`] for the life of a Login Job. The sweep tests a login just
+/// before it verifies and checks it, and drops the result when a guard appeared during the check,
+/// so a Job that starts mid-sweep is not checked or reported.
+#[derive(Debug, Clone, Default)]
+pub struct BusyLogins(Arc<Mutex<BTreeMap<LoginName, usize>>>);
+
+impl BusyLogins {
+    /// Marks `name` busy until the guard drops. Guards for one name count.
+    #[must_use]
+    pub fn hold(&self, name: LoginName) -> BusyGuard {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(name.clone())
+            .or_insert(0) += 1;
+        BusyGuard {
+            logins: self.clone(),
+            name,
+        }
+    }
+
+    /// Whether a Job holds `name` now.
+    #[must_use]
+    pub fn is_busy(&self, name: &LoginName) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name)
+    }
+}
+
+/// Keeps a login busy. Dropping it releases one hold.
+#[derive(Debug)]
+pub struct BusyGuard {
+    logins: BusyLogins,
+    name: LoginName,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        let mut held = self.logins.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.name) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.name);
+            }
+        }
+    }
+}
+
 /// Tracks which logins the fast watch still has to check.
 #[derive(Debug)]
 struct Watch {
     window: Duration,
-    seen: std::collections::BTreeMap<LoginName, (Instant, bool)>,
+    seen: BTreeMap<LoginName, (Instant, bool)>,
 }
 
 impl Watch {
     fn new(window: Duration) -> Self {
         Self {
             window,
-            seen: std::collections::BTreeMap::new(),
+            seen: BTreeMap::new(),
         }
     }
 
@@ -370,6 +425,7 @@ pub struct LoginReporter {
     period: Duration,
     watch_period: Duration,
     watch_window: Duration,
+    busy: BusyLogins,
 }
 
 impl fmt::Debug for LoginReporter {
@@ -404,6 +460,7 @@ impl LoginReporter {
             period: LOGIN_REPORT_PERIOD,
             watch_period: LOGIN_WATCH_PERIOD,
             watch_window: LOGIN_WATCH_WINDOW,
+            busy: BusyLogins::default(),
         })
     }
 
@@ -418,6 +475,13 @@ impl LoginReporter {
     #[must_use]
     pub(crate) fn with_runner(mut self, runner: StatusRunner) -> Self {
         self.runner = runner;
+        self
+    }
+
+    /// Skips every login a Job holds in `busy`, so only idle logins are checked.
+    #[must_use]
+    pub fn with_busy(mut self, busy: BusyLogins) -> Self {
+        self.busy = busy;
         self
     }
 
@@ -471,6 +535,9 @@ impl LoginReporter {
         let pending = watch.pending(&all, Instant::now());
         let names = if everything { all } else { pending };
         for name in names {
+            if self.busy.is_busy(&name) {
+                continue;
+            }
             let verified = self
                 .access
                 .ok_or(LoginRefused)
@@ -479,7 +546,11 @@ impl LoginReporter {
                 tracing::warn!("login directory skipped: it is not available");
                 continue;
             };
-            let (state, expires_at_ms) = match check(&self.runner, &name, &dir.path).await {
+            let checked = check(&self.runner, &name, &dir.path).await;
+            if self.busy.is_busy(&name) {
+                continue;
+            }
+            let (state, expires_at_ms) = match checked {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
                 Check::Unknown => continue,
@@ -544,6 +615,19 @@ mod tests {
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_login_with_a_running_job_is_left_out_of_the_sweep() {
+        let busy = BusyLogins::default();
+        let first = busy.hold(name("work"));
+        let second = busy.hold(name("work"));
+        assert!(busy.is_busy(&name("work")));
+        assert!(!busy.is_busy(&name("home")));
+        drop(first);
+        assert!(busy.is_busy(&name("work")));
+        drop(second);
+        assert!(!busy.is_busy(&name("work")));
+    }
 
     fn fake_claude() -> &'static Path {
         use std::os::unix::fs::PermissionsExt;
@@ -761,6 +845,38 @@ mod tests {
                 "{label}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_login_taken_by_a_job_mid_sweep_is_not_checked() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let access = login_dir(root.path(), "a", 0o2770)?;
+        login_dir(root.path(), "b", 0o2770)?;
+        let probe = Arc::new(crate::login_status::Probe {
+            ran: Mutex::new(Vec::new()),
+            block: name("a"),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let busy = BusyLogins::default();
+        let reporter = LoginReporter::new(
+            "http://127.0.0.1:1",
+            &Token::new("t"),
+            PathBuf::from("claude"),
+            root.path().to_path_buf(),
+        )?
+        .with_access(Some(access))
+        .with_runner(StatusRunner::Probe(Arc::clone(&probe)))
+        .with_busy(busy.clone());
+        let sweep = tokio::spawn(async move { reporter.sweep().await });
+        probe.entered.notified().await;
+        let guard = busy.hold(name("b"));
+        probe.release.notify_one();
+        sweep.await?;
+        drop(guard);
+        let ran = probe.ran.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*ran, vec![name("a")]);
         Ok(())
     }
 }

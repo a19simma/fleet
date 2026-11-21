@@ -151,8 +151,8 @@ pub enum Command {
         /// Run the job without the Platform layer. Discouraged: prints a warning.
         #[arg(long)]
         no_platform_layer: bool,
-        /// Claude login the job runs under. Without it your only login is used, and a user with
-        /// no login submits as before. Required only when you have several logins.
+        /// Claude login the job runs under. Without it the server picks your ready login with the
+        /// fewest queued and running jobs, and a user with no login submits as before.
         #[arg(long, value_name = "NAME", conflicts_with = "no_login")]
         login: Option<String>,
         /// Opt out of your Claude login and use a stored credential. Only for a user who has

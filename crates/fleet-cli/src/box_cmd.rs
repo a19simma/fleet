@@ -16,8 +16,8 @@ use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
     AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
-    GetMyBoxRequest, Job, ListLoginsRequest, ListManagedBoxesRequest, LoginState, ManagedBoxInfo,
-    MyBoxInfo,
+    GetMyBoxRequest, Job, ListLoginsReply, ListLoginsRequest, ListManagedBoxesRequest, LoginState,
+    ManagedBoxInfo, MyBoxInfo,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -106,7 +106,6 @@ pub(crate) fn refuse_logins(status: &Status) -> CliError {
     })
 }
 
-const MANY_LOGINS: &str = "you have several Claude logins, choose one with --login <name>";
 const NO_READY_LOGIN: &str =
     "none of your Claude logins is ready, sign in with: fleet box setup, or pass --no-login";
 const LOGIN_LIST_FAILED: &str =
@@ -121,8 +120,8 @@ const LOGIN_DROPPED: &str =
 pub(crate) enum LoginChoice {
     /// The Job carries no login.
     Skip,
-    /// The User's only login, found with `ListLogins`.
-    Only,
+    /// The login the server picks with `ListLogins` (ADR-0099).
+    Default,
     /// The login the User named, already checked against the name rule.
     Named(LoginName),
 }
@@ -151,19 +150,15 @@ impl LoginChoice {
         if no_login || other_agent {
             return Ok(Self::Skip);
         }
-        Ok(named.map_or(Self::Only, Self::Named))
+        Ok(named.map_or(Self::Default, Self::Named))
     }
 }
 
-fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
-    let mut ready = logins
-        .iter()
-        .filter(|login| login.state == LoginState::Ready as i32);
-    match (ready.next(), ready.next()) {
-        (None, _) if logins.is_empty() => Ok(String::new()),
-        (None, _) => Err(CliError::Refused(NO_READY_LOGIN)),
-        (Some(only), None) => Ok(only.name.clone()),
-        (Some(_), Some(_)) => Err(CliError::Refused(MANY_LOGINS)),
+fn default_login(reply: &ListLoginsReply) -> Result<String, CliError> {
+    match (&reply.default_login, reply.logins.is_empty()) {
+        (_, true) => Ok(String::new()),
+        (name, false) if name.is_empty() => Err(CliError::Refused(NO_READY_LOGIN)),
+        (name, false) => Ok(name.clone()),
     }
 }
 
@@ -208,9 +203,8 @@ pub(crate) fn check_job_login(
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Refused`] with fixed text when the User has several ready logins and
-/// chose none, when logins exist and none is ready, and when the list fails for any reason but
-/// `UNIMPLEMENTED`.
+/// Returns [`CliError::Refused`] with fixed text when logins exist and none is ready, and when
+/// the list fails for any reason but `UNIMPLEMENTED`.
 pub(crate) async fn submit_login(
     client: &mut LoginsClient,
     choice: &LoginChoice,
@@ -218,8 +212,8 @@ pub(crate) async fn submit_login(
     match choice {
         LoginChoice::Skip => Ok(String::new()),
         LoginChoice::Named(name) => Ok(name.as_str().to_owned()),
-        LoginChoice::Only => match client.list_logins(ListLoginsRequest {}).await {
-            Ok(reply) => only_login(&reply.into_inner().logins),
+        LoginChoice::Default => match client.list_logins(ListLoginsRequest {}).await {
+            Ok(reply) => default_login(&reply.into_inner()),
             Err(status) => login_list_failed(&status),
         },
     }
@@ -457,43 +451,26 @@ mod login_choice_tests {
     }
 
     #[test]
-    fn the_default_login_is_empty_with_none_and_refused_with_several() {
-        assert_eq!(only_login(&[]).ok().as_deref(), Some(""));
-        assert!(matches!(
-            only_login(&[
-                info("work", LoginState::Ready),
-                info("home", LoginState::Ready)
-            ]),
-            Err(CliError::Refused(MANY_LOGINS))
-        ));
+    fn the_default_login_is_the_servers_pick_and_needs_a_ready_login() {
+        let reply = |default: &str, logins: Vec<ClaudeLoginInfo>| ListLoginsReply {
+            logins,
+            default_login: default.to_owned(),
+        };
+        assert_eq!(default_login(&reply("", vec![])).ok().as_deref(), Some(""));
         assert_eq!(
-            only_login(&[info("work", LoginState::Ready)])
-                .ok()
-                .as_deref(),
-            Some("work")
-        );
-    }
-
-    #[test]
-    fn a_default_counts_only_ready_logins() {
-        assert_eq!(
-            only_login(&[
-                info("old", LoginState::AuthFailed),
-                info("work", LoginState::Ready)
-            ])
+            default_login(&reply(
+                "home",
+                vec![
+                    info("work", LoginState::Ready),
+                    info("home", LoginState::Ready)
+                ]
+            ))
             .ok()
             .as_deref(),
-            Some("work")
+            Some("home")
         );
         assert!(matches!(
-            only_login(&[info("work", LoginState::Pending)]),
-            Err(CliError::Refused(NO_READY_LOGIN))
-        ));
-        assert!(matches!(
-            only_login(&[
-                info("a", LoginState::AuthFailed),
-                info("b", LoginState::Pending)
-            ]),
+            default_login(&reply("", vec![info("work", LoginState::Pending)])),
             Err(CliError::Refused(NO_READY_LOGIN))
         ));
         assert!(NO_READY_LOGIN.contains("--no-login"));
