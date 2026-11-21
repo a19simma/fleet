@@ -8,13 +8,14 @@
 //! bytes arrive, so a terminal program works; no byte of it is logged. The terminal leaves raw
 //! mode on every exit path through a drop guard, including a panic and a signal.
 //!
-//! The picker is a numbered list on the terminal. The plan named `nucleo-picker` 0.12.2, which
-//! declares no MSRV against the workspace `rust-version` of 1.88 and pulls the MPL-2.0 matcher
-//! crates `ncp-engine` and `ncp-matcher`. The [`Picker`] trait is the seam for a fuzzy picker
-//! once an MSRV is declared.
+//! The picker is a `nucleo-picker` fuzzy finder drawn on standard error. It needs a terminal on
+//! standard input and standard error and a `TERM` that is set and not `dumb`. Without them, or
+//! when the fuzzy picker cannot start, a numbered list on the terminal takes its place. The
+//! fuzzy picker tears down its own raw mode and alternate screen, on return and on panic,
+//! before the shell session enters raw mode. The [`Picker`] trait is the seam between them.
 
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
 use clap::Args;
@@ -223,6 +224,83 @@ fn read_answer(input: &mut impl Read) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(answer)
+}
+
+/// Which picker `fleet exec` shows.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickerKind {
+    /// The `nucleo-picker` fuzzy finder.
+    Fuzzy,
+    /// The numbered list.
+    Numbered,
+}
+
+/// What the local terminal offers a picker.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Capabilities {
+    pub(crate) stdin_tty: bool,
+    pub(crate) stderr_tty: bool,
+    pub(crate) term_usable: bool,
+}
+
+/// Chooses the picker. The fuzzy picker needs keys from standard input, a screen on standard
+/// error and a usable `TERM`.
+#[cfg(unix)]
+pub(crate) const fn picker_kind(caps: Capabilities) -> PickerKind {
+    if caps.stdin_tty && caps.stderr_tty && caps.term_usable {
+        PickerKind::Fuzzy
+    } else {
+        PickerKind::Numbered
+    }
+}
+
+/// True when `term` names a terminal that can draw a full-screen picker.
+#[cfg(unix)]
+pub(crate) fn term_usable(term: Option<&std::ffi::OsStr>) -> bool {
+    term.is_some_and(|term| !term.is_empty() && term != "dumb")
+}
+
+#[cfg(unix)]
+struct Row;
+
+#[cfg(unix)]
+impl nucleo_picker::Render<(usize, String)> for Row {
+    type Str<'a> = &'a str;
+
+    fn render<'a>(&self, item: &'a (usize, String)) -> Self::Str<'a> {
+        &item.1
+    }
+}
+
+#[cfg(unix)]
+fn pick_fuzzy(labels: &[String]) -> Result<Option<usize>, nucleo_picker::error::PickError> {
+    let mut picker = nucleo_picker::Picker::new(Row);
+    picker.push_batch(labels.iter().cloned().enumerate());
+    Ok(picker.pick()?.map(|(index, _)| *index))
+}
+
+/// The fuzzy picker with the numbered list behind it. A Ctrl-C in the fuzzy picker chooses
+/// nothing. Any other failure to run it falls back to the numbered list.
+#[cfg(unix)]
+pub(crate) struct Chooser<'a, R: Read, W: Write> {
+    kind: PickerKind,
+    numbered: NumberedPicker<'a, R, W>,
+}
+
+#[cfg(unix)]
+impl<R: Read, W: Write> Picker for Chooser<'_, R, W> {
+    fn pick(&mut self, labels: &[String]) -> Result<Option<usize>, CliError> {
+        if self.kind == PickerKind::Fuzzy {
+            match pick_fuzzy(labels) {
+                Ok(chosen) => return Ok(chosen),
+                Err(nucleo_picker::error::PickError::UserInterrupted) => return Ok(None),
+                Err(_) => {}
+            }
+        }
+        self.numbered.pick(labels)
+    }
 }
 
 /// What a terminal reports while a shell runs.
@@ -640,7 +718,15 @@ pub(crate) async fn command(
         input: system::start_input,
         output: tokio::io::stdout(),
     };
-    let mut picker = NumberedPicker { input: stdin, out };
+    let kind = picker_kind(Capabilities {
+        stdin_tty: tty,
+        stderr_tty: std::io::stderr().is_terminal(),
+        term_usable: term_usable(std::env::var_os("TERM").as_deref()),
+    });
+    let mut picker = Chooser {
+        kind,
+        numbered: NumberedPicker { input: stdin, out },
+    };
     let settings = Settings {
         interactive: tty,
         deadline,
@@ -848,6 +934,23 @@ mod tests {
         let text = refused.to_string();
         assert_eq!(text, NO_JOB);
         assert!(!text.contains("j9") && !text.contains("user 7"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fuzzy_picker_needs_both_terminals_and_a_usable_term() {
+        let caps = |stdin_tty, stderr_tty, term: Option<&str>| {
+            picker_kind(Capabilities {
+                stdin_tty,
+                stderr_tty,
+                term_usable: term_usable(term.map(std::ffi::OsStr::new)),
+            })
+        };
+        assert_eq!(caps(true, true, Some("xterm-256color")), PickerKind::Fuzzy);
+        assert_eq!(caps(true, true, Some("dumb")), PickerKind::Numbered);
+        assert_eq!(caps(true, true, None), PickerKind::Numbered);
+        assert_eq!(caps(true, false, Some("xterm")), PickerKind::Numbered);
+        assert_eq!(caps(false, true, Some("xterm")), PickerKind::Numbered);
     }
 
     #[test]

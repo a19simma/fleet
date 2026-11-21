@@ -141,7 +141,7 @@ Dependencies: SBX-3 (the stored path and `FLEET_STORED_CLAUDE_TOKEN`). Builds on
 
 Dependencies: SBX-5, SBX-6b, SBX-15. Uses the owner-only shell of ADR-0090.
 
-- The command shows a fuzzy picker over the User's box and the box's running jobs, and opens the owner-only shell into the choice.
+- The command shows a fuzzy picker over the User's box and the box's running jobs, and opens the owner-only shell into the choice. A numbered list replaces the fuzzy picker where the terminal cannot run it (ADR-0096).
 - The picker lists only the caller's own box and jobs. A job or box of another User never appears.
 - Inferred, not part of the design: the picked entry is validated once at the boundary, and an entry that vanishes between listing and connecting gives a fixed error message.
 
