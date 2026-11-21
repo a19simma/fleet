@@ -458,7 +458,10 @@ fn ended(frame: &ShellEnded) -> Result<(), CliError> {
     }
 }
 
-async fn bounded<F: Future>(deadline: Option<Duration>, call: F) -> Result<F::Output, CliError> {
+pub(crate) async fn bounded<F: Future>(
+    deadline: Option<Duration>,
+    call: F,
+) -> Result<F::Output, CliError> {
     match deadline {
         Some(limit) => tokio::time::timeout(limit, call)
             .await
@@ -498,12 +501,14 @@ async fn session<T, F, O>(
     open: (&Chosen, bool),
     settings: Settings,
     console: Console<T, F, O>,
+    typed_ahead: Vec<u8>,
 ) -> Result<(), CliError>
 where
     T: Terminal,
     F: FnOnce() -> mpsc::Receiver<Vec<u8>>,
     O: AsyncWrite + Unpin,
 {
+    let mut typed_ahead = Some(typed_ahead).filter(|bytes| !bytes.is_empty());
     let (chosen, as_admin) = open;
     let Console {
         term,
@@ -533,6 +538,11 @@ where
                 match frame.ok_or(CliError::Refused(CLOSED))?.frame {
                     Some(ServerFrame::Opened(_)) => {
                         guard.enter()?;
+                        if let Some(bytes) = typed_ahead.take() {
+                            for piece in bytes.chunks(SHELL_FRAME_MAX) {
+                                send(&frames, ClientFrame::Data(piece.to_vec())).await?;
+                            }
+                        }
                         typed = input.take().map(|start| start());
                     }
                     Some(ServerFrame::Data(bytes)) => {
@@ -608,7 +618,53 @@ where
             }
         }
     };
-    session(client, (&chosen, as_admin), settings, console).await
+    session(client, (&chosen, as_admin), settings, console, Vec::new()).await
+}
+
+/// Opens the caller's own box home, sends `typed_ahead` as the first input and runs the shell
+/// until it ends. Nothing is listed or picked.
+///
+/// The standard input reader thread that [`system`] starts has no way to stop. After this call
+/// returns it swallows the next chunk the User types, so the caller reads no more standard input.
+///
+/// # Errors
+///
+/// Returns the errors of [`run`].
+#[cfg(unix)]
+pub(crate) async fn open_home(
+    client: &mut ShellClient,
+    (tty, deadline): (bool, Option<Duration>),
+    typed_ahead: Vec<u8>,
+) -> Result<(), CliError> {
+    let console = Console {
+        term: system::SystemTerminal::new(tty)?,
+        input: system::start_input,
+        output: tokio::io::stdout(),
+    };
+    let chosen = Chosen {
+        box_name: String::new(),
+        job_id: None,
+    };
+    let settings = Settings {
+        interactive: tty,
+        deadline,
+    };
+    session(client, (&chosen, false), settings, console, typed_ahead).await
+}
+
+/// Refuses the box home shell where raw terminal mode is not built.
+///
+/// # Errors
+///
+/// Always returns [`CliError::Refused`].
+#[cfg(not(unix))]
+pub(crate) async fn open_home(
+    client: &mut ShellClient,
+    (tty, deadline): (bool, Option<Duration>),
+    typed_ahead: Vec<u8>,
+) -> Result<(), CliError> {
+    let _ = (client, tty, deadline, typed_ahead);
+    Err(CliError::Refused(UNSUPPORTED))
 }
 
 #[cfg(unix)]
@@ -1026,7 +1082,7 @@ mod tests {
             box_name: String::new(),
             job_id: None,
         };
-        let result = session(&mut client, (&chosen, false), settings, console).await;
+        let result = session(&mut client, (&chosen, false), settings, console, Vec::new()).await;
         assert!(matches!(result, Err(CliError::Refused(STREAM_FAILED))));
         assert_eq!(*log.lock().unwrap(), ["enter", "leave"]);
     }

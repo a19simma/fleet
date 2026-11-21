@@ -45,6 +45,19 @@ pub enum BoxAction {
     Add,
     /// Show your own box: its name and state. Needs a per-user API token.
     Status,
+    /// Guided setup of your box: add it, sign in to Claude in its shell and run a smoke Job.
+    /// Safe to re-run: it does only what is missing. Needs a per-user API token.
+    Setup {
+        /// Skip the smoke Job at the end.
+        #[arg(long)]
+        no_smoke: bool,
+        /// Sign in to this Claude login, adding it when it does not exist.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        login: Option<String>,
+        /// Repository URL for the smoke Job. Without it the first registered repository is used.
+        #[arg(long, value_name = "URL")]
+        repo: Option<String>,
+    },
     /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
     Logins,
     /// Start a box for a user. Needs an admin token.
@@ -63,7 +76,7 @@ pub enum BoxAction {
     List,
 }
 
-fn refuse_own(status: &Status) -> CliError {
+pub(crate) fn refuse_own(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
         Code::PermissionDenied => "a per-user API token is required to manage your box",
         Code::FailedPrecondition => "managed boxes are off on this server",
@@ -76,7 +89,7 @@ fn refuse_own(status: &Status) -> CliError {
     })
 }
 
-fn refuse_logins(status: &Status) -> CliError {
+pub(crate) fn refuse_logins(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
         Code::PermissionDenied => "a per-user API token is required to list your logins",
         Code::Unauthenticated => "the server refused the token",

@@ -15,11 +15,11 @@ Status: draft, awaiting the owner's confirmation before the journey test is writ
 | 2 | Runs `fleet box setup` | "no box yet, adding one", then "box sbx-N starting", then "box sbx-N ready" |
 | 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard starts `claude` in the Box shell and the `claude` login prompt shows a URL |
 | 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; wizard prints "login personal ready (1 of 5)" |
-| 5 | Declines another login and skips Git and secrets | "skipped: add later with fleet box setup" |
-| 6 | Lets the wizard run the smoke Job | "smoke job <id> queued", "running in sbx-N with login personal", "succeeded" and the Job's last output line |
+| 5 | Sees the Git and secrets step, which changes nothing | "git access and secrets: skipped, add later with: fleet repo add <url>, fleet env --help" |
+| 6 | Lets the wizard run the smoke Job on the first runnable registered repository (or `--repo <url>`) | "smoke job <id> queued", "running in sbx-N with login personal", "succeeded" and the Job's last progress line; with no repository "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run" |
 | 7 | Submits a Job: `fleet submit --repo <url> --login personal --no-pr "<prompt>"` | Job id; `fleet watch <id>` ends with "succeeded" |
 | 8 | Runs `fleet exec` while the Job runs | Picker lists `sbx-N (home)` and the Job row (id, repo, login, age); choosing the Job opens a shell whose `pwd` is the Job workdir |
-| 9 | Runs `fleet box setup` again | Every step prints "ok"; nothing is created |
+| 9 | Runs `fleet box setup` again and answers n to "add another Claude login?" | "box sbx-N ok", "logins ok (1 of 5)"; nothing is created except a new smoke Job (none with `--no-smoke`) |
 
 ## Journey test
 

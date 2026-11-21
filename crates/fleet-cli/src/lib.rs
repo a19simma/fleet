@@ -24,6 +24,7 @@ pub mod profile_store;
 pub mod profile_sync;
 pub mod repo;
 pub mod retro;
+pub mod setup;
 pub mod stats;
 pub mod telemetry;
 pub mod timing;
@@ -36,6 +37,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use fleet_core::LoginName;
 use fleet_core::environment::EnvironmentName;
 use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
@@ -1341,13 +1343,33 @@ async fn run_host(
 async fn run_box_admin(
     action: box_cmd::BoxAction,
     env: &Resolution,
-    timeouts: bool,
+    (timeouts, tty): (bool, bool),
+    stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     match action {
         box_cmd::BoxAction::Add => {
             let mut session = session(env, timeouts).await?;
             box_cmd::add(&mut session.my_box, &session.scrub, out).await
+        }
+        box_cmd::BoxAction::Setup {
+            no_smoke,
+            login,
+            repo,
+        } => {
+            let login = login
+                .as_deref()
+                .map(LoginName::new)
+                .transpose()
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+            let options = setup::Options {
+                smoke: !no_smoke,
+                login,
+                repo,
+                interactive: tty,
+            };
+            let session = session_with(env, timeouts, false).await?;
+            setup::command(session, options, (tty, timeouts), stdin, out).await
         }
         box_cmd::BoxAction::Status => {
             let mut session = session(env, timeouts).await?;
@@ -1939,7 +1961,9 @@ async fn dispatch(
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
-        Command::BoxAdmin { action } => run_box_admin(action, env, timeouts, out).await?,
+        Command::BoxAdmin { action } => {
+            run_box_admin(action, env, (timeouts, tty), stdin, out).await?;
+        }
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,
         Command::Work(args) => run_work(args, env, timeouts, stdin, out).await?,

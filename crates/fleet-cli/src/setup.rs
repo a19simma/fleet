@@ -1,0 +1,1114 @@
+//! `fleet box setup`: the guided, repeatable setup of a User's Managed Box (ADR-0087, ADR-0093).
+//!
+//! The wizard is four check-then-act steps, so a re-run does only what is missing: the box, one
+//! Claude login, a pointer to the Git and secrets commands, and a smoke Job. [`decide`] and
+//! [`box_phase`] are the pure checks. The acts run behind the [`BoxApi`], [`LoginApi`],
+//! [`ShellApi`], [`JobApi`] and [`Prompt`] traits, so the whole flow runs against fakes.
+//!
+//! The wizard types one command into the Box shell, `claude auth login` with a
+//! `CLAUDE_CONFIG_DIR`, then hands the terminal to the User, who signs in with their own
+//! browser and pastes the code themselves. It never types a code or a token and never reads a
+//! credential file. The step ends when fleetd reports the login `ready`, seen through
+//! `ListLogins`. Every server field prints through [`Scrub`]. A refusal is fixed text and holds
+//! no value the User typed.
+
+use std::future::Future;
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use fleet_core::{LoginName, MAX_LOGINS_PER_USER};
+use fleet_proto::v1::{
+    AddMyBoxRequest, GetJobRequest, GetMyBoxRequest, JobState, ListLoginsRequest, ListReposRequest,
+    LoginState, SubmitJobRequest,
+};
+use tokio::time::{sleep, timeout};
+use tonic::Code;
+
+use super::box_cmd::{LoginsClient, MyBoxClient, refuse_logins, refuse_own};
+use super::exec::bounded;
+use super::{CliError, Client, Scrub, Session, batch, exec, repo, state_name};
+
+const DEFAULT_LOGIN: &str = "personal";
+const SMOKE_PROMPT: &str =
+    "Reply with the single word ok. Do not read or change any file and do not run any command.";
+const MAX_ANSWER_BYTES: usize = 64;
+const LOGIN_PROMPT: &str = "name for your Claude login [personal]: ";
+const ANOTHER_PROMPT: &str = "add another Claude login? [y/N]: ";
+
+const BOX_STARTING_LATE: &str = "box is still starting, re-run: fleet box setup";
+const BOX_FAILED: &str = "your box failed to start, re-run: fleet box setup to add a new one";
+const BOX_LOST: &str = "your box was lost, re-run: fleet box setup to add a new one";
+const BOX_GONE: &str = "your box is being removed, re-run: fleet box setup to add a new one";
+const LOGIN_CAP: &str =
+    "you already have the most Claude logins allowed, use one of them with --login <name>";
+const LOGIN_NOT_READY: &str = "the Claude login is not ready, re-run: fleet box setup";
+const LOGIN_RECORD: &str = "the server listed a login this client cannot use";
+const NEEDS_TERMINAL: &str = "Claude sign-in needs a terminal on standard input";
+const NO_LOGIN_NAME: &str = "name a Claude login with --login <name>";
+const ANSWER_TOO_LONG: &str = "the answer is too long";
+const SMOKE_LATE: &str = "smoke job is still running, follow it with: fleet watch <id>";
+const REQUEST_FAILED: &str = "the setup request failed";
+const UNAVAILABLE: &str = "the server is unavailable";
+
+/// How far a box has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoxPhase {
+    /// The box serves Jobs and shells.
+    Ready,
+    /// The box is on its way up. Also any state this client does not know.
+    Waiting,
+    /// The box did not start.
+    FailedStart,
+    /// The box stopped answering.
+    Lost,
+    /// The box is draining or removed.
+    Gone,
+}
+
+/// Maps a server box state to a [`BoxPhase`].
+pub(crate) fn box_phase(state: &str) -> BoxPhase {
+    match state {
+        "ready" => BoxPhase::Ready,
+        "failed_start" => BoxPhase::FailedStart,
+        "lost" => BoxPhase::Lost,
+        "draining" | "gone" => BoxPhase::Gone,
+        _ => BoxPhase::Waiting,
+    }
+}
+
+/// The caller's box as the wizard sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoxView {
+    pub(crate) name: String,
+    pub(crate) phase: BoxPhase,
+}
+
+/// The state of one Claude login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginPhase {
+    /// Named, no successful report yet.
+    Pending,
+    /// The last `claude auth status` succeeded.
+    Ready,
+    /// The last check failed.
+    AuthFailed,
+    /// A state this client does not know.
+    Unknown,
+}
+
+/// One Claude login as the wizard sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoginView {
+    pub(crate) name: String,
+    pub(crate) phase: LoginPhase,
+}
+
+/// How far the smoke Job has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobPhase {
+    /// Waiting for a box to claim it.
+    Queued,
+    /// A box runs it.
+    Running,
+    /// Ended well.
+    Succeeded,
+    /// Ended otherwise, with the state name.
+    Ended(&'static str),
+}
+
+/// The smoke Job as the wizard sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobView {
+    pub(crate) phase: JobPhase,
+    pub(crate) box_name: String,
+    pub(crate) progress: String,
+}
+
+/// Reads and creates the caller's box.
+pub(crate) trait BoxApi {
+    /// The live box, or `None` when the caller has none.
+    fn get(&mut self) -> impl Future<Output = Result<Option<BoxView>, CliError>> + Send;
+    /// Adds the caller's box.
+    fn add(&mut self) -> impl Future<Output = Result<BoxView, CliError>> + Send;
+}
+
+/// Lists the caller's Claude logins.
+pub(crate) trait LoginApi {
+    /// Every login of the caller.
+    fn list(&mut self) -> impl Future<Output = Result<Vec<LoginView>, CliError>> + Send;
+}
+
+/// Opens the box shell for a sign-in.
+pub(crate) trait ShellApi {
+    /// Types the sign-in command into the box shell, hands the terminal to the User and returns
+    /// when the shell ends.
+    fn sign_in(&mut self, name: &LoginName) -> impl Future<Output = Result<(), CliError>> + Send;
+}
+
+/// Submits and reads the smoke Job.
+pub(crate) trait JobApi {
+    /// The first runnable registered repository as a URL, or `None`.
+    fn default_repo(&mut self) -> impl Future<Output = Result<Option<String>, CliError>> + Send;
+    /// Submits a read-only Job on `repo` with `login` and returns its id.
+    fn submit(
+        &mut self,
+        repo: &str,
+        login: &LoginName,
+    ) -> impl Future<Output = Result<String, CliError>> + Send;
+    /// Reads the Job.
+    fn get(&mut self, id: &str) -> impl Future<Output = Result<JobView, CliError>> + Send;
+}
+
+/// Asks the User a question.
+pub(crate) trait Prompt {
+    /// The answer line without its newline, or `None` when nobody can answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] for an over-long answer and [`CliError::Io`] when reading
+    /// fails.
+    fn ask(&mut self, question: &str) -> Result<Option<String>, CliError>;
+}
+
+/// The dependencies of one wizard run.
+pub(crate) struct Deps<B, L, S, J, P> {
+    pub(crate) boxes: B,
+    pub(crate) logins: L,
+    pub(crate) shell: S,
+    pub(crate) jobs: J,
+    pub(crate) prompt: P,
+}
+
+/// What the User asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct Options {
+    pub(crate) smoke: bool,
+    pub(crate) login: Option<LoginName>,
+    pub(crate) repo: Option<String>,
+    pub(crate) interactive: bool,
+}
+
+/// Every wait of the wizard. Each is a deadline with a fixed message when it runs out.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) poll: Duration,
+    pub(crate) box_wait: Duration,
+    pub(crate) login_wait: Duration,
+    pub(crate) login_grace: Duration,
+    pub(crate) job_wait: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(2),
+            box_wait: Duration::from_secs(600),
+            login_wait: Duration::from_secs(1200),
+            login_grace: Duration::from_secs(60),
+            job_wait: Duration::from_secs(900),
+        }
+    }
+}
+
+/// What the login step does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The named login is ready.
+    Done,
+    /// Sign in to this login.
+    SignIn(LoginName),
+    /// The User has no login and gave no name.
+    AskFirst,
+    /// Every login is ready. The User may add one.
+    AskAnother,
+}
+
+/// Decides the login step from the listed logins and the `--login` flag.
+///
+/// A named login that is ready is done, one that is not ready signs in again, and an absent one
+/// is added unless the cap is reached. Without a name the first login that is not ready signs in
+/// again, a User with none is asked for one, and a User whose logins are all ready is offered
+/// another.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when adding the named login would pass
+/// [`MAX_LOGINS_PER_USER`], or when the server lists a name that breaks the [`LoginName`] rule.
+pub(crate) fn decide(
+    logins: &[LoginView],
+    requested: Option<&LoginName>,
+) -> Result<Decision, CliError> {
+    requested.map_or_else(|| decide_unnamed(logins), |name| decide_named(logins, name))
+}
+
+fn decide_named(logins: &[LoginView], name: &LoginName) -> Result<Decision, CliError> {
+    match logins.iter().find(|login| login.name == name.as_str()) {
+        Some(login) if login.phase == LoginPhase::Ready => Ok(Decision::Done),
+        None if logins.len() >= MAX_LOGINS_PER_USER => Err(CliError::Refused(LOGIN_CAP)),
+        Some(_) | None => Ok(Decision::SignIn(name.clone())),
+    }
+}
+
+fn decide_unnamed(logins: &[LoginView]) -> Result<Decision, CliError> {
+    match logins.iter().find(|login| login.phase != LoginPhase::Ready) {
+        Some(login) => LoginName::new(&login.name)
+            .map(Decision::SignIn)
+            .map_err(|_| CliError::Refused(LOGIN_RECORD)),
+        None if logins.is_empty() => Ok(Decision::AskFirst),
+        None => Ok(Decision::AskAnother),
+    }
+}
+
+fn login_count(logins: &[LoginView]) -> String {
+    format!("{} of {MAX_LOGINS_PER_USER}", logins.len())
+}
+
+async fn wait_for_box<B: BoxApi>(api: &mut B, limits: Limits) -> Result<BoxView, CliError> {
+    let polling = async {
+        loop {
+            sleep(limits.poll).await;
+            match api.get().await? {
+                Some(view) => match view.phase {
+                    BoxPhase::Ready => return Ok(view),
+                    BoxPhase::Waiting => {}
+                    BoxPhase::FailedStart => return Err(CliError::Refused(BOX_FAILED)),
+                    BoxPhase::Lost => return Err(CliError::Refused(BOX_LOST)),
+                    BoxPhase::Gone => return Err(CliError::Refused(BOX_GONE)),
+                },
+                None => return Err(CliError::Refused(BOX_FAILED)),
+            }
+        }
+    };
+    timeout(limits.box_wait, polling)
+        .await
+        .map_err(|_| CliError::Refused(BOX_STARTING_LATE))?
+}
+
+async fn box_step<B: BoxApi>(
+    api: &mut B,
+    limits: Limits,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let view = if let Some(view) = api.get().await? {
+        view
+    } else {
+        writeln!(out, "no box yet, adding one")?;
+        api.add().await?
+    };
+    let name = scrub.ident(&view.name);
+    match view.phase {
+        BoxPhase::Ready => writeln!(out, "box {name} ok")?,
+        BoxPhase::Waiting => {
+            writeln!(out, "box {name} starting")?;
+            let ready = wait_for_box(api, limits).await?;
+            writeln!(out, "box {} ready", scrub.ident(&ready.name))?;
+        }
+        BoxPhase::FailedStart => return Err(CliError::Refused(BOX_FAILED)),
+        BoxPhase::Lost => return Err(CliError::Refused(BOX_LOST)),
+        BoxPhase::Gone => return Err(CliError::Refused(BOX_GONE)),
+    }
+    Ok(())
+}
+
+fn login_name_from(answer: Option<String>) -> Result<LoginName, CliError> {
+    let answer = answer.ok_or_else(|| CliError::Usage(NO_LOGIN_NAME.to_owned()))?;
+    let answer = answer.trim();
+    let raw = if answer.is_empty() {
+        DEFAULT_LOGIN
+    } else {
+        answer
+    };
+    LoginName::new(raw).map_err(|err| CliError::Usage(err.to_string()))
+}
+
+fn is_yes(answer: Option<&str>) -> bool {
+    answer.is_some_and(|text| matches!(text.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+}
+
+async fn wait_for_login<L: LoginApi>(
+    api: &mut L,
+    name: &LoginName,
+    poll: Duration,
+) -> Result<usize, CliError> {
+    loop {
+        let logins = api.list().await?;
+        if logins
+            .iter()
+            .any(|login| login.name == name.as_str() && login.phase == LoginPhase::Ready)
+        {
+            return Ok(logins.len());
+        }
+        sleep(poll).await;
+    }
+}
+
+enum SignedIn {
+    Ready(usize),
+    ShellEnded,
+}
+
+async fn sign_in<L: LoginApi, S: ShellApi>(
+    logins: &mut L,
+    shell: &mut S,
+    name: &LoginName,
+    limits: Limits,
+) -> Result<usize, CliError> {
+    let first = {
+        let waiting = timeout(
+            limits.login_wait,
+            wait_for_login(&mut *logins, name, limits.poll),
+        );
+        let session = shell.sign_in(name);
+        tokio::pin!(waiting, session);
+        tokio::select! {
+            found = &mut waiting => SignedIn::Ready(
+                found.map_err(|_| CliError::Refused(LOGIN_NOT_READY))??,
+            ),
+            ended = &mut session => match ended {
+                Ok(()) | Err(CliError::ShellExit(_)) => SignedIn::ShellEnded,
+                Err(err) => return Err(err),
+            },
+        }
+    };
+    match first {
+        SignedIn::Ready(count) => Ok(count),
+        SignedIn::ShellEnded => timeout(
+            limits.login_grace,
+            wait_for_login(logins, name, limits.poll),
+        )
+        .await
+        .map_err(|_| CliError::Refused(LOGIN_NOT_READY))?,
+    }
+}
+
+async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
+    parts: (&mut L, &mut S, &mut P),
+    options: &Options,
+    limits: Limits,
+    out: &mut impl Write,
+) -> Result<Option<LoginName>, CliError> {
+    let (api, shell, prompt) = parts;
+    let listed = api.list().await?;
+    let mut decision = decide(&listed, options.login.as_ref())?;
+    let wants_name = decision == Decision::AskFirst
+        || (decision == Decision::AskAnother
+            && listed.len() < MAX_LOGINS_PER_USER
+            && is_yes(prompt.ask(ANOTHER_PROMPT)?.as_deref()));
+    if wants_name {
+        let name = login_name_from(prompt.ask(LOGIN_PROMPT)?)?;
+        decision = decide(&listed, Some(&name))?;
+    }
+    match decision {
+        Decision::SignIn(name) => {
+            if !options.interactive {
+                return Err(CliError::Refused(NEEDS_TERMINAL));
+            }
+            writeln!(out, "starting Claude sign-in in your box")?;
+            let count = sign_in(api, shell, &name, limits).await?;
+            writeln!(out, "login {name} ready ({count} of {MAX_LOGINS_PER_USER})")?;
+            Ok(Some(name))
+        }
+        Decision::Done | Decision::AskFirst | Decision::AskAnother => {
+            let ready = listed.iter().find(|login| login.phase == LoginPhase::Ready);
+            let chosen = options
+                .login
+                .clone()
+                .or_else(|| ready.and_then(|login| LoginName::new(&login.name).ok()));
+            writeln!(out, "logins ok ({})", login_count(&listed))?;
+            Ok(chosen)
+        }
+    }
+}
+
+fn git_and_secrets_step(out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "git access and secrets: skipped, add later with: fleet repo add <url>, fleet env --help"
+    )
+}
+
+async fn smoke_step<J: JobApi>(
+    api: &mut J,
+    login: Option<&LoginName>,
+    options: &Options,
+    limits: Limits,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    if !options.smoke {
+        writeln!(out, "smoke job skipped (--no-smoke)")?;
+        return Ok(());
+    }
+    let Some(login) = login else {
+        writeln!(out, "smoke job skipped: no ready login")?;
+        return Ok(());
+    };
+    let repo = match &options.repo {
+        Some(repo) => Some(repo.clone()),
+        None => api.default_repo().await?,
+    };
+    let Some(repo) = repo else {
+        writeln!(
+            out,
+            "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run"
+        )?;
+        return Ok(());
+    };
+    let id = api.submit(&repo, login).await?;
+    let shown = scrub.ident(&id);
+    writeln!(out, "smoke job {shown} queued")?;
+    let following = async {
+        let mut announced = false;
+        loop {
+            let job = api.get(&id).await?;
+            match job.phase {
+                JobPhase::Queued => {}
+                JobPhase::Running => {
+                    if !announced {
+                        announced = true;
+                        writeln!(
+                            out,
+                            "running in {} with login {login}",
+                            scrub.ident(&job.box_name)
+                        )?;
+                    }
+                }
+                JobPhase::Succeeded => {
+                    writeln!(out, "succeeded")?;
+                    let last = scrub.free(&job.progress);
+                    if !last.is_empty() {
+                        writeln!(out, "{last}")?;
+                    }
+                    return Ok(());
+                }
+                JobPhase::Ended(state) => return Err(CliError::JobEnded(state)),
+            }
+            sleep(limits.poll).await;
+        }
+    };
+    if let Ok(result) = timeout(limits.job_wait, following).await {
+        result
+    } else {
+        writeln!(out, "smoke job {shown} did not end in time")?;
+        Err(CliError::Refused(SMOKE_LATE))
+    }
+}
+
+/// Runs the wizard.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when the box fails, is lost or is still
+/// starting at the deadline, when the login cap is reached or the login is not ready in time,
+/// and when the smoke Job outlasts its deadline. Returns [`CliError::JobEnded`] when the smoke
+/// Job does not succeed, [`CliError::Usage`] for an invalid login name and the errors of the
+/// backends.
+pub(crate) async fn run<B, L, S, J, P>(
+    deps: &mut Deps<B, L, S, J, P>,
+    options: &Options,
+    limits: Limits,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError>
+where
+    B: BoxApi,
+    L: LoginApi,
+    S: ShellApi,
+    J: JobApi,
+    P: Prompt,
+{
+    let Deps {
+        boxes,
+        logins,
+        shell,
+        jobs,
+        prompt,
+    } = deps;
+    box_step(boxes, limits, scrub, out).await?;
+    let login = login_step((logins, shell, prompt), options, limits, out).await?;
+    git_and_secrets_step(out)?;
+    smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+    writeln!(out, "setup complete")?;
+    Ok(())
+}
+
+fn box_view(info: &fleet_proto::v1::MyBoxInfo) -> BoxView {
+    BoxView {
+        name: info.name.clone(),
+        phase: box_phase(&info.state),
+    }
+}
+
+struct RealBoxes {
+    client: MyBoxClient,
+    deadline: Option<Duration>,
+}
+
+impl BoxApi for RealBoxes {
+    async fn get(&mut self) -> Result<Option<BoxView>, CliError> {
+        match bounded(self.deadline, self.client.get_my_box(GetMyBoxRequest {})).await? {
+            Ok(reply) => Ok(Some(box_view(&reply.into_inner()))),
+            Err(status) if status.code() == Code::NotFound => Ok(None),
+            Err(status) => Err(refuse_own(&status)),
+        }
+    }
+
+    async fn add(&mut self) -> Result<BoxView, CliError> {
+        match bounded(self.deadline, self.client.add_my_box(AddMyBoxRequest {})).await? {
+            Ok(reply) => Ok(box_view(&reply.into_inner())),
+            Err(status) if status.code() == Code::AlreadyExists => {
+                let info = bounded(self.deadline, self.client.get_my_box(GetMyBoxRequest {}))
+                    .await?
+                    .map_err(|status| refuse_own(&status))?
+                    .into_inner();
+                Ok(box_view(&info))
+            }
+            Err(status) => Err(refuse_own(&status)),
+        }
+    }
+}
+
+struct RealLogins {
+    client: LoginsClient,
+    deadline: Option<Duration>,
+}
+
+impl LoginApi for RealLogins {
+    async fn list(&mut self) -> Result<Vec<LoginView>, CliError> {
+        let reply = bounded(self.deadline, self.client.list_logins(ListLoginsRequest {}))
+            .await?
+            .map_err(|status| refuse_logins(&status))?
+            .into_inner();
+        Ok(reply
+            .logins
+            .iter()
+            .map(|info| LoginView {
+                name: info.name.clone(),
+                phase: match LoginState::try_from(info.state) {
+                    Ok(LoginState::Pending) => LoginPhase::Pending,
+                    Ok(LoginState::Ready) => LoginPhase::Ready,
+                    Ok(LoginState::AuthFailed) => LoginPhase::AuthFailed,
+                    _ => LoginPhase::Unknown,
+                },
+            })
+            .collect())
+    }
+}
+
+struct RealShell {
+    client: exec::ShellClient,
+    tty: bool,
+    deadline: Option<Duration>,
+}
+
+impl ShellApi for RealShell {
+    async fn sign_in(&mut self, name: &LoginName) -> Result<(), CliError> {
+        let command = format!("CLAUDE_CONFIG_DIR=~/.claude-logins/{name} claude auth login\n");
+        exec::open_home(
+            &mut self.client,
+            (self.tty, self.deadline),
+            command.into_bytes(),
+        )
+        .await
+    }
+}
+
+struct RealJobs {
+    jobs: Client,
+    repos: repo::ReposClient,
+    deadline: Option<Duration>,
+}
+
+fn refuse_job(code: Code) -> CliError {
+    CliError::Refused(match code {
+        Code::Unavailable => UNAVAILABLE,
+        _ => REQUEST_FAILED,
+    })
+}
+
+impl JobApi for RealJobs {
+    async fn default_repo(&mut self) -> Result<Option<String>, CliError> {
+        let reply = bounded(self.deadline, self.repos.list_repos(ListReposRequest {}))
+            .await?
+            .map_err(|status| refuse_job(status.code()))?
+            .into_inner();
+        Ok(reply
+            .repos
+            .iter()
+            .find(|info| info.runnable)
+            .map(|info| format!("https://{}/{}", info.host, info.path)))
+    }
+
+    async fn submit(&mut self, repo: &str, login: &LoginName) -> Result<String, CliError> {
+        let request = SubmitJobRequest {
+            idempotency_key: batch::fresh_key(),
+            prompt: SMOKE_PROMPT.to_owned(),
+            repo: repo.to_owned(),
+            base_ref: String::new(),
+            open_pr: false,
+            agent: String::new(),
+            profile: String::new(),
+            environment: String::new(),
+            platform_off: false,
+            claude_login: login.as_str().to_owned(),
+        };
+        let job = bounded(self.deadline, self.jobs.submit_job(request))
+            .await?
+            .map_err(|status| refuse_job(status.code()))?
+            .into_inner();
+        Ok(job.job_id)
+    }
+
+    async fn get(&mut self, id: &str) -> Result<JobView, CliError> {
+        let job = bounded(
+            self.deadline,
+            self.jobs.get_job(GetJobRequest {
+                job_id: id.to_owned(),
+            }),
+        )
+        .await?
+        .map_err(|status| refuse_job(status.code()))?
+        .into_inner();
+        let phase = match JobState::try_from(job.state) {
+            Ok(JobState::Succeeded) => JobPhase::Succeeded,
+            Ok(JobState::Failed | JobState::Cancelled | JobState::Lost) => {
+                JobPhase::Ended(state_name(&job))
+            }
+            Ok(JobState::Running) => JobPhase::Running,
+            _ => JobPhase::Queued,
+        };
+        Ok(JobView {
+            phase,
+            box_name: job.r#box,
+            progress: job.progress,
+        })
+    }
+}
+
+/// Reads one line of at most [`MAX_ANSWER_BYTES`] bytes. `None` at end of input.
+fn read_line(input: &mut impl Read) -> Result<Option<String>, CliError> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if input.read(&mut byte)? == 0 {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > MAX_ANSWER_BYTES {
+            return Err(CliError::Usage(ANSWER_TOO_LONG.to_owned()));
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+struct StdinPrompt<'a, R: Read> {
+    tty: bool,
+    input: &'a mut R,
+}
+
+impl<R: Read> Prompt for StdinPrompt<'_, R> {
+    fn ask(&mut self, question: &str) -> Result<Option<String>, CliError> {
+        if !self.tty {
+            return Ok(None);
+        }
+        let mut err = std::io::stderr();
+        write!(err, "{question}")?;
+        err.flush()?;
+        read_line(self.input)
+    }
+}
+
+/// Runs `fleet box setup` against the server.
+///
+/// # Errors
+///
+/// Returns the errors of [`run`].
+pub(crate) async fn command(
+    session: Session,
+    options: Options,
+    (tty, timeouts): (bool, bool),
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let deadline = timeouts.then_some(super::REQUEST_TIMEOUT);
+    let Session {
+        jobs,
+        my_box,
+        logins,
+        repos,
+        shell,
+        scrub,
+        ..
+    } = session;
+    let mut deps = Deps {
+        boxes: RealBoxes {
+            client: my_box,
+            deadline,
+        },
+        logins: RealLogins {
+            client: logins,
+            deadline,
+        },
+        shell: RealShell {
+            client: shell,
+            tty,
+            deadline,
+        },
+        jobs: RealJobs {
+            jobs,
+            repos,
+            deadline,
+        },
+        prompt: StdinPrompt { tty, input: stdin },
+    };
+    run(&mut deps, &options, Limits::default(), &scrub, out).await
+}
+
+#[cfg(test)]
+mod tests {
+    //! The wizard against fakes: a first run, a re-run that changes nothing, the refusals of a
+    //! failed box, a late box and a full login list, and the hostile answers to a prompt.
+
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    fn note(log: &Log, what: &'static str) {
+        if let Ok(mut seen) = log.lock() {
+            seen.push(what);
+        }
+    }
+
+    fn seen(log: &Log) -> Vec<&'static str> {
+        log.lock().map(|seen| seen.clone()).unwrap_or_default()
+    }
+
+    fn next<T: Clone>(script: &mut VecDeque<T>) -> Option<T> {
+        if script.len() > 1 {
+            script.pop_front()
+        } else {
+            script.front().cloned()
+        }
+    }
+
+    fn view(state: &str) -> BoxView {
+        BoxView {
+            name: "sbx-1".to_owned(),
+            phase: box_phase(state),
+        }
+    }
+
+    fn login(name: &str, phase: LoginPhase) -> LoginView {
+        LoginView {
+            name: name.to_owned(),
+            phase,
+        }
+    }
+
+    struct FakeBoxes {
+        log: Log,
+        script: VecDeque<Option<BoxView>>,
+    }
+
+    impl BoxApi for FakeBoxes {
+        fn get(&mut self) -> impl Future<Output = Result<Option<BoxView>, CliError>> + Send {
+            std::future::ready(Ok(next(&mut self.script).flatten()))
+        }
+
+        fn add(&mut self) -> impl Future<Output = Result<BoxView, CliError>> + Send {
+            note(&self.log, "add");
+            std::future::ready(Ok(view("starting")))
+        }
+    }
+
+    struct FakeLogins {
+        script: VecDeque<Vec<LoginView>>,
+    }
+
+    impl LoginApi for FakeLogins {
+        fn list(&mut self) -> impl Future<Output = Result<Vec<LoginView>, CliError>> + Send {
+            std::future::ready(Ok(next(&mut self.script).unwrap_or_default()))
+        }
+    }
+
+    struct FakeShell {
+        log: Log,
+    }
+
+    impl ShellApi for FakeShell {
+        fn sign_in(&mut self, _: &LoginName) -> impl Future<Output = Result<(), CliError>> + Send {
+            note(&self.log, "shell");
+            std::future::pending()
+        }
+    }
+
+    struct FakeJobs {
+        log: Log,
+        script: VecDeque<JobPhase>,
+    }
+
+    impl JobApi for FakeJobs {
+        fn default_repo(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<String>, CliError>> + Send {
+            std::future::ready(Ok(Some("https://forge.example/org/repo".to_owned())))
+        }
+
+        fn submit(
+            &mut self,
+            _: &str,
+            _: &LoginName,
+        ) -> impl Future<Output = Result<String, CliError>> + Send {
+            note(&self.log, "submit");
+            std::future::ready(Ok("j-1".to_owned()))
+        }
+
+        fn get(&mut self, _: &str) -> impl Future<Output = Result<JobView, CliError>> + Send {
+            let phase = next(&mut self.script).unwrap_or(JobPhase::Queued);
+            std::future::ready(Ok(JobView {
+                phase,
+                box_name: "sbx-1".to_owned(),
+                progress: "ok".to_owned(),
+            }))
+        }
+    }
+
+    struct FakePrompt {
+        answers: VecDeque<Option<String>>,
+    }
+
+    impl Prompt for FakePrompt {
+        fn ask(&mut self, _: &str) -> Result<Option<String>, CliError> {
+            Ok(self.answers.pop_front().flatten())
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            poll: Duration::from_millis(10),
+            box_wait: Duration::from_secs(10),
+            login_wait: Duration::from_secs(10),
+            login_grace: Duration::from_secs(1),
+            job_wait: Duration::from_secs(10),
+        }
+    }
+
+    fn options(smoke: bool, login: Option<&str>) -> Result<Options, CliError> {
+        Ok(Options {
+            smoke,
+            login: login
+                .map(LoginName::new)
+                .transpose()
+                .map_err(|err| CliError::Usage(err.to_string()))?,
+            repo: None,
+            interactive: true,
+        })
+    }
+
+    fn deps(
+        log: &Log,
+        boxes: Vec<Option<BoxView>>,
+        logins: Vec<Vec<LoginView>>,
+        answers: Vec<Option<&str>>,
+    ) -> Deps<FakeBoxes, FakeLogins, FakeShell, FakeJobs, FakePrompt> {
+        Deps {
+            boxes: FakeBoxes {
+                log: log.clone(),
+                script: boxes.into(),
+            },
+            logins: FakeLogins {
+                script: logins.into(),
+            },
+            shell: FakeShell { log: log.clone() },
+            jobs: FakeJobs {
+                log: log.clone(),
+                script: VecDeque::from([JobPhase::Queued, JobPhase::Running, JobPhase::Succeeded]),
+            },
+            prompt: FakePrompt {
+                answers: answers
+                    .into_iter()
+                    .map(|answer| answer.map(str::to_owned))
+                    .collect(),
+            },
+        }
+    }
+
+    async fn run_wizard(
+        deps: &mut Deps<FakeBoxes, FakeLogins, FakeShell, FakeJobs, FakePrompt>,
+        options: &Options,
+    ) -> (Result<(), CliError>, String) {
+        let mut out = Vec::new();
+        let result = run(deps, options, limits(), &Scrub::default(), &mut out).await;
+        (result, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn in_order(text: &str, lines: &[&str]) -> bool {
+        let mut rest = text;
+        lines.iter().all(|line| {
+            rest.find(line).is_some_and(|at| {
+                rest = &rest[at + line.len()..];
+                true
+            })
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_run_adds_the_box_signs_in_and_runs_the_smoke_job() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![None, Some(view("starting")), Some(view("ready"))],
+            vec![vec![], vec![], vec![login("personal", LoginPhase::Ready)]],
+            vec![Some("")],
+        );
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert!(
+            in_order(
+                &text,
+                &[
+                    "no box yet, adding one",
+                    "box sbx-1 starting",
+                    "box sbx-1 ready",
+                    "starting Claude sign-in in your box",
+                    "login personal ready (1 of 5)",
+                    "smoke job j-1 queued",
+                    "running in sbx-1 with login personal",
+                    "succeeded",
+                    "setup complete",
+                ]
+            ),
+            "{text}"
+        );
+        assert_eq!(seen(&log), ["add", "shell", "submit"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rerun_on_a_complete_setup_mutates_only_with_the_smoke_job() -> TestResult {
+        let log = Log::default();
+        let ready = || vec![login("personal", LoginPhase::Ready)];
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![ready()],
+            vec![Some("n")],
+        );
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert!(
+            in_order(&text, &["box sbx-1 ok", "logins ok (1 of 5)", "succeeded"]),
+            "{text}"
+        );
+        assert_eq!(seen(&log), ["submit"]);
+
+        let quiet = Log::default();
+        let mut deps = self::deps(
+            &quiet,
+            vec![Some(view("ready"))],
+            vec![ready()],
+            vec![Some("n")],
+        );
+        let (result, text) = run_wizard(&mut deps, &options(false, None)?).await;
+        result?;
+        assert!(text.contains("smoke job skipped (--no-smoke)"), "{text}");
+        assert_eq!(seen(&quiet), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_box_that_failed_to_start_ends_the_wizard_with_fixed_text() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![None, Some(view("failed_start"))],
+            vec![vec![]],
+            vec![],
+        );
+        let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(BOX_FAILED))),
+            "{result:?}"
+        );
+        assert_eq!(seen(&log), ["add"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_box_still_starting_at_the_deadline_asks_for_a_rerun_and_stops_nothing() -> TestResult
+    {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![None, Some(view("starting"))],
+            vec![vec![]],
+            vec![],
+        );
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(BOX_STARTING_LATE))),
+            "{result:?}"
+        );
+        assert!(text.contains("box sbx-1 starting"), "{text}");
+        assert_eq!(seen(&log), ["add"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sixth_login_is_refused_before_any_shell_opens() -> TestResult {
+        let log = Log::default();
+        let full: Vec<LoginView> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| login(name, LoginPhase::Ready))
+            .collect();
+        let mut deps = deps(&log, vec![Some(view("ready"))], vec![full], vec![]);
+        let (result, _) = run_wizard(&mut deps, &options(true, Some("sixth"))?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(LOGIN_CAP))),
+            "{result:?}"
+        );
+        assert_eq!(seen(&log), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn hostile_answers_never_become_a_login_name() {
+        let long = "a".repeat(MAX_ANSWER_BYTES + 1);
+        for answer in [
+            "../x",
+            "a/b",
+            "A",
+            "-x",
+            "a b",
+            "é",
+            "a\u{0}b",
+            "a.b",
+            &long[..33],
+        ] {
+            assert!(
+                login_name_from(Some(answer.to_owned())).is_err(),
+                "{answer:?}"
+            );
+        }
+        assert!(login_name_from(Some("  ".to_owned())).is_ok());
+        assert!(login_name_from(None).is_err());
+        let mut input = long.as_bytes();
+        assert!(matches!(read_line(&mut input), Err(CliError::Usage(_))));
+        let mut input: &[u8] = b"work\r\n";
+        assert_eq!(
+            read_line(&mut input).ok().flatten().as_deref(),
+            Some("work\r")
+        );
+    }
+}
