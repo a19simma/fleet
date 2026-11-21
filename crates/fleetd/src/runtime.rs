@@ -27,6 +27,7 @@ use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
 use crate::jobs::{self, JobPoller};
 use crate::login::{self, LoginReporter};
+use crate::login_status::SYSTEMD_RUN_BIN;
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
 use crate::shell::{
@@ -42,7 +43,6 @@ use crate::update::{DEFAULT_BIN_ROOT, RestartSignal, UpdateWiring, start_product
 const DEFAULT_WATCHDOG_PERIOD: Duration = Duration::from_secs(20);
 const MIN_WATCHDOG_PERIOD: Duration = Duration::from_millis(1);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-const SYSTEMD_RUN_BIN: &str = "/usr/bin/systemd-run";
 const JOBS_GRACE: Duration = Duration::from_secs(15);
 const MAX_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -599,7 +599,20 @@ fn start_login_reporter(
             return None;
         }
     };
-    let reporter = LoginReporter::new(&url, token, config.claude_bin.clone(), PathBuf::from(root));
+    let root = PathBuf::from(root);
+    let runner = match access.map(|access| jobs::login_status_runner(config, access, &root)) {
+        Some(Ok(runner)) => Some(runner),
+        Some(Err(err)) => {
+            tracing::warn!(%err, "login reports disabled");
+            return None;
+        }
+        None => None,
+    };
+    let reporter = LoginReporter::new(&url, token, config.claude_bin.clone(), root);
+    let reporter = reporter.map(|reporter| match runner {
+        Some(runner) => reporter.with_runner(runner),
+        None => reporter,
+    });
     match reporter.map(|reporter| reporter.with_access(access)) {
         Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
         Err(err) => {

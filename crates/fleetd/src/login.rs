@@ -29,6 +29,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 use tonic::Request;
 use tonic::transport::Channel;
 
+use crate::login_status::StatusRunner;
 use crate::system::now_ms;
 use crate::token::Token;
 use crate::transport::endpoint;
@@ -147,26 +148,16 @@ pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
     }
 }
 
-async fn run_status(
-    claude_bin: &Path,
-    config_dir: &Path,
+pub(crate) async fn collect(
+    mut command: Command,
     limit: Duration,
 ) -> Option<(Option<i32>, Vec<u8>)> {
-    let mut command = Command::new(claude_bin);
     command
-        .args(["auth", "status"])
-        .env_clear()
-        .env("CLAUDE_CONFIG_DIR", config_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
-    for name in ["PATH", "HOME"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
     let mut child = command.spawn().ok()?;
     let group = child
         .id()
@@ -194,9 +185,36 @@ async fn run_status(
     outcome
 }
 
-/// Runs `claude auth status` for the login directory `config_dir` and classifies the result.
-pub async fn check(claude_bin: &Path, config_dir: &Path) -> Check {
-    match run_status(claude_bin, config_dir, STATUS_TIMEOUT).await {
+async fn run_status(
+    claude_bin: &Path,
+    config_dir: &Path,
+    limit: Duration,
+) -> Option<(Option<i32>, Vec<u8>)> {
+    let mut command = Command::new(claude_bin);
+    command
+        .args(["auth", "status"])
+        .env_clear()
+        .env("CLAUDE_CONFIG_DIR", config_dir);
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    collect(command, limit).await
+}
+
+pub(crate) async fn local_status(
+    claude_bin: &Path,
+    config_dir: &Path,
+    limit: Duration,
+) -> Option<(Option<i32>, Vec<u8>)> {
+    run_status(claude_bin, config_dir, limit).await
+}
+
+/// Runs `claude auth status` for the login directory `name` at `config_dir` through `runner` and
+/// classifies the result.
+pub(crate) async fn check(runner: &StatusRunner, name: &LoginName, config_dir: &Path) -> Check {
+    match runner.run(name, config_dir, STATUS_TIMEOUT).await {
         Some((code, stdout)) => classify(code, &stdout, now_ms()),
         None => Check::Unknown,
     }
@@ -346,7 +364,7 @@ fn intervals(period: Duration, watch_period: Duration) -> (Interval, Interval) {
 pub struct LoginReporter {
     channel: Channel,
     token: Token,
-    claude_bin: PathBuf,
+    runner: StatusRunner,
     root: PathBuf,
     access: Option<LoginAccess>,
     period: Duration,
@@ -380,7 +398,7 @@ impl LoginReporter {
         Ok(Self {
             channel: endpoint.connect_lazy(),
             token: token.clone(),
-            claude_bin,
+            runner: StatusRunner::Local { claude_bin },
             root,
             access: None,
             period: LOGIN_REPORT_PERIOD,
@@ -394,6 +412,12 @@ impl LoginReporter {
     #[must_use]
     pub const fn with_access(mut self, access: Option<LoginAccess>) -> Self {
         self.access = access;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_runner(mut self, runner: StatusRunner) -> Self {
+        self.runner = runner;
         self
     }
 
@@ -455,7 +479,7 @@ impl LoginReporter {
                 tracing::warn!("login directory skipped: it is not available");
                 continue;
             };
-            let (state, expires_at_ms) = match check(&self.claude_bin, &dir.path).await {
+            let (state, expires_at_ms) = match check(&self.runner, &name, &dir.path).await {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
                 Check::Unknown => continue,

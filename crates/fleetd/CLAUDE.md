@@ -109,3 +109,7 @@
 ## Enrolment
 
 - **Terminal means marked.** Boot and renewal stop only on `EnrolFailure::Refused`, built from a status that carries a `fleet_proto::EnrolRefusal` marker. Never match `Code::Unauthenticated` as terminal: a proxy or a restarting server answers it too, and an older server sends no marker. `tests/enrol.rs` covers both with the stub's `refusal` and `bare_refusals` fields.
+
+## Login status unit
+
+- **Fakes live in a tempdir.** `login_status.rs` tests write a fake `systemd-run` and `systemctl` script into a `tempfile::tempdir()` and read their `argv` and `calls` files back. The script reads its exit code from a file beside it, because the runner clears the environment.

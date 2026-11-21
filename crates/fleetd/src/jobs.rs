@@ -768,6 +768,35 @@ pub(crate) fn login_access(config: &Config) -> Result<Option<crate::login::Login
         })
 }
 
+pub(crate) fn login_status_runner(
+    config: &Config,
+    access: crate::login::LoginAccess,
+    root: &Path,
+) -> Result<crate::login_status::StatusRunner, Error> {
+    use crate::login_status::{StatusAccount, StatusRunner, SystemdStatus};
+    if config.agent_launcher != AgentLauncher::Systemd {
+        return Ok(StatusRunner::Local {
+            claude_bin: config.claude_bin.clone(),
+        });
+    }
+    let user = config.login.status_user.as_str();
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    let account =
+        StatusAccount::resolve(user, &passwd, fleetd_uid).map_err(|_| Error::InvalidValue {
+            name: "login_status_user",
+            value: user.to_owned(),
+        })?;
+    Ok(StatusRunner::Systemd(SystemdStatus {
+        systemd_run: PathBuf::from(crate::login_status::SYSTEMD_RUN_BIN),
+        systemctl: config.systemctl_path.clone(),
+        claude_bin: config.claude_bin.clone(),
+        root: root.to_path_buf(),
+        account,
+        access,
+    }))
+}
+
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {
     if config.agent_launcher != AgentLauncher::Systemd {
         return Ok(None);
