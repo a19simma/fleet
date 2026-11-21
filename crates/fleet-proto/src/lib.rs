@@ -7,6 +7,7 @@
 mod classify;
 mod convert;
 
+mod enrol_refusal;
 mod notice;
 pub mod pool;
 pub use classify::{Reason, classify};
@@ -19,6 +20,7 @@ pub use convert::{
     shell_commands_from_wire, spans_from_wire, validate_box, visibility_from_wire,
     visibility_to_wire,
 };
+pub use enrol_refusal::{ENROL_REFUSAL_HEADER, EnrolRefusal};
 pub use notice::CredentialNotice;
 
 /// Wire protocol version fleetd reports in `HeartbeatRequest.protocol_version`. Changes are

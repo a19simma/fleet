@@ -12,8 +12,9 @@
 //! since any host that reaches the port can cause one: it bumps a counter and logs one line per
 //! 64. Refusals after the identity check keep their `box_enrol_audit` row.
 //!
-//! Every refusal is `UNAUTHENTICATED` with [`ENROL_REFUSED_MESSAGE`]. No status or log line
-//! carries the projected token, the presented box token, the pod name or the pod UID.
+//! Every refusal is `UNAUTHENTICATED` with [`ENROL_REFUSED_MESSAGE`]. A refusal that no retry
+//! changes also carries its [`EnrolRefusal`] marker, see [`EnrolReason::refusal`]; the identity
+//! refusals and an unrecorded pod carry none. No status or log line carries the projected token, the presented box token, the pod name or the pod UID.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use fleet_core::box_token::is_token;
+use fleet_proto::EnrolRefusal;
 use fleet_proto::v1::enrol_service_server::{EnrolService, EnrolServiceServer};
 use fleet_proto::v1::{EnrolBoxRequest, EnrolBoxResponse};
 use tonic::transport::server::{Router, TcpIncoming};
@@ -174,8 +176,15 @@ where
         if let Err(err) = self.users.audit_enrol_refusal(reason).await {
             tracing::error!(%err, "enrol audit write failed");
         }
-        Status::unauthenticated(ENROL_REFUSED_MESSAGE)
+        refused_status(reason)
     }
+}
+
+fn refused_status(reason: EnrolReason) -> Status {
+    reason.refusal().map_or_else(
+        || Status::unauthenticated(ENROL_REFUSED_MESSAGE),
+        |marker: EnrolRefusal| marker.status(ENROL_REFUSED_MESSAGE),
+    )
 }
 
 #[tonic::async_trait]
@@ -238,7 +247,7 @@ where
             }
             Err(EnrolError::Refused(reason)) => {
                 tracing::warn!(reason = reason.code(), "enrolment refused");
-                Err(Status::unauthenticated(ENROL_REFUSED_MESSAGE))
+                Err(refused_status(reason))
             }
             Err(EnrolError::Db(err)) => {
                 tracing::error!(%err, "enrolment failed");
