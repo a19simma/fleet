@@ -306,6 +306,31 @@ The database-clock time shown on the Boxes page. The page does not auto-refresh;
 The **User** a **Per-Box token** is issued to. A Box with that token claims only the Jobs of its Box owner (ADR-0069).
 _Avoid_: box admin
 
+**CLI sign-in**:
+One request of `fleet auth login`: a `cli_login_request` row that a User approves in the browser and that ends in one **CLI token** (ADR-0097 and ADR-0098, Accepted, nothing built).
+_Avoid_: device login
+
+**Loopback sign-in**:
+The default **CLI sign-in** method. The CLI listens on `127.0.0.1` and the browser returns a one-shot code to it (ADR-0097).
+
+**Device sign-in**:
+The fallback **CLI sign-in** method for a machine with no usable browser. The CLI prints a URL and a **Sign-in code** and polls with a **Poll secret** (ADR-0097).
+_Avoid_: device code
+
+**Sign-in code**:
+The 8 characters (`XXXX-XXXX`, alphabet `BCDFGHJKLMNPQRSTVWXZ`) a User types on `/cli` to approve a **Device sign-in** (ADR-0097). It is not the passkey-enrolment device code of `FleetAccount.CreateDeviceCode`.
+_Avoid_: device code, user code
+
+**Poll secret**:
+The 256-bit secret a device-sign-in CLI polls with; the server stores its hash only (ADR-0097).
+
+**Handle**:
+The opaque 128-bit id of one **CLI sign-in** in a browser URL (`/cli/confirm/{id}`), stored hashed. It is never the **Sign-in code** (ADR-0097).
+
+**CLI token**:
+An **API token** with origin `cli_login`, minted when a **CLI sign-in** is redeemed, valid 90 days, revocable on `/tokens` (ADR-0098).
+_Avoid_: login token
+
 **Client token**:
 The bearer token the CLI uses with the server, `FLEET_CLIENT_TOKEN`, in client scope (ADR-0014, ADR-0023).
 _Avoid_: token, API token
@@ -565,7 +590,8 @@ The Platform layer, Profile and Box layer text in that order, that fleetd writes
 
 ## Flagged ambiguities
 
-- "token" now means **Box token**, **Client token**, **API token**, **Web session** or **Credential**. Always use the qualified term.
+- "token" now means **Box token**, **Client token**, **API token**, **CLI token**, **Web session** or **Credential**. Always use the qualified term.
+- "device code" means only the passkey-enrolment code of `FleetAccount.CreateDeviceCode`. The **Device sign-in** of ADR-0097 uses a **Sign-in code**, never a device code.
 - "egress" and "fixture" appear in planning notes only. No product code defines them, and ADR-0030 lists them as out of scope.
 - "bundle" and "profile" overlap. A **Bundle** is the on-disk files; a **Profile** is the named config overlaying it for one Job (ADR-0034, ADR-0035).
 - A **Target** is not a **Bundle**. A Bundle is fleetd's per-Job file set; a Target is a config root on a user's machine (ADR-0075, Proposed).

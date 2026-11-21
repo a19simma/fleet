@@ -1,6 +1,6 @@
 # Users and auth
 
-Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Service authentication on the internal listener (SEC-001) is decided in ADR-0082, built and wired on 7071; `infra/` ships the env, so it closes on the dev instance at the next deploy. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069, ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`), ADR-0078, ADR-0080, ADR-0081, ADR-0082 (workload identity on the internal listener, built and wired), and by the 2026-11-15 amendment below (extra trusted passkey origins, built and wired, removed by 2026-11-29). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
+Status: Proposed 2026-10-29. Built in fleet-server: users, hashed API tokens, passkey login, server-side sessions, the first-admin setup code, the `fleet-server admin` recovery subcommand, `jobs.user_id` and owner-scoped reads. Bootstrap password and passkey management are built. Not built: login rate limiting and a decoy challenge for unknown usernames. Service authentication on the internal listener (SEC-001) is decided in ADR-0082, built and wired on 7071; `infra/` ships the env, so it closes on the dev instance at the next deploy. Amends ADR-0013 and ADR-0014. Amended by ADR-0056, ADR-0069, ADR-0072 (the gRPC session arm, built and wired in `BearerAuth`), ADR-0098 (anonymous arm and CLI tokens, accepted, nothing built; serves ADR-0097), ADR-0078, ADR-0080, ADR-0081, ADR-0082 (workload identity on the internal listener, built and wired), and by the 2026-11-15 amendment below (extra trusted passkey origins, built and wired, removed by 2026-11-29). Builds on ADR-0041 (web UI) and ADR-0040 (credential store).
 
 Credentials and the web UI make Fleet multi-user. The shared client token cannot say whose a Job or a credential is. This ADR adds users, browser login, per-user API tokens and Job ownership.
 
@@ -193,3 +193,16 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 | `FleetBoxShell` | `OpenShell` | Client | Per-user API token of the box owner. An admin opens a shell in another box only with the explicit admin flag, and the audit row records it (ADR-0090). |
 | `FleetBoxShell` | `ServeShell` | Box | Box token of the box that serves the shell; fleetd opens the stream outbound (ADR-0090). |
 | `FleetBoxShell` | `ListShellTargets` | Client | Per-user API token. It lists the caller's own box and that box's running Jobs; an admin sees every box (ADR-0096). |
+
+## Amendment (ADR-0097, ADR-0098)
+
+Status: accepted 2026-11-21, nothing built.
+
+| Service | RPC | Scope | Caller rule |
+|---|---|---|---|
+| `FleetCliLogin` | `StartCliLogin` | Anonymous | No credential. `authorization` and session headers are ignored. Limited per client IP and globally (ADR-0098). |
+| `FleetCliLogin` | `PollCliLogin` | Anonymous | Holds the poll secret of one device sign-in; an unknown, expired or redeemed secret gets one fixed answer (ADR-0097). |
+| `FleetCliLogin` | `ExchangeCliLogin` | Anonymous | Holds the one-shot auth code and the PKCE verifier of one loopback sign-in (ADR-0097). |
+| `FleetCliLogin` | `RevokeOwnCliToken` | Client | Per-user API token that revokes itself, only when its origin is `cli_login`. Nothing else (ADR-0098). |
+
+`api_tokens` gains `origin` (`web` or `cli_login`) and a nullable `expires_at`. The token lookup refuses an expired token. Approval of a CLI sign-in is a session-only web page, not an RPC.

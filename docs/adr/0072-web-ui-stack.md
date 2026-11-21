@@ -1,6 +1,6 @@
 # Web UI stack: replace Topcoat or finish it
 
-Status: Proposed 2026-11-12, decision 1 answered, option E leads. Decisions 2 and 8 taken as option one: the session arm is built and wired in `BearerAuth`, with the `FleetSession`, `FleetBoxes`, `FleetAccount` and `FleetJobs.ListJobsPage` RPCs served. Amends ADR-0042, 0066, 0067 and 0069 (session arm). Amended by ADR-0082 (workload identity on the internal listener, built and wired); the other amendments wait on the UI port. Would supersede ADR-0041 in part and amend 0051, 0062 (section 3) and 0070. The comparison and research are in `docs/design/ui-rewrite.md`.
+Status: Proposed 2026-11-12, decision 1 answered, option E leads. Decisions 2 and 8 taken as option one: the session arm is built and wired in `BearerAuth`, with the `FleetSession`, `FleetBoxes`, `FleetAccount` and `FleetJobs.ListJobsPage` RPCs served. Amends ADR-0042, 0066, 0067 and 0069 (session arm). Amended by ADR-0082 (workload identity on the internal listener, built and wired) and ADR-0098 (anonymous arm for three CLI sign-in RPCs, accepted, nothing built); the other amendments wait on the UI port. Would supersede ADR-0041 in part and amend 0051, 0062 (section 3) and 0070. The comparison and research are in `docs/design/ui-rewrite.md`.
 
 ## Context
 
