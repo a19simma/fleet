@@ -317,6 +317,11 @@ async fn finish(
     if !printable(&issued.token, MAX_CODE_BYTES * 2, |c| c.is_ascii_graphic()) {
         return Err(CliError::Refused(BAD_REPLY));
     }
+    for old in token_store::stored_tokens(ctx.stores, account).await {
+        if old != issued.token {
+            let _ = revoke(ctx, &old).await;
+        }
+    }
     let source = token_store::save_token(ctx.stores, account, &issued.token)
         .await
         .map_err(|_| CliError::Refused(NOT_STORED))?;

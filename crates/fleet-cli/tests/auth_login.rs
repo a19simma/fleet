@@ -792,3 +792,47 @@ async fn logout_fails_when_a_local_copy_could_not_be_removed() {
     assert_eq!(set.file.held(), None);
     assert!(out.contains("could not remove the keychain entry"), "{out}");
 }
+
+#[tokio::test]
+async fn a_second_login_revokes_the_token_it_replaces() {
+    let stub = Stub::new();
+    let url = serve(&stub).await;
+    let browser = FakeBrowser::new(true);
+    let set = stores(
+        MemoryStore::holding(OTHER),
+        MemoryStore::new(MemoryMode::Works),
+    );
+    let user = async {
+        let (port, state) = user_approves(&stub, &browser).await;
+        callback(port, &format!("?code=authcode123&state={state}")).await
+    };
+    let ((result, out), _) = tokio::join!(run(&url, &["login"], &[], &set, &browser), user);
+    result.unwrap();
+    assert_eq!(
+        stub.with(|s| s.revokes.clone()),
+        vec![Some(format!("Bearer {OTHER}"))]
+    );
+    assert_eq!(set.keychain.held().as_deref(), Some(TOKEN));
+    assert!(!out.contains(OTHER));
+}
+
+#[tokio::test]
+async fn a_failed_revoke_of_the_replaced_token_does_not_block_the_sign_in() {
+    let stub = Stub::new();
+    stub.with(|s| s.revoke = Err(Status::unavailable(MARKER)));
+    let url = serve(&stub).await;
+    let browser = FakeBrowser::new(true);
+    let set = stores(
+        MemoryStore::holding(OTHER),
+        MemoryStore::new(MemoryMode::Works),
+    );
+    let user = async {
+        let (port, state) = user_approves(&stub, &browser).await;
+        callback(port, &format!("?code=authcode123&state={state}")).await
+    };
+    let ((result, out), _) = tokio::join!(run(&url, &["login"], &[], &set, &browser), user);
+    result.unwrap();
+    assert_eq!(stub.with(|s| s.revokes.len()), 1);
+    assert_eq!(set.keychain.held().as_deref(), Some(TOKEN));
+    assert!(!out.contains(MARKER));
+}

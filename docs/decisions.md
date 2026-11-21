@@ -228,3 +228,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** no. It prints every line, then exits 1 with a fixed "logout incomplete" message. A failed server revoke alone still exits 0, because the local copies are gone and the output says so.
 **By:** agent. **Record:** ADR-0097.
 
+**Question:** does `fleet auth login` revoke the stored token it replaces?
+**Answer:** yes, best effort, before it saves the new token, through the same revoke call as `logout`. A failed revoke does not block the sign-in. Without it, a second login leaves the old token live for 90 days and the tenth-token cap blocks the eleventh login.
+**By:** agent. **Record:** ADR-0097.
+

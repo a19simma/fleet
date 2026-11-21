@@ -69,6 +69,8 @@ Precedence: `FLEET_CLIENT_TOKEN`, then the OS keychain, then the token file. The
 
 The file fallback is the existing token path (`$XDG_CONFIG_HOME/fleet/token`, else `~/.config/fleet/token`): directory 0700 (an existing directory is tightened), a temp file created with `O_EXCL` at mode 0600, fsync, rename, directory fsync. A symlink target is refused. The token is never printed, and `Debug` prints `[REDACTED]`. Existing readers of the file keep working. `fleet auth status` prints `token_source` (`env`, `keychain` or `file`) and `token_expires`, and warns on stderr when the environment variable overrides a stored login. `fleet auth logout` calls `RevokeOwnCliToken` once, best effort, then deletes the keychain entry and the file and prints what it removed. It leaves the environment variable alone and says so. `WhoAmIReply` gains an additive `token_expires_at`.
 
+A login first revokes every distinct token already stored for the server, best effort, through `RevokeOwnCliToken` with that token as the bearer, then saves the new one. A failed revoke is ignored and the sign-in goes on. A stored token that did not come from a CLI sign-in is refused by the server and stays live.
+
 ### Service users
 
 `claude` is an admin service user with no passkey. It keeps `FLEET_AGENT_TOKEN` in the environment and never runs `fleet auth login`. The environment path is unchanged.
