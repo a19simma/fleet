@@ -15,7 +15,7 @@ pub const GLOBAL_MAX_FAILURES: usize = 20;
 pub const IP_MAX_FAILURES: usize = 5;
 
 /// Length of the sliding window.
-pub const WINDOW: Duration = Duration::from_secs(15 * 60);
+pub const WINDOW: Duration = Duration::from_mins(15);
 
 /// A source of the current instant.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;

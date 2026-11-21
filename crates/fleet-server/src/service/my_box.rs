@@ -50,7 +50,7 @@ pub const DEFAULT_ADDS_GLOBAL: usize = 20;
 pub const DEFAULT_ATTEMPTS_PER_USER: usize = 10;
 
 /// The default window length.
-pub const DEFAULT_ADD_WINDOW: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_ADD_WINDOW: Duration = Duration::from_hours(1);
 
 const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR SHARE";
 const AUDIT: &str =

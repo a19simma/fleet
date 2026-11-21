@@ -18,7 +18,7 @@ use super::clock::unix_ms;
 
 /// Furthest before the server receive time an observation's `observed_at` may lie. An older
 /// `observed_at` is clamped up to this floor.
-pub const MAX_OBSERVED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_OBSERVED_AGE: Duration = Duration::from_hours(24);
 
 /// Refusal for an unknown Credential kind.
 pub const REASON_KIND: &str = "unknown credential kind in limit observation";

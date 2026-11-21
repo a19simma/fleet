@@ -24,7 +24,7 @@ use crate::store::{self, ReportHook, ReportHookFuture, ReportedJob};
 pub const MAX_CREDENTIAL_REQUEUES: i16 = 3;
 
 /// Longest wait for a pool member to become usable that still requeues a Job.
-pub const MAX_EXHAUSTED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_EXHAUSTED_WAIT: Duration = Duration::from_hours(24);
 
 /// The fixed `error` of a Job that hit a Credential limit after its last allowed requeue.
 pub const ERR_LIMITS_EXHAUSTED: &str = "credential limits exhausted";
