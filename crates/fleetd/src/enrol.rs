@@ -96,7 +96,7 @@ impl Default for Timing {
             attempt: Duration::from_secs(30),
             boot: Duration::from_secs(120),
             min_wait: Duration::from_secs(30),
-            max_wait: Duration::from_secs(24 * 60 * 60),
+            max_wait: Duration::from_hours(24),
         }
     }
 }

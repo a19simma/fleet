@@ -60,7 +60,7 @@ const SHOW_CAP: usize = 4096;
 /// Mode of the per-job run dir. With no `job_gid` set the job uid is neither owner nor group,
 /// so it cannot read `spec.json` under this mode.
 const DIR_MODE: u32 = 0o750;
-const DEFAULT_INSTALL_RUN_DEADLINE: Duration = Duration::from_secs(16 * 60);
+const DEFAULT_INSTALL_RUN_DEADLINE: Duration = Duration::from_mins(16);
 const HOOK_DIR: &str = "hook";
 const ENV_FILE: &str = "env";
 const STDOUT_FIFO: &str = "stdout";

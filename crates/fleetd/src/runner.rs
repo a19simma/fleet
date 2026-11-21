@@ -178,7 +178,7 @@ pub const DEFAULT_PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default longest time to wait for the checks of the pull request, counted from the start of
 /// the check watch, which begins once the pull request url is known.
-pub const DEFAULT_CI_DEADLINE: Duration = Duration::from_secs(900);
+pub const DEFAULT_CI_DEADLINE: Duration = Duration::from_mins(15);
 
 /// Default wait before the second check poll. The wait doubles up to
 /// [`DEFAULT_CI_POLL_CAP`].
@@ -210,7 +210,7 @@ pub const DEFAULT_MAX_TURNS: u32 = 100;
 pub const DEFAULT_MAX_BUDGET_USD: f64 = 5.0;
 
 /// Default hard limit on one agent run.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Default time between report attempts while chunks are pending.
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);

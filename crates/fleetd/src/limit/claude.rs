@@ -45,10 +45,10 @@ pub const LIMIT_TEXT_PREFIX: &str = "You've hit your ";
 pub const MAX_LIMIT_QUALIFIER_BYTES: usize = 32;
 
 /// Furthest reset after the observation for the five-hour and [`Window::Unknown`] windows.
-pub const FIVE_HOUR_CAP: Duration = Duration::from_secs(5 * 60 * 60);
+pub const FIVE_HOUR_CAP: Duration = Duration::from_hours(5);
 
 /// Furthest reset after the observation for the seven-day windows.
-pub const SEVEN_DAY_CAP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const SEVEN_DAY_CAP: Duration = Duration::from_hours(7 * 24);
 
 /// Parses one stdout line of a Claude Code run into a limit signal observed at `now_ms`.
 ///

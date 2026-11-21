@@ -38,13 +38,13 @@ use crate::transport::endpoint;
 pub const LOGINS_DIR_ENV: &str = "FLEETD_LOGINS_DIR";
 
 /// Time between status sweeps.
-pub const LOGIN_REPORT_PERIOD: Duration = Duration::from_secs(30 * 60);
+pub const LOGIN_REPORT_PERIOD: Duration = Duration::from_mins(30);
 
 /// Time between status sweeps of a login that is not yet reported ready.
 pub const LOGIN_WATCH_PERIOD: Duration = Duration::from_secs(10);
 
 /// How long after first seeing a login directory the fast watch keeps checking it.
-pub const LOGIN_WATCH_WINDOW: Duration = Duration::from_secs(30 * 60);
+pub const LOGIN_WATCH_WINDOW: Duration = Duration::from_mins(30);
 
 /// Longest a `claude auth status` run may take.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);

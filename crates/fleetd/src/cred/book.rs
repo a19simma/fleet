@@ -196,7 +196,7 @@ pub struct CredentialBook {
 }
 
 /// The longest a replaced token waits for the children that hold it before it is revoked.
-pub const DRAIN_LIMIT: Duration = Duration::from_secs(15 * 60);
+pub const DRAIN_LIMIT: Duration = Duration::from_mins(15);
 
 /// A token resolved for one child, with the [`TokenLease`] that keeps it from being revoked.
 ///

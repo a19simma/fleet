@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::poller::ClaimGate;
 
 /// Longest an update waits for the box to go idle.
-pub const DRAIN_CAP: Duration = Duration::from_secs(30 * 60);
+pub const DRAIN_CAP: Duration = Duration::from_mins(30);
 
 /// How often the drain checks that no lease is held.
 pub const DRAIN_POLL: Duration = Duration::from_secs(1);

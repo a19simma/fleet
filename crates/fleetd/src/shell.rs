@@ -85,7 +85,7 @@ pub const STOP_RETRY: Duration = Duration::from_secs(1);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Slack added to the hard limit for the unit's own `RuntimeMaxSec`.
-pub const RUNTIME_SLACK: Duration = Duration::from_secs(5 * 60);
+pub const RUNTIME_SLACK: Duration = Duration::from_mins(5);
 
 /// Time a Job that never showed an active unit still counts as live.
 pub const NEVER_ACTIVE_GRACE: Duration = Duration::from_secs(60);

@@ -75,7 +75,7 @@ use crate::shell_timing::{ShellInput, ShellRecord, ShellRecorder};
 /// Default pause between status polls.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Default longest a watch runs before it closes every open task.
-pub const WATCH_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const WATCH_DEADLINE: Duration = Duration::from_hours(24);
 /// Longest one client call may take.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Consecutive failed polls after which the watch stops.
