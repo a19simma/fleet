@@ -140,8 +140,16 @@ async fn serve_with(recorder: Recorder) -> Result<(String, Recorder), Box<dyn st
 }
 
 async fn fleet(url: &str, extra: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+    fleet_repo(url, "o/r", extra).await
+}
+
+async fn fleet_repo(
+    url: &str,
+    repo: &str,
+    extra: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
-    let mut args = vec!["submit", "--repo", "o/r", "--base", "main"];
+    let mut args = vec!["submit", "--repo", repo, "--base", "main"];
     args.extend_from_slice(extra);
     args.push("fix it");
     let mut command = Command::new(env!("CARGO_BIN_EXE_fleet"));
@@ -251,5 +259,28 @@ async fn a_named_login_the_server_drops_fails_with_the_job_id_and_cancel_command
     assert!(stderr.contains("fleet cancel job-1"), "{stderr}");
     assert!(!stderr.contains("work"), "{stderr}");
     assert_eq!(String::from_utf8(out.stdout)?, "job-1\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_repo_is_sent_as_the_github_form() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let out = fleet_repo(&url, "Octo/Hello.git", &[]).await?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = sent(&recorder)?;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].repo, "https://github.com/Octo/Hello");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_short_repo_is_refused_before_any_submit() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let out = fleet_repo(&url, "o@x/r", &[]).await?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(sent(&recorder)?.len(), 0);
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(!stderr.contains("o@x"), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout)?, "");
     Ok(())
 }

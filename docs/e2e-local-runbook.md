@@ -15,7 +15,7 @@ Facts for running real end-to-end tests of fleet from the maintainer's Mac. Ever
 
 - `a19simma/ana` and `a19simma/radiant` are the repos the maintainer added to their user for testing. This comes from the maintainer, and the CLI cannot confirm it.
 - `a19simma/ana` has job history. `a19simma/radiant` had none on 2026-11-07 and one on 2026-11-08 (see Run record), so it is the safer first target.
-- `fleet submit --repo` takes a string, and the server accepts or refuses it at submit time. The server requires an `https://` URL, for example `https://github.com/a19simma/radiant`. On 2026-11-08 the form `a19simma/radiant` was refused with `InvalidArgument: invalid job request`, and the URL form was accepted. The source has a `fleet repo` command (`add`, `list`, `remove`); whether the installed `fleet` binary has it is unchecked. A job history entry `a19simma/ana.git` exists and looks like the same repo under a second spelling. The submit form that produced it is unknown.
+- `fleet submit --repo` takes a string, and the server accepts or refuses it at submit time. The server requires an `https://` URL, for example `https://github.com/a19simma/radiant`. On 2026-11-08 the form `a19simma/radiant` was refused with `InvalidArgument: invalid job request`, and the URL form was accepted. The CLI now expands `owner/name` to `https://github.com/owner/name` before it sends, so that form is accepted for GitHub repositories. The source has a `fleet repo` command (`add`, `list`, `remove`); whether the installed `fleet` binary has it is unchecked. A job history entry `a19simma/ana.git` exists and looks like the same repo under a second spelling. The submit form that produced it is unknown.
 
 ## Commands
 

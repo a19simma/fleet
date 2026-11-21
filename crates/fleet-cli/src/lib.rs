@@ -122,7 +122,7 @@ pub enum Command {
     Exec(exec::ExecArgs),
     /// Submit a job and print its id.
     Submit {
-        /// Repository the job works in.
+        /// Repository the job works in: an https URL, or `owner/name` for GitHub.
         #[arg(long)]
         repo: String,
         /// Ref the job branches from.
@@ -2049,6 +2049,7 @@ async fn dispatch(
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
+            let repo = repo::expand_short(&repo)?;
             let choice =
                 box_cmd::LoginChoice::from_flags(login.as_deref(), no_login, agent.as_deref())?;
             let prompt = read_prompt(prompt, stdin)?;
