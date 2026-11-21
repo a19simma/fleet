@@ -114,7 +114,7 @@ async fn only_the_owners_managed_box_claims_a_login_job(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(job.claude_login, "work");
-    let static_box = BoxName::new("box-1").unwrap();
+    let static_box = BoxName::new("static-1").unwrap();
     let bobs = managed_box(&pool, bob).await;
     let alices = managed_box(&pool, alice).await;
     assert!(

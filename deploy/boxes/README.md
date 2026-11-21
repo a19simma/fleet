@@ -17,7 +17,7 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 
 ## Egress floor policy (draft)
 
-`ciliumnetworkpolicy.yaml` is a draft. It is not applied and no cluster has evaluated it. Replace the placeholders first: `192.0.2.10/32` (sandbox node), `192.0.2.20/32` (Kubernetes API address) and the `*.placeholder.invalid` hosts (fleet-server, registry, Anthropic login, Anthropic API).
+`ciliumnetworkpolicy.yaml` is a draft. It is not applied and no cluster has evaluated it. Replace the placeholders first: `192.0.2.10/32` (sandbox node), `192.0.2.20/32` (Kubernetes API address), `CGNAT_RFC6598_CIDR` (the RFC 6598 carrier-grade NAT range, where tailnet addresses live; the literal is kept out of tracked files because the CI private-pattern scan matches it) and the `*.placeholder.invalid` hosts (fleet-server, registry, Anthropic login, Anthropic API).
 
 Shape: `ingressDeny` from all; `egressDeny` for RFC1918, link-local, CGNAT, the node and API addresses, the `host`, `remote-node` and `kube-apiserver` entities and TCP 7071 to anywhere; `egress` allow for kube-dns with a DNS rule, the named hosts by `toFQDNs`, and `0.0.0.0/0` minus the same ranges (ADR-0092 allows other internet destinations). The `except` list repeats the deny list on purpose.
 
