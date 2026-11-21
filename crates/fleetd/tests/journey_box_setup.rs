@@ -515,7 +515,7 @@ async fn rig(pool: PgPool) -> TestResult<Rig> {
     std::fs::write(
         root.join("passwd"),
         format!(
-            "user:x:{uid}:{gid}::{}:/bin/sh\n",
+            "user:x:{uid}:{gid}::{}:/bin/sh\njobacct:x:{uid}:{gid}::/nonexistent:/bin/false\n",
             root.join("home").display()
         ),
     )?;
@@ -646,7 +646,12 @@ async fn rig(pool: PgPool) -> TestResult<Rig> {
             home: root.join("home"),
             bin: root.join("bin"),
         }),
-        Arc::new(BoxSites::new(root.join("jobs")).with_passwd(root.join("passwd"))),
+        Arc::new(
+            BoxSites::new(root.join("jobs"))
+                .with_passwd(root.join("passwd"))
+                .with_job_account("jobacct")
+                .with_fleetd_uid(1),
+        ),
     )
     .with_job_liveness(
         Arc::new(GateLiveness(root.join("gate"))),

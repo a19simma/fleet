@@ -97,6 +97,7 @@ struct FileConfig {
     hook_socket_uid: Option<u32>,
     hook_socket_group: Option<String>,
     job_group: Option<String>,
+    job_user: Option<String>,
     tool_cache_uid: Option<u32>,
     job_uid: Option<u32>,
     agent_launcher: Option<String>,
@@ -237,6 +238,10 @@ pub struct Config {
     /// Group the per-job directories are shared with, a numeric gid or a name from
     /// `/etc/group`. Unset keeps today's modes and sets no group. Env `FLEETD_JOB_GROUP`.
     pub job_group: Option<String>,
+    /// Account Job-target Box shells run as, a name from `/etc/passwd`. Unset refuses every
+    /// Job-target shell. The account's uid must be neither 0 nor fleetd's. Env
+    /// `FLEETD_JOB_USER`.
+    pub job_user: Option<String>,
     /// How agents start, `direct` or `systemd`, `direct` by default. Env
     /// `FLEETD_AGENT_LAUNCHER`.
     pub agent_launcher: AgentLauncher,
@@ -462,6 +467,7 @@ impl Config {
             hook_socket_uid,
             hook_socket_group,
             job_group: resolve_job_group(&env, file.job_group)?,
+            job_user: resolve_job_user(&env, file.job_user)?,
             tool_cache_uid: resolve_uid(&env, file.tool_cache_uid, TOOL_CACHE_UID_KEY)?,
             job_uid: resolve_uid(&env, file.job_uid, JOB_UID_KEY)?,
             agent_launcher,
@@ -697,6 +703,19 @@ fn resolve_job_group(
             value: group,
         }),
         group => Ok(group),
+    }
+}
+
+fn resolve_job_user(
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<String>,
+) -> Result<Option<String>, Error> {
+    match env("FLEETD_JOB_USER").or(file) {
+        Some(user) if !group_name_ok(&user) => Err(Error::InvalidValue {
+            name: "job_user",
+            value: user,
+        }),
+        user => Ok(user),
     }
 }
 
@@ -1131,6 +1150,24 @@ mod tests {
         assert_eq!(cfg.job_group.as_deref(), Some("fleet-work"));
         let cfg = Config::resolve(Some(file), &env_of(&[("FLEETD_JOB_GROUP", "996")])).unwrap();
         assert_eq!(cfg.job_group.as_deref(), Some("996"));
+    }
+
+    #[test]
+    fn job_user_defaults_to_unset_reads_file_then_env_and_refuses_junk() {
+        let cfg = Config::resolve(None, &env_of(&[])).unwrap();
+        assert_eq!(cfg.job_user, None);
+        let file = "job_user = \"fleet-job\"\n";
+        let cfg = Config::resolve(Some(file), &env_of(&[])).unwrap();
+        assert_eq!(cfg.job_user.as_deref(), Some("fleet-job"));
+        let cfg = Config::resolve(Some(file), &env_of(&[("FLEETD_JOB_USER", "other")])).unwrap();
+        assert_eq!(cfg.job_user.as_deref(), Some("other"));
+        for bad in ["", "a b", "a:b", "x/y", "a\nb"] {
+            let file = format!("job_user = {bad:?}");
+            match Config::resolve(Some(&file), &env_of(&[])) {
+                Err(Error::InvalidValue { name, .. }) => assert_eq!(name, "job_user", "{bad:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

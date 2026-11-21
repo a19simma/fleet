@@ -2,8 +2,9 @@
 //!
 //! fleetd opens `ServeShell` outbound, offers one session, and on `Start` runs a PTY shell in a
 //! transient unit `fleet-shell@<session>.service` through `systemd-run`. A box target runs as
-//! the `user` uid in its home. A Job target runs as the uid that owns the Job directory, in the
-//! Job's slice and workdir. The service owns the unit through a guard: a dropped stream, the
+//! the `user` uid in its home. A Job target runs as the configured job account (ADR-0031), in
+//! the Job's slice and workdir; the owner of the Job directory is never used, because fleetd
+//! owns that directory. The service owns the unit through a guard: a dropped stream, the
 //! idle and hard limits, a close frame and the owner's shutdown all end the session and kill the
 //! unit. The service never logs a byte of PTY traffic.
 //!
@@ -16,19 +17,22 @@
 //! for tests and hosts without systemd. [`ShellService::serve_session`] works on channels, so a
 //! test drives a session without a socket.
 //!
+//! Every send of a session races the idle limit, the hard limit, the owner's shutdown and the
+//! Job-end watcher, so a peer that stops reading cannot hold a session past its limits.
+//!
 //! PTY output is read into a buffer of [`SHELL_FRAME_MAX`] bytes, so no read is larger than one
 //! frame. An inbound data frame over [`SHELL_FRAME_MAX`] ends the session as refused.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use fleet_core::{SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
@@ -37,6 +41,7 @@ use fleet_proto::v1::shell_box_frame::Frame as BoxFrame;
 use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{ShellBoxFrame, ShellBoxReady, ShellEndReason, ShellEnded, ShellRelayFrame};
+use rustix::process::geteuid;
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -49,6 +54,7 @@ use tonic::{Request, Status};
 use crate::system::{fresh_id, now_ms};
 use crate::systemd::{Ctl, is_live, unit_name};
 use crate::token::Token;
+use crate::workspace::validate_job_id;
 
 /// Account the box target runs as.
 pub const BOX_SHELL_USER: &str = "user";
@@ -60,8 +66,29 @@ pub const DEFAULT_SHELL: &str = "/bin/bash";
 pub const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 
 /// How long a finished session waits for the server to close its stream, so the end frame
-/// queued last is flushed before the call is dropped.
-const END_DRAIN: Duration = Duration::from_secs(5);
+/// queued last is flushed before the call is dropped. Skipped when the owner is shutting down.
+pub const END_DRAIN: Duration = Duration::from_secs(2);
+
+/// How long the daemon waits for the shell service to stop at shutdown. [`END_DRAIN`] stays
+/// below it.
+pub const SHELL_STOP_GRACE: Duration = Duration::from_secs(3);
+
+const _: () = assert!(END_DRAIN.as_millis() < SHELL_STOP_GRACE.as_millis());
+
+/// Attempts to kill and stop a unit that systemd has not loaded yet.
+pub const STOP_ATTEMPTS: u32 = 6;
+
+/// Delay between those attempts.
+pub const STOP_RETRY: Duration = Duration::from_secs(1);
+
+/// Longest the service waits for one unit stop before it gives up and logs.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Slack added to the hard limit for the unit's own `RuntimeMaxSec`.
+pub const RUNTIME_SLACK: Duration = Duration::from_secs(5 * 60);
+
+/// Time a Job that never showed an active unit still counts as live.
+pub const NEVER_ACTIVE_GRACE: Duration = Duration::from_secs(60);
 
 /// Longest reconnect delay.
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
@@ -83,12 +110,17 @@ const TERM: &str = "xterm-256color";
 pub const JOB_POLL: Duration = Duration::from_secs(2);
 
 const SHOW_CAP: usize = 4096;
+const LIST_CAP: u64 = 64 * 1024;
+const MAX_STALE_UNITS: usize = 256;
+const MAX_TRACKED_JOBS: usize = 1024;
 
 /// Where one shell runs and as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSite {
-    /// The uid the shell runs as. Never 0.
+    /// The uid the shell runs as. Never 0 and never fleetd's.
     pub uid: u32,
+    /// The gid the shell runs as.
+    pub gid: u32,
     /// The directory the shell starts in.
     pub workdir: PathBuf,
     /// The systemd slice the unit joins, when it has one.
@@ -119,6 +151,8 @@ impl ShellSpec {
 /// A running shell unit. Dropping it kills the unit.
 pub trait ShellUnit: Send {
     /// Kills the unit and everything in it. Safe to call twice.
+    ///
+    /// May block for [`STOP_ATTEMPTS`] retries; the service calls it on a blocking thread.
     fn stop(&mut self);
     /// The exit code once the shell has exited, `None` while it runs or after a signal.
     fn exit_code(&mut self) -> Option<i32>;
@@ -146,6 +180,10 @@ pub trait ShellLauncher: Send + Sync {
     ///
     /// Fails when the PTY or the unit cannot be made.
     fn launch(&self, spec: &ShellSpec) -> io::Result<ShellProcess>;
+
+    /// Stops units a previous daemon left running. Called once at startup, on a blocking
+    /// thread. The default does nothing.
+    fn sweep_stale(&self) {}
 }
 
 /// Turns a requested target into a [`ShellSite`], or refuses it with `None`.
@@ -160,12 +198,24 @@ pub trait JobLiveness: Send + Sync {
     fn is_live(&self, job_id: &str) -> bool;
 }
 
+/// What the liveness check has seen of one Job.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    first: std::time::Instant,
+    active: bool,
+}
+
 /// The production [`JobLiveness`]: the Job's `fleet-agent@<id>.service` unit through `systemctl`.
 ///
-/// A failed call counts as live, so a `systemctl` fault never kills a session.
+/// A failed call counts as live, so a `systemctl` fault never kills a session. A Job whose
+/// unit was never seen active counts as live until `grace` has passed, so a unit that is not
+/// loaded yet does not end the shell. Once the unit was seen active, an inactive or absent
+/// unit is dead.
 #[derive(Debug, Clone)]
 pub struct SystemdJobLiveness {
     ctl: Ctl,
+    grace: Duration,
+    seen: Arc<Mutex<HashMap<String, Seen>>>,
 }
 
 impl SystemdJobLiveness {
@@ -174,27 +224,60 @@ impl SystemdJobLiveness {
     pub fn new(systemctl: impl Into<PathBuf>) -> Self {
         Self {
             ctl: Ctl::new(systemctl),
+            grace: NEVER_ACTIVE_GRACE,
+            seen: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-}
 
-impl JobLiveness for SystemdJobLiveness {
-    fn is_live(&self, job_id: &str) -> bool {
+    /// Replaces the time a never-active Job counts as live, [`NEVER_ACTIVE_GRACE`] by default.
+    #[must_use]
+    pub fn with_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    fn show_live(&self, job_id: &str) -> Option<bool> {
         if !self.ctl.is_absolute() {
-            return true;
+            return None;
         }
         let unit = unit_name(job_id);
         let output = self
             .ctl
             .command(&["show", &unit, "-p", "ActiveState"])
             .stdout(Stdio::piped())
-            .output();
-        match output {
-            Ok(out) if out.status.success() && out.stdout.len() <= SHOW_CAP => {
-                String::from_utf8(out.stdout).map_or(true, |show| is_live(&show))
-            }
-            _ => true,
+            .output()
+            .ok()?;
+        if !output.status.success() || output.stdout.len() > SHOW_CAP {
+            return None;
         }
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|show| is_live(&show))
+    }
+}
+
+impl JobLiveness for SystemdJobLiveness {
+    fn is_live(&self, job_id: &str) -> bool {
+        let Some(live) = self.show_live(job_id) else {
+            return true;
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= MAX_TRACKED_JOBS {
+            seen.clear();
+        }
+        let entry = seen.entry(job_id.to_owned()).or_insert_with(|| Seen {
+            first: std::time::Instant::now(),
+            active: false,
+        });
+        if live {
+            entry.active = true;
+            return true;
+        }
+        let dead = entry.active || entry.first.elapsed() >= self.grace;
+        if dead {
+            seen.remove(job_id);
+        }
+        !dead
     }
 }
 
@@ -235,21 +318,45 @@ fn stdio_from(slave: &File) -> io::Result<[Stdio; 3]> {
     ])
 }
 
+/// How often and how long `stop` retries a unit that is not loaded yet.
+#[derive(Debug, Clone, Copy)]
+struct StopRetry {
+    attempts: u32,
+    delay: Duration,
+}
+
+fn stop_systemd_unit(ctl: &Ctl, unit: &str, retry: StopRetry) {
+    let mut stopped = false;
+    for attempt in 0..retry.attempts {
+        if attempt > 0 {
+            std::thread::sleep(retry.delay);
+        }
+        if ctl
+            .run(&["kill", "--kill-whom=all", "--signal=SIGKILL", unit])
+            .is_ok()
+        {
+            stopped = ctl.run(&["stop", unit]).is_ok();
+            break;
+        }
+    }
+    if !stopped {
+        tracing::warn!("shell unit stop failed");
+    }
+}
+
 struct ChildUnit {
     child: Child,
     unit: Option<(Ctl, String)>,
+    retry: StopRetry,
 }
 
 impl ShellUnit for ChildUnit {
     fn stop(&mut self) {
-        if let Some((ctl, unit)) = self.unit.take() {
-            std::thread::spawn(move || {
-                let _ = ctl.run(&["kill", "--kill-whom=all", "--signal=SIGKILL", &unit]);
-                let _ = ctl.run(&["stop", &unit]);
-            });
-        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some((ctl, unit)) = self.unit.take() {
+            stop_systemd_unit(&ctl, &unit, self.retry);
+        }
     }
 
     fn exit_code(&mut self) -> Option<i32> {
@@ -259,7 +366,12 @@ impl ShellUnit for ChildUnit {
 
 impl Drop for ChildUnit {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some((ctl, unit)) = self.unit.take() {
+            let retry = self.retry;
+            std::thread::spawn(move || stop_systemd_unit(&ctl, &unit, retry));
+        }
     }
 }
 
@@ -296,14 +408,22 @@ impl ShellLauncher for LocalLauncher {
         drop(pty.slave);
         Ok(ShellProcess {
             pty: pty.master,
-            unit: Box::new(ChildUnit { child, unit: None }),
+            unit: Box::new(ChildUnit {
+                child,
+                unit: None,
+                retry: StopRetry {
+                    attempts: 1,
+                    delay: Duration::ZERO,
+                },
+            }),
         })
     }
 }
 
 /// Runs each shell as a transient `fleet-shell@<session>.service` through `systemd-run --pty`.
 ///
-/// The unit sets `User=` from the site uid, `WorkingDirectory=`, `KillMode=control-group` and,
+/// The unit sets `User=` and `Group=` from the site, `WorkingDirectory=`,
+/// `KillMode=control-group`, a `RuntimeMaxSec=` of the hard limit plus [`RUNTIME_SLACK`] and,
 /// for a Job target, the Job slice. `systemd-run` and `systemctl` run with an empty environment
 /// and absolute paths.
 #[derive(Debug, Clone)]
@@ -311,6 +431,8 @@ pub struct SystemdShellLauncher {
     systemd_run: PathBuf,
     systemctl: PathBuf,
     shell: PathBuf,
+    runtime_max: Duration,
+    retry: StopRetry,
 }
 
 impl SystemdShellLauncher {
@@ -321,7 +443,51 @@ impl SystemdShellLauncher {
             systemd_run: systemd_run.into(),
             systemctl: systemctl.into(),
             shell: PathBuf::from(DEFAULT_SHELL),
+            runtime_max: SHELL_HARD_LIMIT + RUNTIME_SLACK,
+            retry: StopRetry {
+                attempts: STOP_ATTEMPTS,
+                delay: STOP_RETRY,
+            },
         }
+    }
+
+    /// Replaces how often and how far apart a stop retries a unit that is not loaded yet,
+    /// [`STOP_ATTEMPTS`] and [`STOP_RETRY`] by default.
+    #[must_use]
+    pub const fn with_stop_retry(mut self, attempts: u32, delay: Duration) -> Self {
+        self.retry = StopRetry { attempts, delay };
+        self
+    }
+
+    fn stale_units(ctl: &Ctl) -> Vec<String> {
+        let mut command = ctl.command(&[
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--type=service",
+            "fleet-shell@*.service",
+        ]);
+        command.stdout(Stdio::piped());
+        let Ok(mut child) = command.spawn() else {
+            return Vec::new();
+        };
+        let mut raw = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(LIST_CAP + 1).read_to_end(&mut raw);
+        }
+        let _ = child.wait();
+        if raw.len() as u64 > LIST_CAP {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|unit| shell_unit_name(unit))
+            .take(MAX_STALE_UNITS)
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The `systemd-run` argument list for `spec`.
@@ -333,9 +499,11 @@ impl SystemdShellLauncher {
             "--collect".to_owned(),
             format!("--unit={}", spec.unit()),
             format!("--uid={}", spec.site.uid),
+            format!("--gid={}", spec.site.gid),
             format!("--working-directory={}", spec.site.workdir.display()),
             format!("--setenv=TERM={TERM}"),
             "--property=KillMode=control-group".to_owned(),
+            format!("--property=RuntimeMaxSec={}", self.runtime_max.as_secs()),
         ];
         if let Some(slice) = &spec.site.slice {
             argv.push(format!("--slice={slice}"));
@@ -368,37 +536,83 @@ impl ShellLauncher for SystemdShellLauncher {
             unit: Box::new(ChildUnit {
                 child,
                 unit: Some((ctl, spec.unit())),
+                retry: self.retry,
             }),
         })
     }
+
+    fn sweep_stale(&self) {
+        let ctl = Ctl::new(&self.systemctl);
+        if !ctl.is_absolute() {
+            return;
+        }
+        let units = Self::stale_units(&ctl);
+        let retry = StopRetry {
+            attempts: 1,
+            delay: Duration::ZERO,
+        };
+        for unit in &units {
+            stop_systemd_unit(&ctl, unit, retry);
+        }
+        if !units.is_empty() {
+            tracing::info!(count = units.len(), "stale shell units stopped");
+        }
+    }
 }
 
-fn passwd_uid_home(text: &str, name: &str) -> Option<(u32, PathBuf)> {
-    text.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        if fields.next()? != name {
-            return None;
-        }
-        let uid = fields.nth(1)?.parse().ok()?;
-        let home = fields.nth(2)?;
-        Some((uid, PathBuf::from(home)))
+fn shell_unit_name(unit: &str) -> bool {
+    unit.strip_prefix("fleet-shell@")
+        .and_then(|rest| rest.strip_suffix(".service"))
+        .is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= MAX_ID_LEN
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        })
+}
+
+/// One account line of the passwd file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Account {
+    uid: u32,
+    gid: u32,
+    home: PathBuf,
+}
+
+fn passwd_account(raw: &[u8], name: &str) -> Option<Account> {
+    let line = raw.split(|b| *b == b'\n').find(|line| {
+        line.split(|b| *b == b':')
+            .next()
+            .is_some_and(|field| field == name.as_bytes())
+    })?;
+    let line = std::str::from_utf8(line).ok()?;
+    let mut fields = line.split(':');
+    let uid = fields.nth(2)?.parse().ok()?;
+    let gid = fields.next()?.parse().ok()?;
+    let home = fields.nth(1)?;
+    Some(Account {
+        uid,
+        gid,
+        home: PathBuf::from(home),
     })
 }
 
 fn safe_job_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_LEN
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    validate_job_id(id).is_ok()
 }
 
-/// The production [`ShellSites`]: the box home as `user`, a Job directory as its owner.
+/// The production [`ShellSites`]: the box home as `user`, a Job directory as the job account.
+///
+/// A Job target needs a job account ([`BoxSites::with_job_account`]); without one every Job
+/// target is refused. The account's uid must be neither 0 nor fleetd's: the Job directory is
+/// owned by fleetd (ADR-0031), so its owner never picks the uid.
 #[derive(Debug, Clone)]
 pub struct BoxSites {
     passwd: PathBuf,
     jobs_dir: PathBuf,
+    job_account: Option<String>,
+    fleetd_uid: u32,
 }
 
 impl BoxSites {
@@ -408,6 +622,8 @@ impl BoxSites {
         Self {
             passwd: PathBuf::from(PASSWD_PATH),
             jobs_dir: jobs_dir.into(),
+            job_account: None,
+            fleetd_uid: geteuid().as_raw(),
         }
     }
 
@@ -418,17 +634,39 @@ impl BoxSites {
         self
     }
 
-    fn box_site(&self) -> Option<ShellSite> {
-        let mut text = String::new();
+    /// Names the account Job-target shells run as.
+    #[must_use]
+    pub fn with_job_account(mut self, account: impl Into<String>) -> Self {
+        self.job_account = Some(account.into());
+        self
+    }
+
+    /// Replaces the uid no shell may run as, fleetd's effective uid by default.
+    #[must_use]
+    pub const fn with_fleetd_uid(mut self, uid: u32) -> Self {
+        self.fleetd_uid = uid;
+        self
+    }
+
+    fn account(&self, name: &str) -> Option<Account> {
+        let mut raw = Vec::new();
         File::open(&self.passwd)
             .ok()?
-            .take(PASSWD_CAP)
-            .read_to_string(&mut text)
+            .take(PASSWD_CAP + 1)
+            .read_to_end(&mut raw)
             .ok()?;
-        let (uid, home) = passwd_uid_home(&text, BOX_SHELL_USER)?;
-        (uid != 0 && home.is_absolute()).then_some(ShellSite {
-            uid,
-            workdir: home,
+        if raw.len() as u64 > PASSWD_CAP {
+            return None;
+        }
+        passwd_account(&raw, name).filter(|a| a.uid != 0 && a.uid != self.fleetd_uid)
+    }
+
+    fn box_site(&self) -> Option<ShellSite> {
+        let account = self.account(BOX_SHELL_USER)?;
+        account.home.is_absolute().then_some(ShellSite {
+            uid: account.uid,
+            gid: account.gid,
+            workdir: account.home,
             slice: None,
         })
     }
@@ -437,13 +675,17 @@ impl BoxSites {
         if !safe_job_id(job_id) {
             return None;
         }
+        let account = self.account(self.job_account.as_deref()?)?;
         let dir = self.jobs_dir.join(job_id);
-        let meta = fs::symlink_metadata(&dir).ok()?;
-        (meta.is_dir() && meta.uid() != 0).then(|| ShellSite {
-            uid: meta.uid(),
-            workdir: dir,
-            slice: Some(JOB_SLICE.to_owned()),
-        })
+        fs::symlink_metadata(&dir)
+            .ok()?
+            .is_dir()
+            .then(|| ShellSite {
+                uid: account.uid,
+                gid: account.gid,
+                workdir: dir,
+                slice: Some(JOB_SLICE.to_owned()),
+            })
     }
 }
 
@@ -517,6 +759,18 @@ fn spawn_reader(mut file: File, tx: mpsc::Sender<Vec<u8>>) -> JoinHandle<()> {
     })
 }
 
+async fn report_finish(out: &mpsc::Sender<ShellBoxFrame>, finish: Finish, code: Option<i32>) {
+    match finish {
+        Finish::Report(reason) => {
+            let _ = out.send(ended(reason, code)).await;
+        }
+        Finish::JobEnded => {
+            let _ = out.send(ended(ShellEndReason::Exited, None)).await;
+        }
+        Finish::Lost => {}
+    }
+}
+
 fn spawn_writer(mut file: File, mut rx: mpsc::Receiver<Vec<u8>>) -> JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         while let Some(chunk) = rx.blocking_recv() {
@@ -566,6 +820,45 @@ enum Finish {
     Lost,
 }
 
+/// Everything that ends a session on its own: the owner's shutdown, the Job-end watcher, the
+/// hard limit and the idle limit.
+struct Gate<'a> {
+    shutdown: &'a mut watch::Receiver<bool>,
+    job_end: Option<oneshot::Receiver<()>>,
+    hard: Instant,
+    idle: Duration,
+    idle_at: Instant,
+}
+
+impl Gate<'_> {
+    fn touch(&mut self) {
+        self.idle_at = Instant::now() + self.idle;
+    }
+
+    async fn tripped(&mut self) -> Finish {
+        tokio::select! {
+            () = stop_signal(self.shutdown) => Finish::Report(ShellEndReason::BoxGone),
+            () = job_ended(&mut self.job_end) => Finish::JobEnded,
+            () = tokio::time::sleep_until(self.hard) => Finish::Report(ShellEndReason::HardLimit),
+            () = tokio::time::sleep_until(self.idle_at) => Finish::Report(ShellEndReason::Idle),
+        }
+    }
+
+    async fn race<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Finish> {
+        tokio::select! {
+            finish = self.tripped() => Err(finish),
+            value = work => Ok(value),
+        }
+    }
+}
+
+async fn stop_bounded(mut unit: Box<dyn ShellUnit>) {
+    let stopping = tokio::task::spawn_blocking(move || unit.stop());
+    if tokio::time::timeout(STOP_TIMEOUT, stopping).await.is_err() {
+        tracing::warn!("shell unit stop timed out");
+    }
+}
+
 /// The session loop and its seams.
 pub struct ShellService {
     launcher: Arc<dyn ShellLauncher>,
@@ -573,6 +866,9 @@ pub struct ShellService {
     limits: ShellLimits,
     liveness: Option<Arc<dyn JobLiveness>>,
     job_poll: Duration,
+    reconnect_first: Duration,
+    reconnect_max: Duration,
+    end_drain: Duration,
 }
 
 impl fmt::Debug for ShellService {
@@ -591,7 +887,33 @@ impl ShellService {
             limits: ShellLimits::default(),
             liveness: None,
             job_poll: JOB_POLL,
+            reconnect_first: RECONNECT_FIRST,
+            reconnect_max: RECONNECT_MAX,
+            end_drain: END_DRAIN,
         }
+    }
+
+    /// Replaces the first and the longest reconnect delay, [`RECONNECT_FIRST`] and
+    /// [`RECONNECT_MAX`] by default.
+    #[must_use]
+    pub const fn with_reconnect(mut self, first: Duration, max: Duration) -> Self {
+        self.reconnect_first = first;
+        self.reconnect_max = max;
+        self
+    }
+
+    /// Replaces how long a finished session waits for the server to close its stream,
+    /// [`END_DRAIN`] by default.
+    #[must_use]
+    pub const fn with_end_drain(mut self, drain: Duration) -> Self {
+        self.end_drain = drain;
+        self
+    }
+
+    /// Whether a Job-target session checks that its Job still runs.
+    #[must_use]
+    pub fn has_job_liveness(&self) -> bool {
+        self.liveness.is_some()
     }
 
     /// Ends a Job-target session when `liveness` reports the Job gone, checked every `poll`.
@@ -673,7 +995,7 @@ impl ShellService {
         let ShellProcess { pty, mut unit } = process;
         let master = File::from(pty);
         let (Ok(read_file), Ok(write_file)) = (master.try_clone(), master.try_clone()) else {
-            unit.stop();
+            stop_bounded(unit).await;
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;
             return;
         };
@@ -684,39 +1006,50 @@ impl ShellService {
         let watch = job_id
             .zip(self.liveness.clone())
             .map(|(id, liveness)| spawn_job_watch(liveness, id, self.job_poll));
-        let (watcher, mut job_end) = match watch {
+        let (watcher, job_end) = match watch {
             Some((task, rx)) => (Some(task), Some(rx)),
             None => (None, None),
         };
-        let hard = Instant::now() + self.limits.hard;
-        let mut idle_at = Instant::now() + self.limits.idle;
+        let mut gate = Gate {
+            shutdown: &mut shutdown,
+            job_end,
+            hard: Instant::now() + self.limits.hard,
+            idle: self.limits.idle,
+            idle_at: Instant::now() + self.limits.idle,
+        };
+        let mut pending: Option<Vec<u8>> = None;
         let finish = loop {
             tokio::select! {
-                () = stop_signal(&mut shutdown) => break Finish::Report(ShellEndReason::BoxGone),
-                () = job_ended(&mut job_end) => break Finish::JobEnded,
-                () = tokio::time::sleep_until(hard) => {
-                    break Finish::Report(ShellEndReason::HardLimit);
-                }
-                () = tokio::time::sleep_until(idle_at) => break Finish::Report(ShellEndReason::Idle),
-                chunk = output_rx.recv() => {
-                    let Some(data) = chunk else { break Finish::Report(ShellEndReason::Exited) };
-                    idle_at = Instant::now() + self.limits.idle;
-                    let frame = ShellBoxFrame { frame: Some(BoxFrame::Data(data)) };
-                    if out.send(frame).await.is_err() {
-                        break Finish::Lost;
+                finish = gate.tripped() => break finish,
+                permit = input_tx.reserve(), if pending.is_some() => {
+                    if let (Ok(permit), Some(data)) = (permit, pending.take()) {
+                        permit.send(data);
+                    } else {
+                        pending = None;
                     }
                 }
-                frame = relay.recv() => {
+                chunk = output_rx.recv() => {
+                    let Some(data) = chunk else { break Finish::Report(ShellEndReason::Exited) };
+                    gate.touch();
+                    let frame = ShellBoxFrame { frame: Some(BoxFrame::Data(data)) };
+                    match gate.race(out.send(frame)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => break Finish::Lost,
+                        Err(finish) => break finish,
+                    }
+                }
+                frame = relay.recv(), if pending.is_none() => {
                     let Some(Ok(frame)) = frame else { break Finish::Lost };
                     match frame.frame {
                         Some(RelayFrame::Data(data)) => {
-                            idle_at = Instant::now() + self.limits.idle;
-                            if data.len() > SHELL_FRAME_MAX || input_tx.try_send(data).is_err() {
+                            gate.touch();
+                            if data.len() > SHELL_FRAME_MAX {
                                 break Finish::Report(ShellEndReason::Refused);
                             }
+                            pending = Some(data);
                         }
                         Some(RelayFrame::Resize(size)) => {
-                            idle_at = Instant::now() + self.limits.idle;
+                            gate.touch();
                             if size.cols > 0 && size.rows > 0 {
                                 let cols = clamp_dimension(size.cols, DEFAULT_COLS);
                                 let rows = clamp_dimension(size.rows, DEFAULT_ROWS);
@@ -741,7 +1074,7 @@ impl ShellService {
                 tokio::time::sleep(EXIT_POLL).await;
             }
         }
-        unit.stop();
+        stop_bounded(unit).await;
         if let Some(task) = watcher {
             task.abort();
         }
@@ -749,43 +1082,42 @@ impl ShellService {
         reader.abort();
         writer.abort();
         drop(master);
-        match finish {
-            Finish::Report(reason) => {
-                let _ = out.send(ended(reason, code)).await;
-            }
-            Finish::JobEnded => {
-                let _ = out.send(ended(ShellEndReason::Exited, None)).await;
-            }
-            Finish::Lost => {}
-        }
+        report_finish(&out, finish, code).await;
     }
 
     /// Offers sessions to the server until `shutdown` resolves.
     ///
-    /// Each pass opens `ServeShell`, serves at most one session and opens again. A failed or
-    /// short-lived stream waits an exponentially longer delay, up to [`RECONNECT_MAX`]. The delay
-    /// resets only after a stream that stayed up that long.
+    /// Each pass opens `ServeShell`, serves at most one session and opens again. A pass that
+    /// started no shell waits an exponentially longer delay, up to [`RECONNECT_MAX`]. A pass
+    /// that started a shell resets the delay and opens the next stream at once. Before the
+    /// first pass, units a previous daemon left behind are stopped.
     pub async fn run(self, channel: Channel, token: Token, mut shutdown: watch::Receiver<bool>) {
-        let mut delay = RECONNECT_FIRST;
+        let launcher = Arc::clone(&self.launcher);
+        let sweep = tokio::task::spawn_blocking(move || launcher.sweep_stale());
+        let _ = tokio::time::timeout(STOP_TIMEOUT, sweep).await;
+        let mut delay = self.reconnect_first;
         while !*shutdown.borrow() {
-            let opened = Instant::now();
-            self.offer(&channel, &token, &shutdown).await;
-            if opened.elapsed() >= RECONNECT_MAX {
-                delay = RECONNECT_FIRST;
-            } else {
-                tokio::select! {
-                    () = stop_signal(&mut shutdown) => return,
-                    () = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(RECONNECT_MAX);
+            if self.offer(&channel, &token, &shutdown).await {
+                delay = self.reconnect_first;
+                continue;
             }
+            tokio::select! {
+                () = stop_signal(&mut shutdown) => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(self.reconnect_max);
         }
     }
 
-    async fn offer(&self, channel: &Channel, token: &Token, shutdown: &watch::Receiver<bool>) {
+    async fn offer(
+        &self,
+        channel: &Channel,
+        token: &Token,
+        shutdown: &watch::Receiver<bool>,
+    ) -> bool {
         let Ok(authorization) = token.header() else {
             tracing::warn!("shell stream failed: token is not usable");
-            return;
+            return false;
         };
         let (out_tx, out_rx) = mpsc::channel(FRAME_QUEUE);
         let mut request = Request::new(ReceiverStream::new(out_rx));
@@ -823,12 +1155,13 @@ impl ShellService {
         tokio::pin!(bridge);
         tokio::pin!(session);
         tokio::select! {
-            _ = &mut session => {
-                let _ = tokio::time::timeout(END_DRAIN, &mut bridge).await;
+            started = &mut session => {
+                if !*shutdown.borrow() {
+                    let _ = tokio::time::timeout(self.end_drain, &mut bridge).await;
+                }
+                started
             }
-            () = &mut bridge => {
-                session.await;
-            }
+            () = &mut bridge => session.await,
         }
     }
 }

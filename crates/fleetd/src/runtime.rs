@@ -29,7 +29,9 @@ use crate::jobs::{self, JobPoller};
 use crate::login::{self, LoginReporter};
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
-use crate::shell::{BoxSites, JOB_POLL, ShellService, SystemdJobLiveness, SystemdShellLauncher};
+use crate::shell::{
+    BoxSites, JOB_POLL, SHELL_STOP_GRACE, ShellService, SystemdJobLiveness, SystemdShellLauncher,
+};
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
@@ -40,7 +42,6 @@ use crate::update::{DEFAULT_BIN_ROOT, RestartSignal, UpdateWiring, start_product
 const DEFAULT_WATCHDOG_PERIOD: Duration = Duration::from_secs(20);
 const MIN_WATCHDOG_PERIOD: Duration = Duration::from_millis(1);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
-const SHELL_STOP_GRACE: Duration = Duration::from_secs(3);
 const SYSTEMD_RUN_BIN: &str = "/usr/bin/systemd-run";
 const JOBS_GRACE: Duration = Duration::from_secs(15);
 const MAX_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -383,16 +384,23 @@ pub async fn run_with_env(
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
-    let shell = production_shell(&config.jobs_dir);
+    let shell = production_shell(&config);
     run_with_shell(config, env, shell, shutdown).await
 }
 
-fn production_shell(jobs_dir: &Path) -> ShellService {
-    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemd::DEFAULT_SYSTEMCTL);
-    ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir))).with_job_liveness(
-        Arc::new(SystemdJobLiveness::new(systemd::DEFAULT_SYSTEMCTL)),
-        JOB_POLL,
-    )
+fn production_shell(config: &Config) -> ShellService {
+    let systemctl = config.systemctl_path.clone();
+    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemctl.clone());
+    let mut sites = BoxSites::new(&config.jobs_dir);
+    if let Some(account) = &config.job_user {
+        sites = sites.with_job_account(account.clone());
+    }
+    let service = ShellService::new(Arc::new(launcher), Arc::new(sites));
+    if config.agent_launcher == crate::AgentLauncher::Systemd {
+        service.with_job_liveness(Arc::new(SystemdJobLiveness::new(systemctl)), JOB_POLL)
+    } else {
+        service
+    }
 }
 
 /// Runs the daemon like [`run_with_env`] with `shell` serving the Box shell sessions of a
@@ -1223,6 +1231,18 @@ mod tests {
             dir
         });
         dir.path()
+    }
+
+    #[test]
+    fn only_the_systemd_launcher_gets_a_job_liveness_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut config = test_config(&dir, 0)?;
+        config.agent_launcher = crate::config::AgentLauncher::Direct;
+        assert!(!production_shell(&config).has_job_liveness());
+        config.agent_launcher = crate::config::AgentLauncher::Systemd;
+        assert!(production_shell(&config).has_job_liveness());
+        Ok(())
     }
 
     #[tokio::test]

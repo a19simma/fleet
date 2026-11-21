@@ -9,8 +9,9 @@
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -24,8 +25,8 @@ use fleet_proto::v1::{
     ShellTarget,
 };
 use fleetd::shell::{
-    BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellProcess, ShellService, ShellSite,
-    ShellSites, ShellSpec, SystemdShellLauncher,
+    BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellLimits, ShellProcess, ShellService,
+    ShellSite, ShellSites, ShellSpec, SystemdJobLiveness, SystemdShellLauncher,
 };
 use fleetd::token::Token;
 use rustix::io::Errno;
@@ -48,12 +49,12 @@ impl ShellSites for FixedSites {
     }
 }
 
-struct Recording {
-    inner: LocalLauncher,
+struct Recording<L> {
+    inner: L,
     specs: Arc<Mutex<Vec<ShellSpec>>>,
 }
 
-impl ShellLauncher for Recording {
+impl<L: ShellLauncher> ShellLauncher for Recording<L> {
     fn launch(&self, spec: &ShellSpec) -> io::Result<ShellProcess> {
         self.specs
             .lock()
@@ -75,6 +76,7 @@ struct Harness {
 fn site() -> ShellSite {
     ShellSite {
         uid: 4242,
+        gid: 4343,
         workdir: PathBuf::from("/home/user"),
         slice: None,
     }
@@ -99,16 +101,21 @@ fn data(bytes: &[u8]) -> ShellRelayFrame {
 }
 
 fn start_session(dir: &Path) -> Harness {
+    start_custom(dir, "exec cat", 64, ShellLimits::default())
+}
+
+fn start_custom(dir: &Path, tail: &str, out_cap: usize, limits: ShellLimits) -> Harness {
     let pid_file = dir.join("pid");
-    let script = format!("echo $$ > {}; exec cat", pid_file.display());
+    let script = format!("echo $$ > {}; {tail}", pid_file.display());
     let specs = Arc::new(Mutex::new(Vec::new()));
     let launcher = Recording {
         inner: LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), script]),
         specs: Arc::clone(&specs),
     };
-    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())));
+    let service =
+        ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site()))).with_limits(limits);
     let (relay, relay_rx) = mpsc::channel(8);
-    let (out_tx, out) = mpsc::channel(64);
+    let (out_tx, out) = mpsc::channel(out_cap);
     let (stop, stop_rx) = watch::channel(false);
     let session =
         tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
@@ -301,12 +308,79 @@ async fn a_shell_that_exits_at_once_still_delivers_its_end_to_a_slow_reader() ->
     Ok(())
 }
 
-struct Flag(Arc<AtomicBool>);
+#[derive(Clone)]
+struct Flag {
+    live: Arc<AtomicBool>,
+    polls: Arc<AtomicUsize>,
+}
+
+impl Flag {
+    fn new(live: bool) -> Self {
+        Self {
+            live: Arc::new(AtomicBool::new(live)),
+            polls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
+}
 
 impl JobLiveness for Flag {
     fn is_live(&self, _job_id: &str) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        self.live.load(Ordering::SeqCst)
     }
+}
+
+async fn polls_reach(flag: &Flag, count: usize) -> TestResult {
+    tokio::time::timeout(WIDE, async {
+        while flag.polls() < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+struct Opened {
+    relay: Relay,
+    out: mpsc::Receiver<ShellBoxFrame>,
+    session: tokio::task::JoinHandle<bool>,
+    pid_file: PathBuf,
+    _stop: watch::Sender<bool>,
+}
+
+async fn open_with(
+    dir: &Path,
+    name: &str,
+    flag: &Flag,
+    poll: Duration,
+    start: ShellRelayFrame,
+) -> Result<Opened, Box<dyn Error>> {
+    let pid_file = dir.join(name);
+    let script = format!("echo $$ > {}; exec cat", pid_file.display());
+    let service = ShellService::new(
+        Arc::new(LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), script])),
+        Arc::new(FixedSites(site())),
+    )
+    .with_job_liveness(Arc::new(flag.clone()), poll);
+    let (relay, relay_rx) = mpsc::channel(8);
+    let (out_tx, mut out) = mpsc::channel(64);
+    let (stop, stop_rx) = watch::channel(false);
+    let session =
+        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
+    relay.send(Ok(start)).await?;
+    relay.send(Ok(data(b"hello-shell\n"))).await?;
+    read_until(&mut out, "hello-shell").await?;
+    Ok(Opened {
+        relay,
+        out,
+        session,
+        pid_file,
+        _stop: stop,
+    })
 }
 
 fn job_start_frame() -> ShellRelayFrame {
@@ -326,32 +400,132 @@ fn job_start_frame() -> ShellRelayFrame {
 #[tokio::test]
 async fn a_job_shell_ends_as_exited_when_the_job_ends_and_a_box_shell_does_not() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let live = Arc::new(AtomicBool::new(true));
-    let pid_file = dir.path().join("pid");
-    let script = format!("echo $$ > {}; exec cat", pid_file.display());
-    let service = ShellService::new(
-        Arc::new(LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), script])),
-        Arc::new(FixedSites(site())),
-    )
-    .with_job_liveness(Arc::new(Flag(Arc::clone(&live))), Duration::from_millis(50));
-    let (relay, relay_rx) = mpsc::channel(8);
-    let (out_tx, mut out) = mpsc::channel(64);
-    let (_stop, stop_rx) = watch::channel(false);
-    let session =
-        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
-    relay.send(Ok(job_start_frame())).await?;
-    relay.send(Ok(data(b"hello-shell\n"))).await?;
-    read_until(&mut out, "hello-shell").await?;
-    let pid = pid_of(&pid_file).await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!session.is_finished());
-    live.store(false, Ordering::SeqCst);
-    let end = next_ended(&mut out).await?;
+    let flag = Flag::new(true);
+    let poll = Duration::from_millis(50);
+    let mut job = open_with(dir.path(), "job-pid", &flag, poll, job_start_frame()).await?;
+    let mut boxed = open_with(dir.path(), "box-pid", &flag, poll, start_frame()).await?;
+    let job_pid = pid_of(&job.pid_file).await?;
+    polls_reach(&flag, 3).await?;
+    assert!(!job.session.is_finished());
+    assert!(!boxed.session.is_finished());
+    flag.live.store(false, Ordering::SeqCst);
+    let end = next_ended(&mut job.out).await?;
     assert_eq!(end.reason, i32::from(ShellEndReason::Exited));
     assert_eq!(end.exit_code, None);
-    assert!(tokio::time::timeout(WIDE, session).await??);
+    assert!(tokio::time::timeout(WIDE, job.session).await??);
+    assert_gone(job_pid).await?;
+    assert_silent_end(&mut job.out).await?;
+    assert!(!boxed.session.is_finished());
+    boxed
+        .relay
+        .send(Ok(ShellRelayFrame {
+            frame: Some(RelayFrame::Close(ShellEnded::default())),
+        }))
+        .await?;
+    let end = next_ended(&mut boxed.out).await?;
+    assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_job_watcher_is_aborted_when_the_session_ends() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let flag = Flag::new(true);
+    let poll = Duration::from_millis(100);
+    let mut job = open_with(dir.path(), "job-pid", &flag, poll, job_start_frame()).await?;
+    polls_reach(&flag, 1).await?;
+    job.relay
+        .send(Ok(ShellRelayFrame {
+            frame: Some(RelayFrame::Close(ShellEnded::default())),
+        }))
+        .await?;
+    let end = next_ended(&mut job.out).await?;
+    assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
+    assert!(tokio::time::timeout(WIDE, job.session).await??);
+    tokio::time::sleep(poll * 2).await;
+    let settled = flag.polls();
+    tokio::time::sleep(poll * 15).await;
+    assert_eq!(flag.polls(), settled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_idle_and_hard_limits_end_a_quiet_session_and_kill_the_unit() -> TestResult {
+    let quiet = ShellLimits {
+        idle: Duration::from_millis(300),
+        hard: WIDE,
+    };
+    let capped = ShellLimits {
+        idle: WIDE,
+        hard: Duration::from_millis(300),
+    };
+    for (limits, reason) in [
+        (quiet, ShellEndReason::Idle),
+        (capped, ShellEndReason::HardLimit),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut harness = start_custom(dir.path(), "exec cat", 64, limits);
+        assert!(matches!(
+            next_frame(&mut harness.out).await?,
+            BoxFrame::Ready(_)
+        ));
+        harness.relay.send(Ok(start_frame())).await?;
+        let pid = pid_of(&harness.pid_file).await?;
+        let end = next_ended(&mut harness.out).await?;
+        assert_eq!(end.reason, i32::from(reason));
+        assert!(tokio::time::timeout(WIDE, harness.session).await??);
+        assert_gone(pid).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_never_read_out_channel_does_not_stall_the_hard_limit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let limits = ShellLimits {
+        idle: WIDE,
+        hard: Duration::from_millis(500),
+    };
+    let mut harness = start_custom(dir.path(), "exec cat", 1, limits);
+    harness.relay.send(Ok(start_frame())).await?;
+    harness.relay.send(Ok(data(b"hello-shell\n"))).await?;
+    let pid = pid_of(&harness.pid_file).await?;
     assert_gone(pid).await?;
-    assert_silent_end(&mut out).await
+    let end = next_ended(&mut harness.out).await?;
+    assert_eq!(end.reason, i32::from(ShellEndReason::HardLimit));
+    assert!(tokio::time::timeout(WIDE, harness.session).await??);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_input_burst_over_the_queue_waits_for_the_shell_instead_of_refusing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut harness = start_custom(dir.path(), "sleep 1; exec cat", 64, ShellLimits::default());
+    assert!(matches!(
+        next_frame(&mut harness.out).await?,
+        BoxFrame::Ready(_)
+    ));
+    harness.relay.send(Ok(start_frame())).await?;
+    let mut line = vec![b'x'; 1000];
+    line.push(b'\n');
+    let relay = harness.relay.clone();
+    let sender = tokio::spawn(async move {
+        for _ in 0..20 {
+            if relay.send(Ok(data(&line))).await.is_err() {
+                return false;
+            }
+        }
+        relay
+            .send(Ok(ShellRelayFrame {
+                frame: Some(RelayFrame::Close(ShellEnded::default())),
+            }))
+            .await
+            .is_ok()
+    });
+    let end = tokio::time::timeout(WIDE, next_ended(&mut harness.out)).await??;
+    assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
+    assert!(tokio::time::timeout(WIDE, sender).await??);
+    Ok(())
 }
 
 #[tokio::test]
@@ -392,6 +566,8 @@ async fn shell_never_runs_as_root_or_fleetd_and_hostile_targets_are_refused() ->
     assert_eq!((spec.cols, spec.rows), (100, 30));
     let argv = SystemdShellLauncher::new("/usr/bin/systemd-run", "/usr/bin/systemctl").argv(&spec);
     assert!(argv.contains(&"--uid=4242".to_owned()));
+    assert!(argv.contains(&"--gid=4343".to_owned()));
+    assert!(argv.contains(&"--property=RuntimeMaxSec=7500".to_owned()));
     assert!(argv.contains(&"--working-directory=/home/user".to_owned()));
     assert!(argv.contains(&format!("--unit={}", spec.unit())));
     assert!(spec.unit().starts_with("fleet-shell@"));
@@ -406,28 +582,446 @@ async fn shell_never_runs_as_root_or_fleetd_and_hostile_targets_are_refused() ->
     )?;
     let resolved = sites.resolve(&home).ok_or("user not resolved")?;
     assert_eq!(
-        (resolved.uid, resolved.workdir),
-        (1001, PathBuf::from("/home/user"))
+        (resolved.uid, resolved.gid, resolved.workdir),
+        (1001, 1001, PathBuf::from("/home/user"))
     );
     fs::write(&passwd, "user:x:0:0::/root:/bin/sh\n")?;
     assert_eq!(sites.resolve(&home), None);
     fs::write(&passwd, "other:x:1001:1001::/home/other:/bin/sh\n")?;
     assert_eq!(sites.resolve(&home), None);
-    for id in [
-        "",
-        "..",
-        "../x",
-        ".hidden",
-        "a/b",
-        "a\0b",
-        "a b",
-        &"x".repeat(65),
-    ] {
-        let job = Target::Job(ShellJobTarget {
-            job_id: id.to_owned(),
-        });
-        assert_eq!(sites.resolve(&job), None, "{id:?}");
+    Ok(())
+}
+
+const FLEETD_UID: u32 = 986;
+
+fn jobs_fixture(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let jobs = root.join("jobs");
+    for dir in ["job1", ".agent/job1", ".cache", ".codex", ".kimi", "4242"] {
+        fs::create_dir_all(jobs.join(dir))?;
     }
+    fs::set_permissions(jobs.join("job1"), fs::Permissions::from_mode(0o2770))?;
+    symlink(jobs.join("job1"), jobs.join("link"))?;
+    fs::write(jobs.join("plain"), "x")?;
+    Ok(jobs)
+}
+
+fn job(id: &str) -> Target {
+    Target::Job(ShellJobTarget {
+        job_id: id.to_owned(),
+    })
+}
+
+#[test]
+fn a_job_shell_runs_as_the_job_account_and_never_as_the_dir_owner_fleetd_or_root() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let jobs = jobs_fixture(dir.path())?;
+    let passwd = dir.path().join("passwd");
+    let euid = rustix::process::geteuid().as_raw();
+    let table = format!(
+        "root:x:0:0::/root:/bin/sh\nfleet-job:x:985:987:gecos:/nonexistent:/bin/false\nfleetd:x:{FLEETD_UID}:{FLEETD_UID}::/var/lib/fleetd:/bin/false\nowner:x:{euid}:{euid}::/home/owner:/bin/false\n"
+    );
+    fs::write(&passwd, &table)?;
+    assert_eq!(fs::symlink_metadata(jobs.join("job1"))?.uid(), euid);
+    let sites = || {
+        BoxSites::new(&jobs)
+            .with_passwd(&passwd)
+            .with_fleetd_uid(FLEETD_UID)
+    };
+    let site = sites()
+        .with_job_account("fleet-job")
+        .resolve(&job("job1"))
+        .ok_or("job account not resolved")?;
+    assert_eq!(
+        (site.uid, site.gid, site.workdir.clone()),
+        (985, 987, jobs.join("job1"))
+    );
+    assert!(site.slice.is_some());
+    assert_ne!(site.uid, euid);
+
+    let account = sites().with_job_account("fleet-job");
+    let hostile = [
+        "",
+        ".",
+        "..",
+        ".agent",
+        ".cache",
+        ".codex",
+        ".kimi",
+        "../job1",
+        "job1/",
+        "a/b",
+        "link",
+        "plain",
+        "missing",
+        "job1\0",
+        "job 1",
+        "job1\n",
+        "job\u{2028}1",
+        "jöb1",
+    ];
+    for id in hostile {
+        assert_eq!(account.resolve(&job(id)), None, "{id:?}");
+    }
+    assert_eq!(account.resolve(&job(&"x".repeat(65))), None);
+
+    assert_eq!(sites().resolve(&job("job1")), None, "no job account set");
+    for name in ["root", "fleetd", "missing", "fleet-jo", ""] {
+        let refused = sites().with_job_account(name);
+        assert_eq!(refused.resolve(&job("job1")), None, "{name:?}");
+    }
+    let default_uid = BoxSites::new(&jobs)
+        .with_passwd(&passwd)
+        .with_job_account("owner");
+    assert_eq!(default_uid.resolve(&job("job1")), None, "fleetd's euid");
+    Ok(())
+}
+
+#[test]
+fn the_passwd_read_takes_bytes_the_first_matching_line_and_a_capped_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let jobs = jobs_fixture(dir.path())?;
+    let passwd = dir.path().join("passwd");
+    let sites = BoxSites::new(&jobs)
+        .with_passwd(&passwd)
+        .with_fleetd_uid(FLEETD_UID)
+        .with_job_account("fleet-job");
+    let uid_of = |sites: &BoxSites| sites.resolve(&job("job1")).map(|site| site.uid);
+
+    let mut bytes = b"junk:\xff\xfe:1:1\n".to_vec();
+    bytes.extend_from_slice(b"fleet-job:x:985:987::/h:/bin/false\n");
+    fs::write(&passwd, &bytes)?;
+    assert_eq!(uid_of(&sites), Some(985), "invalid bytes on another line");
+
+    fs::write(
+        &passwd,
+        "fleet-job:x:985:987::/h:/bin/false\nfleet-job:x:0:0::/h:/bin/false\n",
+    )?;
+    assert_eq!(uid_of(&sites), Some(985), "first matching line wins");
+    fs::write(
+        &passwd,
+        "fleet-job:x:0:0::/h:/bin/false\nfleet-job:x:985:987::/h:/bin/false\n",
+    )?;
+    assert_eq!(
+        uid_of(&sites),
+        None,
+        "a later line never replaces the first"
+    );
+    fs::write(
+        &passwd,
+        "fleet-job:x:abc:987::/h:/bin/false\nfleet-job:x:985:987::/h:/bin/false\n",
+    )?;
+    assert_eq!(
+        uid_of(&sites),
+        None,
+        "a malformed first match does not fall through"
+    );
+
+    let mut over = b"fleet-job:x:985:987::/h:/bin/false\n".to_vec();
+    over.resize(1024 * 1024 + 1, b'#');
+    fs::write(&passwd, &over)?;
+    assert_eq!(uid_of(&sites), None, "a file over the cap is refused");
+    over.truncate(1024 * 1024);
+    fs::write(&passwd, &over)?;
+    assert_eq!(uid_of(&sites), Some(985), "a file at the cap is read");
+    Ok(())
+}
+
+fn write_script(path: &Path, body: &str) -> io::Result<()> {
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
+case "$1" in
+show)
+  f="$dir/state.$2"
+  if [ -f "$f" ]; then echo "ActiveState=$(cat "$f")"; else echo "ActiveState=inactive"; fi
+  ;;
+kill)
+  f="$dir/killfail"
+  if [ -f "$f" ]; then
+    n=$(cat "$f")
+    if [ "$n" -gt 0 ]; then
+      echo $((n - 1)) > "$f"
+      exit 5
+    fi
+  fi
+  ;;
+list-units)
+  cat "$dir/list"
+  ;;
+esac
+exit 0
+"#;
+
+struct FakeCtl {
+    dir: PathBuf,
+    systemd_run: PathBuf,
+    systemctl: PathBuf,
+}
+
+impl FakeCtl {
+    fn new(dir: &Path) -> Result<Self, Box<dyn Error>> {
+        let systemd_run = dir.join("systemd-run");
+        let systemctl = dir.join("systemctl");
+        write_script(&systemd_run, "#!/bin/sh\nexec cat\n")?;
+        write_script(&systemctl, FAKE_SYSTEMCTL)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            systemd_run,
+            systemctl,
+        })
+    }
+
+    fn launcher(&self) -> SystemdShellLauncher {
+        SystemdShellLauncher::new(&self.systemd_run, &self.systemctl)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn count_calls(calls: &[String], prefix: &str, unit: &str) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.starts_with(prefix) && call.ends_with(unit))
+        .count()
+}
+
+async fn run_and_close(launcher: SystemdShellLauncher) -> Result<ShellSpec, Box<dyn Error>> {
+    let specs = Arc::new(Mutex::new(Vec::new()));
+    let recording = Recording {
+        inner: launcher,
+        specs: Arc::clone(&specs),
+    };
+    let service = ShellService::new(Arc::new(recording), Arc::new(FixedSites(site())));
+    let (relay, relay_rx) = mpsc::channel(8);
+    let (out_tx, mut out) = mpsc::channel(64);
+    let (_stop, stop_rx) = watch::channel(false);
+    let session =
+        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
+    relay.send(Ok(start_frame())).await?;
+    relay.send(Ok(data(b"hello-shell\n"))).await?;
+    read_until(&mut out, "hello-shell").await?;
+    relay
+        .send(Ok(ShellRelayFrame {
+            frame: Some(RelayFrame::Close(ShellEnded::default())),
+        }))
+        .await?;
+    let end = next_ended(&mut out).await?;
+    assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
+    assert!(tokio::time::timeout(WIDE, session).await??);
+    let spec = specs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .first()
+        .cloned()
+        .ok_or("no launch recorded")?;
+    Ok(spec)
+}
+
+#[tokio::test]
+async fn a_unit_stop_retries_until_the_unit_is_loaded_and_gives_up_with_a_bound() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let ctl = FakeCtl::new(dir.path())?;
+    fs::write(dir.path().join("killfail"), "2")?;
+    let spec = run_and_close(ctl.launcher().with_stop_retry(5, Duration::from_millis(20))).await?;
+    let unit = spec.unit();
+    let calls = ctl.calls();
+    assert_eq!(count_calls(&calls, "kill ", &unit), 3, "{calls:?}");
+    assert_eq!(count_calls(&calls, "stop ", &unit), 1, "{calls:?}");
+
+    let dir = tempfile::tempdir()?;
+    let ctl = FakeCtl::new(dir.path())?;
+    fs::write(dir.path().join("killfail"), "1000")?;
+    let spec = run_and_close(ctl.launcher().with_stop_retry(3, Duration::from_millis(20))).await?;
+    let unit = spec.unit();
+    let calls = ctl.calls();
+    assert_eq!(count_calls(&calls, "kill ", &unit), 3, "{calls:?}");
+    assert_eq!(count_calls(&calls, "stop ", &unit), 0, "{calls:?}");
+    Ok(())
+}
+
+#[test]
+fn startup_sweeps_only_well_formed_stale_shell_units() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let ctl = FakeCtl::new(dir.path())?;
+    fs::write(
+        dir.path().join("list"),
+        "fleet-shell@abc123.service loaded active running Fleet shell\n\
+         fleet-shell@zz9.service loaded failed failed Fleet shell\n\
+         fleet-shell@.service loaded active running x\n\
+         fleet-shell@UP.service loaded active running x\n\
+         fleet-shell@a-b.service loaded active running x\n\
+         fleet-shell@../x.service loaded active running x\n\
+         fleet-shell@abc.service.evil loaded active running x\n\
+         fleet-agent@abc.service loaded active running x\n",
+    )?;
+    ctl.launcher().sweep_stale();
+    let calls = ctl.calls();
+    for unit in ["fleet-shell@abc123.service", "fleet-shell@zz9.service"] {
+        assert_eq!(count_calls(&calls, "stop ", unit), 1, "{unit} {calls:?}");
+        assert_eq!(count_calls(&calls, "kill ", unit), 1, "{unit} {calls:?}");
+    }
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("stop ")).count(),
+        2,
+        "{calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_job_never_seen_active_counts_as_live_until_seen_active_once_plus_a_grace() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let ctl = FakeCtl::new(dir.path())?;
+    let state = |id: &str, value: &str| {
+        fs::write(
+            dir.path().join(format!("state.fleet-agent@{id}.service")),
+            value,
+        )
+    };
+    let live = SystemdJobLiveness::new(&ctl.systemctl);
+    assert!(live.is_live("jobone"), "inactive from the start");
+    assert!(live.is_live("jobone"), "still inside the grace");
+    state("jobone", "active")?;
+    assert!(live.is_live("jobone"));
+    state("jobone", "inactive")?;
+    assert!(!live.is_live("jobone"), "inactive after it was active");
+
+    let expired = SystemdJobLiveness::new(&ctl.systemctl).with_grace(Duration::ZERO);
+    assert!(
+        !expired.is_live("jobtwo"),
+        "never active and the grace is over"
+    );
+    let missing = SystemdJobLiveness::new(dir.path().join("no-such-systemctl"));
+    assert!(missing.is_live("jobone"), "a failed call counts as live");
+    Ok(())
+}
+
+struct Scripted {
+    calls: mpsc::UnboundedSender<()>,
+    hold: bool,
+}
+
+#[tonic::async_trait]
+impl FleetBoxShell for Scripted {
+    type OpenShellStream = BoxStream<ShellServerFrame>;
+    type ServeShellStream = BoxStream<ShellRelayFrame>;
+
+    async fn open_shell(
+        &self,
+        _request: Request<Streaming<ShellClientFrame>>,
+    ) -> Result<Response<Self::OpenShellStream>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn list_shell_targets(
+        &self,
+        _request: Request<ListShellTargetsRequest>,
+    ) -> Result<Response<ListShellTargetsReply>, Status> {
+        Err(Status::unimplemented("not served"))
+    }
+
+    async fn serve_shell(
+        &self,
+        request: Request<Streaming<ShellBoxFrame>>,
+    ) -> Result<Response<Self::ServeShellStream>, Status> {
+        let _ = self.calls.send(());
+        let mut inbound = request.into_inner();
+        let hold = self.hold;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = inbound.message().await;
+            let _ = tx.send(Ok(start_frame())).await;
+            while let Ok(Some(frame)) = inbound.message().await {
+                if matches!(frame.frame, Some(BoxFrame::Ended(_))) {
+                    break;
+                }
+            }
+            if hold {
+                std::future::pending::<()>().await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+async fn serve_scripted(
+    hold: bool,
+) -> Result<
+    (
+        tonic::transport::Channel,
+        mpsc::UnboundedReceiver<()>,
+        tokio::task::JoinHandle<()>,
+    ),
+    Box<dyn Error>,
+> {
+    let (calls, seen) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(FleetBoxShellServer::new(Scripted { calls, hold }))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let channel = tonic::transport::Endpoint::from_shared(url)?
+        .connect()
+        .await?;
+    Ok((channel, seen, server))
+}
+
+#[tokio::test]
+async fn a_pass_that_started_a_shell_reopens_at_once_instead_of_backing_off() -> TestResult {
+    let (channel, mut seen, server) = serve_scripted(false).await?;
+    let launcher = LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), "exit 0".to_owned()]);
+    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())))
+        .with_reconnect(Duration::from_secs(20), Duration::from_secs(20));
+    let (stop, stop_rx) = watch::channel(false);
+    let offer = tokio::spawn(async move {
+        service
+            .run(channel, Token::new("shell-test-token"), stop_rx)
+            .await;
+    });
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), seen.recv())
+            .await?
+            .ok_or("server closed")?;
+    }
+    let _ = stop.send(true);
+    tokio::time::timeout(WIDE, offer).await??;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_skips_the_end_drain() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (channel, mut seen, server) = serve_scripted(true).await?;
+    let pid_file = dir.path().join("pid");
+    let script = format!("echo $$ > {}; exec cat", pid_file.display());
+    let launcher = LocalLauncher::new("/bin/sh", vec!["-c".to_owned(), script]);
+    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())))
+        .with_end_drain(Duration::from_secs(25));
+    let (stop, stop_rx) = watch::channel(false);
+    let offer = tokio::spawn(async move {
+        service
+            .run(channel, Token::new("shell-test-token"), stop_rx)
+            .await;
+    });
+    seen.recv().await.ok_or("server closed")?;
+    pid_of(&pid_file).await?;
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), offer).await??;
+    server.abort();
     Ok(())
 }
 

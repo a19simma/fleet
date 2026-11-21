@@ -152,6 +152,7 @@ async fn a_submitted_job_runs_to_a_pushed_branch_and_a_pull_request(pool: PgPool
             "main",
             "--idempotency-key",
             "e2e-key",
+            "--no-login",
             "add hello.txt",
         ],
     )
