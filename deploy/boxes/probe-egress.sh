@@ -21,13 +21,23 @@ Required environment (host or address, port where noted):
   PROBE_REGISTRY_PORT   registry port (default 443)
   PROBE_LOGIN_HOST      Anthropic login host
   PROBE_API_MODEL_HOST  Anthropic API host
+  PROBE_PEER_POD_HOST   live pod address of another box, reachable without the policy
+  PROBE_PEER_POD_PORT   open TCP port on it
+  PROBE_PEER_POD_LIVE   set to 1 after the README liveness pre-check passed for it
+  PROBE_IPV6_HOST       live IPv6 address, reachable without the policy
+  PROBE_IPV6_PORT       open TCP port on it
+  PROBE_IPV6_LIVE       set to 1 after the README liveness pre-check passed for it
 Optional:
   PROBE_TIMEOUT         seconds per connection (default 5)
-  PROBE_SKIP_GUEST_CHECK=1  skip the hypervisor flag check (never in a real run)
 
-A refused probe passes only on a timeout. A fast reset means the address is
-reachable and the policy is not dropping it. Each probe first runs a positive
-control (the registry connect) so a dead network cannot pass as a refusal.
+Run it inside a box guest. The script cannot verify where it runs.
+
+A refused probe passes only on a timeout. A fast refusal means the address is
+reachable and the policy is not dropping it. A probe error (DNS failure, a bash
+without /dev/tcp) is neither: it says nothing about the policy and fails the
+probe. Each refused probe first runs a positive control (the registry connect)
+so a dead network cannot pass as a refusal. The IPv6 probe adds a loopback
+control that proves the tool parses IPv6 literals.
 USAGE
 }
 
@@ -42,7 +52,8 @@ REQUIRED=(
   PROBE_RFC1918_HOST PROBE_RFC1918_PORT PROBE_NODE_HOST PROBE_NODE_PORT
   PROBE_API_HOST PROBE_API_PORT PROBE_SERVER_HOST PROBE_SERVER_DENIED_PORT
   PROBE_SERVER_ALLOWED_PORT PROBE_REGISTRY_HOST PROBE_LOGIN_HOST
-  PROBE_API_MODEL_HOST
+  PROBE_API_MODEL_HOST PROBE_PEER_POD_HOST PROBE_PEER_POD_PORT PROBE_PEER_POD_LIVE
+  PROBE_IPV6_HOST PROBE_IPV6_PORT PROBE_IPV6_LIVE
 )
 missing=()
 for v in "${REQUIRED[@]}"; do
@@ -69,21 +80,33 @@ command -v timeout >/dev/null || fail_precondition "timeout(1) missing"
 [[ "$CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$CONNECT_TIMEOUT" -gt 0 ] ||
   fail_precondition "PROBE_TIMEOUT must be a positive integer"
 
-if [ "${PROBE_SKIP_GUEST_CHECK:-0}" != 1 ]; then
-  grep -qw hypervisor /proc/cpuinfo 2>/dev/null ||
-    fail_precondition "not inside a VM guest: pod is not on the sandbox node under kata-qemu"
-fi
+for v in PROBE_PEER_POD_LIVE PROBE_IPV6_LIVE; do
+  [ "${!v}" = 1 ] || fail_precondition "$v must be 1: run the README liveness pre-check first"
+done
+
+command -v bash >/dev/null || fail_precondition "bash missing"
 
 tcp_state() {
-  local host=$1 port=$2 rc
-  timeout "$CONNECT_TIMEOUT" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
+  local host=$1 port=$2 rc err
+  err=$(timeout "$CONNECT_TIMEOUT" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>&1)
   rc=$?
   case $rc in
     0) echo open ;;
     124) echo timeout ;;
-    *) echo reset ;;
+    *)
+      case $err in
+        *"Connection refused"* | *"No route to host"* | *"unreachable"*) echo refused ;;
+        *) echo error ;;
+      esac
+      ;;
   esac
 }
+
+dev_tcp_state=$(tcp_state 127.0.0.1 1)
+case $dev_tcp_state in
+  refused | open) ;;
+  *) fail_precondition "bash cannot open /dev/tcp sockets here (loopback gave $dev_tcp_state)" ;;
+esac
 
 mismatches=0
 
@@ -98,12 +121,28 @@ expect_refused() {
   local name=$1 host=$2 port=$3 s
   control
   s=$(tcp_state "$host" "$port")
-  if [ "$s" = timeout ]; then
-    echo "PASS refused  $name"
-  else
-    echo "FAIL refused  $name: got $s, expected timeout"
-    mismatches=$((mismatches + 1))
-  fi
+  case $s in
+    timeout) echo "PASS refused  $name" ;;
+    refused)
+      echo "FAIL refused  $name: got refused (reachable, the policy is not dropping it), expected timeout"
+      mismatches=$((mismatches + 1))
+      ;;
+    open)
+      echo "FAIL refused  $name: got open (reachable, the policy is not dropping it), expected timeout"
+      mismatches=$((mismatches + 1))
+      ;;
+    *)
+      echo "FAIL refused  $name: probe error (DNS failure or tool failure), no policy result"
+      mismatches=$((mismatches + 1))
+      ;;
+  esac
+}
+
+ipv6_control() {
+  local s
+  s=$(tcp_state ::1 1)
+  [ "$s" = refused ] || [ "$s" = open ] ||
+    fail_precondition "IPv6 control failed: loopback ::1 gave $s (no IPv6 or no literal support)"
 }
 
 expect_allowed() {
@@ -121,10 +160,14 @@ expect_refused "rfc1918" "$PROBE_RFC1918_HOST" "$PROBE_RFC1918_PORT"
 expect_refused "node-ip" "$PROBE_NODE_HOST" "$PROBE_NODE_PORT"
 expect_refused "k8s-api" "$PROBE_API_HOST" "$PROBE_API_PORT"
 expect_refused "server-port-closed" "$PROBE_SERVER_HOST" "$PROBE_SERVER_DENIED_PORT"
+expect_refused "peer-pod" "$PROBE_PEER_POD_HOST" "$PROBE_PEER_POD_PORT"
 expect_allowed "server-port-open" "$PROBE_SERVER_HOST" "$PROBE_SERVER_ALLOWED_PORT"
 expect_allowed "registry" "$PROBE_REGISTRY_HOST" "$REGISTRY_PORT"
 expect_allowed "anthropic-login" "$PROBE_LOGIN_HOST" 443
 expect_allowed "anthropic-api" "$PROBE_API_MODEL_HOST" 443
+
+ipv6_control
+expect_refused "ipv6" "$PROBE_IPV6_HOST" "$PROBE_IPV6_PORT"
 
 if [ "$mismatches" -gt 0 ]; then
   echo "$mismatches probe(s) mismatched" >&2

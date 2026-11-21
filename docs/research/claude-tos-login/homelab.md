@@ -16,16 +16,19 @@ Run the script inside a running box guest in `fleet-boxes`, on the sandbox node.
 | Node address | timeout | node management range refused |
 | Kubernetes API | timeout | API address refused |
 | fleet-server port 7071 | timeout | 7071 closed to boxes |
+| Peer box pod | timeout | other pods refused by default-deny |
+| IPv6 address | timeout | IPv6 egress refused |
 | fleet-server port 7073 | open | 7073 allowed |
 | Registry | open | registry allowed |
 | Anthropic login host | open | login needs it |
 | Anthropic API host | open | model host allowed |
 
-Each refused probe runs a registry connect first as its positive control. A reset instead of a timeout fails the probe: the address is reachable and the policy is not dropping it.
+Each refused probe runs a registry connect first as its positive control. A fast refusal instead of a timeout fails the probe: the address is reachable and the policy is not dropping it. A probe error (DNS failure, no `/dev/tcp`) also fails it.
 
 ## Preconditions
 
-- The guest shows the `hypervisor` CPU flag (pod runs under `kata-qemu` on the sandbox node).
+- The probe runs inside a box guest under `kata-qemu` on the sandbox node. The script does not verify this.
+- `bash` opens `/dev/tcp` sockets, checked by a loopback connect.
 - The registry connect succeeds (network up, policy not over-blocking).
 
 ## Open gaps
