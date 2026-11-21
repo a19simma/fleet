@@ -87,7 +87,6 @@ auth)
   case "$2" in
   login)
     mkdir -p "$CLAUDE_CONFIG_DIR" || exit 1
-    chmod 2770 "$CLAUDE_CONFIG_DIR" || exit 1
     echo 'Open https://claude.example.invalid/oauth/authorize?state=journey to sign in'
     printf 'Paste the code here: '
     read -r code
