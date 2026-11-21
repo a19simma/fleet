@@ -536,6 +536,8 @@ pub enum CliError {
     Refused(&'static str),
     /// A shell opened by `fleet exec` exited with this non-zero status.
     ShellExit(u8),
+    /// The user interrupted a running command with SIGINT.
+    Interrupted,
     /// A local conflict with fixed text: a held store lock, an existing name, the active ref
     /// or a Baseline.
     Conflict(&'static str),
@@ -565,7 +567,7 @@ impl CliError {
     }
 
     /// Process exit code: 2 for usage and configuration errors, 3 for a job with no timing
-    /// report, 4 for a local conflict, 5 for refused content, 1 for everything else.
+    /// report, 4 for a local conflict, 5 for refused content, 130 for SIGINT, 1 for everything else.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(_) | Self::Usage(_) => 2,
@@ -573,6 +575,7 @@ impl CliError {
             Self::Conflict(_) => 4,
             Self::Content(_) => 5,
             Self::ShellExit(code) => *code,
+            Self::Interrupted => 130,
             Self::Connect(_)
             | Self::Rpc(_)
             | Self::Io(_)
@@ -783,6 +786,7 @@ impl fmt::Display for CliError {
             Self::Io(e) => write!(f, "{e}"),
             Self::JobEnded(state) => write!(f, "job ended {state}"),
             Self::ShellExit(code) => write!(f, "shell exited with status {code}"),
+            Self::Interrupted => f.write_str("interrupted"),
             Self::NoTimingReport => write!(f, "no timing report for this job"),
             Self::Credential(notice) => f.write_str(notice.text()),
             Self::TokenNotDelivered { id } => write!(
