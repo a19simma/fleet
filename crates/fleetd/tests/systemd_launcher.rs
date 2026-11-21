@@ -1471,7 +1471,9 @@ fn no_deploy_file_adds_fleet_job_to_a_docker_group() {
     for line in sysusers.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.first() == Some(&"m") {
-            assert_ne!(fields.get(1), Some(&"fleet-job"), "{line}");
+            if fields.get(1) == Some(&"fleet-job") {
+                assert_eq!(fields.get(2), Some(&"fleet-login"), "{line}");
+            }
             assert_ne!(fields.get(2), Some(&"docker"), "{line}");
         }
         if fields.first() == Some(&"u") && fields.get(1) == Some(&"fleet-job") {
@@ -1532,7 +1534,8 @@ fn agent_unit_exposes_only_own_run_dir_and_hook_dir() {
         .iter()
         .filter(|l| l.starts_with("BindPaths=") || l.starts_with("BindReadOnlyPaths="))
         .count();
-    assert_eq!(binds, 2);
+    assert_eq!(binds, 3);
+    assert!(has("BindPaths=-/home/user/.claude-logins"));
     assert!(
         !lines
             .iter()
