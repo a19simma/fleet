@@ -15,14 +15,14 @@ use std::time::Duration;
 use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer;
 use fleet_proto::v1::{
-    ShellBoxFrame, ShellBoxReady, ShellClientFrame, ShellEndReason, ShellEnded, ShellJobTarget,
-    ShellOpen, ShellTarget, shell_box_frame, shell_client_frame, shell_relay_frame,
-    shell_server_frame, shell_target,
+    ListShellTargetsRequest, ShellBoxFrame, ShellBoxReady, ShellClientFrame, ShellEndReason,
+    ShellEnded, ShellJobTarget, ShellOpen, ShellTarget, shell_box_frame, shell_client_frame,
+    shell_relay_frame, shell_server_frame, shell_target,
 };
 use fleet_server::auth::{ADMIN_REQUIRED, BoxCaller, Caller, Credential};
 use fleet_server::service::{
     FleetService, SHELL_BUSY, SHELL_MESSAGE_MAX, SHELL_NO_JOB, SHELL_NOT_PERMITTED, SHELL_OFF,
-    ShellLimits,
+    SHELL_RATE_LIMITED, ShellLimits, close_open_sessions,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -38,6 +38,7 @@ const NOT_YET: Duration = Duration::from_millis(300);
 const MARKER: &[u8] = b"SECRET-MARKER-9f3a41c7";
 
 struct Rig {
+    addr: SocketAddr,
     pool: PgPool,
     channel: Channel,
     alice: i64,
@@ -97,6 +98,11 @@ async fn start(pool: PgPool, limits: Option<ShellLimits>) -> Rig {
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
     let carol = user(&pool, "carol").await;
+    sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+        .bind(carol)
+        .execute(&pool)
+        .await
+        .unwrap();
     let box_name: String = sqlx::query_scalar(
         "INSERT INTO managed_box (owner_user_id, state, ready_at) \
          VALUES ($1, 'ready', now()) RETURNING name",
@@ -120,6 +126,7 @@ async fn start(pool: PgPool, limits: Option<ShellLimits>) -> Rig {
         .unwrap()
         .connect_lazy();
     Rig {
+        addr,
         pool,
         channel,
         alice,
@@ -246,7 +253,11 @@ async fn control_job_opens(rig: &Rig, job_id: &str) {
         .unwrap()
         .is_some()
     {}
-    let rows = audit(rig).await;
+    let rows: Vec<Audit> = audit(rig)
+        .await
+        .into_iter()
+        .filter(|row| row.4.as_deref() != Some("refused"))
+        .collect();
     assert_eq!(rows.len(), 1);
     let row = rows.first().unwrap();
     assert_eq!(row.1, "job");
@@ -430,7 +441,13 @@ async fn another_users_job_is_refused_with_the_unknown_job_text(pool: PgPool) {
 
     refused_job(&rig, (rig.carol, true), true, "job-bobs").await;
     refused_job(&rig, (rig.carol, true), true, "job-unknown").await;
-    assert_eq!(audit(&rig).await.len(), 0);
+    let refused = audit(&rig).await;
+    assert_eq!(refused.len(), 3);
+    assert!(
+        refused
+            .iter()
+            .all(|row| row.0 == rig.bob && row.4.as_deref() == Some("refused"))
+    );
     control_job_opens(&rig, "job-live").await;
 }
 
@@ -468,7 +485,21 @@ async fn only_the_owner_or_an_admin_with_the_flag_opens(pool: PgPool) {
         .unwrap();
     assert_eq!(unflagged.code(), Code::PermissionDenied);
     assert_eq!(unflagged.message(), SHELL_NOT_PERMITTED);
-    assert_eq!(audit(&rig).await.len(), 0);
+    let unknown = Session::open(&rig, (rig.bob, false), open_frame("sbx-999999", false))
+        .await
+        .err()
+        .unwrap();
+    assert_same(&unknown, &foreign);
+    let refused = audit(&rig).await;
+    assert_eq!(refused.len(), 3);
+    let users: Vec<i64> = refused.iter().map(|row| row.0).collect();
+    assert_eq!(users, [rig.bob, rig.bob, rig.carol]);
+    let overrides: Vec<bool> = refused.iter().map(|row| row.3).collect();
+    assert_eq!(overrides, [false, true, false]);
+    for row in &refused {
+        assert_eq!(row.4.as_deref(), Some("refused"));
+        assert_eq!((row.5, row.6), (0, 0));
+    }
 
     let mut admin = Session::open(&rig, (rig.carol, true), open_frame(&rig.box_name, true))
         .await
@@ -484,10 +515,10 @@ async fn only_the_owner_or_an_admin_with_the_flag_opens(pool: PgPool) {
         .is_some()
     {}
     let rows = audit(&rig).await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, rig.carol);
-    assert_eq!(rows[0].2, "fleet-cli");
-    assert!(rows[0].3);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3].0, rig.carol);
+    assert_eq!(rows[3].2, "fleet-cli");
+    assert!(rows[3].3);
 }
 
 #[sqlx::test(migrations = false)]
@@ -702,4 +733,305 @@ async fn no_shell_byte_reaches_a_table_or_a_log_line(pool: PgPool) {
     assert!(!leaks(&every_table(&rig.pool).await));
     let lines = captured.0.lock().unwrap().join("\n");
     assert!(!leaks(&lines));
+}
+
+async fn peer_that<F>(rig: &Rig, behave: F) -> Peer
+where
+    F: FnOnce(
+            tokio::sync::mpsc::Sender<ShellBoxFrame>,
+            Streaming<fleet_proto::v1::ShellRelayFrame>,
+        ) + Send
+        + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(ShellBoxFrame {
+        frame: Some(shell_box_frame::Frame::Ready(ShellBoxReady {})),
+    })
+    .await
+    .unwrap();
+    let own = Endpoint::from_shared(format!("http://{}", rig.addr))
+        .unwrap()
+        .connect_lazy();
+    let relay = FleetBoxShellClient::new(own)
+        .serve_shell(as_box(ReceiverStream::new(rx), rig.alice, &rig.box_name))
+        .await
+        .unwrap()
+        .into_inner();
+    behave(tx.clone(), relay);
+    Peer { _tx: tx }
+}
+
+fn stall(rig: &Rig, user: i64) -> tokio::sync::mpsc::Sender<ShellClientFrame> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let channel = rig.channel.clone();
+    tokio::spawn(async move {
+        let _ = FleetBoxShellClient::new(channel)
+            .open_shell(as_user(ReceiverStream::new(rx), user, false))
+            .await;
+    });
+    tx
+}
+
+#[sqlx::test(migrations = false)]
+async fn opens_past_the_per_user_window_are_refused(pool: PgPool) {
+    let limits = ShellLimits {
+        opens_per_user: 2,
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    for _ in 0..2 {
+        let refused = Session::open(&rig, (rig.bob, false), open_frame(&rig.box_name, false))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.message(), SHELL_NOT_PERMITTED);
+    }
+    let limited = Session::open(&rig, (rig.bob, false), open_frame(&rig.box_name, false))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(limited.code(), Code::ResourceExhausted);
+    assert_eq!(limited.message(), SHELL_RATE_LIMITED);
+    assert_eq!(audit(&rig).await.len(), 2);
+    let _peer = fleetd(&rig).await;
+    let other = Session::open(&rig, (rig.alice, false), open_frame("", false)).await;
+    assert!(other.is_ok());
+}
+
+#[sqlx::test(migrations = false)]
+async fn streams_awaiting_the_first_frame_are_capped_per_user_and_globally(pool: PgPool) {
+    let limits = ShellLimits {
+        waiting_per_user: 1,
+        waiting_global: 2,
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    let first = stall(&rig, rig.alice);
+    let _second = stall(&rig, rig.bob);
+    tokio::time::sleep(NOT_YET).await;
+    let same_user = Session::open(&rig, (rig.alice, false), open_frame("", false))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(same_user.code(), Code::ResourceExhausted);
+    assert_eq!(same_user.message(), SHELL_RATE_LIMITED);
+    let global = Session::open(&rig, (rig.carol, false), open_frame("", false))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(global.code(), Code::ResourceExhausted);
+    assert_eq!(global.message(), SHELL_RATE_LIMITED);
+    drop(first);
+    tokio::time::sleep(NOT_YET).await;
+    let freed = Session::open(&rig, (rig.carol, true), open_frame(&rig.box_name, true)).await;
+    assert!(freed.is_ok());
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_demoted_admin_session_ends_refused(pool: PgPool) {
+    let limits = ShellLimits {
+        admin_recheck: Duration::from_millis(200),
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    let _peer = fleetd(&rig).await;
+    let mut session = Session::open(&rig, (rig.carol, true), open_frame(&rig.box_name, true))
+        .await
+        .unwrap();
+    session.opened().await;
+    session.echoed(b"x").await;
+    sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+        .bind(rig.carol)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let ended = session.ended().await;
+    assert_eq!(reason(&ended), ShellEndReason::Refused);
+    assert_eq!(audit(&rig).await[0].4.as_deref(), Some("refused"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn listing_as_admin_writes_one_admin_audit_row(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    let mut client = FleetBoxShellClient::new(rig.channel.clone());
+    let refused = client
+        .list_shell_targets(as_user(
+            ListShellTargetsRequest { as_admin: true },
+            rig.bob,
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message(), ADMIN_REQUIRED);
+    let count = |rig: &Rig| {
+        let pool = rig.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM admin_audit WHERE action = 'shell_targets_list'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count(&rig).await, 0);
+    client
+        .list_shell_targets(as_user(
+            ListShellTargetsRequest { as_admin: true },
+            rig.carol,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(count(&rig).await, 1);
+    client
+        .list_shell_targets(as_user(
+            ListShellTargetsRequest { as_admin: false },
+            rig.alice,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(count(&rig).await, 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn startup_closes_open_sessions_as_server_stopped(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    let box_id: i64 = sqlx::query_scalar("SELECT id FROM managed_box")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    for ended in [false, true] {
+        let sql = if ended {
+            "INSERT INTO shell_session (user_id, managed_box_id, target_kind, client_kind, \
+             admin_override, ended_at, end_reason) \
+             VALUES ($1, $2, 'box', 'fleet-cli', false, now(), 'exited')"
+        } else {
+            "INSERT INTO shell_session (user_id, managed_box_id, target_kind, client_kind, \
+             admin_override) VALUES ($1, $2, 'box', 'fleet-cli', false)"
+        };
+        sqlx::query(sql)
+            .bind(rig.alice)
+            .bind(box_id)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(close_open_sessions(&rig.pool).await.unwrap(), 1);
+    let reasons: Vec<Option<String>> = audit(&rig).await.into_iter().map(|row| row.4).collect();
+    assert_eq!(
+        reasons,
+        [Some("server_stopped".to_owned()), Some("exited".to_owned())]
+    );
+    assert_eq!(close_open_sessions(&rig.pool).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn activity_in_one_direction_keeps_the_session_past_the_idle_limit(pool: PgPool) {
+    let limits = ShellLimits {
+        idle: Duration::from_millis(1000),
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    let _mute = peer_that(&rig, |_tx, mut relay| {
+        tokio::spawn(async move { while let Ok(Some(_)) = relay.message().await {} });
+    })
+    .await;
+    let mut session = Session::open(&rig, (rig.alice, false), open_frame("", false))
+        .await
+        .unwrap();
+    session.opened().await;
+    let end = tokio::time::Instant::now() + Duration::from_millis(1800);
+    while tokio::time::Instant::now() < end {
+        session.tx.send(data_frame(b"k")).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), session.replies.message())
+                .await
+                .is_err(),
+            "the session ended while the client was active"
+        );
+    }
+    let ended = session.ended().await;
+    assert_eq!(reason(&ended), ShellEndReason::Idle);
+}
+
+#[sqlx::test(migrations = false)]
+async fn box_output_keeps_the_session_past_the_idle_limit(pool: PgPool) {
+    let limits = ShellLimits {
+        idle: Duration::from_millis(1000),
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    let _talker = peer_that(&rig, |tx, mut relay| {
+        tokio::spawn(async move { while let Ok(Some(_)) = relay.message().await {} });
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let frame = ShellBoxFrame {
+                    frame: Some(shell_box_frame::Frame::Data(b"o".to_vec())),
+                };
+                if tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+    })
+    .await;
+    let mut session = Session::open(&rig, (rig.alice, false), open_frame("", false))
+        .await
+        .unwrap();
+    session.opened().await;
+    let end = tokio::time::Instant::now() + Duration::from_millis(1800);
+    let mut seen = 0;
+    while tokio::time::Instant::now() < end {
+        assert!(matches!(
+            session.next().await,
+            shell_server_frame::Frame::Data(_)
+        ));
+        seen += 1;
+    }
+    assert!(seen >= 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_stalled_box_does_not_block_box_output_and_the_hard_limit_is_reported(pool: PgPool) {
+    let limits = ShellLimits {
+        hard: Duration::from_millis(3000),
+        idle: Duration::from_secs(60),
+        rate_frames: 1_000_000,
+        ..shrunk()
+    };
+    let rig = start(pool, Some(limits)).await;
+    let _stalled = peer_that(&rig, |tx, relay| {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let frame = ShellBoxFrame {
+                frame: Some(shell_box_frame::Frame::Data(MARKER.to_vec())),
+            };
+            let _ = tx.send(frame).await;
+            let _held = relay;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+    })
+    .await;
+    let mut session = Session::open(&rig, (rig.alice, false), open_frame("", false))
+        .await
+        .unwrap();
+    session.opened().await;
+    let flood = vec![b'f'; 8 * 1024];
+    let sender = session.tx.clone();
+    let pump = tokio::spawn(async move { while sender.send(data_frame(&flood)).await.is_ok() {} });
+    let marker = loop {
+        match session.next().await {
+            shell_server_frame::Frame::Data(bytes) => break bytes,
+            shell_server_frame::Frame::Ended(ended) => panic!("ended early: {ended:?}"),
+            shell_server_frame::Frame::Opened(_) => {}
+        }
+    };
+    assert_eq!(marker, MARKER);
+    let ended = session.ended().await;
+    pump.abort();
+    assert_eq!(reason(&ended), ShellEndReason::HardLimit);
+    assert_eq!(audit(&rig).await[0].4.as_deref(), Some("hard_limit"));
 }

@@ -355,6 +355,16 @@ async fn convert_catalog(pool: &sqlx::PgPool) -> Result<Option<Report>, BoxError
     Ok(Some(report))
 }
 
+/// Converts the catalog, then ends every shell session row a dead process left open.
+///
+/// Runs before the listeners bind, so no live relay owns an open row yet.
+async fn prepare_data(pool: &sqlx::PgPool) -> Result<(), BoxError> {
+    convert_catalog(pool).await?;
+    let closed = fleet_server::service::close_open_sessions(pool).await?;
+    tracing::info!(closed, "stale shell sessions closed");
+    Ok(())
+}
+
 async fn run() -> Result<(), BoxError> {
     run_with(Config::from_env()?).await
 }
@@ -389,7 +399,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
     store.migrate().await?;
-    convert_catalog(&pool).await?;
+    prepare_data(&pool).await?;
 
     let (credential_service, environment_service) =
         credential_service(&config, &pool, github_app).await?;

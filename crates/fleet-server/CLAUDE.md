@@ -84,3 +84,10 @@ Every method except GET and HEAD counts as mutating. `SoftPasskey` refuses to si
 ## Server main
 
 `run_with` in `src/main.rs` sits near clippy's `too_many_lines` cap (100) and its future near the `large_futures` limit. A new listener added inline tripped both. Put each extra server in a helper that returns `Pin<Box<dyn Future<..> + Send>>` (see `internal_server`); without `+ Send` the `run` future stops being `Send`.
+
+## Shell and AddMyBox
+
+- `BoxManager::create_for_user` holds an advisory-lock transaction connection and also queries through the pool, so a test with `max_connections(1)` deadlocks. The minimum for an add is two.
+- An open `shell_session` row exists only while a relay task owns it. `close_open_sessions` runs at startup before the listeners bind and ends every leftover row as `server_stopped`; a new startup path that serves before it runs would end live sessions.
+- The relay `select!` guards its send arms on a pending frame. Do not await a send inside the loop: a blocked peer then stalls the other direction and the deadline.
+- A test peer for a stalled-reader case needs its own HTTP/2 connection: sharing the client channel lets the stalled stream exhaust the connection window and block the peer's own sends.
