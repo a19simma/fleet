@@ -744,6 +744,27 @@ fn job_gid(config: &Config) -> Result<Option<u32>, Error> {
         })
 }
 
+fn login_access(config: &Config) -> Result<Option<crate::login::LoginAccess>, Error> {
+    let Some(group) = config.login.group.as_deref() else {
+        return Ok(None);
+    };
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    crate::login::LoginAccess::resolve(group, &config.login.user, &groups, &passwd, fleetd_uid)
+        .map(Some)
+        .map_err(|err| match err {
+            crate::login::AccessError::Group => Error::InvalidValue {
+                name: "login_group",
+                value: group.to_owned(),
+            },
+            _ => Error::InvalidValue {
+                name: "login_user",
+                value: config.login.user.clone(),
+            },
+        })
+}
+
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {
     if config.agent_launcher != AgentLauncher::Systemd {
         return Ok(None);
@@ -1155,6 +1176,7 @@ pub(crate) fn build(
     let mut run = agent_binaries(config);
     run.jobs_dir = Some(config.jobs_dir.clone());
     run.job_gid = job_gid(config)?;
+    run.login_access = login_access(config)?;
     run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
         .filter(|root| !root.is_empty())
         .map(PathBuf::from);

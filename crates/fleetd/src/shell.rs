@@ -93,7 +93,7 @@ pub const NEVER_ACTIVE_GRACE: Duration = Duration::from_secs(60);
 /// Longest reconnect delay.
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
-const PASSWD_PATH: &str = "/etc/passwd";
+pub(crate) const PASSWD_PATH: &str = "/etc/passwd";
 const PASSWD_CAP: u64 = 1024 * 1024;
 const MAX_ID_LEN: usize = 64;
 const MAX_DIMENSION: u32 = 1000;
@@ -574,13 +574,13 @@ fn shell_unit_name(unit: &str) -> bool {
 
 /// One account line of the passwd file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Account {
-    uid: u32,
-    gid: u32,
-    home: PathBuf,
+pub(crate) struct Account {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) home: PathBuf,
 }
 
-fn passwd_account(raw: &[u8], name: &str) -> Option<Account> {
+pub(crate) fn passwd_account(raw: &[u8], name: &str) -> Option<Account> {
     let line = raw.split(|b| *b == b'\n').find(|line| {
         line.split(|b| *b == b':')
             .next()

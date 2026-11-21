@@ -76,7 +76,7 @@ pub mod workspace;
 pub use app::{AppState, hook_router, hook_socket_router, socket_router};
 pub use config::{
     AgentLauncher, CLAUDE_BIN_NOT_ABSOLUTE, Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_PATH,
-    SecretsFile,
+    LoginConfig, SecretsFile,
 };
 pub use dump::dump;
 pub use enrol_config::ManagedConfig;

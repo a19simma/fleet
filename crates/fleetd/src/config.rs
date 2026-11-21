@@ -98,6 +98,9 @@ struct FileConfig {
     hook_socket_group: Option<String>,
     job_group: Option<String>,
     job_user: Option<String>,
+    login_group: Option<String>,
+    login_user: Option<String>,
+    login_status_user: Option<String>,
     tool_cache_uid: Option<u32>,
     job_uid: Option<u32>,
     agent_launcher: Option<String>,
@@ -242,6 +245,8 @@ pub struct Config {
     /// Job-target shell. The account's uid must be neither 0 nor fleetd's. Env
     /// `FLEETD_JOB_USER`.
     pub job_user: Option<String>,
+    /// Who owns and shares the Claude login directories (ADR-0095).
+    pub login: LoginConfig,
     /// How agents start, `direct` or `systemd`, `direct` by default. Env
     /// `FLEETD_AGENT_LAUNCHER`.
     pub agent_launcher: AgentLauncher,
@@ -468,6 +473,10 @@ impl Config {
             hook_socket_group,
             job_group: resolve_job_group(&env, file.job_group)?,
             job_user: resolve_job_user(&env, file.job_user)?,
+            login: resolve_login(
+                &env,
+                [file.login_group, file.login_user, file.login_status_user],
+            )?,
             tool_cache_uid: resolve_uid(&env, file.tool_cache_uid, TOOL_CACHE_UID_KEY)?,
             job_uid: resolve_uid(&env, file.job_uid, JOB_UID_KEY)?,
             agent_launcher,
@@ -704,6 +713,40 @@ fn resolve_job_group(
         }),
         group => Ok(group),
     }
+}
+
+/// The accounts of the shared Claude login directory (ADR-0095).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginConfig {
+    /// Group every login directory carries, a numeric gid or a name from `/etc/group`. Unset
+    /// refuses every Login Job. Env `FLEETD_LOGIN_GROUP`.
+    pub group: Option<String>,
+    /// Account that owns every login directory, a name from `/etc/passwd`, `user` by default.
+    /// Env `FLEETD_LOGIN_USER`.
+    pub user: String,
+    /// Account that runs `claude auth status` for a login, the login user by default. fleetd
+    /// refuses uid 0 and its own uid. Env `FLEETD_LOGIN_STATUS_USER`.
+    pub status_user: String,
+}
+
+fn resolve_login(
+    env: &dyn Fn(&str) -> Option<String>,
+    [group, user, status_user]: [Option<String>; 3],
+) -> Result<LoginConfig, Error> {
+    let name = |key: &'static str, var: &str, file: Option<String>| match env(var).or(file) {
+        Some(value) if !group_name_ok(&value) => Err(Error::InvalidValue { name: key, value }),
+        value => Ok(value),
+    };
+    let group = name("login_group", "FLEETD_LOGIN_GROUP", group)?;
+    let user = name("login_user", "FLEETD_LOGIN_USER", user)?
+        .unwrap_or_else(|| crate::shell::BOX_SHELL_USER.to_owned());
+    let status_user = name("login_status_user", "FLEETD_LOGIN_STATUS_USER", status_user)?
+        .unwrap_or_else(|| user.clone());
+    Ok(LoginConfig {
+        group,
+        user,
+        status_user,
+    })
 }
 
 fn resolve_job_user(
@@ -1166,6 +1209,41 @@ mod tests {
             match Config::resolve(Some(&file), &env_of(&[])) {
                 Err(Error::InvalidValue { name, .. }) => assert_eq!(name, "job_user", "{bad:?}"),
                 other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn login_keys_default_to_the_box_user_and_read_file_then_env() {
+        let cfg = Config::resolve(None, &env_of(&[])).unwrap();
+        assert_eq!(cfg.login.group, None);
+        assert_eq!(cfg.login.user, "user");
+        assert_eq!(cfg.login.status_user, "user");
+        let file = "login_group = \"fleet-login\"\nlogin_user = \"owner\"\n";
+        let cfg = Config::resolve(Some(file), &env_of(&[])).unwrap();
+        assert_eq!(cfg.login.group.as_deref(), Some("fleet-login"));
+        assert_eq!(cfg.login.user, "owner");
+        assert_eq!(cfg.login.status_user, "owner");
+        let env = env_of(&[
+            ("FLEETD_LOGIN_GROUP", "995"),
+            ("FLEETD_LOGIN_USER", "other"),
+            ("FLEETD_LOGIN_STATUS_USER", "checker"),
+        ]);
+        let cfg = Config::resolve(Some(file), &env).unwrap();
+        assert_eq!(cfg.login.group.as_deref(), Some("995"));
+        assert_eq!(cfg.login.user, "other");
+        assert_eq!(cfg.login.status_user, "checker");
+    }
+
+    #[test]
+    fn a_bad_login_name_is_rejected_by_key() {
+        for key in ["login_group", "login_user", "login_status_user"] {
+            for bad in ["", "a b", "a:b", "x/y", "a\nb"] {
+                let file = format!("{key} = {bad:?}");
+                match Config::resolve(Some(&file), &env_of(&[])) {
+                    Err(Error::InvalidValue { name, .. }) => assert_eq!(name, key, "{bad:?}"),
+                    other => panic!("{other:?}"),
+                }
             }
         }
     }

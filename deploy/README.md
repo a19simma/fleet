@@ -368,6 +368,9 @@ Set these in `/etc/fleetd/config.toml`, which must be root-owned, mode 0644, not
 | `hook_socket_group` | `FLEETD_HOOK_SOCKET_GROUP` | `"fleet-work"` |
 | `job_group` | `FLEETD_JOB_GROUP` | `"fleet-work"` |
 | `job_user` | `FLEETD_JOB_USER` | unset, which refuses every Job-target shell. The account whose uid and gid a Job-target shell runs as (ADR-0090). fleetd refuses uid 0 and its own uid |
+| `login_group` | `FLEETD_LOGIN_GROUP` | `"fleet-login"`. Unset refuses every Login Job. fleetd resolves the name at startup and refuses a Login Job whose login directory carries another group (ADR-0095) |
+| `login_user` | `FLEETD_LOGIN_USER` | default `"user"`. The account that must own every login directory. fleetd refuses uid 0 and its own uid |
+| `login_status_user` | `FLEETD_LOGIN_STATUS_USER` | default the value of `login_user`. The account `claude auth status` runs as (ADR-0094) |
 | `tool_cache_uid` | `FLEETD_TOOL_CACHE_UID` | the numeric uid of `fleet-job` (`id -u fleet-job`), required when `[mise]` is set |
 | `jobs_dir` | `FLEETD_JOBS_DIR` | `"/var/lib/fleet/jobs"` |
 | `claude_bin` | none | `"/usr/local/bin/claude-real"`, required: an unset or relative value stops startup in this mode |

@@ -457,6 +457,8 @@ pub struct RunConfig {
     /// Absolute root of the Claude logins, `FLEETD_LOGINS_DIR`. A Job that names a login runs with
     /// `CLAUDE_CONFIG_DIR` set to `<root>/<name>`. Unset, or not absolute, refuses every Login Job.
     pub logins_dir: Option<PathBuf>,
+    /// Owner and group a login directory must carry, from `login_user` and `login_group`.
+    pub login_access: Option<crate::login::LoginAccess>,
 }
 
 impl RunConfig {
@@ -491,6 +493,7 @@ impl RunConfig {
             job_gid: None,
             model_allowlist: None,
             logins_dir: None,
+            login_access: None,
         }
     }
 }

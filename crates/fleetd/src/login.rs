@@ -37,6 +37,51 @@ use crate::transport::endpoint;
 /// Environment variable holding the absolute path of the logins root.
 pub const LOGINS_DIR_ENV: &str = "FLEETD_LOGINS_DIR";
 
+/// The uid that must own a login directory and the gid it must carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginAccess {
+    /// Owner of every login directory, the box user.
+    pub uid: u32,
+    /// Group of every login directory, `fleet-login`.
+    pub gid: u32,
+}
+
+/// Which name of [`LoginAccess::resolve`] is unknown or refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AccessError {
+    /// The login group is not a gid or a name in the group file.
+    Group,
+    /// The login user is not in the passwd file, or is uid 0 or fleetd's own uid.
+    User,
+}
+
+impl LoginAccess {
+    /// Resolves `group` against `groups` (`/etc/group` format) and `user` against `passwd`
+    /// (`/etc/passwd` format). The user must be neither uid 0 nor `fleetd_uid`: fleetd does not
+    /// own a login directory.
+    ///
+    /// # Errors
+    ///
+    /// [`AccessError::Group`] or [`AccessError::User`] for the name that does not resolve.
+    pub fn resolve(
+        group: &str,
+        user: &str,
+        groups: &str,
+        passwd: &[u8],
+        fleetd_uid: u32,
+    ) -> Result<Self, AccessError> {
+        let gid = crate::jobenv::group_id(group, groups).ok_or(AccessError::Group)?;
+        let account = crate::shell::passwd_account(passwd, user)
+            .filter(|account| account.uid != 0 && account.uid != fleetd_uid)
+            .ok_or(AccessError::User)?;
+        Ok(Self {
+            uid: account.uid,
+            gid,
+        })
+    }
+}
+
 /// Time between status sweeps.
 pub const LOGIN_REPORT_PERIOD: Duration = Duration::from_mins(30);
 
@@ -536,6 +581,36 @@ mod tests {
         }
         assert!(!still);
         Ok(())
+    }
+
+    const GROUPS: &str = "root:x:0:\nfleet-login:x:995:fleetd\n";
+    const PASSWD: &[u8] = b"root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:g:/home/user:/bin/sh\nfleetd:x:986:986::/var/lib/fleetd:/bin/false\n";
+
+    #[test]
+    fn access_resolves_the_group_and_user_ids() {
+        let access = LoginAccess::resolve("fleet-login", "user", GROUPS, PASSWD, 986);
+        assert_eq!(
+            access,
+            Ok(LoginAccess {
+                uid: 1000,
+                gid: 995
+            })
+        );
+    }
+
+    #[test]
+    fn access_refuses_an_unknown_name_and_a_user_that_is_root_or_fleetd() {
+        assert_eq!(
+            LoginAccess::resolve("absent", "user", GROUPS, PASSWD, 986),
+            Err(AccessError::Group)
+        );
+        for user in ["absent", "root", "fleetd"] {
+            assert_eq!(
+                LoginAccess::resolve("fleet-login", user, GROUPS, PASSWD, 986),
+                Err(AccessError::User),
+                "{user}"
+            );
+        }
     }
 
     #[test]
