@@ -13,19 +13,19 @@ pub const MAX_POOL_SIZE: usize = 8;
 pub const MAX_CREDENTIAL_REQUEUES: u32 = 3;
 
 /// Longest a Job waits when every Credential in its pool is exhausted.
-pub const MAX_EXHAUSTED_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MAX_EXHAUSTED_WAIT: Duration = Duration::from_hours(24);
 
 /// Cooldown after the first `exhausted` signal with no known reset. Doubles per consecutive hit.
-pub const COOLDOWN_BASE: Duration = Duration::from_secs(15 * 60);
+pub const COOLDOWN_BASE: Duration = Duration::from_mins(15);
 
 /// Upper bound of the doubling cooldown.
-pub const COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
+pub const COOLDOWN_CAP: Duration = Duration::from_hours(6);
 
 /// Most limit observations one `ReportJob` carries. Shared by server and fleetd.
 pub const MAX_LIMIT_OBSERVATIONS: usize = 32;
 
 /// Furthest past the server receive time a limit observation's `reset_at` may lie.
-pub const MAX_RESET_AHEAD: Duration = Duration::from_secs(35 * 24 * 60 * 60);
+pub const MAX_RESET_AHEAD: Duration = Duration::from_hours(35 * 24);
 
 /// Highest limit utilization, in basis points.
 pub const MAX_UTILIZATION_BP: u32 = 10_000;
@@ -265,8 +265,8 @@ mod tests {
     fn pool_constants_match_adr() {
         assert_eq!(MAX_POOL_SIZE, 8);
         assert_eq!(MAX_CREDENTIAL_REQUEUES, 3);
-        assert_eq!(MAX_EXHAUSTED_WAIT, Duration::from_secs(86_400));
-        assert_eq!(COOLDOWN_BASE, Duration::from_secs(900));
+        assert_eq!(MAX_EXHAUSTED_WAIT, Duration::from_hours(24));
+        assert_eq!(COOLDOWN_BASE, Duration::from_mins(15));
         assert_eq!(COOLDOWN_CAP, Duration::from_secs(21_600));
         assert_eq!(MAX_LABEL_BYTES, 64);
     }
