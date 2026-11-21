@@ -356,10 +356,13 @@ impl JobCredentials {
     pub(crate) fn from_test_reply(
         reply: GetJobCredentialsReply,
     ) -> Result<Self, CredentialFailure> {
-        Self::from_reply(reply)
+        Self::from_reply(reply, false)
     }
 
-    fn from_reply(reply: GetJobCredentialsReply) -> Result<Self, CredentialFailure> {
+    fn from_reply(
+        reply: GetJobCredentialsReply,
+        login_job: bool,
+    ) -> Result<Self, CredentialFailure> {
         let mut seen = HashSet::new();
         let mut items = Vec::with_capacity(reply.credentials.len());
         let mut identity = None;
@@ -420,7 +423,7 @@ impl JobCredentials {
         if forgejo == 0 && forge.is_none() {
             return Err(CredentialFailure::NoGithub);
         }
-        if items.iter().all(|c| c.kind.is_forge()) {
+        if !login_job && items.iter().all(|c| c.kind.is_forge()) {
             return Err(CredentialFailure::NoAgent);
         }
         Ok(Self {
@@ -787,6 +790,7 @@ impl CredentialClient {
         job_id: &str,
         attempt: u32,
         box_name: &str,
+        login_job: bool,
     ) -> Result<JobCredentials, Rejected> {
         let request = GetJobCredentialsRequest {
             job_id: job_id.to_owned(),
@@ -800,7 +804,7 @@ impl CredentialClient {
             .map_err(|status| Rejected::from(CredentialFailure::from_status(&status)))?
             .into_inner();
         let tokens = app_tokens(&reply);
-        JobCredentials::from_reply(reply).map_err(|failure| Rejected { failure, tokens })
+        JobCredentials::from_reply(reply, login_job).map_err(|failure| Rejected { failure, tokens })
     }
 }
 
@@ -1005,6 +1009,28 @@ mod tests {
             .iter()
             .map(|token| token.as_str().to_owned())
             .collect()
+    }
+
+    fn pat_only_reply() -> GetJobCredentialsReply {
+        GetJobCredentialsReply {
+            credentials: vec![JobCredential {
+                kind: "github_pat".into(),
+                shape: "static_secret".into(),
+                value: "github_pat_11ABCDEFG0abcdefghijklmnop".into(),
+                expires_at_ms: None,
+                git_identity: None,
+            }],
+            hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_login_job_needs_no_model_credential_and_any_other_job_does() {
+        assert!(super::JobCredentials::from_reply(pat_only_reply(), true).is_ok());
+        assert_eq!(
+            super::JobCredentials::from_reply(pat_only_reply(), false).err(),
+            Some(CredentialFailure::NoAgent)
+        );
     }
 
     #[test]

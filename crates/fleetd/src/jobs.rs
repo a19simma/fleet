@@ -231,7 +231,8 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         let Some(book) = &self.credentials else {
             return Ok(Vec::new());
         };
-        let work = book.fetch(&job.job_id, job.attempt, &self.box_name);
+        let login_job = !job.claude_login.is_empty();
+        let work = book.fetch_for(&job.job_id, job.attempt, &self.box_name, login_job);
         let guarded = tokio::select! {
             guarded = self.agent.keep_alive(job, work) => guarded,
             () = shutdown.requested() => {
@@ -241,7 +242,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         };
         match guarded {
             Ok(Ok(held)) => {
-                if !crate::agent::holds_model_credential(&job.agent, &held) {
+                if !login_job && !crate::agent::holds_model_credential(&job.agent, &held) {
                     tracing::warn!(reason = ERR_NO_AGENT, "job credentials refused");
                     self.agent.fail_job(job, ERR_NO_AGENT).await;
                     return Err(RunError);
