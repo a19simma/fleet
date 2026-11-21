@@ -215,3 +215,16 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** how do the CLI tests get a Postgres?
 **Answer:** a `postgres:17` container on 127.0.0.1:5432, because `docker compose` is not on the sandbox box.
 **By:** agent. **Record:** none.
+
+**Question:** a failed browser launch leaves the started loopback request pending, and the device fallback starts a second one. Add a cancel RPC or a launcher probe?
+**Answer:** no. The request expires on its own and the ADR states the cost of two starts. A cancel RPC is a new anonymous surface.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** which poll and accept errors end a sign-in?
+**Answer:** a device poll tolerates four transient failures (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNKNOWN`, `INTERNAL`) in a row and ends on the fifth. The loopback listener retries connection-level accept errors up to 16 times. Any other error ends the sign-in with a fixed message.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** does `fleet auth logout` exit 0 when a local copy could not be removed?
+**Answer:** no. It prints every line, then exits 1 with a fixed "logout incomplete" message. A failed server revoke alone still exits 0, because the local copies are gone and the output says so.
+**By:** agent. **Record:** ADR-0097.
+

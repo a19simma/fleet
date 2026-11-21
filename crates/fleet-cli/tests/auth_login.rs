@@ -736,3 +736,59 @@ async fn logout_with_nothing_stored_calls_no_rpc_and_says_so() {
     assert_eq!(stub.with(|s| s.revokes.len()), 0);
     assert!(out.contains("nothing"), "{out}");
 }
+
+#[tokio::test]
+async fn a_transient_poll_failure_is_retried_until_the_approval_arrives() {
+    let stub = Stub::new();
+    stub.with(|s| {
+        s.start = vec![Ok(device_reply())];
+        s.poll = VecDeque::from([
+            Err(Status::unavailable(MARKER)),
+            Err(Status::deadline_exceeded(MARKER)),
+            Ok(approved()),
+        ]);
+    });
+    let url = serve(&stub).await;
+    let browser = FakeBrowser::new(true);
+    let set = empty();
+    let (result, out) = run(&url, &["login", "--device"], &[], &set, &browser).await;
+    result.unwrap();
+    assert_eq!(stub.with(|s| s.polls.len()), 3);
+    assert_eq!(set.keychain.held().as_deref(), Some(TOKEN));
+    assert!(!out.contains(MARKER));
+}
+
+#[tokio::test]
+async fn five_poll_failures_in_a_row_end_the_device_sign_in_with_fixed_text() {
+    let stub = Stub::new();
+    stub.with(|s| {
+        s.start = vec![Ok(device_reply())];
+        s.poll = (0..8).map(|_| Err(Status::unavailable(MARKER))).collect();
+    });
+    let url = serve(&stub).await;
+    let browser = FakeBrowser::new(true);
+    let set = empty();
+    let (result, out) = run(&url, &["login", "--device"], &[], &set, &browser).await;
+    let err = result.unwrap_err();
+    assert!(!err.to_string().contains(MARKER));
+    assert_eq!(stub.with(|s| s.polls.len()), 5);
+    assert_eq!(set.keychain.held(), None);
+    assert!(!out.contains(MARKER));
+}
+
+#[tokio::test]
+async fn logout_fails_when_a_local_copy_could_not_be_removed() {
+    let stub = Stub::new();
+    let url = serve(&stub).await;
+    let set = stores(
+        MemoryStore::new(MemoryMode::Down),
+        MemoryStore::holding(TOKEN),
+    );
+    let browser = FakeBrowser::new(true);
+    let (result, out) = run(&url, &["logout"], &[], &set, &browser).await;
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("incomplete"), "{err}");
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(set.file.held(), None);
+    assert!(out.contains("could not remove the keychain entry"), "{out}");
+}

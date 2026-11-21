@@ -48,6 +48,10 @@ pub const DENIED: &str = "the sign-in was denied in the browser";
 pub const EXPIRED: &str =
     "the sign-in request is unknown, expired or used; run `fleet auth login` again";
 
+/// The text when `logout` could not remove a stored copy of the token.
+pub const LOGOUT_INCOMPLETE: &str =
+    "logout incomplete: a stored copy of the token could not be removed";
+
 /// The text for a token that no store accepted.
 pub const NOT_STORED: &str =
     "signed in, but no store accepted the token, so it was discarded; run `fleet auth login` again";
@@ -66,6 +70,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The listener aborts the sign-in after this many bad requests.
 const MAX_BAD_REQUESTS: u8 = 16;
+const MAX_POLL_FAILURES: u8 = 5;
 
 const MAX_CODE_BYTES: usize = 256;
 const MAX_LABEL_CHARS: usize = 64;
@@ -405,6 +410,17 @@ enum Verdict {
     Empty,
 }
 
+fn transient_accept(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    )
+}
+
 async fn wait_for_code(
     listener: &TcpListener,
     port: u16,
@@ -414,11 +430,19 @@ async fn wait_for_code(
     let end = Instant::now() + total;
     let timed_out = || CliError::Refused(LOOPBACK_TIMEOUT);
     let mut bad = 0_u8;
+    let mut accept_errors = 0_u8;
     loop {
-        let (mut stream, _) = tokio::time::timeout_at(end, listener.accept())
+        let accepted = tokio::time::timeout_at(end, listener.accept())
             .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| CliError::Refused(BIND_FAILED))?;
+            .map_err(|_| timed_out())?;
+        let mut stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(err) if transient_accept(err.kind()) && accept_errors < MAX_BAD_REQUESTS => {
+                accept_errors += 1;
+                continue;
+            }
+            Err(_) => return Err(CliError::Refused(BIND_FAILED)),
+        };
         let verdict = tokio::time::timeout_at(end, serve_one(&mut stream, port, state))
             .await
             .map_err(|_| timed_out())?;
@@ -555,19 +579,27 @@ async fn device(
     out.flush()?;
     let second = ctx.seams.second;
     let mut interval = reply.interval_secs.clamp(1, MAX_POLL_INTERVAL_SECS);
+    let mut failures = 0_u8;
     let end = Instant::now() + seconds(reply.expires_in_secs.min(MAX_REQUEST_SECS), second);
     loop {
         tokio::time::sleep(seconds(interval, second)).await;
         if Instant::now() >= end {
             return Err(CliError::Refused(EXPIRED));
         }
-        let polled = client
+        let polled = match client
             .poll_cli_login(PollCliLoginRequest {
                 poll_secret: reply.poll_secret.clone(),
             })
             .await
-            .map_err(|status| rpc_refusal(&status, EXPIRED))?
-            .into_inner();
+        {
+            Ok(polled) => polled.into_inner(),
+            Err(status) if transient_poll(&status) && failures + 1 < MAX_POLL_FAILURES => {
+                failures += 1;
+                continue;
+            }
+            Err(status) => return Err(rpc_refusal(&status, EXPIRED)),
+        };
+        failures = 0;
         match polled.status() {
             CliPollStatus::Approved => {
                 return Ok(Issued {
@@ -582,6 +614,13 @@ async fn device(
             CliPollStatus::Pending | CliPollStatus::Unspecified => {}
         }
     }
+}
+
+fn transient_poll(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unavailable | Code::DeadlineExceeded | Code::Unknown | Code::Internal
+    )
 }
 
 enum Revoked {
@@ -643,6 +682,7 @@ pub(crate) async fn logout(ctx: &Context<'_>, out: &mut impl Write) -> Result<()
         revoked.push(revoke(ctx, token).await);
     }
     let (keychain, file) = token_store::delete_stored(ctx.stores, &account).await;
+    let incomplete = keychain.is_err() || file.is_err();
     let mut lines = Vec::new();
     if !revoked.is_empty() {
         lines.push(if revoked.iter().all(|r| matches!(r, Revoked::Yes)) {
@@ -667,6 +707,9 @@ pub(crate) async fn logout(ctx: &Context<'_>, out: &mut impl Write) -> Result<()
     for line in lines {
         writeln!(out, "{line}")?;
     }
+    if incomplete {
+        return Err(CliError::Refused(LOGOUT_INCOMPLETE));
+    }
     Ok(())
 }
 
@@ -682,6 +725,22 @@ mod tests {
         EnvSnapshot::capture(&move |name: &str| {
             vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
         })
+    }
+
+    #[test]
+    fn only_connection_level_accept_errors_are_retried() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(transient_accept(kind), "{kind:?}");
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidInput] {
+            assert!(!transient_accept(kind), "{kind:?}");
+        }
     }
 
     type Case = (
