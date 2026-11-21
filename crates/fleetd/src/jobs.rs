@@ -231,7 +231,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         let Some(book) = &self.credentials else {
             return Ok(Vec::new());
         };
-        let login_job = !job.claude_login.is_empty();
+        let login_job = matches!(self.agent.login_dir(job), Ok(Some(_)));
         let work = book.fetch_for(&job.job_id, job.attempt, &self.box_name, login_job);
         let guarded = tokio::select! {
             guarded = self.agent.keep_alive(job, work) => guarded,
