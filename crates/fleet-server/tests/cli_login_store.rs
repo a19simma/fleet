@@ -2,7 +2,11 @@
 //! token expiry. They need a Postgres superuser URL in `DATABASE_URL`. Time comes from a
 //! `ManualClock` started at the real now, so the table checks on `created_at` hold.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code asserts by panicking"
+)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -200,27 +204,72 @@ async fn expired_requests_and_codes_are_invalid(pool: PgPool) {
     let rig = Rig::new(pool);
     let store = rig.store();
     let alice = rig.user("alice").await;
-    let device = approved_device(&store, alice, 1).await;
-    let code = approved_loopback(&rig, &store, alice, 2).await;
-    let fresh = store.start_device(&label(), &key(3)).await.unwrap();
-    rig.clock.advance(Duration::from_secs(61));
+    let approved_poll = approved_device(&store, alice, 1).await;
+    let approved_code = approved_loopback(&rig, &store, alice, 2).await;
+    let unclaimed = store.start_device(&label(), &key(3)).await.unwrap();
+    let pending = store
+        .start_loopback(&challenge(), &state(), port(), &label(), &key(4))
+        .await
+        .unwrap();
+    let audit_before = rig.audit().await;
+    rig.clock.advance(Duration::from_mins(11));
     assert!(matches!(
-        store.exchange(&code, &verifier()).await,
+        store.exchange(&approved_code, &verifier()).await,
         Err(CliLoginError::Invalid)
     ));
     assert!(matches!(
-        store.claim_code(alice, &fresh.sign_in_code).await,
-        Ok(_)
-    ));
-    rig.clock.advance(Duration::from_mins(10));
-    assert!(matches!(
-        store.poll(&device).await.unwrap(),
+        store.poll(&approved_poll).await.unwrap(),
         PollOutcome::Invalid
     ));
+    assert!(matches!(
+        store.claim_code(alice, &unclaimed.sign_in_code).await,
+        Err(CliLoginError::Invalid)
+    ));
+    assert!(matches!(
+        store
+            .decide(alice, &handle(&pending.handle), Decision::Approve)
+            .await,
+        Err(CliLoginError::Invalid)
+    ));
+    assert!(
+        store
+            .describe(alice, &handle(&pending.handle))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rig.audit().await, audit_before);
+    assert_eq!(
+        rig.count("SELECT count(*) FROM cli_login_code_failure")
+            .await,
+        1
+    );
     assert_eq!(
         rig.count("SELECT count(*) FROM api_tokens WHERE origin = 'cli_login'")
             .await,
         0
+    );
+    assert_eq!(
+        rig.count("SELECT count(*) FROM cli_login_request WHERE status = 'approved'")
+            .await,
+        2
+    );
+    assert_eq!(
+        rig.count("SELECT count(*) FROM cli_login_request WHERE status = 'pending'")
+            .await,
+        2
+    );
+    assert_eq!(
+        rig.count("SELECT count(*) FROM cli_login_request WHERE claimed_by IS NOT NULL")
+            .await,
+        1
+    );
+    let fresh = store.start_device(&label(), &key(5)).await.unwrap();
+    assert!(store.claim_code(alice, &fresh.sign_in_code).await.is_ok());
+    assert_eq!(
+        rig.count("SELECT count(*) FROM cli_login_request WHERE claimed_by IS NOT NULL")
+            .await,
+        2
     );
 }
 
