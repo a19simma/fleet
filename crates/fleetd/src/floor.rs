@@ -452,14 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_is_always_dont_ask() {
-        let mut p = profile(&["Bash"], &["Bash(rm *)"]);
-        assert_eq!(apply(&p, &ceilings()).permission_mode, "dontAsk");
-        p = Profile::default();
-        assert_eq!(apply(&p, &ceilings()).permission_mode, "dontAsk");
-    }
-
-    #[test]
     fn deny_holds_the_whole_floor_without_duplicates_for_any_input() {
         for p in [
             Profile::default(),
@@ -568,29 +560,5 @@ mod tests {
             MODEL_DENIED_REASON,
             "profile invalid: profile model is not in the box allowlist"
         );
-    }
-
-    #[test]
-    fn tools_pass_only_with_the_stamp() {
-        assert!(check_tools_stamp(true, true).is_ok());
-        assert_eq!(check_tools_stamp(true, false), Err(ToolsNotGranted));
-        assert!(check_tools_stamp(false, false).is_ok());
-        assert!(check_tools_stamp(false, true).is_ok());
-    }
-
-    #[test]
-    fn tools_denied_reason_is_fixed() {
-        assert_eq!(
-            TOOLS_DENIED_REASON,
-            "profile invalid: profile tools are not granted by the server"
-        );
-    }
-
-    #[test]
-    fn model_passes_through() {
-        let mut p = profile(&[], &[]);
-        p.model = Some("m".to_owned());
-        assert_eq!(apply(&p, &ceilings()).model.as_deref(), Some("m"));
-        assert_eq!(apply(&Profile::default(), &ceilings()).model, None);
     }
 }

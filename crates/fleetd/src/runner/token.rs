@@ -325,15 +325,11 @@ mod tests {
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Request, Response, Status};
 
-    use crate::agent_config::{JOB_EMAIL, JOB_NAME};
-    use crate::cred::{CredentialBook, CredentialClient, CredentialFailure};
+    use crate::cred::{CredentialBook, CredentialClient};
     use crate::envd::{NOTE_COVERAGE_REDUCED, ReleasedEnvironment};
     use crate::poller::channel;
-    use crate::runner::Ctl;
-    use crate::runner::ci::{PollStop, Watched};
     use crate::runner::{AgentRunner, Reporter, RunConfig, Scope};
     use crate::workspace::RepoPolicy;
-    use fleet_proto::PRECONDITION_APP_MINT_CAP;
 
     const HOLDER: &str = "holder-pat-0123456789abcdef";
     const AGENT: &str = "agent-key-0123456789abcdef";
@@ -548,13 +544,6 @@ mod tests {
             token_host,
         )
         .await
-    }
-
-    async fn fixture_refusing(
-        refusal: Status,
-        clock: Arc<dyn crate::cred::Clock>,
-    ) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_full(true, "anthropic_api_key", true, clock, Some(refusal), None).await
     }
 
     async fn fixture_full(
@@ -811,29 +800,6 @@ mod tests {
         let (runner, _book, dir) = fixture_clocked(true, "anthropic_api_key", true, clock).await?;
         let env = env_of(&runner, dir.path(), Scope::Push("job1")).await?;
         assert_eq!(value(&env, "GH_TOKEN"), Some(APP_TOKEN));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_failed_refresh_fails_the_step_and_spawns_nothing()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let clock = Arc::new(Clock((EXPIRES_MS - 5 * 60 * 1000).into()));
-        let refusal = Status::failed_precondition(PRECONDITION_APP_MINT_CAP);
-        let (runner, _book, dir) = fixture_refusing(refusal, clock).await?;
-        let got = runner
-            .helper(
-                Path::new("/usr/bin/env"),
-                dir.path(),
-                &[],
-                Scope::Push("job1"),
-            )
-            .await;
-        assert_eq!(
-            got.err(),
-            Some(crate::proc::CaptureError::Credentials(
-                CredentialFailure::MintCap
-            ))
-        );
         Ok(())
     }
 
@@ -1303,29 +1269,6 @@ mod tests {
         Ok(())
     }
 
-    fn identity_of(env: &[(String, String)]) -> [Option<&str>; 4] {
-        [
-            "GIT_AUTHOR_NAME",
-            "GIT_AUTHOR_EMAIL",
-            "GIT_COMMITTER_NAME",
-            "GIT_COMMITTER_EMAIL",
-        ]
-        .map(|key| value(env, key))
-    }
-
-    const BOT: [Option<&str>; 4] = [
-        Some(BOT_NAME),
-        Some(BOT_EMAIL),
-        Some(BOT_NAME),
-        Some(BOT_EMAIL),
-    ];
-    const FIXED: [Option<&str>; 4] = [
-        Some(JOB_NAME),
-        Some(JOB_EMAIL),
-        Some(JOB_NAME),
-        Some(JOB_EMAIL),
-    ];
-
     #[tokio::test]
     async fn an_app_job_pushes_and_runs_gh_with_the_installation_token()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1338,82 +1281,6 @@ mod tests {
         }
         let env = env_of(&runner, dir.path(), Scope::Gh("job1")).await?;
         assert_eq!(value(&env, "GH_ENTERPRISE_TOKEN"), None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_app_job_agent_env_carries_the_bot_and_never_the_token()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, _dir) = fixture_app().await?;
-        let env = spec_env(&runner, "job1", JobKind::Agent);
-        assert_eq!(identity_of(&env), BOT);
-        assert!(value(&env, "GH_TOKEN").is_none());
-        assert!(env.iter().all(|(_, v)| v != APP_TOKEN));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_pat_job_and_a_runner_with_no_book_keep_the_fixed_identity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, _dir) = fixture(true).await?;
-        assert_eq!(
-            identity_of(&spec_env(&runner, "job1", JobKind::Agent)),
-            FIXED
-        );
-        assert_eq!(
-            identity_of(&spec_env(&runner, "job2", JobKind::Agent)),
-            FIXED
-        );
-        let (bare, _book, _dir) = fixture(false).await?;
-        assert_eq!(identity_of(&spec_env(&bare, "job1", JobKind::Agent)), FIXED);
-        let (app, _book, _dir) = fixture_app().await?;
-        assert_eq!(identity_of(&spec_env(&app, "job2", JobKind::Agent)), FIXED);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_fallback_commit_env_carries_the_bot_for_an_app_job_only()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (app, _book, dir) = fixture_app().await?;
-        let env = env_of(&app, dir.path(), Scope::Tree("job1", dir.path())).await?;
-        assert_eq!(identity_of(&env), BOT);
-        assert!(env.iter().all(|(_, v)| v != APP_TOKEN));
-        let env = env_of(&app, dir.path(), Scope::Tree("job2", dir.path())).await?;
-        assert_eq!(identity_of(&env), FIXED);
-        let (pat, _book, dir) = fixture(true).await?;
-        let env = env_of(&pat, dir.path(), Scope::Tree("job1", dir.path())).await?;
-        assert_eq!(identity_of(&env), FIXED);
-        let (bare, _book, dir) = fixture(false).await?;
-        let env = env_of(&bare, dir.path(), Scope::Tree("job1", dir.path())).await?;
-        assert_eq!(identity_of(&env), FIXED);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_codex_or_kimi_app_job_carries_the_bot_and_a_pat_job_the_fixed_identity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (mut app, _book, dir) = fixture_with(true, "codex_api_key", true).await?;
-        app.config.codex_bin = "codex-fake".into();
-        assert_eq!(
-            identity_of(&spec_pairs(&codex_spec(&app, dir.path(), "job1"))),
-            BOT
-        );
-        let (mut pat, _book, dir) = fixture_kind(true, "codex_api_key").await?;
-        pat.config.codex_bin = "codex-fake".into();
-        assert_eq!(
-            identity_of(&spec_pairs(&codex_spec(&pat, dir.path(), "job1"))),
-            FIXED
-        );
-        let (app, _book, dir) = fixture_with(true, "kimi_membership_key", true).await?;
-        assert_eq!(
-            identity_of(&spec_pairs(&kimi_spec(&app, dir.path(), "job1"))),
-            BOT
-        );
-        let (pat, _book, dir) = fixture_kind(true, "kimi_membership_key").await?;
-        assert_eq!(
-            identity_of(&spec_pairs(&kimi_spec(&pat, dir.path(), "job1"))),
-            FIXED
-        );
         Ok(())
     }
 
@@ -1492,165 +1359,6 @@ mod tests {
             }
             assert!(record.truncated);
         }
-        Ok(())
-    }
-
-    const PR: &str = "https://example.invalid/o/r/pull/1";
-    const RUN_LINK: &str = "https://example.invalid/actions/runs/9/job/41";
-
-    fn job1() -> Job {
-        Job {
-            job_id: "job1".into(),
-            repo: "o/r".into(),
-            ..Job::default()
-        }
-    }
-
-    fn due_clock() -> Arc<Clock> {
-        Arc::new(Clock((EXPIRES_MS - 5 * 60 * 1000).into()))
-    }
-
-    fn refusals() -> [(Status, CredentialFailure); 2] {
-        [
-            (
-                Status::failed_precondition(PRECONDITION_APP_MINT_CAP),
-                CredentialFailure::MintCap,
-            ),
-            (
-                Status::permission_denied("lease"),
-                CredentialFailure::LeaseMismatch,
-            ),
-        ]
-    }
-
-    #[tokio::test]
-    async fn an_allowlist_refusal_stays_refused_on_every_later_lease()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in [
-            (
-                Status::failed_precondition(fleet_proto::PRECONDITION_APP_REPO),
-                CredentialFailure::RepoRefused,
-            ),
-            (
-                Status::failed_precondition(fleet_proto::PRECONDITION_APP_INSTALLATION),
-                CredentialFailure::InstallationRefused,
-            ),
-        ] {
-            let (runner, _book, _dir) = fixture_refusing(refusal, due_clock()).await?;
-            let source = Arc::new(runner).token_source("job1");
-            for _ in 0..3 {
-                assert_eq!(source.lease().await.err(), Some(want));
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_is_returned_by_check_pr_and_never_read_as_waiting()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let got = runner.check_pr(&job1(), dir.path(), PR).await;
-            assert_eq!(got, Err(want));
-        }
-        let (runner, _book, dir) =
-            fixture_clocked(true, "anthropic_api_key", true, due_clock()).await?;
-        assert!(runner.check_pr(&job1(), dir.path(), PR).await.is_ok());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_is_returned_by_failure_log_and_a_missing_url_is_none()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let got = runner
-                .failure_log(&job1(), dir.path(), Some(RUN_LINK))
-                .await;
-            assert_eq!(got, Err(want));
-            assert_eq!(
-                runner.failure_log(&job1(), dir.path(), None).await,
-                Ok(None)
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_stops_the_poll_with_its_reason()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let mut last = None;
-            let got = runner.poll_ci(&job1(), dir.path(), PR, "", &mut last).await;
-            assert!(
-                matches!(got, Err(PollStop::Credentials(failure)) if failure == want),
-                "{got:?}"
-            );
-        }
-        Ok(())
-    }
-
-    fn ctl() -> (tokio::sync::watch::Sender<bool>, Ctl) {
-        let (trigger, shutdown) = crate::poller::Shutdown::channel();
-        (
-            trigger,
-            Ctl {
-                deadline: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(60))),
-                shutdown,
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_ends_the_ci_watch_as_failed_with_its_reason()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let (_shutdown, mut ctl) = ctl();
-            let got = runner.watch_ci(&job1(), dir.path(), PR, "", &mut ctl).await;
-            assert!(
-                matches!(got, Watched::Failed(reason) if reason == want.reason()),
-                "{got:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_while_fetching_the_log_ends_the_watch_as_failed()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let (_shutdown, mut ctl) = ctl();
-            let done = fleet_proto::v1::JobCi {
-                state: fleet_proto::v1::CiState::Failure.into(),
-                url: Some(RUN_LINK.to_owned()),
-                failure_log: None,
-            };
-            let got = runner
-                .attach_log(&job1(), dir.path(), "", &mut ctl, done)
-                .await;
-            assert!(
-                matches!(got, Watched::Failed(reason) if reason == want.reason()),
-                "{got:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_refresh_failure_is_returned_by_existing_pr_and_never_read_as_no_pull_request()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for (refusal, want) in refusals() {
-            let (runner, _book, dir) = fixture_refusing(refusal, due_clock()).await?;
-            let got = runner.existing_pr(&job1(), "swarm/job1", dir.path()).await;
-            assert_eq!(got.err().map(|f| f.error), Some(want.reason()));
-        }
-        let (runner, _book, dir) =
-            fixture_clocked(true, "anthropic_api_key", true, due_clock()).await?;
-        let got = runner.existing_pr(&job1(), "swarm/job1", dir.path()).await;
-        assert!(matches!(got, Ok(None)));
         Ok(())
     }
 
@@ -1853,18 +1561,6 @@ mod tests {
             tokens.lines().collect::<Vec<_>>(),
             [APP_TOKEN, NEW_APP_TOKEN]
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_forgejo_push_child_gets_that_hosts_token_and_askpass_host_only()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, dir) =
-            fixture_hosted((FORGEJO_HOST, "forgejo"), Some("github.com")).await?;
-        let env = env_of(&runner, dir.path(), Scope::Push("job1")).await?;
-        assert_eq!(value(&env, "GH_TOKEN"), Some(FORGEJO_PAT));
-        assert_eq!(value(&env, "FLEETD_ASKPASS_HOST"), Some(FORGEJO_HOST));
-        assert!(env.iter().all(|(_, v)| v != BOX_PAT && v != BOX_ENT));
         Ok(())
     }
 

@@ -359,3 +359,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** A. No non-test constructor gives a plaintext app client, so a feature test needs a production seam. The service relay and CSP rows were not attempted.
 **By:** agent.
 
+
+**Question:** which fleetd part A rows are deleted, and which stay units?
+**Why it arose:** the table marked about 180 units across 19 modules as delete or convert. Red proofs by hand mutation across the whole fleetd suite showed which checks a feature or spawn test already guards.
+**Options:** (A) delete and convert every row; (B) delete only rows whose check made a named feature test fail, keep the rest.
+**Answer:** B. Askpass username branch and env marker (`askpass_process`, `finish`), the kimi legacy-snapshot note text (`runners`), `telemetry_addr` and the spec telemetry port (`runner` agent_exec_telemetry, `systemd_launcher`), and four `floor` units (permission mode, tools stamp, tools denied reason, model) fail a feature test when the check is removed. Those ten units are deleted. Mutating the enrol_store expiry filter, the cred holder check and the connect_proxy byte counter failed nothing, so those rows stay.
+**By:** agent.
+
+**Question:** move the agent_exec forwarder, broker, fetch, connect_proxy and bin client units into `tests/`?
+**Why it arose:** their types are public, but each moved test needs a rewritten helper block and its own red proof.
+**Options:** (A) move now; (B) leave in place and record.
+**Answer:** B. Moving them without a per-check red proof would delete untested cover. The `config`, `feed` and `fetch_service` rows use private modules and need a visibility change, which the brief forbids. They stay KEEP.
+**By:** agent.
+
+**Question:** which fleetd part B and C rows are deleted, and which stay units?
+**Why it arose:** the table marked profile_apply, update and runner::token rows as covered by feature tests; jobs, jobsock, forge, hook, limit, workspace and runtime rows needed new feature tests.
+**Options:** (A) delete and convert every row; (B) delete a unit only when a mutation of the production check failed it and also failed a covering feature test, keep the rest.
+**Answer:** B. 43 profile_apply units (mapping and refusal rows, golden output rows), 3 update version-gate units and 13 runner::token units were deleted after 107 scripted mutations. Validator tables, boundary caps, floor-merge and prompt rows stay as table KEEP rows. The jobs wiring rows, jobsock listener, forge::http, hook peer-uid, limit, workspace and runtime rows stay: no mutation of their checks failed a feature test and a conversion needs a real second uid, private Stream internals or a credential-bound runner.
+**By:** agent.
