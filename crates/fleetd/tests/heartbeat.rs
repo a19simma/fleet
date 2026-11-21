@@ -99,7 +99,7 @@ async fn store_with(dir: &TempDir, events: usize) -> Store {
         &dir.path().join("q.db"),
         Limits {
             max_bytes: u64::MAX,
-            max_age: Duration::from_secs(14 * 86_400),
+            max_age: Duration::from_hours(14 * 24),
         },
     )
     .await

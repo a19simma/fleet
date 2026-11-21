@@ -24,7 +24,7 @@ use tower::ServiceExt;
 
 const BIG: Limits = Limits {
     max_bytes: u64::MAX,
-    max_age: Duration::from_secs(14 * 86_400),
+    max_age: Duration::from_hours(14 * 24),
 };
 
 fn identity() -> Identity {

@@ -596,8 +596,8 @@ mod tests {
     fn renew_wait_is_two_thirds_clamped() {
         let timing = Timing::default();
         assert_eq!(
-            timing.renew_wait(Duration::from_secs(86_400)),
-            Duration::from_secs(57_600)
+            timing.renew_wait(Duration::from_hours(24)),
+            Duration::from_hours(16)
         );
         assert_eq!(
             timing.renew_wait(Duration::from_secs(3)),
@@ -608,8 +608,8 @@ mod tests {
             Duration::from_secs(18)
         );
         assert_eq!(
-            timing.renew_wait(Duration::from_secs(10 * 86_400)),
-            Duration::from_secs(86_400)
+            timing.renew_wait(Duration::from_hours(10 * 24)),
+            Duration::from_hours(24)
         );
         let odd = Timing {
             min_wait: Duration::from_secs(50),
