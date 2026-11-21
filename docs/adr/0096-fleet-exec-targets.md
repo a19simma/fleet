@@ -1,6 +1,6 @@
 # `fleet exec` targets
 
-Status: Proposed 2026-11-20. Built so far: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode), including the end of a Job-target shell when the Job ends. The server relay and `ListShellTargets` (`crates/fleet-server/src/service/shell.rs`, behind `FLEET_BOX_SHELL`, built not wired) are built. The CLI (`crates/fleet-cli/src/exec.rs`) with a `nucleo-picker` fuzzy picker and a numbered-list fallback is built and runs through `fleet exec`; the server flag `FLEET_BOX_SHELL` stays off by default, so the command is built, not wired. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
+Status: Proposed 2026-11-20. Built, gated off: the fleetd shell service (`crates/fleetd/src/shell.rs`, started in managed mode), including the end of a Job-target shell when the Job ends. The server relay and `ListShellTargets` (`crates/fleet-server/src/service/shell.rs`, behind `FLEET_BOX_SHELL`) are built. The CLI (`crates/fleet-cli/src/exec.rs`) with a `nucleo-picker` fuzzy picker and a numbered-list fallback is built and runs through `fleet exec`; the server flag `FLEET_BOX_SHELL` stays off by default and the egress floor probe (ADR-0092) has not run, so the command is built, gated off. Builds on ADR-0031, ADR-0090 and ADR-0095. Amends ADR-0090 (the Job-target shell uid).
 
 ## Context
 

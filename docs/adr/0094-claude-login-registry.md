@@ -1,6 +1,6 @@
 # Claude login registry
 
-Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and no image sets it yet, so no runtime path reports a login. Nothing yet routes a Job to a login (ADR-0095). Builds on ADR-0087, ADR-0090 and ADR-0091. Builds on ADR-0040.
+Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and no image sets it yet, so no runtime path reports a login. Job routing to a login is built and wired (ADR-0095), but a login Job runs only where `FLEETD_LOGINS_DIR` is set, so it is also not wired on a deployed box. Builds on ADR-0087, ADR-0090 and ADR-0091. Builds on ADR-0040.
 
 ## Context
 

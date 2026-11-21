@@ -30,6 +30,33 @@ The K tasks need no gate: they run the spike's image with a stub `claude` and a 
 
 Parallel waves after the gates: SBX-2; then SBX-3, SBX-6a; then SBX-4, SBX-6a; then SBX-5, SBX-8, SBX-12. The spike and the homelab tasks run beside all of them, and start before the gates.
 
+## Task status
+
+State on branch `box-setup` at 2026-11-21. "Wired" means a runtime path calls it. Homelab rows record this repo's view only.
+
+| ID | Status |
+|---|---|
+| SBX-0 | Folded into ADR-0087; no findings file in this directory |
+| SBX-1 | Done: ADR-0087 amended, README row, glossary terms |
+| SBX-S1a, SBX-S1b | Dropped with the lease design (header note) |
+| SBX-H1 to SBX-H9 | Homelab repo, not tracked here |
+| SBX-H10 | Waits for SBX-9 and Gate R |
+| SBX-K1 to SBX-K4 | Static box manifests in `deploy/sandbox/`; spike results not recorded in this repo |
+| SBX-2 | Partly built: `ClaudeLogin` kind, `MAX_LOGINS_PER_USER`, `LoginName`; `MAX_SANDBOXES_PER_USER` and `MAX_REPLICAS_PER_LOGIN` dropped |
+| SBX-3 | Partly built: resident `claude_login` credential and claim routing (ADR-0094, ADR-0095); `FLEET_STORED_CLAUDE_TOKEN` and the `PutCredential` refusal not built |
+| SBX-4 | Built and wired (ADR-0089) |
+| SBX-5 | Built and wired in managed mode (ADR-0089, ADR-0095) |
+| SBX-6a | Built, gated off (ADR-0090) |
+| SBX-6b | Built, gated off (ADR-0090, ADR-0096) |
+| SBX-6c | Dropped 2026-11-20 |
+| SBX-7 | Replaced by the login registry (ADR-0094, built, not wired) and the wizard |
+| SBX-8 | Superseded by ADR-0088; reconciler built and wired |
+| SBX-9, SBX-10, SBX-11, SBX-14 | Not built |
+| SBX-12, SBX-13 | Dropped with the lease design (header note) |
+| SBX-15 | Built and wired; login step gated off with the shell |
+| SBX-16 | Out of scope |
+| SBX-17 | Built, gated off |
+
 ## Spikes and research
 
 | ID | Slice | Output | Dep |
@@ -113,11 +140,11 @@ These tasks put one static box pod on the sandbox node with the spike's image be
 | SBX-14 | Final removal of the stored path. Delete `CredentialKind::ClaudeSubscriptionToken`, the `FLEET_STORED_CLAUDE_TOKEN` flag, the purge command and the notice code. Add a migration that drops the stored rows. Rewrite every ADR status line, `docs/adr/README.md` row and doc that names the kind. Runs one release after the flag defaults off, with the maintainer's approval. | `crates/`, `docs/` | 11, SBX-9 pass |
 | SBX-15 | Built: `fleet box setup` wizard (`crates/fleet-cli/src/setup.rs`) with the in-box Claude login as one step, a Git and secrets pointer and a smoke Job. Needs the box shell, which is flag off. Replaces the earlier `fleet login claude`, which no longer exists as a command. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/` (login create check) | 2, 5, 6b |
 | SBX-16 | Out of scope for Route B. `fleet setup-token`. Row and note kept, no acceptance work. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/cred/` | 3 |
-| SBX-17 | Next phase, not built in this round. `fleet exec`, a fuzzy picker over the User's box and its running jobs. Details below. | `crates/fleet-cli/src/` | 5, 6b, 15 |
+| SBX-17 | Built, gated off (ADR-0096). `fleet exec`, a fuzzy picker over the User's box and its running jobs. Details below. | `crates/fleet-cli/src/` | 5, 6b, 15 |
 
-## Next-phase tasks
+## Wizard and exec tasks
 
-SBX-15 is built. SBX-17 is the next phase and is not built in this round. SBX-16 is out of scope.
+SBX-15 is built and wired, and its login step needs the box shell. SBX-17 is built. Both are gated off with the shell: `FLEET_BOX_SHELL` defaults to off and the egress floor probe has not run. SBX-16 is out of scope.
 
 ### SBX-15: `fleet box setup` wizard
 

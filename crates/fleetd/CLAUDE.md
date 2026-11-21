@@ -100,3 +100,8 @@
 - **Marker guard.** The container tests return early with a skip message unless `/etc/fleet-it` exists, so a plain `cargo test` on a laptop runs none of them.
 - **The shim's env parse is a shell loop, not systemd's.** It strips one pair of quotes per line and does not undo the `\\` and `\"` escapes of `render_env_file`; a test value holding either needs the agent to record the variable itself.
 - **The caches are the named volumes `fleet-it-target` and `fleet-it-cargo`.** Remove them to force a cold build.
+
+## Sandbox traps
+
+- **`bg_command` and runner `setsid` tests fail in the sandbox.** The sandbox has no `kill` binary, and these tests shell out to it. They fail the same way on `main`. Run them on a host with `kill`, and do not patch the tests around the sandbox.
+- **`passwd` home is field index 5.** `passwd_uid_home` in `shell.rs` read field 4 (gecos) as the home and opened shells in the wrong directory. The fields are `name:pw:uid:gid:gecos:home:shell`; after taking the uid with `nth(1)`, the home is `nth(2)`. A test must use a gecos value that differs from the home.

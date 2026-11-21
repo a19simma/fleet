@@ -11,7 +11,7 @@ Status: journey test written, step 1 not yet covered (`fleet auth login` is not 
 
 | # | User does | User sees |
 |---|---|---|
-| 1 | Installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` prints a verification URL and a code and ends with "signed in"; `fleet auth status` prints the username |
+| 1 | Not built until T13 (ADR-0097, Proposed): installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` prints a verification URL and a code and ends with "signed in"; `fleet auth status` prints the username |
 | 2 | Runs `fleet box setup` | "no box yet, adding one", then "box sbx-N starting", then "box sbx-N ready" |
 | 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard starts `claude` in the Box shell and the `claude` login prompt shows a URL |
 | 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; wizard prints "login personal ready (1 of 5)" |

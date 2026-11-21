@@ -1,6 +1,6 @@
 # Job login routing
 
-Status: Proposed 2026-11-20. Built so far: the `jobs.claude_login` column, submit validation, the claim filter, the fleetd runner env, `fleet submit --login` and `--no-login`, and the box and login lines of `fleet status`. Not built: login inheritance for CI fix Jobs, batch submit and the web submit form. Builds on ADR-0069, ADR-0087, ADR-0089 and ADR-0094. Amends ADR-0044 (the Claude runner sets no token variable for a login Job).
+Status: Proposed 2026-11-20. Built and wired in submit, claim and the fleetd runner; a login Job runs only on a box whose fleetd has `FLEETD_LOGINS_DIR`, which no image sets yet (ADR-0094). Built: the `jobs.claude_login` column, submit validation, the claim filter, the fleetd runner env, `fleet submit --login` and `--no-login`, and the box and login lines of `fleet status`. Not built: login inheritance for CI fix Jobs, batch submit and the web submit form. Builds on ADR-0069, ADR-0087, ADR-0089 and ADR-0094. Amends ADR-0044 (the Claude runner sets no token variable for a login Job).
 
 ## Context
 

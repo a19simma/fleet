@@ -1,6 +1,6 @@
 # Box shell
 
-Status: Proposed 2026-11-20. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`) is built, not wired: the flag defaults to off, fleetd's `ServeShell` loop and the `fleet exec` client (ADR-0096) are built, and the flag keeps the whole path off until it is enabled. Phase 1 builds none of it. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the Job's uid. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092.
+Status: Proposed 2026-11-20. Built, gated off. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`), fleetd's `ServeShell` loop (started in managed mode, ends a Job-target shell when the Job ends) and the clients `fleet exec` (ADR-0096) and the `fleet box setup` wizard are built and have runtime callers. `FLEET_BOX_SHELL` defaults to off and the egress floor probe (`deploy/boxes/probe-egress.sh`, ADR-0092) has not run, so no deployed server serves the shell. The journey test turns the flag on against fakes. Phase 1 builds none of it. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the Job's uid. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092.
 
 ## Context
 
@@ -27,7 +27,7 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 - A session ends with one `ended` frame to the client and a `close` frame to fleetd. The reasons are `EXITED` (fleetd sent `ended`; its `exit_code` is relayed), `CLIENT_CLOSED`, `IDLE`, `HARD_LIMIT`, `BOX_GONE`, `PAIRING_EXPIRED` and `REFUSED` (oversize data frame, client frame rate over the cap, a malformed or repeated `open`). A box-side `ended` with reason `IDLE` or `HARD_LIMIT` keeps that reason in the audit row.
 - Data frames over `SHELL_FRAME_MAX` from either side end the session. The decoder limit is `SHELL_FRAME_MAX` plus 4096 bytes of framing. Limits are injected through `ShellLimits`; the server default is the `fleet-core` constants, 60 s pairing and 200 client frames per second.
 - The `shell_session` row holds user, box, target kind, Job id, `client_kind`, `admin_override`, start, end, end reason and the two byte counts. `admin_override` is true when the caller does not own the box. A row is closed once and never deleted.
-- A Job-target `open` is accepted only for a `RUNNING` Job of the box owner on that box. The server checks at open only and does not watch the Job afterwards. fleetd is to end the shell when the Job ends (ADR-0096), which is not built. fleetd does not re-check ownership.
+- A Job-target `open` is accepted only for a `RUNNING` Job of the box owner on that box. The server checks at open only and does not watch the Job afterwards. fleetd ends the shell when the Job ends (ADR-0096, built). fleetd does not re-check ownership.
 
 ## Consequences
 
