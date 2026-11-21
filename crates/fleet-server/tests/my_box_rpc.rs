@@ -13,6 +13,7 @@ use fleet_proto::v1::GetMyBoxRequest;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
 use fleet_server::auth::{BearerAuth, Caller, Credential, MY_BOX_NEEDS_USER_TOKEN, OUT_OF_SCOPE};
+use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
     BoxControl, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
     FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
@@ -233,7 +234,7 @@ async fn a_full_node_refuses_the_add_with_the_slot_text(pool: PgPool) {
     assert_eq!(err.message(), NO_FREE_SLOT);
     assert_eq!(box_rows(&rig).await, 1);
     assert_eq!(rig.fake.pod_names().len(), 1);
-    assert_eq!(rig.fake.calls().len(), calls);
+    assert_eq!(rig.fake.calls()[calls..], [Op::ListPods]);
     let last = audit(&rig).await.pop().unwrap();
     assert_eq!(
         (last.0, last.1.as_str(), last.2),
