@@ -12,7 +12,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fleet_core::LoginName;
 use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
@@ -32,6 +32,12 @@ pub const LOGINS_DIR_ENV: &str = "FLEETD_LOGINS_DIR";
 
 /// Time between status sweeps.
 pub const LOGIN_REPORT_PERIOD: Duration = Duration::from_secs(30 * 60);
+
+/// Time between status sweeps of a login that is not yet reported ready.
+pub const LOGIN_WATCH_PERIOD: Duration = Duration::from_secs(10);
+
+/// How long after first seeing a login directory the fast watch keeps checking it.
+pub const LOGIN_WATCH_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// Longest a `claude auth status` run may take.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -170,6 +176,41 @@ impl fmt::Display for ReporterError {
 
 impl std::error::Error for ReporterError {}
 
+/// Tracks which logins the fast watch still has to check.
+#[derive(Debug)]
+struct Watch {
+    window: Duration,
+    seen: std::collections::BTreeMap<LoginName, (Instant, bool)>,
+}
+
+impl Watch {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            seen: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn pending(&mut self, names: &[LoginName], now: Instant) -> Vec<LoginName> {
+        self.seen.retain(|name, _| names.contains(name));
+        let window = self.window;
+        names
+            .iter()
+            .filter(|name| {
+                let (first, ready) = self.seen.entry((*name).clone()).or_insert((now, false));
+                !*ready && now.saturating_duration_since(*first) < window
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn settle(&mut self, name: &LoginName, ready: bool) {
+        if let Some(entry) = self.seen.get_mut(name) {
+            entry.1 = ready;
+        }
+    }
+}
+
 /// Sweeps the logins root and reports each login to the server.
 pub struct LoginReporter {
     channel: Channel,
@@ -177,6 +218,8 @@ pub struct LoginReporter {
     claude_bin: PathBuf,
     root: PathBuf,
     period: Duration,
+    watch_period: Duration,
+    watch_window: Duration,
 }
 
 impl fmt::Debug for LoginReporter {
@@ -208,6 +251,8 @@ impl LoginReporter {
             claude_bin,
             root,
             period: LOGIN_REPORT_PERIOD,
+            watch_period: LOGIN_WATCH_PERIOD,
+            watch_window: LOGIN_WATCH_WINDOW,
         })
     }
 
@@ -218,33 +263,59 @@ impl LoginReporter {
         self
     }
 
-    /// Sweeps once now and then once per period until `shutdown` resolves.
+    /// Replaces the time between fast checks of a login that is not ready,
+    /// [`LOGIN_WATCH_PERIOD`] by default, and how long a login stays on that watch,
+    /// [`LOGIN_WATCH_WINDOW`] by default.
+    #[must_use]
+    pub const fn with_watch(mut self, period: Duration, window: Duration) -> Self {
+        self.watch_period = period;
+        self.watch_window = window;
+        self
+    }
+
+    /// Sweeps once now and then once per period until `shutdown` resolves. Between full
+    /// sweeps, a login that is not yet ready is checked every watch period for the watch
+    /// window after it first appears, so a sign-in just finished is reported in seconds.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
-        let mut tick = tokio::time::interval(self.period);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut full = tokio::time::interval(self.period);
+        full.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut fast = tokio::time::interval(self.watch_period);
+        fast.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut watch = Watch::new(self.watch_window);
         tokio::pin!(shutdown);
         loop {
-            let sweep = async {
-                tick.tick().await;
-                self.sweep().await;
+            let step = async {
+                tokio::select! {
+                    _ = full.tick() => self.sweep_watched(&mut watch, true).await,
+                    _ = fast.tick() => self.sweep_watched(&mut watch, false).await,
+                }
             };
             tokio::select! {
                 () = &mut shutdown => return,
-                () = sweep => {}
+                () = step => {}
             }
         }
     }
 
     /// Checks and reports every login directory once.
     pub async fn sweep(&self) {
+        self.sweep_watched(&mut Watch::new(self.watch_window), true)
+            .await;
+    }
+
+    async fn sweep_watched(&self, watch: &mut Watch, everything: bool) {
         let mut client = FleetLoginsClient::new(self.channel.clone());
-        for name in login_names(&self.root) {
+        let all = login_names(&self.root);
+        let pending = watch.pending(&all, Instant::now());
+        let names = if everything { all } else { pending };
+        for name in names {
             let dir = self.root.join(name.as_str());
             let (state, expires_at_ms) = match check(&self.claude_bin, &dir).await {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
                 Check::Unknown => continue,
             };
+            watch.settle(&name, state == LoginState::Ready);
             self.send(&mut client, &name, state, expires_at_ms).await;
         }
     }
@@ -273,5 +344,33 @@ impl LoginReporter {
             Ok(Err(status)) => tracing::warn!(code = ?status.code(), "login report failed"),
             Err(_) => tracing::warn!("login report failed: timed out"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(raw: &str) -> LoginName {
+        LoginName::new(raw).expect("valid login name")
+    }
+
+    #[test]
+    fn a_new_login_is_watched_until_ready_or_the_window_ends() {
+        let mut watch = Watch::new(Duration::from_secs(100));
+        let start = Instant::now();
+        let names = [name("personal"), name("work")];
+        assert_eq!(watch.pending(&names, start), names.to_vec());
+
+        watch.settle(&name("personal"), true);
+        watch.settle(&name("work"), false);
+        let soon = start + Duration::from_secs(50);
+        assert_eq!(watch.pending(&names, soon), vec![name("work")]);
+
+        let late = start + Duration::from_secs(101);
+        assert_eq!(watch.pending(&names, late), Vec::<LoginName>::new());
+
+        let fresh = [name("later")];
+        assert_eq!(watch.pending(&fresh, late), fresh.to_vec());
     }
 }
