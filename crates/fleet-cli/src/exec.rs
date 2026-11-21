@@ -1319,6 +1319,7 @@ mod tests {
             }
         }
 
+        #[expect(clippy::unwrap_in_result, reason = "test fake")]
         fn watch(&mut self) -> Result<(), CliError> {
             self.log.lock().unwrap().push("watch");
             Ok(())
@@ -1364,6 +1365,7 @@ mod tests {
     struct Pick(Arc<Mutex<Vec<&'static str>>>);
 
     impl Picker for Pick {
+        #[expect(clippy::unwrap_in_result, reason = "test fake")]
         fn pick(&mut self, _: &[String]) -> Result<Option<usize>, CliError> {
             self.0.lock().unwrap().push("pick");
             Ok(Some(0))
@@ -1392,7 +1394,6 @@ mod tests {
         ServerFrame::Ended(ShellEnded {
             reason: ShellEndReason::Exited as i32,
             exit_code: code,
-            ..ShellEnded::default()
         })
     }
 
@@ -1455,7 +1456,6 @@ mod tests {
             ended(&ShellEnded {
                 reason: ShellEndReason::Exited as i32,
                 exit_code,
-                ..ShellEnded::default()
             })
         };
         assert!(code(Some(0)).is_ok());

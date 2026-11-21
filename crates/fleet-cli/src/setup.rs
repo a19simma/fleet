@@ -1236,7 +1236,7 @@ mod tests {
     #[test]
     fn only_a_server_unavailable_refusal_is_transient() {
         let status = tonic::Status::unavailable("x");
-        assert!(is_transient(&crate::box_cmd::refuse_logins(&status)));
+        assert!(is_transient(&refuse_logins(&status)));
         assert!(is_transient(&refuse_job(Code::Unavailable)));
         assert!(!is_transient(&refuse_job(Code::Internal)));
         assert!(!is_transient(&CliError::Refused(LOGIN_NOT_READY)));
