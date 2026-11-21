@@ -1,6 +1,6 @@
 # Journey: set up a box and run a Job in it
 
-Status: journey test written, step 1 not yet covered (`fleet auth login` is not built, the test starts from an issued per-user token). Stage: alpha (docs/features.md).
+Status: journey test written, step 1 covered up to the browser (the test stands in for the browser and the passkey). Stage: alpha (docs/features.md).
 
 - **User**: a signed-up fleet User with no box and a Claude Pro or Max account.
 - **Critical**: yes. Failure stops the product for every User on Managed Boxes. The feature is alpha, so no probe and no SLO run yet. They start when the feature reaches beta (see Readiness review).
@@ -11,7 +11,7 @@ Status: journey test written, step 1 not yet covered (`fleet auth login` is not 
 
 | # | User does | User sees |
 |---|---|---|
-| 1 | Not built until the fleet auth login task (ADR-0097, Proposed): installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` prints a verification URL and a code and ends with "signed in"; `fleet auth status` prints the username |
+| 1 | Installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` opens the browser (or prints a URL and a code on a remote or headless machine) and ends with "signed in"; `fleet auth status` prints the username and `token_expires` |
 | 2 | Runs `fleet box setup` | "no box yet, adding one", then "box sbx-N starting", then "box sbx-N ready" |
 | 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard makes the login directory with mode 2770 in the Box shell (group `fleet-login`, ADR-0095), starts `claude` there, and the `claude` login prompt shows a URL |
 | 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; the wizard opens the written files to the group; wizard prints "login personal ready (1 of 5)" |

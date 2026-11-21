@@ -11,9 +11,13 @@
 //! file descriptors 0, 1 and 2 at a PTY for each session and plays the User at the master.
 //! One test fn per binary keeps that redirection safe.
 //!
-//! Not covered: journey step 1 (`fleet auth login`, not built, so the test starts from an
-//! already-issued per-user token and runs `fleet auth status`), Kata, Cilium, real Anthropic
-//! sign-in, real Kubernetes scheduling, real systemd units (`it:linux`).
+//! Step 1 runs the real `fleet auth login` loopback sign-in against the in-process server, with a
+//! browser stand-in that approves through the sign-in store and calls the CLI's callback, then
+//! `fleet auth status` on the stored token and `fleet auth logout`. The passkey prompt and the
+//! approval pages are covered by the server's web tests, not here.
+//!
+//! Not covered: the browser and passkey half of step 1, Kata, Cilium, real Anthropic sign-in,
+//! real Kubernetes scheduling, real systemd units (`it:linux`).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -29,7 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use clap::Parser;
-use fleet_cli::{Cli, CliError, run_with_tty};
+use fleet_cli::login::{Browser, LoginSeams};
+use fleet_cli::token_store::{MemoryMode, MemoryStore, StoreSet};
+use fleet_cli::{Cli, CliError, run_with_seams, run_with_stores, run_with_tty};
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
 use fleet_server::auth::BearerAuth;
 use fleet_server::auth::client_verifier::{KeySource, KeySourceError, SystemClock, TokenVerifier};
@@ -40,6 +46,8 @@ use fleet_server::boxes::{
 };
 use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run as admin};
+use fleet_server::cred::cli_login::{CliLogins, Decided, Decision, Handle as CliHandle};
+use fleet_server::cred::clock::SystemClock as CliClock;
 use fleet_server::cred::store::CredentialStore;
 use fleet_server::cred::users::{EnrolTtl, Users};
 use fleet_server::cred::{CredentialService, FileSealer};
@@ -462,8 +470,75 @@ async fn count(pool: &PgPool, sql: &'static str) -> TestResult<i64> {
     Ok(sqlx::query_scalar(sql).fetch_one(pool).await?)
 }
 
+struct ApprovingBrowser {
+    logins: CliLogins,
+    user: i64,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Browser for ApprovingBrowser {
+    fn open(&self, url: &str) -> bool {
+        let Some(handle) = url.rsplit('/').next().and_then(|h| CliHandle::new(h).ok()) else {
+            return false;
+        };
+        let (logins, user) = (self.logins.clone(), self.user);
+        self.runtime.spawn(async move {
+            let Ok(Decided::ApprovedLoopback {
+                auth_code,
+                state,
+                port,
+            }) = logins.decide(user, &handle, Decision::Approve).await
+            else {
+                return;
+            };
+            let code = String::from_utf8(auth_code.expose().to_vec()).unwrap_or_default();
+            let request = format!(
+                "GET /callback?code={code}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                port.get()
+            );
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port.get())).await
+            {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await;
+                let mut reply = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await;
+            }
+        });
+        true
+    }
+}
+
+async fn cli_auth(
+    url: &str,
+    stores: &StoreSet,
+    seams: Option<&LoginSeams>,
+    args: &[&str],
+) -> (Result<(), CliError>, String) {
+    let mut full = vec!["fleet", "--server", url, "auth"];
+    full.extend_from_slice(args);
+    let Ok(parsed) = Cli::try_parse_from(full) else {
+        return (Err(CliError::Usage("parse".into())), String::new());
+    };
+    let mut out = Vec::new();
+    let result = match seams {
+        Some(seams) => run_with_seams(parsed, |_| None, stores, seams, &mut out).await,
+        None => {
+            run_with_stores(
+                parsed,
+                |_| None,
+                stores,
+                false,
+                &mut std::io::empty(),
+                &mut out,
+            )
+            .await
+        }
+    };
+    (result, String::from_utf8_lossy(&out).into_owned())
+}
+
 struct Rig {
     url: String,
+    alice_id: i64,
     pool: PgPool,
     fake: Arc<FakePlatform>,
     alice: String,
@@ -573,7 +648,8 @@ async fn rig(pool: PgPool) -> TestResult<Rig> {
         &Token::new(BOX_TOKEN.to_owned())?,
         Some(&Token::new(STATIC_CLIENT_TOKEN.to_owned())?),
     )
-    .with_users(users.clone());
+    .with_users(users.clone())
+    .with_web_origin(Some("https://fleet.example".to_owned()));
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse()?)?;
     let url = format!("http://{}", incoming.local_addr()?);
     {
@@ -703,6 +779,7 @@ async fn rig(pool: PgPool) -> TestResult<Rig> {
 
     Ok(Rig {
         url,
+        alice_id,
         pool,
         fake,
         alice,
@@ -750,9 +827,35 @@ async fn journey(pool: PgPool) -> TestResult {
     let console_dir = rig.root.join("consoles");
     std::fs::create_dir(&console_dir)?;
 
-    let (status, out) = plain(&url, &alice, &["auth", "status"]).await;
+    let stores = StoreSet::new(
+        Arc::new(MemoryStore::new(MemoryMode::Works)),
+        Arc::new(MemoryStore::new(MemoryMode::Works)),
+    );
+    let seams = LoginSeams::new(
+        Arc::new(ApprovingBrowser {
+            logins: CliLogins::new(rig.pool.clone(), Arc::new(CliClock)),
+            user: rig.alice_id,
+            runtime: tokio::runtime::Handle::current(),
+        }),
+        Duration::from_secs(1),
+    );
+    let (login, out) = cli_auth(&url, &stores, Some(&seams), &["login", "--loopback"]).await;
+    login?;
+    assert!(out.contains("signed in to http://127.0.0.1:"), "{out}");
+    assert!(out.contains("token_source\tkeychain"), "{out}");
+    let (status, out) = cli_auth(&url, &stores, None, &["status"]).await;
     status?;
-    assert!(out.contains("alice"), "{out}");
+    assert!(out.contains("username\talice"), "{out}");
+    assert!(out.contains("token_source\tkeychain"), "{out}");
+    assert!(out.contains("token_expires\t20"), "{out}");
+    let (logout, out) = cli_auth(&url, &stores, None, &["logout"]).await;
+    logout?;
+    assert!(out.contains("revoked the token on the server"), "{out}");
+    let (after, _) = cli_auth(&url, &stores, None, &["status"]).await;
+    assert_eq!(
+        after.err().map(|err| err.to_string()),
+        Some("not signed in, run `fleet auth login`".to_owned())
+    );
 
     let (refused, _) = plain(&url, STATIC_CLIENT_TOKEN, &["box", "add"]).await;
     assert_eq!(
