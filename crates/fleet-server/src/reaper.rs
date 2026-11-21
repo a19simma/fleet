@@ -1,11 +1,14 @@
 //! Background task that marks jobs with an expired lease `LOST` and closes work attempts past
 //! their lease as lost.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
+use crate::cred::cli_login::{CliLoginError, CliLogins};
+use crate::cred::clock::SystemClock;
 use crate::store::{Store, StoreError};
 
 /// Seconds between reaper passes in the server binary.
@@ -36,15 +39,23 @@ pub fn error_kind(err: &StoreError) -> &'static str {
     }
 }
 
-/// One pass: [`Store::reap_expired`] then [`Store::reap_work_leases`]. Returns both counts summed.
+/// One pass: [`Store::reap_expired`], [`Store::reap_work_leases`], then the sweep of ended CLI
+/// sign-in requests. Returns the counts summed.
 ///
 /// # Errors
 ///
-/// The first failing statement. The work sweep then waits for the next pass.
+/// The first failing statement. The later sweeps wait for the next pass.
 pub async fn reap_pass(store: &Store) -> Result<u64, StoreError> {
     let jobs = store.reap_expired().await?;
     let attempts = store.reap_work_leases().await?;
-    Ok(jobs.saturating_add(attempts))
+    let logins = CliLogins::new(store.pool().clone(), Arc::new(SystemClock))
+        .reap()
+        .await
+        .map_err(|err| match err {
+            CliLoginError::Db(db) => StoreError::Database(db),
+            _ => StoreError::Database(sqlx::Error::PoolClosed),
+        })?;
+    Ok(jobs.saturating_add(attempts).saturating_add(logins))
 }
 
 /// Runs [`reap_pass`] every `period` until `stop` turns true.

@@ -14,6 +14,7 @@ pub mod app_jwt;
 pub mod app_mint;
 pub mod app_policy;
 pub mod capability;
+pub mod cli_login;
 pub mod clock;
 pub mod forge_verify;
 #[cfg(test)]

@@ -10,6 +10,8 @@ use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
 use fleet_core::credential::Secret;
 use fleet_core::{BOX_TOKEN_PREFIX, constant_time_eq};
+
+use super::clock::{Clock, SystemClock};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
@@ -35,7 +37,7 @@ pub const MAX_BOX_TOKEN_DAYS: u32 = fleet_core::box_token::MAX_DAYS;
 /// The longest per-Box token label in characters.
 pub const MAX_BOX_TOKEN_LABEL_CHARS: usize = fleet_core::box_token::MAX_LABEL_CHARS;
 
-const TOKEN_PREFIX: &str = "flt_";
+pub(crate) const TOKEN_PREFIX: &str = "flt_";
 const RANDOM_BYTES: usize = 32;
 const SETUP_LOCK: i64 = 0x4655_5345_5253;
 
@@ -52,7 +54,8 @@ const INSERT_TOKEN: &str = "\
 INSERT INTO api_tokens (user_id, hash, label) VALUES ($1, sha256($2::bytea), $3) RETURNING id";
 const FIND_TOKEN: &str = "\
 SELECT t.user_id, u.is_admin, t.id FROM api_tokens t JOIN users u ON u.id = t.user_id \
-WHERE t.hash = sha256($1::bytea) AND t.revoked_at IS NULL";
+WHERE t.hash = sha256($1::bytea) AND t.revoked_at IS NULL \
+AND (t.expires_at IS NULL OR t.expires_at > to_timestamp($2::double precision / 1000.0))";
 const USERNAME: &str = "SELECT username FROM users WHERE id = $1";
 const FIND_USER_CODE: &str = "\
 SELECT user_id FROM setup_codes \
@@ -71,8 +74,9 @@ INSERT INTO admin_audit (action, user_id, username, operator) \
 VALUES ('bootstrap_password_revoked', $1, $2, 'server')";
 const REVOKE_TOKEN: &str = "\
 UPDATE api_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1 AND user_id = $2";
-const COUNT_LIVE_TOKENS: &str =
-    "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL";
+const COUNT_LIVE_TOKENS: &str = "\
+SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL \
+AND (expires_at IS NULL OR expires_at > to_timestamp($2::double precision / 1000.0))";
 
 const LOCK_BOX_TOKEN_OWNER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const EXPIRE_BOX_TOKENS: &str = "\
@@ -403,6 +407,7 @@ pub struct Users {
     pool: PgPool,
     setup: Arc<Mutex<Option<Secret>>>,
     bootstrap: Arc<OnceCell<i64>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for Users {
@@ -412,12 +417,18 @@ impl fmt::Debug for Users {
 }
 
 impl Users {
-    /// Builds the store over `pool`.
+    /// Builds the store over `pool`, reading token expiry against the system clock.
     pub fn new(pool: PgPool) -> Self {
+        Self::with_clock(pool, Arc::new(SystemClock))
+    }
+
+    /// Builds the store over `pool`, reading token expiry against `clock`.
+    pub fn with_clock(pool: PgPool, clock: Arc<dyn Clock>) -> Self {
         Self {
             pool,
             setup: Arc::new(Mutex::new(None)),
             bootstrap: Arc::new(OnceCell::new()),
+            clock,
         }
     }
 
@@ -758,6 +769,7 @@ impl Users {
             .ok_or(UserError::NoSuchUser)?;
         let live: i64 = sqlx::query_scalar(COUNT_LIVE_TOKENS)
             .bind(user_id)
+            .bind(self.clock.now_ms())
             .fetch_one(&mut *tx)
             .await?;
         if live >= cap {
@@ -991,6 +1003,7 @@ impl Users {
     pub async fn resolve_token(&self, token: &[u8]) -> Result<Option<TokenOwner>, UserError> {
         let row: Option<(i64, bool, i64)> = sqlx::query_as(FIND_TOKEN)
             .bind(token)
+            .bind(self.clock.now_ms())
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|(user_id, is_admin, token_id)| TokenOwner {
