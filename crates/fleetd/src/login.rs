@@ -6,7 +6,8 @@
 //! `loginExpiresAt` when the status output carries one. Any other outcome (a spawn failure, a
 //! timeout, another exit code, a name that is not a plain directory) reports nothing, so a
 //! transient error leaves the registered state as it was. fleetd lists directory names and
-//! never opens `.credentials.json` or any other file in a login directory. The child runs with
+//! never opens `.credentials.json` or any other file in a login directory. A name whose directory
+//! fails [`verify`] is skipped. The child runs with
 //! a cleared environment: no Fleet token reaches it.
 //!
 //! Inferred, not part of the design: `claude auth status` writes files in its config directory
@@ -203,6 +204,60 @@ pub async fn check(claude_bin: &Path, config_dir: &Path) -> Check {
     }
 }
 
+/// A login directory that passed [`verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedLogin {
+    pub(crate) path: PathBuf,
+}
+
+/// A login directory that is missing or does not carry the owner, group and mode of ADR-0095.
+///
+/// It holds no name, so no client value reaches an error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoginRefused;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PATH_ONLY: OFlags = OFlags::PATH;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const PATH_ONLY: OFlags = OFlags::RDONLY;
+
+/// Checks that the login directory `name` under `root` is the shared directory of ADR-0095.
+///
+/// The root is opened as a directory and the name is opened relative to it with `O_PATH`,
+/// `O_NOFOLLOW` and `O_DIRECTORY`, which needs only search permission on the root. The result is
+/// never the target of a link. `fstat` on that descriptor must show owner `access.uid`, group
+/// `access.gid`, group read, write and search, and no bit for others. fleetd changes nothing.
+///
+/// # Errors
+///
+/// [`LoginRefused`] when the directory cannot be opened or any check fails.
+pub(crate) fn verify(
+    root: &Path,
+    name: &LoginName,
+    access: LoginAccess,
+) -> Result<VerifiedLogin, LoginRefused> {
+    let flags = PATH_ONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let root_fd = rustix::fs::open(root, flags, Mode::empty()).map_err(|_| LoginRefused)?;
+    let dir = rustix::fs::openat(
+        &root_fd,
+        name.as_str(),
+        flags | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|_| LoginRefused)?;
+    let stat = rustix::fs::fstat(&dir).map_err(|_| LoginRefused)?;
+    let bits = stat.st_mode & 0o777;
+    let compliant = stat.st_uid == access.uid
+        && stat.st_gid == access.gid
+        && bits & 0o070 == 0o070
+        && bits.trailing_zeros() >= 3;
+    compliant
+        .then(|| VerifiedLogin {
+            path: root.join(name.as_str()),
+        })
+        .ok_or(LoginRefused)
+}
+
 /// Opens the login directory `name` under `root` without following a symlink at `name`.
 ///
 /// The root is opened as a directory and the name is opened relative to it with `O_NOFOLLOW` and
@@ -318,6 +373,7 @@ pub struct LoginReporter {
     token: Token,
     claude_bin: PathBuf,
     root: PathBuf,
+    access: Option<LoginAccess>,
     period: Duration,
     watch_period: Duration,
     watch_window: Duration,
@@ -351,10 +407,19 @@ impl LoginReporter {
             token: token.clone(),
             claude_bin,
             root,
+            access: None,
             period: LOGIN_REPORT_PERIOD,
             watch_period: LOGIN_WATCH_PERIOD,
             watch_window: LOGIN_WATCH_WINDOW,
         })
+    }
+
+    /// Sets the owner and group a login directory must carry. With `None` the sweep checks no
+    /// login, because no directory can pass [`verify`].
+    #[must_use]
+    pub const fn with_access(mut self, access: Option<LoginAccess>) -> Self {
+        self.access = access;
+        self
     }
 
     /// Replaces the time between sweeps, [`LOGIN_REPORT_PERIOD`] by default.
@@ -407,11 +472,15 @@ impl LoginReporter {
         let pending = watch.pending(&all, Instant::now());
         let names = if everything { all } else { pending };
         for name in names {
-            let dir = self.root.join(name.as_str());
-            if open_login_dir(&self.root, &name).is_err() {
+            let verified = self
+                .access
+                .ok_or(LoginRefused)
+                .and_then(|access| verify(&self.root, &name, access));
+            let Ok(dir) = verified else {
+                tracing::warn!("login directory skipped: it is not available");
                 continue;
-            }
-            let (state, expires_at_ms) = match check(&self.claude_bin, &dir).await {
+            };
+            let (state, expires_at_ms) = match check(&self.claude_bin, &dir.path).await {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
                 Check::Unknown => continue,
@@ -613,15 +682,86 @@ mod tests {
         }
     }
 
+    fn login_dir(root: &Path, name: &str, mode: u32) -> io::Result<LoginAccess> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = root.join(name);
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+        let meta = std::fs::metadata(&dir)?;
+        Ok(LoginAccess {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        })
+    }
+
     #[test]
-    fn a_login_directory_opens_but_a_symlink_to_one_does_not() -> TestResult {
+    fn a_compliant_login_directory_verifies() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let access = login_dir(root.path(), "work", 0o2770)?;
+        let verified = verify(root.path(), &name("work"), access);
+        assert_eq!(verified.map(|v| v.path), Ok(root.path().join("work")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_symlink_a_missing_name_and_a_file_are_refused() -> TestResult {
         let root = tempfile::tempdir()?;
         let target = tempfile::tempdir()?;
-        std::fs::create_dir(root.path().join("work"))?;
-        std::os::unix::fs::symlink(target.path(), root.path().join("link"))?;
-        assert!(open_login_dir(root.path(), &name("work")).is_ok());
-        assert!(open_login_dir(root.path(), &name("link")).is_err());
-        assert!(open_login_dir(root.path(), &name("absent")).is_err());
+        let access = login_dir(root.path(), "real", 0o2770)?;
+        std::os::unix::fs::symlink(root.path().join("real"), root.path().join("link"))?;
+        std::os::unix::fs::symlink(target.path(), root.path().join("far"))?;
+        std::fs::write(root.path().join("file"), b"")?;
+        for refused in ["link", "far", "absent", "file"] {
+            assert_eq!(
+                verify(root.path(), &name(refused), access).map(|v| v.path),
+                Err(LoginRefused),
+                "{refused}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_owner_or_group_is_refused() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let access = login_dir(root.path(), "work", 0o2770)?;
+        let other_owner = LoginAccess {
+            uid: access.uid.wrapping_add(1),
+            ..access
+        };
+        let other_group = LoginAccess {
+            gid: access.gid.wrapping_add(1),
+            ..access
+        };
+        assert_eq!(
+            verify(root.path(), &name("work"), other_owner).map(|v| v.path),
+            Err(LoginRefused)
+        );
+        assert_eq!(
+            verify(root.path(), &name("work"), other_group).map(|v| v.path),
+            Err(LoginRefused)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn any_other_bit_or_a_missing_group_bit_is_refused() -> TestResult {
+        let root = tempfile::tempdir()?;
+        for (label, mode) in [
+            ("o1", 0o2771),
+            ("o2", 0o2772),
+            ("o4", 0o2774),
+            ("nog", 0o2700),
+            ("gr", 0o2750),
+            ("gw", 0o2720),
+        ] {
+            let access = login_dir(root.path(), label, mode)?;
+            assert_eq!(
+                verify(root.path(), &name(label), access).map(|v| v.path),
+                Err(LoginRefused),
+                "{label}"
+            );
+        }
         Ok(())
     }
 }

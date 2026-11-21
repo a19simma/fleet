@@ -475,7 +475,7 @@ pub async fn run_with_shell(
         managed.is_some(),
         token.as_ref(),
         env,
-        &config.claude_bin,
+        &config,
         &renew_signal,
     );
     let shell_task =
@@ -586,13 +586,21 @@ fn start_login_reporter(
     managed: bool,
     token: Option<&Token>,
     env: &dyn Fn(&str) -> Option<String>,
-    claude_bin: &Path,
+    config: &Config,
     stop: &watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let token = token.filter(|_| managed)?;
     let root = env(login::LOGINS_DIR_ENV).filter(|root| !root.is_empty())?;
     let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
-    match LoginReporter::new(&url, token, claude_bin.to_path_buf(), PathBuf::from(root)) {
+    let access = match jobs::login_access(config) {
+        Ok(access) => access,
+        Err(err) => {
+            tracing::warn!(%err, "login reports disabled");
+            return None;
+        }
+    };
+    let reporter = LoginReporter::new(&url, token, config.claude_bin.clone(), PathBuf::from(root));
+    match reporter.map(|reporter| reporter.with_access(access)) {
         Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
         Err(err) => {
             tracing::warn!(%err, "login reports disabled");
