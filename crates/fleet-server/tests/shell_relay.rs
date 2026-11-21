@@ -210,6 +210,24 @@ async fn refused_job(rig: &Rig, caller: (i64, bool), as_admin: bool, job_id: &st
     assert_eq!(refused.message(), SHELL_NO_JOB);
 }
 
+async fn open_refusal(
+    rig: &Rig,
+    caller: (i64, bool),
+    as_admin: bool,
+    box_name: &str,
+    job_id: &str,
+) -> Status {
+    Session::open(rig, caller, job_open_frame(box_name, as_admin, job_id))
+        .await
+        .err()
+        .unwrap()
+}
+
+fn assert_same(left: &Status, right: &Status) {
+    assert_eq!(left.code(), right.code());
+    assert_eq!(left.message(), right.message());
+}
+
 async fn control_job_opens(rig: &Rig, job_id: &str) {
     let mut session = Session::open(
         rig,
@@ -389,18 +407,29 @@ async fn another_users_job_is_refused_with_the_unknown_job_text(pool: PgPool) {
     let _peer = fleetd(&rig).await;
     insert_job(&rig, "job-bobs", rig.bob, "RUNNING").await;
     insert_job(&rig, "job-live", rig.alice, "RUNNING").await;
-    refused_job(&rig, (rig.alice, false), false, "job-bobs").await;
+    insert_job(&rig, "job-done", rig.alice, "SUCCEEDED").await;
+    let owner = (rig.alice, false);
+    let stranger = (rig.bob, false);
+    let box_name = rig.box_name.clone();
+
+    let foreign = open_refusal(&rig, owner, false, &box_name, "job-bobs").await;
+    let unknown = open_refusal(&rig, owner, false, &box_name, "job-unknown").await;
+    let finished = open_refusal(&rig, owner, false, &box_name, "job-done").await;
+    assert_eq!(foreign.code(), Code::NotFound);
+    assert_eq!(foreign.message(), SHELL_NO_JOB);
+    assert_same(&foreign, &unknown);
+    assert_same(&finished, &unknown);
+
+    let other_box_live = open_refusal(&rig, stranger, false, &box_name, "job-live").await;
+    let other_box_bobs = open_refusal(&rig, stranger, false, &box_name, "job-bobs").await;
+    let other_box_unknown = open_refusal(&rig, stranger, false, &box_name, "job-unknown").await;
+    assert_eq!(other_box_live.code(), Code::PermissionDenied);
+    assert_eq!(other_box_live.message(), SHELL_NOT_PERMITTED);
+    assert_same(&other_box_live, &other_box_unknown);
+    assert_same(&other_box_bobs, &other_box_unknown);
+
     refused_job(&rig, (rig.carol, true), true, "job-bobs").await;
-    let foreign_box = Session::open(
-        &rig,
-        (rig.bob, false),
-        job_open_frame(&rig.box_name, false, "job-live"),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(foreign_box.code(), Code::PermissionDenied);
-    assert_eq!(foreign_box.message(), SHELL_NOT_PERMITTED);
+    refused_job(&rig, (rig.carol, true), true, "job-unknown").await;
     assert_eq!(audit(&rig).await.len(), 0);
     control_job_opens(&rig, "job-live").await;
 }
