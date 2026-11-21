@@ -383,3 +383,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) delete and convert every row; (B) convert the scrub rows into table-driven feature tests, delete a unit only when a hand mutation of its check failed a feature test, keep the rest.
 **Answer:** B. The scrub units in batch, list, stats, telemetry and profile moved into one table per command in `tests/it/scrub.rs`, each red-proved by replacing the scrub calls in its output file. The `add_ref` outcome units, the refuse-mode and secret-in-live-state apply units and the exit-code unit were deleted after a mutation failed an integration test. The readback-tamper unit stays because it uses the private `add_ref_with` seam. Mutating the config missing-token check, the request timeout, the drift model, attribution, allow and deny checks, the apply name-taken and clean-capture checks, the baseline secret, same and name-taken checks, and the sync profile caps failed no integration test, so those rows stay units.
 **By:** agent.
+
+## 2026-11-21: job sandbox hides /proc/meminfo
+
+**Question:** how do jobs read `/proc/meminfo`? It came up because `ProcSubset=pid` in `fleet-agent@.service` removes every non-pid procfs entry.
+**Options:** (A) probe `BindReadOnlyPaths=/proc/meminfo` beside `ProcSubset=pid` on a Box; (B) drop `ProcSubset=pid`; (C) leave it.
+**Answer:** none yet. B weakens a hardening layer and A could not be probed without root. Waiting on the maintainer.
+**By:** agent. **Record:** `.workmux/REPORT.md`.
