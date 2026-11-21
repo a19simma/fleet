@@ -228,9 +228,9 @@ pub(crate) enum Decision {
 /// Decides the login step from the listed logins and the `--login` flag.
 ///
 /// A named login that is ready is done, one that is not ready signs in again, and an absent one
-/// is added unless the cap is reached. Without a name the first login that is not ready signs in
-/// again, a User with none is asked for one, and a User whose logins are all ready is offered
-/// another.
+/// is added unless the cap is reached. Without a name a User with none is asked for one, a User
+/// with at least one ready login is offered another, and a User whose logins are all not ready
+/// signs in again to the first.
 ///
 /// # Errors
 ///
@@ -252,13 +252,17 @@ fn decide_named(logins: &[LoginView], name: &LoginName) -> Result<Decision, CliE
 }
 
 fn decide_unnamed(logins: &[LoginView]) -> Result<Decision, CliError> {
-    match logins.iter().find(|login| login.phase != LoginPhase::Ready) {
-        Some(login) => LoginName::new(&login.name)
-            .map(Decision::SignIn)
-            .map_err(|_| CliError::Refused(LOGIN_RECORD)),
-        None if logins.is_empty() => Ok(Decision::AskFirst),
-        None => Ok(Decision::AskAnother),
+    if logins.is_empty() {
+        return Ok(Decision::AskFirst);
     }
+    if logins.iter().any(|login| login.phase == LoginPhase::Ready) {
+        return Ok(Decision::AskAnother);
+    }
+    logins.first().map_or(Ok(Decision::AskFirst), |login| {
+        LoginName::new(&login.name)
+            .map(Decision::SignIn)
+            .map_err(|_| CliError::Refused(LOGIN_RECORD))
+    })
 }
 
 fn login_count(logins: &[LoginView]) -> String {
@@ -334,12 +338,17 @@ async fn wait_for_login<L: LoginApi>(
     poll: Duration,
 ) -> Result<usize, CliError> {
     loop {
-        let logins = api.list().await?;
-        if logins
-            .iter()
-            .any(|login| login.name == name.as_str() && login.phase == LoginPhase::Ready)
-        {
-            return Ok(logins.len());
+        match api.list().await {
+            Ok(logins) => {
+                if logins
+                    .iter()
+                    .any(|login| login.name == name.as_str() && login.phase == LoginPhase::Ready)
+                {
+                    return Ok(logins.len());
+                }
+            }
+            Err(err) if is_transient(&err) => {}
+            Err(err) => return Err(err),
         }
         sleep(poll).await;
     }
@@ -393,6 +402,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     let (api, shell, prompt) = parts;
     let listed = api.list().await?;
     let mut decision = decide(&listed, options.login.as_ref())?;
+    let mut typed = None;
     let wants_name = decision == Decision::AskFirst
         || (decision == Decision::AskAnother
             && listed.len() < MAX_LOGINS_PER_USER
@@ -400,6 +410,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     if wants_name {
         let name = login_name_from(prompt.ask(LOGIN_PROMPT)?)?;
         decision = decide(&listed, Some(&name))?;
+        typed = Some(name);
     }
     match decision {
         Decision::SignIn(name) => {
@@ -416,6 +427,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
             let chosen = options
                 .login
                 .clone()
+                .or(typed)
                 .or_else(|| ready.and_then(|login| LoginName::new(&login.name).ok()));
             writeln!(out, "logins ok ({})", login_count(&listed))?;
             Ok(chosen)
@@ -463,7 +475,14 @@ async fn smoke_step<J: JobApi>(
     let following = async {
         let mut announced = false;
         loop {
-            let job = api.get(&id).await?;
+            let job = match api.get(&id).await {
+                Ok(job) => job,
+                Err(err) if is_transient(&err) => {
+                    sleep(limits.poll).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             match job.phase {
                 JobPhase::Queued => {}
                 JobPhase::Running => {
@@ -598,6 +617,23 @@ impl LoginApi for RealLogins {
     }
 }
 
+/// The one line typed into the box shell. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so
+/// the line holds no shell metacharacter.
+fn sign_in_command(name: &LoginName) -> String {
+    format!("CLAUDE_CONFIG_DIR=~/.claude-logins/{name} claude auth login\n")
+}
+
+/// Whether an error is a lost connection or a missed deadline, worth one more poll.
+fn is_transient(err: &CliError) -> bool {
+    match err {
+        CliError::Refused(text) => *text == UNAVAILABLE,
+        CliError::Rpc(status) => {
+            matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded)
+        }
+        _ => false,
+    }
+}
+
 struct RealShell {
     client: exec::ShellClient,
     tty: bool,
@@ -606,7 +642,7 @@ struct RealShell {
 
 impl ShellApi for RealShell {
     async fn sign_in(&mut self, name: &LoginName) -> Result<(), CliError> {
-        let command = format!("CLAUDE_CONFIG_DIR=~/.claude-logins/{name} claude auth login\n");
+        let command = sign_in_command(name);
         exec::open_home(
             &mut self.client,
             (self.tty, self.deadline),
@@ -841,28 +877,55 @@ mod tests {
 
     struct FakeLogins {
         script: VecDeque<Vec<LoginView>>,
+        fail: Vec<usize>,
+        calls: usize,
     }
 
     impl LoginApi for FakeLogins {
         fn list(&mut self) -> impl Future<Output = Result<Vec<LoginView>, CliError>> + Send {
+            self.calls += 1;
+            if self.fail.contains(&self.calls) {
+                return std::future::ready(Err(CliError::Refused(UNAVAILABLE)));
+            }
             std::future::ready(Ok(next(&mut self.script).unwrap_or_default()))
+        }
+    }
+
+    struct DropNote(Log);
+
+    impl Drop for DropNote {
+        fn drop(&mut self) {
+            note(&self.0, "shell dropped");
         }
     }
 
     struct FakeShell {
         log: Log,
+        ends: bool,
     }
 
     impl ShellApi for FakeShell {
         fn sign_in(&mut self, _: &LoginName) -> impl Future<Output = Result<(), CliError>> + Send {
             note(&self.log, "shell");
-            std::future::pending()
+            let guard = DropNote(self.log.clone());
+            let ends = self.ends;
+            async move {
+                let _guard = guard;
+                if ends {
+                    Ok(())
+                } else {
+                    std::future::pending().await
+                }
+            }
         }
     }
 
     struct FakeJobs {
         log: Log,
         script: VecDeque<JobPhase>,
+        fail: Vec<usize>,
+        calls: usize,
+        used: Arc<Mutex<Vec<String>>>,
     }
 
     impl JobApi for FakeJobs {
@@ -876,8 +939,11 @@ mod tests {
             &mut self,
             _: &str,
             base: &str,
-            _: &LoginName,
+            login: &LoginName,
         ) -> impl Future<Output = Result<String, CliError>> + Send {
+            if let Ok(mut used) = self.used.lock() {
+                used.push(login.as_str().to_owned());
+            }
             note(
                 &self.log,
                 match base {
@@ -890,6 +956,10 @@ mod tests {
         }
 
         fn get(&mut self, _: &str) -> impl Future<Output = Result<JobView, CliError>> + Send {
+            self.calls += 1;
+            if self.fail.contains(&self.calls) {
+                return std::future::ready(Err(CliError::Refused(UNAVAILABLE)));
+            }
             let phase = next(&mut self.script).unwrap_or(JobPhase::Queued);
             std::future::ready(Ok(JobView {
                 phase,
@@ -945,11 +1015,19 @@ mod tests {
             },
             logins: FakeLogins {
                 script: logins.into(),
+                fail: Vec::new(),
+                calls: 0,
             },
-            shell: FakeShell { log: log.clone() },
+            shell: FakeShell {
+                log: log.clone(),
+                ends: false,
+            },
             jobs: FakeJobs {
                 log: log.clone(),
                 script: VecDeque::from([JobPhase::Queued, JobPhase::Running, JobPhase::Succeeded]),
+                fail: Vec::new(),
+                calls: 0,
+                used: Arc::default(),
             },
             prompt: FakePrompt {
                 answers: answers
@@ -1007,7 +1085,7 @@ mod tests {
             ),
             "{text}"
         );
-        assert_eq!(seen(&log), ["add", "shell", "submit"]);
+        assert_eq!(seen(&log), ["add", "shell", "shell dropped", "submit"]);
         Ok(())
     }
 
@@ -1112,6 +1190,242 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(seen(&log), Vec::<&str>::new());
+        Ok(())
+    }
+
+    fn used(deps: &Deps<FakeBoxes, FakeLogins, FakeShell, FakeJobs, FakePrompt>) -> Vec<String> {
+        deps.jobs
+            .used
+            .lock()
+            .map(|used| used.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_unavailable_login_poll_keeps_waiting_and_ends_ok() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![], vec![login("personal", LoginPhase::Ready)]],
+            vec![Some("")],
+        );
+        deps.logins.fail = vec![2];
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert!(text.contains("login personal ready (1 of 5)"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_unavailable_job_poll_keeps_following_and_ends_ok() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("personal", LoginPhase::Ready)]],
+            vec![],
+        );
+        deps.jobs.fail = vec![2];
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert!(text.contains("succeeded"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_server_unavailable_refusal_is_transient() {
+        let status = tonic::Status::unavailable("x");
+        assert!(is_transient(&crate::box_cmd::refuse_logins(&status)));
+        assert!(is_transient(&refuse_job(Code::Unavailable)));
+        assert!(!is_transient(&refuse_job(Code::Internal)));
+        assert!(!is_transient(&CliError::Refused(LOGIN_NOT_READY)));
+    }
+
+    #[test]
+    fn a_ready_login_wins_over_a_pending_one_without_a_name() -> TestResult {
+        let both = [
+            login("a", LoginPhase::Pending),
+            login("b", LoginPhase::Ready),
+        ];
+        assert_eq!(decide(&both, None)?, Decision::AskAnother);
+        let none_ready = [
+            login("a", LoginPhase::AuthFailed),
+            login("b", LoginPhase::Pending),
+        ];
+        assert_eq!(
+            decide(&none_ready, None)?,
+            Decision::SignIn(LoginName::new("a")?)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_typed_existing_ready_name_is_the_smoke_job_login() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![
+                login("alpha", LoginPhase::Ready),
+                login("beta", LoginPhase::Ready),
+            ]],
+            vec![Some("y"), Some("beta")],
+        );
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert_eq!(used(&deps), ["beta"], "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shell_that_ends_before_the_login_is_ready_gets_a_grace_period() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![
+                vec![],
+                vec![],
+                vec![login("personal", LoginPhase::Pending)],
+                vec![login("personal", LoginPhase::Ready)],
+            ],
+            vec![Some("")],
+        );
+        deps.shell.ends = true;
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert!(text.contains("login personal ready (1 of 5)"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_not_ready_when_the_grace_runs_out_refuses_with_fixed_text() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![], vec![login("personal", LoginPhase::Pending)]],
+            vec![Some("")],
+        );
+        deps.shell.ends = true;
+        let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(LOGIN_NOT_READY))),
+            "{result:?}"
+        );
+        assert_eq!(seen(&log), ["shell", "shell dropped"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_not_ready_at_the_wait_deadline_refuses_with_fixed_text() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![], vec![login("personal", LoginPhase::Pending)]],
+            vec![Some("")],
+        );
+        let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(LOGIN_NOT_READY))),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_login_drops_the_shell_before_the_smoke_job_starts() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![], vec![login("personal", LoginPhase::Ready)]],
+            vec![Some("")],
+        );
+        let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+        result?;
+        assert_eq!(seen(&log), ["shell", "shell dropped", "submit"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_smoke_job_that_fails_or_is_lost_ends_with_its_state() -> TestResult {
+        for state in ["failed", "lost"] {
+            let log = Log::default();
+            let mut deps = deps(
+                &log,
+                vec![Some(view("ready"))],
+                vec![vec![login("personal", LoginPhase::Ready)]],
+                vec![],
+            );
+            deps.jobs.script = VecDeque::from([JobPhase::Running, JobPhase::Ended(state)]);
+            let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+            assert!(
+                matches!(result, Err(CliError::JobEnded(got)) if got == state),
+                "{result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_smoke_job_still_running_at_the_deadline_says_how_to_follow_it() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("personal", LoginPhase::Ready)]],
+            vec![],
+        );
+        deps.jobs.script = VecDeque::from([JobPhase::Running]);
+        let (result, text) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(SMOKE_LATE))),
+            "{result:?}"
+        );
+        assert!(text.contains("smoke job j-1 did not end in time"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rerun_with_a_named_login_that_is_not_ready_signs_in_again() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![
+                vec![login("work", LoginPhase::AuthFailed)],
+                vec![login("work", LoginPhase::Ready)],
+            ],
+            vec![],
+        );
+        let (result, _) = run_wizard(&mut deps, &options(true, Some("work"))?).await;
+        result?;
+        assert_eq!(seen(&log), ["shell", "shell dropped", "submit"]);
+        assert_eq!(used(&deps), ["work"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_typed_sign_in_command_holds_only_allowlisted_bytes() -> TestResult {
+        let mut names: Vec<String> = (b'a'..=b'z')
+            .chain(b'0'..=b'9')
+            .map(|byte| format!("x{}", char::from(byte)))
+            .collect();
+        names.push("a-b-9".to_owned());
+        names.push("a".repeat(fleet_core::MAX_LOGIN_NAME_BYTES));
+        for name in names {
+            let command = sign_in_command(&LoginName::new(&name)?);
+            let body = command.strip_suffix('\n').ok_or("no newline")?;
+            assert!(
+                body.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_=~/.- ".contains(c)),
+                "{command:?}"
+            );
+            assert_eq!(command.matches('\n').count(), 1, "{command:?}");
+        }
         Ok(())
     }
 
