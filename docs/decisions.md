@@ -238,3 +238,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** yes, best effort, before it saves the new token, through the same revoke call as `logout`. A failed revoke does not block the sign-in. Without it, a second login leaves the old token live for 90 days and the tenth-token cap blocks the eleventh login.
 **By:** agent. **Record:** ADR-0097.
 
+## 2026-11-21: test-diet phase 1 environment
+
+**Question:** pueue had no config and no daemon, and the docker compose plugin is missing. How does the lane run long jobs and get Postgres?
+**Why it arose:** the handoff requires pueue jobs and `DATABASE_URL` for the server tests.
+**Options:** (A) start a private `pueued` and run `postgres:17` with plain `docker run`; (B) stop and ask.
+**Answer:** A. Both are local, throwaway and reversible. The private pueue cannot see the box-setup lane, so timings are labelled as measured under shared load.
+**By:** agent.
+
+**Question:** build parallelism for the test binaries.
+**Why it arose:** a full-parallel build was killed by the linker (signal 9).
+**Options:** (A) `CARGO_BUILD_JOBS=2`; (B) leave it and retry.
+**Answer:** A. The build took 21 minutes; the test run itself took 176 seconds.
+**By:** agent.
+
