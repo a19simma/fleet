@@ -7,9 +7,9 @@ pg-e2e = { max-threads = 2 }
 spawn-children = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'binary_id(fleetd::e2e_jobs)'
+filter = 'binary_id(fleetd::it) and test(/^e2e_jobs::/)'
 test-group = 'pg-e2e'
 
 [[profile.default.overrides]]
-filter = 'binary_id(/^fleetd::(hook_process|askpass_process|shell_process|journey_box_setup|systemd_launcher|tool_install_exec|runner|linux_uid)$/)'
+filter = 'binary_id(/^fleetd::(spawn|linux_uid)$/)'
 test-group = 'spawn-children'

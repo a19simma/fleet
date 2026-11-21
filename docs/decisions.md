@@ -252,3 +252,11 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** A. The build took 21 minutes; the test run itself took 176 seconds.
 **By:** agent.
 
+## 2026-11-21: test-diet phase 2 step 1 layout
+
+**Question:** how to merge each crate's `tests/*.rs` into one binary without breaking the spawn and Postgres test groups?
+**Why it arose:** nextest groups address tests by binary id, and the repo rule keeps child-spawning tests in their own binary.
+**Options:** (A) one `it` binary per crate plus a separate `fleetd::spawn` binary for the child-spawning files, groups rewritten as filters; (B) one binary per crate with no separation.
+**Answer:** A. `linux_uid` and `fleet-forge` `live` stay separate because mise runs them by name. Shared `fleetd` helpers are declared once in `tests/it/main.rs` (clippy `duplicate_mod`).
+**By:** agent.
+

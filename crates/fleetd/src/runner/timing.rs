@@ -1509,7 +1509,7 @@ mod tests {
         std::fs::create_dir_all(&session).expect("mkdir");
         std::fs::write(
             session.join("wire.jsonl"),
-            include_str!("../../tests/fixtures/kimi-wire.synthetic.jsonl"),
+            include_str!("../../tests/it/fixtures/kimi-wire.synthetic.jsonl"),
         )
         .expect("write");
         let spans = super::read_wire(dir.path(), 1000, &Redactor::default()).expect("read");
