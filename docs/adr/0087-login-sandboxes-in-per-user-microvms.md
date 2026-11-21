@@ -126,7 +126,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 
 - The User runs `fleet box setup`. The wizard adds the User's box if it is missing (ADR-0093) and waits for `ready` (ADR-0088).
 - Path: the CLI opens a gRPC bidirectional stream to the relay in the server, which pairs it with a stream the box fleetd opened outbound, which feeds a PTY. The relay is the Box shell of ADR-0090. The server never connects to a box. The ADR-0016 pull-only rule holds.
-- The wizard names the login, sends `CLAUDE_CONFIG_DIR=~/.claude-logins/<name> claude auth login` into the shell and hands the PTY to the User. The User completes sign-in in their own browser.
+- The wizard names the login, sends one line into the shell that makes `~/.claude-logins/<name>` with mode 2770, runs `claude auth login` with `CLAUDE_CONFIG_DIR` set to it and then runs `chmod -R g+rwX` on it (ADR-0095), and hands the PTY to the User. The User completes sign-in in their own browser.
 - Claude Code's headless login prints a URL. The User opens it in their own browser, signs in, and pastes the code the browser shows. Unverified: `claude auth login` reads the code from standard input. There is no device-code flow.
 - The relay sees the login URL and the pasted code. The token exchange runs inside the guest and the token is written only to the login volume. The code is single use and bound to a PKCE verifier held in the guest (inferred from standard OAuth, not verified for Claude). Fleet never runs `claude setup-token`, which prints a token.
 - Relay rules: no logging or storage of bytes, one session per sandbox, frame and rate caps, a 15 minute idle limit, a 2 hour hard limit, every read bounded by `take(cap + 1)`, a fixed error string with no client value echoed.
@@ -147,7 +147,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 - Several Jobs run concurrently in the one box, within its 2 vCPU and 4 GB. Concurrent Jobs on one login burn the same quota, so limit state stays per login.
 - On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011). Whether SIGTERM reaches fleetd under systemd as PID 1 is untested (SBX-K1).
 - Inside the guest fleetd runs under systemd. Whether the existing systemd launcher of ADR-0031 works unchanged there, or a `pod` launcher replaces it, is unverified (SBX-K4). The self-update of ADR-0047 is off in sandbox mode, because the image is immutable and pins fleetd.
-- An agent running a Job shares the guest with the User's login volume. A compromised Job can read the login file, as a compromised Box can read the stored token today. ADR-0037 records this and the blast radius is now a full login, so the Job's uid has group read only on the login directory.
+- An agent running a Job shares the guest with the User's login volume. A compromised Job can read the login file, as a compromised Box can read the stored token today. ADR-0037 records this and the blast radius is now a full login, so the Job's uid has group read and write on the login directory and no access for others (ADR-0095).
 
 ### Scaling
 

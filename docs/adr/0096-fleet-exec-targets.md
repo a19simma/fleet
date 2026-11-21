@@ -30,6 +30,6 @@ The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a she
 
 ## Consequences
 
-- A Job-target shell can run arbitrary commands as the job account. Inferred, not part of the design: it reads the login directory by group only when the primary gid of `job_user` equals `job_gid`. Only the Job's owner or an audited admin opens it.
+- A Job-target shell can run arbitrary commands as the job account. The job account is a member of `fleet-login`, so it reads and writes the login directories (ADR-0095). Only the Job's owner or an audited admin opens it.
 - The shell ends when the Job ends. fleetd owns this and builds it.
 - `ListShellTargets` shows Job repo and login to the owner, passed through `Scrub` on the CLI.

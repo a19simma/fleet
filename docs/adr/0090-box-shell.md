@@ -35,4 +35,4 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 - Each User gets interactive compute and egress in their box. ADR-0092 is the box-level ceiling.
 - Without keystroke recording there is no forensic replay.
 - The shell can read whatever the User's Jobs leave in the box.
-- A Job-target shell holds the job account's uid. Inferred, not part of the design: it has group read on the login directory (ADR-0087) only when the primary gid of `job_user` equals `job_gid`. The shell owner is the Job owner, so no other principal gains access.
+- A Job-target shell holds the job account's uid. The job account is a member of `fleet-login`, so the shell reads and writes the login directories (ADR-0095). The shell owner is the Job owner, so no other principal gains access.
