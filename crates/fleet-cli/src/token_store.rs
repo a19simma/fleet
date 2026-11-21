@@ -487,6 +487,10 @@ pub async fn resolve_token(
     if non_empty(env.get(TOKEN_VAR)).is_some() {
         return None;
     }
+    stored_token(stores, account).await
+}
+
+async fn stored_token(stores: &StoreSet, account: &str) -> Option<StoredToken> {
     if let Some(token) = load_from(&stores.keychain, account).await {
         return Some(StoredToken::new(token, TokenSource::Keychain, None));
     }
@@ -500,6 +504,29 @@ pub async fn resolve_token(
 pub async fn has_stored_login(stores: &StoreSet, account: &str) -> bool {
     load_from(&stores.keychain, account).await.is_some()
         || load_from(&stores.file, account).await.is_some()
+}
+
+/// Every distinct token held in the keychain or the file, whatever the environment says.
+pub(crate) async fn stored_tokens(stores: &StoreSet, account: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for store in [&stores.keychain, &stores.file] {
+        if let Some(token) = load_from(store, account).await
+            && !tokens.contains(&token)
+        {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+/// Deletes the keychain entry and the token file. Returns what each store reported.
+pub(crate) async fn delete_stored(
+    stores: &StoreSet,
+    account: &str,
+) -> (Result<bool, StoreError>, Result<bool, StoreError>) {
+    let keychain = delete_from(&stores.keychain, account).await;
+    let file = delete_from(&stores.file, account).await;
+    (keychain, file)
 }
 
 async fn delete_from(store: &Arc<dyn TokenStore>, account: &str) -> Result<bool, StoreError> {

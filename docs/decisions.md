@@ -195,3 +195,23 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** a stopped builder ran a scripted mutation check across six checks. What is the rule?
 **Answer:** no mutation testing during a task, as `testing.md` says. A hand deletion of one check to watch its negative test fail is allowed and restored before commit. The scripted run found that the `expired_requests` test guards nothing, so it is rewritten test-first.
 **By:** user.
+
+**Question:** how does the CLI learn the web origin for the browser URL?
+**Answer:** `StartCliLoginReply.web_origin` (additive field), set from the server's configured web origin. A server without one answers `UNAVAILABLE` and stores nothing.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** the ADR says no socket before `StartCliLogin` and that a launcher failure falls back, yet the port is in the start request. Which wins?
+**Answer:** the CLI binds first, calls start, then opens the browser. A launcher failure falls back to device sign-in with a second start.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** which tokens does `fleet auth logout` revoke?
+**Answer:** every distinct token held in the keychain and the file, then it deletes both. An environment token is left alone.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** what does `token_expires` print for a token with no expiry?
+**Answer:** `never`; JSON carries `expires_at` as an empty string.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how do the CLI tests get a Postgres?
+**Answer:** a `postgres:17` container on 127.0.0.1:5432, because `docker compose` is not on the sandbox box.
+**By:** agent. **Record:** none.

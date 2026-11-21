@@ -50,6 +50,7 @@ fn reply() -> WhoAmIReply {
         token_id: 5,
         token_label: "laptop".into(),
         token_created_at: "2026-11-01 10:00 UTC".into(),
+        token_expires_at: "2027-01-30 10:00 UTC".into(),
         server_version: "0.5.4".into(),
     }
 }
@@ -95,6 +96,7 @@ async fn prints_the_callers_identity_and_the_server() -> TestResult {
             "server\t{url}\nuser_id\t3\nusername\talice\nadmin\tno\n\
              capabilities\tenv:scripts,profile:tools\ncredential\tapi-token\ntoken_source\tenv\n\
              token_id\t5\ntoken_label\tlaptop\ntoken_created\t2026-11-01 10:00 UTC\n\
+             token_expires\t2027-01-30 10:00 UTC\n\
              server_version\t0.5.4\n"
         )
     );
@@ -111,6 +113,7 @@ async fn json_prints_one_object() -> TestResult {
     assert_eq!(value["username"], "alice");
     assert_eq!(value["credential"], "api-token");
     assert_eq!(value["token"]["id"], 5);
+    assert_eq!(value["token"]["expires_at"], "2027-01-30 10:00 UTC");
     assert_eq!(value["capabilities"][1], "profile:tools");
     assert_eq!(value["server"], url);
     assert!(!out.contains(TOKEN));
@@ -212,5 +215,22 @@ async fn no_stored_login_says_to_run_login() -> TestResult {
     assert_eq!(err.to_string(), "not signed in, run `fleet auth login`");
     assert_eq!(err.exit_code(), 2);
     assert_eq!(out, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_token_without_an_expiry_prints_never() -> TestResult {
+    let url = serve(Ok(WhoAmIReply {
+        token_expires_at: String::new(),
+        ..reply()
+    }))
+    .await;
+    let (res, out) = cli(&url, Some(TOKEN), &[]).await;
+    res?;
+    assert!(out.contains("token_expires\tnever\n"), "{out}");
+    let (res, out) = cli(&url, Some(TOKEN), &["--json"]).await;
+    res?;
+    let value: serde_json::Value = serde_json::from_str(&out)?;
+    assert!(value["token"]["expires_at"].is_null());
     Ok(())
 }

@@ -1,6 +1,6 @@
 # `fleet auth login` browser sign-in
 
-Status: Accepted 2026-11-21, server store, `FleetCliLogin` RPCs and the approval pages (`/cli`, `/cli/confirm/{id}`, `/static/cli.js`) built and wired. The CLI commands and the token storage are not built. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
+Status: Accepted 2026-11-21, server store, `FleetCliLogin` RPCs and the approval pages (`/cli`, `/cli/confirm/{id}`, `/static/cli.js`) built and wired. The CLI commands (`login`, `logout`, `token_expires` in `status`) and the token storage are built and wired. `StartCliLoginReply.web_origin` and `WhoAmIReply.token_expires_at` are additive proto fields. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
 
 ## Context
 
@@ -36,7 +36,7 @@ An insert-only table `cli_login_audit` (a trigger refuses update and delete, as 
 4. The success page is a 200 HTML page with an anchor and `/static/cli.js`. Both navigate to the callback with `code` and `state`. The page never answers with a 302 to `127.0.0.1`, because the CSP `form-action 'self'` applies to a redirect after a form POST in Chrome. The token never appears in a URL.
 5. The CLI checks the state in constant time, then calls `ExchangeCliLogin` with the code and the verifier. The server compares `sha256(verifier)` with the challenge in constant time, redeems, and returns the token.
 
-CLI listener rules: bind 127.0.0.1 only, no socket before `StartCliLogin`; serve exactly `GET /callback` with `Host: 127.0.0.1:{port}`, else a fixed 404; the first valid callback wins and the listener stops; the total timeout is the request TTL; a bad or missing state is dropped, and 16 bad requests abort; the request read is `take(8 KiB + 1)` with a 5 s read timeout, one connection at a time; the response is fixed HTML that reflects no parameter, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The CLI builds the browser URL itself from `web_origin` (scheme https, or http for a loopback server only; no userinfo, no control characters, hex handle) and prints it.
+CLI listener rules: bind 127.0.0.1 only, bound before `StartCliLogin` because the port is in the request, and the browser opens only after the reply; serve exactly `GET /callback` with `Host: 127.0.0.1:{port}`, else a fixed 404; the first valid callback wins and the listener stops; the total timeout is the request TTL; a bad or missing state is dropped, and 16 bad requests abort; the request read is `take(8 KiB + 1)` with a 5 s read timeout, one connection at a time; the response is fixed HTML that reflects no parameter, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The CLI builds the browser URL itself from `web_origin` (scheme https, or http for a loopback server only; no userinfo, no control characters, hex handle) and prints it.
 
 ### Device sign-in
 

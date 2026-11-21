@@ -21,14 +21,17 @@ name = "fleet"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 clap.workspace = true
 fleet-core.workspace = true
 fleet-proto.workspace = true
+getrandom = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+webbrowser = { version = "1.2.2", features = ["hardened"] }
 zeroize.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]

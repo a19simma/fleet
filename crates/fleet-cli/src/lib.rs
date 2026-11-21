@@ -14,6 +14,7 @@ pub mod host;
 pub mod inline_review;
 pub mod layer;
 pub mod list;
+pub mod login;
 pub mod logs;
 pub mod patch;
 pub mod pool;
@@ -266,7 +267,7 @@ pub enum Command {
         #[command(subcommand)]
         action: credential::CredentialAction,
     },
-    /// Show which fleet user the configured token belongs to.
+    /// Sign in or out, and show which fleet user the configured token belongs to.
     Auth {
         /// The auth action.
         #[command(subcommand)]
@@ -1306,7 +1307,9 @@ async fn run_auth(
     timeouts: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let auth::AuthAction::Status { json } = action;
+    let auth::AuthAction::Status { json } = action else {
+        return Err(CliError::Refused("sign-in commands run before dispatch"));
+    };
     if matches!(env, Err(ConfigError::Missing(name)) if *name == config::TOKEN_VAR) {
         return Err(CliError::Config(ConfigError::NotSignedIn));
     }
@@ -1839,7 +1842,16 @@ pub async fn run_with_tty(
         color,
         tty,
     };
-    run_flags(cli, lookup, &stores, flags, stdin, out).await
+    run_flags(
+        cli,
+        lookup,
+        &stores,
+        &login::LoginSeams::system(),
+        flags,
+        stdin,
+        out,
+    )
+    .await
 }
 
 /// Like [`run_with`], with the token stores injected instead of the OS keychain and the token
@@ -1863,13 +1875,55 @@ pub async fn run_with_stores(
         color: false,
         tty: false,
     };
-    run_flags(cli, lookup, stores, flags, stdin, out).await
+    run_flags(
+        cli,
+        lookup,
+        stores,
+        &login::LoginSeams::system(),
+        flags,
+        stdin,
+        out,
+    )
+    .await
+}
+
+/// Like [`run_with_stores`], with the browser and the length of a server second injected for
+/// `fleet auth login`.
+///
+/// Test seam. Not part of the stable interface.
+///
+/// # Errors
+/// Returns [`CliError`] on the same conditions as [`run`].
+#[doc(hidden)]
+pub async fn run_with_seams(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    seams: &login::LoginSeams,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let flags = Flags {
+        timeouts: false,
+        color: false,
+        tty: false,
+    };
+    run_flags(
+        cli,
+        lookup,
+        stores,
+        seams,
+        flags,
+        &mut std::io::empty(),
+        out,
+    )
+    .await
 }
 
 async fn run_flags(
     cli: Cli,
     lookup: impl Fn(&str) -> Option<String>,
     stores: &StoreSet,
+    seams: &login::LoginSeams,
     flags: Flags,
     stdin: &mut impl Read,
     out: &mut impl Write,
@@ -1888,6 +1942,32 @@ async fn run_flags(
             action: auth::AuthAction::Status { .. }
         }
     );
+    if let Command::Auth { action } = &command {
+        let ctx = login::Context {
+            server: server.clone(),
+            insecure,
+            env: &snapshot,
+            stores,
+            seams,
+            timeouts: flags.timeouts,
+        };
+        match action {
+            auth::AuthAction::Login { device, loopback } => {
+                let forced = match (device, loopback) {
+                    (true, _) => Some(login::Method::Device),
+                    (_, true) => Some(login::Method::Loopback),
+                    _ => None,
+                };
+                return login::login(forced, &ctx, out)
+                    .await
+                    .map_err(|e| e.scrubbed(None));
+            }
+            auth::AuthAction::Logout => {
+                return login::logout(&ctx, out).await.map_err(|e| e.scrubbed(None));
+            }
+            auth::AuthAction::Status { .. } => {}
+        }
+    }
     let env = resolve(server, insecure, &snapshot, stores, probe_shadow).await;
     Box::pin(dispatch(command, &env, &local, flags, stdin, out))
         .await

@@ -1,6 +1,6 @@
 # Anonymous RPC arm and CLI tokens
 
-Status: Accepted 2026-11-21, server side built and wired (migration, token expiry, `FleetCliLogin` RPCs, the `Anonymous` arm, the reaper sweep). The approval pages are built and wired (ADR-0097). The CLI is not built. Amends ADR-0042 and ADR-0072. Serves ADR-0097.
+Status: Accepted 2026-11-21, server side built and wired (migration, token expiry, `FleetCliLogin` RPCs, the `Anonymous` arm, the reaper sweep). The approval pages are built and wired (ADR-0097). The CLI is built and wired (ADR-0097). `StartCliLogin` answers `UNAVAILABLE` when the server has no web origin. Amends ADR-0042 and ADR-0072. Serves ADR-0097.
 
 ## Context
 

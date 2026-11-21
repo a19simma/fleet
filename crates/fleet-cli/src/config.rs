@@ -20,6 +20,18 @@ pub const INSECURE_VAR: &str = "FLEET_INSECURE";
 pub const XDG_VAR: &str = "XDG_CONFIG_HOME";
 /// Environment variable holding the home directory.
 pub const HOME_VAR: &str = "HOME";
+/// Environment variable set in an SSH session, read to choose the sign-in method.
+pub const SSH_CONNECTION_VAR: &str = "SSH_CONNECTION";
+/// Environment variable set in an SSH session, read to choose the sign-in method.
+pub const SSH_CLIENT_VAR: &str = "SSH_CLIENT";
+/// Environment variable set in an SSH session with a terminal.
+pub const SSH_TTY_VAR: &str = "SSH_TTY";
+/// Environment variable naming the X11 display.
+pub const DISPLAY_VAR: &str = "DISPLAY";
+/// Environment variable naming the Wayland display.
+pub const WAYLAND_DISPLAY_VAR: &str = "WAYLAND_DISPLAY";
+/// Environment variable holding the host name, used as the sign-in label.
+pub const HOSTNAME_VAR: &str = "HOSTNAME";
 
 /// A configuration error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +131,12 @@ impl EnvSnapshot {
                 INSECURE_VAR,
                 XDG_VAR,
                 HOME_VAR,
+                SSH_CONNECTION_VAR,
+                SSH_CLIENT_VAR,
+                SSH_TTY_VAR,
+                DISPLAY_VAR,
+                WAYLAND_DISPLAY_VAR,
+                HOSTNAME_VAR,
             ]
             .into_iter()
             .map(|name| (name, lookup(name)))
@@ -165,7 +183,7 @@ fn read_token_file(lookup: &impl Fn(&str) -> Option<String>) -> Option<StoredTok
     ))
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
@@ -219,6 +237,41 @@ impl Config {
                 let source = stored.source();
                 (stored.token().to_owned(), source, stored.into_warning())
             };
+        Self::with_connection(
+            server,
+            insecure_flag,
+            &lookup,
+            (token, token_source, token_warning),
+        )
+    }
+
+    /// A config with no token, for the sign-in calls that carry no credential.
+    ///
+    /// # Errors
+    /// [`ConfigError::Missing`] without a server, [`ConfigError::InvalidServer`] or
+    /// [`ConfigError::InsecureHttp`] for a bad URL.
+    pub(crate) fn anonymous(
+        server_flag: Option<String>,
+        insecure_flag: bool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let server = non_empty(server_flag)
+            .or_else(|| non_empty(lookup(SERVER_VAR)))
+            .ok_or(ConfigError::Missing(SERVER_VAR))?;
+        Self::with_connection(
+            server,
+            insecure_flag,
+            &lookup,
+            (String::new(), TokenSource::Env, None),
+        )
+    }
+
+    fn with_connection(
+        server: String,
+        insecure_flag: bool,
+        lookup: &impl Fn(&str) -> Option<String>,
+        (token, token_source, token_warning): (String, TokenSource, Option<String>),
+    ) -> Result<Self, ConfigError> {
         let ca_cert = non_empty(lookup(CA_VAR)).map(PathBuf::from);
         let insecure = insecure_flag || lookup(INSECURE_VAR).as_deref() == Some("1");
         let uri: Uri = server.parse().map_err(|_| ConfigError::InvalidServer)?;
