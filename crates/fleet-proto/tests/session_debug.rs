@@ -2,7 +2,9 @@
 //! print that value under Debug.
 
 use fleet_proto::v1::{
-    CreateApiTokenReply, CreateDeviceCodeReply, GetSessionReply, IssueBoxTokenReply,
+    CreateApiTokenReply, CreateDeviceCodeReply, ExchangeCliLoginReply, ExchangeCliLoginRequest,
+    GetSessionReply, IssueBoxTokenReply, PollCliLoginReply, PollCliLoginRequest,
+    StartCliLoginReply,
 };
 
 const SECRET: &str = "zq-secret-0123456789abcdef";
@@ -42,6 +44,27 @@ fn token_and_code_replies_debug_hide_the_value() {
         printed(&CreateDeviceCodeReply {
             code: SECRET.into(),
             expires_in_minutes: 10,
+        }),
+        printed(&StartCliLoginReply {
+            handle: SECRET.into(),
+            sign_in_code: SECRET.into(),
+            poll_secret: SECRET.into(),
+            ..StartCliLoginReply::default()
+        }),
+        printed(&PollCliLoginRequest {
+            poll_secret: SECRET.into(),
+        }),
+        printed(&PollCliLoginReply {
+            token: SECRET.into(),
+            ..PollCliLoginReply::default()
+        }),
+        printed(&ExchangeCliLoginRequest {
+            auth_code: SECRET.into(),
+            code_verifier: SECRET.into(),
+        }),
+        printed(&ExchangeCliLoginReply {
+            token: SECRET.into(),
+            ..ExchangeCliLoginReply::default()
         }),
     ];
     for text in texts.iter().flatten() {

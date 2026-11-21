@@ -5,7 +5,8 @@
 //! GitHub App lane (ADR-0058: key and JWT in `app_jwt`, mint client in `app_mint`, allowlists
 //! in `app_policy`, mint audit rows in `store`), users, API tokens and the setup code
 //! (ADR-0042: `users`, `password`, `limiter`), per-user capabilities (`capability`), the
-//! `FleetRepos` handlers (`repo_api`, `repo_store`, `repo_limit`) and the `admin` subcommand.
+//! `FleetRepos` handlers (`repo_api`, `repo_store`, `repo_limit`), the Claude login registry
+//! (ADR-0094: `logins`) and the `admin` subcommand.
 
 pub mod admin;
 pub mod api;
@@ -13,6 +14,7 @@ pub mod app_jwt;
 pub mod app_mint;
 pub mod app_policy;
 pub mod capability;
+pub mod cli_login;
 pub mod clock;
 pub mod forge_verify;
 #[cfg(test)]
@@ -21,6 +23,7 @@ pub mod github;
 pub mod https;
 pub mod limit;
 pub mod limiter;
+pub mod logins;
 pub mod password;
 pub mod pinned;
 pub mod release;

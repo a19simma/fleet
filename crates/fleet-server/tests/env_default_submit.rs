@@ -137,6 +137,7 @@ fn job(key: &str, profile: &str, environment: &str) -> SubmitJobRequest {
         profile: profile.to_owned(),
         environment: environment.to_owned(),
         platform_off: false,
+        claude_login: String::new(),
     }
 }
 

@@ -21,7 +21,7 @@ async fn state(dir: &TempDir) -> (Arc<AppState>, Store) {
         &dir.path().join("q.db"),
         Limits {
             max_bytes: u64::MAX,
-            max_age: Duration::from_secs(86_400),
+            max_age: Duration::from_hours(24),
         },
     )
     .await

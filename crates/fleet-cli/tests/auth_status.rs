@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use fleet_cli::auth::{NOT_SIGNED_IN, UNREACHABLE};
-use fleet_cli::{Cli, CliError, run_with};
+use fleet_cli::token_store::{MemoryMode, MemoryStore, StoreSet};
+use fleet_cli::{Cli, CliError, run_with, run_with_stores};
 use fleet_proto::v1::fleet_identity_server::{FleetIdentity, FleetIdentityServer};
 use fleet_proto::v1::{AuthKind, WhoAmIReply, WhoAmIRequest};
 use tokio::net::TcpListener;
@@ -49,6 +50,7 @@ fn reply() -> WhoAmIReply {
         token_id: 5,
         token_label: "laptop".into(),
         token_created_at: "2026-11-01 10:00 UTC".into(),
+        token_expires_at: "2027-01-30 10:00 UTC".into(),
         server_version: "0.5.4".into(),
     }
 }
@@ -92,8 +94,9 @@ async fn prints_the_callers_identity_and_the_server() -> TestResult {
         out,
         format!(
             "server\t{url}\nuser_id\t3\nusername\talice\nadmin\tno\n\
-             capabilities\tenv:scripts,profile:tools\ncredential\tapi-token\n\
+             capabilities\tenv:scripts,profile:tools\ncredential\tapi-token\ntoken_source\tenv\n\
              token_id\t5\ntoken_label\tlaptop\ntoken_created\t2026-11-01 10:00 UTC\n\
+             token_expires\t2027-01-30 10:00 UTC\n\
              server_version\t0.5.4\n"
         )
     );
@@ -110,6 +113,7 @@ async fn json_prints_one_object() -> TestResult {
     assert_eq!(value["username"], "alice");
     assert_eq!(value["credential"], "api-token");
     assert_eq!(value["token"]["id"], 5);
+    assert_eq!(value["token"]["expires_at"], "2027-01-30 10:00 UTC");
     assert_eq!(value["capabilities"][1], "profile:tools");
     assert_eq!(value["server"], url);
     assert!(!out.contains(TOKEN));
@@ -156,5 +160,77 @@ async fn an_unreachable_server_is_fixed_text() -> TestResult {
     let err = res.unwrap_err();
     assert_eq!(err.to_string(), UNREACHABLE);
     assert_eq!(err.exit_code(), 1);
+    Ok(())
+}
+
+fn stores(keychain: MemoryStore, file: MemoryStore) -> StoreSet {
+    StoreSet::new(Arc::new(keychain), Arc::new(file))
+}
+
+async fn cli_stored(url: &str, stores: &StoreSet) -> (Result<(), CliError>, String) {
+    let parsed = Cli::try_parse_from(["fleet", "--server", url, "auth", "status"]).unwrap();
+    let mut out = Vec::new();
+    let result = run_with_stores(
+        parsed,
+        |_| None,
+        stores,
+        false,
+        &mut b"".as_slice(),
+        &mut out,
+    )
+    .await;
+    (result, String::from_utf8_lossy(&out).into_owned())
+}
+
+#[tokio::test]
+async fn a_keychain_login_signs_status_in_and_names_its_source() -> TestResult {
+    let url = serve(Ok(reply())).await;
+    let set = stores(
+        MemoryStore::holding(TOKEN),
+        MemoryStore::new(MemoryMode::Works),
+    );
+    let (res, out) = cli_stored(&url, &set).await;
+    res?;
+    assert!(out.contains("token_source\tkeychain\n"), "{out}");
+    assert!(!out.contains(TOKEN));
+    let set = stores(
+        MemoryStore::new(MemoryMode::Down),
+        MemoryStore::holding(TOKEN),
+    );
+    let (res, out) = cli_stored(&url, &set).await;
+    res?;
+    assert!(out.contains("token_source\tfile\n"), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_stored_login_says_to_run_login() -> TestResult {
+    let url = serve(Ok(reply())).await;
+    let set = stores(
+        MemoryStore::new(MemoryMode::Works),
+        MemoryStore::new(MemoryMode::Works),
+    );
+    let (res, out) = cli_stored(&url, &set).await;
+    let err = res.unwrap_err();
+    assert_eq!(err.to_string(), "not signed in, run `fleet auth login`");
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(out, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_token_without_an_expiry_prints_never() -> TestResult {
+    let url = serve(Ok(WhoAmIReply {
+        token_expires_at: String::new(),
+        ..reply()
+    }))
+    .await;
+    let (res, out) = cli(&url, Some(TOKEN), &[]).await;
+    res?;
+    assert!(out.contains("token_expires\tnever\n"), "{out}");
+    let (res, out) = cli(&url, Some(TOKEN), &["--json"]).await;
+    res?;
+    let value: serde_json::Value = serde_json::from_str(&out)?;
+    assert!(value["token"]["expires_at"].is_null());
     Ok(())
 }

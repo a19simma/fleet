@@ -45,6 +45,8 @@ mod jobs;
 pub mod jobsock;
 pub mod layers;
 pub mod limit;
+pub mod login;
+pub mod login_status;
 pub mod managed_settings;
 pub mod netguard;
 pub mod otel;
@@ -57,6 +59,7 @@ pub mod publish;
 pub mod revoke;
 pub mod runner;
 mod runtime;
+pub mod shell;
 pub mod shell_timing;
 mod store;
 pub mod stuck;
@@ -74,7 +77,7 @@ pub mod workspace;
 pub use app::{AppState, hook_router, hook_socket_router, socket_router};
 pub use config::{
     AgentLauncher, CLAUDE_BIN_NOT_ABSOLUTE, Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_PATH,
-    SecretsFile,
+    LoginConfig, SecretsFile,
 };
 pub use dump::dump;
 pub use enrol_config::ManagedConfig;
@@ -83,7 +86,7 @@ pub use events::{Enqueued, Limits, OVERFLOW_KIND, QueuedEvent};
 pub use hook::{forward_hook, run_hook};
 #[doc(hidden)]
 pub use jobs::{BrokerWiring, DaemonRunner, DynBroker, JobServices, job_services_with};
-pub use runtime::{Signals, bind_hook_socket, bind_socket, run, run_with_env};
+pub use runtime::{Signals, bind_hook_socket, bind_socket, run, run_with_env, run_with_shell};
 pub use store::Store;
 pub use system::{fresh_id, now_ms, read_identity};
 pub use toolhook::{HookHub, ToolReport};

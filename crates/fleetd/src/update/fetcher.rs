@@ -32,7 +32,7 @@ use crate::fetch_policy::{FetchCaps, FetchPolicy, HostPattern};
 pub const MAX_ARCHIVE_REDIRECTS: u8 = 5;
 
 /// Longest time for one archive download, redirects and body included.
-pub const ARCHIVE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const ARCHIVE_TOTAL_TIMEOUT: Duration = Duration::from_mins(15);
 
 /// Longest time to open one connection.
 pub const ARCHIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

@@ -7,6 +7,7 @@
 mod classify;
 mod convert;
 
+mod enrol_refusal;
 mod notice;
 pub mod pool;
 pub use classify::{Reason, classify};
@@ -19,6 +20,7 @@ pub use convert::{
     shell_commands_from_wire, spans_from_wire, validate_box, visibility_from_wire,
     visibility_to_wire,
 };
+pub use enrol_refusal::{ENROL_REFUSAL_HEADER, EnrolRefusal};
 pub use notice::CredentialNotice;
 
 /// Wire protocol version fleetd reports in `HeartbeatRequest.protocol_version`. Changes are
@@ -399,6 +401,14 @@ pub const ERR_CAPABILITY_NOT_GRANTED: &str = "credential kind needs a capability
 /// mismatch.
 pub const ERR_LEASE_MISMATCH: &str = "lease does not match";
 
+/// `NOT_FOUND` message of a submit that names a login the submitter does not hold. An unknown
+/// name and another User's name give this one text (ADR-0095).
+pub const ERR_LOGIN_NOT_FOUND: &str = "login not found";
+
+/// `FAILED_PRECONDITION` message of a submit that names a login whose state is not `ready`
+/// (ADR-0095).
+pub const ERR_LOGIN_NOT_READY: &str = "login is not ready, sign in again";
+
 /// `PERMISSION_DENIED` message of `GetJobEnvironment`.
 ///
 /// A wrong box, a wrong attempt, a job that is not running, an expired lease, an unknown job, a
@@ -765,6 +775,58 @@ impl std::fmt::Debug for v1::CreateDeviceCodeReply {
         f.debug_struct("CreateDeviceCodeReply")
             .field("code", &"<redacted>")
             .field("expires_in_minutes", &self.expires_in_minutes)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::StartCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartCliLoginReply")
+            .field("handle", &"<redacted>")
+            .field("sign_in_code", &"<redacted>")
+            .field("poll_secret", &"<redacted>")
+            .field("interval_secs", &self.interval_secs)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .field("web_origin", &self.web_origin)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::PollCliLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollCliLoginRequest")
+            .field("poll_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::PollCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollCliLoginReply")
+            .field("status", &self.status)
+            .field("interval_secs", &self.interval_secs)
+            .field("token", &"<redacted>")
+            .field("token_id", &self.token_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::ExchangeCliLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeCliLoginRequest")
+            .field("auth_code", &"<redacted>")
+            .field("code_verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::ExchangeCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeCliLoginReply")
+            .field("token", &"<redacted>")
+            .field("token_id", &self.token_id)
+            .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
 }

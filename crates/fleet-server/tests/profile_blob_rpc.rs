@@ -180,6 +180,7 @@ async fn a_job_without_a_profile_carries_none_and_has_no_blob(pool: PgPool) {
             profile: String::new(),
             environment: String::new(),
             platform_off: false,
+            claude_login: String::new(),
         })
         .await
         .unwrap();
@@ -523,6 +524,7 @@ async fn submitted_job(pool: &PgPool, store: &Store) -> (String, fleet_proto::v1
                 profile: "alpha".to_owned(),
                 environment: String::new(),
                 platform_off: false,
+                claude_login: String::new(),
             },
         )
         .await

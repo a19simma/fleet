@@ -238,7 +238,21 @@ _Avoid_: token, worker token
 
 **Managed Box**:
 A Box whose pod fleet-server creates and deletes, one per User, named `sbx-<id>` (ADR-0088, Proposed).
-_Avoid_: sandbox (outside login mode), runner pod, worker
+_Avoid_: sandbox (outside login mode), runner pod, worker, self-service box
+
+The act of creating one for yourself is "add a box", `fleet box add` (ADR-0093, Proposed).
+
+**Claude login**:
+One named `CLAUDE_CONFIG_DIR` in a User's Managed Box home, recorded on the server as a resident credential with no secret (ADR-0094, Proposed).
+_Avoid_: login sandbox (retired), session, token
+
+**Login Job**:
+A Job with `claude_login` set. Only the owner's Managed Box claims it (ADR-0095, Proposed).
+_Avoid_: login-mode Job
+
+**Box setup**:
+The `fleet box setup` wizard: it adds the box, adds a Claude login in the Box shell and runs a smoke Job. Idempotent, a re-run does only what is missing.
+_Avoid_: onboarding, provisioning
 
 **Static Box**:
 A Box run by hand, a VM or the static pod, with a token a User issued (ADR-0069).
@@ -249,7 +263,11 @@ One unit of sandbox-node capacity, sized for one 2 vCPU, 4 GB guest. The node ha
 
 **Box shell**:
 An interactive PTY session in a Managed Box, owner-only, relayed by the server over a stream fleetd opened (ADR-0090, Proposed).
-_Avoid_: terminal relay, exec
+_Avoid_: terminal relay, exec, web terminal
+
+**Shell target**:
+A Managed Box (its home) or a running Job (its workdir) that `fleet exec` opens a Box shell in (ADR-0096, Proposed).
+_Avoid_: exec target
 
 **Enrolment exchange**:
 A projected ServiceAccount token in, a 24 hour system-issued Box token for the box's owner out, served by `EnrolBox` on port 7073 (ADR-0089, Proposed).
@@ -287,6 +305,31 @@ The database-clock time shown on the Boxes page. The page does not auto-refresh;
 **Box owner**:
 The **User** a **Per-Box token** is issued to. A Box with that token claims only the Jobs of its Box owner (ADR-0069).
 _Avoid_: box admin
+
+**CLI sign-in**:
+One request of `fleet auth login`: a `cli_login_request` row that a User approves in the browser and that ends in one **CLI token** (ADR-0097 and ADR-0098, Accepted, nothing built).
+_Avoid_: device login
+
+**Loopback sign-in**:
+The default **CLI sign-in** method. The CLI listens on `127.0.0.1` and the browser returns a one-shot code to it (ADR-0097).
+
+**Device sign-in**:
+The fallback **CLI sign-in** method for a machine with no usable browser. The CLI prints a URL and a **Sign-in code** and polls with a **Poll secret** (ADR-0097).
+_Avoid_: device code
+
+**Sign-in code**:
+The 8 characters (`XXXX-XXXX`, alphabet `BCDFGHJKLMNPQRSTVWXZ`) a User types on `/cli` to approve a **Device sign-in** (ADR-0097). It is not the passkey-enrolment device code of `FleetAccount.CreateDeviceCode`.
+_Avoid_: device code, user code
+
+**Poll secret**:
+The 256-bit secret a device-sign-in CLI polls with; the server stores its hash only (ADR-0097).
+
+**Handle**:
+The opaque 128-bit id of one **CLI sign-in** in a browser URL (`/cli/confirm/{id}`), stored hashed. It is never the **Sign-in code** (ADR-0097).
+
+**CLI token**:
+An **API token** with origin `cli_login`, minted when a **CLI sign-in** is redeemed, valid 90 days, revocable on `/tokens` (ADR-0098).
+_Avoid_: login token
 
 **Client token**:
 The bearer token the CLI uses with the server, `FLEET_CLIENT_TOKEN`, in client scope (ADR-0014, ADR-0023).
@@ -547,7 +590,8 @@ The Platform layer, Profile and Box layer text in that order, that fleetd writes
 
 ## Flagged ambiguities
 
-- "token" now means **Box token**, **Client token**, **API token**, **Web session** or **Credential**. Always use the qualified term.
+- "token" now means **Box token**, **Client token**, **API token**, **CLI token**, **Web session** or **Credential**. Always use the qualified term.
+- "device code" means only the passkey-enrolment code of `FleetAccount.CreateDeviceCode`. The **Device sign-in** of ADR-0097 uses a **Sign-in code**, never a device code.
 - "egress" and "fixture" appear in planning notes only. No product code defines them, and ADR-0030 lists them as out of scope.
 - "bundle" and "profile" overlap. A **Bundle** is the on-disk files; a **Profile** is the named config overlaying it for one Job (ADR-0034, ADR-0035).
 - A **Target** is not a **Bundle**. A Bundle is fleetd's per-Job file set; a Target is a config root on a user's machine (ADR-0075, Proposed).

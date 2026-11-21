@@ -114,6 +114,27 @@ pub const ACCOUNT_NEEDS_USER: &str = "a per-user API token or a session is requi
 pub const BOX_TOKENS_NEED_USER_TOKEN: &str =
     "a per-user API token is required to manage box tokens";
 
+const MY_BOX: &str = "/fleet.v1.FleetMyBox/";
+
+const LOGINS: &str = "/fleet.v1.FleetLogins/";
+
+const REPORT_LOGIN: &str = "/fleet.v1.FleetLogins/ReportLogin";
+
+const BOX_SHELL: &str = "/fleet.v1.FleetBoxShell/";
+
+const SERVE_SHELL: &str = "/fleet.v1.FleetBoxShell/ServeShell";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to open a shell or
+/// list shell targets.
+pub const SHELL_NEEDS_USER_TOKEN: &str = "a per-user API token is required to use a box shell";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to list logins.
+pub const LOGINS_NEED_USER_TOKEN: &str = "a per-user API token is required to list your logins";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the
+/// self-service box RPCs.
+pub const MY_BOX_NEEDS_USER_TOKEN: &str = "a per-user API token is required to manage your box";
+
 /// The one edit RPC that needs a signed-in user.
 pub const DECIDE_EDIT: &str = "/fleet.v1.FleetEdit/DecideEdit";
 
@@ -134,6 +155,22 @@ pub const OUT_OF_SCOPE: &str = "bearer token not valid for this service";
 
 /// The fixed `UNAUTHENTICATED` reason for a missing, unknown or revoked bearer token.
 pub const BEARER_INVALID: &str = "missing or invalid bearer token";
+
+/// The three `FleetCliLogin` RPCs any caller may reach (ADR-0098). The auth layer ignores every
+/// credential on these paths. Any other path of the service is unknown and refused.
+pub const ANONYMOUS_RPCS: [&str; 3] = [
+    "/fleet.v1.FleetCliLogin/StartCliLogin",
+    "/fleet.v1.FleetCliLogin/PollCliLogin",
+    "/fleet.v1.FleetCliLogin/ExchangeCliLogin",
+];
+
+/// The one `FleetCliLogin` RPC that acts for a person.
+pub const REVOKE_OWN_CLI_TOKEN: &str = "/fleet.v1.FleetCliLogin/RevokeOwnCliToken";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to revoke a CLI
+/// token.
+pub const REVOKE_CLI_NEEDS_USER_TOKEN: &str =
+    "a per-user API token or a session is required to revoke a cli token";
 
 /// The three admin RPC paths. An admin-service path outside this list is denied to everyone.
 pub const ADMIN_RPCS: [&str; 3] = [
@@ -164,6 +201,8 @@ pub const LAYER_ADMIN_RPCS: [&str; 1] = [fleet_proto::SET_PLATFORM_LAYER_PATH];
 /// The credential a gRPC path needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Requirement {
+    /// Any caller, with or without a credential. The credential is ignored (ADR-0098).
+    Anonymous,
     /// The box scope: the box token or a per-Box token.
     Box,
     /// Any client-scope credential; the static client token acts as the `bootstrap` user.
@@ -190,7 +229,15 @@ impl Requirement {
 }
 
 fn requirement(path: &str) -> Requirement {
-    if path.starts_with(INGEST) || path.starts_with(WORKER) {
+    if ANONYMOUS_RPCS.contains(&path) {
+        Requirement::Anonymous
+    } else if path == REVOKE_OWN_CLI_TOKEN {
+        Requirement::Person(REVOKE_CLI_NEEDS_USER_TOKEN)
+    } else if path.starts_with(INGEST)
+        || path.starts_with(WORKER)
+        || path == REPORT_LOGIN
+        || path == SERVE_SHELL
+    {
         Requirement::Box
     } else if ADMIN_RPCS.contains(&path)
         || HOST_ADMIN_RPCS.contains(&path)
@@ -212,6 +259,12 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(fleet_proto::ERR_ENV_NEEDS_USER_TOKEN)
     } else if path.starts_with(BOX_TOKENS) {
         Requirement::Person(BOX_TOKENS_NEED_USER_TOKEN)
+    } else if path.starts_with(LOGINS) {
+        Requirement::Person(LOGINS_NEED_USER_TOKEN)
+    } else if path.starts_with(BOX_SHELL) {
+        Requirement::Person(SHELL_NEEDS_USER_TOKEN)
+    } else if path.starts_with(MY_BOX) {
+        Requirement::Person(MY_BOX_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {
         Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
     } else if path.starts_with(ACCOUNT) {
@@ -338,7 +391,14 @@ pub struct BearerAuth {
     client_token: Option<Secret>,
     users: Option<Users>,
     session_arm: bool,
+    trusted_hops: usize,
+    web_origin: Option<String>,
 }
+
+/// The client address of an anonymous request, set by [`BearerAuth`]. `None` when the peer is
+/// unknown, which the sign-in limits treat as one shared bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddr(pub Option<std::net::IpAddr>);
 
 impl BearerAuth {
     /// Builds a check for the box token and an optional client token, with no session arm.
@@ -349,7 +409,33 @@ impl BearerAuth {
             client_token: client_token.map(header),
             users: None,
             session_arm: false,
+            trusted_hops: 0,
+            web_origin: None,
         }
+    }
+
+    /// Sets how many trusted proxies sit in front of the server, as `FLEET_TRUSTED_PROXY_HOPS`
+    /// does for the web login. Zero ignores `X-Forwarded-For`.
+    #[must_use]
+    pub const fn with_trusted_hops(mut self, hops: usize) -> Self {
+        self.trusted_hops = hops;
+        self
+    }
+
+    fn client_addr<B>(&self, request: &Request<B>) -> ClientAddr {
+        let peer = request
+            .extensions()
+            .get::<TcpConnectInfo>()
+            .and_then(TcpConnectInfo::remote_addr)
+            .map(|addr| addr.ip());
+        let forwarded: Vec<&str> = request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        let ip = crate::web::client_ip(peer, &forwarded, self.trusted_hops);
+        ClientAddr((ip != crate::web::UNKNOWN).then_some(ip))
     }
 
     /// Builds the redactor for stored work evidence: the box token, the client token and the
@@ -373,6 +459,19 @@ impl BearerAuth {
     pub fn with_users(mut self, users: Users) -> Self {
         self.users = Some(users);
         self
+    }
+
+    /// Sets the public origin of the web UI that `StartCliLogin` hands to the CLI. Without it
+    /// the sign-in RPCs answer `UNAVAILABLE`.
+    #[must_use]
+    pub fn with_web_origin(mut self, origin: Option<String>) -> Self {
+        self.web_origin = origin;
+        self
+    }
+
+    /// The public origin of the web UI, when set.
+    pub fn web_origin(&self) -> Option<&str> {
+        self.web_origin.as_deref()
     }
 
     /// Accepts `x-fleet-session`. Only the internal listener is built with this; without it a
@@ -406,6 +505,9 @@ impl BearerAuth {
     /// `PERMISSION_DENIED` when the token does not cover `path`. No static token is an admin or
     /// a person, so admin, person and session paths are all refused.
     pub fn check(&self, path: &str, header: Option<&[u8]>) -> Result<(), Status> {
+        if requirement(path) == Requirement::Anonymous {
+            return Ok(());
+        }
         let scope = self
             .scope_of(header.unwrap_or_default())
             .ok_or_else(|| Status::unauthenticated(BEARER_INVALID))?;
@@ -447,6 +549,13 @@ impl BearerAuth {
     pub async fn resolve(&self, path: &str, header: Option<&[u8]>) -> Result<Resolved, Status> {
         let header = header.unwrap_or_default();
         let needed = requirement(path);
+        if needed == Requirement::Anonymous {
+            return Ok(Resolved {
+                caller: None,
+                box_caller: None,
+                credential: None,
+            });
+        }
         let unavailable = |_| Status::unavailable("user lookup unavailable");
         let mut box_caller = None;
         let mut credential = None;
@@ -570,6 +679,10 @@ where
         let spare = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, spare);
         Box::pin(async move {
+            if requirement(request.uri().path()) == Requirement::Anonymous {
+                let addr = auth.client_addr(&request);
+                request.extensions_mut().insert(addr);
+            }
             let presented = Presented {
                 authorization: request
                     .headers()
@@ -633,6 +746,26 @@ mod tests {
     fn auth() -> Result<BearerAuth, String> {
         let token = Token::new(SECRET.into()).map_err(|err| err.to_string())?;
         Ok(BearerAuth::new(&token, None))
+    }
+
+    #[test]
+    fn only_the_three_exact_cli_login_paths_are_anonymous() {
+        for path in ANONYMOUS_RPCS {
+            assert_eq!(requirement(path), Requirement::Anonymous, "{path}");
+        }
+        for path in [
+            "/fleet.v1.FleetCliLogin/",
+            "/fleet.v1.FleetCliLogin/StartCliLogin/",
+            "/fleet.v1.FleetCliLogin/startcliLogin",
+            "/fleet.v1.FleetCliLogin/Other",
+            "//fleet.v1.FleetCliLogin/StartCliLogin",
+        ] {
+            assert_eq!(requirement(path), Requirement::Unknown, "{path}");
+        }
+        assert!(matches!(
+            requirement(REVOKE_OWN_CLI_TOKEN),
+            Requirement::Person(_)
+        ));
     }
 
     #[test]

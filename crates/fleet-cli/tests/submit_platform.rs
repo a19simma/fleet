@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use fleet_cli::PLATFORM_OFF_WARNING;
 use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
+use fleet_proto::v1::fleet_logins_server::{FleetLogins, FleetLoginsServer};
 use fleet_proto::v1::{
-    CancelJobRequest, GetJobRequest, Job, ListJobsReply, ListJobsRequest, ReadTranscriptReply,
-    ReadTranscriptRequest, SubmitJobRequest,
+    CancelJobRequest, ClaudeLoginInfo, GetJobRequest, Job, ListJobsReply, ListJobsRequest,
+    ListLoginsReply, ListLoginsRequest, ReadTranscriptReply, ReadTranscriptRequest,
+    ReportLoginRequest, SubmitJobRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -103,6 +105,24 @@ impl FleetJobs for Recorder {
     }
 }
 
+struct NoLogins;
+
+#[tonic::async_trait]
+impl FleetLogins for NoLogins {
+    async fn report_login(
+        &self,
+        _: Request<ReportLoginRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+    async fn list_logins(
+        &self,
+        _: Request<ListLoginsRequest>,
+    ) -> Result<Response<ListLoginsReply>, Status> {
+        Ok(Response::new(ListLoginsReply { logins: Vec::new() }))
+    }
+}
+
 async fn serve() -> Result<(String, Recorder), Box<dyn std::error::Error>> {
     serve_with(Recorder::default()).await
 }
@@ -113,6 +133,7 @@ async fn serve_with(recorder: Recorder) -> Result<(String, Recorder), Box<dyn st
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(FleetJobsServer::new(recorder.clone()))
+            .add_service(FleetLoginsServer::new(NoLogins))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     Ok((url, recorder))
@@ -138,6 +159,18 @@ async fn fleet(url: &str, extra: &[&str]) -> Result<Output, Box<dyn std::error::
 
 fn sent(recorder: &Recorder) -> Result<Vec<SubmitJobRequest>, Box<dyn std::error::Error>> {
     Ok(recorder.sent.lock().map_err(|_| "poisoned")?.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submit_with_no_login_and_no_flag_sends_an_empty_login() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let out = fleet(&url, &[]).await?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = sent(&recorder)?;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].claude_login, "");
+    assert_eq!(String::from_utf8(out.stderr)?, "");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -204,5 +237,19 @@ async fn no_platform_layer_takes_no_value() -> TestResult {
     let out = fleet(&url, &["--no-platform-layer=true"]).await?;
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert_eq!(sent(&recorder)?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_login_the_server_drops_fails_with_the_job_id_and_cancel_command() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let out = fleet(&url, &["--login", "work"]).await?;
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sent(&recorder)?[0].claude_login, "work");
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("did not attach the login"), "{stderr}");
+    assert!(stderr.contains("fleet cancel job-1"), "{stderr}");
+    assert!(!stderr.contains("work"), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout)?, "job-1\n");
     Ok(())
 }

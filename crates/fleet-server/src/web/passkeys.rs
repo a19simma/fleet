@@ -23,6 +23,8 @@ use webauthn_rs::prelude::{
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 use crate::config::ExtraOrigins;
+use crate::cred::cli_login::CliLogins;
+use crate::cred::clock::SystemClock;
 use crate::cred::limiter::Limiter;
 use crate::cred::password::BootstrapPassword;
 use crate::cred::users::{LOCK_USER, UserError, Users, validate_username};
@@ -195,6 +197,7 @@ pub struct WebAuth {
     origin: String,
     extra_origins: Vec<String>,
     bootstrap: Bootstrap,
+    cli_logins: CliLogins,
     pending: Mutex<HashMap<String, (Instant, Pending)>>,
 }
 
@@ -271,6 +274,7 @@ impl WebAuth {
             .iter()
             .fold(builder, WebauthnBuilder::append_allowed_origin)
             .build()?;
+        let cli_logins = CliLogins::new(pool.clone(), Arc::new(SystemClock));
         Ok(Self {
             webauthn,
             pool,
@@ -286,8 +290,20 @@ impl WebAuth {
                 limiter: Arc::new(Limiter::system()),
                 hops: 0,
             },
+            cli_logins,
             pending: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Replaces the CLI sign-in store the approval pages use, so a test can inject a clock.
+    #[must_use]
+    pub fn with_cli_logins(mut self, cli_logins: CliLogins) -> Self {
+        self.cli_logins = cli_logins;
+        self
+    }
+
+    pub(super) const fn cli_logins(&self) -> &CliLogins {
+        &self.cli_logins
     }
 
     /// Turns on the bootstrap password for the first admin's setup.

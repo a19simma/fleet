@@ -57,9 +57,14 @@ impl FleetIdentity for FleetService {
                 (AuthKind::ApiToken, Some(row))
             }
         };
-        let (token_id, token_label, token_created_at) = token
-            .map_or((0, String::new(), String::new()), |row| {
-                (row.id, row.label, row.created_at)
+        let (token_id, token_label, token_created_at, token_expires_at) =
+            token.map_or((0, String::new(), String::new(), String::new()), |row| {
+                (
+                    row.id,
+                    row.label,
+                    row.created_at,
+                    row.expires_at.unwrap_or_default(),
+                )
             });
         Ok(Response::new(WhoAmIReply {
             user_id,
@@ -70,6 +75,7 @@ impl FleetIdentity for FleetService {
             token_id,
             token_label,
             token_created_at,
+            token_expires_at,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }))
     }

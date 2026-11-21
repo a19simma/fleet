@@ -53,7 +53,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use fleet_core::Redactor;
+use fleet_core::{LoginName, Redactor};
 use fleet_proto::pool::{ErrorClass, wire_error_class};
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
@@ -176,7 +176,7 @@ pub const DEFAULT_PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default longest time to wait for the checks of the pull request, counted from the start of
 /// the check watch, which begins once the pull request url is known.
-pub const DEFAULT_CI_DEADLINE: Duration = Duration::from_secs(900);
+pub const DEFAULT_CI_DEADLINE: Duration = Duration::from_mins(15);
 
 /// Default wait before the second check poll. The wait doubles up to
 /// [`DEFAULT_CI_POLL_CAP`].
@@ -208,7 +208,7 @@ pub const DEFAULT_MAX_TURNS: u32 = 100;
 pub const DEFAULT_MAX_BUDGET_USD: f64 = 5.0;
 
 /// Default hard limit on one agent run.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Default time between report attempts while chunks are pending.
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
@@ -246,6 +246,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 const PHASE: &str = "agent";
 const ERR_START: &str = "agent could not start";
+pub(crate) const ERR_LOGIN: &str = "login directory is not available";
+const ANTHROPIC_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
 const ERR_EXIT: &str = "agent exited with a failure status";
 const ERR_SIGNAL: &str = "agent was killed by a signal";
 const ERR_TIMEOUT: &str = "agent timed out";
@@ -450,6 +452,12 @@ pub struct RunConfig {
     /// Models a profile may name, from the box config. `None` trusts the server. A profile whose
     /// model is outside the list ends the job before anything spawns.
     pub model_allowlist: Option<ModelAllowlist>,
+    /// Absolute root of the Claude logins, `FLEETD_LOGINS_DIR`. A Job that names a login runs with
+    /// `CLAUDE_CONFIG_DIR` set to `<root>/<name>`. Unset, or not absolute, refuses every Login Job.
+    pub logins_dir: Option<PathBuf>,
+    /// Owner and group a login directory must carry, from `login_user` and `login_group`. Unset
+    /// refuses every Login Job.
+    pub login_access: Option<crate::login::LoginAccess>,
 }
 
 impl RunConfig {
@@ -483,6 +491,8 @@ impl RunConfig {
             jobs_dir: None,
             job_gid: None,
             model_allowlist: None,
+            logins_dir: None,
+            login_access: None,
         }
     }
 }
@@ -1663,6 +1673,10 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(refusal) = self.agent_refusal(job) {
             return Ok(stream.fail(None, refusal).await);
         }
+        if self.verify_login(job).is_err() {
+            tracing::warn!("login directory is not available");
+            return Ok(stream.fail(None, ERR_LOGIN).await);
+        }
         let root = self.jobs_root(cwd);
         let created = self.with_bundle(job, |bundle| {
             JobDir::create_shared(root, &job.job_id, bundle, self.config.job_gid, Some(cwd))
@@ -2340,6 +2354,41 @@ impl<R: Reporter> AgentRunner<R> {
         spec
     }
 
+    /// The login directory of a Login Job under the Claude runner.
+    ///
+    /// `Ok(None)` for a Job with no login and for a Codex or Kimi Job. The name goes through
+    /// [`LoginName`] because it becomes a path segment.
+    pub(crate) fn login_dir(&self, job: &Job) -> Result<Option<PathBuf>, LoginUnavailable> {
+        if job.claude_login.is_empty() || Self::is_codex(job) || Self::is_kimi(job) {
+            return Ok(None);
+        }
+        let name = LoginName::new(&job.claude_login).map_err(|_| LoginUnavailable)?;
+        let root = self
+            .config
+            .logins_dir
+            .as_deref()
+            .filter(|root| root.is_absolute())
+            .ok_or(LoginUnavailable)?;
+        Ok(Some(root.join(name.as_str())))
+    }
+
+    /// Checks the login directory of a Login Job before anything starts (ADR-0095).
+    ///
+    /// A Job with no login passes. A Login Job needs `login_access` and a directory that
+    /// [`crate::login::verify`] accepts, so a symlink, a wrong owner or group, or a bit for others
+    /// refuses the Job. fleetd changes no owner or mode.
+    fn verify_login(&self, job: &Job) -> Result<(), LoginUnavailable> {
+        let Some(dir) = self.login_dir(job)? else {
+            return Ok(());
+        };
+        let name = LoginName::new(&job.claude_login).map_err(|_| LoginUnavailable)?;
+        let root = dir.parent().ok_or(LoginUnavailable)?;
+        let access = self.config.login_access.ok_or(LoginUnavailable)?;
+        crate::login::verify(root, &name, access)
+            .map(|_| ())
+            .map_err(|_| LoginUnavailable)
+    }
+
     fn claude_spec(&self, job: &Job, cwd: &Path, home: &Path) -> AgentSpec {
         let applied = self.profile_for(job);
         let judge = job.kind() == JobKind::Judge;
@@ -2402,6 +2451,20 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
+        let env = self.claude_env(job, home);
+        AgentSpec {
+            argv,
+            env,
+            cwd: cwd.to_path_buf(),
+            stamp: VersionStamp {
+                bundle_sha: self.bundle_sha(job),
+                ..VersionStamp::default()
+            },
+            otel: !judge,
+        }
+    }
+
+    fn claude_env(&self, job: &Job, home: &Path) -> BTreeMap<OsString, OsString> {
         let mut env: BTreeMap<OsString, OsString> = self
             .config
             .base_env
@@ -2425,18 +2488,24 @@ impl<R: Reporter> AgentRunner<R> {
         env.extend(fixed.map(|(name, value)| (OsString::from(name), value)));
         env.extend(self.git_env(&job.job_id));
         self.apply_model_env(&mut env, job);
-        AgentSpec {
-            argv,
-            env,
-            cwd: cwd.to_path_buf(),
-            stamp: VersionStamp {
-                bundle_sha: self.bundle_sha(job),
-                ..VersionStamp::default()
-            },
-            otel: !judge,
+        if let Ok(Some(dir)) = self.login_dir(job) {
+            for name in [
+                crate::agent::API_KEY_ENV,
+                crate::agent::OAUTH_TOKEN_ENV,
+                ANTHROPIC_AUTH_TOKEN_ENV,
+            ] {
+                env.remove(std::ffi::OsStr::new(name));
+            }
+            env.insert("CLAUDE_CONFIG_DIR".into(), dir.into_os_string());
         }
+        env
     }
 }
+
+/// A Login Job names a login the runner cannot place: a name that breaks the [`LoginName`] rule, no
+/// absolute logins root, no `login_access`, or a directory that fails verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoginUnavailable;
 
 /// Appends the allowed and denied tool rules of a judge job to `argv`.
 fn push_judge_tools(argv: &mut Vec<OsString>) {

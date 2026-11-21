@@ -175,7 +175,7 @@ fn id_of(raw: u64) -> Result<i64, Status> {
         .ok_or_else(|| Status::invalid_argument(INVALID_ID))
 }
 
-fn status_of(err: &BoxManagerError) -> Status {
+pub(super) fn status_of(err: &BoxManagerError) -> Status {
     match err {
         BoxManagerError::Busy => Status::aborted(BOXES_BUSY),
         BoxManagerError::AtCapacity | BoxManagerError::Platform(PlatformError::QuotaExceeded) => {

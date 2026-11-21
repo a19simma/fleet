@@ -40,7 +40,8 @@ use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
-    EnrolHandler, UpdateRelay, build_web, serve_enrol, serve_internal, serve_with_boxes,
+    EnrolHandler, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
+    serve_with_boxes,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -354,6 +355,16 @@ async fn convert_catalog(pool: &sqlx::PgPool) -> Result<Option<Report>, BoxError
     Ok(Some(report))
 }
 
+/// Converts the catalog, then ends every shell session row a dead process left open.
+///
+/// Runs before the listeners bind, so no live relay owns an open row yet.
+async fn prepare_data(pool: &sqlx::PgPool) -> Result<(), BoxError> {
+    convert_catalog(pool).await?;
+    let closed = fleet_server::service::close_open_sessions(pool).await?;
+    tracing::info!(closed, "stale shell sessions closed");
+    Ok(())
+}
+
 async fn run() -> Result<(), BoxError> {
     run_with(Config::from_env()?).await
 }
@@ -380,15 +391,28 @@ fn spawn_sweeps(
     (reaper, retention)
 }
 
+/// The bearer check for the gRPC listeners: both static tokens, the user lookup and the proxy hop
+/// count the anonymous sign-in limits read.
+fn bearer_auth(config: &Config, users: Users) -> BearerAuth {
+    BearerAuth::new(&config.token, config.client_token.as_ref())
+        .with_users(users)
+        .with_trusted_hops(config.trusted_proxy_hops)
+        .with_web_origin(config.web_origin.clone())
+}
+
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
+    Box::pin(run_boxed(config)).await
+}
+
+async fn run_boxed(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
     let Identities { client, enrol } = identities(&config)?;
     let github_app = load_github_app(&config).await?;
     let pool = connect_pool(&config).await?;
     let store = configured_store(pool.clone(), &config);
     store.migrate().await?;
-    convert_catalog(&pool).await?;
+    prepare_data(&pool).await?;
 
     let (credential_service, environment_service) =
         credential_service(&config, &pool, github_app).await?;
@@ -437,7 +461,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         reconciler,
     } = managed_boxes(&config, &pool, stop_rx.clone(), kube::Client::try_default()).await?;
     let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
-    let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
+    let auth = bearer_auth(&config, users);
     let internal_server = internal_server(
         Internal {
             store: store.clone(),
@@ -454,7 +478,12 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
             &store,
             &auth,
             web,
-            (credential_service, environment_service, box_control),
+            (
+                credential_service,
+                environment_service,
+                box_control,
+                config.box_shell.then(ShellLimits::default),
+            ),
             update,
             grpc,
             stopped(stop_rx.clone()),
@@ -686,7 +715,7 @@ async fn main() -> ExitCode {
     }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "fleet-server failed");

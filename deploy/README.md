@@ -181,6 +181,9 @@ Status on the test box, which is the dev box mentioned below, stated plainly: an
 - `fleet-work` is the shared group. `fleetd` is a member, through `sysusers.d` and `SupplementaryGroups=fleet-work`. A non-root daemon can only chown to a group it belongs to.
 - `/var/lib/fleet/jobs` is mode 3770 `fleetd:fleet-work`: group-writable, setgid and sticky. Others have no access, so `fleet-job` reaches the jobs dir only as a member of `fleet-work`. Each job has its clone there, plus `.agent/<job id>` (the per-job home) and the `.cache` mirror, which `fleetd` owns and the job group reads but never writes. The daemon unit's `ReadWritePaths=` covers only this directory. The agent unit reopens it too, then `ReadOnlyPaths=-/var/lib/fleet/jobs/.cache` makes the mirror read-only inside the agent's mount namespace, on top of the file modes.
 - The broker scratch check (`scratch_is_private`) accepts the jobs root only when it is owned by the daemon uid or root, has no world write, and has group write only with the sticky bit. Mode 3770 passes; 2770 or 0775 without the sticky bit and any mode with world write make every job fail with `job broker could not be set up`. The `.broker` dir and each scratch dir must be mode 0700 owned by the daemon.
+- `fleet-login` is the group of the Claude login directories (ADR-0095). `fleet-job` is a member, through `sysusers.d` and `SupplementaryGroups=fleet-login` in `fleet-agent@.service`. `fleetd` is not a member and does not own a login directory: it only checks owner, group and mode (`login_group`, `login_user`). The box user is a member too, added by the box image, because `sysusers.d` cannot name an account the image creates.
+- The logins root `/home/user/.claude-logins` is mode 2775 `root:fleet-login`, from `tmpfiles.d/fleet.conf`. Each login directory under it is `<login_user>:fleet-login` mode 2770, made by `fleet box setup`. The unit directives use this literal path; a box with another home needs a drop-in that changes `BindReadOnlyPaths=` in `fleetd.service` and `BindPaths=` and `ReadWritePaths=` in `fleet-agent@.service`, and `FLEETD_LOGINS_DIR` to match.
+- `fleetd.service` has `ProtectHome=tmpfs` and `BindReadOnlyPaths=-/home/user/.claude-logins`, so fleetd sees only that root under `/home`. The agent unit has `ProtectHome=tmpfs`, `BindPaths=-` and `ReadWritePaths=-` of the same root.
 - `/run/fleet` is mode 0750 `fleetd:fleet-work` and holds the per-job run dirs. `/run/fleet/hook` holds the hook socket, mode 0750 `fleetd:fleet-work`.
 
 Directories under `/var/lib/fleet`, from `tmpfiles.d/fleet.conf`:
@@ -197,6 +200,7 @@ The agent unit mounts an empty read-only tmpfs over `/run/fleet` (`TemporaryFile
 
 Unverified:
 
+- Login directories, all on a live host: `systemd-analyze verify` accepts the directives and nothing else ran. Whether `ProtectHome=tmpfs` with `BindPaths=` exposes only the logins root; whether the bind source is resolved once at unit start, so `tmpfiles.d` must create the root before `fleetd.service` starts; whether the bound root stays writable under `ProtectSystem=strict` (the `ReadWritePaths=` line is a guard, not a proven need); whether `systemd-run --uid` loads the supplementary groups of `login_status_user` and `--wait --pipe` propagates the exit code of `claude auth status`; and whether the polkit rule for `fleet-login-status@` applies (the draft is not installed).
 - The mount shape in a real agent unit start: the agent unit writing in its run dir and connecting to `job.sock` itself. The `proxy-path` probe ran `job.sock` from the env unit, not from the agent unit.
 - The bind order inside a real agent unit start, with the run-dir bind and the hook dir bind together. `run-fleet-hidden` and `env-out-writable-visible` ran transient units that carry the unit's properties, so no real start covered both binds.
 - `BindReadOnlyPaths=` for the hook dir is stricter than ADR-0036's plain `BindPaths=`. Linux lets `connect()` reach a socket on a read-only mount, but this was not probed. If the hook client fails to connect, switch that line to `BindPaths=`. The fallback must keep `/run/fleet/hook` unwritable for `fleet-job`: the directory is mode 0750 `fleetd:fleet-work`, so group members have no write bit, and the switch must not change that mode.
@@ -367,6 +371,10 @@ Set these in `/etc/fleetd/config.toml`, which must be root-owned, mode 0644, not
 | `hook_socket_uid` | `FLEETD_HOOK_SOCKET_UID` | the numeric uid of `fleetd` (`id -u fleetd`) |
 | `hook_socket_group` | `FLEETD_HOOK_SOCKET_GROUP` | `"fleet-work"` |
 | `job_group` | `FLEETD_JOB_GROUP` | `"fleet-work"` |
+| `job_user` | `FLEETD_JOB_USER` | unset, which refuses every Job-target shell. The account whose uid and gid a Job-target shell runs as (ADR-0090). fleetd refuses uid 0 and its own uid |
+| `login_group` | `FLEETD_LOGIN_GROUP` | `"fleet-login"`. Unset refuses every Login Job. fleetd resolves the name at startup and refuses a Login Job whose login directory carries another group (ADR-0095) |
+| `login_user` | `FLEETD_LOGIN_USER` | default `"user"`. The account that must own every login directory. fleetd refuses uid 0 and its own uid |
+| `login_status_user` | `FLEETD_LOGIN_STATUS_USER` | default the value of `login_user`. The account `claude auth status` runs as (ADR-0094). With `agent_launcher = "systemd"` the check runs in a transient unit `fleet-login-status@<name>.service` under this uid, with the `login_group` as a supplementary group. fleetd refuses uid 0 and its own uid; other launchers run the check as a child of fleetd |
 | `tool_cache_uid` | `FLEETD_TOOL_CACHE_UID` | the numeric uid of `fleet-job` (`id -u fleet-job`), required when `[mise]` is set |
 | `jobs_dir` | `FLEETD_JOBS_DIR` | `"/var/lib/fleet/jobs"` |
 | `claude_bin` | none | `"/usr/local/bin/claude-real"`, required: an unset or relative value stops startup in this mode |
@@ -378,6 +386,7 @@ hook_socket = "/run/fleet/hook/hook.sock"
 hook_socket_uid = 996
 hook_socket_group = "fleet-work"
 job_group = "fleet-work"
+job_user = "fleet-job"
 jobs_dir = "/var/lib/fleet/jobs"
 claude_bin = "/usr/local/bin/claude-real"
 ```
@@ -431,7 +440,7 @@ The host list is unverified until observe mode (`egress_observe`) captures real 
 
 ### Claude install
 
-The job uid cannot run `claude` from a per-user mise shim under a mode 0700 home: `fleet-agent@.service` runs as `fleet-job` with `ProtectHome=yes`. `install.sh` installs one system-wide copy. `--claude-version <X.Y.Z>` is required, because no version is pinned in this repo for boxes; the template build passes the `claude` pin from `deploy/template/box/mise.toml`. The script:
+The job uid cannot run `claude` from a per-user mise shim under a mode 0700 home: `fleet-agent@.service` runs as `fleet-job` with `ProtectHome=tmpfs`, which hides every home except the logins root. `install.sh` installs one system-wide copy. `--claude-version <X.Y.Z>` is required, because no version is pinned in this repo for boxes; the template build passes the `claude` pin from `deploy/template/box/mise.toml`. The script:
 
 1. Downloads `https://downloads.claude.ai/claude-code-releases/<version>/manifest.json` and `<version>/<platform>/claude`, where the platform is `linux-x64` or `linux-arm64`, with a `-musl` suffix on a musl host. It checks the binary's SHA-256 against `platforms.<platform>.checksum` in the manifest and stops on a mismatch.
 2. Installs the binary at `/opt/claude/<version>/claude`, root-owned, mode 0755.
@@ -439,7 +448,7 @@ The job uid cannot run `claude` from a per-user mise shim under a mode 0700 home
 4. Links it: `ln -sfn /opt/claude/<version>/claude /usr/local/bin/claude-real`.
 5. Sets `claude_bin = "/usr/local/bin/claude-real"` in `/etc/fleetd/config.toml`. It replaces a top-level `claude_bin` line and keeps every other line; a new file also gets `agent_launcher` and `job_group`.
 6. Sets `DISABLE_UPDATES=1` in `/etc/swarm/box.env`, replacing any earlier `DISABLE_UPDATES` line, so a job does not self-update. Adds `DISABLE_UPDATES` to `agent_env_passthrough` in `/etc/fleetd/config.toml`, keeping existing names, adding no duplicate and placing the key under `claude_bin`, above the first table header, because jobs see only allowlisted variables. A multi-line `agent_env_passthrough` list stops the install.
-7. Runs `claude-real --version` as `fleet-job` through `systemd-run` with the sandbox properties of `fleet-agent@.service` (`ProtectHome=yes`, `ProtectSystem=strict`, `PrivateNetwork=yes`, `NoNewPrivileges=yes` and the rest), and exits non-zero when it fails. Inferred, not part of the design: the transient `-p` property set is unverified until it runs on a live box.
+7. Runs `claude-real --version` as `fleet-job` through `systemd-run` with the sandbox properties of `fleet-agent@.service` (`ProtectHome=yes`, which hides all of `/home` as `tmpfs` does for the unit, `ProtectSystem=strict`, `PrivateNetwork=yes`, `NoNewPrivileges=yes` and the rest), and exits non-zero when it fails. Inferred, not part of the design: the transient `-p` property set is unverified until it runs on a live box.
 
 Rerunning the script is safe: each step overwrites its own file or line. Update Claude by rerunning it with a new `--claude-version`; the old version directory stays until you delete it.
 

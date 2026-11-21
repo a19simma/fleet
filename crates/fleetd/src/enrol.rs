@@ -6,7 +6,11 @@
 //! projected token and the current box token, and swaps the new value into the shared handle.
 //!
 //! A failed renewal keeps the last good token and retries on the full-jitter schedule of
-//! [`crate::backoff`], reset only after a success. The retries end when the token expires:
+//! [`crate::backoff`], reset only after a success. A refusal that carries an [`EnrolRefusal`]
+//! marker is the exception: no retry changes it, so boot and renewal log one fixed error line
+//! and return [`EnrolFailure::Refused`] at once. A bare `Unauthenticated`, which a proxy or a
+//! restarting server also answers, and a reply from a server that sends no marker, are retried.
+//! The retries end when the token expires:
 //! [`Enrolment::renew`] logs once at error level and returns [`EnrolFailure::TokenExpired`], so
 //! fleetd exits non-zero and systemd restarts the unit. Each attempt, the file read included, has a
 //! deadline. The wait before a renewal comes from the server's expiry, so it is clamped to
@@ -32,6 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleet_core::BoxName;
 use fleet_core::box_token::is_token;
+use fleet_proto::EnrolRefusal;
 use fleet_proto::v1::EnrolBoxRequest;
 use fleet_proto::v1::enrol_service_client::EnrolServiceClient;
 use tokio::time::Instant;
@@ -63,9 +68,10 @@ pub const UNIT_START_TIMEOUT_SECS: u64 = 180;
 
 /// The exit status fleetd ends with when a restart cannot help.
 ///
-/// That is an expired box token with every renewal failed, or a boot deadline that ended with
-/// the server refusing the identity. `RestartPreventExitStatus` of `deploy/fleetd-systemd.service` names the same number, and a
-/// test reads the unit file and compares.
+/// That is an expired box token with every renewal failed, or a refusal the server marked as one
+/// no retry changes ([`EnrolFailure::Refused`]). `RestartPreventExitStatus` of
+/// `deploy/fleetd-systemd.service` names the same number, and a test reads the unit file and
+/// compares.
 pub const TERMINAL_EXIT_STATUS: u8 = 78;
 
 /// Shortest wait [`Timing::renew_wait`] returns, so a reply that expires at once cannot spin.
@@ -90,7 +96,7 @@ impl Default for Timing {
             attempt: Duration::from_secs(30),
             boot: Duration::from_secs(120),
             min_wait: Duration::from_secs(30),
-            max_wait: Duration::from_secs(24 * 60 * 60),
+            max_wait: Duration::from_hours(24),
         }
     }
 }
@@ -134,6 +140,8 @@ pub enum EnrolFailure {
     TimedOut,
     /// The reply did not hold a usable box name, token and expiry, or named another box.
     BadReply,
+    /// The server refused for a reason no retry changes, marked with this [`EnrolRefusal`].
+    Refused(EnrolRefusal),
     /// The box token expired and every renewal failed.
     TokenExpired,
 }
@@ -149,6 +157,9 @@ impl fmt::Display for EnrolFailure {
             Self::Rpc(code) => write!(f, "enrolment failed with status {code:?}"),
             Self::TimedOut => f.write_str("enrolment timed out"),
             Self::BadReply => f.write_str("enrolment reply is not usable"),
+            Self::Refused(marker) => {
+                write!(f, "enrolment refused by the server: {}", marker.as_str())
+            }
             Self::TokenExpired => f.write_str("box token expired and could not be renewed"),
         }
     }
@@ -242,7 +253,10 @@ impl Enroller for GrpcEnroller {
         let reply = client
             .enrol_box(request)
             .await
-            .map_err(|status| EnrolFailure::Rpc(status.code()))?
+            .map_err(|status| {
+                EnrolRefusal::from_status(&status)
+                    .map_or_else(|| EnrolFailure::Rpc(status.code()), EnrolFailure::Refused)
+            })?
             .into_inner();
         let token = Zeroizing::new(reply.box_token);
         let valid_for = u64::try_from(reply.expires_at_unix.saturating_sub(before))
@@ -404,6 +418,10 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
                     });
                 }
                 Err(failure) => {
+                    if matches!(failure, EnrolFailure::Refused(_)) {
+                        tracing::error!(%failure, "enrolment refused, not retrying");
+                        return Err(failure);
+                    }
                     tracing::warn!(%failure, "enrolment failed");
                     if saved.is_some() {
                         refused = if failure == EnrolFailure::Rpc(Code::Unauthenticated) {
@@ -478,6 +496,10 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
                 }
                 other => {
                     let failure = other.err().unwrap_or(EnrolFailure::BadReply);
+                    if matches!(failure, EnrolFailure::Refused(_)) {
+                        tracing::error!(%failure, "renewal refused, not retrying");
+                        return Err(failure);
+                    }
                     if Instant::now() >= self.expires_at {
                         tracing::error!("box token expired and could not be renewed");
                         if let Some(store) = &self.store {
@@ -574,8 +596,8 @@ mod tests {
     fn renew_wait_is_two_thirds_clamped() {
         let timing = Timing::default();
         assert_eq!(
-            timing.renew_wait(Duration::from_secs(86_400)),
-            Duration::from_secs(57_600)
+            timing.renew_wait(Duration::from_hours(24)),
+            Duration::from_hours(16)
         );
         assert_eq!(
             timing.renew_wait(Duration::from_secs(3)),
@@ -586,8 +608,8 @@ mod tests {
             Duration::from_secs(18)
         );
         assert_eq!(
-            timing.renew_wait(Duration::from_secs(10 * 86_400)),
-            Duration::from_secs(86_400)
+            timing.renew_wait(Duration::from_hours(10 * 24)),
+            Duration::from_hours(24)
         );
         let odd = Timing {
             min_wait: Duration::from_secs(50),
@@ -1026,11 +1048,16 @@ mod tests {
         assert_eq!(status, TERMINAL_EXIT_STATUS);
         for failure in [
             EnrolFailure::TokenExpired,
-            EnrolFailure::Rpc(Code::Unauthenticated),
+            EnrolFailure::Refused(EnrolRefusal::WrongState),
         ] {
             assert_eq!(Error::Enrol(failure).exit_status(), TERMINAL_EXIT_STATUS);
         }
-        assert_eq!(Error::Enrol(EnrolFailure::TimedOut).exit_status(), 1);
+        for failure in [
+            EnrolFailure::TimedOut,
+            EnrolFailure::Rpc(Code::Unauthenticated),
+        ] {
+            assert_eq!(Error::Enrol(failure).exit_status(), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

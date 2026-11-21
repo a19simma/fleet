@@ -11,6 +11,7 @@ use std::fmt;
 use fleet_core::BoxName;
 use fleet_core::box_token::{ENROL_DEFAULT_HOURS, hours_are_valid};
 use fleet_core::credential::Secret;
+use fleet_proto::EnrolRefusal;
 use sqlx::{Postgres, Transaction};
 
 use super::{
@@ -97,6 +98,22 @@ impl EnrolReason {
             Self::WrongState => "wrong_state",
             Self::BoxTokenRequired => "box_token_required",
             Self::BoxTokenInvalid => "box_token_invalid",
+        }
+    }
+}
+
+impl EnrolReason {
+    /// The marker a client sees with this refusal, `None` when a retry can change the outcome.
+    ///
+    /// [`EnrolReason::Identity`] and [`EnrolReason::NoSuchPod`] stay unmarked: a key refresh, a
+    /// clock step or a pod that starts before the server records its UID ends them.
+    pub const fn refusal(self) -> Option<EnrolRefusal> {
+        match self {
+            Self::Identity | Self::NoSuchPod => None,
+            Self::PodMismatch => Some(EnrolRefusal::PodMismatch),
+            Self::WrongState => Some(EnrolRefusal::WrongState),
+            Self::BoxTokenRequired => Some(EnrolRefusal::BoxTokenRequired),
+            Self::BoxTokenInvalid => Some(EnrolRefusal::BoxTokenInvalid),
         }
     }
 }

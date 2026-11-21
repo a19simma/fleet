@@ -41,6 +41,7 @@ async fn claimed(store: &Store) -> Job {
             profile: String::new(),
             environment: String::new(),
             platform_off: false,
+            claude_login: String::new(),
         })
         .await
         .unwrap();

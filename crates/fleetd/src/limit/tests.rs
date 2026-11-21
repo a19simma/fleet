@@ -121,7 +121,7 @@ fn parse_rfc3339_drops_every_hostile_input() {
 #[test]
 fn parse_go_duration_reads_openai_reset_shapes() {
     assert_eq!(parse_go_duration("6m0s"), Some(Duration::from_secs(360)));
-    assert_eq!(parse_go_duration("1h30m"), Some(Duration::from_secs(5_400)));
+    assert_eq!(parse_go_duration("1h30m"), Some(Duration::from_mins(90)));
     assert_eq!(parse_go_duration("250ms"), Some(Duration::from_millis(250)));
     assert_eq!(
         parse_go_duration("1.5s"),

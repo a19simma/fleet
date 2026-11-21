@@ -1,7 +1,8 @@
 //! `fleet auth status`: which fleet user the configured token belongs to.
 //!
-//! Prints the server URL, the user, the capabilities, the credential kind and the server
-//! version as `key<TAB>value` lines, or one JSON object with `--json`. Every failure is a fixed
+//! Prints the server URL, the user, the capabilities, the credential kind, the token source
+//! (`env`, `keychain` or `file`), the token expiry and the server version as `key<TAB>value`
+//! lines, or one JSON object with `--json`. Every failure is a fixed
 //! [`CliError::Refused`] text: no server message, no transport detail and no token reaches the
 //! terminal.
 
@@ -15,6 +16,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
+use crate::token_store::TokenSource;
 
 /// A `FleetIdentity` client carrying the bearer token.
 pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<Channel, Bearer>>;
@@ -37,6 +39,17 @@ pub enum AuthAction {
         #[arg(long)]
         json: bool,
     },
+    /// Sign in through your browser and store the token in the keychain or the token file.
+    Login {
+        /// Print a code to enter in a browser on any machine instead of opening one here.
+        #[arg(long, conflicts_with = "loopback")]
+        device: bool,
+        /// Open a browser on this machine and fail when none opens.
+        #[arg(long)]
+        loopback: bool,
+    },
+    /// Revoke the stored token on the server and delete the keychain entry and the token file.
+    Logout,
 }
 
 /// Maps a failed call to its fixed text.
@@ -67,6 +80,7 @@ pub(crate) async fn status(
     server: &str,
     scrub: &Scrub,
     json: bool,
+    source: TokenSource,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let reply = client
@@ -74,14 +88,14 @@ pub(crate) async fn status(
         .await
         .map_err(|status| refusal(&status))?
         .into_inner();
-    render(&reply, server, scrub, json, out)
+    render(&reply, server, scrub, (json, source), out)
 }
 
 fn render(
     reply: &WhoAmIReply,
     server: &str,
     scrub: &Scrub,
-    json: bool,
+    (json, source): (bool, TokenSource),
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let kind = kind_name(reply.auth_kind());
@@ -98,6 +112,7 @@ fn render(
             reply.token_id,
             scrub.ident(&reply.token_label),
             scrub.ident(&reply.token_created_at),
+            Some(scrub.ident(&reply.token_expires_at)).filter(|expires| !expires.is_empty()),
         )
     });
     if json {
@@ -108,10 +123,12 @@ fn render(
             "admin": reply.is_admin,
             "capabilities": capabilities,
             "credential": kind,
-            "token": token.as_ref().map(|(id, label, created)| serde_json::json!({
+            "token_source": source.name(),
+            "token": token.as_ref().map(|(id, label, created, expires)| serde_json::json!({
                 "id": id,
                 "label": label,
                 "created_at": created,
+                "expires_at": expires,
             })),
             "server_version": version,
         });
@@ -124,10 +141,16 @@ fn render(
     writeln!(out, "admin\t{}", if reply.is_admin { "yes" } else { "no" })?;
     writeln!(out, "capabilities\t{}", capabilities.join(","))?;
     writeln!(out, "credential\t{kind}")?;
-    if let Some((id, label, created)) = token {
+    writeln!(out, "token_source\t{source}")?;
+    if let Some((id, label, created, expires)) = token {
         writeln!(out, "token_id\t{id}")?;
         writeln!(out, "token_label\t{label}")?;
         writeln!(out, "token_created\t{created}")?;
+        writeln!(
+            out,
+            "token_expires\t{}",
+            expires.as_deref().unwrap_or("never")
+        )?;
     }
     writeln!(out, "server_version\t{version}")?;
     Ok(())

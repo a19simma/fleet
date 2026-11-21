@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use fleet_core::LoginName;
 use fleet_core::catalog::{CatalogItem, CatalogKind, NoteReason, ResolveNote, validate_id};
 use fleet_core::constant_time_eq;
 use fleet_core::environment::EnvironmentName;
@@ -93,6 +94,9 @@ pub enum JobInvalid {
     Profile,
     /// The environment field is neither empty, `-` nor a valid Environment name.
     Environment,
+    /// The login name breaks the [`LoginName`] rule, or the job names a login for an agent
+    /// other than [`DEFAULT_AGENT`].
+    Login,
 }
 
 impl fmt::Display for JobInvalid {
@@ -116,6 +120,7 @@ impl fmt::Display for JobInvalid {
             Self::Verdict => "invalid verdict",
             Self::Profile => "invalid profile",
             Self::Environment => "invalid environment",
+            Self::Login => "invalid login",
         })
     }
 }
@@ -135,6 +140,7 @@ pub struct NewJob {
     pub(crate) profile: Option<String>,
     pub(crate) environment: EnvRequest,
     pub(crate) platform_off: bool,
+    pub(crate) login: Option<LoginName>,
 }
 
 /// A validated final report: the state a box ends its job in and the result fields.
@@ -268,6 +274,14 @@ pub fn validate_submit(request: &SubmitJobRequest) -> Result<NewJob, JobInvalid>
         fleet_proto::ENV_NONE => EnvRequest::Bare,
         raw => EnvRequest::Named(EnvironmentName::new(raw).map_err(|_| JobInvalid::Environment)?),
     };
+    let login = if request.claude_login.is_empty() {
+        None
+    } else {
+        if agent != DEFAULT_AGENT {
+            return Err(JobInvalid::Login);
+        }
+        Some(LoginName::new(&request.claude_login).map_err(|_| JobInvalid::Login)?)
+    };
     Ok(NewJob {
         key: request.idempotency_key.clone(),
         prompt: request.prompt.clone(),
@@ -279,6 +293,7 @@ pub fn validate_submit(request: &SubmitJobRequest) -> Result<NewJob, JobInvalid>
         profile,
         environment,
         platform_off: request.platform_off,
+        login,
     })
 }
 
@@ -334,6 +349,7 @@ pub fn validate_judge(request: &SubmitJudgeRequest) -> Result<NewJob, JobInvalid
         profile: None,
         environment: EnvRequest::Bare,
         platform_off: true,
+        login: None,
     })
 }
 

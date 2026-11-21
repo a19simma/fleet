@@ -981,7 +981,7 @@ mod tests {
         );
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = poller.spawn(stop_rx);
-        sleep(Duration::from_secs(6000)).await;
+        sleep(Duration::from_mins(100)).await;
         stop_tx.send(true).unwrap();
         handle.await.unwrap();
         assert_eq!(script.gaps()[..4], secs(&[500, 1000, 2000, 500]));
@@ -1299,7 +1299,7 @@ mod tests {
 
     #[test]
     fn backoff_doubles_to_the_cap_and_resets() {
-        let mut b = Backoff::new(Duration::from_secs(900));
+        let mut b = Backoff::new(Duration::from_mins(15));
         let mut waits = Vec::new();
         for _ in 0..4 {
             b.on_failure();
@@ -1307,14 +1307,14 @@ mod tests {
         }
         assert_eq!(waits, vec![1800, 3600, 3600, 3600]);
         b.on_success();
-        assert_eq!(b.wait(), Duration::from_secs(900));
+        assert_eq!(b.wait(), Duration::from_mins(15));
     }
 
     #[test]
     fn backoff_never_waits_less_than_a_long_interval() {
-        let mut b = Backoff::new(Duration::from_secs(86_400));
+        let mut b = Backoff::new(Duration::from_hours(24));
         b.on_failure();
-        assert_eq!(b.wait(), Duration::from_secs(86_400));
+        assert_eq!(b.wait(), Duration::from_hours(24));
     }
 
     #[test]
@@ -1322,10 +1322,10 @@ mod tests {
         let base = Duration::from_secs(1000);
         assert_eq!(jittered(base, 0), base);
         assert_eq!(jittered(base, 100), Duration::from_secs(1100));
-        assert_eq!(jittered(base, -100), Duration::from_secs(900));
+        assert_eq!(jittered(base, -100), Duration::from_mins(15));
         assert_eq!(jittered(base, 5000), Duration::from_secs(1100));
-        assert_eq!(jittered(base, -5000), Duration::from_secs(900));
-        assert_eq!(jittered(base, i32::MIN), Duration::from_secs(900));
+        assert_eq!(jittered(base, -5000), Duration::from_mins(15));
+        assert_eq!(jittered(base, i32::MIN), Duration::from_mins(15));
         assert_eq!(jittered(base, i32::MAX), Duration::from_secs(1100));
     }
 
@@ -1374,7 +1374,7 @@ mod tests {
             steps,
             Duration::from_secs(1000),
             0,
-            Duration::from_secs(12_000),
+            Duration::from_mins(200),
         )
         .await;
         assert_eq!(gaps[..4], secs(&[2000, 3600, 3600, 1000]));
@@ -1389,13 +1389,7 @@ mod tests {
             pair(manifest(5, "a"), b"s"),
             pair(manifest(5, "a"), b"s"),
         ];
-        let gaps = run_gaps(
-            steps,
-            Duration::from_secs(500),
-            0,
-            Duration::from_secs(6000),
-        )
-        .await;
+        let gaps = run_gaps(steps, Duration::from_secs(500), 0, Duration::from_mins(100)).await;
         assert_eq!(gaps[..4], secs(&[500, 1000, 2000, 500]));
     }
 
@@ -1407,13 +1401,7 @@ mod tests {
             pair(manifest(5, "a"), b"s2"),
             pair(manifest(5, "a"), b"s2"),
         ];
-        let gaps = run_gaps(
-            steps,
-            Duration::from_secs(500),
-            0,
-            Duration::from_secs(6000),
-        )
-        .await;
+        let gaps = run_gaps(steps, Duration::from_secs(500), 0, Duration::from_mins(100)).await;
         assert_eq!(gaps[..3], secs(&[500, 1000, 500]));
     }
 
@@ -1424,7 +1412,7 @@ mod tests {
             vec![good(), good(), good()],
             Duration::from_secs(1000),
             100,
-            Duration::from_secs(3000),
+            Duration::from_mins(50),
         )
         .await;
         assert_eq!(hi[..2], secs(&[1100, 1100]));
@@ -1432,7 +1420,7 @@ mod tests {
             vec![good(), good(), good()],
             Duration::from_secs(1000),
             -100,
-            Duration::from_secs(3000),
+            Duration::from_mins(50),
         )
         .await;
         assert_eq!(lo[..2], secs(&[900, 900]));
@@ -1445,7 +1433,7 @@ mod tests {
         let poller = FeedPoller::new(
             script.clone(),
             cache.clone(),
-            Duration::from_secs(900),
+            Duration::from_mins(15),
             Arc::new(Fixed(0)),
         );
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1467,7 +1455,7 @@ mod tests {
         let poller = FeedPoller::new(
             script.clone(),
             FeedCache::new(),
-            Duration::from_secs(900),
+            Duration::from_mins(15),
             Arc::new(Fixed(0)),
         );
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1488,7 +1476,7 @@ mod tests {
         let poller = FeedPoller::new(
             script,
             FeedCache::new(),
-            Duration::from_secs(900),
+            Duration::from_mins(15),
             Arc::new(Fixed(0)),
         );
         let (stop_tx, stop_rx) = watch::channel(false);

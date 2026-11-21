@@ -47,7 +47,7 @@ const JOBS: &str = "/jobs";
 const RUN_DIR: &str = "/run/fleet";
 const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const WIDE: Duration = Duration::from_secs(120);
-const HOST_BOUND: Duration = Duration::from_secs(15 * 60);
+const HOST_BOUND: Duration = Duration::from_mins(15);
 const TAIL_LINES: usize = 80;
 
 const DOCKERFILE: &str = include_str!("linux_uid/Dockerfile");

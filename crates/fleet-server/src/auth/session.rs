@@ -56,7 +56,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 ///
 /// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 46] = [
+pub const READ_RPCS: [&str; 49] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -103,11 +103,14 @@ pub const READ_RPCS: [&str; 46] = [
     "/fleet.v1.FleetEnvironments/GetEnvironmentVersion",
     "/fleet.v1.FleetEnvironments/ListEnvironmentVersions",
     "/fleet.v1.FleetEnvironments/GetEnvironmentDefault",
+    "/fleet.v1.FleetMyBox/GetMyBox",
+    "/fleet.v1.FleetLogins/ListLogins",
+    "/fleet.v1.FleetBoxShell/ListShellTargets",
 ];
 
 /// Every RPC a session reaches that changes state. It needs a CSRF token on the session arm.
 /// The list exists so the classification test can tell a new RPC from a classified one.
-pub const WRITE_RPCS: [&str; 59] = [
+pub const WRITE_RPCS: [&str; 65] = [
     "/fleet.v1.FleetJobs/SubmitJob",
     "/fleet.v1.FleetJobs/CancelJob",
     "/fleet.v1.FleetProfiles/CreateProfile",
@@ -167,6 +170,12 @@ pub const WRITE_RPCS: [&str; 59] = [
     "/fleet.v1.FleetEnvironments/SaveEnvironmentVersion",
     "/fleet.v1.FleetEnvironments/SetEnvironmentDefault",
     "/fleet.v1.FleetEnvironments/ClearEnvironmentDefault",
+    "/fleet.v1.FleetMyBox/AddMyBox",
+    "/fleet.v1.FleetBoxShell/OpenShell",
+    "/fleet.v1.FleetCliLogin/StartCliLogin",
+    "/fleet.v1.FleetCliLogin/PollCliLogin",
+    "/fleet.v1.FleetCliLogin/ExchangeCliLogin",
+    "/fleet.v1.FleetCliLogin/RevokeOwnCliToken",
 ];
 
 /// Whether a gRPC path is in [`READ_RPCS`]. Fails closed: any other path is a write.
@@ -291,6 +300,12 @@ impl BearerAuth {
         path: &str,
         presented: &Presented<'_>,
     ) -> Result<Authorized, Status> {
+        if requirement(path) == Requirement::Anonymous {
+            return Ok(Authorized {
+                resolved: self.resolve(path, None).await?,
+                session: None,
+            });
+        }
         if !self.session_arm && !presented.session.is_absent() {
             return Err(Status::permission_denied(SESSION_NOT_ON_LISTENER));
         }

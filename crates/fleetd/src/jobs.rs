@@ -231,7 +231,8 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         let Some(book) = &self.credentials else {
             return Ok(Vec::new());
         };
-        let work = book.fetch(&job.job_id, job.attempt, &self.box_name);
+        let login_job = matches!(self.agent.login_dir(job), Ok(Some(_)));
+        let work = book.fetch_for(&job.job_id, job.attempt, &self.box_name, login_job);
         let guarded = tokio::select! {
             guarded = self.agent.keep_alive(job, work) => guarded,
             () = shutdown.requested() => {
@@ -241,7 +242,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         };
         match guarded {
             Ok(Ok(held)) => {
-                if !crate::agent::holds_model_credential(&job.agent, &held) {
+                if !login_job && !crate::agent::holds_model_credential(&job.agent, &held) {
                     tracing::warn!(reason = ERR_NO_AGENT, "job credentials refused");
                     self.agent.fail_job(job, ERR_NO_AGENT).await;
                     return Err(RunError);
@@ -743,6 +744,59 @@ fn job_gid(config: &Config) -> Result<Option<u32>, Error> {
         })
 }
 
+pub(crate) fn login_access(config: &Config) -> Result<Option<crate::login::LoginAccess>, Error> {
+    if config.login.access.is_some() {
+        return Ok(config.login.access);
+    }
+    let Some(group) = config.login.group.as_deref() else {
+        return Ok(None);
+    };
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    crate::login::LoginAccess::resolve(group, &config.login.user, &groups, &passwd, fleetd_uid)
+        .map(Some)
+        .map_err(|err| match err {
+            crate::login::AccessError::Group => Error::InvalidValue {
+                name: "login_group",
+                value: group.to_owned(),
+            },
+            _ => Error::InvalidValue {
+                name: "login_user",
+                value: config.login.user.clone(),
+            },
+        })
+}
+
+pub(crate) fn login_status_runner(
+    config: &Config,
+    access: crate::login::LoginAccess,
+    root: &Path,
+) -> Result<crate::login_status::StatusRunner, Error> {
+    use crate::login_status::{StatusAccount, StatusRunner, SystemdStatus};
+    if config.agent_launcher != AgentLauncher::Systemd {
+        return Ok(StatusRunner::Local {
+            claude_bin: config.claude_bin.clone(),
+        });
+    }
+    let user = config.login.status_user.as_str();
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    let account =
+        StatusAccount::resolve(user, &passwd, fleetd_uid).map_err(|_| Error::InvalidValue {
+            name: "login_status_user",
+            value: user.to_owned(),
+        })?;
+    Ok(StatusRunner::Systemd(SystemdStatus {
+        systemd_run: PathBuf::from(crate::login_status::SYSTEMD_RUN_BIN),
+        systemctl: config.systemctl_path.clone(),
+        claude_bin: config.claude_bin.clone(),
+        root: root.to_path_buf(),
+        account,
+        access,
+    }))
+}
+
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {
     if config.agent_launcher != AgentLauncher::Systemd {
         return Ok(None);
@@ -1093,6 +1147,24 @@ pub(crate) fn setup_wiring(
     (end, Some(setup))
 }
 
+fn resolve_token(
+    shared: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Token, Error> {
+    shared.map_or_else(
+        || {
+            env(TOKEN_ENV)
+                .filter(|token| !token.is_empty())
+                .map(Token::new)
+                .ok_or(Error::InvalidValue {
+                    name: TOKEN_ENV,
+                    value: String::from("<redacted>"),
+                })
+        },
+        |shared| Ok(shared.clone()),
+    )
+}
+
 /// Builds the poller when `FLEET_SERVER_URL` is set and non-empty, else `None`.
 ///
 /// Every gRPC client reads `token` at call time when it is given, so a renewal reaches the
@@ -1125,16 +1197,7 @@ pub(crate) fn build(
             value: String::from("<redacted>"),
         });
     }
-    let token = match token {
-        Some(shared) => shared.clone(),
-        None => env(TOKEN_ENV)
-            .filter(|token| !token.is_empty())
-            .map(Token::new)
-            .ok_or(Error::InvalidValue {
-                name: TOKEN_ENV,
-                value: String::from("<redacted>"),
-            })?,
-    };
+    let token = resolve_token(token, env)?;
     let channel: Channel = channel(&url)?;
     let reporter = GrpcReporter::new(channel.clone(), &token)?;
     let book = Arc::new(
@@ -1145,6 +1208,10 @@ pub(crate) fn build(
     let mut run = agent_binaries(config);
     run.jobs_dir = Some(config.jobs_dir.clone());
     run.job_gid = job_gid(config)?;
+    run.login_access = login_access(config)?;
+    run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
     apply_limits(&mut run, config);
     run.env_passthrough
         .clone_from(&config.agent_env_passthrough);
@@ -4473,7 +4540,7 @@ mod token_wiring_tests {
         async fn the_whole_run_budget_is_the_adr_total() {
             let rig = Rig::new();
             let setup = rig.wire(AgentLauncher::Systemd);
-            assert_eq!(setup.budget(), Some(Duration::from_secs(1200)));
+            assert_eq!(setup.budget(), Some(Duration::from_mins(20)));
         }
     }
 }

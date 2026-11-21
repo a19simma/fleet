@@ -6,7 +6,7 @@ Design: `docs/adr/0087-login-sandboxes-in-per-user-microvms.md`. Requirements: `
 
 ## Gates
 
-- **Legal (Route B, owner decision 2026-11-20).** Gate L is lifted. No task waits on Anthropic. Invariants: the box runs the unmodified `claude` binary, the user completes the login themselves inside their own box, fleet never stores Claude tokens in its database or any server-side store, and the login lives only on the box's persistent home. Trigger for written approval: the owner contacts Anthropic sales once fleet reaches real commercial use, not before, with questions 1, 2, 3, 7 and 10 to 14 in requirements.md. ADR-0087 (Route B) records it.
+- **Legal (Route B, owner decision 2026-11-20).** The owner's route B decision replaces the former Gate L. No task waits on Anthropic. Invariants: the box runs the unmodified `claude` binary, the user completes the login themselves inside their own box, fleet never stores Claude tokens in its database or any server-side store, and the login lives only on the box's persistent home. Trigger for written approval: the owner contacts Anthropic sales once fleet reaches real commercial use, not before, with questions 1, 2, 3, 7 and 10 to 14 in requirements.md. ADR-0087 (Route B) records it.
 - **Gate D (design).** The maintainer approves ADR-0087 before any code.
 - **Gate R (box retirement).** The maintainer decides what runs the Jobs that sandboxes do not claim, before SBX-H10 removes the last box VM.
 - Spike exception: SBX-S1a and SBX-S1b run scripted `claude -p` calls on a subscription login. That is the activity question 10 asks about. The maintainer approves each run and supplies a login of their own. No agent reads the credentials file. The run checks exit codes and file modification times only.
@@ -29,6 +29,33 @@ SBX-9, Gate R -> SBX-H10      SBX-H8 and SBX-H9 are optional and block nothing
 The K tasks need no gate: they run the spike's image with a stub `claude` and a stub fleetd, handle no login and call no Anthropic service. They start as soon as SBX-H4 is done.
 
 Parallel waves after the gates: SBX-2; then SBX-3, SBX-6a; then SBX-4, SBX-6a; then SBX-5, SBX-8, SBX-12. The spike and the homelab tasks run beside all of them, and start before the gates.
+
+## Task status
+
+State on branch `box-setup` at 2026-11-21. "Wired" means a runtime path calls it. Homelab rows record this repo's view only.
+
+| ID | Status |
+|---|---|
+| SBX-0 | Folded into ADR-0087; no findings file in this directory |
+| SBX-1 | Done: ADR-0087 amended, README row, glossary terms |
+| SBX-S1a, SBX-S1b | Dropped with the lease design (header note) |
+| SBX-H1 to SBX-H9 | Homelab repo, not tracked here |
+| SBX-H10 | Waits for SBX-9 and Gate R |
+| SBX-K1 to SBX-K4 | Static box manifests in `deploy/sandbox/`; spike results not recorded in this repo |
+| SBX-2 | Partly built: `ClaudeLogin` kind, `MAX_LOGINS_PER_USER`, `LoginName`; `MAX_SANDBOXES_PER_USER` and `MAX_REPLICAS_PER_LOGIN` dropped |
+| SBX-3 | Partly built: resident `claude_login` credential and claim routing (ADR-0094, ADR-0095); `FLEET_STORED_CLAUDE_TOKEN` and the `PutCredential` refusal not built |
+| SBX-4 | Built and wired (ADR-0089) |
+| SBX-5 | Built and wired in managed mode (ADR-0089, ADR-0095) |
+| SBX-6a | Built, gated off (ADR-0090) |
+| SBX-6b | Built, gated off (ADR-0090, ADR-0096) |
+| SBX-6c | Dropped 2026-11-20 |
+| SBX-7 | Replaced by the login registry (ADR-0094, built, not wired) and the wizard |
+| SBX-8 | Superseded by ADR-0088; reconciler built and wired |
+| SBX-9, SBX-10, SBX-11, SBX-14 | Not built |
+| SBX-12, SBX-13 | Dropped with the lease design (header note) |
+| SBX-15 | Built and wired; login step gated off with the shell |
+| SBX-16 | Out of scope |
+| SBX-17 | Built, gated off |
 
 ## Spikes and research
 
@@ -102,7 +129,7 @@ These tasks put one static box pod on the sandbox node with the spike's image be
 | SBX-5 | fleetd sandbox mode: config, enrollment loop, resident runner credential (link the login file into the per-job config dir, lock around refresh), `pod` launcher, no self-update, drain and `Retire`. | `crates/fleetd/src/` (config, runner, agent, app) | 2, 4 |
 | SBX-6a | Terminal relay in the server: the stream RPC, a session table with a 60 second pairing expiry, caps (frame, rate, one session, 15 minute idle, 2 hour hard), no byte logging, a fake sandbox peer for tests. Hostile-input table first. | `crates/fleet-server/src/service/`, `web/` | 2 |
 | SBX-6b | fleetd PTY service, login mode only, and the login completion check by exit result. | `crates/fleetd/src/` (new `pty.rs`) | 2, 5 |
-| SBX-6c | Web terminal and the `/sandbox` page. A `designer` spec comes first, an audit after. CSP, CSRF token, Origin check on the WebSocket. Boxes page filters out sandboxes (ADR-0071). Copy avoids the product name "Claude Code" and any use of Anthropic's name or logo that needs permission (Consumer Terms, section 13). | `crates/fleet-server/src/web/` | 6a |
+| SBX-6c | Dropped 2026-11-20: no web terminal and no `/sandbox` page, the `fleet box setup` wizard is the login path (ADR-0087). Earlier text: web terminal and the `/sandbox` page. A `designer` spec comes first, an audit after. CSP, CSRF token, Origin check on the WebSocket. Boxes page filters out sandboxes (ADR-0071). Copy avoids the product name "Claude Code" and any use of Anthropic's name or logo that needs permission (Consumer Terms, section 13). | `crates/fleet-server/src/web/` | 6a |
 | SBX-7 | Login flow state machine. The `claude_login` row on completion. Relogin on `auth_failed` and on the scheduled login-end check. Pool page rows and copy about the shared quota. | `crates/fleet-server/src/cred/`, `web/` | 3, 6a, 6b |
 | SBX-8 | Superseded by ADR-0088: the reconciler lives in fleet-server (`crates/fleet-server/src/boxes/`), creates one bare Pod per User in `fleet-boxes` from `desired boxes`, and uses no KEDA, no StatefulSet and no ScaledObject. | new `crates/fleet-sandbox/` | 3, 4 |
 | SBX-9 | Sandbox image and manifests, from the recipe of SBX-K4. Probe script for each directive on the real node: RuntimeClass, block attach (raw PVC to a kata-qemu guest through the CSI class), `docker info` and a NAT test in the guest, `selectPolicy: Disabled` against the 1 to 0 step. Cold-start measurement per stage, with the nested-guest overhead called out. `overhead` sizing, and the target set from the numbers. | `deploy/sandbox/`, a Dockerfile | 5, 8, H5, H6, H7 |
@@ -111,13 +138,13 @@ These tasks put one static box pod on the sandbox node with the spike's image be
 | SBX-12 | Login lease in the server (only if S1a and S1b pass). Migration `login_lease` (login id, holder box name, fencing counter, expiry). RPC `LoginLease` for acquire, renew and release, under `FOR UPDATE` on the `claude_login` credential row. Lowest-ordinal preference. TTL and renewal interval are injected parameters. | `crates/fleet-server/src/` (store, service), `crates/fleet-proto/proto/` | S1b pass, 3, 4 |
 | SBX-13 | fleetd refresher and reader roles (only if S1a and S1b pass). Lease loop, self-fencing at half the TTL, derived-copy writer on guest tmpfs polled every 5 seconds, stale-token state machine, `auth_failed` reported by the holder only, error classifier built from the SBX-0 strings, the idle refresher rule from P5, lease release in `preStop`. | `crates/fleetd/src/` (new `login_share.rs`, runner) | 5, 12 |
 | SBX-14 | Final removal of the stored path. Delete `CredentialKind::ClaudeSubscriptionToken`, the `FLEET_STORED_CLAUDE_TOKEN` flag, the purge command and the notice code. Add a migration that drops the stored rows. Rewrite every ADR status line, `docs/adr/README.md` row and doc that names the kind. Runs one release after the flag defaults off, with the maintainer's approval. | `crates/`, `docs/` | 11, SBX-9 pass |
-| SBX-15 | Next phase, not built in this round. `fleet box setup` wizard with the in-box Claude login as one step. Replaces the earlier `fleet login claude`, which no longer exists as a command. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/` (login create check) | 2, 5, 6b |
+| SBX-15 | Built: `fleet box setup` wizard (`crates/fleet-cli/src/setup.rs`) with the in-box Claude login as one step, a Git and secrets pointer and a smoke Job. Needs the box shell, which is flag off. Replaces the earlier `fleet login claude`, which no longer exists as a command. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/` (login create check) | 2, 5, 6b |
 | SBX-16 | Out of scope for Route B. `fleet setup-token`. Row and note kept, no acceptance work. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/cred/` | 3 |
-| SBX-17 | Next phase, not built in this round. `fleet exec`, a fuzzy picker over the User's box and its running jobs. Details below. | `crates/fleet-cli/src/` | 5, 6b, 15 |
+| SBX-17 | Built, gated off (ADR-0096). `fleet exec`, a fuzzy picker over the User's box and its running jobs. Details below. | `crates/fleet-cli/src/` | 5, 6b, 15 |
 
-## Next-phase tasks
+## Wizard and exec tasks
 
-SBX-15 and SBX-17 are the next phase and are not built in this round. SBX-16 is out of scope.
+SBX-15 is built and wired, and its login step needs the box shell. SBX-17 is built. Both are gated off with the shell: `FLEET_BOX_SHELL` defaults to off and the egress floor probe has not run. SBX-16 is out of scope.
 
 ### SBX-15: `fleet box setup` wizard
 
@@ -127,7 +154,7 @@ Dependencies: SBX-2 (`MAX_LOGINS_PER_USER`), SBX-5, SBX-6b. Uses the owner-only 
 - The token never leaves the box and never passes the server. The server sees session details only (ADR-0090). Route B invariants in ADR-0087 hold.
 - Creating a login past `MAX_LOGINS_PER_USER` (5, ADR-0087) is refused with a fixed message at the time of creation, and the refusal names no client-supplied value.
 - A login name is validated once at the boundary as a path-safe name before it forms a directory. Without a name the wizard uses a fixed default.
-- Inferred, not part of the design: the other wizard steps are not set here and are defined when the task starts.
+- The other wizard steps are the box (add and wait for `ready`), a pointer to `fleet repo add` and `fleet env`, and a smoke Job. A login name is asked for with the default `personal`; `--login <name>` skips the question.
 
 ### SBX-16: `fleet setup-token` (out of scope)
 
@@ -141,7 +168,7 @@ Dependencies: SBX-3 (the stored path and `FLEET_STORED_CLAUDE_TOKEN`). Builds on
 
 Dependencies: SBX-5, SBX-6b, SBX-15. Uses the owner-only shell of ADR-0090.
 
-- The command shows a fuzzy picker over the User's box and the box's running jobs, and opens the owner-only shell into the choice.
+- The command shows a fuzzy picker over the User's box and the box's running jobs, and opens the owner-only shell into the choice. A numbered list replaces the fuzzy picker where the terminal cannot run it (ADR-0096).
 - The picker lists only the caller's own box and jobs. A job or box of another User never appears.
 - Inferred, not part of the design: the picked entry is validated once at the boundary, and an entry that vanishes between listing and connecting gives a fixed error message.
 

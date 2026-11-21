@@ -1,0 +1,199 @@
+//! The Claude login registry RPCs (ADR-0094): `ReportLogin` with a per-Box token and
+//! `ListLogins` for a signed-in User. The tests need a Postgres superuser URL in `DATABASE_URL`.
+
+#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+
+use fleet_proto::v1::fleet_logins_server::FleetLogins;
+use fleet_proto::v1::{ListLoginsRequest, LoginState, ReportLoginRequest};
+use fleet_server::auth::{BoxCaller, Caller};
+use fleet_server::service::{
+    FleetService, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_NAME_TAKEN,
+};
+use fleet_server::store::Store;
+use sqlx::PgPool;
+use tonic::{Code, Request};
+
+async fn user(pool: &PgPool, username: &str) -> i64 {
+    sqlx::query_scalar("INSERT INTO users (username) VALUES ($1) RETURNING id")
+        .bind(username)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn managed_box(pool: &PgPool, owner: i64) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO managed_box (owner_user_id, state) VALUES ($1, 'ready') RETURNING name",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn service(pool: &PgPool) -> FleetService {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    FleetService::new(store)
+}
+
+fn report(
+    user_id: i64,
+    box_name: &str,
+    name: &str,
+    state: LoginState,
+) -> Request<ReportLoginRequest> {
+    let mut request = Request::new(ReportLoginRequest {
+        name: name.to_owned(),
+        state: state.into(),
+        expires_at_ms: Some(4_102_444_800_000),
+    });
+    request.extensions_mut().insert(BoxCaller {
+        token_id: 1,
+        user_id,
+        box_name: box_name.to_owned(),
+    });
+    request
+}
+
+async fn rows(pool: &PgPool) -> Vec<(String, String, Option<String>, bool, bool)> {
+    sqlx::query_as(
+        "SELECT label, login_state, shape, ciphertext IS NULL, key_id IS NULL \
+         FROM credentials WHERE kind = 'claude_login' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn a_report_completes_a_login_row_without_ciphertext(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Pending))
+        .await
+        .unwrap();
+    let done = svc
+        .report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(done.state, i32::from(LoginState::Ready));
+    assert_eq!(done.expires_at_ms, Some(4_102_444_800_000));
+    assert!(done.last_checked_at_ms.is_some());
+    assert_eq!(
+        rows(&pool).await,
+        vec![(
+            "work".to_owned(),
+            "ready".to_owned(),
+            Some("resident".to_owned()),
+            true,
+            true
+        )]
+    );
+    let mut list = Request::new(ListLoginsRequest {});
+    list.extensions_mut().insert(Caller {
+        user_id: alice,
+        is_admin: false,
+    });
+    let listed = svc.list_logins(list).await.unwrap().into_inner();
+    assert_eq!(listed.logins.len(), 1);
+}
+
+#[sqlx::test]
+async fn a_sixth_login_is_refused(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for n in 0..5 {
+        svc.report_login(report(alice, &sbx, &format!("l{n}"), LoginState::Ready))
+            .await
+            .unwrap();
+    }
+    let refused = svc
+        .report_login(report(alice, &sbx, "l5", LoginState::Ready))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert_eq!(refused.message(), LOGIN_CAP_REACHED);
+    assert_eq!(rows(&pool).await.len(), 5);
+}
+
+#[sqlx::test]
+async fn a_pending_report_for_an_existing_name_is_refused(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    let refused = svc
+        .report_login(report(alice, &sbx, "work", LoginState::Pending))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::AlreadyExists);
+    assert_eq!(refused.message(), LOGIN_NAME_TAKEN);
+    let state: String =
+        sqlx::query_scalar("SELECT login_state FROM credentials WHERE label = 'work'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "ready");
+}
+
+#[sqlx::test]
+async fn a_token_of_another_user_cannot_report_for_the_box(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let bobs_box = managed_box(&pool, bob).await;
+    svc.report_login(report(bob, &bobs_box, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    let before = rows(&pool).await;
+    let refused = svc
+        .report_login(report(alice, &bobs_box, "work", LoginState::AuthFailed))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(refused.message(), LOGIN_BOX_NOT_OWNED);
+    let fresh = svc
+        .report_login(report(alice, &bobs_box, "other", LoginState::Ready))
+        .await
+        .unwrap_err();
+    assert_eq!(fresh.code(), Code::PermissionDenied);
+    assert_eq!(rows(&pool).await, before);
+}
+
+#[sqlx::test]
+async fn concurrent_reports_at_four_logins_end_at_the_cap(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for n in 0..4 {
+        svc.report_login(report(alice, &sbx, &format!("l{n}"), LoginState::Ready))
+            .await
+            .unwrap();
+    }
+    let attempts: Vec<_> = ["x", "y", "z"]
+        .into_iter()
+        .map(|name| {
+            let svc = svc.clone();
+            let request = report(alice, &sbx, name, LoginState::Ready);
+            tokio::spawn(async move { svc.report_login(request).await })
+        })
+        .collect();
+    let mut won = 0;
+    for attempt in attempts {
+        match attempt.await.unwrap() {
+            Ok(_) => won += 1,
+            Err(refused) => {
+                assert_eq!(refused.code(), Code::ResourceExhausted);
+                assert_eq!(refused.message(), LOGIN_CAP_REACHED);
+            }
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(rows(&pool).await.len(), 5);
+}

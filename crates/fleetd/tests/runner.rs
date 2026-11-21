@@ -17,6 +17,7 @@ use fleet_proto::v1::{
 };
 use fleetd::HookHub;
 use fleetd::agent_config::{AGENT_PROTOCOL, Bundle, JOB_EMAIL, JOB_NAME};
+use fleetd::login::LoginAccess;
 use fleetd::poller::{RunError, Shutdown};
 use fleetd::runner::{
     AgentOutcome, AgentRunner, ChildWait, Interrupt, Reporter, RunConfig, STRIPPED_ENV,
@@ -465,6 +466,46 @@ async fn runner_env_is_an_allowlist_with_a_home_under_the_job_dir() -> TestResul
             let want = jobs.join(".agent").join("job1").join(tail);
             assert_eq!(env.get(name), Some(&&*want.to_string_lossy()), "{name}");
         }
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_login_job_runs_in_its_login_directory_with_no_token_variable() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        login_dir(logins.path(), "work", 0o2770)?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        let mut cfg = login_config(logins.path())?;
+        cfg.env_passthrough = vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()];
+        cfg.base_env.extend([
+            ("ANTHROPIC_API_KEY".into(), "key-pass".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "auth-pass".into()),
+        ]);
+        let (agent, mut rx) = runner(cfg, 0);
+        let login_job = Job {
+            claude_login: "work".into(),
+            ..job("env:")
+        };
+        let outcome = agent.run(&login_job, dir.path(), shutdown).await?;
+        assert_eq!(outcome, AgentOutcome::Succeeded);
+        let all = text(&drain(&mut rx));
+        let env = env_map(&all);
+        let want = logins.path().join("work");
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            Some(&&*want.to_string_lossy())
+        );
+        for name in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ] {
+            assert!(!env.contains_key(name), "{name} leaked");
+        }
+        assert!(!all.contains("-pass"));
         Ok(())
     }))
     .await
@@ -2459,4 +2500,122 @@ mod agent_exec_telemetry {
         }))
         .await
     }
+}
+
+const LOGIN_REFUSED: &str = "login directory is not available";
+
+fn access_of(path: &Path) -> Result<LoginAccess, std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok(LoginAccess {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    })
+}
+
+fn login_config(logins: &Path) -> Result<RunConfig, std::io::Error> {
+    let mut cfg = config(false);
+    cfg.logins_dir = Some(logins.to_path_buf());
+    cfg.login_access = Some(access_of(logins)?);
+    Ok(cfg)
+}
+
+fn login_dir(logins: &Path, name: &str, mode: u32) -> Result<PathBuf, std::io::Error> {
+    let dir = logins.join(name);
+    std::fs::create_dir(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+    Ok(dir)
+}
+
+fn private_dir(path: &Path) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+fn login_job(id: &str) -> Job {
+    Job {
+        job_id: id.into(),
+        claude_login: "work".into(),
+        ..job("env:")
+    }
+}
+
+#[tokio::test]
+async fn a_symlinked_login_name_fails_the_job_and_leaves_the_target_alone() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        let target = TempDir::new()?;
+        private_dir(target.path())?;
+        std::os::unix::fs::symlink(target.path(), logins.path().join("work"))?;
+        let before = std::fs::metadata(target.path())?;
+        let (_trigger, shutdown) = Shutdown::channel();
+        let (agent, mut rx) = runner(login_config(logins.path())?, 0);
+        let outcome = agent.run(&login_job("job1"), dir.path(), shutdown).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        let all = drain(&mut rx);
+        assert!(
+            all.iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{all:?}"
+        );
+        let after = std::fs::metadata(target.path())?;
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::gid(&after),
+            std::os::unix::fs::MetadataExt::gid(&before)
+        );
+        Ok(())
+    }))
+    .await
+}
+
+type LoginRun = Result<(AgentOutcome, Vec<ReportJobRequest>), Box<dyn std::error::Error>>;
+
+async fn run_login_job(cfg: RunConfig, dir: &Path) -> LoginRun {
+    let (_trigger, shutdown) = Shutdown::channel();
+    let (agent, mut rx) = runner(cfg, 0);
+    let outcome = agent.run(&login_job("job1"), dir, shutdown).await?;
+    Ok((outcome, drain(&mut rx)))
+}
+
+#[tokio::test]
+async fn a_login_directory_with_a_bit_for_others_fails_the_job() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        login_dir(logins.path(), "work", 0o2771)?;
+        let (outcome, reports) = run_login_job(login_config(logins.path())?, dir.path()).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{reports:?}"
+        );
+        assert!(!text(&reports).contains("CLAUDE_CONFIG_DIR"));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_login_job_fails_when_no_login_access_is_configured() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        login_dir(logins.path(), "work", 0o2770)?;
+        let mut cfg = login_config(logins.path())?;
+        cfg.login_access = None;
+        let (outcome, reports) = run_login_job(cfg, dir.path()).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{reports:?}"
+        );
+        Ok(())
+    }))
+    .await
 }

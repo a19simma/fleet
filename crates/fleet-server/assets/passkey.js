@@ -114,7 +114,8 @@ async function run() {
     const started = await post("/passkey/login/start", { username: username.value });
     const got = await navigator.credentials.get(requestOptions(started.options));
     await post("/passkey/login/finish", { ceremony: started.ceremony, credential: assertion(got) });
-    location.assign("/account");
+    const next = app.dataset.next;
+    location.assign(next && next.startsWith("/cli") ? next : "/account");
   } else if (mode === "add") {
     const csrf = app.dataset.csrf;
     await register("/passkey/add/start", "/passkey/add/finish", {}, csrf);

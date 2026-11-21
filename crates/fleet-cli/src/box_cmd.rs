@@ -1,0 +1,566 @@
+//! `fleet box add|status|logins` for a User's own Managed Box (ADR-0093) and `fleet box
+//! create|delete|list` for admin control (ADR-0088).
+//!
+//! Every server-supplied field prints through [`Scrub`]. A refusal prints fixed text and never a
+//! server message or an input. `add` and `status` need a per-user API token. The admin actions
+//! need an admin API token. The static client token names no person and is refused by the
+//! server.
+
+use std::io::Write;
+
+use clap::Subcommand;
+use fleet_core::LoginName;
+use fleet_core::stamp::utc_stamp;
+use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
+use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
+use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
+use fleet_proto::v1::{
+    AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
+    GetMyBoxRequest, Job, ListLoginsRequest, ListManagedBoxesRequest, LoginState, ManagedBoxInfo,
+    MyBoxInfo,
+};
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+use super::{Bearer, CliError, Scrub};
+
+/// A `FleetManagedBoxes` client carrying the bearer token.
+pub(crate) type ManagedBoxesClient = FleetManagedBoxesClient<InterceptedService<Channel, Bearer>>;
+
+/// A `FleetMyBox` client carrying the bearer token.
+pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<Channel, Bearer>>;
+
+/// A `FleetLogins` client carrying the bearer token.
+pub(crate) type LoginsClient = FleetLoginsClient<InterceptedService<Channel, Bearer>>;
+
+const LOGINS_HEADER: &str = "name\tstate\tchecked\texpires";
+
+const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\tretired";
+
+/// A `fleet box` action.
+#[derive(Debug, Subcommand)]
+pub enum BoxAction {
+    /// Add your own box. Prints its name and state. Needs a per-user API token.
+    Add,
+    /// Show your own box: its name and state. Needs a per-user API token.
+    Status,
+    /// Guided setup of your box: add it, sign in to Claude in its shell and run a smoke Job.
+    /// Safe to re-run: it does only what is missing. Needs a per-user API token.
+    Setup {
+        /// Skip the smoke Job at the end.
+        #[arg(long)]
+        no_smoke: bool,
+        /// Sign in to this Claude login, adding it when it does not exist.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        login: Option<String>,
+        /// Repository URL for the smoke Job. Without it the first registered repository is used.
+        #[arg(long, value_name = "URL")]
+        repo: Option<String>,
+        /// Ref the smoke Job branches from.
+        #[arg(
+            long,
+            value_name = "REF",
+            default_value = "main",
+            allow_hyphen_values = true
+        )]
+        base: String,
+    },
+    /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
+    Logins,
+    /// Start a box for a user. Needs an admin token.
+    Create {
+        /// The user's numeric id.
+        #[arg(long = "for", value_name = "USER", allow_hyphen_values = true)]
+        user: String,
+    },
+    /// Stop a box and revoke its tokens. The home volume stays.
+    Delete {
+        /// Box id, as listed.
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// List the most recent boxes: id, name, user, state, times and retire reason.
+    List,
+}
+
+pub(crate) fn refuse_own(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "a per-user API token is required to manage your box",
+        Code::FailedPrecondition => "managed boxes are off on this server",
+        Code::NotFound => "you have no box, run: fleet box add",
+        Code::ResourceExhausted => "no free box slot, or too many adds, try again later",
+        Code::Aborted => "another box operation is running, retry",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server or the cluster is unavailable",
+        _ => "the request failed",
+    })
+}
+
+pub(crate) fn refuse_logins(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "a per-user API token is required to list your logins",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server is unavailable",
+        _ => "the request failed",
+    })
+}
+
+const MANY_LOGINS: &str = "you have several Claude logins, choose one with --login <name>";
+const NO_READY_LOGIN: &str =
+    "none of your Claude logins is ready, sign in with: fleet box setup, or pass --no-login";
+const LOGIN_LIST_FAILED: &str =
+    "could not read your Claude logins, try again or pass --no-login to submit without one";
+const BAD_LOGIN_NAME: &str = "login name is invalid";
+const LOGIN_NEEDS_CLAUDE: &str = "--login needs the claude agent";
+const LOGIN_DROPPED: &str =
+    "the server did not attach the login you named, the Job may run without it";
+
+/// Which Claude login a submit names, decided before any request goes out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginChoice {
+    /// The Job carries no login.
+    Skip,
+    /// The User's only login, found with `ListLogins`.
+    Only,
+    /// The login the User named, already checked against the name rule.
+    Named(LoginName),
+}
+
+impl LoginChoice {
+    /// Reads the `--login` and `--no-login` flags of a submit.
+    ///
+    /// A Job for an agent other than Claude never gets a login.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Usage`] with fixed text when the name breaks the [`LoginName`] rule,
+    /// checked first, or when a login is named for an agent other than Claude.
+    pub(crate) fn from_flags(
+        login: Option<&str>,
+        no_login: bool,
+        agent: Option<&str>,
+    ) -> Result<Self, CliError> {
+        let named = login
+            .map(|raw| LoginName::new(raw).map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into())))
+            .transpose()?;
+        let other_agent = agent.is_some_and(|agent| agent != "claude");
+        if named.is_some() && other_agent {
+            return Err(CliError::Usage(LOGIN_NEEDS_CLAUDE.into()));
+        }
+        if no_login || other_agent {
+            return Ok(Self::Skip);
+        }
+        Ok(named.map_or(Self::Only, Self::Named))
+    }
+}
+
+fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
+    let mut ready = logins
+        .iter()
+        .filter(|login| login.state == LoginState::Ready as i32);
+    match (ready.next(), ready.next()) {
+        (None, _) if logins.is_empty() => Ok(String::new()),
+        (None, _) => Err(CliError::Refused(NO_READY_LOGIN)),
+        (Some(only), None) => Ok(only.name.clone()),
+        (Some(_), Some(_)) => Err(CliError::Refused(MANY_LOGINS)),
+    }
+}
+
+fn login_list_failed(status: &Status) -> Result<String, CliError> {
+    if status.code() == Code::Unimplemented {
+        Ok(String::new())
+    } else {
+        Err(CliError::Refused(LOGIN_LIST_FAILED))
+    }
+}
+
+/// Compares the login a submit named with the one the server recorded on the Job.
+///
+/// On a mismatch it writes the Job id and the cancel command to `warn` and refuses, because the
+/// Job is already queued.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when the Job's login differs from `requested`,
+/// and [`CliError::Io`] when writing fails.
+pub(crate) fn check_job_login(
+    requested: &str,
+    job: &Job,
+    scrub: &Scrub,
+    warn: &mut impl Write,
+) -> Result<(), CliError> {
+    if requested.is_empty() || job.claude_login == requested {
+        return Ok(());
+    }
+    let id = scrub.ident(&job.job_id);
+    writeln!(warn, "{LOGIN_DROPPED}")?;
+    writeln!(warn, "job: {id}")?;
+    writeln!(warn, "cancel it with: fleet cancel {id}")?;
+    Err(CliError::Refused(LOGIN_DROPPED))
+}
+
+/// The `claude_login` field of a submit. Empty means no login.
+///
+/// Only a server that does not know logins (`UNIMPLEMENTED` from an older server) leaves the Job
+/// with no login: the submit is the one made before logins existed. Any other failure to list
+/// refuses until the User passes `--no-login`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when the User has several ready logins and
+/// chose none, when logins exist and none is ready, and when the list fails for any reason but
+/// `UNIMPLEMENTED`.
+pub(crate) async fn submit_login(
+    client: &mut LoginsClient,
+    choice: &LoginChoice,
+) -> Result<String, CliError> {
+    match choice {
+        LoginChoice::Skip => Ok(String::new()),
+        LoginChoice::Named(name) => Ok(name.as_str().to_owned()),
+        LoginChoice::Only => match client.list_logins(ListLoginsRequest {}).await {
+            Ok(reply) => only_login(&reply.into_inner().logins),
+            Err(status) => login_list_failed(&status),
+        },
+    }
+}
+
+fn stamp_ms(ms: Option<u64>) -> String {
+    ms.map_or_else(|| "-".to_owned(), utc_stamp)
+}
+
+fn state_name(info: &ClaudeLoginInfo) -> &'static str {
+    match LoginState::try_from(info.state) {
+        Ok(LoginState::Pending) => "pending",
+        Ok(LoginState::Ready) => "ready",
+        Ok(LoginState::AuthFailed) => "auth_failed",
+        _ => "unknown",
+    }
+}
+
+fn login_row(scrub: &Scrub, info: &ClaudeLoginInfo) -> String {
+    format!(
+        "{}\t{}\t{}\t{}",
+        scrub.ident(&info.name),
+        state_name(info),
+        stamp_ms(info.last_checked_at_ms),
+        stamp_ms(info.expires_at_ms),
+    )
+}
+
+/// Prints the header and one line per Claude login of the caller. A login that is `auth_failed`
+/// or past its expiry needs a new sign-in in the box shell.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn logins(
+    client: &mut LoginsClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = client
+        .list_logins(ListLoginsRequest {})
+        .await
+        .map_err(|s| refuse_logins(&s))?
+        .into_inner();
+    writeln!(out, "{LOGINS_HEADER}")?;
+    for info in &reply.logins {
+        writeln!(out, "{}", login_row(scrub, info))?;
+    }
+    Ok(())
+}
+
+fn refuse(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "an admin API token is required to manage boxes",
+        Code::FailedPrecondition => "managed boxes are off on this server",
+        Code::InvalidArgument => "the server refused the id",
+        Code::NotFound => "no such user or box",
+        Code::AlreadyExists => "the user already has a box",
+        Code::ResourceExhausted => "no free box slot",
+        Code::Aborted => "another box operation is running, retry",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server or the cluster is unavailable",
+        _ => "the request failed",
+    })
+}
+
+/// Checks a user or box id before any request.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] naming `what` unless the text is plain digits that fit a positive
+/// `i64`. The message never repeats the value.
+pub(crate) fn parse_id(what: &str, text: &str) -> Result<u64, CliError> {
+    Some(text)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .and_then(|id| u64::try_from(id).ok())
+        .ok_or_else(|| CliError::Usage(format!("{what}: a positive whole number")))
+}
+
+fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
+    format!("{}\t{}", scrub.ident(&info.name), scrub.ident(&info.state))
+}
+
+/// Adds the caller's box and prints its name and state. When the caller already has a box it
+/// prints that box and succeeds, so a re-run is harmless.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn add(
+    client: &mut MyBoxClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    match client.add_my_box(AddMyBoxRequest {}).await {
+        Ok(reply) => writeln!(out, "{}", own_row(scrub, &reply.into_inner()))?,
+        Err(status) if status.code() == Code::AlreadyExists => {
+            let info = client
+                .get_my_box(GetMyBoxRequest {})
+                .await
+                .map_err(|s| refuse_own(&s))?
+                .into_inner();
+            writeln!(
+                out,
+                "you already have box {} ({})",
+                scrub.ident(&info.name),
+                scrub.ident(&info.state)
+            )?;
+        }
+        Err(status) => return Err(refuse_own(&status)),
+    }
+    Ok(())
+}
+
+/// Prints the caller's box name and state.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn status(
+    client: &mut MyBoxClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .get_my_box(GetMyBoxRequest {})
+        .await
+        .map_err(|s| refuse_own(&s))?
+        .into_inner();
+    writeln!(out, "{}", own_row(scrub, &info))?;
+    Ok(())
+}
+
+fn row(scrub: &Scrub, info: &ManagedBoxInfo) -> String {
+    let optional = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), |v| scrub.ident(v))
+    };
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        info.id,
+        scrub.ident(&info.name),
+        info.owner_user_id,
+        scrub.ident(&info.state),
+        scrub.ident(&info.created_at),
+        optional(&info.ready_at),
+        scrub.ident(&info.last_activity_at),
+        optional(&info.retire_reason),
+    )
+}
+
+/// Creates the user's box and prints its row.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn create(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    user_id: u64,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .create_managed_box(CreateManagedBoxRequest { user_id })
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{}", row(scrub, &info))?;
+    Ok(())
+}
+
+/// Deletes the box and prints its final row.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn delete(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    id: u64,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let info = client
+        .delete_managed_box(DeleteManagedBoxRequest { id })
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{}", row(scrub, &info))?;
+    Ok(())
+}
+
+/// Prints the header and one line per box.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
+/// writing fails.
+pub(crate) async fn list(
+    client: &mut ManagedBoxesClient,
+    scrub: &Scrub,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let reply = client
+        .list_managed_boxes(ListManagedBoxesRequest {})
+        .await
+        .map_err(|s| refuse(&s))?
+        .into_inner();
+    writeln!(out, "{HEADER}")?;
+    for info in &reply.boxes {
+        writeln!(out, "{}", row(scrub, info))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod login_choice_tests {
+    //! The default login choice on `fleet submit`.
+
+    use super::*;
+
+    fn info(name: &str, state: LoginState) -> ClaudeLoginInfo {
+        ClaudeLoginInfo {
+            name: name.to_owned(),
+            state: state as i32,
+            ..ClaudeLoginInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_default_login_is_empty_with_none_and_refused_with_several() {
+        assert_eq!(only_login(&[]).ok().as_deref(), Some(""));
+        assert!(matches!(
+            only_login(&[
+                info("work", LoginState::Ready),
+                info("home", LoginState::Ready)
+            ]),
+            Err(CliError::Refused(MANY_LOGINS))
+        ));
+        assert_eq!(
+            only_login(&[info("work", LoginState::Ready)])
+                .ok()
+                .as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn a_default_counts_only_ready_logins() {
+        assert_eq!(
+            only_login(&[
+                info("old", LoginState::AuthFailed),
+                info("work", LoginState::Ready)
+            ])
+            .ok()
+            .as_deref(),
+            Some("work")
+        );
+        assert!(matches!(
+            only_login(&[info("work", LoginState::Pending)]),
+            Err(CliError::Refused(NO_READY_LOGIN))
+        ));
+        assert!(matches!(
+            only_login(&[
+                info("a", LoginState::AuthFailed),
+                info("b", LoginState::Pending)
+            ]),
+            Err(CliError::Refused(NO_READY_LOGIN))
+        ));
+        assert!(NO_READY_LOGIN.contains("--no-login"));
+    }
+
+    #[test]
+    fn only_an_unimplemented_login_list_fails_open() {
+        assert_eq!(
+            login_list_failed(&Status::new(Code::Unimplemented, "x"))
+                .ok()
+                .as_deref(),
+            Some("")
+        );
+        for code in [
+            Code::PermissionDenied,
+            Code::NotFound,
+            Code::FailedPrecondition,
+            Code::Unavailable,
+            Code::Internal,
+        ] {
+            assert!(
+                matches!(
+                    login_list_failed(&Status::new(code, "x")),
+                    Err(CliError::Refused(text)) if text.contains("--no-login")
+                ),
+                "{code:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_login_is_checked_before_the_agent() {
+        assert!(matches!(
+            LoginChoice::from_flags(Some("bad name"), false, Some("codex")),
+            Err(CliError::Usage(text)) if text == BAD_LOGIN_NAME
+        ));
+        assert!(matches!(
+            LoginChoice::from_flags(Some("work"), false, Some("codex")),
+            Err(CliError::Usage(text)) if text == LOGIN_NEEDS_CLAUDE
+        ));
+        assert_eq!(
+            LoginChoice::from_flags(None, false, Some("codex")).ok(),
+            Some(LoginChoice::Skip)
+        );
+        assert!(matches!(
+            LoginChoice::from_flags(Some("work"), false, Some("claude")),
+            Ok(LoginChoice::Named(_))
+        ));
+    }
+
+    #[test]
+    fn a_job_that_dropped_the_login_is_flagged() {
+        let mut job = Job {
+            job_id: "job-9".into(),
+            ..Job::default()
+        };
+        let mut warning = Vec::new();
+        let result = check_job_login("work", &job, &Scrub::default(), &mut warning);
+        assert!(matches!(result, Err(CliError::Refused(LOGIN_DROPPED))));
+        let text = String::from_utf8_lossy(&warning).into_owned();
+        assert!(text.contains("job-9"), "{text}");
+        assert!(text.contains("fleet cancel job-9"), "{text}");
+
+        job.claude_login = "work".into();
+        let mut quiet = Vec::new();
+        assert!(check_job_login("work", &job, &Scrub::default(), &mut quiet).is_ok());
+        assert!(check_job_login("", &Job::default(), &Scrub::default(), &mut quiet).is_ok());
+        assert_eq!(quiet.len(), 0);
+    }
+}

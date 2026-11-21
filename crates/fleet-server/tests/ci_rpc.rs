@@ -110,6 +110,7 @@ fn submit(key: &str, open_pr: bool) -> SubmitJobRequest {
         profile: String::new(),
         environment: String::new(),
         platform_off: false,
+        claude_login: String::new(),
     }
 }
 

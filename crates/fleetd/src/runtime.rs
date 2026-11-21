@@ -26,11 +26,17 @@ use crate::heartbeat::Heartbeat;
 use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
 use crate::jobs::{self, JobPoller};
+use crate::login::{self, LoginReporter};
+use crate::login_status::SYSTEMD_RUN_BIN;
 use crate::managed_settings;
 use crate::poller::SERVER_URL_ENV;
+use crate::shell::{
+    BoxSites, JOB_POLL, SHELL_STOP_GRACE, ShellService, SystemdJobLiveness, SystemdShellLauncher,
+};
 use crate::store::Store;
 use crate::system::read_identity;
 use crate::systemd;
+use crate::token::Token;
 use crate::toolhook::HookHub;
 use crate::update::{DEFAULT_BIN_ROOT, RestartSignal, UpdateWiring, start_production};
 
@@ -348,6 +354,26 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     run_with_env(config, &|name| std::env::var(name).ok(), shutdown).await
 }
 
+fn heartbeat_target(
+    env: &dyn Fn(&str) -> Option<String>,
+    token: Option<&Token>,
+    update: &UpdateWiring,
+) -> Option<Heartbeat> {
+    match token.map_or_else(
+        || Heartbeat::from_env(env),
+        |token| Heartbeat::from_env_shared(env, token),
+    ) {
+        Ok(target) => target.map(|target| match update.health.clone() {
+            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
+            None => target,
+        }),
+        Err(err) => {
+            tracing::warn!(%err, "heartbeat disabled");
+            None
+        }
+    }
+}
+
 /// Runs the daemon like [`run`], reading `FLEET_SERVER_URL` and `FLEET_TOKEN` through `env`.
 ///
 /// # Errors
@@ -356,6 +382,37 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
 pub async fn run_with_env(
     config: Config,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
+    let shell = production_shell(&config);
+    run_with_shell(config, env, shell, shutdown).await
+}
+
+fn production_shell(config: &Config) -> ShellService {
+    let systemctl = config.systemctl_path.clone();
+    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemctl.clone());
+    let mut sites = BoxSites::new(&config.jobs_dir);
+    if let Some(account) = &config.job_user {
+        sites = sites.with_job_account(account.clone());
+    }
+    let service = ShellService::new(Arc::new(launcher), Arc::new(sites));
+    if config.agent_launcher == crate::AgentLauncher::Systemd {
+        service.with_job_liveness(Arc::new(SystemdJobLiveness::new(systemctl)), JOB_POLL)
+    } else {
+        service
+    }
+}
+
+/// Runs the daemon like [`run_with_env`] with `shell` serving the Box shell sessions of a
+/// managed box. A test passes a service built on local seams; production passes the systemd one.
+///
+/// # Errors
+///
+/// Fails like [`run`].
+pub async fn run_with_shell(
+    config: Config,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    shell: ShellService,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     tokio::pin!(shutdown);
@@ -384,19 +441,7 @@ pub async fn run_with_env(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let heartbeat = match token.as_ref().map_or_else(
-        || Heartbeat::from_env(env),
-        |token| Heartbeat::from_env_shared(env, token),
-    ) {
-        Ok(target) => target.map(|target| match update.health.clone() {
-            Some(health) => target.with_on_success(move || health.mark_heartbeat_ok()),
-            None => target,
-        }),
-        Err(err) => {
-            tracing::warn!(%err, "heartbeat disabled");
-            None
-        }
-    };
+    let heartbeat = heartbeat_target(env, token.as_ref(), &update);
     let (heartbeat, updater_task) = start_updater(
         heartbeat,
         || {
@@ -426,6 +471,15 @@ pub async fn run_with_env(
         }
     };
     let (renew_stop, renew_signal) = watch::channel(false);
+    let login_task = start_login_reporter(
+        managed.is_some(),
+        token.as_ref(),
+        env,
+        &config,
+        &renew_signal,
+    );
+    let shell_task =
+        start_shell_service(managed.is_some(), token.as_ref(), env, shell, &renew_signal);
     let expiry = Expiry::default();
     let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
     let outcome = run_with_hub(
@@ -443,17 +497,28 @@ pub async fn run_with_env(
     )
     .await;
     let _ = renew_stop.send(true);
-    if let Some(task) = renewal.as_mut()
+    stop_tasks(renewal.as_mut(), shell_task).await;
+    for task in [updater_task, login_task].into_iter().flatten() {
+        task.abort();
+    }
+    expiry.finish(outcome)
+}
+
+async fn stop_tasks(renewal: Option<&mut JoinHandle<()>>, shell_task: Option<JoinHandle<()>>) {
+    if let Some(task) = renewal
         && tokio::time::timeout(SHUTDOWN_GRACE, &mut *task)
             .await
             .is_err()
     {
         task.abort();
     }
-    if let Some(task) = updater_task {
+    if let Some(mut task) = shell_task
+        && tokio::time::timeout(SHELL_STOP_GRACE, &mut task)
+            .await
+            .is_err()
+    {
         task.abort();
     }
-    expiry.finish(outcome)
 }
 
 #[derive(Default)]
@@ -492,6 +557,69 @@ fn spawn_renewal(
             seen.notify_one();
         }
     })
+}
+
+fn start_shell_service(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    service: ShellService,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let token = token.filter(|_| managed)?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    let channel = match crate::transport::endpoint(&url, None) {
+        Ok(endpoint) => endpoint.connect_lazy(),
+        Err(err) => {
+            tracing::warn!(%err, "box shell disabled");
+            return None;
+        }
+    };
+    Some(tokio::spawn(service.run(
+        channel,
+        token.clone(),
+        stop.clone(),
+    )))
+}
+
+fn start_login_reporter(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let token = token.filter(|_| managed)?;
+    let root = env(login::LOGINS_DIR_ENV).filter(|root| !root.is_empty())?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    let access = match jobs::login_access(config) {
+        Ok(access) => access,
+        Err(err) => {
+            tracing::warn!(%err, "login reports disabled");
+            return None;
+        }
+    };
+    let root = PathBuf::from(root);
+    let runner = match access.map(|access| jobs::login_status_runner(config, access, &root)) {
+        Some(Ok(runner)) => Some(runner),
+        Some(Err(err)) => {
+            tracing::warn!(%err, "login reports disabled");
+            return None;
+        }
+        None => None,
+    };
+    let reporter = LoginReporter::new(&url, token, config.claude_bin.clone(), root);
+    let reporter = reporter.map(|reporter| match runner {
+        Some(runner) => reporter.with_runner(runner),
+        None => reporter,
+    });
+    match reporter.map(|reporter| reporter.with_access(access)) {
+        Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
+        Err(err) => {
+            tracing::warn!(%err, "login reports disabled");
+            None
+        }
+    }
 }
 
 enum Booted {
@@ -1124,6 +1252,18 @@ mod tests {
             dir
         });
         dir.path()
+    }
+
+    #[test]
+    fn only_the_systemd_launcher_gets_a_job_liveness_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut config = test_config(&dir, 0)?;
+        config.agent_launcher = crate::config::AgentLauncher::Direct;
+        assert!(!production_shell(&config).has_job_liveness());
+        config.agent_launcher = crate::config::AgentLauncher::Systemd;
+        assert!(production_shell(&config).has_job_liveness());
+        Ok(())
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ async fn submit(store: &Store, key: &str) {
             profile: String::new(),
             environment: String::new(),
             platform_off: false,
+            claude_login: String::new(),
         })
         .await
         .unwrap();

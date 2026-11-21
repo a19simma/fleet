@@ -53,6 +53,7 @@ fn job_request(key: &str) -> SubmitJobRequest {
         profile: String::new(),
         environment: String::new(),
         platform_off: false,
+        claude_login: String::new(),
     }
 }
 
@@ -655,6 +656,17 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetWorker", "GetJobEnvironment:box-only"),
     ("FleetWorker", "ReportTiming:box-only"),
     ("FleetWorker", "ReportShellLog:box-only"),
+    ("FleetBoxShell", "OpenShell:scoped"),
+    ("FleetBoxShell", "ServeShell:box-only"),
+    ("FleetBoxShell", "ListShellTargets:scoped"),
+    ("FleetLogins", "ListLogins:scoped"),
+    ("FleetLogins", "ReportLogin:box-only"),
+    ("FleetMyBox", "AddMyBox:scoped"),
+    ("FleetMyBox", "GetMyBox:scoped"),
+    ("FleetCliLogin", "StartCliLogin:anonymous"),
+    ("FleetCliLogin", "PollCliLogin:anonymous"),
+    ("FleetCliLogin", "ExchangeCliLogin:anonymous"),
+    ("FleetCliLogin", "RevokeOwnCliToken:scoped"),
 ];
 
 #[test]

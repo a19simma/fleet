@@ -55,10 +55,23 @@ AND s.last_seen > now() - ($2::bigint * interval '1 second') FOR UPDATE OF s";
 const TOUCH_SESSION: &str =
     "UPDATE web_sessions SET last_seen = now() WHERE id_hash = sha256($1::bytea)";
 const DELETE_SESSION: &str = "DELETE FROM web_sessions WHERE id_hash = sha256($1::bytea)";
+type TokenListRow = (
+    i64,
+    String,
+    Option<String>,
+    bool,
+    String,
+    Option<String>,
+    bool,
+);
+
 const LIST_TOKENS: &str = "\
 SELECT id, label, \
 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
-revoked_at IS NOT NULL FROM api_tokens WHERE user_id = $1 ORDER BY id DESC";
+revoked_at IS NOT NULL, origin, \
+to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
+expires_at IS NOT NULL AND expires_at <= to_timestamp($2::double precision / 1000.0) \
+FROM api_tokens WHERE user_id = $1 ORDER BY id DESC";
 const LIST_KEYS: &str = "\
 SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"'), \
 to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI \"UTC\"') \
@@ -108,6 +121,12 @@ pub struct ApiTokenRow {
     pub created_at: String,
     /// Whether it was revoked.
     pub revoked: bool,
+    /// `web` or `cli_login`.
+    pub origin: String,
+    /// When it expires, in UTC; `None` for a token that never expires.
+    pub expires_at: Option<String>,
+    /// Whether the expiry has passed.
+    pub expired: bool,
 }
 
 /// One passkey as listed on the account page.
@@ -188,18 +207,24 @@ impl Users {
     ///
     /// Returns [`UserError::Db`] for a database failure.
     pub async fn list_api_tokens(&self, user_id: i64) -> Result<Vec<ApiTokenRow>, UserError> {
-        let rows: Vec<(i64, String, Option<String>, bool)> = sqlx::query_as(LIST_TOKENS)
+        let rows: Vec<TokenListRow> = sqlx::query_as(LIST_TOKENS)
             .bind(user_id)
+            .bind(self.clock.now_ms())
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(id, label, created, revoked)| ApiTokenRow {
-                id,
-                label,
-                created_at: created.unwrap_or_default(),
-                revoked,
-            })
+            .map(
+                |(id, label, created, revoked, origin, expires_at, expired)| ApiTokenRow {
+                    id,
+                    label,
+                    created_at: created.unwrap_or_default(),
+                    revoked,
+                    origin,
+                    expires_at,
+                    expired,
+                },
+            )
             .collect())
     }
 

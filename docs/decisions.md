@@ -108,3 +108,133 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** the box-setup lane hit the account usage limit mid-build (reset on 2026-11-24). Wait, auto-resume at reset, or get more usage?
 **Answer:** get more usage and continue now. Once fleet runs its own development, lanes can spread across several Claude accounts through fleet's logins, so one account's limit stops blocking a lane.
 **By:** user.
+
+## 2026-11-21: round 2 build choices
+
+**Question:** which uid runs `claude auth status` for a login? It came up because a Job that refreshes the token may leave `.credentials.json` as the Job account's 0600 file, which the box user could not read. That rests on third-party reports only.
+**Options:** (A) the box user, as the user ordered; (B) the Job account, which can read the file either way and still keeps the check out of fleetd.
+**Answer:** A as the default, with the uid as one config value (`login_status_user`). ADR-0094 records the risk as unverified. A live-host `strace` of a forced refresh settles it; switch to B if the file turns out Job-owned.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** where do the unit files put the logins root, given the image has no box user yet?
+**Answer:** `/home/user/.claude-logins`, overridable by a drop-in for an image that differs.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** one group per owner, or one static group per box?
+**Options:** (A) one static `fleet-login` group per box; (B) a second unit template for Login Jobs so only they see the login.
+**Answer:** A. A box has one owner and one Job account, and ADR-0087 already accepts that a compromised Job can read the login. B stays open for later.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** how long does a token from `fleet auth login` live? It came up because `api_tokens` has no expiry and a CLI token sits in a file on a laptop.
+**Options:** (A) 90 days, no refresh; (B) no expiry; (C) a sliding window with a refresh secret.
+**Answer:** A.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how many live CLI tokens may one user hold?
+**Options:** (A) refuse at 10 with a message to revoke one; (B) revoke the oldest silently.
+**Answer:** A. B would log another machine out without telling the user.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** the sign-in RPCs must be callable without a credential, on the public listener. Allow that?
+**Options:** (A) serve them there with per-IP limits and a cap that fails closed; (B) require a client token, which defeats the sign-in.
+**Answer:** A. It adds a surface and weakens no existing boundary. A live check of the real client IP behind the ingress is required before beta.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** can `fleet auth logout` revoke the token on the server?
+**Options:** (A) add `RevokeOwnCliToken`, where a token revokes only itself; (B) delete the local copy only.
+**Answer:** A. A token that can revoke only itself adds no privilege.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** macOS Keychain may prompt on every run for an unsigned binary. Ship it?
+**Answer:** yes, as designed. The repeat prompt is a known issue until the binary is signed, and one real Mac is checked before beta.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how is a real enrolment refusal marked on the wire?
+**Options:** (A) the binary `grpc-status-details-bin` field; (B) a metadata key.
+**Answer:** B, `x-fleet-enrol-refusal`. The binary field must hold a `google.rpc.Status` proto, so raw text there breaks other clients. fleetd stops only on `Unauthenticated` with exactly one known value. A marked refusal during renewal exits at once with status 78. A boot that ends on its deadline with a bare `Unauthenticated` exits 1 so systemd restarts it.
+**By:** agent. **Record:** ADR-0089.
+
+**Question:** should `fleet box setup`'s home-shell helper (`open_home`) filter output, now that every user is filtered?
+**Answer:** yes, with no raw opt-out.
+**By:** agent. **Record:** ADR-0096.
+
+**Question:** the 1.99 `clippy::duration_suboptimal_units` lint failed six constants and two test asserts in `fleet-core`. Allow it or rewrite?
+**Answer:** rewrite them with `from_mins` and `from_hours`. The workspace rule is no `allow`.
+**By:** agent.
+
+## 2026-11-21: round 2 build choices, second batch
+
+**Question:** the journey test cannot name the `fleet-login` group on its host, and fleetd resolves login access from the real `/etc/passwd`. How does the test make fleetd accept the login directory?
+**Options:** (A) a test seam; (B) a faked passwd file.
+**Answer:** A, as `LoginConfig.access`, a field never read from a file or the environment, so the shipped binary has no env-var seam.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** who owns the logins root in tmpfiles? It came up because the box image has no user yet, and a missing user fails `systemd-tmpfiles --create` and the image build.
+**Options:** (A) `user:fleet-login`, as first planned; (B) `root:fleet-login`.
+**Answer:** B, `d /home/user/.claude-logins 2775 root fleet-login -`. It also stops the box user from changing the mode of the root.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** does sysusers add the box user to `fleet-login`?
+**Answer:** no. Only `m fleet-job fleet-login` is there, because sysusers would create an account the image may name differently. The box image adds the box user, and the deploy README says so.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** does the status unit carry `ReadWritePaths` for the logins root? Whether a bound path stays writable under `ProtectSystem=strict` is unverified.
+**Answer:** yes, `ReadWritePaths=-<root>` on the status unit and the agent unit, as a guard.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** what happens when `login_status_user` resolves to uid 0 or fleetd's own uid?
+**Answer:** fleetd disables login status checks at startup with a fixed warning, under the systemd launcher only.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** is the status runner a trait or an enum?
+**Answer:** an enum with `Local` and `Systemd` variants, because an async trait needs `dyn` boxing.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** where does the `keyring` dependency live, and is `TokenStore` async?
+**Answer:** `keyring = "=4.2.0"` sits in `[workspace.dependencies]`, gated to macOS and Linux in fleet-cli. `TokenStore` is a sync, object-safe trait. `resolve_token` and `save_token` wrap each call in `spawn_blocking` under a 5 s timeout.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** when the keychain takes a new token, should it delete an existing token file?
+**Answer:** no. The keychain wins in the precedence, and logout deletes both. A save that falls back to the file clears the keychain entry so a stale entry cannot shadow it.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** a stopped builder ran a scripted mutation check across six checks. What is the rule?
+**Answer:** no mutation testing during a task, as `testing.md` says. A hand deletion of one check to watch its negative test fail is allowed and restored before commit. The scripted run found that the `expired_requests` test guards nothing, so it is rewritten test-first.
+**By:** user.
+
+**Question:** how does the CLI learn the web origin for the browser URL?
+**Answer:** `StartCliLoginReply.web_origin` (additive field), set from the server's configured web origin. A server without one answers `UNAVAILABLE` and stores nothing.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** the ADR says no socket before `StartCliLogin` and that a launcher failure falls back, yet the port is in the start request. Which wins?
+**Answer:** the CLI binds first, calls start, then opens the browser. A launcher failure falls back to device sign-in with a second start.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** which tokens does `fleet auth logout` revoke?
+**Answer:** every distinct token held in the keychain and the file, then it deletes both. An environment token is left alone.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** what does `token_expires` print for a token with no expiry?
+**Answer:** `never`; JSON carries `expires_at` as an empty string.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** how do the CLI tests get a Postgres?
+**Answer:** a `postgres:17` container on 127.0.0.1:5432, because `docker compose` is not on the sandbox box.
+**By:** agent. **Record:** none.
+
+**Question:** a failed browser launch leaves the started loopback request pending, and the device fallback starts a second one. Add a cancel RPC or a launcher probe?
+**Answer:** no. The request expires on its own and the ADR states the cost of two starts. A cancel RPC is a new anonymous surface.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** which poll and accept errors end a sign-in?
+**Answer:** a device poll tolerates four transient failures (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNKNOWN`, `INTERNAL`) in a row and ends on the fifth. The loopback listener retries connection-level accept errors up to 16 times. Any other error ends the sign-in with a fixed message.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** does `fleet auth logout` exit 0 when a local copy could not be removed?
+**Answer:** no. It prints every line, then exits 1 with a fixed "logout incomplete" message. A failed server revoke alone still exits 0, because the local copies are gone and the output says so.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** does `fleet auth login` revoke the stored token it replaces?
+**Answer:** yes, best effort, before it saves the new token, through the same revoke call as `logout`. A failed revoke does not block the sign-in. Without it, a second login leaves the old token live for 90 days and the tenth-token cap blocks the eleventh login.
+**By:** agent. **Record:** ADR-0097.
+

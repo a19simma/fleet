@@ -11,6 +11,7 @@ use std::sync::Arc;
 use fleet_proto::v1::enrol_service_client::EnrolServiceClient;
 use fleet_proto::v1::fleet_session_client::FleetSessionClient;
 use fleet_proto::v1::{EnrolBoxRequest, GetSessionRequest};
+use fleet_proto::{ENROL_REFUSAL_HEADER, EnrolRefusal};
 use fleet_server::auth::client_verifier::{
     CLIENT_HEADER, KeySource, KeySourceError, SystemClock, TokenVerifier,
 };
@@ -407,4 +408,73 @@ async fn no_refusal_echoes_a_client_value(pool: PgPool) {
             );
         }
     }
+}
+
+fn refusal_status(result: Result<fleet_proto::v1::EnrolBoxResponse, Status>) -> Status {
+    result.err().unwrap()
+}
+
+fn marker(result: Result<fleet_proto::v1::EnrolBoxResponse, Status>) -> Option<EnrolRefusal> {
+    let status = refusal_status(result);
+    assert_eq!(status.code(), Code::Unauthenticated);
+    assert_eq!(status.message(), ENROL_REFUSED_MESSAGE);
+    let marked = status
+        .metadata()
+        .get_all(ENROL_REFUSAL_HEADER)
+        .iter()
+        .count();
+    let parsed = EnrolRefusal::from_status(&status);
+    assert_eq!(marked, usize::from(parsed.is_some()));
+    parsed
+}
+
+#[sqlx::test]
+async fn a_real_refusal_carries_its_marker(pool: PgPool) {
+    let rig = start(pool).await;
+    let id = rig.starting().await;
+    let wrong_name = rig.sign(&claims("another-pod", UID));
+    assert_eq!(
+        marker(rig.enrol(Some(&wrong_name), None).await),
+        Some(EnrolRefusal::PodMismatch)
+    );
+    assert_eq!(
+        marker(rig.enrol_as_pod(Some("fbx_short")).await),
+        Some(EnrolRefusal::BoxTokenInvalid)
+    );
+    let first = rig.enrol_as_pod(None).await.unwrap();
+    assert_eq!(
+        marker(rig.enrol_as_pod(None).await),
+        Some(EnrolRefusal::BoxTokenRequired)
+    );
+    let unknown = format!("fbx_{}", "0".repeat(64));
+    assert_eq!(
+        marker(rig.enrol_as_pod(Some(&unknown)).await),
+        Some(EnrolRefusal::BoxTokenInvalid)
+    );
+    sqlx::query("UPDATE managed_box SET state = 'gone' WHERE id = $1")
+        .bind(id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        marker(rig.enrol_as_pod(Some(&first.box_token)).await),
+        Some(EnrolRefusal::WrongState)
+    );
+}
+
+#[sqlx::test]
+async fn a_transient_or_identity_refusal_carries_no_marker(pool: PgPool) {
+    let rig = start(pool).await;
+    rig.starting().await;
+    let unrecorded = rig.sign(&claims(POD, "7a1d2c3b-0e9f-4a8b-9c7d-6e5f4a3b2c1d"));
+    assert_eq!(marker(rig.enrol(Some(&unrecorded), None).await), None);
+    assert_eq!(marker(rig.enrol(Some("not.a.jwt"), None).await), None);
+    assert_eq!(marker(rig.enrol(None, None).await), None);
+    let mut expired = claims(POD, UID);
+    expired["exp"] = json!(now() - 3600);
+    expired["nbf"] = json!(now() - 7200);
+    assert_eq!(
+        marker(rig.enrol(Some(&rig.sign(&expired)), None).await),
+        None
+    );
 }

@@ -164,6 +164,7 @@ impl World {
                     profile: String::new(),
                     environment: String::new(),
                     platform_off: false,
+                    claude_login: String::new(),
                 },
             )
             .await
@@ -251,6 +252,45 @@ async fn the_lease_holder_gets_the_owner_agent_and_github_credentials(pool: PgPo
         .await
         .unwrap();
     assert_eq!(used, vec![job.job_id.clone()]);
+}
+
+async fn set_login(w: &World, job: &Job, login: Option<&str>) {
+    sqlx::query("UPDATE jobs SET claude_login = $1 WHERE job_id = $2")
+        .bind(login)
+        .bind(&job.job_id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test]
+async fn a_login_job_gets_no_pool_credential(pool: PgPool) {
+    let mut w = world(pool).await;
+    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
+        .await;
+    w.put(w.alice, CredentialKind::ClaudeSubscriptionToken, OAT, None)
+        .await;
+    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
+    let job = w.running(w.alice, "claude", "k1").await;
+
+    set_login(&w, &job, Some("work")).await;
+    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
+    let picks: i64 = sqlx::query_scalar("SELECT count(*) FROM job_credential_pick")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(picks, 0);
+
+    set_login(&w, &job, None).await;
+    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
+    assert_eq!(
+        pairs(&reply),
+        vec![
+            entry("claude_subscription_token", OAT),
+            entry("github_pat", PAT),
+        ]
+    );
 }
 
 async fn tombstone_then_fetch(pool: PgPool, kind: &str) -> (Status, i64) {

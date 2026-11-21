@@ -1,0 +1,37 @@
+# Journey: set up a box and run a Job in it
+
+Status: journey test written, step 1 covered up to the browser (the test stands in for the browser and the passkey). Stage: alpha (docs/features.md).
+
+- **User**: a signed-up fleet User with no box and a Claude Pro or Max account.
+- **Critical**: yes. Failure stops the product for every User on Managed Boxes. The feature is alpha, so no probe and no SLO run yet. They start when the feature reaches beta (see Readiness review).
+- **Features spanned**: managed-boxes (self-service add), claude-logins, box-shell, job routing, `fleet exec`, environments (optional step).
+- **Journey test**: `crates/fleetd/tests/journey_box_setup.rs::box_setup_and_run_job`.
+
+## Steps
+
+| # | User does | User sees |
+|---|---|---|
+| 1 | Installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` opens the browser (or prints a URL and a code on a remote or headless machine) and ends with "signed in"; `fleet auth status` prints the username and `token_expires` |
+| 2 | Runs `fleet box setup` | "no box yet, adding one", then "box sbx-N starting", then "box sbx-N ready" |
+| 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard makes the login directory with mode 2770 in the Box shell (group `fleet-login`, ADR-0095), starts `claude` there, and the `claude` login prompt shows a URL |
+| 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; the wizard opens the written files to the group; wizard prints "login personal ready (1 of 5)" |
+| 5 | Sees the Git and secrets step, which changes nothing | "git access and secrets: skipped, add later with: fleet repo add <url>, fleet env --help" |
+| 6 | Lets the wizard run the smoke Job on the first runnable registered repository (or `--repo <url>`; `--base <ref>` sets the ref it branches from, default `main`) | "smoke job <id> queued", "running in sbx-N with login personal", "succeeded" and the Job's last progress line; with no repository "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run" |
+| 7 | Submits a Job: `fleet submit --repo <url> --login personal --no-pr "<prompt>"` | Job id; `fleet watch <id>` ends with the state SUCCEEDED |
+| 8 | Runs `fleet exec` while the Job runs | Numbered picker with the box row (`1) box sbx-N  age 21s`) and the Job row (`2) job <id>  box sbx-N  repo <url>  login personal  age 0s`), then `choose 1-2: `; choosing the Job opens a shell whose `pwd` is the Job workdir, choosing the box opens a shell in the box home; `exit` ends the shell. Another user's `fleet exec <id>` is refused with "no running job with that id in your box" |
+| 9 | Runs `fleet box setup` again and answers n to "add another Claude login?" | "box sbx-N ok", "logins ok (1 of 5)", the Git and secrets line, then "smoke job skipped (--no-smoke)" or a new smoke Job, and "setup complete"; no box, login or credential is created. A re-run with a ready login offers another login and does not force a sign-in to a login that is not ready; naming one with `--login <name>` signs it in again. A poll that meets an unavailable server during the login wait or the smoke Job is retried until that wait's deadline |
+
+## Journey test
+
+Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of Kubernetes, real fleetd in managed mode enrolling with a test-signed projected token, fake `claude` (scripted `auth login`, `auth status`, `-p`), local PTY, shell unit through the launcher seam (real systemd under `it:linux`). Asserts every "User sees" row from step 2 on, and that step 9 with `--no-smoke` adds no box, login or Job and makes no platform call. Refusals asserted: a static token cannot add a box, a stranger cannot exec a foreign Job, a submit with an unknown login creates no Job. Not covered: step 1 (`fleet auth login`), Kata, Cilium, Anthropic sign-in, k8s scheduling, real systemd. The real `claude auth login` prompt, URL and success output are unverified: the test scripts them with a fake. fleetd reads the owner and group of the logins root as its login access value, because the host passwd and group files cannot name `fleet-login`; the wizard command alone makes the login directory mode 2770, and fleetd refuses a Job on any other mode. No real `fleet-login` group, setgid or `systemd-run` unit runs in this test.
+
+## Readiness review
+
+| Item | Answer |
+|---|---|
+| Failure modes | No free slot; box stuck `starting` past bound (Kata vsock tail); `failed_start`; enrolment refused; login fails or `auth status` exits 1; login expired later (`auth_failed`); Job never claimed; shell pairing expiry; egress floor blocks Anthropic hosts; node disk loss loses homes |
+| Capacity | 10 slots, one per User, no scale to zero yet; 2 GB home each; 8 GB scratch each; probe user takes one slot |
+| Rollback | `FLEET_BOX_SHELL=off` disables shell and `fleet exec`; disabling self-service add leaves admin create; migrations are additive; Static Boxes keep serving non-login Jobs |
+| Signals | Probe success and latency; `managed_box` rows by state and age in `starting`; `box_enrol_audit` refusals; `shell_session` end reasons; Jobs queued with `claude_login` older than N min; `claude_login` rows in `auth_failed` |
+| Probe | None while the feature is alpha. From beta: synthetic User, own box and login, every 30 min: box ready, smoke Job succeeds, `fleet exec` echo round trip |
+| SLO | None while alpha. From beta, proposed: 99% probe success over 7 days; p95 under 5 min warm; page on 2 consecutive failures or 14x 1 h burn |

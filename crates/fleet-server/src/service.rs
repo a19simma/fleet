@@ -92,10 +92,32 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
+mod cli_login;
 mod enrol;
 mod identity;
+mod logins;
 mod managed_boxes;
+mod my_box;
+mod shell;
 mod web_api;
+
+pub use logins::{
+    LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_EXPIRY_INVALID, LOGIN_NAME_INVALID,
+    LOGIN_NAME_TAKEN, LOGIN_STATE_INVALID, LOGIN_STORE_FAILED, LOGINS_NEED_USER_TOKEN,
+};
+
+pub use shell::{
+    MAX_CLIENT_KIND_BYTES, MAX_JOB_ID_BYTES, MAX_TERMINAL_DIM, SHELL_BOX_NOT_READY,
+    SHELL_BOX_TOKEN_REQUIRED, SHELL_BUSY, SHELL_FIRST_FRAME_LATE, SHELL_MESSAGE_MAX,
+    SHELL_NEEDS_USER_TOKEN, SHELL_NO_BOX, SHELL_NO_JOB, SHELL_NOT_PERMITTED, SHELL_OFF,
+    SHELL_OPEN_INVALID, SHELL_RATE_LIMITED, SHELL_READY_INVALID, SHELL_STORE_FAILED, ShellLimits,
+    close_open_sessions,
+};
+
+pub use my_box::{
+    ADD_RATE_LIMITED, DEFAULT_ADD_WINDOW, DEFAULT_ADDS_GLOBAL, DEFAULT_ADDS_PER_USER,
+    DEFAULT_ATTEMPTS_PER_USER, MyBoxLimits, NEEDS_USER_TOKEN, NO_BOX_YET,
+};
 
 pub use managed_boxes::{
     BOXES_BUSY, BOXES_OFF, INVALID_ID, NO_FREE_SLOT, NO_SUCH_BOX, NO_SUCH_USER, OWNER_HAS_BOX,
@@ -329,6 +351,10 @@ pub struct FleetService {
     environments: Option<EnvironmentService>,
     hosts: Option<HostService>,
     box_admin: Option<managed_boxes::BoxAdmin>,
+    my_box: Option<my_box::MyBox>,
+    cli_logins: crate::cred::cli_login::CliLogins,
+    web_origin: Option<String>,
+    shell: Option<shell::ShellRelay>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -358,17 +384,38 @@ impl FleetService {
     pub fn new(store: Store) -> Self {
         Self {
             capabilities: Capabilities::new(store.pool().clone()),
+            web_origin: None,
+            cli_logins: crate::cred::cli_login::CliLogins::new(
+                store.pool().clone(),
+                Arc::new(crate::cred::clock::SystemClock),
+            ),
             store,
             credentials: None,
             environments: None,
             hosts: None,
             box_admin: None,
+            my_box: None,
+            shell: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
                 .with_installation_tokens()
                 .with_box_tokens(),
         }
+    }
+
+    /// Sets the web UI origin that CLI sign-in replies carry.
+    #[must_use]
+    pub fn with_web_origin(mut self, origin: Option<&str>) -> Self {
+        self.web_origin = origin.map(str::to_owned);
+        self
+    }
+
+    /// Replaces the CLI sign-in store, for tests that drive its clock or limits.
+    #[must_use]
+    pub fn with_cli_logins(mut self, cli_logins: crate::cred::cli_login::CliLogins) -> Self {
+        self.cli_logins = cli_logins;
+        self
     }
 
     /// Sets the redactor that masks secrets in the evidence of a reported work attempt. The
@@ -407,12 +454,15 @@ impl FleetService {
         self
     }
 
-    /// Enables the Managed Box admin RPCs, backed by `control`. Without it they answer
-    /// `FAILED_PRECONDITION`.
+    /// Enables the Managed Box admin RPCs and the self-service `FleetMyBox` RPCs, backed by
+    /// `control`. Without it they answer `FAILED_PRECONDITION`.
     #[must_use]
     pub fn with_box_control(mut self, control: Option<Arc<dyn BoxControl>>) -> Self {
-        self.box_admin =
-            control.map(|control| managed_boxes::BoxAdmin::new(self.store.pool().clone(), control));
+        let pool = self.store.pool().clone();
+        self.box_admin = control
+            .clone()
+            .map(|control| managed_boxes::BoxAdmin::new(pool.clone(), control));
+        self.my_box = control.map(|control| my_box::MyBox::new(pool, control));
         self
     }
 
@@ -1837,6 +1887,8 @@ fn jobs_error(err: &StoreError) -> Status {
         StoreError::EnvironmentWithoutVersion => {
             Status::not_found(fleet_proto::ERR_ENV_VERSION_NOT_FOUND)
         }
+        StoreError::UnknownLogin => Status::not_found(fleet_proto::ERR_LOGIN_NOT_FOUND),
+        StoreError::LoginNotReady => Status::failed_precondition(fleet_proto::ERR_LOGIN_NOT_READY),
         StoreError::EnvironmentScriptsNotGranted => {
             Status::permission_denied(fleet_proto::ERR_ENV_SCRIPTS_NOT_GRANTED)
         }
@@ -2245,6 +2297,7 @@ pub fn router_with_boxes(
         environments,
         UpdateRelay::default(),
         boxes,
+        None,
     ))
 }
 
@@ -2273,6 +2326,7 @@ pub fn internal_router(
             credentials,
             environments,
             update,
+            None,
             None,
         ))
 }
@@ -2428,7 +2482,7 @@ pub async fn serve_with_environments(
         store,
         auth,
         web,
-        (credentials, environments, None),
+        (credentials, environments, None, None),
         update,
         incoming,
         shutdown,
@@ -2436,8 +2490,17 @@ pub async fn serve_with_environments(
     .await
 }
 
+/// The optional services [`serve_with_boxes`] wires: credentials, environments, box control and
+/// the shell limits.
+pub type BoxServices = (
+    Option<CredentialService>,
+    Option<EnvironmentService>,
+    Option<Arc<dyn BoxControl>>,
+    Option<ShellLimits>,
+);
+
 /// Same as [`serve_with_environments`] with the Managed Box admin RPCs backed by the third
-/// member of `services`.
+/// member of `services` and the Box shell on with the limits in the fourth.
 ///
 /// # Errors
 ///
@@ -2446,18 +2509,14 @@ pub async fn serve_with_boxes(
     store: &Store,
     auth: &BearerAuth,
     web: Web,
-    services: (
-        Option<CredentialService>,
-        Option<EnvironmentService>,
-        Option<Arc<dyn BoxControl>>,
-    ),
+    services: BoxServices,
     update: UpdateRelay,
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let (credentials, environments, boxes) = services;
+    let (credentials, environments, boxes, shell) = services;
     serve_routes(
-        routes(store, auth, credentials, environments, update, boxes),
+        routes(store, auth, credentials, environments, update, boxes, shell),
         auth,
         web,
         incoming,
@@ -2481,7 +2540,7 @@ pub async fn serve_with_web_timeout(
     header_read_timeout: Duration,
 ) -> std::io::Result<()> {
     serve_routes(
-        routes(store, auth, None, None, UpdateRelay::default(), None),
+        routes(store, auth, None, None, UpdateRelay::default(), None, None),
         auth,
         web,
         incoming,
@@ -2516,6 +2575,7 @@ fn routes(
     environments: Option<EnvironmentService>,
     update: UpdateRelay,
     boxes: Option<Arc<dyn BoxControl>>,
+    shell: Option<ShellLimits>,
 ) -> Routes {
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
@@ -2526,10 +2586,12 @@ fn routes(
     };
     let service = FleetService::new(store.clone())
         .with_work_redactor(auth.redactor())
+        .with_web_origin(auth.web_origin())
         .with_hosts(hosts)
         .with_credentials(credentials)
         .with_environments(environments)
         .with_box_control(boxes)
+        .with_box_shell(shell)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2559,7 +2621,14 @@ fn routes(
     let boxes = fleet_proto::v1::fleet_boxes_server::FleetBoxesServer::new(service.clone());
     let managed_boxes =
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
+    let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
+    let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
+    let box_shell =
+        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
+            .max_decoding_message_size(SHELL_MESSAGE_MAX);
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
+    let cli_login =
+        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
     let profiles =
@@ -2585,7 +2654,11 @@ fn routes(
         .add_service(session)
         .add_service(boxes)
         .add_service(managed_boxes)
+        .add_service(my_box)
+        .add_service(logins)
+        .add_service(box_shell)
         .add_service(account)
+        .add_service(cli_login)
         .add_service(identity)
 }
 

@@ -929,6 +929,15 @@ async fn lane(
     renew: Renew,
     backstop: Option<Duration>,
 ) -> Result<Lane, Box<dyn std::error::Error>> {
+    lane_with_logins(reply, renew, backstop, None).await
+}
+
+async fn lane_with_logins(
+    reply: Result<GetJobCredentialsReply, Status>,
+    renew: Renew,
+    backstop: Option<Duration>,
+    logins: Option<std::path::PathBuf>,
+) -> Result<Lane, Box<dyn std::error::Error>> {
     let (url, fake) = spawn_fake(reply).await?;
     let mut client = CredentialClient::new(channel(&url)?, TOKEN)?;
     if let Some(backstop) = backstop {
@@ -940,6 +949,7 @@ async fn lane(
     let (tx, reports) = mpsc::unbounded_channel();
     let mut config = RunConfig::new("claude-fake", false);
     config.report_interval = Duration::from_millis(50);
+    config.logins_dir = logins;
     let agent = AgentRunner::new(
         config,
         Scripted {
@@ -1020,6 +1030,61 @@ async fn run_fails_a_claude_job_with_no_claude_credential_and_never_uses_the_box
     assert_eq!(last.terminal_state, Some(JobState::Failed as i32));
     assert_eq!(last.error.as_deref(), Some(ERR_NO_AGENT));
     assert!(lane.book.get("job1").is_none());
+    Ok(())
+}
+
+fn forge_only() -> GetJobCredentialsReply {
+    GetJobCredentialsReply {
+        credentials: vec![wire("github_pat", "static_secret", GITHUB)],
+        hosts: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_login_does_not_relax_the_agent_credential_check_for_a_codex_job() -> TestResult {
+    let logins = tempfile::tempdir()?;
+    let mut lane = lane_with_logins(
+        Ok(forge_only()),
+        Renew::Quiet,
+        None,
+        Some(logins.path().to_path_buf()),
+    )
+    .await?;
+    let (_trigger, shutdown) = Shutdown::channel();
+    let codex = Job {
+        agent: "codex".into(),
+        claude_login: "work".into(),
+        ..repo_job()
+    };
+    let result = bounded(Box::pin(lane.runner.run(codex, shutdown))).await?;
+    assert!(result.is_err());
+    let all = drain(&mut lane.reports);
+    let last = terminal(&all).ok_or("no terminal report")?;
+    assert_eq!(last.error.as_deref(), Some(ERR_NO_AGENT));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claude_login_job_passes_the_agent_credential_check_with_a_forge_only_reply() -> TestResult
+{
+    let logins = tempfile::tempdir()?;
+    let mut lane = lane_with_logins(
+        Ok(forge_only()),
+        Renew::Quiet,
+        None,
+        Some(logins.path().to_path_buf()),
+    )
+    .await?;
+    let (_trigger, shutdown) = Shutdown::channel();
+    let claude = Job {
+        claude_login: "work".into(),
+        ..repo_job()
+    };
+    let result = bounded(Box::pin(lane.runner.run(claude, shutdown))).await?;
+    assert!(result.is_err());
+    let all = drain(&mut lane.reports);
+    let last = terminal(&all).ok_or("no terminal report")?;
+    assert!(last.error.as_deref().is_some_and(|e| e != ERR_NO_AGENT));
     Ok(())
 }
 

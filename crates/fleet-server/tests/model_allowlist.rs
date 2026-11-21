@@ -88,6 +88,7 @@ fn submit(key: &str, profile: &str) -> SubmitJobRequest {
         profile: profile.to_owned(),
         environment: String::new(),
         platform_off: false,
+        claude_login: String::new(),
     }
 }
 

@@ -309,6 +309,7 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
         profile: String::new(),
         environment: entered.environment,
         platform_off,
+        claude_login: String::new(),
     };
     match store.submit_job_for(Some(session.user_id), &request).await {
         Ok(job) => Err(see_other(format!("/jobs/{}", job.job_id)).into()),

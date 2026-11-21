@@ -56,7 +56,8 @@ mod internal_client;
 mod web_origins;
 
 pub use boxes::{
-    BOXES_IMAGE_VAR, BOXES_NAMESPACE_VAR, BOXES_SCRATCH_STORAGE_CLASS_VAR, BOXES_STORAGE_CLASS_VAR,
+    BOX_SHELL_VAR, BOXES_IMAGE_VAR, BOXES_NAMESPACE_VAR, BOXES_SCRATCH_STORAGE_CLASS_VAR,
+    BOXES_STORAGE_CLASS_VAR,
 };
 pub use internal_client::{
     ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, ENROL_LISTEN_VAR,
@@ -682,6 +683,9 @@ pub struct Config {
     /// [`Self::enrol_listen`] and refuse start without it, and an override without the image
     /// refuses start too.
     pub boxes: Option<BoxesConfig>,
+    /// Whether the Box shell relay is on, from `FLEET_BOX_SHELL` (`on` or `off`, default `off`,
+    /// ADR-0090). `on` needs [`Self::boxes`] and refuses start without it.
+    pub box_shell: bool,
     /// Who may call the internal listener (`FLEET_INTERNAL_CLIENTS`, `FLEET_INTERNAL_ISSUER`,
     /// `FLEET_INTERNAL_JWKS_URL`, `FLEET_INTERNAL_CA_FILE`, `FLEET_INTERNAL_TOKEN_FILE`). `Some`
     /// exactly when [`Self::internal_listen`] or [`Self::enrol_listen`] is: the internal listener
@@ -1240,6 +1244,7 @@ impl Config {
         )?;
         let listeners = internal_client::resolve(&lookup)?;
         let boxes = boxes::resolve(&lookup)?;
+        let box_shell = boxes::resolve_shell(&lookup, boxes.is_some())?;
         if boxes.is_some() && listeners.enrol.is_none() {
             return Err(ConfigError::Invalid {
                 var: BOXES_IMAGE_VAR,
@@ -1258,6 +1263,7 @@ impl Config {
             internal_listen: listeners.internal,
             enrol_listen: listeners.enrol,
             boxes,
+            box_shell,
             internal_client: listeners.identity,
             database_url: Secret::new(database_url),
             token,
@@ -1737,7 +1743,7 @@ mod tests {
     fn update_poll_secs_defaults_and_enforces_its_range() {
         assert_eq!(
             with_update(&[]).unwrap().update_poll,
-            Duration::from_secs(900)
+            Duration::from_mins(15)
         );
         for (value, ok) in [
             ("59", false),

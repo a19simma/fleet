@@ -2,17 +2,19 @@
 
 pub mod auth;
 pub mod batch;
-pub mod box_admin;
+pub mod box_cmd;
 pub mod box_token;
 pub mod catalog;
 pub mod config;
 pub mod credential;
 pub mod edit;
 pub mod env;
+pub mod exec;
 pub mod host;
 pub mod inline_review;
 pub mod layer;
 pub mod list;
+pub mod login;
 pub mod logs;
 pub mod patch;
 pub mod pool;
@@ -23,9 +25,11 @@ pub mod profile_store;
 pub mod profile_sync;
 pub mod repo;
 pub mod retro;
+pub mod setup;
 pub mod stats;
 pub mod telemetry;
 pub mod timing;
+pub mod token_store;
 pub mod watch;
 pub mod work;
 
@@ -35,9 +39,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use fleet_core::LoginName;
 use fleet_core::environment::EnvironmentName;
 use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
+use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
 use fleet_proto::v1::fleet_credential_pools_client::FleetCredentialPoolsClient;
 use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
@@ -47,7 +53,9 @@ use fleet_proto::v1::fleet_hosts_client::FleetHostsClient;
 use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
 use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
 use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
+use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
+use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::fleet_query_client::FleetQueryClient;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -63,6 +71,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 pub use config::{Config, ConfigError};
+use token_store::StoreSet;
 
 const MAX_SERVER_TEXT: usize = 200;
 const ELLIPSIS: char = '\u{2026}';
@@ -109,6 +118,8 @@ It runs without the shared Platform instructions, and the Job records platform=o
 pub enum Command {
     /// List every box and what it is doing.
     List,
+    /// Open a shell in your box or in one of its running jobs. Needs a per-user API token.
+    Exec(exec::ExecArgs),
     /// Submit a job and print its id.
     Submit {
         /// Repository the job works in.
@@ -140,6 +151,14 @@ pub enum Command {
         /// Run the job without the Platform layer. Discouraged: prints a warning.
         #[arg(long)]
         no_platform_layer: bool,
+        /// Claude login the job runs under. Without it your only login is used, and a user with
+        /// no login submits as before. Required only when you have several logins.
+        #[arg(long, value_name = "NAME", conflicts_with = "no_login")]
+        login: Option<String>,
+        /// Opt out of your Claude login and use a stored credential. Only for a user who has
+        /// logins: everyone else submits without it.
+        #[arg(long)]
+        no_login: bool,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -248,7 +267,7 @@ pub enum Command {
         #[command(subcommand)]
         action: credential::CredentialAction,
     },
-    /// Show which fleet user the configured token belongs to.
+    /// Sign in or out, and show which fleet user the configured token belongs to.
     Auth {
         /// The auth action.
         #[command(subcommand)]
@@ -260,12 +279,13 @@ pub enum Command {
         #[command(subcommand)]
         action: host::HostAction,
     },
-    /// Create, delete and list Managed Boxes. Needs an admin API token.
+    /// Add or show your own Managed Box (per-user API token). Create, delete and list boxes
+    /// for any user (admin API token).
     #[command(name = "box")]
     BoxAdmin {
         /// The box action.
         #[command(subcommand)]
-        action: box_admin::BoxAction,
+        action: box_cmd::BoxAction,
     },
     /// Issue, list and revoke per-box tokens. Needs a per-user API token.
     #[command(name = "box-token")]
@@ -514,6 +534,8 @@ pub enum CliError {
     Credential(CredentialNotice),
     /// A command was refused with fixed text that is not a credential notice.
     Refused(&'static str),
+    /// A shell opened by `fleet exec` exited with this non-zero status.
+    ShellExit(u8),
     /// A local conflict with fixed text: a held store lock, an existing name, the active ref
     /// or a Baseline.
     Conflict(&'static str),
@@ -550,6 +572,7 @@ impl CliError {
             Self::NoTimingReport => 3,
             Self::Conflict(_) => 4,
             Self::Content(_) => 5,
+            Self::ShellExit(code) => *code,
             Self::Connect(_)
             | Self::Rpc(_)
             | Self::Io(_)
@@ -759,6 +782,7 @@ impl fmt::Display for CliError {
             ),
             Self::Io(e) => write!(f, "{e}"),
             Self::JobEnded(state) => write!(f, "job ended {state}"),
+            Self::ShellExit(code) => write!(f, "shell exited with status {code}"),
             Self::NoTimingReport => write!(f, "no timing report for this job"),
             Self::Credential(notice) => f.write_str(notice.text()),
             Self::TokenNotDelivered { id } => write!(
@@ -801,13 +825,16 @@ struct Session {
     pools: pool::PoolsClient,
     hosts: host::HostsClient,
     box_tokens: box_token::BoxTokensClient,
-    managed_boxes: box_admin::ManagedBoxesClient,
+    managed_boxes: box_cmd::ManagedBoxesClient,
+    my_box: box_cmd::MyBoxClient,
+    logins: box_cmd::LoginsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
     retro: retro::RetroClient,
     edit: edit::EditClient,
     environments: env::EnvironmentsClient,
+    shell: exec::ShellClient,
     layers: layer::LayersClient,
     inline: inline_review::InlineClient,
     scrub: Scrub,
@@ -827,15 +854,25 @@ impl tonic::service::Interceptor for Bearer {
 }
 
 async fn open_channel(config: &Config, timeouts: bool) -> Result<Channel, CliError> {
+    open_channel_with(config, timeouts, true).await
+}
+
+async fn open_channel_with(
+    config: &Config,
+    timeouts: bool,
+    request_timeout: bool,
+) -> Result<Channel, CliError> {
     let mut endpoint = Endpoint::from_shared(config.server.clone())
         .map_err(|e| CliError::Connect(e.to_string()))?;
     if timeouts {
         endpoint = endpoint
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
+        if request_timeout {
+            endpoint = endpoint.timeout(REQUEST_TIMEOUT);
+        }
     }
     if config.uses_tls() {
         let mut tls = ClientTlsConfig::new().with_webpki_roots();
@@ -920,6 +957,19 @@ fn write_status(out: &mut impl Write, scrub: &Scrub, job: &Job) -> std::io::Resu
     writeln!(out, "id: {}", scrub.ident(&job.job_id))?;
     writeln!(out, "state: {}", state_name(job))?;
     writeln!(out, "phase: {}", scrub.ident(&job.phase))?;
+    writeln!(
+        out,
+        "box: {}",
+        ident_or_dash(scrub, Some(&job.r#box).filter(|name| !name.is_empty()))
+    )?;
+    writeln!(
+        out,
+        "login: {}",
+        ident_or_dash(
+            scrub,
+            Some(&job.claude_login).filter(|name| !name.is_empty())
+        )
+    )?;
     writeln!(out, "branch: {}", ident_or_dash(scrub, job.branch.as_ref()))?;
     writeln!(out, "pr_url: {}", ident_or_dash(scrub, job.pr_url.as_ref()))?;
     writeln!(out, "exit_code: {}", or_dash(job.exit_code.as_ref()))?;
@@ -947,30 +997,56 @@ fn read_prompt(prompt: String, stdin: &mut impl Read) -> Result<String, CliError
 struct Resolved {
     config: Config,
     scrub: Scrub,
+    shadowed_login: bool,
 }
 
 /// The outcome of resolving the flags and the variable lookup once per run. Every command and
 /// the error scrubber share it, so the token is read once.
 type Resolution = Result<Resolved, ConfigError>;
 
-fn resolve(
+async fn resolve(
     server: Option<String>,
     insecure: bool,
-    lookup: impl Fn(&str) -> Option<String>,
+    env: &config::EnvSnapshot,
+    stores: &StoreSet,
+    probe_shadow: bool,
 ) -> Resolution {
-    Config::from_lookup(server, insecure, lookup).map(|config| {
-        let scrub = Scrub::of(&config);
-        Resolved { config, scrub }
+    let lookup = |name: &str| env.get(name);
+    let account = config::server_account(server.as_deref(), &lookup);
+    let found = match &account {
+        Some(account) => token_store::resolve_token(stores, env, account).await,
+        None => None,
+    };
+    let config = Config::from_lookup_with(server, insecure, lookup, found)?;
+    let shadowed_login = match &account {
+        Some(account) if probe_shadow && config.token_source() == token_store::TokenSource::Env => {
+            token_store::has_stored_login(stores, account).await
+        }
+        _ => false,
+    };
+    let scrub = Scrub::of(&config);
+    Ok(Resolved {
+        config,
+        scrub,
+        shadowed_login,
     })
 }
 
 async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> {
+    session_with(env, timeouts, true).await
+}
+
+async fn session_with(
+    env: &Resolution,
+    timeouts: bool,
+    request_timeout: bool,
+) -> Result<Session, CliError> {
     let resolved = env.as_ref().map_err(Clone::clone)?;
     let config = &resolved.config;
     if let Some(warning) = config.token_warning() {
         let _ = writeln!(std::io::stderr(), "fleet: warning: {warning}");
     }
-    let channel = open_channel(config, timeouts).await?;
+    let channel = open_channel_with(config, timeouts, request_timeout).await?;
     let token = bearer(config)?;
     Ok(Session {
         scrub: resolved.scrub.clone(),
@@ -992,6 +1068,10 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(MAX_DECODE_BYTES),
         managed_boxes: FleetManagedBoxesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
+        my_box: FleetMyBoxClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
         identity: FleetIdentityClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         repos: FleetReposClient::with_interceptor(channel.clone(), token.clone())
@@ -1006,6 +1086,8 @@ async fn session(env: &Resolution, timeouts: bool) -> Result<Session, CliError> 
             .max_decoding_message_size(layer::MAX_LAYER_REPLY_BYTES),
         inline: FleetProfilesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(fleet_proto::MAX_INLINE_REPLY_BYTES),
+        shell: FleetBoxShellClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
         environments: FleetEnvironmentsClient::with_interceptor(channel, token)
             .max_decoding_message_size(MAX_DECODE_BYTES),
     })
@@ -1225,7 +1307,19 @@ async fn run_auth(
     timeouts: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let auth::AuthAction::Status { json } = action;
+    let auth::AuthAction::Status { json } = action else {
+        return Err(CliError::Refused("sign-in commands run before dispatch"));
+    };
+    if matches!(env, Err(ConfigError::Missing(name)) if *name == config::TOKEN_VAR) {
+        return Err(CliError::Config(ConfigError::NotSignedIn));
+    }
+    if env.as_ref().is_ok_and(|resolved| resolved.shadowed_login) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: warning: {} overrides the stored login; unset it to use the stored login",
+            config::TOKEN_VAR
+        );
+    }
     let mut session = match session(env, timeouts).await {
         Err(CliError::Connect(_)) => return Err(CliError::Refused(auth::UNREACHABLE)),
         other => other?,
@@ -1233,7 +1327,20 @@ async fn run_auth(
     let server = env
         .as_ref()
         .map_or("", |resolved| resolved.config.server.as_str());
-    auth::status(&mut session.identity, server, &session.scrub, json, out).await
+    let source = env
+        .as_ref()
+        .map_or(token_store::TokenSource::Env, |resolved| {
+            resolved.config.token_source()
+        });
+    auth::status(
+        &mut session.identity,
+        server,
+        &session.scrub,
+        json,
+        source,
+        out,
+    )
+    .await
 }
 
 async fn run_host(
@@ -1280,25 +1387,59 @@ async fn run_host(
 }
 
 async fn run_box_admin(
-    action: box_admin::BoxAction,
+    action: box_cmd::BoxAction,
     env: &Resolution,
-    timeouts: bool,
+    (timeouts, tty): (bool, bool),
+    stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     match action {
-        box_admin::BoxAction::Create { user } => {
-            let user_id = box_admin::parse_id("for", &user)?;
+        box_cmd::BoxAction::Add => {
             let mut session = session(env, timeouts).await?;
-            box_admin::create(&mut session.managed_boxes, &session.scrub, user_id, out).await
+            box_cmd::add(&mut session.my_box, &session.scrub, out).await
         }
-        box_admin::BoxAction::Delete { id } => {
-            let id = box_admin::parse_id("id", &id)?;
-            let mut session = session(env, timeouts).await?;
-            box_admin::delete(&mut session.managed_boxes, &session.scrub, id, out).await
+        box_cmd::BoxAction::Setup {
+            no_smoke,
+            login,
+            repo,
+            base,
+        } => {
+            let login = login
+                .as_deref()
+                .map(LoginName::new)
+                .transpose()
+                .map_err(|err| CliError::Usage(err.to_string()))?;
+            let options = setup::Options {
+                smoke: !no_smoke,
+                login,
+                repo,
+                base,
+                interactive: tty,
+            };
+            let session = session_with(env, timeouts, false).await?;
+            setup::command(session, options, (tty, timeouts), stdin, out).await
         }
-        box_admin::BoxAction::List => {
+        box_cmd::BoxAction::Status => {
             let mut session = session(env, timeouts).await?;
-            box_admin::list(&mut session.managed_boxes, &session.scrub, out).await
+            box_cmd::status(&mut session.my_box, &session.scrub, out).await
+        }
+        box_cmd::BoxAction::Logins => {
+            let mut session = session(env, timeouts).await?;
+            box_cmd::logins(&mut session.logins, &session.scrub, out).await
+        }
+        box_cmd::BoxAction::Create { user } => {
+            let user_id = box_cmd::parse_id("for", &user)?;
+            let mut session = session(env, timeouts).await?;
+            box_cmd::create(&mut session.managed_boxes, &session.scrub, user_id, out).await
+        }
+        box_cmd::BoxAction::Delete { id } => {
+            let id = box_cmd::parse_id("id", &id)?;
+            let mut session = session(env, timeouts).await?;
+            box_cmd::delete(&mut session.managed_boxes, &session.scrub, id, out).await
+        }
+        box_cmd::BoxAction::List => {
+            let mut session = session(env, timeouts).await?;
+            box_cmd::list(&mut session.managed_boxes, &session.scrub, out).await
         }
     }
 }
@@ -1695,18 +1836,139 @@ pub async fn run_with_tty(
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let stores = StoreSet::system(config::token_path(&lookup));
+    let flags = Flags {
+        timeouts,
+        color,
+        tty,
+    };
+    run_flags(
+        cli,
+        lookup,
+        &stores,
+        &login::LoginSeams::system(),
+        flags,
+        stdin,
+        out,
+    )
+    .await
+}
+
+/// Like [`run_with`], with the token stores injected instead of the OS keychain and the token
+/// file.
+///
+/// Test seam. Not part of the stable interface.
+///
+/// # Errors
+/// Returns [`CliError`] on the same conditions as [`run`].
+#[doc(hidden)]
+pub async fn run_with_stores(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    timeouts: bool,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let flags = Flags {
+        timeouts,
+        color: false,
+        tty: false,
+    };
+    run_flags(
+        cli,
+        lookup,
+        stores,
+        &login::LoginSeams::system(),
+        flags,
+        stdin,
+        out,
+    )
+    .await
+}
+
+/// Like [`run_with_stores`], with the browser and the length of a server second injected for
+/// `fleet auth login`.
+///
+/// Test seam. Not part of the stable interface.
+///
+/// # Errors
+/// Returns [`CliError`] on the same conditions as [`run`].
+#[doc(hidden)]
+pub async fn run_with_seams(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    seams: &login::LoginSeams,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let flags = Flags {
+        timeouts: false,
+        color: false,
+        tty: false,
+    };
+    run_flags(
+        cli,
+        lookup,
+        stores,
+        seams,
+        flags,
+        &mut std::io::empty(),
+        out,
+    )
+    .await
+}
+
+async fn run_flags(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    stores: &StoreSet,
+    seams: &login::LoginSeams,
+    flags: Flags,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     let Cli {
         server,
         insecure,
         command,
     } = cli;
     let local = profile::local::LocalEnv::from_lookup(&lookup);
-    let env = resolve(server, insecure, lookup);
-    let flags = Flags {
-        timeouts,
-        color,
-        tty,
-    };
+    let snapshot = config::EnvSnapshot::capture(&lookup);
+    drop(lookup);
+    let probe_shadow = matches!(
+        command,
+        Command::Auth {
+            action: auth::AuthAction::Status { .. }
+        }
+    );
+    if let Command::Auth { action } = &command {
+        let ctx = login::Context {
+            server: server.clone(),
+            insecure,
+            env: &snapshot,
+            stores,
+            seams,
+            timeouts: flags.timeouts,
+        };
+        match action {
+            auth::AuthAction::Login { device, loopback } => {
+                let forced = match (device, loopback) {
+                    (true, _) => Some(login::Method::Device),
+                    (_, true) => Some(login::Method::Loopback),
+                    _ => None,
+                };
+                return login::login(forced, &ctx, out)
+                    .await
+                    .map_err(|e| e.scrubbed(None));
+            }
+            auth::AuthAction::Logout => {
+                return login::logout(&ctx, out).await.map_err(|e| e.scrubbed(None));
+            }
+            auth::AuthAction::Status { .. } => {}
+        }
+    }
+    let env = resolve(server, insecure, &snapshot, stores, probe_shadow).await;
     Box::pin(dispatch(command, &env, &local, flags, stdin, out))
         .await
         .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
@@ -1757,6 +2019,18 @@ async fn dispatch(
             let mut session = session(env, timeouts).await?;
             watch::watch(&mut session.jobs, &session.scrub, &id, out).await?;
         }
+        Command::Exec(args) => {
+            let mut session = session_with(env, timeouts, false).await?;
+            let deadline = timeouts.then_some(REQUEST_TIMEOUT);
+            exec::command(
+                args,
+                &mut session.shell,
+                &session.scrub,
+                (tty, deadline),
+                (stdin, out),
+            )
+            .await?;
+        }
         Command::Submit {
             repo,
             base,
@@ -1766,12 +2040,19 @@ async fn dispatch(
             env: environment,
             no_env,
             no_platform_layer,
+            login,
+            no_login,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
+            let choice =
+                box_cmd::LoginChoice::from_flags(login.as_deref(), no_login, agent.as_deref())?;
             let prompt = read_prompt(prompt, stdin)?;
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;
+            let mut logins = session.logins;
+            let claude_login = box_cmd::submit_login(&mut logins, &choice).await?;
+            let requested_login = claude_login.clone();
             let mut client = session.jobs;
             let job = client
                 .submit_job(SubmitJobRequest {
@@ -1784,6 +2065,7 @@ async fn dispatch(
                     profile: String::new(),
                     environment,
                     platform_off: no_platform_layer,
+                    claude_login,
                 })
                 .await?
                 .into_inner();
@@ -1791,6 +2073,7 @@ async fn dispatch(
                 let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
             }
             writeln!(out, "{}", scrub.ident(&job.job_id))?;
+            box_cmd::check_job_login(&requested_login, &job, &scrub, &mut std::io::stderr())?;
         }
         Command::Jobs { state, limit } => {
             let state = state.as_deref().map(parse_state).transpose()?;
@@ -1849,7 +2132,9 @@ async fn dispatch(
         Command::Env { action } => run_env(action, env, timeouts, tty, stdin, out).await?,
         Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
-        Command::BoxAdmin { action } => run_box_admin(action, env, timeouts, out).await?,
+        Command::BoxAdmin { action } => {
+            Box::pin(run_box_admin(action, env, (timeouts, tty), stdin, out)).await?;
+        }
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,
         Command::Work(args) => run_work(args, env, timeouts, stdin, out).await?,

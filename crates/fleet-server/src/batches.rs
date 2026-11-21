@@ -131,6 +131,7 @@ pub fn validate_batch(request: &SubmitBatchRequest) -> Result<NewBatch, StoreErr
         profile: String::new(),
         environment: request.environment.clone(),
         platform_off: false,
+        claude_login: String::new(),
     })?;
     Ok(NewBatch {
         key: job.key,
