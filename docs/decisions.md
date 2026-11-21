@@ -155,3 +155,43 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** the 1.99 `clippy::duration_suboptimal_units` lint failed six constants and two test asserts in `fleet-core`. Allow it or rewrite?
 **Answer:** rewrite them with `from_mins` and `from_hours`. The workspace rule is no `allow`.
 **By:** agent.
+
+## 2026-11-21: round 2 build choices, second batch
+
+**Question:** the journey test cannot name the `fleet-login` group on its host, and fleetd resolves login access from the real `/etc/passwd`. How does the test make fleetd accept the login directory?
+**Options:** (A) a test seam; (B) a faked passwd file.
+**Answer:** A, as `LoginConfig.access`, a field never read from a file or the environment, so the shipped binary has no env-var seam.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** who owns the logins root in tmpfiles? It came up because the box image has no user yet, and a missing user fails `systemd-tmpfiles --create` and the image build.
+**Options:** (A) `user:fleet-login`, as first planned; (B) `root:fleet-login`.
+**Answer:** B, `d /home/user/.claude-logins 2775 root fleet-login -`. It also stops the box user from changing the mode of the root.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** does sysusers add the box user to `fleet-login`?
+**Answer:** no. Only `m fleet-job fleet-login` is there, because sysusers would create an account the image may name differently. The box image adds the box user, and the deploy README says so.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** does the status unit carry `ReadWritePaths` for the logins root? Whether a bound path stays writable under `ProtectSystem=strict` is unverified.
+**Answer:** yes, `ReadWritePaths=-<root>` on the status unit and the agent unit, as a guard.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** what happens when `login_status_user` resolves to uid 0 or fleetd's own uid?
+**Answer:** fleetd disables login status checks at startup with a fixed warning, under the systemd launcher only.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** is the status runner a trait or an enum?
+**Answer:** an enum with `Local` and `Systemd` variants, because an async trait needs `dyn` boxing.
+**By:** agent. **Record:** ADR-0094.
+
+**Question:** where does the `keyring` dependency live, and is `TokenStore` async?
+**Answer:** `keyring = "=4.2.0"` sits in `[workspace.dependencies]`, gated to macOS and Linux in fleet-cli. `TokenStore` is a sync, object-safe trait. `resolve_token` and `save_token` wrap each call in `spawn_blocking` under a 5 s timeout.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** when the keychain takes a new token, should it delete an existing token file?
+**Answer:** no. The keychain wins in the precedence, and logout deletes both. A save that falls back to the file clears the keychain entry so a stale entry cannot shadow it.
+**By:** agent. **Record:** ADR-0097.
+
+**Question:** a stopped builder ran a scripted mutation check across six checks. What is the rule?
+**Answer:** no mutation testing during a task, as `testing.md` says. A hand deletion of one check to watch its negative test fail is allowed and restored before commit. The scripted run found that the `expired_requests` test guards nothing, so it is rewritten test-first.
+**By:** user.
