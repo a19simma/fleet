@@ -102,3 +102,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - A job that names no login goes to the user's least-used ready login. **By:** agent.
 - Idle logins get a scheduled in-box `claude auth status` check, with no prompts sent. **By:** agent.
 - The box home volume key holder is option A from `docs/research/claude-tos-login/plan.md`. **By:** agent.
+
+## 2026-11-21: lane usage limit
+
+**Question:** the box-setup lane hit the account usage limit mid-build (reset on 2026-11-24). Wait, auto-resume at reset, or get more usage?
+**Answer:** get more usage and continue now. Once fleet runs its own development, lanes can spread across several Claude accounts through fleet's logins, so one account's limit stops blocking a lane.
+**By:** user.
