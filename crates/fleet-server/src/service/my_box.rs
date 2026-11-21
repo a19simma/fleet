@@ -135,16 +135,18 @@ impl AddLimiter {
             .retain(|_, at| now.saturating_duration_since(*at) < window);
     }
 
-    fn attempt(&self, user: i64) -> bool {
-        let now = Instant::now();
-        let mut state = self.lock();
-        Self::prune(&mut state, now, self.limits.window);
+    fn spend(state: &mut Windows, limits: MyBoxLimits, user: i64, now: Instant) -> bool {
+        Self::prune(state, now, limits.window);
         let queue = state.attempts.entry(user).or_default();
-        if queue.len() >= self.limits.attempts_per_user {
+        if queue.len() >= limits.attempts_per_user {
             return false;
         }
         queue.push_back(now);
         true
+    }
+
+    fn attempt(&self, user: i64) -> bool {
+        Self::spend(&mut self.lock(), self.limits, user, Instant::now())
     }
 
     fn first_limited(&self, user: i64) -> bool {

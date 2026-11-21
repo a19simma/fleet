@@ -180,10 +180,7 @@ async fn submit_refuses_a_login_for_an_agent_other_than_claude(pool: PgPool) {
     }
     let mut request = submit("a", "work");
     "claude".clone_into(&mut request.agent);
-    store
-        .submit_job_for(Some(alice), &request)
-        .await
-        .unwrap();
+    store.submit_job_for(Some(alice), &request).await.unwrap();
     assert_eq!(job_count(&pool).await, 1);
 }
 

@@ -67,8 +67,7 @@ const LOCK_POOL: &str =
 const COUNT_POOL_OTHERS: &str = "\
 SELECT count(*) FROM credentials WHERE user_id = $1 AND kind = $2 AND label <> $3 AND tombstoned_at IS NULL";
 
-const KIND_OF_LIVE: &str =
-    "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND kind <> 'claude_login' \
+const KIND_OF_LIVE: &str = "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND kind <> 'claude_login' \
      AND tombstoned_at IS NULL";
 
 const HOST_KIND_FOR_SHARE: &str = "SELECT kind FROM git_hosts WHERE host = $1 FOR SHARE";

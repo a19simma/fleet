@@ -509,13 +509,24 @@ async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(po
     let limited = (Code::ResourceExhausted, ADD_RATE_LIMITED.to_owned());
     assert_eq!(
         codes,
-        [taken.clone(), taken, limited.clone(), limited.clone(), limited]
+        [
+            taken.clone(),
+            taken,
+            limited.clone(),
+            limited.clone(),
+            limited
+        ]
     );
     assert_eq!(rig.fake.calls().len(), calls);
     let outcomes: Vec<String> = audit(&rig).await.into_iter().map(|row| row.1).collect();
     assert_eq!(
         outcomes,
-        ["added", "already_has_box", "already_has_box", "rate_limited"]
+        [
+            "added",
+            "already_has_box",
+            "already_has_box",
+            "rate_limited"
+        ]
     );
 }
 
