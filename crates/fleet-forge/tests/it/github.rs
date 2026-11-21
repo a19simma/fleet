@@ -322,13 +322,19 @@ async fn verify_checks_the_body_cap_itself() -> TestResult {
 async fn verify_maps_status_and_transport_errors() -> TestResult {
     let statuses = [
         (301, ForgeError::Redirected),
+        (399, ForgeError::Redirected),
         (400, ForgeError::Rejected),
         (401, ForgeError::NotFound),
         (403, ForgeError::NotFound),
         (404, ForgeError::NotFound),
+        (422, ForgeError::Rejected),
         (429, ForgeError::Unavailable),
         (502, ForgeError::Unavailable),
+        (599, ForgeError::Unavailable),
+        (100, ForgeError::Malformed),
         (204, ForgeError::Malformed),
+        (299, ForgeError::Malformed),
+        (600, ForgeError::Malformed),
     ];
     for (status, expected) in statuses {
         let script = Script::default().reply(status, "{}");

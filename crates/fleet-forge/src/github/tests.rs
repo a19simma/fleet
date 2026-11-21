@@ -137,39 +137,6 @@ fn sha_must_be_hex_and_bounded() {
 }
 
 #[test]
-fn status_error_table() {
-    let table = [
-        (301, ForgeError::Redirected),
-        (302, ForgeError::Redirected),
-        (399, ForgeError::Redirected),
-        (400, ForgeError::Rejected),
-        (401, ForgeError::Unauthorized),
-        (403, ForgeError::Unauthorized),
-        (404, ForgeError::NotFound),
-        (422, ForgeError::Rejected),
-        (429, ForgeError::Unavailable),
-        (500, ForgeError::Unavailable),
-        (599, ForgeError::Unavailable),
-        (100, ForgeError::Malformed),
-        (200, ForgeError::Malformed),
-        (204, ForgeError::Malformed),
-        (299, ForgeError::Malformed),
-        (600, ForgeError::Malformed),
-    ];
-    for (status, error) in table {
-        assert_eq!(status_error(status), error, "{status}");
-    }
-}
-
-#[test]
-fn http_errors_map_to_fixed_forge_errors() {
-    assert_eq!(map_http(HttpError::Timeout), ForgeError::Timeout);
-    assert_eq!(map_http(HttpError::Reset), ForgeError::Unavailable);
-    assert_eq!(map_http(HttpError::BodyTooLarge), ForgeError::TooLarge);
-    assert_eq!(map_http(HttpError::HostRefused), ForgeError::Rejected);
-}
-
-#[test]
 fn a_tally_ranks_failure_over_running_over_queued_over_success_over_neutral() {
     let order = [
         Rank::Neutral,

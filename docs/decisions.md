@@ -304,3 +304,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) keep; (B) convert into `fleet-proto/tests/it` with the same reads; (C) delete.
 **Answer:** B. `cap_contract` holds the four checks, and each fails when its constant moves. The unit module is deleted.
 **By:** agent.
+
+**Question:** delete `github::tests::status_error_table` and `http_errors_map_to_fixed_forge_errors` from `fleet-forge`?
+**Why it arose:** the `fleet-forge/tests/it` status table lacked the 399, 422, 599, 100, 299 and 600 edges that the unit table pinned.
+**Options:** (A) keep the unit table; (B) add the edges to the `it` table, then delete.
+**Answer:** B. `verify_maps_status_and_transport_errors` carries the edges. Replacing `map_http` or `status_error` with a constant fails it.
+**By:** agent.
