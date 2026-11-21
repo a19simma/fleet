@@ -40,7 +40,7 @@ To build from source instead, see below.
 
 ## Build from source
 
-Needs Rust 1.88 or newer.
+Needs Rust 1.99 or newer.
 
 ```sh
 cargo build --release --workspace
