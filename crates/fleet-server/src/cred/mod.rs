@@ -29,8 +29,6 @@ pub mod pinned;
 pub mod release;
 pub mod repo_api;
 pub mod repo_fake;
-#[cfg(test)]
-mod repo_forgejo_tests;
 pub mod repo_limit;
 pub mod repo_store;
 pub mod repo_verify;

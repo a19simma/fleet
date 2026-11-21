@@ -556,7 +556,6 @@ mod tests {
     enum Step {
         Pair(Vec<u8>, Vec<u8>),
         Refuse(ReleaseRefusal),
-        Hang,
     }
 
     struct Script {
@@ -586,10 +585,6 @@ mod tests {
             let calls = self.calls.lock().unwrap();
             calls.windows(2).map(|w| w[1] - w[0]).collect()
         }
-
-        fn count(&self) -> usize {
-            self.calls.lock().unwrap().len()
-        }
     }
 
     #[tonic::async_trait]
@@ -600,7 +595,6 @@ mod tests {
             match step {
                 Some(Step::Pair(m, s)) => Ok((m, s)),
                 Some(Step::Refuse(r)) => Err(r),
-                Some(Step::Hang) => std::future::pending().await,
                 None => Err(ReleaseRefusal::Unavailable),
             }
         }
@@ -1340,152 +1334,8 @@ mod tests {
         }
     }
 
-    async fn run_gaps(
-        steps: Vec<Step>,
-        interval: Duration,
-        jitter: i32,
-        total: Duration,
-    ) -> Vec<Duration> {
-        let script = Script::new(steps);
-        let cache = FeedCache::new();
-        let poller = FeedPoller::new(script.clone(), cache, interval, Arc::new(Fixed(jitter)));
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = poller.spawn(stop_rx);
-        sleep(total).await;
-        stop_tx.send(true).unwrap();
-        handle.await.unwrap();
-        script.gaps()
-    }
-
     fn secs(v: &[u64]) -> Vec<Duration> {
         v.iter().map(|s| Duration::from_secs(*s)).collect()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn poller_backs_off_to_the_cap_and_resets_after_an_accepted_fetch() {
-        let steps = vec![
-            Step::Refuse(ReleaseRefusal::Unavailable),
-            Step::Refuse(ReleaseRefusal::Unavailable),
-            Step::Refuse(ReleaseRefusal::Unavailable),
-            pair(manifest(1, "a"), b"s"),
-            pair(manifest(1, "a"), b"s"),
-        ];
-        let gaps = run_gaps(
-            steps,
-            Duration::from_secs(1000),
-            0,
-            Duration::from_mins(200),
-        )
-        .await;
-        assert_eq!(gaps[..4], secs(&[2000, 3600, 3600, 1000]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_rejected_200_does_not_reset_the_backoff() {
-        let steps = vec![
-            pair(manifest(5, "a"), b"s"),
-            Step::Refuse(ReleaseRefusal::Unavailable),
-            pair(manifest(4, "a"), b"s"),
-            pair(manifest(5, "a"), b"s"),
-            pair(manifest(5, "a"), b"s"),
-        ];
-        let gaps = run_gaps(steps, Duration::from_secs(500), 0, Duration::from_mins(100)).await;
-        assert_eq!(gaps[..4], secs(&[500, 1000, 2000, 500]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_resigned_pair_resets_the_backoff() {
-        let steps = vec![
-            pair(manifest(5, "a"), b"s1"),
-            Step::Refuse(ReleaseRefusal::Unavailable),
-            pair(manifest(5, "a"), b"s2"),
-            pair(manifest(5, "a"), b"s2"),
-        ];
-        let gaps = run_gaps(steps, Duration::from_secs(500), 0, Duration::from_mins(100)).await;
-        assert_eq!(gaps[..3], secs(&[500, 1000, 500]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn poller_applies_jitter_both_ways() {
-        let good = || pair(manifest(1, "a"), b"s");
-        let hi = run_gaps(
-            vec![good(), good(), good()],
-            Duration::from_secs(1000),
-            100,
-            Duration::from_mins(50),
-        )
-        .await;
-        assert_eq!(hi[..2], secs(&[1100, 1100]));
-        let lo = run_gaps(
-            vec![good(), good(), good()],
-            Duration::from_secs(1000),
-            -100,
-            Duration::from_mins(50),
-        )
-        .await;
-        assert_eq!(lo[..2], secs(&[900, 900]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_hung_first_fetch_never_blocks_the_caller_and_stop_ends_it() {
-        let script = Script::new(vec![Step::Hang]);
-        let cache = FeedCache::new();
-        let poller = FeedPoller::new(
-            script.clone(),
-            cache.clone(),
-            Duration::from_mins(15),
-            Arc::new(Fixed(0)),
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = poller.spawn(stop_rx);
-        sleep(Duration::from_secs(5000)).await;
-        assert_eq!(script.count(), 1);
-        assert!(!handle.is_finished());
-        assert_eq!(held(&cache), None);
-        stop_tx.send(true).unwrap();
-        timeout(Duration::from_secs(1), handle)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stop_ends_the_task_while_it_sleeps() {
-        let script = Script::new(vec![pair(manifest(1, "a"), b"s")]);
-        let poller = FeedPoller::new(
-            script.clone(),
-            FeedCache::new(),
-            Duration::from_mins(15),
-            Arc::new(Fixed(0)),
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = poller.spawn(stop_rx);
-        sleep(Duration::from_secs(100)).await;
-        stop_tx.send(true).unwrap();
-        timeout(Duration::from_secs(1), handle)
-            .await
-            .unwrap()
-            .unwrap();
-        sleep(Duration::from_secs(5000)).await;
-        assert_eq!(script.count(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_dropped_stop_sender_ends_the_task() {
-        let script = Script::new(vec![Step::Hang]);
-        let poller = FeedPoller::new(
-            script,
-            FeedCache::new(),
-            Duration::from_mins(15),
-            Arc::new(Fixed(0)),
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = poller.spawn(stop_rx);
-        drop(stop_tx);
-        timeout(Duration::from_secs(1), handle)
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     struct Fake {
@@ -1538,22 +1388,6 @@ mod tests {
         (feed, fake)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn release_feed_fetches_manifest_then_signature_of_the_latest_release() {
-        let (feed, fake) = release_feed(Duration::ZERO);
-        let (m, s) = feed.fetch_pair().await.unwrap();
-        assert_eq!(m, manifest(3, "r"));
-        assert_eq!(s, b"sig");
-        assert_eq!(
-            *fake.seen.lock().unwrap(),
-            vec![
-                "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json".to_owned(),
-                "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json.minisig"
-                    .to_owned(),
-            ]
-        );
-    }
-
     #[test]
     fn release_feed_names_the_configured_release_path() {
         let (feed, _) = release_feed(Duration::ZERO);
@@ -1567,36 +1401,5 @@ mod tests {
                 "https://forge.example/Own-er/re.po_1/releases/download/v1.2.3/fleetd.tar.gz"
             )
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn release_feed_times_out_across_both_downloads() {
-        let (feed, _) = release_feed(Duration::from_secs(20));
-        assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::Timeout));
-        let (fast, _) = release_feed(Duration::from_secs(10));
-        assert!(fast.fetch_pair().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn release_feed_accepts_a_manifest_and_signature_at_the_caps() {
-        let manifest = vec![b' '; fleet_proto::MAX_MANIFEST_BYTES];
-        let signature = vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES];
-        let (feed, _) = sized_feed(Duration::ZERO, manifest.clone(), signature.clone());
-        assert_eq!(feed.fetch_pair().await, Ok((manifest, signature)));
-    }
-
-    #[tokio::test]
-    async fn release_feed_refuses_a_manifest_one_byte_over_the_cap() {
-        let manifest = vec![b' '; fleet_proto::MAX_MANIFEST_BYTES + 1];
-        let (feed, fake) = sized_feed(Duration::ZERO, manifest, b"sig".to_vec());
-        assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
-        assert_eq!(fake.seen.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn release_feed_refuses_a_signature_one_byte_over_the_cap() {
-        let signature = vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES + 1];
-        let (feed, _) = sized_feed(Duration::ZERO, manifest(3, "r"), signature);
-        assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
     }
 }

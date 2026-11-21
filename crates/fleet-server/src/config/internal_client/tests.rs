@@ -1,7 +1,6 @@
 //! Refusal tables for the internal client identity settings.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use super::*;
 use crate::config::{Config, ConfigError};
@@ -39,10 +38,6 @@ fn with(var: &'static str, value: &'static str) -> Vec<(&'static str, &'static s
     pairs
 }
 
-fn without(var: &str) -> Vec<(&'static str, &'static str)> {
-    full().into_iter().filter(|(k, _)| *k != var).collect()
-}
-
 fn identity(pairs: &[(&str, &str)]) -> InternalClientConfig {
     let config = load(pairs).unwrap_or_else(|err| panic!("refused a valid config: {err}"));
     config
@@ -60,23 +55,6 @@ fn assert_refused(pairs: &[(&str, &str)], var: &'static str, want: InternalClien
             var,
             reason: want.reason().to_owned(),
         }
-    );
-}
-
-#[test]
-fn internal_listen_without_identity_refuses() {
-    assert_eq!(
-        load(&[(LISTEN_VAR, LISTEN)]).err(),
-        Some(ConfigError::Missing(INTERNAL_CLIENTS_VAR))
-    );
-}
-
-#[test]
-fn empty_client_allowlist_refuses() {
-    assert_refused(
-        &with(INTERNAL_CLIENTS_VAR, ""),
-        INTERNAL_CLIENTS_VAR,
-        InternalClientError::EmptyAllowlist,
     );
 }
 
@@ -310,182 +288,4 @@ fn issuer_must_be_https() {
         assert_refused(&with(INTERNAL_ISSUER_VAR, raw), INTERNAL_ISSUER_VAR, want);
     }
     assert_eq!(identity(&full()).issuer(), ISSUER);
-}
-
-#[test]
-fn identity_without_listener_refuses() {
-    let vars: [(&str, &str); 5] = [
-        (INTERNAL_CLIENTS_VAR, CLIENT),
-        (INTERNAL_ISSUER_VAR, ISSUER),
-        (INTERNAL_JWKS_URL_VAR, DEFAULT_JWKS_URL),
-        (INTERNAL_CA_FILE_VAR, DEFAULT_CA_FILE),
-        (INTERNAL_TOKEN_FILE_VAR, DEFAULT_TOKEN_FILE),
-    ];
-    for (var, value) in vars {
-        let Err(err) = load(&[(var, value)]) else {
-            panic!("{var} accepted without the listener");
-        };
-        assert_eq!(
-            err,
-            ConfigError::Invalid {
-                var,
-                reason: InternalClientError::NoListener.reason().to_owned(),
-            }
-        );
-    }
-    let Err(err) = load(&without(LISTEN_VAR)) else {
-        panic!("identity accepted without the listener");
-    };
-    assert_eq!(
-        err,
-        ConfigError::Invalid {
-            var: INTERNAL_CLIENTS_VAR,
-            reason: InternalClientError::NoListener.reason().to_owned(),
-        }
-    );
-}
-
-const ENROL_LISTEN: &str = "0.0.0.0:7073";
-
-fn enrol_only() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (ENROL_LISTEN_VAR, ENROL_LISTEN),
-        (INTERNAL_ISSUER_VAR, ISSUER),
-    ]
-}
-
-#[test]
-fn enrol_listener_alone_needs_the_issuer_and_no_allowlist() {
-    let config = load(&enrol_only()).unwrap();
-    assert_eq!(config.internal_listen, None);
-    assert_eq!(config.enrol_listen, Some(ENROL_LISTEN.parse().unwrap()));
-    let identity = config.internal_client.unwrap();
-    assert_eq!(identity.clients().len(), 0);
-    assert_eq!(identity.issuer(), ISSUER);
-    assert_eq!(identity.jwks_url().as_str(), DEFAULT_JWKS_URL);
-}
-
-#[test]
-fn enrol_listener_without_the_issuer_refuses() {
-    assert_eq!(
-        load(&[(ENROL_LISTEN_VAR, ENROL_LISTEN)]).unwrap_err(),
-        ConfigError::Missing(INTERNAL_ISSUER_VAR)
-    );
-}
-
-#[test]
-fn an_allowlist_without_the_internal_listener_refuses_even_with_enrol_on() {
-    let mut pairs = enrol_only();
-    pairs.push((INTERNAL_CLIENTS_VAR, CLIENT));
-    assert_eq!(
-        load(&pairs).unwrap_err(),
-        ConfigError::Invalid {
-            var: INTERNAL_CLIENTS_VAR,
-            reason: InternalClientError::NoListener.reason().to_owned(),
-        }
-    );
-}
-
-#[test]
-fn both_listeners_share_one_identity() {
-    let mut pairs = full();
-    pairs.push((ENROL_LISTEN_VAR, ENROL_LISTEN));
-    let config = load(&pairs).unwrap();
-    assert!(config.internal_listen.is_some());
-    assert!(config.enrol_listen.is_some());
-    assert_eq!(config.internal_client.unwrap().clients().len(), 1);
-}
-
-#[test]
-fn the_enrol_listener_is_off_when_unset_or_empty_and_refuses_a_bad_address() {
-    assert_eq!(load(&[]).unwrap().enrol_listen, None);
-    assert_eq!(load(&[(ENROL_LISTEN_VAR, "")]).unwrap().enrol_listen, None);
-    assert!(
-        load(&[
-            (ENROL_LISTEN_VAR, "not-an-address"),
-            (INTERNAL_ISSUER_VAR, ISSUER)
-        ])
-        .is_err()
-    );
-    assert!(matches!(
-        load(&[(INTERNAL_ISSUER_VAR, ISSUER)]).unwrap_err(),
-        ConfigError::Invalid {
-            var: INTERNAL_ISSUER_VAR,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn identity_group_all_set_accepts() {
-    let got = identity(&full());
-    assert_eq!(got.clients().len(), 1);
-    assert!(got.allows(CLIENT));
-    assert_eq!(got.issuer(), ISSUER);
-    assert_eq!(got.audience(), INTERNAL_AUDIENCE);
-    assert_eq!(got.audience(), "fleet-server");
-}
-
-#[test]
-fn identity_group_none_set_accepts() {
-    match load(&[]) {
-        Ok(config) => {
-            assert_eq!(config.internal_listen, None);
-            assert_eq!(config.internal_client, None);
-        }
-        Err(err) => panic!("refused an empty config: {err}"),
-    }
-}
-
-#[test]
-fn identity_group_missing_listener_refuses() {
-    assert_refused(
-        &without(LISTEN_VAR),
-        INTERNAL_CLIENTS_VAR,
-        InternalClientError::NoListener,
-    );
-}
-
-#[test]
-fn identity_group_missing_clients_refuses() {
-    assert_eq!(
-        load(&without(INTERNAL_CLIENTS_VAR)).err(),
-        Some(ConfigError::Missing(INTERNAL_CLIENTS_VAR))
-    );
-}
-
-#[test]
-fn identity_group_missing_issuer_refuses() {
-    assert_eq!(
-        load(&without(INTERNAL_ISSUER_VAR)).err(),
-        Some(ConfigError::Missing(INTERNAL_ISSUER_VAR))
-    );
-}
-
-#[test]
-fn ca_and_token_default_to_in_cluster_paths() {
-    let got = identity(&full());
-    assert_eq!(got.ca_file(), PathBuf::from(DEFAULT_CA_FILE));
-    assert_eq!(got.token_file(), PathBuf::from(DEFAULT_TOKEN_FILE));
-    assert_eq!(got.jwks_url().as_str(), DEFAULT_JWKS_URL);
-    let mut pairs = full();
-    pairs.push((INTERNAL_CA_FILE_VAR, "certs/ca.crt"));
-    pairs.push((INTERNAL_TOKEN_FILE_VAR, "run/token"));
-    let got = identity(&pairs);
-    assert!(got.ca_file().is_absolute());
-    assert!(got.token_file().is_absolute());
-    assert_eq!(
-        got.ca_file(),
-        std::path::absolute("certs/ca.crt").unwrap_or_default()
-    );
-    assert_eq!(
-        got.token_file(),
-        std::path::absolute("run/token").unwrap_or_default()
-    );
-    let mut empty = full();
-    empty.push((INTERNAL_CA_FILE_VAR, ""));
-    empty.push((INTERNAL_TOKEN_FILE_VAR, ""));
-    let got = identity(&empty);
-    assert_eq!(got.ca_file(), PathBuf::from(DEFAULT_CA_FILE));
-    assert_eq!(got.token_file(), PathBuf::from(DEFAULT_TOKEN_FILE));
 }

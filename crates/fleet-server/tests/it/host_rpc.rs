@@ -83,6 +83,7 @@ struct Wire {
     calls: Arc<AtomicUsize>,
     seen: Arc<Mutex<Vec<String>>>,
     pins: Arc<Mutex<Vec<Pin>>>,
+    requests: Arc<Mutex<Vec<(String, String, bool)>>>,
 }
 
 fn wire(status: u16, body: &str) -> Wire {
@@ -91,6 +92,14 @@ fn wire(status: u16, body: &str) -> Wire {
         calls: Arc::new(AtomicUsize::new(0)),
         seen: Arc::new(Mutex::new(Vec::new())),
         pins: Arc::new(Mutex::new(Vec::new())),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+fn failing(error: FetchError) -> Wire {
+    Wire {
+        reply: Err(error),
+        ..wire(200, "")
     }
 }
 
@@ -103,6 +112,11 @@ impl ForgeTransport for Wire {
             .lock()
             .unwrap()
             .push((request.allow_private, request.approved_ips.to_vec()));
+        self.requests.lock().unwrap().push((
+            request.path.to_owned(),
+            request.accept.to_owned(),
+            request.authorization.is_some(),
+        ));
         self.reply.clone().map(|(status, body)| ForgeReply {
             status: StatusCode::from_u16(status).unwrap(),
             body: body.into_bytes(),
@@ -567,6 +581,74 @@ async fn the_per_user_host_cap_is_resource_exhausted(pool: PgPool) {
     assert_eq!(err.message(), fleet_proto::ERR_HOST_LIMIT);
     add(&w, w.bob, "d.example.com").await.unwrap();
     assert_eq!(host_count(&w.pool).await, 4);
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_production_per_user_cap_is_the_wire_constant(pool: PgPool) {
+    let net = wire(200, FORGE);
+    let w = world(pool, dns(&[PUBLIC]), net).await;
+    for n in 0..fleet_proto::MAX_HOSTS_PER_USER {
+        sqlx::query("INSERT INTO git_hosts (host, kind, added_by) VALUES ($1, 'forgejo', $2)")
+            .bind(format!("h{n}.example.com"))
+            .bind(w.alice)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let err = add(&w, w.alice, "over.example.com").await.unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(err.message(), fleet_proto::ERR_HOST_LIMIT);
+    assert_eq!(
+        host_count(&w.pool).await,
+        i64::try_from(fleet_proto::MAX_HOSTS_PER_USER).unwrap() + 1
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT 1 FROM git_hosts WHERE host = 'over.example.com')"
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_probe_is_a_blind_public_only_version_request(pool: PgPool) {
+    let net = wire(200, FORGE);
+    let w = world(pool, dns(&[PUBLIC]), net.clone()).await;
+    add(&w, w.alice, "git.example.com").await.unwrap();
+    assert_eq!(
+        *net.seen.lock().unwrap(),
+        vec!["git.example.com".to_owned()]
+    );
+    assert_eq!(
+        *net.requests.lock().unwrap(),
+        vec![(
+            "/api/v1/version".to_owned(),
+            "application/json".to_owned(),
+            false
+        )]
+    );
+    assert_eq!(*net.pins.lock().unwrap(), vec![(false, Vec::new())]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_failed_transport_maps_to_its_closed_reason(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let table = [
+        (FetchError::Blocked, Reason::RepoNotAllowedHost),
+        (FetchError::Unavailable, Reason::RepoUpstreamUnavailable),
+        (FetchError::TooLarge, Reason::HostNotForge),
+    ];
+    for (error, reason) in table {
+        let w = world_nomigrate(pool.clone(), failing(error)).await;
+        let err = add(&w, w.alice, "web.example.com").await.unwrap_err();
+        assert_eq!(parts(&err), closed(reason), "{error:?}");
+    }
+    let w = world_nomigrate(pool.clone(), wire(503, "")).await;
+    let err = add(&w, w.alice, "web.example.com").await.unwrap_err();
+    assert_eq!(parts(&err), closed(Reason::RepoUpstreamUnavailable));
+    assert_eq!(host_count(&pool).await, 1);
 }
 
 #[sqlx::test(migrations = false)]

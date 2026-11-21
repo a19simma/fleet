@@ -310,3 +310,52 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) keep the unit table; (B) add the edges to the `it` table, then delete.
 **Answer:** B. `verify_maps_status_and_transport_errors` carries the edges. Replacing `map_http` or `status_error` with a constant fails it.
 **By:** agent.
+
+**Question:** delete the six `fleet-server` `main.rs` unit tests marked covered by `catalog_convert`, `model_allowlist`, `update_relay`, `internal_client_identity` and `enrol_verifier`?
+**Why it arose:** those feature tests call library code, while the units call the private wiring in `main.rs`.
+**Options:** (A) delete; (B) keep the units.
+**Answer:** B. With the conversion call, the model allowlist, the release host grant, the identity guards and the enrol verifier removed from `main.rs`, all 52 covering and startup tests stay green, so the cover is not real. The six units and the eight wiring units (enrol refusal, feed poller, source build failure, repo wiring, boxes off, on and reconciler) stay.
+**By:** agent.
+
+**Question:** convert the dry-run selection and `FLEET_REPO_HOSTS` warning units of `main.rs`?
+**Why it arose:** they drive `parse` and `warn_repo_hosts_ignored` directly, though both are reachable through the binary.
+**Options:** (A) keep; (B) run the real binary in `internal_startup`.
+**Answer:** B. Two process tests replace three units. Widening `catalog-convert` to any flag, or dropping the warning call, fails them.
+**By:** agent.
+
+**Question:** delete `boxes::manager` `constants_and_reasons_are_valid` and `error_text_is_fixed_and_distinct`?
+**Why it arose:** the table marked them covered by `managed_box_rpc`.
+**Options:** (A) delete; (B) keep as invariants.
+**Answer:** B. They pin constants and the distinct fixed texts of a type, which no RPC test compares. They stay in a small inline module; the 33 database tests move to `tests/it/managed_box_manager.rs`.
+**By:** agent.
+
+**Question:** delete `auth::tests::the_work_redactor_masks_a_box_token`?
+**Why it arose:** the table marked it covered by `work_redaction_wiring`.
+**Options:** (A) delete; (B) keep.
+**Answer:** B. The wiring test never sends an `fbx_` box token, so removing `with_box_tokens()` would stay green.
+**By:** agent.
+
+**Question:** convert the three https JWKS units and delete the fake API server fidelity unit?
+**Why it arose:** the three share one TLS fixture with the kept oversize-reply test.
+**Options:** (A) move the fixture to `tests/it`; (B) keep all four fixture users and delete only the fidelity test.
+**Answer:** B. Moving the fixture would copy it, since the oversize test stays a unit. The fidelity test checks a test helper and is deleted.
+**By:** agent.
+
+**Question:** add the ImportWork per-user token refusal to `tests/it/auth.rs` and delete five `auth` units?
+**Why it arose:** `BearerAuth::check` is used only by unit tests; the served path is `resolve`.
+**Options:** (A) keep; (B) test through the served router.
+**Answer:** B. `import_work_needs_a_per_user_token_where_export_takes_the_client_token` and the `work` row of `scope_matrix` fail when the `IMPORT_WORK` requirement or the FleetWork client scope changes. Four units are deleted.
+**By:** agent.
+
+**Question:** convert the Forgejo add path, `cred::pinned` socket rows, `update_feed` poller rows and `cred::release` hop rows to feature tests?
+**Why it arose:** the table marked them as units over fakes or local sockets.
+**Options:** (A) keep; (B) feature tests in `tests/it/` with a red proof per check.
+**Answer:** B. `repo_forgejo.rs`, `cred_pinned.rs` (local TLS forge) and `update_relay.rs` fail when each named check is removed. The covered units are deleted; hostile-input tables, address classes and the status refusal map stay.
+**By:** agent.
+
+**Question:** convert `cred::store_app_tests`, the `app_mint` HTTP rows, the service file relay and the CSP unit?
+**Why it arose:** the table marked them as convertible.
+**Options:** (A) keep; (B) convert.
+**Answer:** A. No non-test constructor gives a plaintext app client, so a feature test needs a production seam. The service relay and CSP rows were not attempted.
+**By:** agent.
+

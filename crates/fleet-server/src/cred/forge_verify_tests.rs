@@ -129,49 +129,6 @@ fn verifier(script: &Arc<Script>, directory: Option<GitHost>) -> ForgejoVerifier
 }
 
 #[tokio::test]
-async fn forgejo_verify_reads_the_row_host_with_the_token_and_the_row_flags() {
-    let ip: IpAddr = "192.168.3.1".parse().unwrap();
-    let script = Script::status(200, r#"{"permissions":{"push":true}}"#);
-    let host = GitHost {
-        kind: ForgeKind::Forgejo,
-        allow_private: true,
-        approved_ips: vec![ip],
-    };
-    let verdict = verifier(&script, Some(host))
-        .verify(&config(), Some(&pat()), &repo("git.example.org/Octo/Hello"))
-        .await
-        .unwrap();
-    assert_eq!(verdict.canonical_path, "octo/hello");
-    assert!(verdict.read);
-    assert_eq!(verdict.push, Some(true));
-    assert_eq!(
-        script.calls(),
-        vec![Seen {
-            host: HOST.to_owned(),
-            path: "/api/v1/repos/octo/hello".to_owned(),
-            allow_private: true,
-            approved_ips: vec![ip],
-            authorization: format!("token {TOKEN}"),
-            sensitive: true,
-        }]
-    );
-}
-
-#[tokio::test]
-async fn the_flags_come_from_the_row_not_the_operator_entry() {
-    let script = Script::status(200, "{}");
-    let mut entry = config();
-    entry.allow_private = true;
-    verifier(&script, Some(row(ForgeKind::Forgejo)))
-        .verify(&entry, Some(&pat()), &repo("git.example.org/o/r"))
-        .await
-        .unwrap();
-    let calls = script.calls();
-    assert!(!calls[0].allow_private);
-    assert_eq!(calls[0].approved_ips, Vec::<IpAddr>::new());
-}
-
-#[tokio::test]
 async fn a_github_row_never_reaches_the_forgejo_adapter() {
     let script = Script::status(200, "{}");
     let err = verifier(&script, Some(row(ForgeKind::Github)))

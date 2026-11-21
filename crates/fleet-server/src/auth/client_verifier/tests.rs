@@ -779,35 +779,6 @@ mod https {
         assert_eq!(no_token.fetch().await, Err(KeySourceError::Credential));
     }
 
-    #[test]
-    fn api_server_fake_negotiates_like_the_api_server() {
-        for accept in [
-            "application/jwk-set+json",
-            "*/*",
-            "",
-            "application/jwk-set+json; q=0.9",
-            "text/plain, application/jwk-set+json",
-        ] {
-            let request = format!("GET / HTTP/1.1\r\nAccept: {accept}\r\n\r\n");
-            assert_eq!(api_server_status(&request), "200 OK", "{accept}");
-        }
-        assert_eq!(api_server_status("GET / HTTP/1.1\r\n\r\n"), "200 OK");
-        for accept in [
-            "application/json",
-            "application/*",
-            "text/plain",
-            "application/jwk+json",
-            "Application/JWK-Set+JSON",
-        ] {
-            let request = format!("GET / HTTP/1.1\r\nAccept: {accept}\r\n\r\n");
-            assert_eq!(
-                api_server_status(&request),
-                "406 Not Acceptable",
-                "{accept}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn https_jwks_accept_satisfies_the_api_server() {
         let dir = Scratch::new();

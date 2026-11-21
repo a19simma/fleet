@@ -14,14 +14,15 @@ mod tests {
     use fleet_proto::v1::fleet_jobs_client::FleetJobsClient;
     use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
     use fleet_proto::v1::fleet_query_client::FleetQueryClient;
+    use fleet_proto::v1::fleet_work_client::FleetWorkClient;
     use fleet_proto::v1::fleet_worker_client::FleetWorkerClient;
     use fleet_proto::v1::{
-        ClaimJobRequest, Envelope, GetJobCredentialsRequest, GetJobTimingRequest, GetStatsRequest,
-        HeartbeatRequest, ListCredentialsRequest, ListFleetRequest, ListJobsRequest,
-        ListProfilesRequest, PushEventsRequest, QueuedEvent, ReadJobEventsRequest,
-        ReportTimingRequest,
+        AddWorkItemRequest, ClaimJobRequest, Envelope, ExportWorkRequest, GetJobCredentialsRequest,
+        GetJobTimingRequest, GetStatsRequest, HeartbeatRequest, ImportWorkRequest,
+        ListCredentialsRequest, ListFleetRequest, ListJobsRequest, ListProfilesRequest,
+        PushEventsRequest, QueuedEvent, ReadJobEventsRequest, ReportTimingRequest,
     };
-    use fleet_server::auth::{ADMIN_REQUIRED, BearerAuth};
+    use fleet_server::auth::{ADMIN_REQUIRED, BearerAuth, IMPORT_USER_TOKEN_REQUIRED};
     use fleet_server::config::Token;
     use fleet_server::service::router;
     use fleet_server::store::Store;
@@ -252,6 +253,10 @@ mod tests {
                     .await
                     .map(|_| ())
             }
+            "work" => FleetWorkClient::with_interceptor(chan, move |r| header.apply(r))
+                .add_work_item(AddWorkItemRequest::default())
+                .await
+                .map(|_| ()),
             _ => FleetJobsClient::with_interceptor(chan, move |r| header.apply(r))
                 .list_jobs(ListJobsRequest::default())
                 .await
@@ -278,6 +283,7 @@ mod tests {
             ("report_timing", true, false),
             ("get_job_timing", false, true),
             ("share_profile", false, true),
+            ("work", false, true),
             ("capability_admin", false, false),
         ] {
             for (name, token, ok) in [("box", TOKEN, box_ok), ("client", CLIENT, client_ok)] {
@@ -295,6 +301,13 @@ mod tests {
                     assert_eq!(
                         status.message(),
                         fleet_server::profiles::ERR_PROFILE_UNOWNED,
+                        "{name} on {service}"
+                    );
+                } else if ok && service == "work" {
+                    assert_eq!(code, Code::PermissionDenied, "{name} on {service}");
+                    assert_eq!(
+                        status.message(),
+                        fleet_proto::ERR_NEEDS_USER_TOKEN,
                         "{name} on {service}"
                     );
                 } else if ok && service == "get_job_timing" {
@@ -321,6 +334,35 @@ mod tests {
                 assert_eq!(code, Code::Unauthenticated, "{token:?} on {service}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn import_work_needs_a_per_user_token_where_export_takes_the_client_token() {
+        let addr = spawn_with(Some(CLIENT));
+        let work = |token: &str| {
+            FleetWorkClient::with_interceptor(
+                channel(addr),
+                Header(Some(format!("Bearer {token}").into_bytes())),
+            )
+        };
+        let refused = work(CLIENT)
+            .import_work(ImportWorkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied);
+        assert_eq!(refused.message(), IMPORT_USER_TOKEN_REQUIRED);
+        let boxed = work(TOKEN)
+            .import_work(ImportWorkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(boxed.code(), Code::PermissionDenied);
+        assert_ne!(boxed.message(), IMPORT_USER_TOKEN_REQUIRED);
+        let control = work(CLIENT)
+            .export_work(ExportWorkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(control.code(), Code::PermissionDenied);
+        assert_eq!(control.message(), fleet_proto::ERR_NEEDS_USER_TOKEN);
     }
 
     #[tokio::test]

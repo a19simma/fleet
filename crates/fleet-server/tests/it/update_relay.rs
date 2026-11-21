@@ -5,7 +5,11 @@
 //! tests need a Postgres superuser URL in `DATABASE_URL`, which `#[sqlx::test]` reads to create
 //! one database per test. They live in their own binary because each one binds a socket.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test code asserts by panicking"
+)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +22,9 @@ use fleet_proto::v1::{HeartbeatReply, HeartbeatRequest};
 use fleet_server::config::UpdateRepo;
 use fleet_server::cred::https::{FetchError, ForgeGet, ForgeReply, ForgeTransport};
 use fleet_server::cred::pinned::vet_all;
-use fleet_server::cred::release::{ReleaseFetcher, ReleaseRefusal};
+use fleet_server::cred::release::{
+    GrantLookupFailed, ReleaseFetcher, ReleaseGrants, ReleaseRefusal,
+};
 use fleet_server::hosts::{ApproveOutcome, HostStore, RevokeOutcome};
 use fleet_server::service::{FleetService, UpdateRelay};
 use fleet_server::store::Store;
@@ -339,4 +345,636 @@ async fn a_failed_grant_read_refuses_and_keeps_the_last_good_pair(pool: PgPool) 
     );
     assert_eq!(*w.forge.reached.lock().unwrap(), 2);
     assert_eq!(w.cache.current().unwrap(), held);
+}
+
+enum Step {
+    Pair(Vec<u8>, Vec<u8>),
+    Refuse(ReleaseRefusal),
+    Hang,
+}
+
+struct Script {
+    steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
+    starts: std::sync::Mutex<Vec<Instant>>,
+}
+
+impl Script {
+    fn new(steps: Vec<Step>) -> Arc<Self> {
+        Arc::new(Self {
+            steps: std::sync::Mutex::new(steps.into()),
+            starts: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.starts.lock().unwrap().len()
+    }
+
+    fn gaps(&self) -> Vec<Duration> {
+        self.starts
+            .lock()
+            .unwrap()
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect()
+    }
+}
+
+#[tonic::async_trait]
+impl FeedSource for Script {
+    async fn fetch_pair(&self) -> Result<(Vec<u8>, Vec<u8>), ReleaseRefusal> {
+        self.starts.lock().unwrap().push(Instant::now());
+        let step = self.steps.lock().unwrap().pop_front();
+        match step {
+            Some(Step::Pair(m, s)) => Ok((m, s)),
+            Some(Step::Refuse(refusal)) => Err(refusal),
+            Some(Step::Hang) => std::future::pending().await,
+            None => Err(ReleaseRefusal::Unavailable),
+        }
+    }
+}
+
+struct Steady(i32);
+
+impl fleet_server::update_feed::Jitter for Steady {
+    fn permille(&self) -> i32 {
+        self.0
+    }
+}
+
+fn pair(seq: u64, signature: &[u8]) -> Step {
+    Step::Pair(
+        manifest(
+            seq,
+            "https://forge.example/o/r/releases/download/v1/f.tar.gz",
+        ),
+        signature.to_vec(),
+    )
+}
+
+fn down() -> Step {
+    Step::Refuse(ReleaseRefusal::Unavailable)
+}
+
+fn secs(values: &[u64]) -> Vec<Duration> {
+    values.iter().map(|s| Duration::from_secs(*s)).collect()
+}
+
+async fn run_gaps(steps: Vec<Step>, interval: u64, jitter: i32, total: Duration) -> Vec<Duration> {
+    let script = Script::new(steps);
+    let poller = FeedPoller::new(
+        script.clone(),
+        FeedCache::new(),
+        Duration::from_secs(interval),
+        Arc::new(Steady(jitter)),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = poller.spawn(stop_rx);
+    sleep(total).await;
+    stop_tx.send(true).unwrap();
+    handle.await.unwrap();
+    script.gaps()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_poller_waits_by_backoff_and_jitter_and_only_an_accepted_pair_resets_it() {
+    type Row = (&'static str, Vec<Step>, u64, i32, u64, Vec<u64>);
+    let table: [Row; 5] = [
+        (
+            "doubles to the cap and resets after an accepted fetch",
+            vec![down(), down(), down(), pair(1, b"s"), pair(1, b"s")],
+            1000,
+            0,
+            200 * 60,
+            vec![2000, 3600, 3600, 1000],
+        ),
+        (
+            "a rejected 200 does not reset",
+            vec![
+                pair(5, b"s"),
+                down(),
+                pair(4, b"s"),
+                pair(5, b"s"),
+                pair(5, b"s"),
+            ],
+            500,
+            0,
+            100 * 60,
+            vec![500, 1000, 2000, 500],
+        ),
+        (
+            "a resigned pair resets",
+            vec![pair(5, b"s1"), down(), pair(5, b"s2"), pair(5, b"s2")],
+            500,
+            0,
+            100 * 60,
+            vec![500, 1000, 500],
+        ),
+        (
+            "jitter up",
+            vec![pair(1, b"s"), pair(1, b"s"), pair(1, b"s")],
+            1000,
+            100,
+            50 * 60,
+            vec![1100, 1100],
+        ),
+        (
+            "jitter down",
+            vec![pair(1, b"s"), pair(1, b"s"), pair(1, b"s")],
+            1000,
+            -100,
+            50 * 60,
+            vec![900, 900],
+        ),
+    ];
+    for (name, steps, interval, jitter, total, expected) in table {
+        let gaps = run_gaps(steps, interval, jitter, Duration::from_secs(total)).await;
+        assert_eq!(gaps[..expected.len()], secs(&expected), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_or_a_dropped_sender_ends_the_poller_even_mid_fetch() {
+    let script = Script::new(vec![Step::Hang]);
+    let cache = FeedCache::new();
+    let poller = FeedPoller::new(
+        script.clone(),
+        cache.clone(),
+        Duration::from_mins(15),
+        Arc::new(Steady(0)),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = poller.spawn(stop_rx);
+    sleep(Duration::from_secs(5000)).await;
+    assert_eq!(script.count(), 1);
+    assert!(!handle.is_finished());
+    assert!(cache.current().is_none());
+    stop_tx.send(true).unwrap();
+    timeout(Duration::from_secs(1), handle)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let script = Script::new(vec![pair(1, b"s")]);
+    let poller = FeedPoller::new(
+        script.clone(),
+        FeedCache::new(),
+        Duration::from_mins(15),
+        Arc::new(Steady(0)),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = poller.spawn(stop_rx);
+    sleep(Duration::from_secs(100)).await;
+    stop_tx.send(true).unwrap();
+    timeout(Duration::from_secs(1), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    sleep(Duration::from_secs(5000)).await;
+    assert_eq!(script.count(), 1);
+
+    let poller = FeedPoller::new(
+        Script::new(vec![Step::Hang]),
+        FeedCache::new(),
+        Duration::from_mins(15),
+        Arc::new(Steady(0)),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = poller.spawn(stop_rx);
+    drop(stop_tx);
+    timeout(Duration::from_secs(1), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+struct Counting {
+    delay: Duration,
+    seen: std::sync::Mutex<Vec<String>>,
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+#[tonic::async_trait]
+impl ForgeTransport for Counting {
+    async fn get(&self, request: &ForgeGet<'_>) -> Result<ForgeReply, FetchError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{}{}", request.host, request.path));
+        sleep(self.delay).await;
+        let body = if request.path.ends_with(".minisig") {
+            self.signature.clone()
+        } else {
+            self.manifest.clone()
+        };
+        Ok(ForgeReply {
+            status: hyper::StatusCode::OK,
+            body,
+            location: None,
+        })
+    }
+}
+
+fn sized_feed(
+    delay: Duration,
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+) -> (ReleaseFeed, Arc<Counting>) {
+    let fake = Arc::new(Counting {
+        delay,
+        seen: std::sync::Mutex::new(Vec::new()),
+        manifest,
+        signature,
+    });
+    let feed = ReleaseFeed::new(
+        ReleaseFetcher::new(fake.clone(), UpdateHost::parse(RELEASE_HOST).unwrap()),
+        UpdateRepo::parse("Own-er/re.po_1").unwrap(),
+    );
+    (feed, fake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_release_feed_fetches_manifest_then_signature_inside_one_cycle_budget() {
+    let (feed, fake) = sized_feed(Duration::ZERO, manifest(3, "u"), b"sig".to_vec());
+    assert_eq!(
+        feed.fetch_pair().await,
+        Ok((manifest(3, "u"), b"sig".to_vec()))
+    );
+    assert_eq!(
+        *fake.seen.lock().unwrap(),
+        vec![
+            "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json".to_owned(),
+            "forge.example/Own-er/re.po_1/releases/download/latest/manifest.json.minisig"
+                .to_owned(),
+        ]
+    );
+    let expected = ReleasePath::new(
+        &UpdateHost::parse(RELEASE_HOST).unwrap(),
+        &UpdateRepo::parse("Own-er/re.po_1").unwrap(),
+    );
+    assert_eq!(feed.release_path(), Some(&expected));
+    assert!(
+        expected
+            .admits("https://forge.example/Own-er/re.po_1/releases/download/v1.2.3/fleetd.tar.gz")
+    );
+
+    let (slow, _) = sized_feed(Duration::from_secs(20), manifest(3, "u"), b"sig".to_vec());
+    assert_eq!(slow.fetch_pair().await, Err(ReleaseRefusal::Timeout));
+    let (fast, _) = sized_feed(Duration::from_secs(10), manifest(3, "u"), b"sig".to_vec());
+    assert!(fast.fetch_pair().await.is_ok());
+}
+
+#[tokio::test]
+async fn the_release_feed_accepts_the_caps_and_refuses_one_byte_over() {
+    let at_manifest = vec![b' '; fleet_proto::MAX_MANIFEST_BYTES];
+    let at_signature = vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES];
+    let (feed, _) = sized_feed(Duration::ZERO, at_manifest.clone(), at_signature.clone());
+    assert_eq!(feed.fetch_pair().await, Ok((at_manifest, at_signature)));
+
+    let (feed, fake) = sized_feed(
+        Duration::ZERO,
+        vec![b' '; fleet_proto::MAX_MANIFEST_BYTES + 1],
+        b"sig".to_vec(),
+    );
+    assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+
+    let (feed, _) = sized_feed(
+        Duration::ZERO,
+        manifest(3, "u"),
+        vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES + 1],
+    );
+    assert_eq!(feed.fetch_pair().await, Err(ReleaseRefusal::TooLarge));
+}
+
+const OBJ: &str = "https://forge.example";
+const FIRST: &str = "/o/r/releases/download/latest/manifest.json";
+const OCTET: &str = "application/octet-stream";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hop {
+    host: String,
+    path: String,
+    authorization: bool,
+    accept: String,
+    allow_private: bool,
+}
+
+struct Hops {
+    replies: std::sync::Mutex<std::collections::VecDeque<Result<ForgeReply, FetchError>>>,
+    seen: std::sync::Mutex<Vec<Hop>>,
+    delay: Duration,
+}
+
+impl Hops {
+    fn script(replies: Vec<Result<ForgeReply, FetchError>>, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into()),
+            seen: std::sync::Mutex::new(Vec::new()),
+            delay,
+        })
+    }
+
+    fn of(replies: Vec<ForgeReply>) -> Arc<Self> {
+        Self::script(replies.into_iter().map(Ok).collect(), Duration::ZERO)
+    }
+
+    fn seen(&self) -> Vec<Hop> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[tonic::async_trait]
+impl ForgeTransport for Hops {
+    async fn get(&self, request: &ForgeGet<'_>) -> Result<ForgeReply, FetchError> {
+        self.seen.lock().unwrap().push(Hop {
+            host: request.host.to_owned(),
+            path: request.path.to_owned(),
+            authorization: request.authorization.is_some(),
+            accept: request.accept.to_owned(),
+            allow_private: request.allow_private,
+        });
+        sleep(self.delay).await;
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(FetchError::Unavailable))
+    }
+}
+
+fn redirect(status: u16, location: &str) -> ForgeReply {
+    ForgeReply {
+        status: hyper::StatusCode::from_u16(status).unwrap(),
+        body: Vec::new(),
+        location: Some(location.to_owned()),
+    }
+}
+
+fn reply(status: u16, body: &[u8]) -> ForgeReply {
+    ForgeReply {
+        status: hyper::StatusCode::from_u16(status).unwrap(),
+        body: body.to_vec(),
+        location: None,
+    }
+}
+
+fn fetcher_over(hops: &Arc<Hops>) -> ReleaseFetcher {
+    ReleaseFetcher::new(hops.clone(), UpdateHost::parse(RELEASE_HOST).unwrap())
+}
+
+fn limited(hops: &Arc<Hops>, max_hops: usize, cycle: Duration) -> ReleaseFetcher {
+    ReleaseFetcher::with_limits(
+        hops.clone(),
+        UpdateHost::parse(RELEASE_HOST).unwrap(),
+        max_hops,
+        cycle,
+    )
+}
+
+#[tokio::test]
+async fn the_release_fetcher_follows_every_redirect_status_on_its_own_host_only() {
+    for status in [301, 302, 303, 307, 308] {
+        let hops = Hops::of(vec![
+            redirect(status, &format!("{OBJ}/a?sig=SECRET")),
+            redirect(status, "https://FORGE.Example/b"),
+            reply(200, b"body"),
+        ]);
+        assert_eq!(
+            fetcher_over(&hops).fetch(FIRST, 1024).await,
+            Ok(b"body".to_vec()),
+            "status {status}"
+        );
+        let seen = hops.seen();
+        let paths: Vec<&str> = seen.iter().map(|hop| hop.path.as_str()).collect();
+        assert_eq!(paths, [FIRST, "/a?sig=SECRET", "/b"]);
+        for hop in seen {
+            assert_eq!(hop.host, RELEASE_HOST);
+            assert!(!hop.authorization && !hop.allow_private);
+            assert_eq!(hop.accept, OCTET);
+        }
+    }
+    let hops = Hops::of(vec![
+        redirect(302, "https://evil.example/x"),
+        reply(200, b"never"),
+    ]);
+    assert_eq!(
+        fetcher_over(&hops).fetch(FIRST, 1024).await,
+        Err(ReleaseRefusal::HostNotAllowed)
+    );
+    assert_eq!(hops.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn the_release_fetcher_allows_three_hops_refuses_the_fourth_and_honours_a_shrunk_cap() {
+    let chain = |count: usize| {
+        let mut replies: Vec<ForgeReply> = (1..=count)
+            .map(|n| redirect(302, &format!("{OBJ}/{n}")))
+            .collect();
+        replies.push(reply(200, b"x"));
+        Hops::of(replies)
+    };
+    assert_eq!(
+        fetcher_over(&chain(3)).fetch(FIRST, 8).await,
+        Ok(b"x".to_vec())
+    );
+    let four = chain(4);
+    assert_eq!(
+        fetcher_over(&four).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::TooManyHops)
+    );
+    assert_eq!(four.seen().len(), 4);
+
+    let one = chain(1);
+    assert_eq!(
+        limited(&one, 1, Duration::from_secs(60))
+            .fetch(FIRST, 8)
+            .await,
+        Ok(b"x".to_vec())
+    );
+    let two = chain(2);
+    assert_eq!(
+        limited(&two, 1, Duration::from_secs(60))
+            .fetch(FIRST, 8)
+            .await,
+        Err(ReleaseRefusal::TooManyHops)
+    );
+    assert_eq!(two.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn the_release_fetcher_refuses_loops_and_bad_final_statuses() {
+    let own = Hops::of(vec![
+        redirect(302, &format!("{OBJ}/a")),
+        redirect(302, &format!("{OBJ}/a")),
+        reply(200, b"never"),
+    ]);
+    assert_eq!(
+        fetcher_over(&own).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::Loop)
+    );
+    assert_eq!(own.seen().len(), 2);
+    let cycle = Hops::of(vec![
+        redirect(302, &format!("{OBJ}/a")),
+        redirect(302, &format!("{OBJ}/b")),
+        redirect(302, &format!("{OBJ}/a")),
+        reply(200, b"never"),
+    ]);
+    assert_eq!(
+        fetcher_over(&cycle).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::Loop)
+    );
+    assert_eq!(cycle.seen().len(), 3);
+
+    for status in [201, 204, 206, 404, 500] {
+        let hops = Hops::of(vec![reply(status, b"x")]);
+        assert_eq!(
+            fetcher_over(&hops).fetch(FIRST, 8).await,
+            Err(ReleaseRefusal::BadStatus),
+            "{status}"
+        );
+    }
+    let bare = Hops::of(vec![reply(302, b"")]);
+    assert_eq!(
+        fetcher_over(&bare).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::MissingLocation)
+    );
+    let not_modified = Hops::of(vec![redirect(304, &format!("{OBJ}/a"))]);
+    assert_eq!(
+        fetcher_over(&not_modified).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::BadStatus)
+    );
+    assert_eq!(not_modified.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn the_release_fetcher_caps_the_body_and_maps_transport_errors() {
+    let at = Hops::of(vec![reply(200, b"abcd")]);
+    assert_eq!(
+        fetcher_over(&at).fetch(FIRST, 4).await,
+        Ok(b"abcd".to_vec())
+    );
+    let over = Hops::of(vec![reply(200, b"abcde")]);
+    assert_eq!(
+        fetcher_over(&over).fetch(FIRST, 4).await,
+        Err(ReleaseRefusal::TooLarge)
+    );
+    for (error, reason) in [
+        (FetchError::Blocked, ReleaseRefusal::Blocked),
+        (FetchError::Unavailable, ReleaseRefusal::Unavailable),
+        (FetchError::TooLarge, ReleaseRefusal::TooLarge),
+    ] {
+        let hops = Hops::script(vec![Err(error)], Duration::ZERO);
+        assert_eq!(fetcher_over(&hops).fetch(FIRST, 8).await, Err(reason));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_release_cycle_budget_covers_every_hop_of_one_fetch() {
+    let hung = Hops::script(vec![Ok(reply(200, b"x"))], Duration::from_secs(60));
+    assert_eq!(
+        fetcher_over(&hung).fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::Timeout)
+    );
+    let slow_ok = Hops::script(vec![Ok(reply(200, b"x"))], Duration::from_secs(4));
+    assert_eq!(
+        limited(&slow_ok, 3, Duration::from_secs(5))
+            .fetch(FIRST, 8)
+            .await,
+        Ok(b"x".to_vec())
+    );
+    let two_hops = Hops::script(
+        vec![Ok(redirect(302, &format!("{OBJ}/a"))), Ok(reply(200, b"x"))],
+        Duration::from_secs(4),
+    );
+    assert_eq!(
+        limited(&two_hops, 3, Duration::from_secs(5))
+            .fetch(FIRST, 8)
+            .await,
+        Err(ReleaseRefusal::Timeout)
+    );
+}
+
+struct Granted {
+    value: std::sync::Mutex<Result<Vec<std::net::IpAddr>, GrantLookupFailed>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Granted {
+    fn new(value: Result<Vec<std::net::IpAddr>, GrantLookupFailed>) -> Arc<Self> {
+        Arc::new(Self {
+            value: std::sync::Mutex::new(value),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tonic::async_trait]
+impl ReleaseGrants for Granted {
+    async fn approved(
+        &self,
+        host: &UpdateHost,
+    ) -> Result<Vec<std::net::IpAddr>, GrantLookupFailed> {
+        assert_eq!(host.as_str(), RELEASE_HOST);
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.value.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn a_release_grant_reaches_every_hop_on_the_release_host_and_no_other_host() {
+    let hops = Hops::of(vec![
+        redirect(302, &format!("{OBJ}/a?sig=SECRET")),
+        reply(200, b"body"),
+    ]);
+    let granted = Granted::new(Ok(vec![private_ip()]));
+    let fetcher = fetcher_over(&hops).with_grants(granted.clone());
+    assert_eq!(fetcher.fetch(FIRST, 1024).await, Ok(b"body".to_vec()));
+    let seen = hops.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter()
+            .all(|hop| hop.allow_private && hop.host == RELEASE_HOST)
+    );
+
+    let hops = Hops::of(vec![
+        redirect(302, "https://evil.example/x"),
+        reply(200, b"never"),
+    ]);
+    let fetcher = fetcher_over(&hops).with_grants(Granted::new(Ok(vec![private_ip()])));
+    assert_eq!(
+        fetcher.fetch(FIRST, 1024).await,
+        Err(ReleaseRefusal::HostNotAllowed)
+    );
+    let seen = hops.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].allow_private);
+}
+
+#[tokio::test]
+async fn the_release_grant_is_read_on_every_fetch_and_a_failed_read_sends_nothing() {
+    let hops = Hops::of(vec![reply(200, b"one"), reply(200, b"two")]);
+    let granted = Granted::new(Ok(vec![private_ip()]));
+    let fetcher = fetcher_over(&hops).with_grants(granted.clone());
+    assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"one".to_vec()));
+    *granted.value.lock().unwrap() = Ok(Vec::new());
+    assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"two".to_vec()));
+    let seen = hops.seen();
+    assert!(seen[0].allow_private && !seen[1].allow_private);
+    assert_eq!(granted.reads(), 2);
+
+    let hops = Hops::of(vec![reply(200, b"never")]);
+    let granted = Granted::new(Err(GrantLookupFailed));
+    let fetcher = fetcher_over(&hops).with_grants(granted.clone());
+    assert_eq!(
+        fetcher.fetch(FIRST, 8).await,
+        Err(ReleaseRefusal::GrantUnavailable)
+    );
+    assert_eq!(hops.seen(), Vec::<Hop>::new());
+    assert_eq!(granted.reads(), 1);
 }

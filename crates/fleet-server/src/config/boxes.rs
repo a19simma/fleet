@@ -161,64 +161,6 @@ mod tests {
     }
 
     #[test]
-    fn unset_or_empty_image_leaves_boxes_off() {
-        assert_eq!(run(&[]).unwrap(), None);
-        assert_eq!(run(&[(BOXES_IMAGE_VAR, "")]).unwrap(), None);
-    }
-
-    #[test]
-    fn a_digest_pinned_image_turns_boxes_on_with_the_adr_defaults() {
-        let config = run(&[(BOXES_IMAGE_VAR, &image())]).unwrap().unwrap();
-        assert_eq!(config.image().as_str(), image());
-        assert_eq!(config.namespace(), "fleet-boxes");
-        assert_eq!(config.home_storage_class(), "fleet-box-home");
-        assert_eq!(config.scratch_storage_class(), "fleet-box-scratch");
-    }
-
-    #[test]
-    fn overrides_reach_the_config() {
-        let config = run(&[
-            (BOXES_IMAGE_VAR, &image()),
-            (BOXES_NAMESPACE_VAR, "other-boxes"),
-            (BOXES_STORAGE_CLASS_VAR, "home-class"),
-            (BOXES_SCRATCH_STORAGE_CLASS_VAR, "scratch-class"),
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.namespace(), "other-boxes");
-        assert_eq!(config.home_storage_class(), "home-class");
-        assert_eq!(config.scratch_storage_class(), "scratch-class");
-    }
-
-    #[test]
-    fn an_empty_override_means_the_default() {
-        let config = run(&[
-            (BOXES_IMAGE_VAR, &image()),
-            (BOXES_NAMESPACE_VAR, ""),
-            (BOXES_STORAGE_CLASS_VAR, ""),
-            (BOXES_SCRATCH_STORAGE_CLASS_VAR, ""),
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.namespace(), "fleet-boxes");
-        assert_eq!(config.home_storage_class(), "fleet-box-home");
-        assert_eq!(config.scratch_storage_class(), "fleet-box-scratch");
-    }
-
-    #[test]
-    fn an_override_without_the_image_is_refused_naming_its_variable() {
-        for var in [
-            BOXES_NAMESPACE_VAR,
-            BOXES_STORAGE_CLASS_VAR,
-            BOXES_SCRATCH_STORAGE_CLASS_VAR,
-        ] {
-            let (named, reason) = var_and_reason(run(&[(var, "x")]));
-            assert_eq!(named, var);
-            assert_eq!(reason, NEEDS_IMAGE);
-        }
-    }
-
-    #[test]
     fn hostile_images_are_refused_without_echoing_them() {
         let over_long = format!("{}@sha256:{HEX}", "a/".repeat(200));
         let cases: Vec<String> = vec![

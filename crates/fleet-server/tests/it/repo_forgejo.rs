@@ -1,23 +1,25 @@
-//! A Forgejo repository through the registry: the stored `forgejo_pat` is opened for the exact
-//! `(user, host)`, an expired one is ignored, and the check reaches the forge with it. The tests
-//! need a Postgres superuser URL in `DATABASE_URL`.
+//! A Forgejo repository added through `RepoService`: the stored `forgejo_pat` is opened for the
+//! exact `(user, host)`, an expired one is ignored, the host row decides the forge and the
+//! address flags, and the request reaches the forge with the token. The tests need a Postgres
+//! superuser URL in `DATABASE_URL`.
 
-use std::sync::Arc;
+#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
-use fleet_proto::v1::AddRepoRequest;
+use fleet_proto::v1::{AddRepoRequest, RepoInfo};
+use fleet_server::config::{Forge, RepoHosts};
+use fleet_server::cred::forge_verify::{ForgejoVerifier, PgHostDirectory};
+use fleet_server::cred::https::{FetchError, ForgeGet, ForgeReply, ForgeTransport};
+use fleet_server::cred::repo_store::RepoStore;
+use fleet_server::cred::repo_verify::RepoVerifiers;
+use fleet_server::cred::store::CredentialStore;
+use fleet_server::cred::{FileSealer, RepoService};
+use fleet_server::store::Store;
 use sqlx::PgPool;
-
-use super::forge_verify::{ForgejoVerifier, PgHostDirectory};
-use super::https::{FetchError, ForgeGet, ForgeReply, ForgeTransport};
-use super::repo_api::RepoService;
-use super::repo_store::RepoStore;
-use super::repo_verify::RepoVerifiers;
-use super::seal::FileSealer;
-use super::store::CredentialStore;
-use crate::config::{Forge, RepoHosts};
-use crate::store::Store;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
 const HOST: &str = "git.example.org";
@@ -25,25 +27,35 @@ const OTHER: &str = "git.other.org";
 
 static FILES: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    host: String,
+    path: String,
+    allow_private: bool,
+    approved_ips: Vec<IpAddr>,
+    authorization: String,
+    sensitive: bool,
+}
+
 struct Echo {
-    seen: std::sync::Mutex<Vec<(String, String)>>,
-    flags: std::sync::Mutex<Vec<(bool, Vec<std::net::IpAddr>)>>,
+    seen: Mutex<Vec<Seen>>,
 }
 
 #[tonic::async_trait]
 impl ForgeTransport for Echo {
     async fn get(&self, request: &ForgeGet<'_>) -> Result<ForgeReply, FetchError> {
-        let auth = request.authorization.map_or_else(String::new, |value| {
-            String::from_utf8_lossy(value.as_bytes()).into_owned()
+        self.seen.lock().unwrap().push(Seen {
+            host: request.host.to_owned(),
+            path: request.path.to_owned(),
+            allow_private: request.allow_private,
+            approved_ips: request.approved_ips.to_vec(),
+            authorization: request.authorization.map_or_else(String::new, |value| {
+                String::from_utf8_lossy(value.as_bytes()).into_owned()
+            }),
+            sensitive: request
+                .authorization
+                .is_some_and(hyper::header::HeaderValue::is_sensitive),
         });
-        self.flags
-            .lock()
-            .unwrap()
-            .push((request.allow_private, request.approved_ips.to_vec()));
-        self.seen
-            .lock()
-            .unwrap()
-            .push((request.host.to_owned(), auth));
         Ok(ForgeReply {
             status: hyper::StatusCode::OK,
             body: br#"{"permissions":{"push":true}}"#.to_vec(),
@@ -60,7 +72,7 @@ struct World {
     user: i64,
 }
 
-async fn world(pool: PgPool) -> World {
+async fn world(pool: PgPool, operator_hosts: &str) -> World {
     Store::new(pool.clone()).migrate().await.unwrap();
     let path = std::env::temp_dir().join(format!(
         "fleet-repo-forgejo-{}-{}.keys",
@@ -83,12 +95,11 @@ async fn world(pool: PgPool) -> World {
         .await
         .unwrap();
     let echo = Arc::new(Echo {
-        seen: std::sync::Mutex::new(Vec::new()),
-        flags: std::sync::Mutex::new(Vec::new()),
+        seen: Mutex::new(Vec::new()),
     });
     let directory = Arc::new(PgHostDirectory::new(pool.clone()));
     let forgejo = ForgejoVerifier::new(echo.clone(), directory.clone());
-    let verifiers = RepoVerifiers::new(RepoHosts::parse("").unwrap())
+    let verifiers = RepoVerifiers::new(RepoHosts::parse(operator_hosts).unwrap())
         .with(Forge::Forgejo, Arc::new(forgejo))
         .with_directory(directory);
     let repos = RepoService::new(
@@ -119,7 +130,7 @@ async fn put(w: &World, host: &str) {
         .unwrap();
 }
 
-async fn add(w: &World, repo: &str) -> Result<fleet_proto::v1::RepoInfo, tonic::Status> {
+async fn add(w: &World, repo: &str) -> Result<RepoInfo, tonic::Status> {
     w.repos
         .add(
             w.user,
@@ -130,9 +141,16 @@ async fn add(w: &World, repo: &str) -> Result<fleet_proto::v1::RepoInfo, tonic::
         .await
 }
 
+async fn stored(w: &World) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM user_repos")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
 #[sqlx::test]
-async fn repo_add_verifies_a_forgejo_repo_with_the_users_pat(pool: PgPool) {
-    let w = world(pool).await;
+async fn a_forgejo_repo_is_verified_with_the_users_pat_on_the_row_host(pool: PgPool) {
+    let w = world(pool, "").await;
     put(&w, HOST).await;
     let info = add(&w, "git.example.org/Octo/Hello").await.unwrap();
     assert_eq!(info.forge_kind, "forgejo");
@@ -140,22 +158,31 @@ async fn repo_add_verifies_a_forgejo_repo_with_the_users_pat(pool: PgPool) {
     assert_eq!(info.push, Some(true));
     assert_eq!(
         *w.echo.seen.lock().unwrap(),
-        vec![(HOST.to_owned(), format!("token {TOKEN}"))]
+        vec![Seen {
+            host: HOST.to_owned(),
+            path: "/api/v1/repos/octo/hello".to_owned(),
+            allow_private: false,
+            approved_ips: Vec::new(),
+            authorization: format!("token {TOKEN}"),
+            sensitive: true,
+        }]
     );
+    assert_eq!(stored(&w).await, 1);
 }
 
 #[sqlx::test]
 async fn a_pat_for_another_host_is_never_sent(pool: PgPool) {
-    let w = world(pool).await;
+    let w = world(pool, "").await;
     put(&w, OTHER).await;
     let err = add(&w, "git.example.org/o/r").await.unwrap_err();
     assert_eq!(err.message(), fleet_proto::PRECONDITION_REPO_NO_CREDENTIAL);
     assert!(w.echo.seen.lock().unwrap().is_empty());
+    assert_eq!(stored(&w).await, 0);
 }
 
 #[sqlx::test]
 async fn an_expired_pat_is_no_credential_without_a_request(pool: PgPool) {
-    let w = world(pool).await;
+    let w = world(pool, "").await;
     put(&w, HOST).await;
     sqlx::query("UPDATE credentials SET expires_at = now() - interval '1 minute' WHERE host = $1")
         .bind(HOST)
@@ -165,11 +192,12 @@ async fn an_expired_pat_is_no_credential_without_a_request(pool: PgPool) {
     let err = add(&w, "git.example.org/o/r").await.unwrap_err();
     assert_eq!(err.message(), fleet_proto::PRECONDITION_REPO_NO_CREDENTIAL);
     assert!(w.echo.seen.lock().unwrap().is_empty());
+    assert_eq!(stored(&w).await, 0);
 }
 
 #[sqlx::test]
 async fn a_host_without_a_row_is_not_allowed_host(pool: PgPool) {
-    let w = world(pool).await;
+    let w = world(pool, "").await;
     put(&w, HOST).await;
     let err = add(&w, "git.unlisted.org/o/r").await.unwrap_err();
     assert_eq!(
@@ -177,11 +205,25 @@ async fn a_host_without_a_row_is_not_allowed_host(pool: PgPool) {
         fleet_proto::PRECONDITION_REPO_NOT_ALLOWED_HOST
     );
     assert!(w.echo.seen.lock().unwrap().is_empty());
+    assert_eq!(stored(&w).await, 0);
+}
+
+#[sqlx::test]
+async fn the_row_kind_and_flags_win_over_the_operator_entry(pool: PgPool) {
+    let operator = format!("host={HOST},forge=github,api=https://{HOST}/api/v3,allow_private=true");
+    let plain = world(pool.clone(), &operator).await;
+    put(&plain, HOST).await;
+    add(&plain, "git.example.org/o/r").await.unwrap();
+    let seen = plain.echo.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/api/v1/repos/o/r");
+    assert!(!seen[0].allow_private);
+    assert_eq!(seen[0].approved_ips.len(), 0);
 }
 
 #[sqlx::test]
 async fn the_approved_addresses_of_the_row_reach_the_transport(pool: PgPool) {
-    let w = world(pool).await;
+    let w = world(pool, "").await;
     put(&w, HOST).await;
     sqlx::query(
         "UPDATE git_hosts SET allow_private = true, approved_ips = ARRAY['192.168.3.1'::inet] \
@@ -192,6 +234,9 @@ async fn the_approved_addresses_of_the_row_reach_the_transport(pool: PgPool) {
     .await
     .unwrap();
     add(&w, "git.example.org/o/r").await.unwrap();
-    let ip: std::net::IpAddr = "192.168.3.1".parse().unwrap();
-    assert_eq!(*w.echo.flags.lock().unwrap(), vec![(true, vec![ip])]);
+    let ip: IpAddr = "192.168.3.1".parse().unwrap();
+    let seen = w.echo.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].allow_private);
+    assert_eq!(seen[0].approved_ips, vec![ip]);
 }

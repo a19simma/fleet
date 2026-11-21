@@ -1,5 +1,8 @@
-//! Tests for the box manager: create, delete, the advisory lock and the reconcile pass. They
-//! need a Postgres superuser URL in `DATABASE_URL`.
+//! The box manager against Postgres and `FakePlatform`: create, delete, the advisory lock, the
+//! reconcile pass and cleanup after a failed create. The tests need a Postgres superuser URL in
+//! `DATABASE_URL`.
+
+#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +11,17 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
 
-use super::*;
-use crate::boxes::config::BoxesSettings;
-use crate::boxes::platform::fake::Op;
-use crate::boxes::platform::{FakePlatform, PodList, PodPhase};
-use crate::cred::admin::{AdminCommand, run};
-use crate::cred::users::{EnrolTtl, Users};
+use fleet_server::boxes::platform::fake::Op;
+use fleet_server::boxes::{
+    BOX_SLOTS, BOXES_LOCK_KEY, BoxManager, BoxManagerError, BoxPlatform, BoxSpec, BoxesConfig,
+    BoxesSettings, CreatedPod, FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
+    PodPhase, ReconcileReport, START_BOUND_SECS, run_reconciler,
+};
+use fleet_server::cred::admin::{AdminCommand, run};
+use fleet_server::cred::users::{EnrolTtl, Users};
+use fleet_server::managed_box::{
+    ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName, PodUid,
+};
 
 const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OUTER: Duration = Duration::from_secs(10);
@@ -173,37 +181,6 @@ fn pod_name(row: &ManagedBox) -> ManagedBoxName {
 
 fn spec_for(name: &str, owner: i64) -> BoxSpec {
     BoxSpec::new(name, owner).unwrap()
-}
-
-#[test]
-fn constants_and_reasons_are_valid() {
-    assert_eq!(BOX_SLOTS, 10);
-    assert_eq!(START_BOUND_SECS, 180);
-    assert_eq!(RECONCILE_INTERVAL, Duration::from_secs(5));
-    let reasons: std::collections::BTreeSet<&str> = Why::ALL.iter().map(|w| w.as_str()).collect();
-    assert_eq!(reasons.len(), Why::ALL.len());
-    for why in Why::ALL {
-        assert!(why.reason().is_some(), "{}", why.as_str());
-    }
-}
-
-#[test]
-fn error_text_is_fixed_and_distinct() {
-    let all = [
-        BoxManagerError::Busy,
-        BoxManagerError::AtCapacity,
-        BoxManagerError::NoSuchOwner,
-        BoxManagerError::OwnerHasLiveBox,
-        BoxManagerError::NoSuchBox,
-        BoxManagerError::Platform(PlatformError::Unavailable),
-        BoxManagerError::Store(ManagedBoxError::BadTransition),
-    ];
-    let texts: std::collections::BTreeSet<String> = all.iter().map(ToString::to_string).collect();
-    assert_eq!(texts.len(), all.len());
-    assert_eq!(
-        BoxManagerError::Platform(PlatformError::Timeout).to_string(),
-        PlatformError::Timeout.reason()
-    );
 }
 
 #[sqlx::test]
