@@ -196,7 +196,7 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 
 ## Amendment (ADR-0097, ADR-0098)
 
-Status: accepted 2026-11-21, the rows below are built and wired; the approval page is not built.
+Status: accepted 2026-11-21, the rows below are built and wired, and so are the approval pages.
 
 | Service | RPC | Scope | Caller rule |
 |---|---|---|---|

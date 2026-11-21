@@ -1,6 +1,6 @@
 # `fleet auth login` browser sign-in
 
-Status: Accepted 2026-11-21, server store and `FleetCliLogin` RPCs built and wired. The approval page, the CLI commands and the token storage are not built. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
+Status: Accepted 2026-11-21, server store, `FleetCliLogin` RPCs and the approval pages (`/cli`, `/cli/confirm/{id}`, `/static/cli.js`) built and wired. The CLI commands and the token storage are not built. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
 
 ## Context
 
@@ -89,6 +89,10 @@ The file fallback is the existing token path (`$XDG_CONFIG_HOME/fleet/token`, el
 - A new endpoint set and a new approval page raise the review-security bar: phishing of the sign-in code, polling abuse and token minting under an unattended session.
 - `reset-passkeys` already revokes every API token of the user, so it revokes CLI tokens too.
 - A CLI token expires after 90 days and the CLI must sign in again. `fleet auth status` shows the date.
+
+## Approval pages as built
+
+The pages live in `web/cli.rs`. `/login` reads an optional `next` query value and keeps it only when it is `/cli` or `/cli/confirm/` followed by a 32 character lowercase hex handle; any other value is dropped and the login ends at `/account`. A signed-in User who opens `/login` with a kept `next` is redirected there. The login page carries the kept value as `data-next` and `passkey.js` follows it only when it starts with `/cli`. A signed-out POST to `/cli` or `/cli/confirm/{id}` answers 303 to `/login?next=/cli` and carries no decision. A wrong, expired, used or other-user code gets one 400 page with no echo of the submitted value. The wrong-code limit answers 429 with `Retry-After: 900`. The `/tokens` page lists the origin and expiry of each token.
 
 ## Unverified
 

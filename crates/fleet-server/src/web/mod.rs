@@ -12,6 +12,7 @@
 mod box_tokens;
 mod capabilities;
 mod catalog;
+mod cli;
 mod clientip;
 mod credentials;
 mod dispatch;
@@ -35,6 +36,7 @@ mod tokens;
 mod ui;
 mod work;
 
+pub use cli::CLI_JS;
 pub use clientip::{MAX_FORWARDED_BYTES, MAX_TRUSTED_HOPS, UNKNOWN, client_ip};
 pub use dispatch::{Dispatch, GRPC_PREFIX, harden};
 pub use jobs::MAX_RENDER_BYTES;

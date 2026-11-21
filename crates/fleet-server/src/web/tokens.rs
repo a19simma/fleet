@@ -64,7 +64,10 @@ struct Row {
     id: String,
     label: String,
     created: String,
+    origin: &'static str,
+    expires: String,
     revoked: bool,
+    expired: bool,
 }
 
 async fn gate<'a>(cx: &'a Cx, form: &HashMap<String, String>) -> Result<(SessionInfo, &'a Tokens)> {
@@ -94,7 +97,14 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
             id: row.id.to_string(),
             label: row.label,
             created: row.created_at,
+            origin: if row.origin == "cli_login" {
+                "CLI sign-in"
+            } else {
+                "Web"
+            },
+            expires: row.expires_at.unwrap_or_else(|| "never".to_owned()),
             revoked: row.revoked,
+            expired: row.expired,
         })
         .collect();
     let notice = notice_code(cx).and_then(notice_text);
@@ -116,6 +126,8 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
                             <tr>
                                 <th>"Label"</th>
                                 <th>"Created"</th>
+                                <th>"Origin"</th>
+                                <th>"Expires"</th>
                                 <th>"Status"</th>
                                 <th class="text-right">"Actions"</th>
                             </tr>
@@ -125,8 +137,13 @@ async fn tokens_page(cx: &Cx) -> Result<impl View> {
                                 <tr>
                                     <td>(row.label)</td>
                                     <td>(row.created)</td>
+                                    <td>(row.origin)</td>
+                                    <td>(row.expires)</td>
                                     if row.revoked {
                                         <td><span class="badge badge-sm badge-ghost">"revoked"</span></td>
+                                        <td></td>
+                                    } else if row.expired {
+                                        <td><span class="badge badge-sm badge-ghost">"expired"</span></td>
                                         <td></td>
                                     } else {
                                         <td><span class="badge badge-sm badge-success">"active"</span></td>

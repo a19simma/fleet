@@ -631,6 +631,11 @@ impl CliLogins {
         }
     }
 
+    /// The store's clock reading in milliseconds since the Unix epoch.
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
     /// Claims a device request by the sign-in code a signed-in User typed and returns the handle
     /// for the confirm page. A wrong code counts against the user and the server; the limits
     /// are checked before the lookup, so a locked-out user learns nothing about any code.

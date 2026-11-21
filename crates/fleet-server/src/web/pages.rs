@@ -27,6 +27,7 @@ use topcoat::{
 };
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
+use super::cli::NextPath;
 use super::clientip::client_ip;
 use super::credentials::{Backend, CredentialSlot};
 use super::env::EnvSlot;
@@ -226,7 +227,7 @@ fn set_cookie(cx: &Cx, value: &str, max_age: i64) -> Result<()> {
 #[page("/")]
 async fn home() -> Result<impl View> {
     Ok(view! {
-        bare(title: "fleet", mode: "home",
+        bare(title: "fleet", mode: "home", wide: false, next: "",
             <h1 class="mb-3 text-sm font-bold"><span class="text-primary">"$"</span> " "(HOME_MARKER)</h1>
             <ul class="menu menu-sm w-full">
                 <li><a href="/account">"Account"</a></li>
@@ -240,10 +241,23 @@ async fn home() -> Result<impl View> {
 
 #[page("/login")]
 async fn login_page(cx: &Cx) -> Result<impl View> {
-    auth(cx)?;
+    let auth = auth(cx)?;
+    let next = NextPath::from_query(cx);
+    if let Some(next) = &next
+        && current(cx, auth).await?.is_some()
+    {
+        return Err(see_other(next.as_str()).into());
+    }
+    let has_next = next.is_some();
+    let next_value = next
+        .map(|path| path.as_str().to_owned())
+        .unwrap_or_default();
     Ok(view! {
-        bare(title: "fleet sign in", mode: "login",
+        bare(title: "fleet sign in", mode: "login", wide: false, next: next_value.as_str(),
             <h1 class="mb-3 text-sm font-bold"><span class="text-primary">"$"</span> " Sign in"</h1>
+            if has_next {
+                <p class="mb-3 text-xs">"Sign in to approve the CLI request."</p>
+            }
             <form class="flex flex-col gap-3" id="passkey-form">
                 <fieldset class="fieldset">
                     <label class="label" for="username">"Username"</label>
@@ -261,7 +275,7 @@ async fn login_page(cx: &Cx) -> Result<impl View> {
 async fn setup_page(cx: &Cx) -> Result<impl View> {
     auth(cx)?;
     Ok(view! {
-        bare(title: "fleet setup", mode: "setup",
+        bare(title: "fleet setup", mode: "setup", wide: false, next: "",
             <h1 class="mb-3 text-sm font-bold"><span class="text-primary">"$"</span> " Create the admin"</h1>
             <form class="flex flex-col gap-3" id="passkey-form">
                 <fieldset class="fieldset">
@@ -280,7 +294,7 @@ async fn setup_page(cx: &Cx) -> Result<impl View> {
 async fn setup_password_page(cx: &Cx) -> Result<impl View> {
     auth(cx)?;
     Ok(view! {
-        bare(title: "fleet setup", mode: "setup-password",
+        bare(title: "fleet setup", mode: "setup-password", wide: false, next: "",
             <h1 class="mb-3 text-sm font-bold"><span class="text-primary">"$"</span> " Create the admin"</h1>
             <form class="flex flex-col gap-3" id="passkey-form" autocomplete="off">
                 <fieldset class="fieldset">
@@ -303,7 +317,7 @@ async fn setup_password_page(cx: &Cx) -> Result<impl View> {
 async fn enroll_page(cx: &Cx) -> Result<impl View> {
     auth(cx)?;
     Ok(view! {
-        bare(title: "fleet enrollment", mode: "enroll",
+        bare(title: "fleet enrollment", mode: "enroll", wide: false, next: "",
             <h1 class="mb-3 text-sm font-bold"><span class="text-primary">"$"</span> " Create a passkey"</h1>
             <form class="flex flex-col gap-3" id="passkey-form">
                 <button class="btn btn-primary btn-sm" type="submit">"Create a passkey"</button>
@@ -663,7 +677,7 @@ async fn error_page(cx: &Cx, response: Response) -> Result<Response> {
     let code = status.as_u16().to_string();
     let mut page = view! { cx =>
         (status)
-        bare(title: "fleet error", mode: "",
+        bare(title: "fleet error", mode: "", wide: false, next: "",
             <h1 class="mb-2 text-sm font-bold">(reason.as_str())</h1>
             <p id="error-status">(code.as_str())</p>
             if let Some(line) = message.as_ref() {
