@@ -26,6 +26,10 @@ const ENVIRONMENTS_VERSION: i64 = 42;
 /// job, so the pre-snapshot schema keeps it.
 const LAYERS_VERSION: i64 = 51;
 
+/// Migration 0065 adds the nullable `jobs.claude_login`, which the store reads and writes on every
+/// job, so the pre-snapshot schema keeps it.
+const JOB_LOGIN_VERSION: i64 = 65;
+
 async fn migrate_before(pool: &PgPool) {
     let all = sqlx::migrate!("./migrations");
     let older: Vec<_> = all
@@ -36,6 +40,7 @@ async fn migrate_before(pool: &PgPool) {
                 || m.version == TOOLS_GRANTED_VERSION
                 || m.version == ENVIRONMENTS_VERSION
                 || m.version == LAYERS_VERSION
+                || m.version == JOB_LOGIN_VERSION
         })
         .cloned()
         .collect();
