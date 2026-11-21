@@ -17,6 +17,7 @@ use fleet_proto::v1::{
 };
 use fleetd::HookHub;
 use fleetd::agent_config::{AGENT_PROTOCOL, Bundle, JOB_EMAIL, JOB_NAME};
+use fleetd::login::LoginAccess;
 use fleetd::poller::{RunError, Shutdown};
 use fleetd::runner::{
     AgentOutcome, AgentRunner, ChildWait, Interrupt, Reporter, RunConfig, STRIPPED_ENV,
@@ -475,9 +476,9 @@ async fn a_login_job_runs_in_its_login_directory_with_no_token_variable() -> Tes
     common::bounded(Box::pin(async {
         let dir = TempDir::new()?;
         let logins = TempDir::new()?;
+        login_dir(logins.path(), "work", 0o2770)?;
         let (_trigger, shutdown) = Shutdown::channel();
-        let mut cfg = config(false);
-        cfg.logins_dir = Some(logins.path().to_path_buf());
+        let mut cfg = login_config(logins.path())?;
         cfg.env_passthrough = vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()];
         cfg.base_env.extend([
             ("ANTHROPIC_API_KEY".into(), "key-pass".into()),
@@ -2503,19 +2504,27 @@ mod agent_exec_telemetry {
 
 const LOGIN_REFUSED: &str = "login directory is not available";
 
-fn own_gid() -> u32 {
-    rustix::process::getgid().as_raw()
+fn access_of(path: &Path) -> Result<LoginAccess, std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok(LoginAccess {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    })
 }
 
-fn login_config(logins: &Path) -> RunConfig {
+fn login_config(logins: &Path) -> Result<RunConfig, std::io::Error> {
     let mut cfg = config(false);
     cfg.logins_dir = Some(logins.to_path_buf());
-    cfg.job_gid = Some(own_gid());
-    cfg
+    cfg.login_access = Some(access_of(logins)?);
+    Ok(cfg)
 }
 
-fn mode_of(path: &Path) -> Result<u32, std::io::Error> {
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
+fn login_dir(logins: &Path, name: &str, mode: u32) -> Result<PathBuf, std::io::Error> {
+    let dir = logins.join(name);
+    std::fs::create_dir(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+    Ok(dir)
 }
 
 fn private_dir(path: &Path) -> Result<(), std::io::Error> {
@@ -2541,7 +2550,7 @@ async fn a_symlinked_login_name_fails_the_job_and_leaves_the_target_alone() -> T
         std::os::unix::fs::symlink(target.path(), logins.path().join("work"))?;
         let before = std::fs::metadata(target.path())?;
         let (_trigger, shutdown) = Shutdown::channel();
-        let (agent, mut rx) = runner(login_config(logins.path()), 0);
+        let (agent, mut rx) = runner(login_config(logins.path())?, 0);
         let outcome = agent.run(&login_job("job1"), dir.path(), shutdown).await?;
         assert_ne!(outcome, AgentOutcome::Succeeded);
         let all = drain(&mut rx);
@@ -2561,27 +2570,51 @@ async fn a_symlinked_login_name_fails_the_job_and_leaves_the_target_alone() -> T
     .await
 }
 
+type LoginRun = Result<(AgentOutcome, Vec<ReportJobRequest>), Box<dyn std::error::Error>>;
+
+async fn run_login_job(cfg: RunConfig, dir: &Path) -> LoginRun {
+    let (_trigger, shutdown) = Shutdown::channel();
+    let (agent, mut rx) = runner(cfg, 0);
+    let outcome = agent.run(&login_job("job1"), dir, shutdown).await?;
+    Ok((outcome, drain(&mut rx)))
+}
+
 #[tokio::test]
-async fn a_real_login_directory_is_shared_and_reverted_when_the_last_job_ends() -> TestResult {
+async fn a_login_directory_with_a_bit_for_others_fails_the_job() -> TestResult {
     common::bounded(Box::pin(async {
         let dir = TempDir::new()?;
         let logins = TempDir::new()?;
-        let login = logins.path().join("work");
-        private_dir(&login)?;
-        let (agent, _rx) = runner(login_config(logins.path()), 0);
-        let (first, second) = (login_job("job1"), login_job("job2"));
-        for job in [&first, &second] {
-            let (_trigger, shutdown) = Shutdown::channel();
-            let outcome = agent.run(job, dir.path(), shutdown).await?;
-            assert_eq!(outcome, AgentOutcome::Succeeded);
-        }
-        assert_eq!(mode_of(&login)?, 0o750);
-        agent.end_job(&first);
-        assert_eq!(mode_of(&login)?, 0o750);
-        agent.end_job(&second);
-        assert_eq!(mode_of(&login)?, 0o700);
-        agent.end_job(&second);
-        assert_eq!(mode_of(&login)?, 0o700);
+        login_dir(logins.path(), "work", 0o2771)?;
+        let (outcome, reports) = run_login_job(login_config(logins.path())?, dir.path()).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{reports:?}"
+        );
+        assert!(!text(&reports).contains("CLAUDE_CONFIG_DIR"));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_login_job_fails_when_no_login_access_is_configured() -> TestResult {
+    common::bounded(Box::pin(async {
+        let dir = TempDir::new()?;
+        let logins = TempDir::new()?;
+        login_dir(logins.path(), "work", 0o2770)?;
+        let mut cfg = login_config(logins.path())?;
+        cfg.login_access = None;
+        let (outcome, reports) = run_login_job(cfg, dir.path()).await?;
+        assert_ne!(outcome, AgentOutcome::Succeeded);
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.error.as_deref() == Some(LOGIN_REFUSED)),
+            "{reports:?}"
+        );
         Ok(())
     }))
     .await

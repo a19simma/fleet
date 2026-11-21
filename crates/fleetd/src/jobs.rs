@@ -745,6 +745,9 @@ fn job_gid(config: &Config) -> Result<Option<u32>, Error> {
 }
 
 pub(crate) fn login_access(config: &Config) -> Result<Option<crate::login::LoginAccess>, Error> {
+    if config.login.access.is_some() {
+        return Ok(config.login.access);
+    }
     let Some(group) = config.login.group.as_deref() else {
         return Ok(None);
     };

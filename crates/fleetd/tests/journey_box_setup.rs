@@ -48,6 +48,7 @@ use fleet_server::service::{
 };
 use fleet_server::store::Store;
 use fleet_server::web::Web;
+use fleetd::login::LoginAccess;
 use fleetd::shell::{
     BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellProcess, ShellService, ShellSpec,
 };
@@ -86,6 +87,7 @@ auth)
   case "$2" in
   login)
     mkdir -p "$CLAUDE_CONFIG_DIR" || exit 1
+    chmod 2770 "$CLAUDE_CONFIG_DIR" || exit 1
     echo 'Open https://claude.example.invalid/oauth/authorize?state=journey to sign in'
     printf 'Paste the code here: '
     read -r code
@@ -628,6 +630,7 @@ async fn rig(pool: PgPool) -> TestResult<Rig> {
     ]);
     let mut config = Config::resolve(Some(&file), &|name| managed.get(name).cloned())?;
     config.allow_file_repos = true;
+    config.login.access = Some(login_access(&root.join("home/.claude-logins"))?);
     config.repo_hosts.clear();
     let daemon_env = {
         let server = url.clone();
@@ -724,6 +727,16 @@ impl fleet_server::cred::github::GithubApi for NoGithub {
     {
         Err(fleet_server::cred::github::GithubError::Unavailable)
     }
+}
+
+fn login_access(logins: &Path) -> TestResult<LoginAccess> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(logins)?;
+    let meta = std::fs::metadata(logins)?;
+    Ok(LoginAccess {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    })
 }
 
 fn release(root: &Path, name: &str) -> TestResult {

@@ -727,6 +727,10 @@ pub struct LoginConfig {
     /// Account that runs `claude auth status` for a login, the login user by default. fleetd
     /// refuses uid 0 and its own uid. Env `FLEETD_LOGIN_STATUS_USER`.
     pub status_user: String,
+    /// Owner and group the login directories must carry. Never read from the file or the
+    /// environment: `None` resolves `group` and `user` at startup, and a test sets it to skip
+    /// that lookup.
+    pub access: Option<crate::login::LoginAccess>,
 }
 
 fn resolve_login(
@@ -746,6 +750,7 @@ fn resolve_login(
         group,
         user,
         status_user,
+        access: None,
     })
 }
 

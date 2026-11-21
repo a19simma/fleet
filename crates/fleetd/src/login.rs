@@ -15,8 +15,6 @@
 //! no file in the login directory itself, but the `claude` it runs does.
 
 use std::fmt;
-use std::io;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -256,29 +254,6 @@ pub(crate) fn verify(
             path: root.join(name.as_str()),
         })
         .ok_or(LoginRefused)
-}
-
-/// Opens the login directory `name` under `root` without following a symlink at `name`.
-///
-/// The root is opened as a directory and the name is opened relative to it with `O_NOFOLLOW` and
-/// `O_DIRECTORY`, so the result is a directory and never the target of a link. The owner is not
-/// checked here: who owns the logins directory in production is open (ADR-0095), and `fchown` on
-/// the descriptor fails when fleetd is not the owner.
-///
-/// # Errors
-///
-/// Fails when the root or the name cannot be opened, or the name is a symlink or not a
-/// directory.
-pub(crate) fn open_login_dir(root: &Path, name: &LoginName) -> io::Result<OwnedFd> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let root = rustix::fs::open(root, flags, Mode::empty())?;
-    let dir = rustix::fs::openat(
-        &root,
-        name.as_str(),
-        flags | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )?;
-    Ok(dir)
 }
 
 fn login_names(root: &Path) -> Vec<LoginName> {
@@ -682,7 +657,7 @@ mod tests {
         }
     }
 
-    fn login_dir(root: &Path, name: &str, mode: u32) -> io::Result<LoginAccess> {
+    fn login_dir(root: &Path, name: &str, mode: u32) -> std::io::Result<LoginAccess> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = root.join(name);
         std::fs::create_dir(&dir)?;
