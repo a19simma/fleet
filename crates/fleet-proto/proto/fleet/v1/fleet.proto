@@ -2389,7 +2389,7 @@ service FleetBoxShell {
 // The box home directory, run as the `user` uid.
 message ShellBoxHome {}
 
-// One running Job's workdir, run as that Job's uid.
+// One running Job's workdir, run as the job account (job_user, ADR-0090).
 message ShellJobTarget {
   string job_id = 1;
 }

@@ -1,6 +1,6 @@
 # Self-service Managed Box creation
 
-Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: the add windows are constants of `MyBoxLimits`, not server config, and a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
+Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
 
 ## Context
 
@@ -25,7 +25,7 @@ The admin RPCs carry a target user field. A self-service call must not carry one
 | Boxes are off (`FLEET_BOXES_IMAGE` unset) | `FAILED_PRECONDITION` |
 | Token names no User | `PERMISSION_DENIED` |
 
-- **User audit table.** Every add, accepted or refused, writes a row to a new `box_user_audit` table. An add holds at most two pool connections: a short transaction takes `FOR SHARE` on the User row and ends, the create runs, and the audit row is written in a fresh short transaction. The whole attempt, audit included, runs in a spawned task that the RPC awaits, so a dropped call still writes its audit row. The row holds the User id, the outcome, the box id when one exists and the time. It holds no client-supplied string. Admin create keeps its existing audit.
+- **User audit table.** Every add that passes the boxes-on check writes a row to a new `box_user_audit` table, accepted or refused, except that a rate-limited refusal writes at most one row per User per window. An add holds at most two pool connections: a short transaction takes `FOR SHARE` on the User row and ends, the create runs, and the audit row is written in a fresh short transaction. The whole attempt, audit included, runs in a spawned task that the RPC awaits, so a dropped call still writes its audit row. The row holds the User id, the outcome, the box id when one exists and the time. It holds no client-supplied string. Admin create keeps its existing audit.
 - **Idempotent CLI.** `fleet box add` prints the box name and state. On `ALREADY_EXISTS` it prints the existing box, "you already have box sbx-N", and exits 0.
 - Delete stays admin-only. A User cannot delete their own box in Phase 2.
 

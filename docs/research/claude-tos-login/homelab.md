@@ -6,7 +6,7 @@ Probe: `deploy/boxes/probe-egress.sh`. Policy under test: ADR-0092.
 
 ## Run
 
-Run the script inside a running box guest in `fleet-boxes`, on the sandbox node. Pass every target through the environment (see `--help`). Exit 0 means all probes matched, 1 a probe mismatch, 2 an absent precondition, 64 bad usage.
+Run the script inside a running box guest in `fleet-boxes`, on the sandbox node. Pass every target through the environment (see `--help`). Exit 0 means all probes matched, 1 a probe mismatch, 2 an absent precondition, 64 bad usage. Set `PROBE_PEER_POD_LIVE=1` and `PROBE_IPV6_LIVE=1` after the liveness pre-check in `deploy/boxes/README.md`; the script exits 2 without them.
 
 ## Probes
 

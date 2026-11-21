@@ -4,13 +4,13 @@ Status: Proposed 2026-11-20. Built, gated off: the fleetd shell service (`crates
 
 ## Context
 
-The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a shell inside a running Job, at the Job's workdir, to look at what an agent is doing. The Job workdir is owned by fleetd and shared with the job group (ADR-0031). The first text of ADR-0090 ran every shell as `user` with a uid different from the Job uid, which cannot write the Job's files. The owner decided on 2026-11-20 (Q4) that a shell opened in a Job runs as that Job's uid.
+The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a shell inside a running Job, at the Job's workdir, to look at what an agent is doing. The Job workdir is owned by fleetd and shared with the job group (ADR-0031). The first text of ADR-0090 ran every shell as `user` with a uid different from the Job uid, which cannot write the Job's files. The owner decided on 2026-11-20 (Q4) that a shell opened in a Job can write the Job's files. Amended 2026-11-21 by review: the shell runs as the configured job account (`job_user`, ADR-0090), not as the owner of the Job directory.
 
 ## Decision
 
 - **Command.** `fleet exec` opens a shell. It lists targets with `ListShellTargets`: the User's own box and that box's running Jobs, each with id, repo, login and age. An admin gets every box.
 - **Box target.** Opens the Box shell in the User's home, as the `user` uid.
-- **Job target.** Opens the Box shell in the Job's workdir, as the configured job account (`job_user`, ADR-0031), never as fleetd or root. Inferred, not part of the design: the shell runs in the Job's unit slice with the home directory not mounted writable.
+- **Job target.** Opens the Box shell in the Job's workdir, as the configured job account (`job_user`, ADR-0090), never as fleetd or root. Inferred, not part of the design: the shell runs in the Job's unit slice with the home directory not mounted writable.
 - **Choosing.** One target, or an explicit `fleet exec <job-id>`, skips the picker. With several targets and a terminal on standard input, a picker returns the chosen target. The picker is a `nucleo-picker` fuzzy finder drawn on standard error. A numbered list replaces it when standard input or standard error is not a terminal, when `TERM` is unset, empty or `dumb`, and when the fuzzy picker fails to run. Ctrl-C in the fuzzy picker chooses nothing. Non-terminal standard input with several targets refuses with a fixed message. The picker sits behind a trait and the selection logic is a pure function.
 - **Terminal.** The raw-mode terminal is restored on every exit path, including panic and SIGINT. The fuzzy picker restores its own raw mode and alternate screen when it returns and on panic, before the shell session enters raw mode. The CLI sets up its SIGINT, SIGTERM and SIGWINCH handlers only after the server accepts the open, so Ctrl-C and SIGTERM keep their default effect while targets are listed and the picker runs. When a shell that opened ends for any reason, the CLI writes `ESC[?1049l ESC[?2004l ESC[?1000l ESC[?25h ESC[0m` to the terminal.
 - **Shell output.** A shell's output is untrusted terminal input. The CLI refuses an inbound data frame over `SHELL_FRAME_MAX`. An output filter, with state kept across frames, drops OSC, DCS, APC, PM and SOS strings and the CSI sequences ending in `t`, `n` or `c` (the ones that make a terminal answer on standard input), and `ESC Z`. Colour, cursor and text pass. The filter is on by default for `fleet exec --as-admin` and off otherwise. `--raw-output` and `--filter-output` flip the default. A raw `0x80..=0x9f` byte is never read as a C1 control, since in a UTF-8 terminal it is a continuation byte; the UTF-8 forms (`C2 9B`, `C2 9D` and the rest) are filtered.
@@ -24,13 +24,13 @@ The Box shell of ADR-0090 opens a PTY in the User's box. A User also wants a she
 
 ## Alternatives rejected
 
-- Run the Job-target shell as `user` and grant `user` access to the workdir by group. It adds a second owner to every Job directory and weakens the uid split of ADR-0031. The owner chose the Job uid.
-- Run both targets as the Job uid. The box target has no Job and its home belongs to `user`.
+- Run the Job-target shell as `user` and grant `user` access to the workdir by group. It adds a second owner to every Job directory and weakens the uid split of ADR-0031. The owner chose the job account.
+- Run both targets as the job account. The box target has no Job and its home belongs to `user`.
 - Separate commands for box and Job shells. The picker unifies them and the explicit job id covers scripts.
 - `kubectl exec`. It fails under systemd as PID 1 and needs `pods/exec` in the server Role (ADR-0090).
 
 ## Consequences
 
-- A Job-target shell can run arbitrary commands as the Job uid and can read the login directory by group (ADR-0087). Only the Job's owner or an audited admin opens it.
+- A Job-target shell can run arbitrary commands as the job account. Inferred, not part of the design: it reads the login directory by group only when the primary gid of `job_user` equals `job_gid`. Only the Job's owner or an audited admin opens it.
 - The shell ends when the Job ends. fleetd owns this and builds it.
 - `ListShellTargets` shows Job repo and login to the owner, passed through `Scrub` on the CLI.

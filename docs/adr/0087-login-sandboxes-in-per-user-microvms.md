@@ -116,7 +116,7 @@ Amended 2026-11-20. Superseded by the one-box-per-User decision. All Jobs of a U
 
 What remains:
 
-- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Many Jobs per login are allowed from Phase 2 with no one-per-login gate (ADR-0095). The concurrent-refresh spike (T12) runs on the pinned version in parallel and blocks no task. Revisit only if heavy use shows refresh clashes, then record a per-login lock in fleetd in ADR-0095.
+- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Many Jobs per login are allowed from Phase 2 with no one-per-login gate (ADR-0095). The concurrent-refresh spike runs on the pinned version in parallel and blocks no task. Revisit only if heavy use shows refresh clashes, then record a per-login lock in fleetd in ADR-0095.
 - Stale token detection stays: the box runs `claude auth status` on the login, exit 1 or a `loginExpiresAt` in the past marks the resident credential `auth_failed` and starts a relogin in the Box shell. A transient network error leaves the login as it is. The CLI's own error strings are recorded by the Phase 2 login task and used as the classifier.
 - A dead refresh token has no automatic repair. Recovery is a relogin in the shell.
 
@@ -127,7 +127,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 - The User runs `fleet box setup`. The wizard adds the User's box if it is missing (ADR-0093) and waits for `ready` (ADR-0088).
 - Path: the CLI opens a gRPC bidirectional stream to the relay in the server, which pairs it with a stream the box fleetd opened outbound, which feeds a PTY. The relay is the Box shell of ADR-0090. The server never connects to a box. The ADR-0016 pull-only rule holds.
 - The wizard names the login, sends `CLAUDE_CONFIG_DIR=~/.claude-logins/<name> claude auth login` into the shell and hands the PTY to the User. The User completes sign-in in their own browser.
-- Claude Code's headless login prints a URL. The User opens it in their own browser, signs in, and pastes the code the browser shows. `claude auth login` reads the code from standard input (official docs). There is no device-code flow.
+- Claude Code's headless login prints a URL. The User opens it in their own browser, signs in, and pastes the code the browser shows. Unverified: `claude auth login` reads the code from standard input. There is no device-code flow.
 - The relay sees the login URL and the pasted code. The token exchange runs inside the guest and the token is written only to the login volume. The code is single use and bound to a PKCE verifier held in the guest (inferred from standard OAuth, not verified for Claude). Fleet never runs `claude setup-token`, which prints a token.
 - Relay rules: no logging or storage of bytes, one session per sandbox, frame and rate caps, a 15 minute idle limit, a 2 hour hard limit, every read bounded by `take(cap + 1)`, a fixed error string with no client value echoed.
 - Login completion: fleetd runs a status check and reports only the exit result. The server then creates a resident credential. In the one-pod design fleetd never reads the credentials file. In shared mode fleetd reads it inside the guest to derive the reader copy, and the bytes stay in the guest.
@@ -265,4 +265,4 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 - What runs the Jobs that sandboxes do not claim once the box VMs are gone, and the order of their removal.
 - The box start variant, operator access to a guest, and memory enforcement inside a guest. They are open decisions 6 and 7 in the report.
 - Whether Cloud Hypervisor passes on amd64 (SBX-K3).
-- Whether Claude Code coordinates refresh across processes on one host. The T12 spike records it and blocks no task (ADR-0095).
+- Whether Claude Code coordinates refresh across processes on one host. The concurrent-refresh spike records it and blocks no task (ADR-0095).

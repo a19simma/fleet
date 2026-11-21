@@ -11,7 +11,7 @@ Status: journey test written, step 1 not yet covered (`fleet auth login` is not 
 
 | # | User does | User sees |
 |---|---|---|
-| 1 | Not built until T13 (ADR-0097, Proposed): installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` prints a verification URL and a code and ends with "signed in"; `fleet auth status` prints the username |
+| 1 | Not built until the fleet auth login task (ADR-0097, Proposed): installs the CLI, runs `fleet auth login`, signs in with their passkey in the browser (ADR-0097), then runs `fleet auth status` | `fleet auth login` prints a verification URL and a code and ends with "signed in"; `fleet auth status` prints the username |
 | 2 | Runs `fleet box setup` | "no box yet, adding one", then "box sbx-N starting", then "box sbx-N ready" |
 | 3 | Names a login when asked, e.g. `personal` | "starting Claude sign-in in your box"; the wizard starts `claude` in the Box shell and the `claude` login prompt shows a URL |
 | 4 | Opens the URL in their own browser, signs in on Anthropic's page, pastes the code into the shell | `claude` reports success; wizard prints "login personal ready (1 of 5)" |
@@ -23,7 +23,7 @@ Status: journey test written, step 1 not yet covered (`fleet auth login` is not 
 
 ## Journey test
 
-Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of Kubernetes, real fleetd in managed mode enrolling with a test-signed projected token, fake `claude` (scripted `auth login`, `auth status`, `-p`), local PTY, shell unit through the launcher seam (real systemd under `it:linux`). Asserts every "User sees" row from step 2 on, and that step 9 with `--no-smoke` adds no box, login or Job and makes no platform call. Refusals asserted: a static token cannot add a box, a stranger cannot exec a foreign Job, a submit with an unknown login creates no Job. Not covered: step 1 (`fleet auth login`), Kata, Cilium, Anthropic sign-in, k8s scheduling, real systemd.
+Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of Kubernetes, real fleetd in managed mode enrolling with a test-signed projected token, fake `claude` (scripted `auth login`, `auth status`, `-p`), local PTY, shell unit through the launcher seam (real systemd under `it:linux`). Asserts every "User sees" row from step 2 on, and that step 9 with `--no-smoke` adds no box, login or Job and makes no platform call. Refusals asserted: a static token cannot add a box, a stranger cannot exec a foreign Job, a submit with an unknown login creates no Job. Not covered: step 1 (`fleet auth login`), Kata, Cilium, Anthropic sign-in, k8s scheduling, real systemd. The real `claude auth login` prompt, URL and success output are unverified: the test scripts them with a fake.
 
 ## Readiness review
 

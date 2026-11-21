@@ -5,9 +5,13 @@
 //! `ReportLogin`: `ready` for exit 0, `auth_failed` for exit 1 or an expiry in the past, and
 //! `loginExpiresAt` when the status output carries one. Any other outcome (a spawn failure, a
 //! timeout, another exit code, a name that is not a plain directory) reports nothing, so a
-//! transient error leaves the registered state as it was. fleetd lists directory names and never opens `.credentials.json` or any other
-//! file in a login directory. The child runs with a cleared environment: no Fleet token reaches
-//! it.
+//! transient error leaves the registered state as it was. fleetd lists directory names and
+//! never opens `.credentials.json` or any other file in a login directory. The child runs with
+//! a cleared environment: no Fleet token reaches it.
+//!
+//! Inferred, not part of the design: `claude auth status` writes files in its config directory
+//! (anthropics/claude-code issue 105093) and may run `apiKeyHelper` (issue 97770). fleetd opens
+//! no file in the login directory itself, but the `claude` it runs does.
 
 use std::fmt;
 use std::io;

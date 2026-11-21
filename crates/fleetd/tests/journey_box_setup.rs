@@ -11,7 +11,7 @@
 //! file descriptors 0, 1 and 2 at a PTY for each session and plays the User at the master.
 //! One test fn per binary keeps that redirection safe.
 //!
-//! Not covered: journey step 1 (`fleet auth login`, T13, not built, so the test starts from an
+//! Not covered: journey step 1 (`fleet auth login`, not built, so the test starts from an
 //! already-issued per-user token and runs `fleet auth status`), Kata, Cilium, real Anthropic
 //! sign-in, real Kubernetes scheduling, real systemd units (`it:linux`).
 

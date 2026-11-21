@@ -1,6 +1,6 @@
 # `fleet auth login` browser sign-in
 
-Status: Proposed 2026-11-20, nothing built. Builds on ADR-0042. Task T13 in the Phase 2 plan. The design points below the first section are open.
+Status: Proposed 2026-11-20, nothing built. Builds on ADR-0042. This is the fleet auth login task of the Phase 2 plan. The design points below the first section are open.
 
 ## Context
 

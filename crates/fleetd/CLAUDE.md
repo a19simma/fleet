@@ -104,4 +104,4 @@
 ## Sandbox traps
 
 - **`bg_command` and runner `setsid` tests fail in the sandbox.** The sandbox has no `kill` binary, and these tests shell out to it. They fail the same way on `main`. Run them on a host with `kill`, and do not patch the tests around the sandbox.
-- **`passwd` home is field index 5.** `passwd_uid_home` in `shell.rs` read field 4 (gecos) as the home and opened shells in the wrong directory. The fields are `name:pw:uid:gid:gecos:home:shell`; after taking the uid with `nth(1)`, the home is `nth(2)`. A test must use a gecos value that differs from the home.
+- **`passwd` home is field index 5.** The old `passwd_uid_home` in `shell.rs` read field 4 (gecos) as the home and opened shells in the wrong directory. The fields are `name:pw:uid:gid:gecos:home:shell`; `passwd_account` takes the uid with `nth(2)` and the gid with `next()`, then reads the home with `nth(1)`, which skips gecos. A test must use a gecos value that differs from the home.
