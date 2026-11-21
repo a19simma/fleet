@@ -4,14 +4,14 @@
 //! `ListShellTargets` supplies the choices. One target, or an explicit job id, skips the picker.
 //! Several targets without a terminal on standard input refuse with fixed text. Every printed
 //! server field goes through [`Scrub`]. A refusal prints fixed text and never a server message
-//! or the job id the User typed. Shell output is the User's own session and is written as the
-//! bytes arrive, so a terminal program works; no byte of it is logged. The terminal leaves raw
+//! or the job id the User typed. Shell output is untrusted terminal input and is filtered by default;
+//! no byte of it is logged. The terminal leaves raw
 //! mode on every exit path through a drop guard, including a panic and a signal.
 //!
 //! Signal handlers for resize and stop requests are set up once the server has accepted the
 //! open, so Ctrl-C and SIGTERM keep their default effect while the targets are listed and the
-//! picker runs. Shell output goes through the [`OutputFilter`] with `--as-admin` (off with
-//! `--raw-output`) or with `--filter-output`; otherwise it is written as it arrives. A data
+//! picker runs. Shell output goes through the [`OutputFilter`] for every User unless
+//! `--raw-output` is given, which writes it as it arrives. A data
 //! frame over `SHELL_FRAME_MAX` is refused. When a shell that opened ends, for any reason, the
 //! terminal gets a reset sequence that leaves the alternate screen and the mouse, bracketed
 //! paste and hidden-cursor modes.
@@ -93,19 +93,17 @@ pub struct ExecArgs {
     /// Use the admin override: list and open any box. The audit row records it.
     #[arg(long)]
     pub as_admin: bool,
-    /// Write shell output to the terminal as it arrives, even with `--as-admin`.
-    #[arg(long, conflicts_with = "filter_output")]
-    pub raw_output: bool,
-    /// Drop terminal control strings and reply-eliciting sequences from shell output.
+    /// Write shell output to the terminal as it arrives. Without it the CLI drops terminal
+    /// control strings and reply-eliciting sequences.
     #[arg(long)]
-    pub filter_output: bool,
+    pub raw_output: bool,
 }
 
 impl ExecArgs {
-    /// True when shell output goes through the [`OutputFilter`]: always with `--filter-output`,
-    /// and with `--as-admin` unless `--raw-output` is given.
+    /// True when shell output goes through the [`OutputFilter`]: for every User unless
+    /// `--raw-output` is given.
     pub(crate) const fn filters_output(&self) -> bool {
-        self.filter_output || (self.as_admin && !self.raw_output)
+        !self.raw_output
     }
 }
 
@@ -861,7 +859,7 @@ where
 }
 
 /// Opens the caller's own box home, sends `typed_ahead` as the first input and runs the shell
-/// until it ends. Nothing is listed or picked.
+/// until it ends, with output filtered. Nothing is listed or picked.
 ///
 /// The standard input reader thread that [`system`] starts has no way to stop. After this call
 /// returns it swallows the next chunk the User types, so the caller reads no more standard input.
@@ -887,7 +885,7 @@ pub(crate) async fn open_home(
     let settings = Settings {
         interactive: tty,
         deadline,
-        filter_output: false,
+        filter_output: true,
     };
     session(client, (&chosen, false), settings, console, typed_ahead).await
 }
@@ -1435,7 +1433,6 @@ mod tests {
             job_id: None,
             as_admin: false,
             raw_output: false,
-            filter_output: false,
         };
         run(
             &mut client,
@@ -1720,20 +1717,57 @@ mod tests {
         assert_eq!(filtered(&[b"hi\x1b[2"]), b"hi");
     }
 
+    fn parsed(extra: &[&str]) -> ExecArgs {
+        let mut full = vec!["fleet", "exec"];
+        full.extend_from_slice(extra);
+        match Cli::try_parse_from(full).unwrap().command {
+            crate::Command::Exec(args) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    async fn osc52_session(extra: &[&str]) -> Vec<u8> {
+        let script = vec![
+            (0, opened_frame()),
+            (0, ServerFrame::Data(b"a\x1b]52;c;ZXZpbA==\x07b".to_vec())),
+            (0, exited(Some(0))),
+        ];
+        let mut out = Vec::new();
+        let (result, _) = drive(
+            script,
+            fake(false),
+            || mpsc::channel(1).1,
+            (&mut out, parsed(extra).filters_output()),
+        )
+        .await;
+        result.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_session_without_admin_drops_osc_52_by_default() {
+        let mut expected = b"ab".to_vec();
+        expected.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(osc52_session(&[]).await, expected);
+    }
+
+    #[tokio::test]
+    async fn raw_output_passes_osc_52_through() {
+        let mut expected = b"a\x1b]52;c;ZXZpbA==\x07b".to_vec();
+        expected.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(osc52_session(&["--raw-output"]).await, expected);
+    }
+
+    #[tokio::test]
+    async fn an_admin_session_drops_osc_52_unless_raw_output() {
+        let mut expected = b"ab".to_vec();
+        expected.extend_from_slice(TERMINAL_RESET);
+        assert_eq!(osc52_session(&["--as-admin"]).await, expected);
+        assert!(osc52_session(&["--as-admin", "--raw-output"]).await.len() > expected.len());
+    }
+
     #[test]
-    fn output_is_filtered_by_default_only_for_an_admin() {
-        let args = |extra: &[&str]| {
-            let mut full = vec!["fleet", "exec"];
-            full.extend_from_slice(extra);
-            match Cli::try_parse_from(full).unwrap().command {
-                crate::Command::Exec(args) => args,
-                _ => unreachable!(),
-            }
-        };
-        assert!(!args(&[]).filters_output());
-        assert!(args(&["--as-admin"]).filters_output());
-        assert!(!args(&["--as-admin", "--raw-output"]).filters_output());
-        assert!(args(&["--filter-output"]).filters_output());
-        assert!(Cli::try_parse_from(["fleet", "exec", "--raw-output", "--filter-output"]).is_err());
+    fn filter_output_is_not_a_flag() {
+        assert!(Cli::try_parse_from(["fleet", "exec", "--filter-output"]).is_err());
     }
 }
