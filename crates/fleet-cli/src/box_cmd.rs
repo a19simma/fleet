@@ -16,7 +16,7 @@ use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
     AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
-    GetMyBoxRequest, ListLoginsRequest, ListManagedBoxesRequest, LoginState, ManagedBoxInfo,
+    GetMyBoxRequest, Job, ListLoginsRequest, ListManagedBoxesRequest, LoginState, ManagedBoxInfo,
     MyBoxInfo,
 };
 use tonic::service::interceptor::InterceptedService;
@@ -107,7 +107,14 @@ pub(crate) fn refuse_logins(status: &Status) -> CliError {
 }
 
 const MANY_LOGINS: &str = "you have several Claude logins, choose one with --login <name>";
+const NO_READY_LOGIN: &str =
+    "none of your Claude logins is ready, sign in with: fleet box setup, or pass --no-login";
+const LOGIN_LIST_FAILED: &str =
+    "could not read your Claude logins, try again or pass --no-login to submit without one";
 const BAD_LOGIN_NAME: &str = "login name is invalid";
+const LOGIN_NEEDS_CLAUDE: &str = "--login needs the claude agent";
+const LOGIN_DROPPED: &str =
+    "the server did not attach the login you named, the Job may run without it";
 
 /// Which Claude login a submit names, decided before any request goes out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,42 +134,83 @@ impl LoginChoice {
     ///
     /// # Errors
     ///
-    /// Returns [`CliError::Usage`] with fixed text when the name breaks the [`LoginName`] rule.
+    /// Returns [`CliError::Usage`] with fixed text when the name breaks the [`LoginName`] rule,
+    /// checked first, or when a login is named for an agent other than Claude.
     pub(crate) fn from_flags(
         login: Option<&str>,
         no_login: bool,
         agent: Option<&str>,
     ) -> Result<Self, CliError> {
-        if no_login || agent.is_some_and(|agent| agent != "claude") {
+        let named = login
+            .map(|raw| LoginName::new(raw).map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into())))
+            .transpose()?;
+        let other_agent = agent.is_some_and(|agent| agent != "claude");
+        if named.is_some() && other_agent {
+            return Err(CliError::Usage(LOGIN_NEEDS_CLAUDE.into()));
+        }
+        if no_login || other_agent {
             return Ok(Self::Skip);
         }
-        login.map_or(Ok(Self::Only), |raw| {
-            LoginName::new(raw)
-                .map(Self::Named)
-                .map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into()))
-        })
+        Ok(named.map_or(Self::Only, Self::Named))
     }
 }
 
 fn only_login(logins: &[ClaudeLoginInfo]) -> Result<String, CliError> {
-    match logins {
-        [] => Ok(String::new()),
-        [only] => Ok(only.name.clone()),
-        _ => Err(CliError::Refused(MANY_LOGINS)),
+    let mut ready = logins
+        .iter()
+        .filter(|login| login.state == LoginState::Ready as i32);
+    match (ready.next(), ready.next()) {
+        (None, _) if logins.is_empty() => Ok(String::new()),
+        (None, _) => Err(CliError::Refused(NO_READY_LOGIN)),
+        (Some(only), None) => Ok(only.name.clone()),
+        (Some(_), Some(_)) => Err(CliError::Refused(MANY_LOGINS)),
     }
+}
+
+fn login_list_failed(status: &Status) -> Result<String, CliError> {
+    if status.code() == Code::Unimplemented {
+        Ok(String::new())
+    } else {
+        Err(CliError::Refused(LOGIN_LIST_FAILED))
+    }
+}
+
+/// Compares the login a submit named with the one the server recorded on the Job.
+///
+/// On a mismatch it writes the Job id and the cancel command to `warn` and refuses, because the
+/// Job is already queued.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] with fixed text when the Job's login differs from `requested`,
+/// and [`CliError::Io`] when writing fails.
+pub(crate) fn check_job_login(
+    requested: &str,
+    job: &Job,
+    scrub: &Scrub,
+    warn: &mut impl Write,
+) -> Result<(), CliError> {
+    if requested.is_empty() || job.claude_login == requested {
+        return Ok(());
+    }
+    let id = scrub.ident(&job.job_id);
+    writeln!(warn, "{LOGIN_DROPPED}")?;
+    writeln!(warn, "job: {id}")?;
+    writeln!(warn, "cancel it with: fleet cancel {id}")?;
+    Err(CliError::Refused(LOGIN_DROPPED))
 }
 
 /// The `claude_login` field of a submit. Empty means no login.
 ///
-/// A User with no login, and a server that cannot list logins for this token (`UNIMPLEMENTED`
-/// from an older server, `PERMISSION_DENIED` for the shared client token, `NOT_FOUND` or
-/// `FAILED_PRECONDITION` without a box), leave the Job with no login: the submit is the one
-/// made before logins existed.
+/// Only a server that does not know logins (`UNIMPLEMENTED` from an older server) leaves the Job
+/// with no login: the submit is the one made before logins existed. Any other failure to list
+/// refuses until the User passes `--no-login`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Refused`] with fixed text when the User has several logins and chose
-/// none, and the refusal of [`logins`] for any other server error.
+/// Returns [`CliError::Refused`] with fixed text when the User has several ready logins and
+/// chose none, when logins exist and none is ready, and when the list fails for any reason but
+/// `UNIMPLEMENTED`.
 pub(crate) async fn submit_login(
     client: &mut LoginsClient,
     choice: &LoginChoice,
@@ -172,18 +220,7 @@ pub(crate) async fn submit_login(
         LoginChoice::Named(name) => Ok(name.as_str().to_owned()),
         LoginChoice::Only => match client.list_logins(ListLoginsRequest {}).await {
             Ok(reply) => only_login(&reply.into_inner().logins),
-            Err(status)
-                if matches!(
-                    status.code(),
-                    Code::Unimplemented
-                        | Code::PermissionDenied
-                        | Code::NotFound
-                        | Code::FailedPrecondition
-                ) =>
-            {
-                Ok(String::new())
-            }
-            Err(status) => Err(refuse_logins(&status)),
+            Err(status) => login_list_failed(&status),
         },
     }
 }
@@ -411,9 +448,10 @@ mod login_choice_tests {
 
     use super::*;
 
-    fn info(name: &str) -> ClaudeLoginInfo {
+    fn info(name: &str, state: LoginState) -> ClaudeLoginInfo {
         ClaudeLoginInfo {
             name: name.to_owned(),
+            state: state as i32,
             ..ClaudeLoginInfo::default()
         }
     }
@@ -422,9 +460,107 @@ mod login_choice_tests {
     fn the_default_login_is_empty_with_none_and_refused_with_several() {
         assert_eq!(only_login(&[]).ok().as_deref(), Some(""));
         assert!(matches!(
-            only_login(&[info("work"), info("home")]),
+            only_login(&[
+                info("work", LoginState::Ready),
+                info("home", LoginState::Ready)
+            ]),
             Err(CliError::Refused(MANY_LOGINS))
         ));
-        assert_eq!(only_login(&[info("work")]).ok().as_deref(), Some("work"));
+        assert_eq!(
+            only_login(&[info("work", LoginState::Ready)])
+                .ok()
+                .as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn a_default_counts_only_ready_logins() {
+        assert_eq!(
+            only_login(&[
+                info("old", LoginState::AuthFailed),
+                info("work", LoginState::Ready)
+            ])
+            .ok()
+            .as_deref(),
+            Some("work")
+        );
+        assert!(matches!(
+            only_login(&[info("work", LoginState::Pending)]),
+            Err(CliError::Refused(NO_READY_LOGIN))
+        ));
+        assert!(matches!(
+            only_login(&[
+                info("a", LoginState::AuthFailed),
+                info("b", LoginState::Pending)
+            ]),
+            Err(CliError::Refused(NO_READY_LOGIN))
+        ));
+        assert!(NO_READY_LOGIN.contains("--no-login"));
+    }
+
+    #[test]
+    fn only_an_unimplemented_login_list_fails_open() {
+        assert_eq!(
+            login_list_failed(&Status::new(Code::Unimplemented, "x"))
+                .ok()
+                .as_deref(),
+            Some("")
+        );
+        for code in [
+            Code::PermissionDenied,
+            Code::NotFound,
+            Code::FailedPrecondition,
+            Code::Unavailable,
+            Code::Internal,
+        ] {
+            assert!(
+                matches!(
+                    login_list_failed(&Status::new(code, "x")),
+                    Err(CliError::Refused(text)) if text.contains("--no-login")
+                ),
+                "{code:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_login_is_checked_before_the_agent() {
+        assert!(matches!(
+            LoginChoice::from_flags(Some("bad name"), false, Some("codex")),
+            Err(CliError::Usage(text)) if text == BAD_LOGIN_NAME
+        ));
+        assert!(matches!(
+            LoginChoice::from_flags(Some("work"), false, Some("codex")),
+            Err(CliError::Usage(text)) if text == LOGIN_NEEDS_CLAUDE
+        ));
+        assert_eq!(
+            LoginChoice::from_flags(None, false, Some("codex")).ok(),
+            Some(LoginChoice::Skip)
+        );
+        assert!(matches!(
+            LoginChoice::from_flags(Some("work"), false, Some("claude")),
+            Ok(LoginChoice::Named(_))
+        ));
+    }
+
+    #[test]
+    fn a_job_that_dropped_the_login_is_flagged() {
+        let mut job = Job {
+            job_id: "job-9".into(),
+            ..Job::default()
+        };
+        let mut warning = Vec::new();
+        let result = check_job_login("work", &job, &Scrub::default(), &mut warning);
+        assert!(matches!(result, Err(CliError::Refused(LOGIN_DROPPED))));
+        let text = String::from_utf8_lossy(&warning).into_owned();
+        assert!(text.contains("job-9"), "{text}");
+        assert!(text.contains("fleet cancel job-9"), "{text}");
+
+        job.claude_login = "work".into();
+        let mut quiet = Vec::new();
+        assert!(check_job_login("work", &job, &Scrub::default(), &mut quiet).is_ok());
+        assert!(check_job_login("", &Job::default(), &Scrub::default(), &mut quiet).is_ok());
+        assert_eq!(quiet.len(), 0);
     }
 }

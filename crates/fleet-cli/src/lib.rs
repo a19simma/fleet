@@ -1885,6 +1885,7 @@ async fn dispatch(
             let scrub = session.scrub;
             let mut logins = session.logins;
             let claude_login = box_cmd::submit_login(&mut logins, &choice).await?;
+            let requested_login = claude_login.clone();
             let mut client = session.jobs;
             let job = client
                 .submit_job(SubmitJobRequest {
@@ -1905,6 +1906,7 @@ async fn dispatch(
                 let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
             }
             writeln!(out, "{}", scrub.ident(&job.job_id))?;
+            box_cmd::check_job_login(&requested_login, &job, &scrub, &mut std::io::stderr())?;
         }
         Command::Jobs { state, limit } => {
             let state = state.as_deref().map(parse_state).transpose()?;

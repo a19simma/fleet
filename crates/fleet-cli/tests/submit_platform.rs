@@ -239,3 +239,17 @@ async fn no_platform_layer_takes_no_value() -> TestResult {
     assert_eq!(sent(&recorder)?.len(), 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_login_the_server_drops_fails_with_the_job_id_and_cancel_command() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let out = fleet(&url, &["--login", "work"]).await?;
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(sent(&recorder)?[0].claude_login, "work");
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("did not attach the login"), "{stderr}");
+    assert!(stderr.contains("fleet cancel job-1"), "{stderr}");
+    assert!(!stderr.contains("work"), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout)?, "job-1\n");
+    Ok(())
+}
