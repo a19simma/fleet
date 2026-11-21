@@ -596,7 +596,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn startup_runs_one_sweep_not_two() {
-        let (mut full, mut fast) = intervals(Duration::from_secs(1800), Duration::from_secs(10));
+        let (mut full, mut fast) = intervals(Duration::from_mins(30), Duration::from_secs(10));
         full.tick().await;
         let early = tokio::time::timeout(Duration::from_secs(1), fast.tick()).await;
         assert!(early.is_err());

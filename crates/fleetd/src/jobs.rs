@@ -4508,7 +4508,7 @@ mod token_wiring_tests {
         async fn the_whole_run_budget_is_the_adr_total() {
             let rig = Rig::new();
             let setup = rig.wire(AgentLauncher::Systemd);
-            assert_eq!(setup.budget(), Some(Duration::from_secs(1200)));
+            assert_eq!(setup.budget(), Some(Duration::from_mins(20)));
         }
     }
 }

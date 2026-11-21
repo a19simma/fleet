@@ -1068,7 +1068,7 @@ mod tests {
             |text: &str| Config::resolve(Some(text), &env_of(&[])).map(|c| c.agent_timeout);
         assert_eq!(
             Config::resolve(None, &env_of(&[])).unwrap().agent_timeout,
-            Duration::from_secs(1800)
+            Duration::from_mins(30)
         );
         assert_eq!(
             timeout("agent_timeout_secs = 1").unwrap(),
@@ -1086,7 +1086,7 @@ mod tests {
             |text: &str| Config::resolve(Some(text), &env_of(&[])).map(|c| c.ci_deadline);
         assert_eq!(
             Config::resolve(None, &env_of(&[])).unwrap().ci_deadline,
-            Duration::from_secs(900)
+            Duration::from_mins(15)
         );
         assert_eq!(
             deadline("ci_deadline_secs = 1").unwrap(),
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(cfg.socket_path, PathBuf::from("fleetd.sock"));
         assert_eq!(cfg.box_name, None);
         assert_eq!(cfg.queue_max_bytes, 256 * 1024 * 1024);
-        assert_eq!(cfg.queue_max_age, Duration::from_secs(14 * 86_400));
+        assert_eq!(cfg.queue_max_age, Duration::from_hours(14 * 24));
         assert_eq!(cfg.hook_events.len(), 7);
         assert!(cfg.hook_events.iter().any(|e| e == "PostToolUse"));
         assert!(cfg.hook_events.iter().any(|e| e == "PostToolUseFailure"));
