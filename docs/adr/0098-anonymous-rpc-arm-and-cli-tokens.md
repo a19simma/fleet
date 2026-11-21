@@ -1,6 +1,6 @@
 # Anonymous RPC arm and CLI tokens
 
-Status: Accepted 2026-11-21, nothing built. Amends ADR-0042 and ADR-0072. Serves ADR-0097.
+Status: Accepted 2026-11-21, server side built and wired (migration, token expiry, `FleetCliLogin` RPCs, the `Anonymous` arm, the reaper sweep). The approval page and the CLI are not built. Amends ADR-0042 and ADR-0072. Serves ADR-0097.
 
 ## Context
 
@@ -18,7 +18,7 @@ Every gRPC path today needs a credential. `requirement()` in `crates/fleet-serve
 
 Any other path stays `Unknown` and is refused, including a method added to `FleetCliLogin` later. `RevokeOwnCliToken` in the same service has its own Person arm, listed below. On these three paths the `authorization`, `x-fleet-session` and `x-fleet-csrf` headers are ignored: a bearer token or a session header neither helps nor hurts the request, and the handler never reads a `Caller`. The public listener keeps refusing the session header on every other path. The three RPCs sit in `WRITE_RPCS`, and `owner_reads.rs::CLASSIFIED` tags them `anonymous`, a new tag next to `scoped`. The session-only list in `session_arm.rs` is unchanged, because an anonymous path is not session-only.
 
-`FleetCliLogin.RevokeOwnCliToken` is a Person RPC in `WRITE_RPCS`, tagged `scoped`. A token revokes itself only, and only when its origin is `cli_login`; a web token, another user's token and an unknown id get one fixed `NOT_FOUND`.
+`FleetCliLogin.RevokeOwnCliToken` is a Person RPC in `WRITE_RPCS`, tagged `scoped`. The request names no id: the calling token revokes itself, and only when its origin is `cli_login`. A web token and a session get one fixed `NOT_FOUND`.
 
 Abuse limits stand in for the missing credential: per-IP start limits, a global pending cap, and fixed refusal strings that never echo input (ADR-0097). `READ_RPCS` stays at 49 entries and `WRITE_RPCS` grows from 61 to 65.
 

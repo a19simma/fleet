@@ -120,7 +120,7 @@ enum AuthKind {
 }
 
 // token_id, token_label and token_created_at are set for AUTH_KIND_API_TOKEN only. The server
-// stores no token expiry and no last-use time. capabilities is sorted. The shared client token
+// reports no token expiry and stores no last-use time. capabilities is sorted. The shared client token
 // acts as the bootstrap user.
 message WhoAmIReply {
   int64 user_id = 1;
@@ -2495,3 +2495,75 @@ message ShellTargetInfo {
 message ListShellTargetsReply {
   repeated ShellTargetInfo targets = 1;
 }
+
+// Command-line sign-in (ADR-0097, ADR-0098). StartCliLogin, PollCliLogin and ExchangeCliLogin are
+// anonymous: they ignore any credential. RevokeOwnCliToken needs a per-user API token or a
+// session. Every refusal carries a fixed message.
+service FleetCliLogin {
+  rpc StartCliLogin(StartCliLoginRequest) returns (StartCliLoginReply);
+  rpc PollCliLogin(PollCliLoginRequest) returns (PollCliLoginReply);
+  rpc ExchangeCliLogin(ExchangeCliLoginRequest) returns (ExchangeCliLoginReply);
+  rpc RevokeOwnCliToken(RevokeOwnCliTokenRequest) returns (RevokeOwnCliTokenReply);
+}
+
+enum CliLoginFlow {
+  CLI_LOGIN_FLOW_UNSPECIFIED = 0;
+  CLI_LOGIN_FLOW_LOOPBACK = 1;
+  CLI_LOGIN_FLOW_DEVICE = 2;
+}
+
+// A loopback start sends code_challenge (PKCE S256), state, port and label. A device start sends
+// label only.
+message StartCliLoginRequest {
+  CliLoginFlow flow = 1;
+  string code_challenge = 2;
+  string state = 3;
+  uint32 port = 4;
+  string label = 5;
+}
+
+// A loopback reply sets handle. A device reply sets sign_in_code, poll_secret and interval_secs.
+message StartCliLoginReply {
+  string handle = 1;
+  string sign_in_code = 2;
+  string poll_secret = 3;
+  uint32 interval_secs = 4;
+  uint32 expires_in_secs = 5;
+}
+
+message PollCliLoginRequest {
+  string poll_secret = 1;
+}
+
+enum CliPollStatus {
+  CLI_POLL_STATUS_UNSPECIFIED = 0;
+  CLI_POLL_STATUS_PENDING = 1;
+  CLI_POLL_STATUS_SLOW_DOWN = 2;
+  CLI_POLL_STATUS_APPROVED = 3;
+  CLI_POLL_STATUS_DENIED = 4;
+}
+
+// token is set once, with status APPROVED. interval_secs is set with SLOW_DOWN.
+message PollCliLoginReply {
+  CliPollStatus status = 1;
+  uint32 interval_secs = 2;
+  string token = 3;
+  int64 token_id = 4;
+  int64 expires_at_ms = 5;
+}
+
+message ExchangeCliLoginRequest {
+  string auth_code = 1;
+  string code_verifier = 2;
+}
+
+message ExchangeCliLoginReply {
+  string token = 1;
+  int64 token_id = 2;
+  int64 expires_at_ms = 3;
+}
+
+// Revokes the calling token. It names no id: only a CLI token can revoke itself.
+message RevokeOwnCliTokenRequest {}
+
+message RevokeOwnCliTokenReply {}

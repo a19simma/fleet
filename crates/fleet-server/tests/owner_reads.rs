@@ -663,6 +663,10 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetLogins", "ReportLogin:box-only"),
     ("FleetMyBox", "AddMyBox:scoped"),
     ("FleetMyBox", "GetMyBox:scoped"),
+    ("FleetCliLogin", "StartCliLogin:anonymous"),
+    ("FleetCliLogin", "PollCliLogin:anonymous"),
+    ("FleetCliLogin", "ExchangeCliLogin:anonymous"),
+    ("FleetCliLogin", "RevokeOwnCliToken:scoped"),
 ];
 
 #[test]

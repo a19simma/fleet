@@ -196,13 +196,13 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 
 ## Amendment (ADR-0097, ADR-0098)
 
-Status: accepted 2026-11-21, nothing built.
+Status: accepted 2026-11-21, the rows below are built and wired; the approval page is not built.
 
 | Service | RPC | Scope | Caller rule |
 |---|---|---|---|
 | `FleetCliLogin` | `StartCliLogin` | Anonymous | No credential. `authorization` and session headers are ignored. Limited per client IP and globally (ADR-0098). |
 | `FleetCliLogin` | `PollCliLogin` | Anonymous | Holds the poll secret of one device sign-in; an unknown, expired or redeemed secret gets one fixed answer (ADR-0097). |
 | `FleetCliLogin` | `ExchangeCliLogin` | Anonymous | Holds the one-shot auth code and the PKCE verifier of one loopback sign-in (ADR-0097). |
-| `FleetCliLogin` | `RevokeOwnCliToken` | Client | Per-user API token that revokes itself, only when its origin is `cli_login`. Nothing else (ADR-0098). |
+| `FleetCliLogin` | `RevokeOwnCliToken` | Client | The calling per-user API token revokes itself, only when its origin is `cli_login`. The request names no id (ADR-0098). |
 
 `api_tokens` gains `origin` (`web` or `cli_login`) and a nullable `expires_at`. The token lookup refuses an expired token. Approval of a CLI sign-in is a session-only web page, not an RPC.

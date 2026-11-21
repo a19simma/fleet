@@ -288,7 +288,7 @@ async fn a_credential_limit_failure_requeues_and_the_next_claim_picks_the_other_
 
 #[sqlx::test]
 async fn report_job_reads_receive_time_from_the_store_clock(pool: PgPool) {
-    let behind = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+    let behind = SystemTime::now() - Duration::from_hours(40 * 24);
     let mut w = world_with(pool, Some(Arc::new(ManualClock::new(behind)))).await;
     let err = w
         .fail(Some(JobErrorClass::CredentialLimit.into()))

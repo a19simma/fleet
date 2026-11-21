@@ -1,6 +1,6 @@
 # `fleet auth login` browser sign-in
 
-Status: Accepted 2026-11-21, nothing built. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
+Status: Accepted 2026-11-21, server store and `FleetCliLogin` RPCs built and wired. The approval page, the CLI commands and the token storage are not built. Builds on ADR-0042 and ADR-0072. The anonymous gRPC arm, the token origin and the per-user cap are in ADR-0098. This is the fleet auth login task of the Phase 2 plan.
 
 ## Context
 

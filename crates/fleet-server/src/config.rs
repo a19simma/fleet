@@ -1743,7 +1743,7 @@ mod tests {
     fn update_poll_secs_defaults_and_enforces_its_range() {
         assert_eq!(
             with_update(&[]).unwrap().update_poll,
-            Duration::from_secs(900)
+            Duration::from_mins(15)
         );
         for (value, ok) in [
             ("59", false),

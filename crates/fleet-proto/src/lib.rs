@@ -779,6 +779,57 @@ impl std::fmt::Debug for v1::CreateDeviceCodeReply {
     }
 }
 
+impl std::fmt::Debug for v1::StartCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartCliLoginReply")
+            .field("handle", &"<redacted>")
+            .field("sign_in_code", &"<redacted>")
+            .field("poll_secret", &"<redacted>")
+            .field("interval_secs", &self.interval_secs)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::PollCliLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollCliLoginRequest")
+            .field("poll_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::PollCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollCliLoginReply")
+            .field("status", &self.status)
+            .field("interval_secs", &self.interval_secs)
+            .field("token", &"<redacted>")
+            .field("token_id", &self.token_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::ExchangeCliLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeCliLoginRequest")
+            .field("auth_code", &"<redacted>")
+            .field("code_verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for v1::ExchangeCliLoginReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeCliLoginReply")
+            .field("token", &"<redacted>")
+            .field("token_id", &self.token_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
 /// Generated `fleet.v1` messages and services.
 #[expect(
     missing_docs,

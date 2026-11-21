@@ -92,6 +92,7 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
+mod cli_login;
 mod enrol;
 mod identity;
 mod logins;
@@ -351,6 +352,7 @@ pub struct FleetService {
     hosts: Option<HostService>,
     box_admin: Option<managed_boxes::BoxAdmin>,
     my_box: Option<my_box::MyBox>,
+    cli_logins: crate::cred::cli_login::CliLogins,
     shell: Option<shell::ShellRelay>,
     capabilities: Capabilities,
     update: UpdateRelay,
@@ -381,6 +383,10 @@ impl FleetService {
     pub fn new(store: Store) -> Self {
         Self {
             capabilities: Capabilities::new(store.pool().clone()),
+            cli_logins: crate::cred::cli_login::CliLogins::new(
+                store.pool().clone(),
+                Arc::new(crate::cred::clock::SystemClock),
+            ),
             store,
             credentials: None,
             environments: None,
@@ -394,6 +400,13 @@ impl FleetService {
                 .with_installation_tokens()
                 .with_box_tokens(),
         }
+    }
+
+    /// Replaces the CLI sign-in store, for tests that drive its clock or limits.
+    #[must_use]
+    pub fn with_cli_logins(mut self, cli_logins: crate::cred::cli_login::CliLogins) -> Self {
+        self.cli_logins = cli_logins;
+        self
     }
 
     /// Sets the redactor that masks secrets in the evidence of a reported work attempt. The
@@ -2604,6 +2617,8 @@ fn routes(
         fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
             .max_decoding_message_size(SHELL_MESSAGE_MAX);
     let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
+    let cli_login =
+        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
     let profiles =
@@ -2633,6 +2648,7 @@ fn routes(
         .add_service(logins)
         .add_service(box_shell)
         .add_service(account)
+        .add_service(cli_login)
         .add_service(identity)
 }
 

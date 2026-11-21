@@ -391,6 +391,14 @@ fn spawn_sweeps(
     (reaper, retention)
 }
 
+/// The bearer check for the gRPC listeners: both static tokens, the user lookup and the proxy hop
+/// count the anonymous sign-in limits read.
+fn bearer_auth(config: &Config, users: Users) -> BearerAuth {
+    BearerAuth::new(&config.token, config.client_token.as_ref())
+        .with_users(users)
+        .with_trusted_hops(config.trusted_proxy_hops)
+}
+
 /// Runs the server for `config`. Startup notices are logged before any connection is made.
 async fn run_with(config: Config) -> Result<(), BoxError> {
     warn_repo_hosts_ignored(&config);
@@ -448,7 +456,7 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
         reconciler,
     } = managed_boxes(&config, &pool, stop_rx.clone(), kube::Client::try_default()).await?;
     let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
-    let auth = BearerAuth::new(&config.token, config.client_token.as_ref()).with_users(users);
+    let auth = bearer_auth(&config, users);
     let internal_server = internal_server(
         Internal {
             store: store.clone(),
@@ -702,7 +710,7 @@ async fn main() -> ExitCode {
     }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "fleet-server failed");

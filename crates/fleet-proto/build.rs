@@ -16,6 +16,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "fleet.v1.EnrolBoxRequest",
         "fleet.v1.EnrolBoxResponse",
         "fleet.v1.CreateDeviceCodeReply",
+        "fleet.v1.StartCliLoginReply",
+        "fleet.v1.PollCliLoginRequest",
+        "fleet.v1.PollCliLoginReply",
+        "fleet.v1.ExchangeCliLoginRequest",
+        "fleet.v1.ExchangeCliLoginReply",
     ]);
     tonic_prost_build::configure().compile_with_config(
         config,
