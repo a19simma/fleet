@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn refuses_each_hostile_row() {
         let over = "a".repeat(MAX_LOGIN_NAME_BYTES + 1);
-        let rows: [(&str, LoginNameError); 14] = [
+        let rows: [(&str, LoginNameError); 24] = [
             ("", LoginNameError::Empty),
             (&over, LoginNameError::TooLong),
             ("a/b", LoginNameError::BadCharacter),
@@ -116,6 +116,16 @@ mod tests {
             ("a\r\nb", LoginNameError::BadCharacter),
             ("a\n", LoginNameError::BadCharacter),
             ("a\\b", LoginNameError::BadCharacter),
+            ("a\tb", LoginNameError::BadCharacter),
+            ("a$b", LoginNameError::BadCharacter),
+            ("a;b", LoginNameError::BadCharacter),
+            ("a`b", LoginNameError::BadCharacter),
+            ("a\u{85}b", LoginNameError::BadCharacter),
+            ("a\u{2028}b", LoginNameError::BadCharacter),
+            ("~", LoginNameError::BadCharacter),
+            ("a=b", LoginNameError::BadCharacter),
+            ("a'b", LoginNameError::BadCharacter),
+            ("a\"b", LoginNameError::BadCharacter),
             ("-work", LoginNameError::LeadingHyphen),
             ("--help", LoginNameError::LeadingHyphen),
         ];
