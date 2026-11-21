@@ -383,6 +383,30 @@ pub async fn run_with_env(
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
+    let shell = production_shell(&config.jobs_dir);
+    run_with_shell(config, env, shell, shutdown).await
+}
+
+fn production_shell(jobs_dir: &Path) -> ShellService {
+    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemd::DEFAULT_SYSTEMCTL);
+    ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir))).with_job_liveness(
+        Arc::new(SystemdJobLiveness::new(systemd::DEFAULT_SYSTEMCTL)),
+        JOB_POLL,
+    )
+}
+
+/// Runs the daemon like [`run_with_env`] with `shell` serving the Box shell sessions of a
+/// managed box. A test passes a service built on local seams; production passes the systemd one.
+///
+/// # Errors
+///
+/// Fails like [`run`].
+pub async fn run_with_shell(
+    config: Config,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    shell: ShellService,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
     tokio::pin!(shutdown);
     let managed =
         match enrol_at_boot(&config, check_managed_env(&config, env), shutdown.as_mut()).await? {
@@ -446,13 +470,8 @@ pub async fn run_with_env(
         &config.claude_bin,
         &renew_signal,
     );
-    let shell_task = start_shell_service(
-        managed.is_some(),
-        token.as_ref(),
-        env,
-        &config.jobs_dir,
-        &renew_signal,
-    );
+    let shell_task =
+        start_shell_service(managed.is_some(), token.as_ref(), env, shell, &renew_signal);
     let expiry = Expiry::default();
     let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
     let outcome = run_with_hub(
@@ -536,7 +555,7 @@ fn start_shell_service(
     managed: bool,
     token: Option<&Token>,
     env: &dyn Fn(&str) -> Option<String>,
-    jobs_dir: &Path,
+    service: ShellService,
     stop: &watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
     let token = token.filter(|_| managed)?;
@@ -548,12 +567,6 @@ fn start_shell_service(
             return None;
         }
     };
-    let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemd::DEFAULT_SYSTEMCTL);
-    let service = ShellService::new(Arc::new(launcher), Arc::new(BoxSites::new(jobs_dir)))
-        .with_job_liveness(
-            Arc::new(SystemdJobLiveness::new(systemd::DEFAULT_SYSTEMCTL)),
-            JOB_POLL,
-        );
     Some(tokio::spawn(service.run(
         channel,
         token.clone(),
