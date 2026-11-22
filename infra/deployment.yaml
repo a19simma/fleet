@@ -75,7 +75,7 @@ spec:
             - name: FLEET_BOXES_IMAGE
               value: "harbor.simonmalm.com/fleet/fleet-box@sha256:05b4a34d98f7fc31d5247a1c43385fa291272e8ea8641680d77622d990aef6c8"
             - name: FLEET_BOXES_STORAGE_CLASS
-              value: longhorn
+              value: lvm-local-nvme
             - name: FLEET_BOXES_SCRATCH_STORAGE_CLASS
               value: lvm-local-nvme
             - name: FLEET_BOXES_SERVER_URL

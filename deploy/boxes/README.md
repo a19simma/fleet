@@ -1,6 +1,6 @@
 # Managed Box cluster manifests (drafts)
 
-Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` ships none of these kinds (ADR-0025: `infra/` carries only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount in `fleet-server`). Homelab owns the cluster objects through GitOps (ADR-0108, accepted): it copies these files, edits the placeholders and syncs them from its own repository. Storage uses the existing classes `longhorn` (home) and `lvm-local-nvme` (scratch), set through `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS` in `infra/deployment.yaml`. `storageclass.yaml`, `loop-pvs.sh`, `loop-pvs.yaml` and `reset-slot.sh` are superseded by that choice and kept as history; homelab does not apply them. Design: ADR-0088 (provisioning), ADR-0089 (enrolment), ADR-0091 (storage), ADR-0092 (admission and network floor).
+Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` ships none of these kinds (ADR-0025: `infra/` carries only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount in `fleet-server`). Homelab owns the cluster objects through GitOps (ADR-0108, accepted): it copies these files, edits the placeholders and syncs them from its own repository. Storage uses the existing classes `lvm-local-nvme` for home and scratch (Longhorn cannot attach on the sandbox node), set through `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS` in `infra/deployment.yaml`. `storageclass.yaml`, `loop-pvs.sh`, `loop-pvs.yaml` and `reset-slot.sh` are superseded by that choice and kept as history; homelab does not apply them. Design: ADR-0088 (provisioning), ADR-0089 (enrolment), ADR-0091 (storage), ADR-0092 (admission and network floor).
 
 | File | Kind | Purpose |
 |---|---|---|
@@ -141,7 +141,7 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_HOME_MOUNT_PATH` | `/home/box` | `home_mount_path` |
 | `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
 | `FLEET_BOXES_SCRATCH_SIZE` | `8Gi` | `scratch_size` |
-| `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `longhorn` | `home_storage_class` |
+| `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `lvm-local-nvme` | `home_storage_class` |
 | `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch`; `infra/deployment.yaml` sets `lvm-local-nvme` | `scratch_storage_class` |
 | `FLEET_BOXES_SERVER_URL` | unset | `server_url` |
 | `FLEET_BOXES_ENROL_URL` | unset | `enrol_url` |
