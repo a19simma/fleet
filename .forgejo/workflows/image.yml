@@ -4,12 +4,17 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: existing vX.Y.Z tag to build and publish
+        required: false
 
 env:
   REGISTRY: harbor.simonmalm.com/fleet
 
 jobs:
   build-server:
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -20,8 +25,8 @@ jobs:
       ARCH: ${{ matrix.arch }}
       NAME: fleet-server
       DOCKERFILE: Dockerfile.fleet-server
-      REF: ${{ github.ref_name }}
-      REF_TYPE: ${{ github.ref_type }}
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
       SHA: ${{ github.sha }}
     steps:
       - name: checkout
@@ -55,7 +60,7 @@ jobs:
           fi
           docker build --platform "linux/$ARCH" -f "$DOCKERFILE" \
             --build-arg VERSION="$version" \
-            --build-arg REVISION="$SHA" \
+            --build-arg REVISION="$(git rev-parse HEAD)" \
             -t "$REGISTRY/$NAME:$version-$ARCH" .
           docker push "$REGISTRY/$NAME:$version-$ARCH"
       - name: logout
@@ -63,6 +68,7 @@ jobs:
         run: docker logout harbor.simonmalm.com || true
 
   build-ui:
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,8 +79,8 @@ jobs:
       ARCH: ${{ matrix.arch }}
       NAME: fleet-ui
       DOCKERFILE: Dockerfile.fleet-ui
-      REF: ${{ github.ref_name }}
-      REF_TYPE: ${{ github.ref_type }}
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
       SHA: ${{ github.sha }}
     steps:
       - name: checkout
@@ -108,7 +114,7 @@ jobs:
           fi
           docker build --platform "linux/$ARCH" -f "$DOCKERFILE" \
             --build-arg VERSION="$version" \
-            --build-arg REVISION="$SHA" \
+            --build-arg REVISION="$(git rev-parse HEAD)" \
             -t "$REGISTRY/$NAME:$version-$ARCH" .
           docker push "$REGISTRY/$NAME:$version-$ARCH"
       - name: logout
@@ -120,8 +126,8 @@ jobs:
     runs-on: docker
     env:
       NAME: fleet-server
-      REF: ${{ github.ref_name }}
-      REF_TYPE: ${{ github.ref_type }}
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
       SHA: ${{ github.sha }}
     steps:
       - name: tooling
@@ -152,7 +158,12 @@ jobs:
           fi
           image="$REGISTRY/$NAME"
           for t in $tags; do
-            docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
+            if docker manifest inspect "$image:$version-arm64" >/dev/null 2>&1; then
+              docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
+            else
+              echo "no arm64 image for $version, publishing amd64 only" >&2
+              docker manifest create "$image:$t" --amend "$image:$version-amd64"
+            fi
             docker manifest push --purge "$image:$t"
           done
       - name: logout
@@ -164,8 +175,8 @@ jobs:
     runs-on: docker
     env:
       NAME: fleet-ui
-      REF: ${{ github.ref_name }}
-      REF_TYPE: ${{ github.ref_type }}
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
       SHA: ${{ github.sha }}
     steps:
       - name: tooling
@@ -196,7 +207,12 @@ jobs:
           fi
           image="$REGISTRY/$NAME"
           for t in $tags; do
-            docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
+            if docker manifest inspect "$image:$version-arm64" >/dev/null 2>&1; then
+              docker manifest create "$image:$t" --amend "$image:$version-amd64" --amend "$image:$version-arm64"
+            else
+              echo "no arm64 image for $version, publishing amd64 only" >&2
+              docker manifest create "$image:$t" --amend "$image:$version-amd64"
+            fi
             docker manifest push --purge "$image:$t"
           done
       - name: logout
