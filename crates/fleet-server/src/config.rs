@@ -56,8 +56,8 @@ mod internal_client;
 mod web_origins;
 
 pub use boxes::{
-    BOX_SHELL_VAR, BOXES_IMAGE_VAR, BOXES_NAMESPACE_VAR, BOXES_SCRATCH_STORAGE_CLASS_VAR,
-    BOXES_STORAGE_CLASS_VAR,
+    BOX_SHELL_VAR, BOXES_ENROL_URL_VAR, BOXES_IMAGE_VAR, BOXES_NAMESPACE_VAR,
+    BOXES_SCRATCH_STORAGE_CLASS_VAR, BOXES_SERVER_URL_VAR, BOXES_STORAGE_CLASS_VAR,
 };
 pub use internal_client::{
     ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, ENROL_LISTEN_VAR,
@@ -679,7 +679,8 @@ pub struct Config {
     pub enrol_listen: Option<SocketAddr>,
     /// Managed Box settings from `FLEET_BOXES_IMAGE` (a digest-pinned image reference, which
     /// turns boxes on), `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS` and
-    /// `FLEET_BOXES_SCRATCH_STORAGE_CLASS`. `None` when the image is unset or empty. Boxes need
+    /// `FLEET_BOXES_SCRATCH_STORAGE_CLASS`, `FLEET_BOXES_SERVER_URL` and `FLEET_BOXES_ENROL_URL`.
+    /// `None` when the image is unset or empty. Boxes need
     /// [`Self::enrol_listen`] and refuse start without it, and an override without the image
     /// refuses start too.
     pub boxes: Option<BoxesConfig>,
@@ -1182,7 +1183,8 @@ impl Config {
     /// `FLEET_INTERNAL_*` identity setting without a listener that uses it refuses start.
     /// `FLEET_BOXES_IMAGE` must be a digest-pinned reference (`repo@sha256:<64 hex>`) and
     /// requires `FLEET_ENROL_LISTEN`; `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS` and
-    /// `FLEET_BOXES_SCRATCH_STORAGE_CLASS` must be DNS-1123 names and require the image.
+    /// `FLEET_BOXES_SCRATCH_STORAGE_CLASS` must be DNS-1123 names, and `FLEET_BOXES_SERVER_URL` and
+    /// `FLEET_BOXES_ENROL_URL` must be `https` origins; all of them require the image.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|var| std::env::var(var).ok())
     }

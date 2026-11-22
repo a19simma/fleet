@@ -219,6 +219,10 @@ pub struct BoxesSettings {
     pub termination_grace_seconds: i64,
     /// Digest-pinned box image, parsed by [`ImageRef::new`].
     pub image: String,
+    /// `https` URL of the server the box reports to, passed to the guest as `FLEET_SERVER_URL`.
+    pub server_url: Option<String>,
+    /// `https` URL of the enrolment listener, passed to the guest as `FLEETD_ENROL_URL`.
+    pub enrol_url: Option<String>,
 }
 
 impl BoxesSettings {
@@ -239,6 +243,8 @@ impl BoxesSettings {
             image_pull_secret: "harbor-registry".to_owned(),
             termination_grace_seconds: 60,
             image: image.into(),
+            server_url: None,
+            enrol_url: None,
         }
     }
 }
@@ -261,6 +267,8 @@ pub struct BoxesConfig {
     image_pull_secret: String,
     termination_grace_seconds: i64,
     image: ImageRef,
+    server_url: Option<String>,
+    enrol_url: Option<String>,
 }
 
 fn dns_subdomain(value: &str) -> bool {
@@ -277,6 +285,16 @@ fn audience(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_NAME_BYTES
         && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn https_origin(value: &str) -> bool {
+    let Some(host) = value.strip_prefix("https://") else {
+        return false;
+    };
+    value.len() <= MAX_NAME_BYTES
+        && !host.is_empty()
+        && host.bytes().all(|b| b.is_ascii_graphic())
+        && !host.contains(['/', '@', '?', '#', '\\'])
 }
 
 fn quantity(value: &str) -> bool {
@@ -323,6 +341,8 @@ impl BoxesConfig {
             image_pull_secret,
             termination_grace_seconds,
             image,
+            server_url,
+            enrol_url,
         } = settings;
         let image = ImageRef::new(&image)?;
         let bad = ConfigError::InvalidField;
@@ -367,6 +387,11 @@ impl BoxesConfig {
         if !(1..=MAX_TERMINATION_GRACE_SECONDS).contains(&termination_grace_seconds) {
             return Err(bad("termination_grace_seconds"));
         }
+        for (field, value) in [("server_url", &server_url), ("enrol_url", &enrol_url)] {
+            if value.as_deref().is_some_and(|v| !https_origin(v)) {
+                return Err(bad(field));
+            }
+        }
         Ok(Self {
             namespace,
             runtime_class,
@@ -383,6 +408,8 @@ impl BoxesConfig {
             image_pull_secret,
             termination_grace_seconds,
             image,
+            server_url,
+            enrol_url,
         })
     }
 
@@ -454,6 +481,16 @@ impl BoxesConfig {
     /// Pod `terminationGracePeriodSeconds`.
     pub const fn termination_grace_seconds(&self) -> i64 {
         self.termination_grace_seconds
+    }
+
+    /// `https` URL of the server the box reports to, when set.
+    pub fn server_url(&self) -> Option<&str> {
+        self.server_url.as_deref()
+    }
+
+    /// `https` URL of the enrolment listener, when set.
+    pub fn enrol_url(&self) -> Option<&str> {
+        self.enrol_url.as_deref()
     }
 
     /// The digest-pinned box image.

@@ -252,3 +252,31 @@ fn settings_flow_into_the_pod_and_the_pvc() {
         assert!(pvc_json.contains(want), "{want}");
     }
 }
+
+#[test]
+fn guest_urls_become_the_container_env() {
+    let mut settings = BoxesSettings::defaults(IMAGE);
+    settings.server_url = Some("https://fleet.example".into());
+    settings.enrol_url = Some("https://fleet-enrol.example".into());
+    let pod = manifest(&pod(
+        &spec("sbx-7", 42),
+        &BoxesConfig::new(settings).unwrap(),
+    ));
+    assert_eq!(
+        pod["spec"]["containers"][0]["env"],
+        json!([
+            {"name": "FLEET_SERVER_URL", "value": "https://fleet.example"},
+            {"name": "FLEETD_MANAGED", "value": "1"},
+            {"name": "FLEETD_ENROL_URL", "value": "https://fleet-enrol.example"},
+        ])
+    );
+    assert!(
+        manifest(&pod_default())["spec"]["containers"][0]
+            .get("env")
+            .is_none()
+    );
+}
+
+fn pod_default() -> k8s_openapi::api::core::v1::Pod {
+    pod(&spec("sbx-7", 42), &config())
+}

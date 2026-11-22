@@ -605,3 +605,36 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** the job token is read-only on the repository.
 **Answer:** a new secret `BOXES_PR_TOKEN`. The step skips when it is unset. The maintainer creates it.
 **By:** agent. **Record:** ADR-0107.
+
+## 2026-11-22: box pin follow-up
+
+**Question:** which storage classes do boxes use?
+**Why now:** ADR-0091 assumed fleet-owned StorageClass objects and loop-device PVs.
+**Answer:** the existing `longhorn` (home) and `lvm-local-nvme` (scratch), set through `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS` in `infra/deployment.yaml`. `storageclass.yaml`, `loop-pvs.*` and `reset-slot.sh` are marked superseded, not deleted.
+**By:** user. **Record:** ADR-0108.
+
+**Question:** who owns the static box cluster objects?
+**Why now:** ADR-0108 was a draft with an operator app and hand apply as options.
+**Answer:** no operator. Homelab owns them through GitOps. ADR-0108 is Accepted. Quota 11 pods and 21 PVCs and `fleet-box-static` stay with homelab.
+**By:** user. **Record:** ADR-0108.
+
+**Question:** how does the enrol URL reach box pods, and how is TLS handled?
+**Why now:** fleetd managed mode needs an https enrol URL and the listener is plain h2c.
+**Answer:** `https://fleet-enrol.simonmalm.com` through the cluster gateway (homelab adds the route). The 7073 Service port carries `appProtocol: kubernetes.io/h2c` (already set). The server reads new `FLEET_BOXES_SERVER_URL` and `FLEET_BOXES_ENROL_URL` and puts `FLEET_SERVER_URL`, `FLEETD_MANAGED=1` and `FLEETD_ENROL_URL` in the pod env. The image no longer bakes them; a `PassEnvironment=` drop-in hands them to fleetd.
+**By:** user (URL, route), agent (env mechanism). **Record:** ADR-0107.
+
+**Question:** how does the box image digest reach `FLEET_BOXES_IMAGE`?
+**Why now:** this replaces the pull request decision of the `boxes-enable` entries above.
+**Answer:** no CI pin PR. `build-box` prints the digest in the job summary. The coordinator runs `pin-image.sh` at release. `BOXES_PR_TOKEN`, `BOX_SERVER_URL` and `BOX_ENROL_URL` are gone from the workflow and docs. The release docs gain a step to bump the workspace version before tagging.
+**By:** user. **Record:** ADR-0107.
+
+**Question:** may `FLEET_BOXES_*` overrides be set while `FLEET_BOXES_IMAGE` is empty?
+**Why now:** the Deployment must carry the storage classes and URLs while boxes stay off until a digest is pinned, and the server refused any override without the image.
+**Options:** keep the refusal and set the overrides only at pin time; ignore overrides while the image is unset.
+**Answer:** ignore them. The image stays the single on switch, and the pin then changes one value. The startup test now asserts the override is ignored.
+**By:** agent. **Record:** `crates/fleet-server/src/config/boxes.rs`.
+
+**Question:** which ADR numbers do the next planned ADRs take?
+**Why now:** 0108 is taken.
+**Answer:** own-box concurrency is ADR-0109 and box facts is ADR-0110. Later lanes use them.
+**By:** user. **Record:** this entry.

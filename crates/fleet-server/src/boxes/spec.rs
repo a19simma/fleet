@@ -23,7 +23,7 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, EphemeralVolumeSource, LocalObjectReference,
+    Container, EmptyDirVolumeSource, EnvVar, EphemeralVolumeSource, LocalObjectReference,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate,
     PersistentVolumeClaimVolumeSource, Pod, PodSpec, ProjectedVolumeSource, ResourceRequirements,
     SecurityContext, ServiceAccountTokenProjection, Toleration, Volume, VolumeDevice, VolumeMount,
@@ -245,6 +245,23 @@ fn storage(size: &str) -> VolumeResourceRequirements {
     }
 }
 
+fn guest_env(config: &BoxesConfig) -> Option<Vec<EnvVar>> {
+    let var = |name: &str, value: &str| EnvVar {
+        name: name.to_owned(),
+        value: Some(value.to_owned()),
+        value_from: None,
+    };
+    let mut env = Vec::new();
+    if let Some(url) = config.server_url() {
+        env.push(var("FLEET_SERVER_URL", url));
+    }
+    if let Some(url) = config.enrol_url() {
+        env.push(var("FLEETD_MANAGED", "1"));
+        env.push(var("FLEETD_ENROL_URL", url));
+    }
+    (!env.is_empty()).then_some(env)
+}
+
 fn memory_dir(name: &str) -> Volume {
     Volume {
         name: name.to_owned(),
@@ -320,6 +337,7 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
         name: CONTAINER_NAME.to_owned(),
         image: Some(config.image().as_str().to_owned()),
         command: Some(vec![BOX_COMMAND.to_owned()]),
+        env: guest_env(config),
         security_context: Some(SecurityContext {
             privileged: Some(true),
             ..SecurityContext::default()

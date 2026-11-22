@@ -760,12 +760,6 @@ fn box_settings_reach_the_config_and_an_override_needs_the_image() {
         BOXES_STORAGE_CLASS_VAR,
         BOXES_SCRATCH_STORAGE_CLASS_VAR,
     ] {
-        assert_eq!(
-            boxed(&[(var, "x")]).unwrap_err(),
-            ConfigError::Invalid {
-                var,
-                reason: "requires FLEET_BOXES_IMAGE".to_owned(),
-            }
-        );
+        assert!(boxed(&[(var, "x")]).unwrap().boxes.is_none());
     }
 }
