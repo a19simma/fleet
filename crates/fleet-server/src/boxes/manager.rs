@@ -13,25 +13,34 @@
 //! (ADR-0091). Inferred, not part of the design: [`START_BOUND_SECS`] of 180 s and a pass
 //! every [`RECONCILE_INTERVAL`].
 //!
+//! With the box lifecycle on (ADR-0111, `BoxesConfig::scratch_persistent`) the same pass also
+//! pauses idle boxes, resumes paused ones and expires the owner's scratch and home volumes, all
+//! under the same lock. A pause deletes the pod, keeps the row `paused` and starts the owner's
+//! volume clocks. A resume moves the row to `creating` and clears the clocks in one transaction
+//! before it ensures the scratch claim, so an expiry racing a resume deletes nothing. A resume
+//! with no free slot leaves the row `paused` and retries with a backoff.
+//!
 //! [`BoxManagerError`] holds fixed reasons only. No client value reaches its `Display`.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::config::BoxesConfig;
+use super::lifecycle::Lifecycle;
 use super::platform::{BoxPlatform, CreatedPod, PlatformError, PodInfo};
 use super::spec::{BoxSpec, ManagedBoxName, OwnerId};
 use crate::managed_box::{
     ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName, PodUid, RetireReason,
 };
+use crate::owner_volume::OwnerVolumes;
 
 /// Box slots: the most live Managed Boxes at once. The `ResourceQuota` `pods: 10` in
 /// `deploy/boxes/` matches it (ADR-0088, ADR-0091).
@@ -42,6 +51,12 @@ pub const BOXES_LOCK_KEY: i64 = 0x666c_6565_7442_6f78;
 
 /// How long a box may stay `starting` before the reconciler gives up on it, in seconds.
 pub const START_BOUND_SECS: i64 = 180;
+
+/// First wait before a resume that found no free slot tries again.
+pub const RESUME_BACKOFF_START: Duration = Duration::from_secs(5);
+
+/// Longest wait between resume attempts of a box that waits for a slot.
+pub const RESUME_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 /// Pause between reconcile passes in the server binary.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -114,11 +129,12 @@ enum Why {
     PodMissing,
     PodFailed,
     Deleted,
+    ResumeFailed,
 }
 
 impl Why {
     #[cfg(test)]
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::CreateFailed,
         Self::PodRecordFailed,
         Self::CreateInterrupted,
@@ -126,6 +142,7 @@ impl Why {
         Self::PodMissing,
         Self::PodFailed,
         Self::Deleted,
+        Self::ResumeFailed,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -137,6 +154,7 @@ impl Why {
             Self::PodMissing => "pod_missing",
             Self::PodFailed => "pod_failed",
             Self::Deleted => "deleted",
+            Self::ResumeFailed => "resume_failed",
         }
     }
 
@@ -151,6 +169,16 @@ pub struct ReconcileReport {
     /// Rows moved to `failed_start`: a `starting` row past [`START_BOUND_SECS`], or a
     /// `requested` or `creating` row left by an interrupted create.
     pub failed_start: u32,
+    /// Boxes moved from `ready` to `paused` with their pod deleted.
+    pub paused: u32,
+    /// Boxes moved from `paused` to `creating` with a new pod.
+    pub resumed: u32,
+    /// Paused boxes with work that found no free slot.
+    pub resume_waiting: u32,
+    /// Scratch claims deleted at their expiry.
+    pub scratch_deleted: u32,
+    /// Home volumes deleted at their expiry.
+    pub home_expired: u32,
     /// Rows moved to `lost` because their pod vanished.
     pub lost: u32,
     /// `draining` rows moved to `gone` because their pod vanished.
@@ -165,6 +193,11 @@ impl ReconcileReport {
     /// Whether the pass changed nothing and met no error.
     pub const fn is_quiet(&self) -> bool {
         self.failed_start == 0
+            && self.paused == 0
+            && self.resumed == 0
+            && self.resume_waiting == 0
+            && self.scratch_deleted == 0
+            && self.home_expired == 0
             && self.lost == 0
             && self.gone == 0
             && self.orphans_deleted == 0
@@ -197,6 +230,16 @@ pub struct BoxManager<P> {
     config: BoxesConfig,
     slots: usize,
     start_bound_secs: i64,
+    lifecycle: Lifecycle,
+    volumes: OwnerVolumes,
+    resume_waits: Mutex<HashMap<i64, ResumeWait>>,
+    resume_backoff: (Duration, Duration),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResumeWait {
+    retry_at: Instant,
+    wait: Duration,
 }
 
 impl<P: BoxPlatform> BoxManager<P> {
@@ -204,6 +247,10 @@ impl<P: BoxPlatform> BoxManager<P> {
     pub fn new(pool: PgPool, platform: P, config: BoxesConfig) -> Self {
         Self {
             store: ManagedBoxes::new(pool.clone()),
+            lifecycle: Lifecycle::new(pool.clone()),
+            volumes: OwnerVolumes::new(pool.clone()),
+            resume_waits: Mutex::new(HashMap::new()),
+            resume_backoff: (RESUME_BACKOFF_START, RESUME_BACKOFF_MAX),
             pool,
             platform,
             config,
@@ -224,6 +271,17 @@ impl<P: BoxPlatform> BoxManager<P> {
     pub const fn with_start_bound_secs(mut self, secs: i64) -> Self {
         self.start_bound_secs = secs;
         self
+    }
+
+    /// The same manager with another resume backoff: the first wait and the longest.
+    #[must_use]
+    pub const fn with_resume_backoff(mut self, start: Duration, max: Duration) -> Self {
+        self.resume_backoff = (start, max);
+        self
+    }
+
+    const fn lifecycle_on(&self) -> bool {
+        self.config.scratch_persistent()
     }
 
     async fn lock(&self) -> Result<Transaction<'static, Postgres>, BoxManagerError> {
@@ -267,11 +325,7 @@ impl<P: BoxPlatform> BoxManager<P> {
         if self.store.live_for_owner(owner.get()).await?.is_some() {
             return Err(BoxManagerError::OwnerHasLiveBox);
         }
-        let rows = usize::try_from(self.store.count_live().await?).unwrap_or(usize::MAX);
-        let listed = self.platform.list_pods().await?;
-        let pods = listed.iter().filter(|pod| !pod.phase.is_over()).count();
-        let pods = pods.saturating_add(usize::try_from(listed.skipped).unwrap_or(usize::MAX));
-        if rows.max(pods) >= self.slots {
+        if !self.has_free_slot().await? {
             return Err(BoxManagerError::AtCapacity);
         }
         let row = self.store.create(owner.get()).await?;
@@ -282,6 +336,10 @@ impl<P: BoxPlatform> BoxManager<P> {
         if let Err(e) = self.platform.ensure_home_pvc(&spec).await {
             self.abandon(&row, None, Why::CreateFailed).await;
             return Err(e.into());
+        }
+        if let Err(e) = self.ensure_scratch(&spec).await {
+            self.abandon(&row, None, Why::CreateFailed).await;
+            return Err(e);
         }
         if let Err(e) = self
             .store
@@ -309,6 +367,32 @@ impl<P: BoxPlatform> BoxManager<P> {
         }
     }
 
+    async fn has_free_slot(&self) -> Result<bool, BoxManagerError> {
+        let rows = usize::try_from(self.store.count_live().await?).unwrap_or(usize::MAX);
+        let listed = self.platform.list_pods().await?;
+        let pods = listed.iter().filter(|pod| !pod.phase.is_over()).count();
+        let pods = pods.saturating_add(usize::try_from(listed.skipped).unwrap_or(usize::MAX));
+        Ok(rows.max(pods) < self.slots)
+    }
+
+    async fn ensure_scratch(&self, spec: &BoxSpec) -> Result<(), BoxManagerError> {
+        if !self.lifecycle_on() {
+            return Ok(());
+        }
+        self.platform.ensure_scratch_pvc(spec).await?;
+        self.volumes.pod_created(spec.owner().get()).await?;
+        Ok(())
+    }
+
+    async fn pod_gone(&self, owner_user_id: i64) -> Result<(), BoxManagerError> {
+        if self.lifecycle_on() {
+            self.volumes
+                .pod_gone(owner_user_id, self.config.lifecycle().volume_ttls())
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn record(
         &self,
         row: &ManagedBox,
@@ -328,6 +412,9 @@ impl<P: BoxPlatform> BoxManager<P> {
             .is_err()
         {
             tracing::warn!(box_id = row.id, "box row not moved to failed_start");
+        }
+        if self.pod_gone(row.owner_user_id).await.is_err() {
+            tracing::warn!(box_id = row.id, "owner volume clocks not started");
         }
         if let Some(name) = pod
             && self.platform.delete_pod(name).await.is_err()
@@ -370,14 +457,18 @@ impl<P: BoxPlatform> BoxManager<P> {
         let name = ManagedBoxName::new(row.name.as_str())
             .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
         self.platform.delete_pod(&name).await?;
-        Ok(self
+        let gone = self
             .store
             .retire_revoking(
                 row.id,
                 ManagedBoxState::Gone,
                 Why::Deleted.reason().as_ref(),
             )
-            .await?)
+            .await?;
+        if row.state != ManagedBoxState::Paused {
+            self.pod_gone(row.owner_user_id).await?;
+        }
+        Ok(gone)
     }
 
     /// The newest rows, newest first.
@@ -404,6 +495,10 @@ impl<P: BoxPlatform> BoxManager<P> {
     /// - A labelled pod with no live row: delete it.
     /// - A pass whose listing skipped an unreadable labelled pod changes nothing, since its row
     ///   could not be told apart from a missing pod.
+    /// - A `paused` row with a pod: delete the pod.
+    ///
+    /// With the lifecycle on, the pass ends with the pause, resume, scratch expiry and home
+    /// expiry steps, in that order.
     ///
     /// An item that fails is counted in [`ReconcileReport::errors`] and retried next pass.
     ///
@@ -450,7 +545,239 @@ impl<P: BoxPlatform> BoxManager<P> {
                 }
             }
         }
+        if self.lifecycle_on() {
+            self.lifecycle_passes(&rows, &pods, &mut report).await;
+        }
         Ok(report)
+    }
+
+    async fn lifecycle_passes(
+        &self,
+        rows: &[(ManagedBox, i64)],
+        pods: &[PodInfo],
+        report: &mut ReconcileReport,
+    ) {
+        let by_name: HashMap<&str, &PodInfo> =
+            pods.iter().map(|p| (p.box_name.as_str(), p)).collect();
+        let settled = |result: Result<(), BoxManagerError>, report: &mut ReconcileReport| {
+            if let Err(e) = result {
+                report.errors += 1;
+                tracing::warn!(reason = %e, "box lifecycle step failed");
+            }
+        };
+        for (row, _) in rows
+            .iter()
+            .filter(|(r, _)| r.state == ManagedBoxState::Ready)
+        {
+            if by_name.contains_key(row.name.as_str()) {
+                settled(self.plan_pause(row).await, report);
+            }
+        }
+        match self.store.past_pause_deadline().await {
+            Ok(due) => {
+                for id in due {
+                    settled(self.pause_box(id, report).await, report);
+                }
+            }
+            Err(e) => settled(Err(e.into()), report),
+        }
+        for (row, _) in rows
+            .iter()
+            .filter(|(r, _)| r.state == ManagedBoxState::Paused)
+        {
+            let pod_left = by_name.contains_key(row.name.as_str());
+            settled(self.resume_box(row, pod_left, report).await, report);
+        }
+        settled(self.expire_scratch(report).await, report);
+        settled(self.expire_home(report).await, report);
+    }
+
+    async fn plan_pause(&self, row: &ManagedBox) -> Result<(), BoxManagerError> {
+        let life = self.config.lifecycle();
+        let plan = self
+            .lifecycle
+            .pause_plan(
+                row.id,
+                life.pause_after_ask_secs,
+                life.pause_after_idle_secs,
+            )
+            .await?;
+        let in_secs = plan.filter(|p| !p.blocked).map(|p| p.secs_left);
+        self.store.set_pause_deadline(row.id, in_secs).await?;
+        Ok(())
+    }
+
+    async fn pause_box(
+        &self,
+        id: i64,
+        report: &mut ReconcileReport,
+    ) -> Result<(), BoxManagerError> {
+        let Some(row) = self.store.get(id).await? else {
+            return Ok(());
+        };
+        let life = self.config.lifecycle();
+        let plan = self
+            .lifecycle
+            .pause_plan(id, life.pause_after_ask_secs, life.pause_after_idle_secs)
+            .await?;
+        if plan.is_none_or(|p| p.blocked || p.secs_left > 0) {
+            self.store.set_pause_deadline(id, None).await?;
+            return Ok(());
+        }
+        self.lifecycle
+            .park(row.name.as_str(), row.owner_user_id, life.home_ttl_secs)
+            .await?;
+        match self.store.pause(id, life.volume_ttls()).await {
+            Ok(_) => {}
+            Err(ManagedBoxError::BadTransition) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        report.paused += 1;
+        let name = ManagedBoxName::new(row.name.as_str())
+            .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
+        self.platform.delete_pod(&name).await?;
+        Ok(())
+    }
+
+    fn resume_due(&self, id: i64) -> bool {
+        let waits = self
+            .resume_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waits.get(&id).is_none_or(|w| w.retry_at <= Instant::now())
+    }
+
+    fn note_resume_wait(&self, id: i64) {
+        let (start, max) = self.resume_backoff;
+        let mut waits = self
+            .resume_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let wait = waits
+            .get(&id)
+            .map_or(start, |w| w.wait.saturating_mul(2))
+            .min(max.max(start));
+        waits.insert(
+            id,
+            ResumeWait {
+                retry_at: Instant::now() + wait,
+                wait,
+            },
+        );
+    }
+
+    fn clear_resume_wait(&self, id: i64) {
+        self.resume_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    /// Whether a paused box waits for a free slot: it has work and no pass has resumed it.
+    /// The CLI status shows "waiting for a free box slot" while this is true.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoxManagerError::Store`].
+    pub async fn waiting_for_slot(&self, row: &ManagedBox) -> Result<bool, BoxManagerError> {
+        if row.state != ManagedBoxState::Paused {
+            return Ok(false);
+        }
+        Ok(self
+            .lifecycle
+            .resume_pending(row.owner_user_id, row.name.as_str())
+            .await?)
+    }
+
+    async fn resume_box(
+        &self,
+        row: &ManagedBox,
+        pod_left: bool,
+        report: &mut ReconcileReport,
+    ) -> Result<(), BoxManagerError> {
+        if pod_left
+            || !self
+                .lifecycle
+                .resume_pending(row.owner_user_id, row.name.as_str())
+                .await?
+        {
+            return Ok(());
+        }
+        if !self.resume_due(row.id) {
+            report.resume_waiting += 1;
+            return Ok(());
+        }
+        if !self.has_free_slot().await? {
+            self.note_resume_wait(row.id);
+            report.resume_waiting += 1;
+            return Ok(());
+        }
+        let spec = BoxSpec::new(row.name.as_str(), row.owner_user_id)
+            .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
+        match self.store.resume(row.id).await {
+            Ok(_) => {}
+            Err(ManagedBoxError::BadTransition) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        self.clear_resume_wait(row.id);
+        self.lifecycle
+            .requeue_parked(row.owner_user_id, row.name.as_str())
+            .await?;
+        let started = async {
+            self.platform.ensure_home_pvc(&spec).await?;
+            self.ensure_scratch(&spec).await?;
+            let created = self.platform.create_pod(&spec).await?;
+            self.record(row, &created).await
+        }
+        .await;
+        match started {
+            Ok(_) => {
+                report.resumed += 1;
+                Ok(())
+            }
+            Err(e) => {
+                self.abandon(row, Some(spec.box_name()), Why::ResumeFailed)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn expire_scratch(&self, report: &mut ReconcileReport) -> Result<(), BoxManagerError> {
+        for owner in self.volumes.scratch_due().await? {
+            if self.lifecycle.has_active_pod(owner).await? {
+                continue;
+            }
+            let Ok(id) = OwnerId::new(owner) else {
+                continue;
+            };
+            self.platform.delete_scratch_pvc(id).await?;
+            if self.volumes.expire_scratch(owner).await? {
+                report.scratch_deleted += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn expire_home(&self, report: &mut ReconcileReport) -> Result<(), BoxManagerError> {
+        for owner in self.volumes.home_due().await? {
+            if self.lifecycle.has_active_pod(owner).await? {
+                continue;
+            }
+            let Ok(id) = OwnerId::new(owner) else {
+                continue;
+            };
+            self.platform.delete_scratch_pvc(id).await?;
+            self.platform.delete_home_pvc(id).await?;
+            let paused = self.lifecycle.paused_name(owner).await?;
+            self.lifecycle
+                .expire_home_effects(owner, paused.as_deref())
+                .await?;
+            if self.volumes.expire_home(owner).await? {
+                report.home_expired += 1;
+            }
+        }
+        Ok(())
     }
 
     async fn reconcile_row(
@@ -481,7 +808,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             {
                 self.lose(row, Some(pod), report).await
             }
-            (ManagedBoxState::Draining, Some(pod)) => {
+            (ManagedBoxState::Paused | ManagedBoxState::Draining, Some(pod)) => {
                 Ok(self.platform.delete_pod(&pod.box_name).await?)
             }
             (ManagedBoxState::Draining, None) => {
@@ -494,7 +821,10 @@ impl<P: BoxPlatform> BoxManager<P> {
                     )
                     .await
                 {
-                    Ok(_) => report.gone += 1,
+                    Ok(_) => {
+                        report.gone += 1;
+                        self.pod_gone(row.owner_user_id).await?;
+                    }
                     Err(ManagedBoxError::BadTransition) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -524,6 +854,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             Err(e) => return Err(e.into()),
         }
         report.lost += 1;
+        self.pod_gone(row.owner_user_id).await?;
         if let Some(pod) = pod {
             self.platform.delete_pod(&pod.box_name).await?;
         }
@@ -547,6 +878,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             Err(e) => return Err(e.into()),
         }
         report.failed_start += 1;
+        self.pod_gone(row.owner_user_id).await?;
         if let Some(pod) = pod {
             self.platform.delete_pod(&pod.box_name).await?;
         }
@@ -599,6 +931,11 @@ pub async fn run_reconciler<P: BoxPlatform>(
             Ok(report) if report.is_quiet() => {}
             Ok(report) => tracing::warn!(
                 failed_start = report.failed_start,
+                paused = report.paused,
+                resumed = report.resumed,
+                resume_waiting = report.resume_waiting,
+                scratch_deleted = report.scratch_deleted,
+                home_expired = report.home_expired,
                 lost = report.lost,
                 gone = report.gone,
                 orphans_deleted = report.orphans_deleted,

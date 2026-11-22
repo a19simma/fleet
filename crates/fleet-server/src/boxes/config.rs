@@ -32,6 +32,12 @@ pub const ALLOWED_RUNTIME_CLASSES: [&str; 1] = ["kata-qemu"];
 /// Largest scratch request in MiB, the cap of the claim policy (ADR-0111).
 pub const MAX_SCRATCH_MIB: u64 = 8 * 1024;
 
+/// Pause delay after a checkpoint ack on an open Ask, in seconds (ADR-0111).
+pub const DEFAULT_PAUSE_AFTER_ASK_SECS: i64 = 10 * 60;
+
+/// Pause delay after the last Job finished, in seconds (ADR-0111).
+pub const DEFAULT_PAUSE_AFTER_IDLE_SECS: i64 = 15 * 60;
+
 const DIGEST_PREFIX: &str = "sha256:";
 const DIGEST_HEX_LEN: usize = 64;
 
@@ -283,9 +289,46 @@ impl ScratchAccessMode {
     }
 }
 
+/// The box lifecycle timers (ADR-0111), global for now. The server reads every timestamp from
+/// the Postgres clock, so a test shifts stored timestamps and shortens these values instead of
+/// faking a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleConfig {
+    /// Seconds after the checkpoint ack of an open Ask before the box pauses.
+    pub pause_after_ask_secs: i64,
+    /// Seconds after the last Job finished before the box pauses.
+    pub pause_after_idle_secs: i64,
+    /// Seconds after the pod is gone before the scratch claim is deleted.
+    pub scratch_ttl_secs: i64,
+    /// Seconds after the pod is gone before the home volume is deleted.
+    pub home_ttl_secs: i64,
+}
+
+impl Default for LifecycleConfig {
+    fn default() -> Self {
+        Self {
+            pause_after_ask_secs: DEFAULT_PAUSE_AFTER_ASK_SECS,
+            pause_after_idle_secs: DEFAULT_PAUSE_AFTER_IDLE_SECS,
+            scratch_ttl_secs: crate::owner_volume::DEFAULT_SCRATCH_TTL_SECS,
+            home_ttl_secs: crate::owner_volume::DEFAULT_HOME_TTL_SECS,
+        }
+    }
+}
+
+impl LifecycleConfig {
+    /// The owner volume clocks that start when a pod goes away.
+    pub const fn volume_ttls(&self) -> crate::owner_volume::VolumeTtls {
+        crate::owner_volume::VolumeTtls {
+            scratch_secs: self.scratch_ttl_secs,
+            home_secs: self.home_ttl_secs,
+        }
+    }
+}
+
 /// Validated Managed Box configuration. Every field passed [`BoxesConfig::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxesConfig {
+    lifecycle: LifecycleConfig,
     namespace: String,
     runtime_class: String,
     service_account: String,
@@ -441,6 +484,7 @@ impl BoxesConfig {
             }
         }
         Ok(Self {
+            lifecycle: LifecycleConfig::default(),
             namespace,
             runtime_class,
             service_account,
@@ -468,6 +512,18 @@ impl BoxesConfig {
     pub const fn with_scratch_persistent(mut self, persistent: bool) -> Self {
         self.scratch_persistent = persistent;
         self
+    }
+
+    /// Replaces the lifecycle timers.
+    #[must_use]
+    pub const fn with_lifecycle(mut self, lifecycle: LifecycleConfig) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The lifecycle timers. The lifecycle runs only while [`Self::scratch_persistent`] is on.
+    pub const fn lifecycle(&self) -> LifecycleConfig {
+        self.lifecycle
     }
 
     /// Namespace every box lives in.

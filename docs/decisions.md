@@ -748,3 +748,27 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** `blkid -p` finds no signature: format. ext4: `e2fsck -p`, exit above 1 fails. Any other signature: refuse. Device and mount point are arguments so the test can stub them.
 **By:** agent. **Record:** `docker-data.sh`.
 
+## 2026-11-22: box lifecycle build choices (lane lifecycle-manager)
+
+**Question:** which switch turns the manager passes on?
+**Options:** a second flag; `FLEET_BOXES_LIFECYCLE`, which already turns on the persistent scratch volume.
+**Answer:** the existing flag. Pause without a persistent scratch claim loses the Docker cache and leaks nothing worth a second switch. With it off, behaviour is unchanged.
+**By:** agent. **Record:** `boxes/config.rs`, `boxes/manager.rs`.
+
+**Question:** what happens to the Job that waits on an Ask when the pod is deleted?
+**Why now:** the lease reaper marks an expired `RUNNING` Job `LOST` and the Ask reaper cancels the open Ask of a Job that is not `RUNNING`, so ADR-0111's "the lease requeues" loses the Ask.
+**Options:** let the lease expire; a new job state; park the Job `RUNNING` with an extended lease.
+**Answer:** park it `RUNNING` with an extended lease, requeue it (no box, no lease) at resume. Home expiry fails it with a fixed reason. No new state, no change to the reapers.
+**By:** agent. **Record:** `boxes/lifecycle.rs`, ADR-0111.
+
+**Question:** how do tests move the clock?
+**Answer:** durations are injectable in `LifecycleConfig`; tests backdate stored timestamps with SQL, because the server reads the Postgres clock.
+**By:** agent. **Record:** `tests/it/box_lifecycle_manager.rs`.
+
+**Question:** where does the resume backoff live?
+**Answer:** in memory per manager instance, 5 seconds doubling to 300. A restart resets it, which only costs one early retry.
+**By:** agent. **Record:** `boxes/manager.rs`.
+
+**Question:** which logins does home expiry mark `auth_failed`?
+**Answer:** the owner's Claude logins that are not bound to an `own-` box and not tombstoned.
+**By:** agent. **Record:** `boxes/lifecycle.rs`.
