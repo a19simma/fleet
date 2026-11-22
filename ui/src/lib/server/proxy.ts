@@ -10,9 +10,31 @@ const HOP_BY_HOP = new Set([
 	'host'
 ]);
 
-const PORTED_EXACT: ReadonlySet<string> = new Set(['/', '/healthz', '/readyz', '/login', '/boxes', '/jobs', '/account', '/tokens']);
+const PORTED_EXACT: ReadonlySet<string> = new Set([
+	'/',
+	'/healthz',
+	'/readyz',
+	'/login',
+	'/boxes',
+	'/jobs',
+	'/account',
+	'/tokens',
+	'/decisions',
+	'/decisions/review',
+	'/manifest.webmanifest',
+	'/icon.svg',
+	'/service-worker.js'
+]);
 
-const PORTED_PATTERNS: readonly RegExp[] = [/^\/_app\//, /^\/jobs\/[^/]+$/, /^\/jobs\/[^/]+\/timing$/, /^\/jobs\/[^/]+\/timing\/log$/];
+const PORTED_PATTERNS: readonly RegExp[] = [
+	/^\/_app\//,
+	/^\/decisions\/[^/]+$/,
+	/^\/decisions\/[^/]+\/state$/,
+	/^\/asks\/[^/]+\/v\/\d+\/img\/[0-9a-f]{64}$/,
+	/^\/jobs\/[^/]+$/,
+	/^\/jobs\/[^/]+\/timing$/,
+	/^\/jobs\/[^/]+\/timing\/log$/
+];
 
 const ALWAYS_PROXIED_PREFIXES: readonly string[] = ['/passkey/', '/jobs/new/'];
 
