@@ -14,11 +14,14 @@
 use std::future::Future;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
-use kube::api::{DeleteParams, ListParams, PostParams};
+use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
 
-use super::{BoxPlatform, CreatedPod, MAX_LISTED_PODS, PlatformError, PodInfo, PodList, PodPhase};
+use super::{
+    BoxPlatform, CreatedPod, MAX_LISTED_PODS, PlatformError, PodInfo, PodList, PodPhase, PvcState,
+    VolumeKind,
+};
 use crate::boxes::config::BoxesConfig;
 use crate::boxes::spec::{self, BoxSpec, LABEL_MANAGED_BOX, ManagedBoxName, OwnerId};
 
@@ -128,6 +131,18 @@ fn gone_is_ok<T>(result: Result<T, Failure>) -> Result<(), PlatformError> {
     }
 }
 
+/// Reads a claim's state. A claim with a deletion timestamp is absent.
+fn pvc_state(pvc: &PersistentVolumeClaim) -> PvcState {
+    if pvc.metadata.deletion_timestamp.is_some() {
+        return PvcState::Absent;
+    }
+    match pvc.status.as_ref().and_then(|s| s.phase.as_deref()) {
+        Some("Pending") => PvcState::Pending,
+        Some("Bound") => PvcState::Bound,
+        _ => PvcState::Lost,
+    }
+}
+
 fn pod_info(pod: Pod) -> Result<PodInfo, PlatformError> {
     let name = pod.metadata.name.ok_or(PlatformError::InvalidResponse)?;
     let uid = pod.metadata.uid.ok_or(PlatformError::InvalidResponse)?;
@@ -190,6 +205,61 @@ impl BoxPlatform for KubePlatform {
         )
     }
 
+    async fn ensure_scratch_pvc(&self, spec: &BoxSpec) -> Result<(), PlatformError> {
+        let pvc = spec::scratch_pvc(spec, &self.config);
+        match self
+            .call(self.pvcs().create(&Self::post_params(), &pvc))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(failure) if failure.status() == Some(409) => Ok(()),
+            Err(failure) => Err(failure.into_error()),
+        }
+    }
+
+    async fn delete_scratch_pvc(&self, owner: OwnerId) -> Result<(), PlatformError> {
+        let name = owner.scratch_pvc_name();
+        let pvc = match self.call(self.pvcs().get(&name)).await {
+            Ok(pvc) => pvc,
+            Err(failure) if failure.status() == Some(404) => return Ok(()),
+            Err(failure) => return Err(failure.into_error()),
+        };
+        if pvc.metadata.deletion_timestamp.is_some() {
+            return Ok(());
+        }
+        if let Some(volume) = pvc.spec.and_then(|s| s.volume_name) {
+            let patch = Patch::Merge(serde_json::json!({
+                "spec": { "persistentVolumeReclaimPolicy": "Delete" }
+            }));
+            let params = PatchParams {
+                field_manager: Some(FIELD_MANAGER.to_owned()),
+                ..PatchParams::default()
+            };
+            let volumes: Api<PersistentVolume> = Api::all(self.client.clone());
+            gone_is_ok(self.call(volumes.patch(&volume, &params, &patch)).await)?;
+        }
+        gone_is_ok(
+            self.call(self.pvcs().delete(&name, &DeleteParams::default()))
+                .await,
+        )
+    }
+
+    async fn get_pvc_state(
+        &self,
+        owner: OwnerId,
+        kind: VolumeKind,
+    ) -> Result<PvcState, PlatformError> {
+        let name = match kind {
+            VolumeKind::Home => owner.home_pvc_name(),
+            VolumeKind::Scratch => owner.scratch_pvc_name(),
+        };
+        match self.call(self.pvcs().get(&name)).await {
+            Ok(pvc) => Ok(pvc_state(&pvc)),
+            Err(failure) if failure.status() == Some(404) => Ok(PvcState::Absent),
+            Err(failure) => Err(failure.into_error()),
+        }
+    }
+
     async fn list_pods(&self) -> Result<PodList, PlatformError> {
         let params = ListParams::default()
             .labels(LABEL_MANAGED_BOX)
@@ -233,6 +303,23 @@ mod tests {
     use crate::boxes::config::BoxesSettings;
 
     const IMAGE: &str = "registry.example/fleet/fleet-box@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_terminating_claim_reads_absent() {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaimStatus;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        let mut pvc = PersistentVolumeClaim {
+            status: Some(PersistentVolumeClaimStatus {
+                phase: Some("Bound".to_owned()),
+                ..PersistentVolumeClaimStatus::default()
+            }),
+            ..PersistentVolumeClaim::default()
+        };
+        assert_eq!(pvc_state(&pvc), PvcState::Bound);
+        pvc.metadata.deletion_timestamp =
+            serde_json::from_value::<Time>(serde_json::json!("2026-01-01T00:00:00Z")).ok();
+        assert_eq!(pvc_state(&pvc), PvcState::Absent);
+    }
 
     #[tokio::test]
     async fn debug_hides_the_client() {

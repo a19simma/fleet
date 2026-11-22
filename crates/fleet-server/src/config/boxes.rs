@@ -9,7 +9,7 @@
 //! in [`super::Config::from_lookup`]. Every refusal names the variable and holds a fixed
 //! reason: no value is echoed.
 
-use crate::boxes::{BoxesConfig, BoxesSettings, ConfigError as BoxesError};
+use crate::boxes::{BoxesConfig, BoxesSettings, ConfigError as BoxesError, ScratchAccessMode};
 
 use super::ConfigError;
 
@@ -25,6 +25,11 @@ pub const BOXES_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_STORAGE_CLASS";
 /// Variable that overrides the storage class of the scratch block volume (default
 /// `fleet-box-scratch`).
 pub const BOXES_SCRATCH_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_SCRATCH_STORAGE_CLASS";
+
+/// Variable that sets the access mode of the persistent scratch claim: `rwop` (the default,
+/// `ReadWriteOncePod`) or `rwo` (`ReadWriteOnce`, the fallback when the lvm driver refuses
+/// `ReadWriteOncePod` on `Block` volumes). Ignored while the lifecycle is off.
+pub(super) const BOXES_SCRATCH_ACCESS_MODE_VAR: &str = "FLEET_BOXES_SCRATCH_ACCESS_MODE";
 
 /// Variable that turns the Box shell on (`on`) or off (`off`, the default). The shell needs
 /// Managed Boxes.
@@ -104,6 +109,16 @@ pub(super) fn resolve(
     }
     settings.server_url = server.1;
     settings.enrol_url = enrol.1;
+    settings.scratch_access_mode = match present(lookup, BOXES_SCRATCH_ACCESS_MODE_VAR).as_deref() {
+        None | Some("rwop") => ScratchAccessMode::ReadWriteOncePod,
+        Some("rwo") => ScratchAccessMode::ReadWriteOnce,
+        Some(_) => {
+            return Err(ConfigError::Invalid {
+                var: BOXES_SCRATCH_ACCESS_MODE_VAR,
+                reason: "must be rwop or rwo".to_owned(),
+            });
+        }
+    };
     BoxesConfig::new(settings)
         .map(Some)
         .map_err(|err| invalid(var_of(err), err))
@@ -207,6 +222,22 @@ mod tests {
                 var_and_reason(resolve_lifecycle(&lookup(value), boxes_on).map(|_| None));
             assert_eq!(var, BOXES_LIFECYCLE_VAR);
         }
+    }
+
+    #[test]
+    fn scratch_access_mode_is_rwop_unless_rwo_is_asked_for() {
+        let mode = |value: Option<&str>| {
+            let mut pairs = vec![(BOXES_IMAGE_VAR, image())];
+            pairs.extend(value.map(|v| (BOXES_SCRATCH_ACCESS_MODE_VAR, v.to_owned())));
+            let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            run(&pairs)
+        };
+        let got =
+            |r: Result<Option<BoxesConfig>, ConfigError>| r.unwrap().unwrap().scratch_access_mode();
+        assert_eq!(got(mode(None)), ScratchAccessMode::ReadWriteOncePod);
+        assert_eq!(got(mode(Some("rwo"))), ScratchAccessMode::ReadWriteOnce);
+        let (var, _) = var_and_reason(mode(Some("RWO")));
+        assert_eq!(var, BOXES_SCRATCH_ACCESS_MODE_VAR);
     }
 
     #[test]

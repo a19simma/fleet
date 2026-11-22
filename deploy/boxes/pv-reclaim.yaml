@@ -1,0 +1,56 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fleet-server-box-pv
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fleet-server-box-pv
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fleet-server-box-pv
+subjects:
+  - kind: ServiceAccount
+    name: fleet-server
+    namespace: fleet-server
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fleet-boxes-pv-reclaim
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["persistentvolumes"]
+  matchConditions:
+    - name: fleet-server-only
+      expression: "request.userInfo.username == 'system:serviceaccount:fleet-server:fleet-server'"
+  validations:
+    - expression: "has(oldObject.spec.claimRef) && oldObject.spec.claimRef.namespace == 'fleet-boxes' && oldObject.spec.claimRef.name.matches('^scratch-[0-9]+$')"
+      message: "fleet-server may change only the volume of a fleet-boxes scratch claim"
+    - expression: "has(oldObject.spec.storageClassName) && oldObject.spec.storageClassName == 'lvm-local-nvme'"
+      message: "fleet-server may change only lvm-local-nvme volumes"
+    - expression: "object.spec.persistentVolumeReclaimPolicy == 'Delete'"
+      message: "the only allowed change is persistentVolumeReclaimPolicy to Delete"
+    - expression: "object.spec.claimRef == oldObject.spec.claimRef && object.spec.capacity == oldObject.spec.capacity && object.spec.accessModes == oldObject.spec.accessModes && object.spec.storageClassName == oldObject.spec.storageClassName && object.spec.volumeMode == oldObject.spec.volumeMode"
+      message: "the claim, capacity, access modes, class and mode stay as they are"
+    - expression: "object.metadata.labels == oldObject.metadata.labels && object.metadata.annotations == oldObject.metadata.annotations && object.metadata.finalizers == oldObject.metadata.finalizers"
+      message: "labels, annotations and finalizers stay as they are"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fleet-boxes-pv-reclaim
+spec:
+  policyName: fleet-boxes-pv-reclaim
+  validationActions: ["Deny"]

@@ -4,14 +4,20 @@
 //! Nothing here touches the cluster. The pod holds no Secret volume and no `host*` field. The
 //! guest enrols with the projected `ServiceAccount` token mounted at the config's token path.
 //!
-//! Volumes:
+//! Volumes (scratch is the lifecycle flag's switch, ADR-0111):
 //!
 //! - `run` and `tmp`: memory-backed `emptyDir`, as the static box has.
 //! - `box-enrol`: the projected token, read-only.
-//! - `docker-data`: a generic ephemeral volume with `volumeMode: Block`, so its PVC is created
-//!   with the pod and deleted with it. The guest sees it at `/dev/docker-data`, where
-//!   `docker-data.sh` in the box image expects it.
+//! - `docker-data`, lifecycle flag off: a generic ephemeral volume with `volumeMode: Block`, so
+//!   its PVC is created with the pod and deleted with it.
+//! - `docker-data`, lifecycle flag on: the owner's persistent `scratch-<id>` claim, `Block`,
+//!   created by [`scratch_pvc`] and deleted by the server at its expiry. The claim name comes
+//!   from the server-side [`OwnerId`] only. Either way the guest sees the device at
+//!   `/dev/docker-data`, where `docker-data.sh` in the box image expects it.
 //! - `home`: the owner's persistent PVC, mounted at the config's home path.
+//!
+//! Unverified: whether the lvm driver supports `ReadWriteOncePod` for the `Block` scratch claim.
+//! `FLEET_BOXES_SCRATCH_ACCESS_MODE=rwo` falls back to `ReadWriteOnce`.
 //!
 //! Inferred, not part of the design: a `ReadWriteOncePod` filesystem PV is served to the Kata
 //! guest over virtio-fs and Kata honours the access mode. Unverified on the cluster: the static
@@ -37,6 +43,10 @@ use super::config::BoxesConfig;
 
 /// Label on every box pod and its owner-scoped objects; the value is the box name.
 pub const LABEL_MANAGED_BOX: &str = "fleet.dev/managed-box";
+
+/// Label on a scratch claim; the value is the raw owner id, which the claim name carries too.
+/// The claim policy compares it with the claim name (ADR-0111).
+pub const LABEL_SCRATCH_OWNER: &str = "fleet.simonmalm.com/owner";
 
 /// Label that carries the owner digest, never an email or a raw user id.
 pub const LABEL_OWNER: &str = "fleet.dev/owner";
@@ -183,6 +193,11 @@ impl OwnerId {
         format!("home-{}", self.0)
     }
 
+    /// Name of the owner's scratch PVC: `scratch-<id>`.
+    pub fn scratch_pvc_name(self) -> String {
+        format!("scratch-{}", self.0)
+    }
+
     /// Value of [`LABEL_OWNER`]: hex of the first [`OWNER_DIGEST_BYTES`] bytes of the SHA-256 of
     /// the big-endian id.
     pub fn label_value(self) -> String {
@@ -282,6 +297,28 @@ fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
     }
 }
 
+fn ephemeral_scratch(config: &BoxesConfig, labels: BTreeMap<String, String>) -> Volume {
+    Volume {
+        name: VOLUME_SCRATCH.to_owned(),
+        ephemeral: Some(EphemeralVolumeSource {
+            volume_claim_template: Some(PersistentVolumeClaimTemplate {
+                metadata: Some(ObjectMeta {
+                    labels: Some(labels),
+                    ..ObjectMeta::default()
+                }),
+                spec: PersistentVolumeClaimSpec {
+                    access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
+                    storage_class_name: Some(config.scratch_storage_class().to_owned()),
+                    volume_mode: Some("Block".to_owned()),
+                    resources: Some(storage(config.scratch_size())),
+                    ..PersistentVolumeClaimSpec::default()
+                },
+            }),
+        }),
+        ..Volume::default()
+    }
+}
+
 /// The box pod for `spec`.
 #[expect(clippy::too_many_lines, reason = "one flat table of cases")]
 pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
@@ -306,24 +343,17 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
         }),
         ..Volume::default()
     };
-    let scratch = Volume {
-        name: VOLUME_SCRATCH.to_owned(),
-        ephemeral: Some(EphemeralVolumeSource {
-            volume_claim_template: Some(PersistentVolumeClaimTemplate {
-                metadata: Some(ObjectMeta {
-                    labels: Some(labels.clone()),
-                    ..ObjectMeta::default()
-                }),
-                spec: PersistentVolumeClaimSpec {
-                    access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
-                    storage_class_name: Some(config.scratch_storage_class().to_owned()),
-                    volume_mode: Some("Block".to_owned()),
-                    resources: Some(storage(config.scratch_size())),
-                    ..PersistentVolumeClaimSpec::default()
-                },
+    let scratch = if config.scratch_persistent() {
+        Volume {
+            name: VOLUME_SCRATCH.to_owned(),
+            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                claim_name: spec.owner().scratch_pvc_name(),
+                read_only: None,
             }),
-        }),
-        ..Volume::default()
+            ..Volume::default()
+        }
+    } else {
+        ephemeral_scratch(config, labels.clone())
     };
     let home = Volume {
         name: VOLUME_HOME.to_owned(),
@@ -423,6 +453,30 @@ pub fn home_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     }
 }
 
+/// The owner's persistent scratch PVC: `scratch-<id>`, `Block`, at most 8Gi, labelled with the
+/// owner id. The access mode is the config's, `ReadWriteOncePod` by default.
+pub fn scratch_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
+    PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some(spec.owner().scratch_pvc_name()),
+            namespace: Some(config.namespace().to_owned()),
+            labels: Some(BTreeMap::from([(
+                LABEL_SCRATCH_OWNER.to_owned(),
+                spec.owner().get().to_string(),
+            )])),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec![config.scratch_access_mode().as_k8s().to_owned()]),
+            storage_class_name: Some(config.scratch_storage_class().to_owned()),
+            volume_mode: Some("Block".to_owned()),
+            resources: Some(storage(config.scratch_size())),
+            ..PersistentVolumeClaimSpec::default()
+        }),
+        status: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,6 +568,60 @@ mod tests {
         };
         let labels = some(pod(&box_spec(), &config).metadata.labels);
         assert!(labels.values().all(|v| v != "42"));
+    }
+
+    fn config(persistent: bool) -> BoxesConfig {
+        match BoxesConfig::new(BoxesSettings::defaults(IMAGE)) {
+            Ok(config) => config.with_scratch_persistent(persistent),
+            Err(err) => unreachable!("default settings are valid: {err}"),
+        }
+    }
+
+    fn scratch_volume(pod: &Pod) -> Volume {
+        let volumes = some(some(pod.spec.clone()).volumes);
+        some(volumes.into_iter().find(|v| v.name == VOLUME_SCRATCH))
+    }
+
+    #[test]
+    fn a_pod_names_only_its_owners_scratch_claim() {
+        let a = box_spec();
+        let b = match BoxSpec::new("sbx-8", 43) {
+            Ok(spec) => spec,
+            Err(err) => unreachable!("fixture is valid: {err}"),
+        };
+        let claim = |spec: &BoxSpec| {
+            let volume = scratch_volume(&pod(spec, &config(true)));
+            assert!(volume.ephemeral.is_none());
+            some(volume.persistent_volume_claim).claim_name
+        };
+        assert_eq!(claim(&a), "scratch-42");
+        assert_eq!(claim(&b), "scratch-43");
+    }
+
+    #[test]
+    fn the_flag_off_keeps_the_ephemeral_scratch() {
+        let volume = scratch_volume(&pod(&box_spec(), &config(false)));
+        assert!(volume.persistent_volume_claim.is_none());
+        assert!(volume.ephemeral.is_some());
+    }
+
+    #[test]
+    fn the_scratch_claim_is_block_capped_labelled_and_rwop() {
+        let pvc = scratch_pvc(&box_spec(), &config(true));
+        let labels = some(pvc.metadata.labels.clone());
+        assert_eq!(pvc.metadata.name.as_deref(), Some("scratch-42"));
+        assert_eq!(
+            labels.get(LABEL_SCRATCH_OWNER).map(String::as_str),
+            Some("42")
+        );
+        let claim = some(pvc.spec);
+        assert_eq!(claim.volume_mode.as_deref(), Some("Block"));
+        assert_eq!(
+            claim.access_modes,
+            Some(vec!["ReadWriteOncePod".to_owned()])
+        );
+        let requests = some(some(claim.resources).requests);
+        assert_eq!(requests.get("storage").map(|q| q.0.as_str()), Some("8Gi"));
     }
 
     #[test]

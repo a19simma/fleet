@@ -5,15 +5,24 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 | File | Kind | Purpose |
 |---|---|---|
 | `serviceaccount.yaml` | ServiceAccount | `fleet-box` in `fleet-boxes`. No RBAC, token automount off. |
-| `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. |
-| `resourcequota.yaml` | ResourceQuota | 10 pods, 20 PVCs. |
+| `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. The box Role needs no new PVC verbs for scratch. |
+| `resourcequota.yaml` | ResourceQuota | 11 pods, 24 PVCs, 88Gi scratch (ADR-0111). |
+| `pv-reclaim.yaml` | ClusterRole, ClusterRoleBinding, ValidatingAdmissionPolicy, binding | Lets fleet-server get and patch PVs, and lets it change only `persistentVolumeReclaimPolicy` to `Delete` on the PV of a `scratch-<id>` claim in `fleet-boxes` of class `lvm-local-nvme` (ADR-0111). |
 | `storageclass.yaml` | StorageClass x2 (superseded) | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
 | `loop-pvs.sh` | node script (superseded) | Creates 10 home and 10 scratch loop devices on the sandbox node. |
 | `reset-slot.sh` | node script (superseded) | The only way to reuse a slot: wipes the image, then frees the PV. |
 | `loop-pvs.yaml` | PersistentVolume x20 (superseded) | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
 | `ciliumnetworkpolicy.yaml` | CiliumNetworkPolicy | DRAFT egress floor for `fleet-boxes` (ADR-0092), not applied. Needs Cilium; placeholders for node, API and hosts. |
 | `probe-egress.sh` | node script | Egress probe, run inside a box guest. See Egress probe. |
-| `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. |
+| `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. Claim volumes are `home-<id>` or `scratch-<id>`; a `scratch-<id>` claim is `ReadWriteOncePod` and its `fleet.simonmalm.com/owner` label equals the id in its name. The ephemeral scratch rule stays until the lifecycle flag is on everywhere. |
+
+## Persistent scratch (ADR-0111)
+
+With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the owner's claim `scratch-<id>` (`Block`, at most 8Gi, `ReadWriteOncePod`, label `fleet.simonmalm.com/owner`) as `/dev/docker-data`. Without the flag the pod keeps the ephemeral volume, so apply `admission-policy.yaml` and `pv-reclaim.yaml` before the flag goes on and keep the ephemeral rule until every box runs the new pod.
+
+Deletion: the lvm class stays `Retain` because other workloads use it. fleet-server patches the bound PV to `Delete`, then deletes the claim. `pv-reclaim.yaml` is the whole of that authority.
+
+Unverified: the lvm driver honouring `ReadWriteOncePod` on a `Block` claim. If it refuses, set `FLEET_BOXES_SCRATCH_ACCESS_MODE=rwo` in `infra/deployment.yaml` and change the `ReadWriteOncePod` rule of `admission-policy.yaml` to admit `ReadWriteOnce`. Unverified too: that the PV and claim CEL expressions evaluate as written.
 
 ## Egress floor policy (draft)
 
@@ -75,7 +84,7 @@ The homelab runs these in order. Do not apply anything from the fleet repo direc
 1. (Superseded.) `kubectl apply -f storageclass.yaml`
 2. (Superseded.) On the sandbox node, as root: `sudo bash loop-pvs.sh`. It installs `/usr/local/sbin/fleet-box-slot`, creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats a home only when `blkid -p` reports no signature (status 2; any other failure aborts the unit), mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes or reformats anything with a filesystem. A loop device bound to another or a deleted file makes the unit fail. Re-running it is safe.
 3. (Superseded.) `kubectl apply -f loop-pvs.yaml`, then `kubectl get pv` shows 20 `Available` volumes.
-4. `kubectl apply -f serviceaccount.yaml -f rbac.yaml -f resourcequota.yaml`
+4. `kubectl apply -f serviceaccount.yaml -f rbac.yaml -f resourcequota.yaml`. Before `FLEET_BOXES_LIFECYCLE` goes on, also `kubectl apply -f pv-reclaim.yaml` and, after step 6, confirm `kubectl auth can-i patch persistentvolumes --as=system:serviceaccount:fleet-server:fleet-server` answers `yes` and that a patch of anything but `persistentVolumeReclaimPolicy` is refused.
 5. Raise the RuntimeClass overhead (next section) through the homelab chart.
 6. In `admission-policy.yaml` replace `registry.example/fleet/fleet-box@sha256:` in the `registryPrefix` variable with the real registry path of the box image, ending in `@sha256:`. Then `kubectl apply -f admission-policy.yaml`.
 7. Verify what the Role grants and withholds:
@@ -142,6 +151,7 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
 | `FLEET_BOXES_SCRATCH_SIZE` | `8Gi` | `scratch_size` |
 | `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `lvm-local-nvme` | `home_storage_class` |
+| `FLEET_BOXES_SCRATCH_ACCESS_MODE` | `rwop`; `rwo` is the fallback (see Persistent scratch) | `scratch_access_mode` |
 | `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch`; `infra/deployment.yaml` sets `lvm-local-nvme` | `scratch_storage_class` |
 | `FLEET_BOXES_SERVER_URL` | unset | `server_url` |
 | `FLEET_BOXES_ENROL_URL` | unset | `enrol_url` |

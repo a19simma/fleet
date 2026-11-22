@@ -6,7 +6,7 @@ pub mod manager;
 pub mod platform;
 pub mod spec;
 
-pub use config::{BoxesConfig, BoxesSettings, ConfigError, ImageRef};
+pub use config::{BoxesConfig, BoxesSettings, ConfigError, ImageRef, ScratchAccessMode};
 pub use manager::{
     BOX_SLOTS, BOXES_LOCK_KEY, BoxControl, BoxManager, BoxManagerError, RECONCILE_INTERVAL,
     ReconcileReport, START_BOUND_SECS, run_reconciler,
@@ -15,6 +15,6 @@ pub use manager::{
 pub use platform::FakePlatform;
 pub use platform::{
     BoxPlatform, CreatedPod, KubePlatform, MAX_LISTED_PODS, PlatformError, PodInfo, PodList,
-    PodPhase,
+    PodPhase, PvcState, VolumeKind,
 };
 pub use spec::{BoxSpec, ManagedBoxName, OwnerId, SpecError};

@@ -46,8 +46,8 @@ spec:
       message: "a projected volume holds only a fleet-server-enrol token"
     - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.ephemeral) || (has(v.ephemeral.volumeClaimTemplate.spec.storageClassName) && v.ephemeral.volumeClaimTemplate.spec.storageClassName == 'fleet-box-scratch'))"
       message: "an ephemeral volume uses the fleet-box-scratch class"
-    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.persistentVolumeClaim) || v.persistentVolumeClaim.claimName.matches('^home-[0-9]+$'))"
-      message: "a claim volume names a home PVC"
+    - expression: "!has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.persistentVolumeClaim) || v.persistentVolumeClaim.claimName.matches('^(home|scratch)-[0-9]+$'))"
+      message: "a claim volume names a home or scratch PVC"
     - expression: "variables.spec.containers.all(c, (!has(c.command) || c.command == ['/sbin/init']) && !has(c.args) && !has(c.envFrom) && !has(c.lifecycle))"
       message: "a box container runs /sbin/init with no args, envFrom or hooks"
     - expression: "variables.spec.containers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom)))"
@@ -106,6 +106,10 @@ spec:
       message: "a home claim is ReadWriteOncePod, Filesystem and at most 2Gi"
     - expression: "object.spec.storageClassName != 'fleet-box-scratch' || (has(object.spec.volumeMode) && object.spec.volumeMode == 'Block')"
       message: "a scratch claim is volumeMode Block"
+    - expression: "!object.metadata.name.matches('^scratch-[0-9]+$') || (has(object.metadata.labels) && 'fleet.simonmalm.com/owner' in object.metadata.labels && object.metadata.name == 'scratch-' + object.metadata.labels['fleet.simonmalm.com/owner'])"
+      message: "a scratch-<id> claim carries the fleet.simonmalm.com/owner label with the same id"
+    - expression: "!object.metadata.name.matches('^scratch-[0-9]+$') || object.spec.accessModes == ['ReadWriteOncePod']"
+      message: "a scratch-<id> claim is ReadWriteOncePod"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

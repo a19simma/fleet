@@ -697,3 +697,29 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** `None` from the store mapping. L3 fills it.
 **By:** agent. **Record:** `store.rs`.
 
+## 2026-11-22: box lifecycle platform lane (L2)
+
+**Question:** how does `spec.rs` know the lifecycle flag, and where does the access mode live?
+**Why now:** the pod builder reads only `BoxesConfig`, and the handoff keeps the ephemeral volume behind the flag.
+**Options:** pass the flag to every builder; carry it in `BoxesConfig`.
+**Answer:** `BoxesConfig` carries `scratch_persistent` (set from `FLEET_BOXES_LIFECYCLE` in `Config::from_lookup`) and `scratch_access_mode` (`FLEET_BOXES_SCRATCH_ACCESS_MODE`, `rwop` default, `rwo` fallback).
+**By:** agent. **Record:** `deploy/boxes/README.md`, ADR-0111.
+
+**Question:** which label does a scratch claim carry?
+**Why now:** the existing `fleet.dev/owner` label holds a digest that CEL cannot compare with a claim name.
+**Answer:** `fleet.simonmalm.com/owner` with the raw owner id, on the claim only. The claim name carries the id already, so nothing new leaks.
+**By:** agent. **Record:** `spec.rs`, `admission-policy.yaml`.
+
+**Question:** how is a scratch size above 8Gi handled?
+**Answer:** `BoxesConfig::new` refuses it at startup, so the builder needs no second check.
+**By:** agent. **Record:** `config.rs`.
+
+**Question:** how wide is the PV patch authority?
+**Why now:** home PVs share the namespace and class with scratch PVs.
+**Answer:** the VAP also requires the claim name `^scratch-[0-9]+$`, so fleet-server cannot flip a home volume. Stricter than the plan.
+**By:** agent. **Record:** `deploy/boxes/pv-reclaim.yaml`.
+
+**Question:** does `delete_scratch_pvc` act on a `Terminating` claim?
+**Answer:** no. It returns success: the PV was patched on the first call.
+**By:** agent. **Record:** `kube_platform.rs`.
+
