@@ -123,6 +123,8 @@ struct FileConfig {
     enrol_token_file: Option<PathBuf>,
     own_box: Option<bool>,
     ask_enabled: Option<bool>,
+    lifecycle: Option<bool>,
+    resume_session: Option<bool>,
 }
 
 /// How agents are started.
@@ -310,6 +312,13 @@ pub struct Config {
     /// config file only. A Job also opts in on submit. Nothing reads it until the asks lane
     /// lands.
     pub ask_enabled: bool,
+    /// Whether this box checkpoints a Job that waits on an Ask and resumes a Job that carries
+    /// resume info (ADR-0111), `false` by default, config file only. The server flag
+    /// `FLEET_BOXES_LIFECYCLE` does not reach the box, so a deployment sets both.
+    pub lifecycle: bool,
+    /// Whether a resumed Job runs `claude --resume` when its transcript is present, `false` by
+    /// default, config file only. Needs `lifecycle`. The CLI behaviour across pods is unverified.
+    pub resume_session: bool,
 }
 
 impl Config {
@@ -503,6 +512,8 @@ impl Config {
             managed,
             own_box,
             ask_enabled: file.ask_enabled.unwrap_or(false),
+            lifecycle: file.lifecycle.unwrap_or(false),
+            resume_session: file.resume_session.unwrap_or(false),
         })
     }
 }

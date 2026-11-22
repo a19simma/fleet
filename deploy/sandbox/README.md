@@ -41,6 +41,6 @@ The static path stays. `box-enroll` still runs when the Secret is mounted and re
 
 ## Boot
 
-systemd starts `box-enroll` (copies the mounted Secret into `/etc/swarm`), `docker-data` (formats the raw block volume with `mkfs.ext4 -F` on every pod start, since scratch is per pod, and mounts it at `/var/lib/docker`), `dockerd` and `fleetd`. fleetd runs agents through `fleet-agent@.service`. `kubectl exec` fails with systemd as PID 1.
+systemd starts `box-enroll` (copies the mounted Secret into `/etc/swarm`), `docker-data` (formats the raw block volume with `mkfs.ext4` only when `blkid` finds no signature, runs `e2fsck -p` on an ext4 volume, refuses any other signature, and mounts it at `/var/lib/docker`), `dockerd` and `fleetd`. fleetd runs agents through `fleet-agent@.service`. `kubectl exec` fails with systemd as PID 1.
 
 The image build runs `systemctl enable` for the four units, so `RequiredBy=` takes effect: a failed `docker-data` stops `dockerd`, and a failed `box-enroll` stops `fleetd`. A `box-enroll` skipped by its condition (no Secret mounted, the managed case) counts as success.

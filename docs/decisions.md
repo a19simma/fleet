@@ -723,3 +723,28 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** no. It returns success: the PV was patched on the first call.
 **By:** agent. **Record:** `kube_platform.rs`.
 
+## 2026-11-22: box lifecycle build choices (lane lifecycle-fleetd)
+
+**Question:** how does fleetd know the lifecycle is on?
+**Why now:** `FLEET_BOXES_LIFECYCLE` is a server flag and does not reach the box.
+**Options:** forward the flag into the pod; a box config key.
+**Answer:** config keys `lifecycle` and `resume_session`, both default false. A deployment sets the server flag and the box key together.
+**By:** agent. **Record:** `config.rs`.
+
+**Question:** which branch holds the checkpoint?
+**Answer:** `fleet-wip/<job id>` on the Job's repo, force-free: the push is fast-forward only and the Job's own `swarm/<job id>` branch is left alone.
+**By:** agent. **Record:** `checkpoint.rs`.
+
+**Question:** how does the resume prompt get the question and answer?
+**Why now:** `ResumeInfo` carried neither.
+**Answer:** two optional fields, `question` and `answer`, added to `ResumeInfo` (fields 5 and 6). The server fills them in lane L3. fleetd cuts each to 8000 characters.
+**By:** agent. **Record:** `fleet.proto`, `resume.rs`.
+
+**Question:** when does `claude --resume` run?
+**Answer:** only with `resume_session` on, an acked checkpoint, a recorded session id and that session's transcript under the login's config dir. Anything else starts fresh with the continue prompt. The fallback is the tested path.
+**By:** agent. **Record:** `resume.rs`.
+
+**Question:** how does `docker-data.sh` decide to format?
+**Answer:** `blkid -p` finds no signature: format. ext4: `e2fsck -p`, exit above 1 fails. Any other signature: refuse. Device and mount point are arguments so the test can stub them.
+**By:** agent. **Record:** `docker-data.sh`.
+

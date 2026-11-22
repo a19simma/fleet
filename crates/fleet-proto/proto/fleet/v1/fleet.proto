@@ -468,6 +468,10 @@ message ResumeInfo {
   // True when the pod went away before the checkpoint was acked: resume from the base ref and
   // carry the question and answer in the prompt.
   bool checkpoint_missing = 4;
+  // The open Ask the Job waited on and the answer it got. The server fills both when it resumes
+  // the Job, so a fresh pod can build the continue prompt. fleetd cuts each to a fixed length.
+  optional string question = 5;
+  optional string answer = 6;
 }
 
 message PutCredentialRequest {

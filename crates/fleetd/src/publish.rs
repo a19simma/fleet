@@ -155,6 +155,30 @@ impl<R: Reporter> AgentRunner<R> {
         Ok(url)
     }
 
+    /// Commits the leftovers of `job` and pushes its head to `branch`, the checkpoint branch of
+    /// ADR-0111, under the publish lock. It returns the pushed commit. The remembered published
+    /// head is left alone, because the checkpoint branch is not the Job's own branch.
+    pub(crate) async fn push_checkpoint(
+        &self,
+        job: &Job,
+        cwd: &Path,
+        branch: &str,
+    ) -> Result<String, Failure> {
+        validate_job_id(&job.job_id).map_err(|_| Failure::bare(ERR_COMMITS))?;
+        validate_repo(&job.repo, &self.job_policy(job)).map_err(|_| Failure::bare(ERR_PUSH))?;
+        validate_ref(&job.base_ref).map_err(|_| Failure::bare(ERR_COMMITS))?;
+        let local = format!("swarm/{}", job.job_id);
+        let shared = self.publish_state(&job.job_id);
+        let _book = shared.held.lock().await;
+        let scratch = Scratch::create(cwd, &job.job_id).map_err(|()| Failure::bare(ERR_COMMITS))?;
+        let dir = scratch.path();
+        self.commit_leftovers(job, cwd, dir).await?;
+        self.ahead(job, &local, cwd, dir).await?;
+        let head = self.local_head(&local, dir).await?;
+        self.push_branch(job, dir, &local, branch).await?;
+        Ok(head)
+    }
+
     pub(crate) fn publish_state(&self, job_id: &str) -> Arc<JobPublish> {
         self.publishing
             .lock()
