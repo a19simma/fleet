@@ -25,6 +25,7 @@ RUN base="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}" \
  && install -m 0755 /tmp/claude /opt/claude/${CLAUDE_VERSION}/claude \
  && echo "${CLAUDE_VERSION}" >/opt/claude/VERSION \
  && ln -sfn /opt/claude/${CLAUDE_VERSION}/claude /usr/local/bin/claude-real \
+ && ln -sfn /opt/claude/${CLAUDE_VERSION}/claude /usr/local/bin/claude \
  && rm /tmp/manifest.json /tmp/claude
 
 COPY fleetd /usr/local/bin/fleetd
