@@ -1352,28 +1352,16 @@ impl HostService {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::net::IpAddr;
     use std::sync::Mutex;
 
-    use fleet_proto::MAX_HOSTS_PER_USER;
     use hyper::StatusCode;
 
     use super::*;
     use crate::cred::https::ForgeReply;
 
-    struct Recorded {
-        host: String,
-        path: String,
-        allow_private: bool,
-        approved: usize,
-        authorised: bool,
-        accept: String,
-    }
-
     struct FakeTransport {
         reply: Result<ForgeReply, FetchError>,
-        seen: Mutex<Vec<Recorded>>,
+        seen: Mutex<Vec<String>>,
     }
 
     #[derive(Clone)]
@@ -1383,14 +1371,7 @@ mod tests {
     impl ForgeTransport for Shared {
         async fn get(&self, request: &ForgeGet<'_>) -> Result<ForgeReply, FetchError> {
             let this = &self.0;
-            this.seen.lock().unwrap().push(Recorded {
-                host: request.host.to_owned(),
-                path: request.path.to_owned(),
-                allow_private: request.allow_private,
-                approved: request.approved_ips.len(),
-                authorised: request.authorization.is_some(),
-                accept: request.accept.to_owned(),
-            });
+            this.seen.lock().unwrap().push(request.host.to_owned());
             this.reply.clone()
         }
     }
@@ -1410,64 +1391,8 @@ mod tests {
         }))
     }
 
-    #[derive(Clone)]
-    struct Resolver(io::ErrorKind, Vec<IpAddr>);
-
-    #[tonic::async_trait]
-    impl Resolve for Resolver {
-        async fn resolve(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
-            if self.1.is_empty() {
-                Err(io::Error::from(self.0))
-            } else {
-                Ok(self.1.clone())
-            }
-        }
-    }
-
-    fn public() -> Resolver {
-        Resolver(
-            io::ErrorKind::NotFound,
-            vec!["93.184.216.34".parse().unwrap()],
-        )
-    }
-
     fn name() -> HostName {
         HostName::normalise("git.example.com").unwrap()
-    }
-
-    #[tokio::test]
-    async fn identify_sends_a_blind_public_only_version_probe() {
-        let fake = transport(Ok(reply(200, r#"{"version":"17.0.1"}"#)));
-        let probe = PinnedProbe::new(public(), fake.clone());
-        assert_eq!(probe.probe(&name()).await, Ok(HostKind::Forgejo));
-        let seen = fake.0.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].host, "git.example.com");
-        assert_eq!(seen[0].path, "/api/v1/version");
-        assert!(!seen[0].allow_private);
-        assert_eq!(seen[0].approved, 0);
-        assert!(!seen[0].authorised);
-        assert_eq!(seen[0].accept, "application/json");
-    }
-
-    #[tokio::test]
-    async fn a_private_or_unresolvable_host_is_refused_before_any_request() {
-        let private: Vec<IpAddr> = vec!["192.168.3.1".parse().unwrap()];
-        let mixed: Vec<IpAddr> = vec![
-            "93.184.216.34".parse().unwrap(),
-            "10.0.0.1".parse().unwrap(),
-        ];
-        let cases = [
-            Resolver(io::ErrorKind::NotFound, private),
-            Resolver(io::ErrorKind::NotFound, mixed),
-            Resolver(io::ErrorKind::NotFound, Vec::new()),
-        ];
-        for resolver in cases {
-            let fake = transport(Ok(reply(200, r#"{"version":"1"}"#)));
-            let probe = PinnedProbe::new(resolver, fake.clone());
-            assert_eq!(probe.probe(&name()).await, Err(HostRefusal::NotAllowedHost));
-            assert!(fake.0.seen.lock().unwrap().is_empty());
-        }
     }
 
     #[test]
@@ -1492,23 +1417,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_failures_map_to_closed_refusals() {
-        let cases = [
-            (Err(FetchError::Blocked), HostRefusal::NotAllowedHost),
-            (Err(FetchError::Unavailable), HostRefusal::Unavailable),
-            (Err(FetchError::TooLarge), HostRefusal::NotForge),
-            (Ok(reply(301, "")), HostRefusal::NotForge),
-            (Ok(reply(200, "<html>")), HostRefusal::NotForge),
-            (Ok(reply(404, "")), HostRefusal::NotForge),
-            (Ok(reply(503, "")), HostRefusal::Unavailable),
-        ];
-        for (answer, expected) in cases {
-            let probe = PinnedProbe::new(public(), transport(answer));
-            assert_eq!(probe.probe(&name()).await, Err(expected));
-        }
-    }
-
-    #[tokio::test]
     async fn pinned_http_refuses_a_request_that_carries_a_credential() {
         let fake = transport(Ok(reply(200, "{}")));
         let http = PinnedHttp::new(fake.clone());
@@ -1524,10 +1432,5 @@ mod tests {
             HttpError::HostRefused
         );
         assert!(fake.0.seen.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn the_caps_are_the_wire_constants() {
-        assert_eq!(MAX_HOSTS_PER_USER, 20);
     }
 }

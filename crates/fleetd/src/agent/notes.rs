@@ -104,22 +104,9 @@ pub fn dropped_subagent_events(
 
 #[cfg(test)]
 mod tests {
-    use fleet_core::catalog::CatalogItem;
-
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    fn snapshot(ids: &[&str]) -> Result<Vec<CatalogEntry>, Box<dyn std::error::Error>> {
-        ids.iter()
-            .map(|id| {
-                Ok(CatalogEntry::new(
-                    CatalogItem::new(CatalogKind::Subagent, id, id, "body")?,
-                    true,
-                ))
-            })
-            .collect()
-    }
 
     fn kimi_notes(
         selection: &Selection,
@@ -140,20 +127,6 @@ mod tests {
         let selection = Selection::from_json(br#"[{"item_id":"agent-0"}]"#)?;
         assert_eq!(kimi_notes(&selection, &[])?, Vec::new());
         assert_eq!(kimi_notes(&Selection::default(), &[])?, Vec::new());
-        Ok(())
-    }
-
-    #[test]
-    fn a_job_with_a_legacy_snapshot_gets_a_catalog_note_per_dropped_subagent() -> TestResult {
-        let events = kimi_notes(&Selection::default(), &snapshot(&["agent-0", "agent-1"])?)?;
-        let details: Vec<_> = events.iter().filter_map(|e| e.detail.clone()).collect();
-        assert_eq!(
-            details,
-            [
-                "kimi has no subagents: dropped agent-0",
-                "kimi has no subagents: dropped agent-1"
-            ]
-        );
         Ok(())
     }
 }

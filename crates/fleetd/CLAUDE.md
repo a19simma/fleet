@@ -28,7 +28,7 @@
 - **The OTLP receiver is systemd-launcher only.** `otel::OtelReceiver::bind` listens on `otel.sock` in the job directory and accepts `POST /v1/logs` with a per-job bearer token and a JSON body. `select_launcher` attaches it through `with_telemetry` after `require_host_netns()` succeeds; on a refusal it logs a warning and the launcher runs with no capture. The direct launcher never starts one. `AgentSpec.otel` is `!judge` for claude and `false` for the codex and kimi specs, so only a claude job that is not a judge job gets a receiver.
 - **Capture never fails a job.** `runner::timing::Capture` drains the receiver bodies, stamps each with its arrival time on the job clock, parses it with `otel_parse::parse_logs` and maps the events to spans. A failure becomes a `Note` with fixed text that finish pushes to the transcript, and `ReportTiming` goes out with what exists. The drain waits `QUIET_PERIOD` (1.5 s) for the stream to go quiet and never longer than `MAX_FLUSH_DEADLINE` (10 s).
 - **Background shell time comes from pueue.** When a `BgFactory` is set (`PueueBg`), a `BgWatcher` in `bg_command.rs` polls `pueue status --json` from the highest task id at job start and never reads command text. `shell_timing::ShellRecorder` runs the shared sanitiser (redact, strip hostile characters, redact, strip, cut) to `MAX_COMMAND_BYTES` or `MAX_SHELL_LOG_BYTES`, so a secret that straddles the cap is replaced whole. Records past `MAX_SHELL_COMMANDS` (256) are counted in `overflow`.
-- **Kimi timing reads `wire.jsonl` after the agent exits.** `wire_timing::parse_wire` pairs `llm.request` with `usage.record` into `ApiWait` spans. The field names are unverified against a real Kimi capture and follow `tests/fixtures/kimi-wire.synthetic.jsonl`. A test that changes the shape must change the fixture too.
+- **Kimi timing reads `wire.jsonl` after the agent exits.** `wire_timing::parse_wire` pairs `llm.request` with `usage.record` into `ApiWait` spans. The field names are unverified against a real Kimi capture and follow `tests/it/fixtures/kimi-wire.synthetic.jsonl`. A test that changes the shape must change the fixture too.
 - **Timing tests inject the clock and the sink.** `otel_parse`, `wire_timing` and `telemetry` read no clock, and `TimingSink` is the seam that stands in for the server.
 
 ## Model allowlist
@@ -39,11 +39,11 @@
 
 ## Askpass test
 
-- **Own test file.** `tests/askpass_process.rs` runs the `fleetd askpass` binary, so it stays alone in its binary.
+- **Own test file.** `tests/spawn/askpass_process.rs` runs the `fleetd askpass` binary, so it stays alone in its binary.
 
 ## Daemon test
 
-- **Own test file.** `tests/daemon_jobs.rs` runs the whole daemon against a fake `FleetWorker` on a real socket, with a fake agent and fake `gh` scripts and a `file://` origin, so it stays alone in its binary.
+- **Own test file.** `tests/it/daemon_jobs.rs` runs the whole daemon against a fake `FleetWorker` on a real socket, with a fake agent and fake `gh` scripts and a `file://` origin, so it stays alone in its binary.
 - **The fake agent must leave a mark the test checks.** `claude_bin` is config, but a wrong path falls back to the real `claude` on `PATH`. The test asserts the committed file holds the fake's output.
 - **Env is injected.** `run_with_env` takes the `FLEET_SERVER_URL` and `FLEET_TOKEN` lookup, so a test sets no process env.
 
@@ -61,7 +61,7 @@
 - **Name the attacker uid in every secrecy claim.** A token is hidden from a process under another uid than fleetd's, never from the agent, which shares fleetd's uid (ADR-0024 Known limit). Write docs and doc comments to match.
 - **Never run credentialed git or gh in a repo the agent wrote.** Linked worktrees share the common-dir config, so the agent can plant `core.sshCommand`, `credential.helper` or `url.*.insteadOf`. Finish fetches into a throwaway bare repo with no tokens, then pushes and opens the PR from it.
 - **Credentialed children get a scratch `HOME`, `XDG_*` and `GH_CONFIG_DIR` in a scratch dir beside the job worktree, and only the one credential they need.** The agent can write that dir, so isolation relies on the process-group kill. The agent shares fleetd's uid, so it can still read the tokens through `/proc/<pid>/environ` and `/etc/swarm/secrets.env` (ADR-0024 Known limit). The push gets `GIT_ASKPASS` (the current fleetd executable), the `FLEETD_ASKPASS` marker that makes it answer as the helper, `FLEETD_ASKPASS_HOST` and the `GH_TOKEN` the helper prints. A credential reply names one host entry, the Job repository host. For a Forgejo entry, `FLEETD_ASKPASS_HOST` is that host and `GH_TOKEN` its token, and a `gh` child gets no Forgejo token. The helper answers a prompt only for that host: it refuses any userinfo other than `x-access-token`, a trailing dot, a port, a backslash and any non-ASCII byte. `gh` gets `GH_HOST` only when `token_host` is set. Without a credential holder the base env supplies `GH_TOKEN` only when `token_host` is set, and `GH_ENTERPRISE_TOKEN` only when that host is not `github.com`. Real `HOME`, `SSH_*`, `GIT_SSH*`, `GIT_EXEC_PATH`, `LD_*` and `DYLD_*` are never inherited. The push allows only `https` remotes on the `repo_hosts` list (`RepoPolicy`), so ssh, `git://` and `file://` remotes fail by design. Tests that serve a local bare repo build `RepoPolicy::new(Vec::<String>::new()).with_file_repos()` (or set `Config::allow_file_repos`) and never a config key.
-- **Workspace git is cleared too.** `workspace.rs` runs every git call with `env_clear`, a scratch `HOME`, `GIT_CONFIG_GLOBAL=/dev/null` and `-c core.hooksPath=/dev/null -c core.fsmonitor=`. `tests/workspace_guards.rs` records each call with a fake git, so a new call path must go through `Workspace::git`.
+- **Workspace git is cleared too.** `workspace.rs` runs every git call with `env_clear`, a scratch `HOME`, `GIT_CONFIG_GLOBAL=/dev/null` and `-c core.hooksPath=/dev/null -c core.fsmonitor=`. `tests/it/workspace_guards.rs` records each call with a fake git, so a new call path must go through `Workspace::git`.
 
 ## Agent config
 
@@ -85,7 +85,7 @@
 
 ## Systemd launcher test
 
-- **Own test file.** `tests/systemd_launcher.rs` runs a fake `systemctl` script and the `fleetd agent-exec` binary, so it stays alone in its binary. The script is written once in a `OnceLock<TempDir>`, and its per-job state lives in a directory named after the job id, so every test uses a unique id.
+- **Own test file.** `tests/spawn/systemd_launcher.rs` runs a fake `systemctl` script and the `fleetd agent-exec` binary, so it stays alone in its binary. The script is written once in a `OnceLock<TempDir>`, and its per-job state lives in a directory named after the job id, so every test uses a unique id.
 - **Startup sweep.** `sweep_stale_runs(config, run_dir)` takes the run root as a parameter and only acts for the systemd launcher. `run_with_hub` calls it only after `bind_all` succeeds, so a second instance that fails to bind sweeps nothing. It removes real directories with a job-id name through `RunDir` and skips `hook`, symlinks and files. Unit states: a unit in any state except `inactive` and `failed` (`is_live`, so `activating` and `deactivating` too) is stopped, then reset-failed; a `failed` unit is reset-failed; an inactive unit gets no call. Tests plant dirs in a temp run root.
 - **Run dir contract.** With `agent_launcher = "systemd"`, `systemd.rs` makes `<run_dir>/<job id>/` (default `/run/fleet`), mode 0750 with `job_group`, holding `env` (0600, the `EnvironmentFile`), `spec.json` (`id`, `argv` and `cwd`, plus `telemetry_port` and `host_netns` when telemetry is on, 0640 with the job group) and `stdout` (a FIFO, 0660). It runs `systemctl start --no-block fleet-agent@<id>.service`, polls `show`, and at the end calls `stop` and `reset-failed` and removes the dir. `deploy/README.md` holds the operator view.
 - **Environment values live in `envd.rs`.** `ReleasedEnvironment::from_reply` holds each secret in `Zeroizing` and wipes on drop. `redaction_with_limit` registers every value in full and the 8-byte-or-longer lines of multi-line values only, capped at `MAX_REDACT_LINES` (4096), and a single-line value does not count against the cap. Nothing registers `$FLEET_ENV_OUT` file lines yet (ADR-0067 decision 9). The setup unit sweeps (`sweep_setup_root`, `sweep_trees`) take a `live` predicate, and the startup sweep in `runtime.rs` passes `|_| false`, so only the `sweep_trees` tests exercise the live-keep path.
@@ -108,7 +108,7 @@
 
 ## Enrolment
 
-- **Terminal means marked.** Boot and renewal stop only on `EnrolFailure::Refused`, built from a status that carries a `fleet_proto::EnrolRefusal` marker. Never match `Code::Unauthenticated` as terminal: a proxy or a restarting server answers it too, and an older server sends no marker. `tests/enrol.rs` covers both with the stub's `refusal` and `bare_refusals` fields.
+- **Terminal means marked.** Boot and renewal stop only on `EnrolFailure::Refused`, built from a status that carries a `fleet_proto::EnrolRefusal` marker. Never match `Code::Unauthenticated` as terminal: a proxy or a restarting server answers it too, and an older server sends no marker. `tests/it/enrol.rs` covers both with the stub's `refusal` and `bare_refusals` fields.
 
 ## Login status unit
 

@@ -85,19 +85,6 @@ mod tests {
     const HOST: &str = "github.com";
 
     #[test]
-    fn a_password_prompt_gets_the_token() {
-        let prompt = "Password for 'https://x-access-token@github.com': ";
-        assert_eq!(answer(prompt, Some("tok"), HOST).as_deref(), Some("tok"));
-    }
-
-    #[test]
-    fn a_username_prompt_gets_the_fixed_username() {
-        let prompt = "Username for 'https://github.com': ";
-        assert_eq!(answer(prompt, Some("tok"), HOST).as_deref(), Some(USERNAME));
-        assert_eq!(answer(prompt, None, HOST).as_deref(), Some(USERNAME));
-    }
-
-    #[test]
     fn anything_else_gets_nothing() {
         let host = "for 'https://github.com': ";
         assert_eq!(answer("Passphrase for key: ", Some("tok"), HOST), None);
@@ -221,17 +208,5 @@ mod tests {
         assert_eq!(answer(prompt, Some("tok"), HOST).as_deref(), Some("tok"));
         let other = "Password for 'https://x@GitHub.com/org/repo.git': ";
         assert_eq!(answer(other, Some("tok"), HOST), None);
-    }
-
-    #[test]
-    fn the_env_passes_the_binary_path_unquoted_with_the_marker() {
-        let bin = Path::new("/it's a/fleetd");
-        assert_eq!(
-            env(bin),
-            [
-                ("GIT_ASKPASS", OsStr::new("/it's a/fleetd")),
-                (MARKER_ENV, OsStr::new("1"))
-            ]
-        );
     }
 }

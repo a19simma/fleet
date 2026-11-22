@@ -612,4 +612,39 @@ pub async fn run_reconciler<P: BoxPlatform>(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constants_and_reasons_are_valid() {
+        assert_eq!(BOX_SLOTS, 10);
+        assert_eq!(START_BOUND_SECS, 180);
+        assert_eq!(RECONCILE_INTERVAL, Duration::from_secs(5));
+        let reasons: std::collections::BTreeSet<&str> =
+            Why::ALL.iter().map(|w| w.as_str()).collect();
+        assert_eq!(reasons.len(), Why::ALL.len());
+        for why in Why::ALL {
+            assert!(why.reason().is_some(), "{}", why.as_str());
+        }
+    }
+
+    #[test]
+    fn error_text_is_fixed_and_distinct() {
+        let all = [
+            BoxManagerError::Busy,
+            BoxManagerError::AtCapacity,
+            BoxManagerError::NoSuchOwner,
+            BoxManagerError::OwnerHasLiveBox,
+            BoxManagerError::NoSuchBox,
+            BoxManagerError::Platform(PlatformError::Unavailable),
+            BoxManagerError::Store(ManagedBoxError::BadTransition),
+        ];
+        let texts: std::collections::BTreeSet<String> =
+            all.iter().map(ToString::to_string).collect();
+        assert_eq!(texts.len(), all.len());
+        assert_eq!(
+            BoxManagerError::Platform(PlatformError::Timeout).to_string(),
+            PlatformError::Timeout.reason()
+        );
+    }
+}

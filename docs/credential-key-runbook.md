@@ -49,7 +49,7 @@ Restore the database with `pg_restore` or `psql` as usual, then start the server
 
 ### With the key
 
-Mount the backed-up key ring file at the path in `FLEET_MASTER_KEY_FILE`. Every credential opens: the ring has the key each row names. The restore test `crates/fleet-server/tests/cred_restore.rs` checks this.
+Mount the backed-up key ring file at the path in `FLEET_MASTER_KEY_FILE`. Every credential opens: the ring has the key each row names. The restore test `crates/fleet-server/tests/it/cred_restore.rs` checks this.
 
 ### Without the key
 

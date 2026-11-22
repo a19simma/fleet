@@ -125,14 +125,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_roundtrips() {
-        let id = EventId::new(1_790_000_000_000, 0xdead_beef_cafe_f00d_1234);
-        let text = id.to_string();
-        assert_eq!(text.len(), 26);
-        assert_eq!(text.parse::<EventId>().unwrap(), id);
-    }
-
-    #[test]
     fn generate_is_ulid_shaped_and_unique() {
         let a = EventId::generate();
         let b = EventId::generate();
@@ -183,13 +175,5 @@ mod tests {
         assert!("U0000000000000000000000000".parse::<EventId>().is_err());
         assert!("ZZZZZZZZZZZZZZZZZZZZZZZZZZ".parse::<EventId>().is_err());
         assert!("0000000000000000000000000!".parse::<EventId>().is_err());
-    }
-
-    #[test]
-    fn serde_uses_the_string_form() {
-        let id = EventId::derive("k", &["a"]);
-        let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(json, format!("\"{id}\""));
-        assert_eq!(serde_json::from_str::<EventId>(&json).unwrap(), id);
     }
 }

@@ -5,7 +5,7 @@ Status: journey test written, step 1 covered up to the browser (the test stands 
 - **User**: a signed-up fleet User with no box and a Claude Pro or Max account.
 - **Critical**: yes. Failure stops the product for every User on Managed Boxes. The feature is alpha, so no probe and no SLO run yet. They start when the feature reaches beta (see Readiness review).
 - **Features spanned**: managed-boxes (self-service add), claude-logins, box-shell, job routing, `fleet exec`, environments (optional step).
-- **Journey test**: `crates/fleetd/tests/journey_box_setup.rs::box_setup_and_run_job`.
+- **Journey test**: `crates/fleetd/tests/spawn/journey_box_setup.rs::box_setup_and_run_job`.
 
 ## Steps
 

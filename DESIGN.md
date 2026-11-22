@@ -34,7 +34,7 @@ The Rust UI's tokens live in `crates/fleet-server/ui/input.css`. Colours, radii,
 
 Each daisyUI role has a `-content` colour for text on top of it, set in `input.css`. Links use the link role, which is a separate colour from success, so a link never reads as a badge. Neutral is a fill and border colour. Text for queued and inactive uses the muted role, because neutral text fails AA in the dark theme.
 
-Every text colour listed above passes WCAG AA (4.5:1) on the surface in both themes, and text, muted and link pass on the sunken and hover surfaces. `crates/fleet-server/tests/web_shell.rs` computes this from the built stylesheet.
+Every text colour listed above passes WCAG AA (4.5:1) on the surface in both themes, and text, muted and link pass on the sunken and hover surfaces. `crates/fleet-server/tests/it/web_shell.rs` computes this from the built stylesheet.
 
 ### Type
 

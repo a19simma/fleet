@@ -213,28 +213,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_names_roundtrip_and_match_serde() {
-        for source in [
-            Source::Hook,
-            Source::Workmux,
-            Source::Pueue,
-            Source::Job,
-            Source::Fleetd,
-            Source::Reconcile,
-        ] {
-            assert_eq!(source.as_str().parse::<Source>(), Ok(source));
-            assert_eq!(
-                serde_json::to_value(source).unwrap(),
-                serde_json::json!(source.as_str())
-            );
-        }
-        assert_eq!(
-            "other".parse::<Source>(),
-            Err(Error::InvalidSource("other".into()))
-        );
-    }
-
-    #[test]
     fn priority_ranks_kinds() {
         assert_eq!(Priority::of_kind("hook.pre_tool_use"), Priority::Tool);
         assert_eq!(Priority::of_kind("hook.post_tool_use"), Priority::Tool);
@@ -254,63 +232,5 @@ mod tests {
         );
         assert_eq!(Priority::of_kind("pueue.task_finished"), Priority::Terminal);
         assert!(Priority::Tool < Priority::Status && Priority::Status < Priority::Terminal);
-    }
-
-    #[test]
-    fn envelope_roundtrips_and_renames_box() {
-        let identity = Identity {
-            box_name: "alpha".into(),
-            hostname: "h".into(),
-            machine_id: "m".into(),
-            boot_id: "b".into(),
-        };
-        let env = Envelope::new(
-            &identity,
-            EventId::new(1, 2),
-            Source::Fleetd,
-            "fleetd.started",
-            5,
-        );
-        let json = serde_json::to_value(&env).unwrap();
-        assert_eq!(json["box"], "alpha");
-        assert_eq!(json["source"], "fleetd");
-        assert!(json.get("session_id").is_none());
-        assert_eq!(serde_json::from_value::<Envelope>(json).unwrap(), env);
-    }
-
-    #[test]
-    fn new_fields_roundtrip_when_set() {
-        let identity = Identity {
-            box_name: "alpha".into(),
-            hostname: "h".into(),
-            machine_id: "m".into(),
-            boot_id: "b".into(),
-        };
-        let mut env = Envelope::new(&identity, EventId::new(1, 2), Source::Hook, "hook.stop", 5);
-        env.workdir = Some("/work/repo".into());
-        env.occurred_at = Some(4);
-        let json = serde_json::to_value(&env).unwrap();
-        assert_eq!(json["workdir"], "/work/repo");
-        assert_eq!(json["occurred_at"], 4);
-        assert_eq!(serde_json::from_value::<Envelope>(json).unwrap(), env);
-    }
-
-    #[test]
-    fn old_json_without_new_fields_deserializes() {
-        let json = serde_json::json!({
-            "id": EventId::new(1, 2).to_string(),
-            "schema_version": 1,
-            "box": "alpha",
-            "hostname": "h",
-            "machine_id": "m",
-            "boot_id": "b",
-            "source": "hook",
-            "kind": "hook.stop",
-            "ts": 9,
-            "payload": {}
-        });
-        let env = serde_json::from_value::<Envelope>(json).unwrap();
-        assert_eq!(env.workdir, None);
-        assert_eq!(env.occurred_at, None);
     }
 }

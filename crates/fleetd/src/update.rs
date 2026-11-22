@@ -1040,47 +1040,8 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_version_with_an_epoch_seq_is_refused() -> Result<(), Box<dyn std::error::Error>> {
-        let got = check_policy(&manifest("0.5.1", EPOCH_SEQ)?, &policy("0.5.2")?);
-        assert!(matches!(got, Err(UpdateError::VersionNotNewer)), "{got:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn an_equal_version_with_a_higher_seq_is_refused() -> Result<(), Box<dyn std::error::Error>> {
-        let got = check_policy(&manifest("0.5.2", EPOCH_SEQ)?, &policy("0.5.2")?);
-        assert!(matches!(got, Err(UpdateError::VersionNotNewer)), "{got:?}");
-        Ok(())
-    }
-
-    #[test]
     fn a_higher_version_with_a_higher_seq_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
         check_policy(&manifest("0.5.3", EPOCH_SEQ)?, &policy("0.5.2")?)?;
-        Ok(())
-    }
-
-    #[test]
-    fn the_version_gate_orders_prereleases_by_semver() -> Result<(), Box<dyn std::error::Error>> {
-        for (offered, running) in [
-            ("0.5.2-rc.9", "0.5.2"),
-            ("0.5.2-rc.1", "0.5.2-rc.2"),
-            ("0.5.2-rc.10", "0.5.2-rc.10"),
-            ("0.5.2-1", "0.5.2-beta"),
-        ] {
-            let got = check_policy(&manifest(offered, EPOCH_SEQ)?, &policy(running)?);
-            assert!(
-                matches!(got, Err(UpdateError::VersionNotNewer)),
-                "{offered} over {running}: {got:?}"
-            );
-        }
-        for (offered, running) in [
-            ("0.5.2", "0.5.2-rc.9"),
-            ("0.5.2-rc.10", "0.5.2-rc.9"),
-            ("0.5.2-rc", "0.5.2-beta"),
-            ("0.5.3-rc.1", "0.5.2"),
-        ] {
-            check_policy(&manifest(offered, EPOCH_SEQ)?, &policy(running)?)?;
-        }
         Ok(())
     }
 

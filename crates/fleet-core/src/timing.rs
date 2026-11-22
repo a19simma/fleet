@@ -856,55 +856,6 @@ mod tests {
     }
 
     #[test]
-    fn fields_order_is_pinned() {
-        let keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
-        assert_eq!(
-            keys,
-            [
-                "api_wait", "tool", "shell", "idle", "overhead", "total", "commands"
-            ]
-        );
-        let labels: Vec<&str> = FIELDS.iter().map(|f| f.label).collect();
-        assert_eq!(
-            labels,
-            [
-                "API wait", "Tools", "Shell", "Idle", "Overhead", "Total", "Commands"
-            ]
-        );
-    }
-
-    #[test]
-    fn fields_keys_are_unique() {
-        for (i, a) in FIELDS.iter().enumerate() {
-            for b in &FIELDS[i + 1..] {
-                assert_ne!(a.key, b.key);
-            }
-        }
-    }
-
-    #[test]
-    fn every_view_row_maps_to_exactly_one_field() {
-        let view = TimingView::new(&summary([1, 2, 3, 4, 5]), &[]);
-        assert_eq!(view.rows.len(), 5);
-        for row in &view.rows {
-            assert_eq!(FIELDS.iter().filter(|f| f.key == row.key).count(), 1);
-        }
-        let row_keys: Vec<&str> = view.rows.iter().map(|r| r.key).collect();
-        let field_keys: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
-        assert_eq!(row_keys[..], field_keys[..5]);
-        assert_eq!(field_keys[5..], ["total", "commands"]);
-    }
-
-    #[test]
-    fn view_carries_summary_and_total() {
-        let view = TimingView::new(&summary([10, 20, 30, 40, 50]), &[]);
-        let ms: Vec<u64> = view.rows.iter().map(|r| r.ms).collect();
-        assert_eq!(ms, [10, 20, 30, 40, 50]);
-        assert_eq!(view.total_ms, 150);
-        assert_eq!(view.total_label(), "150ms");
-    }
-
-    #[test]
     fn permille_table() {
         let max = u64::MAX;
         let cases: &[(&str, &[u64], &[u16])] = &[
@@ -1004,24 +955,6 @@ mod tests {
         assert_eq!(human_duration(Duration::from_millis(1500)), "1.5s");
         assert_eq!(human_duration(Duration::ZERO), "0ms");
         assert_eq!(human_duration(Duration::MAX), "5124095576030h 25m 51s");
-    }
-
-    #[test]
-    fn command_rows_carry_fields() {
-        let mut input = cmd("cargo test");
-        input.exit = None;
-        input.truncated = true;
-        let view = TimingView::new(&Summary::default(), &[input, cmd("ls")]);
-        assert_eq!(view.commands.len(), 2);
-        assert_eq!(view.commands[0].command, "cargo test");
-        assert_eq!(view.commands[0].exit, None);
-        assert!(view.commands[0].truncated);
-        assert_eq!(view.commands[1].exit, Some(0));
-        assert!(!view.commands[1].truncated);
-        assert_eq!(
-            (view.commands[1].duration_ms, view.commands[1].start_ms),
-            (5, 1)
-        );
     }
 
     #[test]

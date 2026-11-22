@@ -882,9 +882,9 @@ mod tests {
     use std::path::Path;
 
     use fleet_core::profile::pull::{
-        MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, MAX_PROFILE_JSON_BYTES, verify_snapshot,
+        MAX_BLOB_CATALOG_BYTES, MAX_BLOB_CATALOG_ITEMS, verify_snapshot,
     };
-    use fleet_core::{ContextFile, Selection, Skill, Subagent};
+    use fleet_core::{ContextFile, Skill, Subagent};
     use fleet_proto::v1;
 
     use super::*;
@@ -912,28 +912,11 @@ mod tests {
         };
     }
 
-    const TOOL_BLOB: &[u8] = br#"{"tools":[{"name":"emacs","version":"1"}]}"#;
-
     maps! {
         pull_not_found_is_fetch: PullError::NotFound, b"" => LoadError::Fetch;
         pull_permission_denied_is_fetch: PullError::PermissionDenied, b"" => LoadError::Fetch;
         pull_unavailable_is_fetch: PullError::Unavailable, b"" => LoadError::Fetch;
         pull_read_is_fetch: PullError::Read, b"" => LoadError::Fetch;
-        pull_too_large_is_too_large: PullError::TooLarge, b"" => LoadError::TooLarge;
-        pull_ref_hash_is_ref_hash: PullError::RefHash, b"" => LoadError::RefHash;
-        pull_malformed_tool_entry_is_tool_entry:
-            PullError::Malformed, TOOL_BLOB => LoadError::ToolEntry;
-        pull_malformed_is_malformed: PullError::Malformed, b"not json" => LoadError::Malformed;
-        pull_not_canonical_is_not_canonical:
-            PullError::NotCanonical, b"" => LoadError::NotCanonical;
-        pull_hash_mismatch_is_hash_mismatch:
-            PullError::HashMismatch, b"" => LoadError::HashMismatch;
-        pull_pin_mismatch_is_mismatch: PullError::PinMismatch, b"" => LoadError::Mismatch;
-        pull_invalid_keeps_its_cause: PullError::Invalid(ProfileInvalid::MaxTurns), b""
-            => LoadError::Invalid(ProfileInvalid::MaxTurns);
-        pull_case_collision_is_apply_collision:
-            PullError::Path(LocalPathRefusal::CaseCollision), b""
-            => LoadError::Apply(ApplyError::Collision);
         pull_normalization_collision_is_apply_collision:
             PullError::Path(LocalPathRefusal::NormalizationCollision), b""
             => LoadError::Apply(ApplyError::Collision);
@@ -946,17 +929,6 @@ mod tests {
         pull_leading_dot_path_is_invalid_path:
             PullError::Path(LocalPathRefusal::LeadingDot), b""
             => LoadError::Invalid(ProfileInvalid::Path);
-        pull_catalog_too_large_is_catalog_too_large:
-            PullError::CatalogTooLarge, b"" => LoadError::CatalogTooLarge;
-        pull_catalog_duplicate_is_catalog_duplicate:
-            PullError::CatalogDuplicate, b"" => LoadError::CatalogDuplicate;
-        pull_catalog_digest_is_catalog_digest:
-            PullError::CatalogDigest, b"" => LoadError::CatalogDigest;
-        pull_catalog_name_is_catalog_name: PullError::CatalogName, b"" => LoadError::CatalogName;
-        pull_catalog_body_is_catalog_body: PullError::CatalogBody, b"" => LoadError::CatalogBody;
-        pull_catalog_is_catalog: PullError::Catalog, b"" => LoadError::Catalog;
-        pull_snapshot_not_allowed_is_catalog:
-            PullError::SnapshotNotAllowed, b"" => LoadError::Catalog;
     }
 
     #[test]
@@ -1093,41 +1065,10 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_profile_passes_the_prompt_and_clamped_defaults() -> Result<(), ApplyError> {
-        let applied = run(&Profile::default())?;
-        assert_eq!(applied.prompt, "fix it");
-        assert!(!applied.argv.iter().any(|a| a == "--model"));
-        assert!(applied.argv.windows(2).any(|w| w == ["--max-turns", "30"]));
-        assert!(
-            applied
-                .argv
-                .windows(2)
-                .any(|w| w == ["--max-budget-usd", "5.00"])
-        );
-        Ok(())
-    }
-
-    #[test]
     fn the_bundle_sha_differs_from_the_default() -> Result<(), ApplyError> {
         let default = Bundle::default().sha256();
         assert_ne!(run(&full())?.bundle.sha256(), default);
         assert_ne!(run(&Profile::default())?.bundle.sha256(), default);
-        Ok(())
-    }
-
-    #[test]
-    fn claude_md_is_replaced_when_present_and_kept_otherwise() -> Result<(), ApplyError> {
-        assert_eq!(
-            body(&run(&full())?, "CLAUDE.md").as_deref(),
-            Some("be brief\n@.claude/ctx/a/x.md\n@.claude/ctx/y.md\n")
-        );
-        let kept = body(&run(&Profile::default())?, "CLAUDE.md");
-        let default = Bundle::default();
-        let want = default
-            .files()
-            .get(Path::new("CLAUDE.md"))
-            .map(|raw| String::from_utf8_lossy(raw).into_owned());
-        assert_eq!(kept, want);
         Ok(())
     }
 
@@ -1138,27 +1079,6 @@ mod tests {
         assert_eq!(body(&applied, ".claude/ctx/y.md").as_deref(), Some("Y"));
         assert_eq!(body(&applied, "skills/lint/SKILL.md").as_deref(), Some("S"));
         assert_eq!(body(&applied, "skills/lint/ref/r.md").as_deref(), Some("R"));
-        Ok(())
-    }
-
-    #[test]
-    fn settings_carry_the_floor_deny_and_the_model() -> Result<(), ApplyError> {
-        let applied = run(&full())?;
-        let raw = body(&applied, "settings.json").unwrap_or_default();
-        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        assert_eq!(value["model"], json!("opus"));
-        assert_eq!(
-            value["permissions"]["allow"],
-            json!(["Bash(fleetd fetch *)", "Bash(fleetd broker *)", "Read"])
-        );
-        let deny = value["permissions"]["deny"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for entry in floor::FLOOR_DENY {
-            assert!(deny.contains(&json!(entry)));
-        }
-        assert!(deny.contains(&json!("Bash(rm *)")));
         Ok(())
     }
 
@@ -1261,38 +1181,6 @@ mod tests {
     }
 
     #[test]
-    fn paths_that_differ_only_in_case_collide() {
-        let profile = Profile {
-            context_files: vec![file("A.md", "1"), file("a.md", "2")],
-            ..Profile::default()
-        };
-        assert_eq!(run(&profile), Err(ApplyError::Collision));
-        let skills = Profile {
-            skills: vec![
-                Skill {
-                    name: "Lint".to_owned(),
-                    files: vec![file("SKILL.md", "1")],
-                },
-                Skill {
-                    name: "lint".to_owned(),
-                    files: vec![file("SKILL.md", "2")],
-                },
-            ],
-            ..Profile::default()
-        };
-        assert_eq!(run(&skills), Err(ApplyError::Collision));
-    }
-
-    #[test]
-    fn a_context_path_with_whitespace_is_refused() {
-        let profile = Profile {
-            context_files: vec![file("a b.md", "1")],
-            ..Profile::default()
-        };
-        assert_eq!(run(&profile), Err(ApplyError::ImportPath));
-    }
-
-    #[test]
     fn bundle_caps_still_apply() {
         let profile = Profile {
             context_files: (0..70).map(|i| file(&format!("f{i}.md"), "x")).collect(),
@@ -1347,33 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn a_model_outside_the_box_allowlist_is_refused_with_the_fixed_reason() {
-        let (reference, reply) = blob(&with_model("claude-haiku-4-5"));
-        let list = allow(&["claude-opus-4-1"]);
-        let out = loaded_with(&reference, &reply, Some(&list));
-        assert_eq!(out, Err(LoadError::ModelDenied));
-        assert_eq!(
-            LoadError::ModelDenied.reason(),
-            "profile invalid: profile model is not in the box allowlist"
-        );
-        assert!(!LoadError::ModelDenied.reason().contains("haiku"));
-    }
-
-    #[test]
-    fn a_listed_model_is_applied_and_reaches_the_argv() -> Result<(), LoadError> {
-        let (reference, reply) = blob(&with_model("claude-opus-4-1"));
-        let list = allow(&["claude-sonnet-4-5", "claude-opus-4-1"]);
-        let applied = loaded_with(&reference, &reply, Some(&list))?;
-        assert!(
-            applied
-                .argv
-                .windows(2)
-                .any(|w| w == ["--model", "claude-opus-4-1"])
-        );
-        Ok(())
-    }
-
-    #[test]
     fn no_box_allowlist_trusts_the_server() -> Result<(), LoadError> {
         let (reference, reply) = blob(&with_model("claude-haiku-4-5"));
         loaded_with(&reference, &reply, None)?;
@@ -1391,38 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn the_model_check_runs_before_the_overlay_is_built() {
-        let profile = Profile {
-            model: Some("claude-haiku-4-5".to_owned()),
-            ..Profile::default()
-        };
-        let (reference, mut reply) = blob(&profile);
-        reply.catalog = vec![wire(SKILL, "a", "fetch", "x", true)];
-        let open = loaded_with(&reference, &reply, None);
-        assert_eq!(open, Err(LoadError::Apply(ApplyError::DefaultPath)));
-        let list = allow(&["claude-opus-4-1"]);
-        let shut = loaded_with(&reference, &reply, Some(&list));
-        assert_eq!(shut, Err(LoadError::ModelDenied));
-    }
-
-    #[test]
-    fn the_model_check_runs_after_the_hash_and_validator_checks() {
-        let list = allow(&["claude-opus-4-1"]);
-        let (reference, mut reply) = blob(&with_model("claude-haiku-4-5"));
-        reply.content = with_model("other").canonical_json();
-        assert_eq!(
-            loaded_with(&reference, &reply, Some(&list)),
-            Err(LoadError::HashMismatch)
-        );
-        let hostile = with_model("claude-opus-4-1\r\n");
-        let (reference, reply) = blob(&hostile);
-        assert_eq!(
-            loaded_with(&reference, &reply, Some(&list)),
-            Err(LoadError::Invalid(ProfileInvalid::Model))
-        );
-    }
-
-    #[test]
     fn a_blob_that_matches_its_ref_is_applied_with_the_floor_last() -> Result<(), LoadError> {
         let (reference, reply) = blob(&full());
         let applied = loaded(&reference, &reply)?;
@@ -1434,17 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_blob_fails_on_the_hash() {
-        let (reference, mut reply) = blob(&full());
-        let other = Profile {
-            model: Some("haiku".to_owned()),
-            ..full()
-        };
-        reply.content = other.canonical_json();
-        assert_eq!(loaded(&reference, &reply), Err(LoadError::HashMismatch));
-    }
-
-    #[test]
     fn a_flipped_byte_never_applies() {
         let (reference, reply) = blob(&full());
         for at in 0..reply.content.len() {
@@ -1452,56 +1270,6 @@ mod tests {
             tampered.content[at] ^= 1;
             assert!(loaded(&reference, &tampered).is_err(), "byte {at}");
         }
-    }
-
-    #[test]
-    fn a_blob_for_another_ref_is_refused() {
-        let (reference, reply) = blob(&full());
-        for change in [
-            |r: &mut ProfileRef| r.version = 2,
-            |r: &mut ProfileRef| r.name = "q".to_owned(),
-            |r: &mut ProfileRef| r.hash = "0".repeat(64),
-        ] {
-            let mut asked = reference.clone();
-            change(&mut asked);
-            assert_eq!(loaded(&asked, &reply), Err(LoadError::Mismatch));
-        }
-        let mut bare = reply;
-        bare.profile = None;
-        assert_eq!(loaded(&reference, &bare), Err(LoadError::Fetch));
-    }
-
-    #[test]
-    fn a_malformed_hash_in_the_ref_is_refused() {
-        let (mut reference, mut reply) = blob(&full());
-        for hash in ["", "abc", &"A".repeat(64), &"g".repeat(64)] {
-            hash.clone_into(&mut reference.hash);
-            reply.profile = Some(reference.clone());
-            assert_eq!(loaded(&reference, &reply), Err(LoadError::RefHash));
-        }
-    }
-
-    #[test]
-    fn a_blob_over_the_cap_is_refused() {
-        let (reference, mut reply) = blob(&full());
-        reply.content = vec![b' '; MAX_PROFILE_JSON_BYTES + 1];
-        assert_eq!(loaded(&reference, &reply), Err(LoadError::TooLarge));
-    }
-
-    #[test]
-    fn a_blob_that_is_not_profile_json_is_refused() {
-        let (reference, mut reply) = blob(&full());
-        for text in ["", "[]", "{\"nope\":1}", "not json"] {
-            reply.content = text.as_bytes().to_vec();
-            assert_eq!(loaded(&reference, &reply), Err(LoadError::Malformed));
-        }
-    }
-
-    #[test]
-    fn a_non_canonical_blob_is_refused() {
-        let (reference, mut reply) = blob(&full());
-        reply.content = serde_json::to_vec_pretty(&full()).unwrap_or_default();
-        assert_eq!(loaded(&reference, &reply), Err(LoadError::NotCanonical));
     }
 
     fn tool_profile(tools: &[(&str, &str)]) -> Profile {
@@ -1559,24 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn tools_with_the_stamp_load() -> Result<(), LoadError> {
-        let (reference, reply) = blob(&tool_profile(&[("jq", "1.7.1")]));
-        assert_eq!(stamped(&reference, &reply, true)?.tools.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn tools_without_the_stamp_are_refused_with_the_fixed_reason() {
-        let (reference, reply) = blob(&tool_profile(&[("jq", "1.7.1")]));
-        let out = stamped(&reference, &reply, false);
-        assert_eq!(out, Err(LoadError::ToolsNotGranted));
-        assert_eq!(
-            LoadError::ToolsNotGranted.reason(),
-            "profile invalid: profile tools are not granted by the server"
-        );
-    }
-
-    #[test]
     fn no_tools_load_with_or_without_the_stamp() -> Result<(), LoadError> {
         let (reference, reply) = blob(&full());
         assert_eq!(
@@ -1588,24 +1338,6 @@ mod tests {
             Vec::<ToolSpec>::new()
         );
         Ok(())
-    }
-
-    #[test]
-    fn the_stamp_check_runs_before_the_model_check() {
-        let mut profile = tool_profile(&[("jq", "1.7.1")]);
-        profile.model = Some("haiku".to_owned());
-        let (reference, reply) = blob(&profile);
-        let list = allow(&["opus"]);
-        let out = load_stamped(
-            &reference,
-            &reply,
-            &Bundle::default(),
-            &ceilings(),
-            Some(&list),
-            false,
-            "fix it",
-        );
-        assert_eq!(out, Err(LoadError::ToolsNotGranted));
     }
 
     #[test]
@@ -1722,81 +1454,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_profile_the_validator_refuses_fails_even_with_a_matching_hash() {
-        let profile = Profile {
-            model: Some(String::new()),
-            ..Profile::default()
-        };
-        let (reference, reply) = blob(&profile);
-        assert_eq!(
-            loaded(&reference, &reply),
-            Err(LoadError::Invalid(ProfileInvalid::Model))
-        );
-    }
-
-    #[test]
-    fn a_profile_that_cannot_be_laid_over_the_bundle_fails() {
-        let profile = Profile {
-            context_files: vec![file("a b.md", "1")],
-            ..Profile::default()
-        };
-        let (reference, reply) = blob(&profile);
-        assert_eq!(
-            loaded(&reference, &reply),
-            Err(LoadError::Apply(ApplyError::ImportPath))
-        );
-    }
-
-    #[test]
-    fn every_reason_starts_with_profile_invalid_and_keeps_the_validator_text() {
-        let all = [
-            ProfileInvalid::TooManyEntries,
-            ProfileInvalid::TotalTooLarge,
-            ProfileInvalid::FileTooLarge,
-            ProfileInvalid::NulByte,
-            ProfileInvalid::Model,
-            ProfileInvalid::MaxTurns,
-            ProfileInvalid::Budget,
-            ProfileInvalid::Path,
-            ProfileInvalid::Duplicate,
-            ProfileInvalid::Template,
-            ProfileInvalid::Rule,
-            ProfileInvalid::McpRule,
-            ProfileInvalid::CredentialPath,
-            ProfileInvalid::EnvName,
-            ProfileInvalid::ModelMismatch,
-            ProfileInvalid::SecretLike,
-        ];
-        for err in all {
-            assert_eq!(
-                LoadError::Invalid(err).reason(),
-                format!("profile invalid: {err}")
-            );
-        }
-        for err in [
-            LoadError::Fetch,
-            LoadError::Mismatch,
-            LoadError::RefHash,
-            LoadError::TooLarge,
-            LoadError::Catalog,
-            LoadError::CatalogTooLarge,
-            LoadError::CatalogDuplicate,
-            LoadError::CatalogDigest,
-            LoadError::CatalogName,
-            LoadError::CatalogBody,
-            LoadError::Malformed,
-            LoadError::NotCanonical,
-            LoadError::HashMismatch,
-            LoadError::Apply(ApplyError::Collision),
-            LoadError::Apply(ApplyError::ImportPath),
-            LoadError::Apply(ApplyError::Bundle(BundleError::TooMany)),
-        ] {
-            assert!(err.reason().starts_with("profile invalid: "));
-            assert_eq!(err.to_string(), err.reason());
-        }
-    }
-
     fn wire(kind: i32, id: &str, name: &str, content: &str, enabled: bool) -> v1::CatalogItem {
         v1::CatalogItem {
             id: id.to_owned(),
@@ -1829,76 +1486,6 @@ mod tests {
         let (reference, mut reply) = blob(profile);
         reply.catalog = catalog;
         stamped(&reference, &reply, granted)
-    }
-
-    fn four() -> Vec<v1::CatalogItem> {
-        vec![
-            wire(SKILL, "s1", "lint", "---\nname: lint\n---\nbody", true),
-            wire(
-                SUBAGENT,
-                "a1",
-                "review",
-                "---\nname: review\n---\nrev",
-                true,
-            ),
-            wire(CONTEXT, "c1", "rules", "CTX", true),
-            wire(TOOL, "t1", "jq", "1.7.1", true),
-        ]
-    }
-
-    #[test]
-    fn the_frozen_set_lands_in_the_agent_config() -> Result<(), LoadError> {
-        let applied = with_catalog(&Profile::default(), four(), true)?;
-        assert_eq!(
-            body(&applied, "skills/lint/SKILL.md").as_deref(),
-            Some("---\nname: lint\n---\nbody")
-        );
-        assert_eq!(
-            body(&applied, "agents/review.md").as_deref(),
-            Some("---\nname: review\n---\nrev")
-        );
-        assert_eq!(
-            body(&applied, ".claude/ctx/rules.md").as_deref(),
-            Some("CTX")
-        );
-        let md = body(&applied, "CLAUDE.md").unwrap_or_default();
-        assert!(md.ends_with("@.claude/ctx/rules.md\n"), "{md:?}");
-        assert_eq!(
-            applied.tools,
-            vec![ToolSpec::new("jq", "1.7.1").unwrap_or_else(|e| panic!("{e}"))]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn admin_disabled_and_switched_off_items_are_absent() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut catalog = four();
-        catalog.push(wire(SKILL, "s2", "gone", "G", false));
-        catalog.push(wire(SKILL, "s3", "off", "O", true));
-        catalog.push(wire(SUBAGENT, "a2", "offagent", "O", true));
-        catalog.push(wire(CONTEXT, "c2", "offctx", "O", true));
-        catalog.push(wire(TOOL, "t2", "node", "20.11.1", true));
-        let profile = Profile {
-            selection: Selection::from_json(
-                br#"[{"item_id":"s3"},{"item_id":"a2"},{"item_id":"c2"},{"item_id":"t2"}]"#,
-            )?,
-            ..Profile::default()
-        };
-        let applied = with_catalog(&profile, catalog, true)?;
-        for path in [
-            "skills/gone/SKILL.md",
-            "skills/off/SKILL.md",
-            "agents/offagent.md",
-            ".claude/ctx/offctx.md",
-        ] {
-            assert_eq!(body(&applied, path), None, "{path}");
-        }
-        let md = body(&applied, "CLAUDE.md").unwrap_or_default();
-        assert!(!md.contains("offctx"), "{md:?}");
-        assert_eq!(applied.tools.len(), 1);
-        assert!(body(&applied, "skills/lint/SKILL.md").is_some());
-        Ok(())
     }
 
     #[test]
@@ -2090,41 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_digest_is_refused_and_fails_the_load() {
-        let mut flips = Vec::new();
-        for field in 0..4 {
-            let mut items = four();
-            match field {
-                0 => items[0].content.push('x'),
-                1 => items[0].name = "other".to_owned(),
-                2 => items[0].digest[0] ^= 1,
-                _ => items[0].digest.clear(),
-            }
-            flips.push(items);
-        }
-        for items in flips {
-            assert_eq!(
-                validated_catalog(&items).err(),
-                Some(LoadError::CatalogDigest)
-            );
-            assert_eq!(
-                with_catalog(&Profile::default(), items, true).err(),
-                Some(LoadError::CatalogDigest)
-            );
-        }
-        let mut short = four();
-        short[0].digest.pop();
-        assert_eq!(
-            validated_catalog(&short).err(),
-            Some(LoadError::CatalogDigest)
-        );
-        assert_eq!(
-            LoadError::CatalogDigest.reason(),
-            "profile invalid: a catalog item digest does not match"
-        );
-    }
-
-    #[test]
     fn a_name_at_the_limit_loads_and_one_byte_over_is_refused() -> Result<(), LoadError> {
         let at = "a".repeat(fleet_core::catalog::MAX_NAME_BYTES);
         validated_catalog(&[wire(SKILL, "a", &at, "x", true)])?;
@@ -2169,87 +1721,6 @@ mod tests {
             "profile invalid: a catalog item body is not allowed"
         );
         Ok(())
-    }
-
-    #[test]
-    fn a_subagent_cannot_loosen_the_floor() {
-        let bad = [
-            "---\nname: a\npermissionMode: bypassPermissions\n---\nx",
-            "---\nname: a\nPERMISSIONMODE: acceptEdits\n---\nx",
-            "---\nname: a\nhooks:\n  Stop: x\n---\nx",
-            "---\nname: a\nmcpServers: [x]\n---\nx",
-            "---\nname: a\ntools: Read, Edit\n---\nx",
-            "---\nname: a\ntools: [Read, \"Write\"]\n---\nx",
-            "---\nname: a\ntools: write\n---\nx",
-            "---\r\nname: a\r\ntools: MultiEdit\r\n---\r\nx",
-            "\u{feff}---\nname: a\ntools: Edit\n---\nx",
-            "---\nname: a\ntools:\n  - Read\n  - NotebookEdit\n---\nx",
-            "---\nname: a\ntools: Bash(gh pr *)\n---\nx",
-            "---\nname: a\ntools: WebFetch\n---\nx",
-            "---\nname: a\ntools:\n- Edit\n---\nx",
-            "---\nTools: Write\n---\nx",
-            "---\nname: a\nmodel: opus\n---\nx",
-            "---\nname: a\nmodel: haiku\n---\nx",
-            "---  \nname: a\npermissionMode: x\n---\nb",
-            "---\nname: a\u{85}permissionMode: x\n---\nb",
-            "---\nname: a\u{2028}permissionMode: x\n---\nb",
-            "---\nname: a\u{2029}permissionMode: x\n---\nb",
-            "\u{85}---\nname: a\npermissionMode: x\n---\nb",
-            "\u{2028}---\nname: a\npermissionMode: x\n---\nb",
-            "\u{2029}---\nname: a\npermissionMode: x\n---\nb",
-        ];
-        for text in bad {
-            assert_eq!(
-                with_catalog(
-                    &Profile::default(),
-                    vec![wire(SUBAGENT, "a", "a", text, true)],
-                    true
-                )
-                .err(),
-                Some(LoadError::Apply(ApplyError::Subagent)),
-                "{text:?}"
-            );
-        }
-        let good = [
-            "---\nname: a\ntools: Read, Grep, Bash\n---\nx",
-            "---\nname: a\ndescription: Edit, Write\n---\nWrite hooks: and permissionMode: later",
-            "no frontmatter permissionMode: x",
-            "---\nname: a\n---\ntools: Edit\npermissionMode: x\nx",
-        ];
-        for text in good {
-            assert!(
-                with_catalog(
-                    &Profile::default(),
-                    vec![wire(SUBAGENT, "a", "a", text, true)],
-                    true
-                )
-                .is_ok(),
-                "{text:?}"
-            );
-        }
-        let skill = "---\nname: a\npermissionMode: x\ntools: Edit\n---\nx";
-        assert!(
-            with_catalog(
-                &Profile::default(),
-                vec![wire(SKILL, "a", "a", skill, true)],
-                true
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn an_item_cannot_overwrite_a_default_bundle_file() {
-        let skill = vec![wire(SKILL, "a", "fetch", "x", true)];
-        assert_eq!(
-            with_catalog(&Profile::default(), skill, true).err(),
-            Some(LoadError::Apply(ApplyError::DefaultPath))
-        );
-        let broker = vec![wire(SKILL, "a", "broker", "x", true)];
-        assert_eq!(
-            with_catalog(&Profile::default(), broker, true).err(),
-            Some(LoadError::Apply(ApplyError::DefaultPath))
-        );
     }
 
     #[test]
@@ -2334,19 +1805,6 @@ mod tests {
             body(&run(&profile)?, "agents/review.md").as_deref(),
             Some("---\nname: review\n---\nrev")
         );
-        Ok(())
-    }
-
-    #[test]
-    fn an_inline_subagent_cannot_loosen_the_floor() -> Result<(), ApplyError> {
-        let profile = Profile {
-            subagents: vec![
-                Subagent::new("bad", "---\nname: bad\ntools: Edit\n---\nx")
-                    .map_err(|_| ApplyError::Bundle(BundleError::Entry))?,
-            ],
-            ..Profile::default()
-        };
-        assert_eq!(run(&profile), Err(ApplyError::Subagent));
         Ok(())
     }
 

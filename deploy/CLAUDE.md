@@ -7,5 +7,5 @@
 
 ## Probe scripts
 
-- **A snippet a live-host probe runs gets a case in `crates/fleetd/tests/env_probe_script.rs` before the first live run.** The `net-lo-only` snippet shipped untested, failed on the box with Errno 97, and cost a live round trip (ENV-6f).
+- **A snippet a live-host probe runs gets a case in `crates/fleetd/tests/it/env_probe_script.rs` before the first live run.** The `net-lo-only` snippet shipped untested, failed on the box with Errno 97, and cost a live round trip (ENV-6f).
 - **Check the mode of an edited script with `git diff --summary` before committing.** A temp-file replace dropped the exec bit on `probe-env-setup.sh` and the gate missed it (ENV-6f, fixed in e128070).

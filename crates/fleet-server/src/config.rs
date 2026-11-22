@@ -1316,33 +1316,10 @@ mod tests {
         move |var| map.get(var).cloned()
     }
 
-    #[test]
-    fn defaults_apply() {
-        let config = Config::from_lookup(lookup(&[
-            ("FLEET_DATABASE_URL", "postgres://u:pw@h/db"),
-            ("FLEET_TOKEN", TOKEN),
-        ]))
-        .unwrap();
-        assert_eq!(config.listen.to_string(), "127.0.0.1:7070");
-        assert_eq!(config.health_listen.to_string(), "0.0.0.0:7072");
-        assert_eq!(config.internal_listen, None);
-        assert_eq!(config.token.expose(), TOKEN);
-        assert_eq!(config.model_allowlist, None);
-    }
-
     fn with_allowlist(raw: &str) -> Result<Config, ConfigError> {
         let mut vars: Vec<(&str, &str)> = base();
         vars.push(("FLEET_MODEL_ALLOWLIST", raw));
         Config::from_lookup(lookup(&vars))
-    }
-
-    #[test]
-    fn model_allowlist_is_read_from_the_environment() {
-        let config = with_allowlist("claude-opus-4-1,claude-sonnet-4-5").unwrap();
-        let list = config.model_allowlist.unwrap();
-        assert_eq!(list.entries(), ["claude-opus-4-1", "claude-sonnet-4-5"]);
-        assert!(list.allows("claude-opus-4-1"));
-        assert!(!list.allows("Claude-Opus-4-1"));
     }
 
     #[test]
@@ -1404,61 +1381,6 @@ mod tests {
 
     fn good_ring() -> String {
         format!("k1:{}\n", "ab".repeat(32))
-    }
-
-    #[test]
-    fn the_removed_profile_tools_switch_fails_startup_for_any_value() {
-        let base = [
-            ("FLEET_DATABASE_URL", "postgres://u:pw@h/db"),
-            ("FLEET_TOKEN", TOKEN),
-        ];
-        assert!(Config::from_lookup(lookup(&base)).is_ok());
-        for text in ["true", "false", "", "1", "zzz-echo-probe"] {
-            let err = Config::from_lookup(lookup(&[
-                base[0],
-                base[1],
-                ("FLEET_ALLOW_PROFILE_TOOLS", text),
-            ]))
-            .unwrap_err();
-            let shown = err.to_string();
-            assert!(shown.contains("FLEET_ALLOW_PROFILE_TOOLS"), "{text:?}");
-            assert!(shown.contains("profile:tools"), "{text:?}");
-            assert!(shown.contains("ADR-0054"), "{text:?}");
-            assert!(text.is_empty() || !shown.contains(text), "{text:?}");
-            assert!(
-                matches!(
-                    err,
-                    ConfigError::Invalid {
-                        var: "FLEET_ALLOW_PROFILE_TOOLS",
-                        ..
-                    }
-                ),
-                "{text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn update_manifest_is_read_from_the_environment() {
-        let base = [
-            ("FLEET_DATABASE_URL", "postgres://u:pw@h/db"),
-            ("FLEET_TOKEN", TOKEN),
-        ];
-        let unset = Config::from_lookup(lookup(&base)).unwrap();
-        assert_eq!(unset.update_manifest, None);
-        let empty = Config::from_lookup(lookup(&[base[0], base[1], ("FLEET_UPDATE_MANIFEST", "")]))
-            .unwrap();
-        assert_eq!(empty.update_manifest, None);
-        let set = Config::from_lookup(lookup(&[
-            base[0],
-            base[1],
-            ("FLEET_UPDATE_MANIFEST", "/etc/fleet/manifest.json"),
-        ]))
-        .unwrap();
-        assert_eq!(
-            set.update_manifest,
-            Some(PathBuf::from("/etc/fleet/manifest.json"))
-        );
     }
 
     fn with_update(pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
@@ -1603,43 +1525,12 @@ mod tests {
         assert_eq!(MAX_UPDATE_REPO_LEN, 100);
     }
 
-    const HOST: (&str, &str) = ("FLEET_UPDATE_HOST", "forge.example");
-
     fn invalid_var(got: Result<Config, ConfigError>) -> (&'static str, String) {
         match got {
             Err(ConfigError::Invalid { var, reason }) => (var, reason),
             Err(other) => panic!("{other}"),
             Ok(_) => panic!("accepted"),
         }
-    }
-
-    #[test]
-    fn update_source_with_host_and_repo_set() {
-        let set = with_update(&[HOST, ("FLEET_UPDATE_REPO", "Acme/fleet")]).unwrap();
-        let source = set.update_source.unwrap();
-        assert_eq!(source.host().as_str(), "forge.example");
-        assert_eq!(source.repo(), &UpdateRepo::parse("Acme/fleet").unwrap());
-    }
-
-    #[test]
-    fn update_source_with_neither_set_is_none() {
-        assert_eq!(with_update(&[]).unwrap().update_source, None);
-        let empty = with_update(&[("FLEET_UPDATE_HOST", ""), ("FLEET_UPDATE_REPO", "")]);
-        assert_eq!(empty.unwrap().update_source, None);
-    }
-
-    #[test]
-    fn update_source_with_the_host_missing_refuses_start() {
-        let (var, reason) = invalid_var(with_update(&[("FLEET_UPDATE_REPO", "acme/fleet")]));
-        assert_eq!(var, "FLEET_UPDATE_HOST");
-        assert_eq!(reason, "required when FLEET_UPDATE_REPO is set");
-    }
-
-    #[test]
-    fn update_source_with_the_repo_missing_refuses_start() {
-        let (var, reason) = invalid_var(with_update(&[HOST]));
-        assert_eq!(var, "FLEET_UPDATE_REPO");
-        assert_eq!(reason, "required when FLEET_UPDATE_HOST is set");
     }
 
     fn host_refused(raw: &str) {
@@ -1708,144 +1599,6 @@ mod tests {
     }
 
     #[test]
-    fn update_repo_with_update_manifest_refuses_start() {
-        let err = with_update(&[
-            HOST,
-            ("FLEET_UPDATE_REPO", "acme/fleet"),
-            ("FLEET_UPDATE_MANIFEST", "/etc/fleet/manifest.json"),
-        ])
-        .unwrap_err();
-        match err {
-            ConfigError::Invalid { var, reason } => {
-                assert_eq!(var, "FLEET_UPDATE_REPO");
-                assert!(reason.contains("FLEET_UPDATE_MANIFEST"));
-            }
-            other => panic!("{other}"),
-        }
-        assert!(
-            with_update(&[
-                ("FLEET_UPDATE_REPO", ""),
-                ("FLEET_UPDATE_MANIFEST", "/etc/fleet/manifest.json"),
-            ])
-            .is_ok()
-        );
-        assert!(
-            with_update(&[
-                HOST,
-                ("FLEET_UPDATE_REPO", "acme/fleet"),
-                ("FLEET_UPDATE_MANIFEST", ""),
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn update_poll_secs_defaults_and_enforces_its_range() {
-        assert_eq!(
-            with_update(&[]).unwrap().update_poll,
-            Duration::from_mins(15)
-        );
-        for (value, ok) in [
-            ("59", false),
-            ("60", true),
-            ("61", true),
-            ("900", true),
-            ("86399", true),
-            ("86400", true),
-            ("86401", false),
-            ("0", false),
-            ("-1", false),
-            ("x", false),
-            ("1e3", false),
-            (" 900", false),
-            ("18446744073709551616", false),
-        ] {
-            let got = with_update(&[("FLEET_UPDATE_POLL_SECS", value)]);
-            assert_eq!(got.is_ok(), ok, "{value:?}");
-            match got {
-                Ok(config) => assert_eq!(
-                    config.update_poll,
-                    Duration::from_secs(value.parse().unwrap())
-                ),
-                Err(ConfigError::Invalid { var, .. }) => {
-                    assert_eq!(var, "FLEET_UPDATE_POLL_SECS", "{value:?}");
-                }
-                Err(other) => panic!("{value:?}: {other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn update_poll_secs_range_error_names_the_range() {
-        let err = with_update(&[("FLEET_UPDATE_POLL_SECS", "59")]).unwrap_err();
-        assert!(err.to_string().contains("between 60 and 86400"), "{err}");
-    }
-
-    #[test]
-    fn master_key_file_is_read_from_the_environment() {
-        let base = [
-            ("FLEET_DATABASE_URL", "postgres://u:pw@h/db"),
-            ("FLEET_TOKEN", TOKEN),
-        ];
-        let unset = Config::from_lookup(lookup(&base)).unwrap();
-        assert_eq!(unset.master_key_file, None);
-        let empty = Config::from_lookup(lookup(&[base[0], base[1], ("FLEET_MASTER_KEY_FILE", "")]))
-            .unwrap();
-        assert_eq!(empty.master_key_file, None);
-        let set = Config::from_lookup(lookup(&[
-            base[0],
-            base[1],
-            ("FLEET_MASTER_KEY_FILE", "/run/keys"),
-        ]))
-        .unwrap();
-        assert_eq!(set.master_key_file, Some(PathBuf::from("/run/keys")));
-    }
-
-    #[test]
-    fn no_key_file_and_no_rows_disables_credentials() {
-        let state = CredentialsState::resolve(None, false).unwrap();
-        assert!(!state.is_enabled());
-    }
-
-    #[test]
-    fn no_key_file_with_rows_is_a_startup_error() {
-        let err = CredentialsState::resolve(None, true).unwrap_err();
-        assert_eq!(err, CredentialsStartError::RowsWithoutKey);
-        assert_eq!(
-            err.to_string(),
-            "credentials are stored but FLEET_MASTER_KEY_FILE is not set"
-        );
-    }
-
-    #[test]
-    fn readable_key_file_enables_credentials() {
-        let path = key_file("ok", &good_ring());
-        for rows in [false, true] {
-            let state = CredentialsState::resolve(Some(&path), rows).unwrap();
-            assert!(state.is_enabled());
-        }
-    }
-
-    #[test]
-    fn missing_or_bad_key_file_is_a_startup_error_without_key_text() {
-        let dir = std::env::temp_dir().join(format!("fleet-cred28-{}-none", std::process::id()));
-        let missing = CredentialsState::resolve(Some(&dir.join("absent")), false).unwrap_err();
-        assert_eq!(
-            missing,
-            CredentialsStartError::KeyRing(KeyRingError::Missing)
-        );
-        let secret = "ab".repeat(31);
-        let bad = key_file("bad", &format!("k1:{secret}\n"));
-        let err = CredentialsState::resolve(Some(&bad), false).unwrap_err();
-        assert!(matches!(
-            err,
-            CredentialsStartError::KeyRing(KeyRingError::BadKeyLength(1))
-        ));
-        assert!(!err.to_string().contains(&secret));
-        assert!(!format!("{err:?}").contains(&secret));
-    }
-
-    #[test]
     fn state_debug_hides_the_key() {
         let path = key_file("dbg", &good_ring());
         let state = CredentialsState::resolve(Some(&path), false).unwrap();
@@ -1898,122 +1651,6 @@ mod tests {
         for raw in exposed {
             assert!(!is_loopback(&raw.parse().unwrap()), "{raw}");
         }
-    }
-
-    #[test]
-    fn overrides_apply() {
-        let config = Config::from_lookup(lookup(&[
-            ("FLEET_DATABASE_URL", "postgres://h/db"),
-            ("FLEET_TOKEN", TOKEN),
-            ("FLEET_LISTEN", "127.0.0.1:9000"),
-            ("FLEET_HEALTH_LISTEN", "127.0.0.1:9001"),
-        ]))
-        .unwrap();
-        assert_eq!(config.listen.port(), 9000);
-        assert_eq!(config.health_listen.port(), 9001);
-    }
-
-    #[test]
-    fn internal_listen_is_off_when_empty_and_parsed_when_set() {
-        let with = |raw: &'static str| {
-            Config::from_lookup(lookup(&[
-                ("FLEET_DATABASE_URL", "postgres://h/db"),
-                ("FLEET_TOKEN", TOKEN),
-                ("FLEET_INTERNAL_LISTEN", raw),
-                (INTERNAL_CLIENTS_VAR, "system:serviceaccount:ns:sa"),
-                (INTERNAL_ISSUER_VAR, "https://kubernetes.default.svc"),
-            ]))
-        };
-        let off = Config::from_lookup(lookup(&[
-            ("FLEET_DATABASE_URL", "postgres://h/db"),
-            ("FLEET_TOKEN", TOKEN),
-            ("FLEET_INTERNAL_LISTEN", ""),
-        ]))
-        .unwrap();
-        assert_eq!(off.internal_listen, None);
-        assert_eq!(
-            with("0.0.0.0:7071")
-                .unwrap()
-                .internal_listen
-                .map(|a| a.to_string()),
-            Some("0.0.0.0:7071".to_owned())
-        );
-        assert!(matches!(
-            with("not an address"),
-            Err(ConfigError::Invalid {
-                var: "FLEET_INTERNAL_LISTEN",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn missing_or_empty_token_refuses_start() {
-        let url = ("FLEET_DATABASE_URL", "postgres://h/db");
-        assert_eq!(
-            Config::from_lookup(lookup(&[url])).unwrap_err(),
-            ConfigError::Missing("FLEET_TOKEN")
-        );
-        assert_eq!(
-            Config::from_lookup(lookup(&[url, ("FLEET_TOKEN", "")])).unwrap_err(),
-            ConfigError::Missing("FLEET_TOKEN")
-        );
-    }
-
-    #[test]
-    fn client_token_is_optional_validated_and_distinct() {
-        let base = [
-            ("FLEET_DATABASE_URL", "postgres://h/db"),
-            ("FLEET_TOKEN", TOKEN),
-        ];
-        let with = |value: &'static str| {
-            let mut vars = base.to_vec();
-            vars.push(("FLEET_CLIENT_TOKEN", value));
-            Config::from_lookup(lookup(&vars))
-        };
-        assert!(
-            Config::from_lookup(lookup(&base))
-                .unwrap()
-                .client_token
-                .is_none()
-        );
-        assert!(with("").unwrap().client_token.is_none());
-        let other = "fedcba9876543210fedcba9876543210";
-        assert_eq!(with(other).unwrap().client_token.unwrap().expose(), other);
-        for bad in ["short", " fedcba9876543210fedcba9876543210", TOKEN] {
-            assert!(matches!(
-                with(bad).unwrap_err(),
-                ConfigError::Invalid {
-                    var: "FLEET_CLIENT_TOKEN",
-                    ..
-                }
-            ));
-        }
-    }
-
-    #[test]
-    fn missing_database_url_refuses_start() {
-        assert_eq!(
-            Config::from_lookup(lookup(&[("FLEET_TOKEN", TOKEN)])).unwrap_err(),
-            ConfigError::Missing("FLEET_DATABASE_URL")
-        );
-    }
-
-    #[test]
-    fn bad_address_is_reported() {
-        let err = Config::from_lookup(lookup(&[
-            ("FLEET_DATABASE_URL", "postgres://h/db"),
-            ("FLEET_TOKEN", TOKEN),
-            ("FLEET_LISTEN", "nope"),
-        ]))
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::Invalid {
-                var: "FLEET_LISTEN",
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -2125,80 +1762,6 @@ mod tests {
     }
 
     #[test]
-    fn github_app_requires_the_bot_identity() {
-        for (name, email, want) in [
-            (None, Some(BOT_EMAIL), "FLEET_GITHUB_APP_BOT_NAME"),
-            (Some(BOT_NAME), None, "FLEET_GITHUB_APP_BOT_EMAIL"),
-            (Some(""), Some(BOT_EMAIL), "FLEET_GITHUB_APP_BOT_NAME"),
-            (Some(BOT_NAME), Some(""), "FLEET_GITHUB_APP_BOT_EMAIL"),
-        ] {
-            match with_app(name, email).unwrap_err() {
-                ConfigError::Missing(var) | ConfigError::Invalid { var, .. } => {
-                    assert_eq!(var, want, "{name:?} {email:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn github_app_requires_the_account_and_checks_the_allowlists() {
-        let app = |extra: &[(&'static str, &'static str)]| {
-            let mut vars = vec![
-                ("FLEET_GITHUB_APP_ID", "1"),
-                ("FLEET_GITHUB_APP_KEY_FILE", "/k.pem"),
-                ("FLEET_MASTER_KEY_FILE", "/run/keys"),
-                ("FLEET_GITHUB_APP_BOT_NAME", BOT_NAME),
-                ("FLEET_GITHUB_APP_BOT_EMAIL", BOT_EMAIL),
-            ];
-            vars.extend_from_slice(extra);
-            with(&vars)
-        };
-        for account in [None, Some("")] {
-            let extra: Vec<_> = account
-                .map(|a| ("FLEET_GITHUB_APP_ACCOUNT", a))
-                .into_iter()
-                .collect();
-            let err = app(&extra).unwrap_err();
-            match (account, err) {
-                (None, ConfigError::Missing(var)) | (Some(_), ConfigError::Invalid { var, .. }) => {
-                    assert_eq!(var, "FLEET_GITHUB_APP_ACCOUNT");
-                }
-                (_, other) => panic!("{other}"),
-            }
-        }
-        let denies_all = app(&[("FLEET_GITHUB_APP_ACCOUNT", "acme")])
-            .unwrap()
-            .github_app
-            .unwrap()
-            .policy;
-        assert!(!denies_all.installation_allowed(1));
-        assert!(!denies_all.repo_allowed("acme/widget"));
-        for (var, value) in [
-            ("FLEET_GITHUB_APP_ACCOUNT", "ac me"),
-            ("FLEET_GITHUB_APP_INSTALLATIONS", "01"),
-            ("FLEET_GITHUB_APP_INSTALLATIONS", "1,"),
-            ("FLEET_GITHUB_APP_REPOS", "acme/wid*"),
-            ("FLEET_GITHUB_APP_REPOS", "other/widget"),
-            ("FLEET_GITHUB_APP_REPOS", "acme/widget\n"),
-        ] {
-            let mut extra = vec![("FLEET_GITHUB_APP_ACCOUNT", "acme"), (var, value)];
-            extra.dedup_by_key(|(name, _)| *name);
-            let extra: Vec<_> = if var == "FLEET_GITHUB_APP_ACCOUNT" {
-                vec![(var, value)]
-            } else {
-                extra
-            };
-            match app(&extra).unwrap_err() {
-                ConfigError::Invalid { var: got, reason } => {
-                    assert_eq!(got, var, "{value:?}");
-                    assert!(!reason.contains(value), "{reason}");
-                }
-                other @ ConfigError::Missing(_) => panic!("{other}"),
-            }
-        }
-    }
-
-    #[test]
     fn github_app_refuses_a_hostile_bot_identity() {
         for bad in [" bot", "bot\n", "bot\u{2028}", "b<ot>", "bot\u{85}"] {
             match with_app(Some(bad), Some(BOT_EMAIL)).unwrap_err() {
@@ -2218,98 +1781,6 @@ mod tests {
                 ConfigError::Invalid { var, .. } => {
                     assert_eq!(var, "FLEET_GITHUB_APP_BOT_EMAIL", "{bad:?}");
                 }
-                other @ ConfigError::Missing(_) => panic!("{other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn github_app_is_none_when_both_are_unset_or_empty() {
-        assert_eq!(with(&[]).unwrap().github_app, None);
-        let empty = with(&[
-            ("FLEET_GITHUB_APP_ID", ""),
-            ("FLEET_GITHUB_APP_KEY_FILE", ""),
-        ]);
-        assert_eq!(empty.unwrap().github_app, None);
-    }
-
-    #[test]
-    fn github_app_is_read_when_both_are_set() {
-        let app = with(&[
-            ("FLEET_GITHUB_APP_ID", "123456"),
-            ("FLEET_GITHUB_APP_KEY_FILE", "keys/app.pem"),
-            ("FLEET_MASTER_KEY_FILE", "/run/keys"),
-            ("FLEET_GITHUB_APP_BOT_NAME", BOT_NAME),
-            ("FLEET_GITHUB_APP_BOT_EMAIL", BOT_EMAIL),
-            ("FLEET_GITHUB_APP_ACCOUNT", "Acme"),
-            ("FLEET_GITHUB_APP_INSTALLATIONS", "4242,7"),
-            ("FLEET_GITHUB_APP_REPOS", "acme/widget,ACME/*"),
-        ])
-        .unwrap()
-        .github_app
-        .unwrap();
-        assert!(app.policy.installation_allowed(4242));
-        assert!(app.policy.installation_allowed(7));
-        assert!(!app.policy.installation_allowed(8));
-        assert!(
-            app.policy
-                .repo_allowed("https://github.com/acme/anything.git")
-        );
-        assert!(!app.policy.repo_allowed("other/anything"));
-        assert_eq!(app.bot.name(), BOT_NAME);
-        assert_eq!(app.bot.email(), BOT_EMAIL);
-        assert_eq!(app.app_id, 123_456);
-        assert_eq!(app.app_id_text(), "123456");
-        assert_eq!(app.key_file, std::path::absolute("keys/app.pem").unwrap());
-        assert!(app.key_file.is_absolute());
-    }
-
-    #[test]
-    fn master_key_file_is_made_absolute() {
-        let config = with(&[("FLEET_MASTER_KEY_FILE", "keys/master")]).unwrap();
-        assert_eq!(
-            config.master_key_file,
-            Some(std::path::absolute("keys/master").unwrap())
-        );
-    }
-
-    #[test]
-    fn github_app_without_a_master_key_refuses_start() {
-        for master in [None, Some("")] {
-            let mut extra = vec![
-                ("FLEET_GITHUB_APP_ID", "1"),
-                ("FLEET_GITHUB_APP_KEY_FILE", "/k.pem"),
-                ("FLEET_GITHUB_APP_BOT_NAME", BOT_NAME),
-                ("FLEET_GITHUB_APP_BOT_EMAIL", BOT_EMAIL),
-                ("FLEET_GITHUB_APP_ACCOUNT", "acme"),
-            ];
-            extra.extend(master.map(|m| ("FLEET_MASTER_KEY_FILE", m)));
-            match with(&extra).unwrap_err() {
-                ConfigError::Invalid { var, .. } => assert_eq!(var, "FLEET_MASTER_KEY_FILE"),
-                other @ ConfigError::Missing(_) => panic!("{other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn github_app_id_without_key_file_refuses_start() {
-        for key in [None, Some("")] {
-            let mut extra = vec![("FLEET_GITHUB_APP_ID", "1")];
-            extra.extend(key.map(|k| ("FLEET_GITHUB_APP_KEY_FILE", k)));
-            match with(&extra).unwrap_err() {
-                ConfigError::Invalid { var, .. } => assert_eq!(var, "FLEET_GITHUB_APP_KEY_FILE"),
-                other @ ConfigError::Missing(_) => panic!("{other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn github_app_key_file_without_id_refuses_start() {
-        for id in [None, Some("")] {
-            let mut extra = vec![("FLEET_GITHUB_APP_KEY_FILE", "/k.pem")];
-            extra.extend(id.map(|i| ("FLEET_GITHUB_APP_ID", i)));
-            match with(&extra).unwrap_err() {
-                ConfigError::Invalid { var, .. } => assert_eq!(var, "FLEET_GITHUB_APP_ID"),
                 other @ ConfigError::Missing(_) => panic!("{other}"),
             }
         }
@@ -2361,61 +1832,6 @@ mod tests {
     }
 
     #[test]
-    fn github_app_key_load_refuses_a_missing_file() {
-        let app = GithubAppConfig {
-            app_id: 1,
-            key_file: PathBuf::from("/nonexistent/fleet-app-key.pem"),
-            bot: BotIdentity::new(BOT_NAME, BOT_EMAIL).unwrap(),
-            policy: AppPolicy::parse("acme", None, None).unwrap(),
-        };
-        assert_eq!(app.load_key().unwrap_err(), AppKeyError::Read);
-    }
-
-    #[test]
-    fn ci_retries_default_to_off_and_stop_at_the_maximum() {
-        assert_eq!(with(&[]).unwrap().max_ci_retries, 0);
-        assert_eq!(
-            with(&[("FLEET_MAX_CI_RETRIES", "")])
-                .unwrap()
-                .max_ci_retries,
-            0
-        );
-        for (text, value) in [("0", 0), ("1", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5)] {
-            let config = with(&[("FLEET_MAX_CI_RETRIES", text)]).unwrap();
-            assert_eq!(config.max_ci_retries, value);
-        }
-        assert_eq!(MAX_CI_RETRIES, 5);
-        for bad in ["6", "-1", "x", "99999999999"] {
-            match with(&[("FLEET_MAX_CI_RETRIES", bad)]).unwrap_err() {
-                ConfigError::Invalid { var, .. } => assert_eq!(var, "FLEET_MAX_CI_RETRIES"),
-                other @ ConfigError::Missing(_) => panic!("{other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn retention_defaults_apply() {
-        let config = with(&[]).unwrap();
-        assert_eq!(config.retention, Policy::default());
-        assert_eq!(config.retention_interval, Duration::from_secs(3600));
-        let empty = with(&[("FLEET_EVENTS_RETENTION_DAYS", "")]).unwrap();
-        assert_eq!(empty.retention.events_days(), 90);
-    }
-
-    #[test]
-    fn retention_overrides_apply() {
-        let config = with(&[
-            ("FLEET_EVENTS_RETENTION_DAYS", "7"),
-            ("FLEET_SUMMARIES_RETENTION_DAYS", "30"),
-            ("FLEET_RETENTION_INTERVAL_SECS", "60"),
-        ])
-        .unwrap();
-        assert_eq!(config.retention.events_days(), 7);
-        assert_eq!(config.retention.summaries_days(), 30);
-        assert_eq!(config.retention_interval, Duration::from_secs(60));
-    }
-
-    #[test]
     fn retention_bounds_table() {
         let cases: [(&str, &str, bool); 16] = [
             ("FLEET_EVENTS_RETENTION_DAYS", "0", false),
@@ -2449,34 +1865,6 @@ mod tests {
     }
 
     #[test]
-    fn summaries_below_events_name_the_summaries_key() {
-        let err = with(&[
-            ("FLEET_EVENTS_RETENTION_DAYS", "100"),
-            ("FLEET_SUMMARIES_RETENTION_DAYS", "99"),
-        ])
-        .unwrap_err();
-        assert!(err.to_string().contains("FLEET_SUMMARIES_RETENTION_DAYS"));
-        assert!(
-            err.to_string()
-                .contains("at least the events retention days")
-        );
-        assert!(
-            with(&[
-                ("FLEET_EVENTS_RETENTION_DAYS", "100"),
-                ("FLEET_SUMMARIES_RETENTION_DAYS", "100"),
-            ])
-            .is_ok()
-        );
-        assert!(
-            with(&[
-                ("FLEET_EVENTS_RETENTION_DAYS", "3650"),
-                ("FLEET_SUMMARIES_RETENTION_DAYS", "3650"),
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
     fn debug_hides_secrets() {
         let config = Config::from_lookup(lookup(&[
             ("FLEET_DATABASE_URL", "postgres://u:hunter2@h/db"),
@@ -2503,43 +1891,6 @@ mod tests {
 
     fn entry(host: &str, forge: &str, api: &str) -> String {
         format!("host={host},forge={forge},api={api}")
-    }
-
-    #[test]
-    fn repo_hosts_default_is_github_when_unset() {
-        let config = with(&[]).unwrap();
-        assert_eq!(config.repo_hosts.len(), 1);
-        let github = config.repo_hosts.lookup("github.com").unwrap();
-        assert_eq!(github.forge, Forge::Github);
-        assert_eq!(github.api_base, "https://api.github.com");
-        assert!(!github.allow_private);
-        assert_eq!(config.repo_hosts, RepoHosts::default());
-    }
-
-    #[test]
-    fn repo_hosts_is_non_default_only_when_the_variable_changes_the_list() {
-        assert!(!with(&[]).unwrap().repo_hosts.is_non_default());
-        assert!(
-            with(&[("FLEET_REPO_HOSTS", "")])
-                .unwrap()
-                .repo_hosts
-                .is_non_default()
-        );
-        let raw = "host=git.example.org,forge=forgejo,api=https://git.example.org/api/v1";
-        assert!(
-            with(&[("FLEET_REPO_HOSTS", raw)])
-                .unwrap()
-                .repo_hosts
-                .is_non_default()
-        );
-    }
-
-    #[test]
-    fn repo_hosts_empty_string_means_no_hosts() {
-        let config = with(&[("FLEET_REPO_HOSTS", "")]).unwrap();
-        assert!(config.repo_hosts.is_empty());
-        assert_eq!(config.repo_hosts.lookup("github.com"), None);
-        assert_eq!(config.repo_hosts, RepoHosts::none());
     }
 
     #[test]

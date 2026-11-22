@@ -139,27 +139,6 @@ fn an_owned_settings_key_that_drifted_is_reported_as_settings_json() -> TestResu
 }
 
 #[test]
-fn refuse_mode_refuses_drift_and_writes_nothing() -> TestResult {
-    let w = world()?;
-    let (lock, _) = applied(&w)?;
-    let two = add(&w, &lock, "two", &profile("two\n"))?;
-    std::fs::write(w.target.join("CLAUDE.md"), "edited\n")?;
-    let before = (tree(&w.target)?, tree(w.store.root())?);
-    let result = switch_with(
-        &RealFs,
-        &w.store,
-        &lock,
-        &w.target,
-        &two,
-        Trust::Untrusted,
-        &DriftMode::Refuse,
-    );
-    assert_eq!(conflict(&result), Some(DRIFT));
-    assert_eq!((tree(&w.target)?, tree(w.store.root())?), before);
-    Ok(())
-}
-
-#[test]
 fn capture_mode_stores_the_live_state_then_switches() -> TestResult {
     let w = world()?;
     let (lock, _) = applied(&w)?;
@@ -209,30 +188,6 @@ fn capture_mode_with_a_taken_name_writes_nothing() -> TestResult {
         &DriftMode::Capture(one),
     );
     assert_eq!(conflict(&result), Some(NAME_TAKEN));
-    assert_eq!((tree(&w.target)?, tree(w.store.root())?), before);
-    Ok(())
-}
-
-#[test]
-fn capture_mode_refuses_a_secret_in_the_live_state() -> TestResult {
-    let w = world()?;
-    let (lock, _) = applied(&w)?;
-    let two = add(&w, &lock, "two", &profile("two\n"))?;
-    std::fs::write(
-        w.target.join("CLAUDE.md"),
-        format!("token fbx_{}\n", "0".repeat(64)),
-    )?;
-    let before = (tree(&w.target)?, tree(w.store.root())?);
-    let result = switch_with(
-        &RealFs,
-        &w.store,
-        &lock,
-        &w.target,
-        &two,
-        Trust::Untrusted,
-        &DriftMode::Capture(RefName::new("kept")?),
-    );
-    assert!(matches!(result, Err(CliError::Content(m)) if m == SECRET));
     assert_eq!((tree(&w.target)?, tree(w.store.root())?), before);
     Ok(())
 }

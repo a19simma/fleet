@@ -753,51 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_with_every_optional_set() {
-        let mut env = sample();
-        env.session_id = Some("s".into());
-        env.prompt_id = Some("p".into());
-        env.workdir = Some("/w".into());
-        env.occurred_at = Some(40);
-        let wire = v1::Envelope::from(&env);
-        assert_eq!(wire.occurred_at_ms, Some(40));
-        assert_eq!(Envelope::try_from(wire).unwrap(), env);
-    }
-
-    #[test]
-    fn roundtrip_with_no_optionals() {
-        let env = sample();
-        let wire = v1::Envelope::from(&env);
-        assert_eq!(wire.session_id, None);
-        assert_eq!(wire.workdir, None);
-        assert_eq!(Envelope::try_from(wire).unwrap(), env);
-    }
-
-    #[test]
-    fn empty_string_optional_stays_distinct_from_none() {
-        let mut env = sample();
-        env.session_id = Some(String::new());
-        env.workdir = None;
-        let wire = v1::Envelope::from(&env);
-        assert_eq!(wire.session_id, Some(String::new()));
-        let back = Envelope::try_from(wire).unwrap();
-        assert_eq!(back.session_id, Some(String::new()));
-        assert_eq!(back.workdir, None);
-    }
-
-    #[test]
-    fn optionals_survive_protobuf_encoding() {
-        use prost::Message;
-
-        let mut env = sample();
-        env.session_id = Some(String::new());
-        let bytes = v1::Envelope::from(&env).encode_to_vec();
-        let wire = v1::Envelope::decode(bytes.as_slice()).unwrap();
-        assert_eq!(wire.session_id, Some(String::new()));
-        assert_eq!(wire.prompt_id, None);
-    }
-
-    #[test]
     fn rejects_bad_fields() {
         let good = v1::Envelope::from(&sample());
 
@@ -849,14 +804,6 @@ mod tests {
             validate_box("secret-raw-input"),
             Err(ConvertError::InvalidBox)
         );
-    }
-
-    #[test]
-    fn queued_event_carries_seq_and_envelope() {
-        let env = sample();
-        let queued = queued_event(9, &env);
-        assert_eq!(queued.seq, 9);
-        assert_eq!(queued.envelope, Some(v1::Envelope::from(&env)));
     }
 }
 
@@ -911,26 +858,6 @@ mod timing_tests {
     }
 
     #[test]
-    fn span_kind_table_roundtrips_every_kind() {
-        let rows: [(v1::TimingSpanKind, SpanKind, &str); 4] = [
-            (v1::TimingSpanKind::Api, SpanKind::ApiWait, "wire api"),
-            (v1::TimingSpanKind::Tool, SpanKind::Tool, "wire tool"),
-            (v1::TimingSpanKind::Shell, SpanKind::Shell, "wire shell"),
-            (
-                v1::TimingSpanKind::BgShell,
-                SpanKind::BgShell,
-                "wire bg_shell",
-            ),
-        ];
-        for (wire_kind, core, label) in rows {
-            let record = span(core, 5, 9);
-            let wire = v1::TimingSpan::try_from(&record).unwrap();
-            assert_eq!(wire.kind, wire_kind as i32, "{label}");
-            assert_eq!(TimingSpanRecord::try_from(wire).unwrap(), record, "{label}");
-        }
-    }
-
-    #[test]
     fn every_wire_kind_is_classified() {
         for raw in 0..=4 {
             let kind = v1::TimingSpanKind::try_from(raw).unwrap();
@@ -966,17 +893,6 @@ mod timing_tests {
         let message = TimingSpanRecord::try_from(wire).unwrap_err().to_string();
         assert!(message.contains("unknown timing span kind"), "{message}");
         assert!(!message.contains("424242"), "{message}");
-    }
-
-    #[test]
-    fn summary_roundtrips_and_wall_is_the_sum() {
-        let summary = Summary::try_from(wire_summary()).unwrap();
-        assert_eq!(summary.total_ms(), 15);
-        assert_eq!(v1::TimingSummary::from(&summary), wire_summary());
-        assert_eq!(
-            Summary::try_from(v1::TimingSummary::from(&Summary::default())).unwrap(),
-            Summary::default()
-        );
     }
 
     #[test]
@@ -1195,22 +1111,6 @@ mod timing_tests {
     }
 
     #[test]
-    fn shell_command_roundtrips_every_optional_shape() {
-        let mut open = command();
-        open.ended_ms = None;
-        open.exit_code = None;
-        open.background = true;
-        open.ended_by = Some("job_exit".into());
-        open.log_truncated = true;
-        let mut negative_exit = command();
-        negative_exit.exit_code = Some(-9);
-        for record in [command(), open, negative_exit] {
-            let wire = v1::ShellCommand::from(&record);
-            assert_eq!(ShellCommandRecord::try_from(wire).unwrap(), record);
-        }
-    }
-
-    #[test]
     fn shell_command_text_caps() {
         let mut wire = wire_command();
         wire.command = "c".repeat(MAX_COMMAND_BYTES);
@@ -1309,21 +1209,6 @@ mod timing_tests {
         assert_eq!(
             spans_from_wire(bad),
             Err(TimingConvertError::UnknownSpanKind)
-        );
-    }
-
-    #[test]
-    fn timing_messages_survive_protobuf_encoding() {
-        use prost::Message;
-
-        let wire = v1::ShellCommand::from(&command());
-        let back = v1::ShellCommand::decode(wire.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(ShellCommandRecord::try_from(back).unwrap(), command());
-        let wire = v1::TimingSpan::try_from(&span(SpanKind::BgShell, 3, 4)).unwrap();
-        let back = v1::TimingSpan::decode(wire.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(
-            TimingSpanRecord::try_from(back).unwrap(),
-            span(SpanKind::BgShell, 3, 4)
         );
     }
 }

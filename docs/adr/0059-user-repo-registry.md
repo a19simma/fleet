@@ -27,7 +27,7 @@ statuses a repository call adds. A refusal exits 1. Hosts print in punycode form
 `fleet_core::repo::ascii_form`. `fleet repo remove` applies only the structural rules of
 `RepoRef::locate` and sends the host and path, so a row stored under a configured kind is removable
 whatever the grammar of its owner. The CLI and the page show the verified time as the UTC stamp of
-`fleet_core::stamp::utc_stamp`, `YYYY-MM-DD HH:MM UTC`. `crates/fleet-cli/tests/parity_repos.rs`
+`fleet_core::stamp::utc_stamp`, `YYYY-MM-DD HH:MM UTC`. `crates/fleet-cli/tests/it/parity_repos.rs`
 holds one scenario per action and outcome, each run through the CLI and the page on one server, plus
 a separate test for the box token, which the page cannot send. The Forgejo verifier, the `credentials.host` column and the `forgejo_pat` kind are built per ADR-0068 (migration 0045, `0045_git_hosts.sql`, `ForgejoVerifier` in `cred/forge_verify.rs`, `forgejo_pat` in `fleet-cli` `credential.rs`). The `path`
 column holds at most 141 bytes: a Forgejo owner of 40, a slash and a name of 100.

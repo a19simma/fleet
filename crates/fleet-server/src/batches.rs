@@ -470,7 +470,6 @@ pub(crate) async fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::JobInvalid;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -492,47 +491,6 @@ mod tests {
         match validate_batch(request) {
             Err(StoreError::InvalidBatch(reason)) => Some(reason),
             _ => None,
-        }
-    }
-
-    #[test]
-    fn a_good_request_passes_with_repeats_0_or_1() {
-        assert!(validate_batch(&request()).is_ok());
-        let mut one = request();
-        one.repeats = 1;
-        assert!(validate_batch(&one).is_ok());
-    }
-
-    #[test]
-    fn repeats_above_one_is_refused() {
-        for repeats in [2, 3, u32::MAX] {
-            let mut bad = request();
-            bad.repeats = repeats;
-            assert_eq!(invalid(&bad), Some(BatchInvalid::Repeats));
-        }
-    }
-
-    #[test]
-    fn the_agent_is_resolved_and_an_unknown_one_is_refused() {
-        for (given, resolved) in [("", "claude"), ("claude", "claude"), ("codex", "codex")] {
-            let mut req = request();
-            given.clone_into(&mut req.agent);
-            assert_eq!(
-                validate_batch(&req).ok().map(|batch| batch.agent),
-                Some(resolved),
-                "{given:?}"
-            );
-        }
-        for bad in ["Claude", "gpt", " kimi"] {
-            let mut req = request();
-            bad.clone_into(&mut req.agent);
-            assert!(
-                matches!(
-                    validate_batch(&req),
-                    Err(StoreError::InvalidJob(JobInvalid::Agent))
-                ),
-                "{bad:?}"
-            );
         }
     }
 

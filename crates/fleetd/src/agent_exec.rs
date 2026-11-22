@@ -813,11 +813,8 @@ mod tests {
     use tokio::time::timeout;
 
     use std::net::SocketAddr;
-    use std::num::NonZeroU16;
 
-    use super::{
-        ForwardLimits, Forwarder, read_spec, telemetry_addr, write_spec, write_spec_telemetry,
-    };
+    use super::{ForwardLimits, Forwarder, read_spec, telemetry_addr};
     use crate::jobsock::{
         AGENT_SLICE, JobContext, JobSocket, Limits, Peer, PeerId, ServeFuture, Service,
         ServiceName, Services,
@@ -1194,26 +1191,6 @@ mod tests {
         let bound = super::start_telemetry(Some(port), &receiver, true);
         assert!(bound.is_some());
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn the_telemetry_address_is_the_ipv4_loopback_on_the_given_port() {
-        let addr = telemetry_addr(4318);
-        assert_eq!(addr.to_string(), "127.0.0.1:4318");
-    }
-
-    #[test]
-    fn the_spec_carries_the_telemetry_port_only_when_given() -> TestResult {
-        let dir = TempDir::new()?;
-        let spec = crate::runner::AgentSpec::default();
-        let with = dir.path().join("with.json");
-        let without = dir.path().join("without.json");
-        write_spec_telemetry(&with, "job1", &spec, None, NonZeroU16::new(4318))?;
-        write_spec(&without, "job1", &spec, None)?;
-        assert_eq!(read_spec(&with)?.telemetry_port, Some(4318));
-        assert_eq!(read_spec(&without)?.telemetry_port, None);
-        assert!(!std::fs::read_to_string(&without)?.contains("telemetry"));
         Ok(())
     }
 

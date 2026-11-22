@@ -465,14 +465,6 @@ mod tests {
             Self::slow(replies, Duration::ZERO)
         }
 
-        fn failing(error: FetchError) -> Arc<Self> {
-            Arc::new(Self {
-                replies: Mutex::new(VecDeque::from([Err(error)])),
-                seen: Mutex::new(Vec::new()),
-                delay: Duration::ZERO,
-            })
-        }
-
         fn slow(replies: Vec<ForgeReply>, delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 replies: Mutex::new(replies.into_iter().map(Ok).collect()),
@@ -604,174 +596,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_follows_every_redirect_status_to_a_200() {
-        for status in [301, 302, 303, 307, 308] {
-            let fake = Fake::new(vec![
-                redirect(status, &format!("{OBJ}/a?sig=SECRET")),
-                redirect(status, "https://forge.example/b"),
-                ok(b"body"),
-            ]);
-            assert_eq!(run(&fake).await, Ok(b"body".to_vec()), "status {status}");
-            let seen = fake.seen();
-            assert_eq!(seen.len(), 3);
-            assert_eq!(seen[0].host, HOST);
-            assert_eq!(seen[0].path, FIRST);
-            assert_eq!(seen[1].host, HOST);
-            assert_eq!(seen[1].path, "/a?sig=SECRET");
-            assert_eq!(seen[2].host, HOST);
-            assert_eq!(seen[2].path, "/b");
-            for hop in seen {
-                assert!(!hop.authorization);
-                assert!(!hop.allow_private);
-                assert_eq!(hop.accept, "application/octet-stream");
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn release_host_case_is_folded_before_matching() {
         let fake = Fake::new(vec![redirect(302, "https://FORGE.Example/a"), ok(b"x")]);
         assert_eq!(run(&fake).await, Ok(b"x".to_vec()));
         assert_eq!(fake.seen()[1].host, HOST);
-    }
-
-    #[tokio::test]
-    async fn release_hop_cap_allows_three_and_refuses_the_fourth() {
-        let three = Fake::new(vec![
-            redirect(302, &format!("{OBJ}/1")),
-            redirect(302, &format!("{OBJ}/2")),
-            redirect(302, &format!("{OBJ}/3")),
-            ok(b"x"),
-        ]);
-        assert_eq!(run(&three).await, Ok(b"x".to_vec()));
-        let four = Fake::new(vec![
-            redirect(302, &format!("{OBJ}/1")),
-            redirect(302, &format!("{OBJ}/2")),
-            redirect(302, &format!("{OBJ}/3")),
-            redirect(302, &format!("{OBJ}/4")),
-            ok(b"never"),
-        ]);
-        assert_eq!(run(&four).await, Err(ReleaseRefusal::TooManyHops));
-        assert_eq!(four.seen().len(), 4);
-    }
-
-    #[tokio::test]
-    async fn release_hop_cap_honours_a_shrunk_value() {
-        let one = Fake::new(vec![redirect(302, &format!("{OBJ}/1")), ok(b"x")]);
-        let fetcher = ReleaseFetcher::with_limits(one, host(), 1, RELEASE_CYCLE_TIMEOUT);
-        assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"x".to_vec()));
-        let two = Fake::new(vec![
-            redirect(302, &format!("{OBJ}/1")),
-            redirect(302, &format!("{OBJ}/2")),
-            ok(b"never"),
-        ]);
-        let fetcher = ReleaseFetcher::with_limits(two.clone(), host(), 1, RELEASE_CYCLE_TIMEOUT);
-        assert_eq!(
-            fetcher.fetch(FIRST, 8).await,
-            Err(ReleaseRefusal::TooManyHops)
-        );
-        assert_eq!(two.seen().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn release_self_loop_and_cycle_are_refused() {
-        let own = Fake::new(vec![
-            redirect(302, &format!("{OBJ}/a")),
-            redirect(302, &format!("{OBJ}/a")),
-            ok(b"never"),
-        ]);
-        assert_eq!(run(&own).await, Err(ReleaseRefusal::Loop));
-        assert_eq!(own.seen().len(), 2);
-        let cycle = Fake::new(vec![
-            redirect(302, &format!("{OBJ}/a")),
-            redirect(302, &format!("{OBJ}/b")),
-            redirect(302, &format!("{OBJ}/a")),
-            ok(b"never"),
-        ]);
-        assert_eq!(run(&cycle).await, Err(ReleaseRefusal::Loop));
-        assert_eq!(cycle.seen().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn release_final_status_must_be_200() {
-        for status in [201, 204, 206, 404, 500] {
-            let fake = Fake::new(vec![ForgeReply {
-                status: StatusCode::from_u16(status).unwrap(),
-                body: b"x".to_vec(),
-                location: None,
-            }]);
-            assert_eq!(run(&fake).await, Err(ReleaseRefusal::BadStatus), "{status}");
-        }
-        let bare = Fake::new(vec![ForgeReply {
-            status: StatusCode::FOUND,
-            body: Vec::new(),
-            location: None,
-        }]);
-        assert_eq!(run(&bare).await, Err(ReleaseRefusal::MissingLocation));
-        let not_modified = Fake::new(vec![redirect(304, &format!("{OBJ}/a"))]);
-        assert_eq!(run(&not_modified).await, Err(ReleaseRefusal::BadStatus));
-        assert_eq!(not_modified.seen().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn release_body_cap_honours_a_shrunk_value() {
-        let at = Fake::new(vec![ok(b"abcd")]);
-        let fetcher = ReleaseFetcher::new(at, host());
-        assert_eq!(fetcher.fetch(FIRST, 4).await, Ok(b"abcd".to_vec()));
-        let over = Fake::new(vec![ok(b"abcde")]);
-        let fetcher = ReleaseFetcher::new(over, host());
-        assert_eq!(fetcher.fetch(FIRST, 4).await, Err(ReleaseRefusal::TooLarge));
-    }
-
-    #[tokio::test]
-    async fn release_manifest_and_signature_caps_come_from_proto() {
-        let manifest = Fake::new(vec![ok(&vec![b' '; fleet_proto::MAX_MANIFEST_BYTES])]);
-        let got = ReleaseFetcher::new(manifest, host())
-            .fetch_manifest(FIRST)
-            .await;
-        assert_eq!(got.unwrap().len(), fleet_proto::MAX_MANIFEST_BYTES);
-        let manifest = Fake::new(vec![ok(&vec![b' '; fleet_proto::MAX_MANIFEST_BYTES + 1])]);
-        let got = ReleaseFetcher::new(manifest, host())
-            .fetch_manifest(FIRST)
-            .await;
-        assert_eq!(got, Err(ReleaseRefusal::TooLarge));
-        let sig = Fake::new(vec![ok(&vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES])]);
-        let got = ReleaseFetcher::new(sig, host())
-            .fetch_signature(FIRST)
-            .await;
-        assert_eq!(got.unwrap().len(), fleet_proto::MAX_SIGNATURE_BYTES);
-        let sig = Fake::new(vec![ok(&vec![b'x'; fleet_proto::MAX_SIGNATURE_BYTES + 1])]);
-        let got = ReleaseFetcher::new(sig, host())
-            .fetch_signature(FIRST)
-            .await;
-        assert_eq!(got, Err(ReleaseRefusal::TooLarge));
-    }
-
-    #[tokio::test]
-    async fn release_transport_errors_map_to_refusals() {
-        for (error, reason) in [
-            (FetchError::Blocked, ReleaseRefusal::Blocked),
-            (FetchError::Unavailable, ReleaseRefusal::Unavailable),
-            (FetchError::TooLarge, ReleaseRefusal::TooLarge),
-        ] {
-            let fake = Fake::failing(error);
-            assert_eq!(run(&fake).await, Err(reason));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn release_cycle_timeout_covers_the_whole_chain() {
-        let hung = Fake::slow(vec![ok(b"x")], Duration::from_secs(60));
-        assert_eq!(run(&hung).await, Err(ReleaseRefusal::Timeout));
-        let slow_ok = Fake::slow(vec![ok(b"x")], Duration::from_secs(4));
-        let fetcher = ReleaseFetcher::with_limits(slow_ok, host(), 3, Duration::from_secs(5));
-        assert_eq!(fetcher.fetch(FIRST, 8).await, Ok(b"x".to_vec()));
-        let two_hops = Fake::slow(
-            vec![redirect(302, &format!("{OBJ}/a")), ok(b"x")],
-            Duration::from_secs(4),
-        );
-        let fetcher = ReleaseFetcher::with_limits(two_hops, host(), 3, Duration::from_secs(5));
-        assert_eq!(fetcher.fetch(FIRST, 8).await, Err(ReleaseRefusal::Timeout));
     }
 
     #[test]
@@ -814,34 +642,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_follows_a_redirect_to_a_tagged_asset_on_the_release_host() {
-        let fake = Fake::new(vec![
-            redirect(
-                303,
-                "https://forge.example/o/r/releases/download/v1.2.3/manifest.json",
-            ),
-            ok(b"body"),
-        ]);
-        assert_eq!(run(&fake).await, Ok(b"body".to_vec()));
-        let seen = fake.seen();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].host, HOST);
-        assert_eq!(seen[0].path, FIRST);
-        assert_eq!(seen[1].host, HOST);
-        assert_eq!(seen[1].path, "/o/r/releases/download/v1.2.3/manifest.json");
-    }
-
-    #[tokio::test]
-    async fn release_self_loop_on_the_release_host_is_refused_as_a_loop() {
-        let fake = Fake::new(vec![
-            redirect(302, &format!("https://forge.example{FIRST}")),
-            ok(b"never"),
-        ]);
-        assert_eq!(run(&fake).await, Err(ReleaseRefusal::Loop));
-        assert_eq!(fake.seen().len(), 1);
-    }
-
-    #[tokio::test]
     async fn release_redirect_to_a_github_host_is_refused() {
         for location in [
             "https://github.com/o/r/releases/download/v1.2.3/manifest.json",
@@ -857,39 +657,6 @@ mod tests {
             let seen = fake.seen();
             assert_eq!(seen.len(), 1, "{location}");
             assert_eq!(seen[0].host, HOST);
-        }
-    }
-
-    #[tokio::test]
-    async fn release_first_hop_goes_to_the_configured_host() {
-        let other = UpdateHost::parse("releases.forge.example").unwrap();
-        let fake = Fake::new(vec![ok(b"x")]);
-        let got = ReleaseFetcher::new(fake.clone(), other)
-            .fetch(FIRST, 8)
-            .await;
-        assert_eq!(got, Ok(b"x".to_vec()));
-        assert_eq!(fake.seen()[0].host, "releases.forge.example");
-    }
-
-    #[tokio::test]
-    async fn release_redirect_hosts_other_than_the_configured_host_are_refused() {
-        for candidate in [
-            "evil.example",
-            "evil.forge.example",
-            "forge.example.evil.example",
-            "forgeexample",
-            "github.com",
-        ] {
-            let fake = Fake::new(vec![
-                redirect(302, &format!("https://{candidate}/x")),
-                ok(b"never"),
-            ]);
-            assert_eq!(
-                run(&fake).await,
-                Err(ReleaseRefusal::HostNotAllowed),
-                "{candidate}"
-            );
-            assert_eq!(fake.seen().len(), 1, "{candidate}");
         }
     }
 

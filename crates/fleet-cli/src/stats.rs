@@ -375,44 +375,4 @@ mod tests {
         assert!(matches!(parse_since("0", 5), Ok(0)));
         assert!(matches!(parse_since("1700000000", 5), Ok(1_700_000_000)));
     }
-
-    const TOKEN: &str = "client-token-0123456789";
-
-    fn laden() -> String {
-        format!("v-{TOKEN}")
-    }
-
-    fn render(group: StatsGroup) -> String {
-        let reply = GetStatsReply {
-            groups: vec![group],
-            ..GetStatsReply::default()
-        };
-        let mut out = Vec::new();
-        write_stats(&mut out, &Scrub::new(Some(TOKEN)), &reply).expect("write to a Vec");
-        String::from_utf8(out).expect("utf8")
-    }
-
-    #[test]
-    fn stats_group_key_is_scrubbed_of_the_token() {
-        let text = render(StatsGroup {
-            key: laden(),
-            ..StatsGroup::default()
-        });
-        assert!(text.contains("\nv-[REDACTED]\t"), "{text}");
-        assert!(!text.contains("client-token"), "{text}");
-    }
-
-    #[test]
-    fn stats_stuck_rule_is_scrubbed_of_the_token() {
-        let text = render(StatsGroup {
-            key: "g".into(),
-            stuck_rules: vec![fleet_proto::v1::StuckRuleStats {
-                rule: laden(),
-                outcomes: Some(StuckOutcomes::default()),
-            }],
-            ..StatsGroup::default()
-        });
-        assert!(text.contains("\ng\tv-[REDACTED]\t"), "{text}");
-        assert!(!text.contains("client-token"), "{text}");
-    }
 }

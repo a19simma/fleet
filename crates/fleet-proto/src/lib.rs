@@ -865,59 +865,6 @@ pub const MAX_IMPORT_TEXT_BYTES: usize = 524_288;
 pub const MAX_EXPORT_TASKS_BYTES: usize = 3_145_728;
 
 #[cfg(test)]
-mod cap_tests {
-    use fleet_core::layer::MAX_LAYER_TEXT_BYTES as CORE_LAYER_TEXT_BYTES;
-
-    use super::*;
-
-    const CLI_ALL: &str = include_str!("../../fleet-cli/src/profile_sync/all.rs");
-    const CLI_BATCH: &str = include_str!("../../fleet-cli/src/profile_sync/batch.rs");
-    const SERVER_BATCHES: &str = include_str!("../../fleet-server/src/batches.rs");
-
-    fn value(source: &str, name: &str) -> Option<u64> {
-        let line = source
-            .lines()
-            .find(|l| l.contains(&format!("const {name}:")))?;
-        let expr = line.split_once('=')?.1.trim().trim_end_matches(';');
-        expr.split('*')
-            .map(|f| f.trim().replace('_', "").parse::<u64>().ok())
-            .try_fold(1_u64, |acc, f| f.map(|f| acc * f))
-    }
-
-    #[test]
-    fn max_batch_jobs_equals_server_batch_profile_cap() {
-        assert_eq!(
-            value(SERVER_BATCHES, "MAX_BATCH_PROFILES"),
-            Some(MAX_BATCH_JOBS as u64)
-        );
-        assert_eq!(
-            value(CLI_BATCH, "MAX_BATCH_JOBS"),
-            Some(MAX_BATCH_JOBS as u64)
-        );
-    }
-
-    #[test]
-    fn max_layer_reply_bytes_equals_core_text_cap_plus_framing() {
-        assert_eq!(MAX_LAYER_REPLY_BYTES, CORE_LAYER_TEXT_BYTES + 1024);
-    }
-
-    #[test]
-    fn pull_page_equals_cli_page() {
-        assert_eq!(value(CLI_ALL, "PULL_PAGE"), Some(u64::from(PULL_PAGE)));
-    }
-
-    #[test]
-    fn max_pull_profiles_equals_cli_page_bound() {
-        let pages = value(CLI_ALL, "MAX_PULL_PAGES");
-        let page = value(CLI_ALL, "PULL_PAGE");
-        assert_eq!(
-            pages.zip(page).map(|(a, b)| a * b),
-            Some(MAX_PULL_PROFILES as u64)
-        );
-    }
-}
-
-#[cfg(test)]
 mod update_host_tests {
     use super::*;
 

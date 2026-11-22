@@ -6,7 +6,7 @@
 //! never guessed at.
 //!
 //! The field names are UNVERIFIED (ADR-0055). No real Kimi capture was available, so they follow
-//! the synthetic fixture `tests/fixtures/kimi-wire.synthetic.jsonl`: `type` holds `llm.request` or
+//! the synthetic fixture `tests/it/fixtures/kimi-wire.synthetic.jsonl`: `type` holds `llm.request` or
 //! `usage.record`; `id` names a request, `request_id` names the request a usage closes, and
 //! `ts_ms` is an unsigned millisecond time. A real capture must replace them.
 //!

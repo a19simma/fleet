@@ -448,7 +448,7 @@ UPDATE_HOST_REFUSES = {
 
 class UpdateHostParity(unittest.TestCase):
     """Rows of the Rust `UpdateHost::parse` tests in crates/fleet-proto/src/lib.rs, and the
-    refuse rows of crates/fleet-core/tests/host.rs that `UpdateHost::parse` also refuses."""
+    refuse rows of crates/fleet-core/tests/it/host.rs that `UpdateHost::parse` also refuses."""
 
     def test_rust_accept_rows(self):
         for name, rows in UPDATE_HOST_ACCEPTS.items():

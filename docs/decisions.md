@@ -238,3 +238,148 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** yes, best effort, before it saves the new token, through the same revoke call as `logout`. A failed revoke does not block the sign-in. Without it, a second login leaves the old token live for 90 days and the tenth-token cap blocks the eleventh login.
 **By:** agent. **Record:** ADR-0097.
 
+## 2026-11-21: test-diet phase 1 environment
+
+**Question:** pueue had no config and no daemon, and the docker compose plugin is missing. How does the lane run long jobs and get Postgres?
+**Why it arose:** the handoff requires pueue jobs and `DATABASE_URL` for the server tests.
+**Options:** (A) start a private `pueued` and run `postgres:17` with plain `docker run`; (B) stop and ask.
+**Answer:** A. Both are local, throwaway and reversible. The private pueue cannot see the box-setup lane, so timings are labelled as measured under shared load.
+**By:** agent.
+
+**Question:** build parallelism for the test binaries.
+**Why it arose:** a full-parallel build was killed by the linker (signal 9).
+**Options:** (A) `CARGO_BUILD_JOBS=2`; (B) leave it and retry.
+**Answer:** A. The build took 21 minutes; the test run itself took 176 seconds.
+**By:** agent.
+
+## 2026-11-21: test-diet phase 2 step 1 layout
+
+**Question:** how to merge each crate's `tests/*.rs` into one binary without breaking the spawn and Postgres test groups?
+**Why it arose:** nextest groups address tests by binary id, and the repo rule keeps child-spawning tests in their own binary.
+**Options:** (A) one `it` binary per crate plus a separate `fleetd::spawn` binary for the child-spawning files, groups rewritten as filters; (B) one binary per crate with no separation.
+**Answer:** A. `linux_uid` and `fleet-forge` `live` stay separate because mise runs them by name. Shared `fleetd` helpers are declared once in `tests/it/main.rs` (clippy `duplicate_mod`).
+**By:** agent.
+
+
+## 2026-11-21: test-diet phase 2 step 2, fleet-core cut
+
+**Question:** two DELETE rows named a `fleet-proto` test file as cover, chosen from file names. Do they hold?
+**Why it arose:** the red proof deletes the production check and expects the named test to fail.
+**Options:** (A) delete the unit tests; (B) reclassify per row after the red proof.
+**Answer:** B. `catalog_contract` fails when `CatalogKind::Skill` renames, so the `kind_wire_names` unit test is deleted. `credential_host` never calls `host_kind` or `needs_host`, so those rows became CONVERT and sit in the new `credential_kind` table test in `fleet-core/tests/it`.
+**By:** agent.
+
+**Question:** the envelope and `Source` JSON rows were marked covered by the fleetd ingest and forwarder tests. Do they hold?
+**Why it arose:** removing `skip_serializing_if` from an optional field and breaking `Source::from_str` left every ingest, forwarder, peek, heartbeat and store test green.
+**Options:** (A) delete anyway; (B) convert into a `fleet-core` feature test.
+**Answer:** B. `envelope_wire` pins source names, the `box` key, optional field omission and an old record without the newer fields. The box rename, the `Source` serde rename and the `EventId` string form stay covered by the fleetd tests and their unit tests are deleted.
+**By:** agent.
+
+**Question:** keep `pool::tests::pool_constants_match_adr`, which the table deletes?
+**Why it arose:** no test pins the numeric values of `MAX_CREDENTIAL_REQUEUES`, `MAX_EXHAUSTED_WAIT` or the pool `MAX_LABEL_BYTES`; server tests use the constants symbolically.
+**Options:** (A) delete and lose the ADR value guard; (B) keep the one test.
+**Answer:** B. It is a type-level pin of ADR values and costs one test. The four enum round-trip tests are deleted: a renamed wire name fails the `cred_limit_*` server tests on the database CHECK constraints.
+**By:** agent.
+
+**Question:** keep `transcript::tests::fallback_is_built_once_per_line`?
+**Why it arose:** it guards a build-once optimisation behind a `cfg(test)` counter. Removing the optimisation changes no output, so no other test can go red.
+**Options:** (A) delete and lose the guard; (B) keep as is.
+**Answer:** B. A red proof is impossible, so the brief forbids the delete.
+**By:** agent.
+
+**Question:** delete `repo::tests::verdict_holds_its_fields`?
+**Why it arose:** it checks the derives of a plain struct.
+**Options:** (A) delete; (B) keep.
+**Answer:** A. Dropping `Clone`, `PartialEq` and `Eq` from `RepoVerdict` fails the build of `fleet-server`, which uses them in production code.
+**By:** agent.
+
+**Question:** the proto envelope, timing summary and shell command round-trip units were marked covered by fleetd, server and CLI tests. Do they hold?
+**Why it arose:** dropping optional fields from the wire conversion left those tests green, so the cover was not real.
+**Options:** (A) delete anyway; (B) convert into `fleet-proto/tests/it`.
+**Answer:** B. `envelope_convert` and `timing_convert` round-trip every optional field set and unset, through protobuf encoding, and pin the queued event shape. Nine units are deleted. The refusal, cap and hostile-text tables stay as unit tests.
+**By:** agent.
+
+**Question:** keep `cap_tests`, which compares proto caps with constants in `fleet-cli` and `fleet-server` sources?
+**Why it arose:** the module reads other crates by `include_str!`, which only a sibling crate test can do without a cycle.
+**Options:** (A) keep; (B) convert into `fleet-proto/tests/it` with the same reads; (C) delete.
+**Answer:** B. `cap_contract` holds the four checks, and each fails when its constant moves. The unit module is deleted.
+**By:** agent.
+
+**Question:** delete `github::tests::status_error_table` and `http_errors_map_to_fixed_forge_errors` from `fleet-forge`?
+**Why it arose:** the `fleet-forge/tests/it` status table lacked the 399, 422, 599, 100, 299 and 600 edges that the unit table pinned.
+**Options:** (A) keep the unit table; (B) add the edges to the `it` table, then delete.
+**Answer:** B. `verify_maps_status_and_transport_errors` carries the edges. Replacing `map_http` or `status_error` with a constant fails it.
+**By:** agent.
+
+**Question:** delete the six `fleet-server` `main.rs` unit tests marked covered by `catalog_convert`, `model_allowlist`, `update_relay`, `internal_client_identity` and `enrol_verifier`?
+**Why it arose:** those feature tests call library code, while the units call the private wiring in `main.rs`.
+**Options:** (A) delete; (B) keep the units.
+**Answer:** B. With the conversion call, the model allowlist, the release host grant, the identity guards and the enrol verifier removed from `main.rs`, all 52 covering and startup tests stay green, so the cover is not real. The six units and the eight wiring units (enrol refusal, feed poller, source build failure, repo wiring, boxes off, on and reconciler) stay.
+**By:** agent.
+
+**Question:** convert the dry-run selection and `FLEET_REPO_HOSTS` warning units of `main.rs`?
+**Why it arose:** they drive `parse` and `warn_repo_hosts_ignored` directly, though both are reachable through the binary.
+**Options:** (A) keep; (B) run the real binary in `internal_startup`.
+**Answer:** B. Two process tests replace three units. Widening `catalog-convert` to any flag, or dropping the warning call, fails them.
+**By:** agent.
+
+**Question:** delete `boxes::manager` `constants_and_reasons_are_valid` and `error_text_is_fixed_and_distinct`?
+**Why it arose:** the table marked them covered by `managed_box_rpc`.
+**Options:** (A) delete; (B) keep as invariants.
+**Answer:** B. They pin constants and the distinct fixed texts of a type, which no RPC test compares. They stay in a small inline module; the 33 database tests move to `tests/it/managed_box_manager.rs`.
+**By:** agent.
+
+**Question:** delete `auth::tests::the_work_redactor_masks_a_box_token`?
+**Why it arose:** the table marked it covered by `work_redaction_wiring`.
+**Options:** (A) delete; (B) keep.
+**Answer:** B. The wiring test never sends an `fbx_` box token, so removing `with_box_tokens()` would stay green.
+**By:** agent.
+
+**Question:** convert the three https JWKS units and delete the fake API server fidelity unit?
+**Why it arose:** the three share one TLS fixture with the kept oversize-reply test.
+**Options:** (A) move the fixture to `tests/it`; (B) keep all four fixture users and delete only the fidelity test.
+**Answer:** B. Moving the fixture would copy it, since the oversize test stays a unit. The fidelity test checks a test helper and is deleted.
+**By:** agent.
+
+**Question:** add the ImportWork per-user token refusal to `tests/it/auth.rs` and delete five `auth` units?
+**Why it arose:** `BearerAuth::check` is used only by unit tests; the served path is `resolve`.
+**Options:** (A) keep; (B) test through the served router.
+**Answer:** B. `import_work_needs_a_per_user_token_where_export_takes_the_client_token` and the `work` row of `scope_matrix` fail when the `IMPORT_WORK` requirement or the FleetWork client scope changes. Four units are deleted.
+**By:** agent.
+
+**Question:** convert the Forgejo add path, `cred::pinned` socket rows, `update_feed` poller rows and `cred::release` hop rows to feature tests?
+**Why it arose:** the table marked them as units over fakes or local sockets.
+**Options:** (A) keep; (B) feature tests in `tests/it/` with a red proof per check.
+**Answer:** B. `repo_forgejo.rs`, `cred_pinned.rs` (local TLS forge) and `update_relay.rs` fail when each named check is removed. The covered units are deleted; hostile-input tables, address classes and the status refusal map stay.
+**By:** agent.
+
+**Question:** convert `cred::store_app_tests`, the `app_mint` HTTP rows, the service file relay and the CSP unit?
+**Why it arose:** the table marked them as convertible.
+**Options:** (A) keep; (B) convert.
+**Answer:** A. No non-test constructor gives a plaintext app client, so a feature test needs a production seam. The service relay and CSP rows were not attempted.
+**By:** agent.
+
+
+**Question:** which fleetd part A rows are deleted, and which stay units?
+**Why it arose:** the table marked about 180 units across 19 modules as delete or convert. Red proofs by hand mutation across the whole fleetd suite showed which checks a feature or spawn test already guards.
+**Options:** (A) delete and convert every row; (B) delete only rows whose check made a named feature test fail, keep the rest.
+**Answer:** B. Askpass username branch and env marker (`askpass_process`, `finish`), the kimi legacy-snapshot note text (`runners`), `telemetry_addr` and the spec telemetry port (`runner` agent_exec_telemetry, `systemd_launcher`), and four `floor` units (permission mode, tools stamp, tools denied reason, model) fail a feature test when the check is removed. Those ten units are deleted. Mutating the enrol_store expiry filter, the cred holder check and the connect_proxy byte counter failed nothing, so those rows stay.
+**By:** agent.
+
+**Question:** move the agent_exec forwarder, broker, fetch, connect_proxy and bin client units into `tests/`?
+**Why it arose:** their types are public, but each moved test needs a rewritten helper block and its own red proof.
+**Options:** (A) move now; (B) leave in place and record.
+**Answer:** B. Moving them without a per-check red proof would delete untested cover. The `config`, `feed` and `fetch_service` rows use private modules and need a visibility change, which the brief forbids. They stay KEEP.
+**By:** agent.
+
+**Question:** which fleetd part B and C rows are deleted, and which stay units?
+**Why it arose:** the table marked profile_apply, update and runner::token rows as covered by feature tests; jobs, jobsock, forge, hook, limit, workspace and runtime rows needed new feature tests.
+**Options:** (A) delete and convert every row; (B) delete a unit only when a mutation of the production check failed it and also failed a covering feature test, keep the rest.
+**Answer:** B. 43 profile_apply units (mapping and refusal rows, golden output rows), 3 update version-gate units and 13 runner::token units were deleted after 107 scripted mutations. Validator tables, boundary caps, floor-merge and prompt rows stay as table KEEP rows. The jobs wiring rows, jobsock listener, forge::http, hook peer-uid, limit, workspace and runtime rows stay: no mutation of their checks failed a feature test and a conversion needs a real second uid, private Stream internals or a credential-bound runner.
+**By:** agent.
+
+**Question:** which fleet-cli unit rows are deleted or converted, and which stay units?
+**Why it arose:** the table marked about 27 token-scrub rows as lacking integration cover and several others as covered by feature tests.
+**Options:** (A) delete and convert every row; (B) convert the scrub rows into table-driven feature tests, delete a unit only when a hand mutation of its check failed a feature test, keep the rest.
+**Answer:** B. The scrub units in batch, list, stats, telemetry and profile moved into one table per command in `tests/it/scrub.rs`, each red-proved by replacing the scrub calls in its output file. The `add_ref` outcome units, the refuse-mode and secret-in-live-state apply units and the exit-code unit were deleted after a mutation failed an integration test. The readback-tamper unit stays because it uses the private `add_ref_with` seam. Mutating the config missing-token check, the request timeout, the drift model, attribution, allow and deny checks, the apply name-taken and clean-capture checks, the baseline secret, same and name-taken checks, and the sync profile caps failed no integration test, so those rows stay units.
+**By:** agent.
