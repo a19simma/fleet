@@ -1,11 +1,11 @@
 # Journey: host your own box and run a Job on it
 
-Status: fleetd half built; the server half is still a stub and its RPCs answer `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
+Status: built end to end (server, CLI, fleetd client and installer). Stage: alpha (docs/features.md).
 
 - **User**: a signed-in fleet User with a Linux machine that runs systemd.
 - **Critical**: no. It serves Users who bring their own hardware.
 - **Features spanned**: own-boxes, claude-logins, job routing.
-- **Journey test**: `journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_revoked` in `crates/fleetd/tests/it/own_box.rs`. It covers the fleetd half against a fake server: enrol, claim an owner job, renew at half life, stop on revocation. Steps 1, 4 and 5 need the server lane and have no test yet; the installer is checked by `deploy/box/test-install.sh`, not on a live host.
+- **Journey test**: `journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_revoked` in `crates/fleetd/tests/it/own_box.rs`. It covers the fleetd half against a fake server: enrol, claim an owner job, renew at half life, stop on revocation. The server half is covered by `crates/fleet-server/tests/it/own_box.rs`. No test drives both halves together, and the install command `fleet box own add` prints is still the placeholder `fleetd enrol-own`, not `install.sh --enrol`. The installer is checked by `deploy/box/test-install.sh`, not on a live host.
 
 ## Steps
 
