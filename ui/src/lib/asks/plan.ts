@@ -73,6 +73,32 @@ function sameField(a: PlanStep, b: PlanStep, f: StepField): boolean {
 	}
 }
 
+/** The kept keys that hold their relative order: the longest increasing run of base positions along `next`. */
+function stableKeys(base: PlanSpec, next: PlanSpec): Set<string> {
+	const pos = new Map(base.steps.map((s, i) => [s.key, i] as const));
+	const kept = next.steps.flatMap((s) => {
+		const at = pos.get(s.key);
+		return at === undefined ? [] : [{ key: s.key, at }];
+	});
+	const len: number[] = [];
+	const prev: number[] = [];
+	let best = -1;
+	kept.forEach((k, i) => {
+		len[i] = 1;
+		prev[i] = -1;
+		for (let j = 0; j < i; j += 1) {
+			if ((kept[j]?.at ?? 0) < k.at && (len[j] ?? 0) + 1 > (len[i] ?? 0)) {
+				len[i] = (len[j] ?? 0) + 1;
+				prev[i] = j;
+			}
+		}
+		if (best < 0 || (len[i] ?? 0) > (len[best] ?? 0)) best = i;
+	});
+	const out = new Set<string>();
+	for (let i = best; i >= 0; i = prev[i] ?? -1) out.add(kept[i]?.key ?? '');
+	return out;
+}
+
 /**
  * Diffs the steps of `next` against `base` by step key (spec section 16.4).
  *
@@ -80,12 +106,13 @@ function sameField(a: PlanStep, b: PlanStep, f: StepField): boolean {
  */
 export function diffSteps(base: PlanSpec, next: PlanSpec): StepDiff[] {
 	const baseIndex = new Map(base.steps.map((s, i) => [s.key, i] as const));
-	const out: StepDiff[] = next.steps.map((step, i) => {
+	const inOrder = stableKeys(base, next);
+	const out: StepDiff[] = next.steps.map((step) => {
 		const was = base.steps[baseIndex.get(step.key) ?? -1];
 		if (was === undefined) return { key: step.key, class: 'added', step, fields: [] };
 		const fields = FIELDS.filter((f) => !sameField(step, was, f));
 		if (fields.length > 0) return { key: step.key, class: 'changed', step, base: was, fields };
-		const moved = baseIndex.get(step.key) !== i;
+		const moved = !inOrder.has(step.key);
 		return { key: step.key, class: moved ? 'moved' : 'unchanged', step, base: was, fields: [] };
 	});
 	const nextKeys = new Set(next.steps.map((s) => s.key));

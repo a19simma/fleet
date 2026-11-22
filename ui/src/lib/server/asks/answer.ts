@@ -1,6 +1,7 @@
 import { Code, ConnectError } from '@connectrpc/connect';
+import { blockingDecisions } from '#lib/asks/plan.js';
 import { namesOwnKeys, parseOutcome, OUTCOME_ERROR_TEXT } from '#lib/asks/outcome.js';
-import type { Ask } from '#lib/asks/types.js';
+import type { Ask, StepMark } from '#lib/asks/types.js';
 import { askSource, type Caller } from './source.js';
 
 /** Fixed text for each failed answer. Nothing the client sent is echoed. */
@@ -8,7 +9,8 @@ export const ANSWER_ERRORS = {
 	stale: 'This card changed. Reload to see it.',
 	gone: 'This card no longer exists.',
 	unavailable: 'Answers are unavailable. Try again.',
-	bad: 'That answer was not accepted.'
+	bad: 'That answer was not accepted.',
+	locked: 'Answer the open decisions first.'
 } as const;
 
 /** Result of an answer request. */
@@ -43,6 +45,10 @@ export async function submitAnswer(caller: Caller, id: string, version: unknown,
 	const built = parseOutcome(json, ask);
 	if (!built.ok) return { ok: false, status: 400, error: OUTCOME_ERROR_TEXT[built.error] };
 	if (!namesOwnKeys(ask, built.outcome)) return { ok: false, status: 400, error: OUTCOME_ERROR_TEXT['unknown-key'] };
+	if (ask.kind === 'plan' && (built.outcome.outcome === 'approve' || built.outcome.outcome === 'steer')) {
+		const marks = new Map<string, StepMark>(built.outcome.outcome === 'steer' ? built.outcome.stepEdits.map((e) => [e.key, e]) : []);
+		if (blockingDecisions(ask, marks).length > 0) return { ok: false, status: 409, error: ANSWER_ERRORS.locked };
+	}
 	try {
 		return { ok: true, ask: await askSource().answer(caller, id, Number(version), built.outcome) };
 	} catch (err) {

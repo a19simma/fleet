@@ -68,6 +68,7 @@ Selecting never sends: the stack sends only from its Choose button.
 		const pair = round.pair;
 		const loser = pair === undefined ? undefined : pair[0] === winner ? pair[1] : pair[0];
 		round.decide(winner);
+		if (loser !== undefined && selected === loser) selected = undefined;
 		if (round.mode === 'overview') {
 			selected = winner;
 			announce = `${letter(keys.indexOf(winner))} advances${loser === undefined ? '' : `, ${letter(keys.indexOf(loser))} eliminated`}. Press Choose to confirm.`;

@@ -20,6 +20,15 @@ describe('ChoiceRound', () => {
 		expect(r.stateOf('d')).toBe('eliminated');
 	});
 
+	it('clears the selection when the selected option loses a compare', () => {
+		const r = new ChoiceRound(KEYS);
+		r.select('b');
+		for (const k of ['a', 'b', 'c']) r.toggleStar(k);
+		r.startCompare();
+		r.decide('a');
+		expect(r.selected).toBeUndefined();
+	});
+
 	it('refuses to compare fewer than two contenders', () => {
 		const r = new ChoiceRound(KEYS);
 		r.toggleStar('a');

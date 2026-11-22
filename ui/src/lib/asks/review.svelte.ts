@@ -83,10 +83,12 @@ export class ReviewSession {
 	#drafts: Record<string, SteerDraft> = {};
 	#mounted = false;
 	#armedAt: Record<string, number> = {};
+	readonly #focus: string | undefined;
 
 	constructor(initial: readonly Ask[], deps: ReviewDeps, focus?: string) {
 		this.#deps = deps;
 		this.#arm = deps.arm ?? realArm;
+		this.#focus = focus;
 		this.items = [...initial];
 		this.order = initial.filter((a) => a.state === 'open').map((a) => a.id);
 		if (focus !== undefined && this.order.includes(focus)) this.order = [focus, ...this.order.filter((i) => i !== focus)];
@@ -97,7 +99,7 @@ export class ReviewSession {
 		this.#mounted = true;
 		for (const d of Object.values(this.#drafts)) d.load();
 		this.deferred = this.#loadDeferred();
-		for (const id of this.deferred) this.#moveToEnd(id);
+		for (const id of this.deferred) if (id !== this.#focus) this.#moveToEnd(id);
 	}
 
 	#loadDeferred(): string[] {
@@ -209,7 +211,8 @@ export class ReviewSession {
 
 	/** The child decisions of `plan` that still block Approve, counting held answers as answered. */
 	blocking(plan: PlanAsk, marks: ReadonlyMap<string, StepMark>): DecisionAsk[] {
-		const view: PlanAsk = { ...plan, children: plan.children.map((c) => (this.settled(c.id) ? { ...c, state: 'answered' as const } : c)) };
+		const answered = (id: string): boolean => this.settled(id) && this.answers[id]?.status !== 'rerolling';
+		const view: PlanAsk = { ...plan, children: plan.children.map((c) => (answered(c.id) ? { ...c, state: 'answered' as const } : c)) };
 		return blockingDecisions(view, marks);
 	}
 
@@ -363,6 +366,7 @@ export class ReviewSession {
 
 	/** Requests new options or a new plan. Not undoable: the job starts work at once. */
 	async reroll(ask: Ask, feedback?: string): Promise<void> {
+		if (this.answers[ask.id]?.status === 'rerolling') return;
 		const built = rerollOutcome(ask, feedback);
 		if (!built.ok) return;
 		this.answers = {
@@ -417,8 +421,9 @@ export class ReviewSession {
 		return Math.max(0, MAX_REROLLS - ask.rerollCount);
 	}
 
-	/** Disarms every pending timer. */
+	/** Sends every held answer, then disarms every pending timer. */
 	destroy(): void {
+		this.flush();
 		for (const d of Object.values(this.#disarm)) d();
 		this.#disarm = {};
 	}

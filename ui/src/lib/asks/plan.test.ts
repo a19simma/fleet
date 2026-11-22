@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { fixtureAsks } from './fixtures.js';
 import { blockingDecisions, diffSteps, lockReason, riskSummary, summarizeDiff, summaryLine, visibleStepRows, wordDiff } from './plan.js';
-import type { PlanAsk, StepMark } from './types.js';
+import type { PlanAsk, PlanSpec, StepMark } from './types.js';
 
 const NOW = Date.UTC(2026, 10, 22, 12);
 
@@ -18,9 +18,26 @@ describe('diffSteps', () => {
 		if (base?.kind !== 'plan') throw new Error('fixture');
 		const rows = diffSteps(base.spec, p.spec);
 		const byKey = Object.fromEntries(rows.map((r) => [r.key, r.class]));
-		expect(byKey).toEqual({ s1: 'unchanged', s2: 'changed', s3: 'added', s4: 'moved', s5: 'added', s6: 'added', s7: 'removed' });
-		expect(summaryLine(summarizeDiff(rows))).toBe('3 added, 1 removed, 1 changed, 1 moved, 1 unchanged');
+		expect(byKey).toEqual({ s1: 'unchanged', s2: 'changed', s3: 'added', s4: 'unchanged', s5: 'added', s6: 'added', s7: 'removed' });
+		expect(summaryLine(summarizeDiff(rows))).toBe('3 added, 1 removed, 1 changed, 2 unchanged');
 		expect(rows.find((r) => r.key === 's2')?.fields).toEqual(['detail', 'risk']);
+	});
+});
+
+describe('diffSteps order', () => {
+	const spec = (keys: string[]): PlanSpec => ({
+		...plan().spec,
+		steps: keys.map((key) => ({ key, title: key, detail: '', files: [], risk: 'low' as const }))
+	});
+
+	it('does not call steps after an insert moved', () => {
+		const rows = diffSteps(spec(['a', 'b', 'c']), spec(['a', 'x', 'b', 'c']));
+		expect(summarizeDiff(rows)).toMatchObject({ added: 1, moved: 0, unchanged: 3 });
+	});
+
+	it('calls the one step that jumped moved', () => {
+		const rows = diffSteps(spec(['a', 'b', 'c', 'd']), spec(['b', 'c', 'd', 'a']));
+		expect(rows.filter((r) => r.class === 'moved').map((r) => r.key)).toEqual(['a']);
 	});
 });
 

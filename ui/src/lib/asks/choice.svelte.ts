@@ -118,6 +118,7 @@ export class ChoiceRound {
 		this.#snap();
 		const loser = pair[0] === winner ? pair[1] : pair[0];
 		this.eliminated = [...this.eliminated, loser];
+		if (this.selected === loser) this.selected = undefined;
 		const [next, ...rest] = this.queue;
 		if (next === undefined) {
 			this.mode = 'overview';

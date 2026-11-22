@@ -158,3 +158,49 @@ describe('ReviewSession plan hand-off', () => {
 		expect(session.scope).toBeUndefined();
 	});
 });
+
+describe('ReviewSession review fixes', () => {
+	it('sends held answers when the session is destroyed', () => {
+		const { sent, session } = setup();
+		session.answer(decision(session, 'd-text'), { outcome: 'pick', key: 'a' }, 'Accepted A');
+		session.destroy();
+		expect(sent).toEqual(['d-text:pick']);
+	});
+
+	it('sends one request for a repeated reroll', () => {
+		let calls = 0;
+		const { session } = setup(() => {
+			calls += 1;
+			return new Promise(() => undefined);
+		});
+		const ask = decision(session, 'd-text');
+		void session.reroll(ask);
+		void session.reroll(ask);
+		expect(calls).toBe(1);
+	});
+
+	it('keeps a rerolling child blocking its plan', () => {
+		const { session } = setup(() => new Promise(() => undefined));
+		const plan = session.items.find((i) => i.kind === 'plan');
+		if (plan?.kind !== 'plan') throw new Error('fixture');
+		const [a] = plan.children;
+		if (a === undefined) throw new Error('fixture');
+		void session.reroll(a);
+		expect(session.blocking(plan, new Map()).map((c) => c.id)).toContain(a.id);
+	});
+
+	it('keeps the focused card first when it was deferred before', () => {
+		const store = new Map<string, string>([['fleet.asks.deferred', JSON.stringify(['d-text'])]]);
+		const session = new ReviewSession(
+			fixtureAsks(NOW),
+			{
+				deliver: (ask) => Promise.resolve({ ok: true, ask }),
+				fetch: () => Promise.resolve(undefined),
+				store: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => void store.set(k, v) }
+			},
+			'd-text'
+		);
+		session.restoreDeferred();
+		expect(session.pending[0]?.id).toBe('d-text');
+	});
+});

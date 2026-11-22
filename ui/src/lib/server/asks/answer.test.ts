@@ -76,4 +76,10 @@ describe('submitAnswer', () => {
 		const res = await submitAnswer(caller, 'p-plan', String(plan?.version), JSON.stringify({ outcome: 'steer', ...body }));
 		expect(res).toMatchObject({ ok: false, status: 400 });
 	});
+
+	it('refuses to approve a plan while its decisions are open', async () => {
+		const plan = await askSource().get(caller, 'p-plan');
+		const res = await submitAnswer(caller, 'p-plan', String(plan?.version), JSON.stringify({ outcome: 'approve' }));
+		expect(res).toEqual({ ok: false, status: 409, error: ANSWER_ERRORS.locked });
+	});
 });

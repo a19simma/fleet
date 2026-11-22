@@ -25,7 +25,12 @@ export function makeDeliver(csrf: string): Deliver {
 		body.set('version', String(ask.version));
 		body.set('outcome', JSON.stringify(outcome));
 		try {
-			const res = await fetch('/decisions/review?/answer', { method: 'POST', body, headers: { 'x-sveltekit-action': 'true' } });
+			const res = await fetch('/decisions/review?/answer', {
+				method: 'POST',
+				body,
+				keepalive: true,
+				headers: { 'x-sveltekit-action': 'true' }
+			});
 			const result = deserialize(await res.text());
 			if (result.type === 'success' && isAsk(result.data?.['ask'])) return { ok: true, ask: result.data['ask'] };
 			if (result.type === 'failure' && typeof result.data?.['error'] === 'string') return { ok: false, error: result.data['error'] };
