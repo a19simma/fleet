@@ -54,6 +54,7 @@ COPY box-enroll.sh /usr/local/bin/box-enroll.sh
 COPY daemon.json /etc/docker/daemon.json
 COPY docker-data.sh /usr/local/bin/docker-data.sh
 COPY dockerd.service box-enroll.service docker-data.service /etc/systemd/system/
+COPY journald-console.conf /etc/systemd/journald.conf.d/console.conf
 
 RUN chmod 0755 /usr/local/bin/box-enroll.sh /usr/local/bin/docker-data.sh \
  && systemctl enable dockerd.service docker-data.service box-enroll.service fleetd.service \
