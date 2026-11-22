@@ -40,6 +40,7 @@ jobs:
           kustomize version
       - run: src/infra/check-kinds.sh
       - run: src/infra/test-check-kinds.sh
+      - run: src/deploy/sandbox/test-pin-image.sh
 
   ui:
     runs-on: docker

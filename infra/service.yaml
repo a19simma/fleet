@@ -16,6 +16,10 @@ spec:
       port: 7071
       targetPort: internal
       appProtocol: kubernetes.io/h2c
+    - name: enrol
+      port: 7073
+      targetPort: enrol
+      appProtocol: kubernetes.io/h2c
     - name: health
       port: 7072
       targetPort: health

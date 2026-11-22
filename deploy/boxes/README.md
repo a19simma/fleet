@@ -150,7 +150,7 @@ The audience, namespace, service account, storage class names and sizes must mat
 
 `infra/deployment.yaml` already sets `automountServiceAccountToken: false` and projects a `kube-api-access` volume at `/var/run/secrets/kubernetes.io/serviceaccount` with a `token` item (`expirationSeconds: 3600`, no `audience`, so the API server's own audience) and `ca.crt`. That token is the one the kube client needs. No second projected token and no `automountServiceAccountToken` change are required.
 
-One gap, confirmed in the source of kube-client 5.1.0 (`Config::incluster_env` calls `load_default_ns()?`, which reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`): the projection has no `namespace` file, so `kube::Client::try_default()` fails. Either add a `downwardAPI` source to the same projected volume:
+Status: `infra/deployment.yaml` now carries the `downwardAPI` item (first route). One gap, confirmed in the source of kube-client 5.1.0 (`Config::incluster_env` calls `load_default_ns()?`, which reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`): the projection has no `namespace` file, so `kube::Client::try_default()` fails. Either add a `downwardAPI` source to the same projected volume:
 
 ```
 - downwardAPI:
@@ -173,7 +173,7 @@ The polkit draft `deploy/polkit/60-fleet-shell.rules.draft` is not applied. It a
 ## Unverified
 
 - Filesystem PV for the home under Kata: served over virtio-fs, and `ReadWriteOncePod` honoured. No filesystem PV has run under Kata here yet.
-- The box image has no user and no home directory at `/home/box`. The default path is a placeholder until the image defines the user.
+- The box image now creates the `box` user (uid 2000, home `/home/box`, member of `fleet-login`) and moves the logins root to `/home/box/.claude-logins` with `FLEETD_LOGIN_USER=box`, by rewriting the unit and tmpfiles paths at build time. None of it ran on a live box. Whether the home PVC root is writable by uid 2000 is unverified.
 - The generic ephemeral volume claim binds a pre-created `Block` local PV under `WaitForFirstConsumer`, and the Kata guest then sees `/dev/docker-data`.
 - Every CEL expression in `admission-policy.yaml`: no CEL evaluator ran here, only a YAML parse. The home claim name is not bound to the pod's `fleet.dev/owner` label: the label is a SHA-256 digest of the owner id and CEL has no hash function, so the pod and claim names cannot be tied in the policy.
 - Slot reuse, above.

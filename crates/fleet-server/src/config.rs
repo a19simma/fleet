@@ -1178,7 +1178,7 @@ impl Config {
     /// set together or not at all, must not be set with `FLEET_UPDATE_MANIFEST`, and
     /// `FLEET_UPDATE_POLL_SECS` runs from 60 to 86400 and defaults to 900. `FLEET_INTERNAL_LISTEN`
     /// requires a non-empty `FLEET_INTERNAL_CLIENTS` and an `https` `FLEET_INTERNAL_ISSUER`.
-    /// `FLEET_ENROL_LISTEN` requires the `https` `FLEET_INTERNAL_ISSUER` and no allowlist. Any
+    /// `FLEET_ENROL_LISTEN` requires the `https` `FLEET_INTERNAL_ISSUER`. It reads no allowlist of its own: `FLEET_INTERNAL_CLIENTS` is required with `FLEET_INTERNAL_LISTEN` and refused without a listener or with the enrolment listener alone, so both listeners together need it. Any
     /// `FLEET_INTERNAL_*` identity setting without a listener that uses it refuses start.
     /// `FLEET_BOXES_IMAGE` must be a digest-pinned reference (`repo@sha256:<64 hex>`) and
     /// requires `FLEET_ENROL_LISTEN`; `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS` and

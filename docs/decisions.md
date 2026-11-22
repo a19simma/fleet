@@ -527,7 +527,81 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** A now. B is deferred, to be revisited when jobs need Docker inside; it stays on the backlog and nothing is built for it. C is rejected for now. If the isolation lane conflicts heavily with other lanes, defer it and run the concurrency, box-facts and Lima lanes without it.
 **By:** user. **Record:** `OWN-BOXES-TEST-PLAN.md` and `RESEARCH-sysbox-job-isolation.md` in the coordinator scratchpad; no ADR yet (ADR-0108 concurrency and ADR-0109 box facts are planned; the isolation ADR follows its lane).
 
-**Question:** defaults for the own-box test.
-**Why now:** the plan needs values before the lanes start.
-**Answer:** per-box concurrency default 1, cap 8, CPU shared by weight; free-disk floor only, no per-job quota; the whole logins root bound per job, narrowing to one label as a follow-up; Debian 13 for the guest if the installer works there, else Ubuntu 24.04; a forge release tag for the install test under the fleet tagging authorization. The Mac host is out of scope for now.
-**By:** agent.
+
+**Question:** what does the server do with the fleetd version in the exchange request?
+**Answer:** it ignores it. The heartbeat carries the version.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** what does `fleet box own add` print as the install command?
+**Why now:** the fleetd own-box client does not exist, so no command is defined.
+**Answer:** a placeholder `sudo fleetd enrol-own --server <url> --code <code>`. The fleetd lane replaces it.
+**By:** agent. **Record:** ADR-0105.
+**Question:** which platforms does the own-box installer support?
+**Why now:** the handoff limits alpha.
+**Answer:** Linux with systemd only, no Docker image, no macOS.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** does an own box get the box shell?
+**Why now:** the egress floor cannot be enforced on user hardware.
+**Answer:** off; the shell service starts only for a managed box.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** which user owns the login directory on an own box?
+**Why now:** the default login user `user` may be someone's real account.
+**Answer:** the installer creates a `fleet-owner` login user in `fleet-login` and a default login at `/home/user/.claude-logins/main`.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** where do the one-time code and the box token live?
+**Why now:** fleetd must delete the code and rewrite the token, and `/etc/fleetd` is root-owned.
+**Answer:** the fleetd state directory (`/var/lib/fleetd`, 0700): `enrol-code` and `own-box` (0600). The state file holds the box name because the renew reply has none.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** when does an own box renew, and is there a cap?
+**Why now:** ADR-0106 sets a 7 day token and half-life renewal.
+**Answer:** renew at half of the remaining life, clamped to the managed-box bounds, at most 0.9 of the life, capped at 7 days.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** how does fleetd learn it is an own box, and which URL does it exchange against?
+**Why now:** a second URL variable adds a config path to validate.
+**Answer:** `FLEETD_OWN_BOX=1` (file key `own_box`); the exchange reuses `FLEET_SERVER_URL`.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** may an own box use the plaintext credentials opt-in?
+**Why now:** pre-alpha tolerates a weaker boundary but the box holds a bearer token on user hardware.
+**Answer:** no; `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` is refused in own mode.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** what happens when saving the renewed token fails?
+**Why now:** the old token is already revoked server-side, so retrying the renew would revoke the box.
+**Answer:** fleetd logs a warning and keeps the new token in memory. A restart then loads the old, revoked token, and the owner removes the box and enrols a new one.
+**By:** agent. **Record:** ADR-0106.
+
+## 2026-11-22: enable managed boxes on the dev server
+
+**Question:** does `FLEET_ENROL_LISTEN` conflict with the `FLEET_INTERNAL_CLIENTS` allowlist in `infra/deployment.yaml`?
+**Why now:** the rustdoc of `Config::from_env` said the enrolment listener requires no allowlist.
+**Options:** drop the allowlist from the Deployment; keep it and fix the rustdoc.
+**Answer:** keep it. `internal_client::resolve` requires the allowlist when `FLEET_INTERNAL_LISTEN` is on and refuses it only when that listener is off. The Deployment runs both listeners, so the allowlist stays. The rustdoc is corrected.
+**By:** agent. **Record:** `crates/fleet-server/src/config.rs`.
+
+**Question:** which user and home does the box image define?
+**Why now:** the home PVC mounts at `/home/box`, and the image had no such user. fleetd defaults `login_user` to `user` and the units bind `/home/user/.claude-logins`.
+**Options:** mount the home at `/home/user` and create `user`; create `box` and move the logins root to `/home/box`.
+**Answer:** create `box` (uid 2000, member of `fleet-login`) and rewrite the logins root in the image units and tmpfiles to `/home/box`, with `FLEETD_LOGIN_USER=box` and `FLEETD_LOGINS_DIR` in `box.env`. The mount path default stays.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** how does the box image digest reach `FLEET_BOXES_IMAGE`?
+**Why now:** Image Updater rewrites `image:` fields and cannot manage an env value.
+**Options:** a pull request from CI into `infra/deployment.yaml`; a kustomize patch in the operator repo; a manual edit.
+**Answer:** the `build-box` job opens a pull request that writes the digest. The value ships empty, which keeps boxes off until the first pin is merged.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** how does the CI job build `fleetd` for the box image?
+**Why now:** the runner has Docker only, and `build-image.sh` called `cargo zigbuild` on the host.
+**Answer:** a builder Dockerfile (`deploy/sandbox/Dockerfile.fleetd`) exports the binary, the same way `Dockerfile.fleet-server` builds. The local script uses it too.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** which secret lets the job push a branch and open the pull request?
+**Why now:** the job token is read-only on the repository.
+**Answer:** a new secret `BOXES_PR_TOKEN`. The step skips when it is unset. The maintainer creates it.
+**By:** agent. **Record:** ADR-0107.

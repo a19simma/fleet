@@ -43,10 +43,12 @@ RUN chmod 0755 /usr/local/bin/fleetd \
  && install -m 0644 $d/fleetd-systemd.service /etc/systemd/system/fleetd.service \
  && install -m 0644 $d/managed-settings.json /etc/claude-code/managed-settings.json \
  && systemd-sysusers \
+ && useradd --create-home --home-dir /home/box --uid 2000 --shell /bin/bash --groups fleet-login box \
+ && sed -i 's#/home/user/#/home/box/#g' /etc/tmpfiles.d/fleet.conf /etc/systemd/system/fleetd.service /etc/systemd/system/fleet-agent@.service \
  && systemd-tmpfiles --create \
  && printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\nclaude_bin = "/usr/local/bin/claude-real"\nagent_env_passthrough = ["DISABLE_UPDATES"]\njobs_dir = "/var/lib/fleet/jobs"\n' >/etc/fleetd/config.toml \
  && cat /tmp/deploy/box-config.toml >>/etc/fleetd/config.toml \
- && { echo 'DISABLE_UPDATES=1'; \
+ && { echo 'DISABLE_UPDATES=1'; echo 'FLEETD_LOGIN_USER=box'; echo 'FLEETD_LOGINS_DIR=/home/box/.claude-logins'; \
        if [ -n "$BOX_SERVER_URL" ] && [ -n "$BOX_ENROL_URL" ]; then \
          echo "FLEET_SERVER_URL=$BOX_SERVER_URL"; echo 'FLEETD_MANAGED=1'; echo "FLEETD_ENROL_URL=$BOX_ENROL_URL"; \
        fi; } >/etc/swarm/box.env \
