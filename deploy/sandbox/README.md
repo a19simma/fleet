@@ -43,4 +43,8 @@ The static path stays. `box-enroll` still runs when the Secret is mounted and re
 
 systemd starts `box-enroll` (copies the mounted Secret into `/etc/swarm`), `docker-data` (formats the raw block volume with `mkfs.ext4` only when `blkid` finds no signature, runs `e2fsck -p` on an ext4 volume, refuses any other signature, and mounts it at `/var/lib/docker`), `dockerd` and `fleetd`. fleetd runs agents through `fleet-agent@.service`. `kubectl exec` fails with systemd as PID 1.
 
-The image build runs `systemctl enable` for the four units, so `RequiredBy=` takes effect: a failed `docker-data` stops `dockerd`, and a failed `box-enroll` stops `fleetd`. A `box-enroll` skipped by its condition (no Secret mounted, the managed case) counts as success.
+The image build runs `systemctl enable` for the five units, so `RequiredBy=` takes effect: a failed `docker-data` stops `dockerd`, and a failed `box-enroll` stops `fleetd`. A `box-enroll` skipped by its condition (no Secret mounted, the managed case) counts as success.
+
+## Boot log
+
+`box-bootlog` appends `journalctl -b -f` to `/home/box/.fleet-boot.log` on the home volume, preceded by a dump of failed units, the `fleetd` status, the name and size of each file in `/run/box-enrol` and the names of the fleet variables set for `fleetd`. It never writes token contents or variable values. Each start keeps the last 1 MiB of the previous log. The log is a diagnostic aid for a box that boots without enrolling: `kubectl logs` is empty under Kata, so read the file from the node by mounting the home volume read-only.

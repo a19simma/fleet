@@ -1,0 +1,11 @@
+[Unit]
+Description=Append the boot journal to the home volume for diagnosis
+RequiresMountsFor=/home/box
+Before=fleetd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/box-bootlog.sh
+
+[Install]
+WantedBy=multi-user.target
