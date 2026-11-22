@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use fleetd::agent_exec::{MISE_BINARY, MISE_OWNER_UID, exec_job, exec_tool_install};
+use fleetd::ask_mcp::{PROGRESS_EVERY, SocketTransport, serve as serve_ask_mcp};
 use fleetd::broker::Denial;
 use fleetd::env_launcher::{DEFAULT_RUN_ROOT, exec_env_setup};
 use fleetd::fetch_policy::MAX_URL_BYTES;
@@ -58,6 +59,9 @@ enum Command {
         /// The prompt git passes as its only argument.
         prompt: String,
     },
+    /// Serve the ask tools as a stdio MCP server for Claude Code. Reads `FLEET_JOB_ID`; exits 1
+    /// when it is missing or malformed.
+    AskMcp,
     /// Fetch a web page through the daemon over the job socket and print its text. Takes one URL.
     /// Prints a fixed error line to stderr and exits 1 on any refusal or failure.
     Fetch {
@@ -157,6 +161,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Askpass { prompt } => Ok(askpass_reply(&prompt)),
+        Command::AskMcp => Ok(run_ask_mcp().await),
         Command::Fetch { args } => {
             let job_id = std::env::var_os(JOB_ID_ENV);
             let fetched = run_fetch(
@@ -264,6 +269,30 @@ async fn exchange(socket: &Path, service: ServiceName, request: &[u8]) -> std::i
     let mut stream = connect(socket, service, uid).await?;
     write_frame(&mut stream, request).await?;
     read_frame(&mut BufReader::new(stream)).await
+}
+
+async fn run_ask_mcp() -> ExitCode {
+    let socket = std::env::var(JOB_ID_ENV)
+        .ok()
+        .and_then(|id| socket_path(Path::new(DEFAULT_RUN_DIR), &id));
+    let Some(socket) = socket else {
+        eprintln!("fleetd ask-mcp: no job socket");
+        return ExitCode::FAILURE;
+    };
+    let transport = SocketTransport::new(socket);
+    let served = serve_ask_mcp(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        &transport,
+        PROGRESS_EVERY,
+    )
+    .await;
+    if served.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("fleetd ask-mcp: transport failed");
+        ExitCode::FAILURE
+    }
 }
 
 async fn fetch_exchange(socket: &Path, url: &str) -> std::io::Result<String> {

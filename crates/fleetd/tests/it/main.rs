@@ -3,6 +3,7 @@
 mod agent_config;
 mod agent_path;
 mod agent_probe;
+mod ask;
 mod bg_command;
 #[path = "common/bounded.rs"]
 mod bounded;

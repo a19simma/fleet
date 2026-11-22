@@ -608,3 +608,41 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** where are outcome keys and the plan lock enforced?
 **Answer:** in `submitAnswer`, once: a pick key must be an option, step edit and decision keys must exist without repeats, and Approve or Steer on a plan with blocking decisions is a 409. The action compares the CSRF token with the session token.
 **By:** agent. **Record:** none.
+
+**Question:** how does a Job opt in to asks on the fleetd side?
+**Why now:** the plan says per Job, default off, but no Job field or submit flag exists, and the submit path is outside the fleetd lane.
+**Options:** a per-Job field (needs fleet-core, fleet-server and CLI edits); the box-level `ask_enabled` config field.
+**Answer:** the box-level `ask_enabled` for now, with the systemd launcher as a second condition. Every Claude Job on such a box gets the MCP server. The per-Job flag is reported to the coordinator as an out-of-scope need.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** how long is one `PollAsk` long poll?
+**Why now:** ADR-0102 says 25 s, but the shared gRPC channel enforces a 10 s call timeout, so a 25 s poll would always time out.
+**Options:** raise the channel timeout for asks; poll with `wait_s` 8 and repeat.
+**Answer:** `wait_s` 8 (`POLL_WAIT_S`), repeated until an outcome or a terminal state. The server cap of 25 is unchanged.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** how does the MCP config and the tool permission reach `claude`?
+**Why now:** the permission mode is `dontAsk`, so an MCP tool that is not allowed is denied.
+**Options:** inject a config file and edit `deploy/managed-settings.json`; pass the config as a JSON string with `--mcp-config` and add `--allowedTools mcp__fleet_ask` only for opted-in Jobs.
+**Answer:** the argv route. No file is written, nothing in the shared managed settings widens for Jobs that did not opt in, and the config holds no secret.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** what does the runner do when `system/init` reports a failed MCP server?
+**Why now:** Claude Code skips a bad entry silently, so the Job would run with no ask tool.
+**Answer:** log a fixed warning and keep running. The protocol text tells the agent to decide itself if a tool is missing.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** does a `PreToolUse` hook on `ExitPlanMode` fire in plain `claude -p --permission-mode plan`? (spike)
+**Why now:** ADR-0102 lists a plan hook path as an alternative to `submit_plan`.
+**Answer:** not testable in `-p` mode. With claude 2.1.289 `ExitPlanMode` is absent from the tool list of a `-p` run, so the model cannot call it and no hook fires. What `tool_input` carries, that allow needs `updatedInput` and that deny with a reason returns to the model are unverified. The MCP `submit_plan` path stays primary and the hook path is not built.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** how much total time may one Job ask for?
+**Why now:** an open ask pauses the wall-clock timeout, so a runaway agent could hold a box slot for the 20 asks times the 4 h cap.
+**Answer:** 8 h of requested time to live in total per Job (`MAX_GRANTED_TTL_S`); past it `submit` answers `limit`. A failed submit refunds its share.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** does an outcome count on a poll reply whose state is not `Answered`?
+**Why now:** plan approval is the one outcome that grants autonomy, and a skewed server could send it with another state.
+**Answer:** no. fleetd reads `outcome_json` only from an `Answered` reply, and polls until a terminal state or the ask's time to live plus grace.
+**By:** agent. **Record:** ADR-0102.

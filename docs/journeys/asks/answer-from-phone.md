@@ -1,11 +1,11 @@
 # Journey: answer a Job's Ask from a phone
 
-Status: stub. Nothing is built; every Ask RPC answers `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
+Status: the fleetd half is built (box-level `ask_enabled`); the server and phone halves are not, so every Ask RPC still answers `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
 
 - **User**: a signed-in fleet User with a passkey and a Job submitted with asks on.
 - **Critical**: yes. Failure leaves a Job idle with a box slot held. The feature is alpha, so no probe and no SLO run yet.
 - **Features spanned**: asks, phone client, job routing.
-- **Journey test**: not written. It lands with the Wave 1 server and fleetd lanes.
+- **Journey test**: the fleetd half is `crates/fleetd/tests/it/ask.rs` (MCP client, Job socket, fake `FleetAskWorker`). The end-to-end test lands with the server lane.
 
 ## Steps
 
@@ -24,5 +24,5 @@ Status: stub. Nothing is built; every Ask RPC answers `UNIMPLEMENTED`. Stage: al
 | Item | Answer |
 |---|---|
 | Failure modes | Phone offline; stale version answered; Job ends with an open Ask (`cancelled`); box lost; Ask caps reached |
-| Rollback | `ask_enabled` false in fleetd config; asks are opt-in per Job |
+| Rollback | `ask_enabled` false in fleetd config; asks are opt-in per box until the per-Job flag lands |
 | Probe and SLO | None while alpha |
