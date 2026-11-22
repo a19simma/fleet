@@ -210,3 +210,7 @@ Status: accepted 2026-11-21, the rows below are built and wired, and so are the 
 ## Amendment 2026-11-22 (ADR-0101, ADR-0105, ADR-0106)
 
 New rows: `FleetAsks` and `FleetOwnBox` are person-arm RPCs, `FleetAskWorker` is box scope, `FleetOwnBoxEnrol` is anonymous. The classification tags are in `tests/it/owner_reads.rs`.
+
+## Amendment 2026-11-22 (ADR-0111)
+
+`FleetBoxLifecycle` (`AckCheckpoint`) is box scope: a Box token or a per-Box token bound to the lease holder, refused for sessions and the static Client token.

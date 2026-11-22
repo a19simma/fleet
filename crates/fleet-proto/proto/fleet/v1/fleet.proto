@@ -439,6 +439,37 @@ service FleetWorker {
   rpc ReportShellLog(ReportShellLogRequest) returns (ReportShellLogReply);
 }
 
+// Box scope, bound to the Job's lease like FleetWorker (ADR-0069, ADR-0111).
+service FleetBoxLifecycle {
+  // Records that the WIP checkpoint branch of a Job holding an open Ask is pushed.
+  rpc AckCheckpoint(AckCheckpointRequest) returns (AckCheckpointReply);
+}
+
+// The pushed checkpoint of one Job attempt. `branch` is at most 200 bytes of ASCII letters,
+// digits and `._/-`; `sha` is 40 or 64 lowercase hex digits; `claude_session_id`, when set, is at
+// most 64 ASCII letters, digits and `-`.
+message AckCheckpointRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  string branch = 4;
+  string sha = 5;
+  optional string claude_session_id = 6;
+}
+
+message AckCheckpointReply {}
+
+// What a fresh pod needs to resume a Job (ADR-0111). Set by the server alone on a claimed Job
+// that has a checkpoint or was flagged `checkpoint_missing`; the server ignores it on input.
+message ResumeInfo {
+  string checkpoint_branch = 1;
+  string checkpoint_sha = 2;
+  optional string claude_session_id = 3;
+  // True when the pod went away before the checkpoint was acked: resume from the base ref and
+  // carry the question and answer in the prompt.
+  bool checkpoint_missing = 4;
+}
+
 message PutCredentialRequest {
   string kind = 1;
   string shape = 2;
@@ -763,6 +794,9 @@ message Job {
   // Set by the server alone: the Claude login name of a Login Job (ADR-0095). Empty for a Job with
   // no login. The server ignores it on input.
   string claude_login = 37;
+  // Set by the server alone (ADR-0111). Unset for a Job with nothing to resume. The server
+  // ignores it on input.
+  optional ResumeInfo resume = 38;
 }
 
 // The layer pins of one Job. `platform` is unset when the Job pins no Platform layer;

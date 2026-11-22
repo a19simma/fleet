@@ -114,7 +114,14 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
             .unwrap();
         assert!(boxes.live_for_owner(alice).await.unwrap().is_none());
     }
-    for live in ["requested", "creating", "starting", "ready", "draining"] {
+    for live in [
+        "requested",
+        "creating",
+        "starting",
+        "ready",
+        "draining",
+        "paused",
+    ] {
         let row = boxes.create(alice).await.unwrap();
         sqlx::query("UPDATE managed_box SET state = $2 WHERE id = $1")
             .bind(row.id)
@@ -136,7 +143,7 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
             .await
             .unwrap();
     }
-    assert_eq!(boxes.list_for_owner(alice).await.unwrap().len(), 8);
+    assert_eq!(boxes.list_for_owner(alice).await.unwrap().len(), 9);
 }
 
 #[sqlx::test]
@@ -330,6 +337,7 @@ async fn a_box_in_any_other_state_is_refused(pool: PgPool) {
         "requested",
         "creating",
         "draining",
+        "paused",
         "gone",
         "failed_start",
         "lost",

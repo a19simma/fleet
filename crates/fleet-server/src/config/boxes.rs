@@ -30,6 +30,10 @@ pub const BOXES_SCRATCH_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_SCRATCH_STORAGE_C
 /// Managed Boxes.
 pub const BOX_SHELL_VAR: &str = "FLEET_BOX_SHELL";
 
+/// Variable that turns the box lifecycle on (`on`) or off (`off`, the default): pause, resume
+/// and the volume expiry clocks of ADR-0111. It needs Managed Boxes.
+pub const BOXES_LIFECYCLE_VAR: &str = "FLEET_BOXES_LIFECYCLE";
+
 /// Variable with the `https` URL boxes report to, passed to the guest as `FLEET_SERVER_URL`.
 pub const BOXES_SERVER_URL_VAR: &str = "FLEET_BOXES_SERVER_URL";
 
@@ -129,6 +133,30 @@ pub(super) fn resolve_shell(
     }
 }
 
+/// Reads `FLEET_BOXES_LIFECYCLE`: unset, empty or `off` is off, `on` is on.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] naming the variable for any other value, and for `on` while
+/// Managed Boxes are off.
+pub(super) fn resolve_lifecycle(
+    lookup: &impl Fn(&str) -> Option<String>,
+    boxes_on: bool,
+) -> Result<bool, ConfigError> {
+    match present(lookup, BOXES_LIFECYCLE_VAR).as_deref() {
+        None | Some("off") => Ok(false),
+        Some("on") if boxes_on => Ok(true),
+        Some("on") => Err(ConfigError::Invalid {
+            var: BOXES_LIFECYCLE_VAR,
+            reason: NEEDS_IMAGE.to_owned(),
+        }),
+        Some(_) => Err(ConfigError::Invalid {
+            var: BOXES_LIFECYCLE_VAR,
+            reason: "must be off or on".to_owned(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -165,6 +193,19 @@ mod tests {
         for (value, boxes_on) in [("on", false), ("ON", true), ("true", true), ("1", true)] {
             let (var, _) = var_and_reason(resolve_shell(&lookup(value), boxes_on).map(|_| None));
             assert_eq!(var, BOX_SHELL_VAR);
+        }
+    }
+
+    #[test]
+    fn the_lifecycle_is_off_by_default_and_needs_boxes_to_turn_on() {
+        let lookup = |value: &'static str| move |_: &str| Some(value.to_owned());
+        assert!(!resolve_lifecycle(&|_: &str| None, true).unwrap());
+        assert!(!resolve_lifecycle(&lookup("off"), false).unwrap());
+        assert!(resolve_lifecycle(&lookup("on"), true).unwrap());
+        for (value, boxes_on) in [("on", false), ("ON", true), ("true", true), ("1", true)] {
+            let (var, _) =
+                var_and_reason(resolve_lifecycle(&lookup(value), boxes_on).map(|_| None));
+            assert_eq!(var, BOXES_LIFECYCLE_VAR);
         }
     }
 

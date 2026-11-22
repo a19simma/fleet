@@ -651,3 +651,42 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** global defaults now, per-user settings later; per-user settings from the start.
 **Answer:** global defaults now: grace 10 min after WAITING_USER, 15 min idle after FINISHED or FAILURE, scratch 24h after scale-down, home 30 days idle. Per-user settings later.
 **By:** agent, on the user's "take recs". **Record:** ADR-0111 (to be written).
+
+## 2026-11-22: box lifecycle build choices (lane lifecycle-core)
+
+**Question:** is the idle scale-to-zero line in the phase 2 routine choices still in force?
+**Why now:** the line "No scale-to-zero for idle boxes in phase 2" (about line 63) contradicts the lifecycle the user chose above.
+**Answer:** superseded by ADR-0111. The old line stays as history, the file is append-only.
+**By:** agent. **Record:** ADR-0111.
+
+**Question:** which service carries the checkpoint ack RPC?
+**Why now:** adding `AckCheckpoint` to `FleetWorker` broke every fleetd test stub that implements that trait.
+**Options:** extend `FleetWorker` and edit the stubs; a new box-scope service.
+**Answer:** new `FleetBoxLifecycle` service, classified box-only by path prefix.
+**By:** agent. **Record:** `fleet.proto`, `auth.rs`, ADR-0042.
+
+**Question:** does `FLEET_BOXES_LIFECYCLE` gate the ack RPC?
+**Why now:** the handoff says the flag is config only with no behaviour.
+**Answer:** no. The flag is parsed into `Config` and not plumbed into `FleetService`. The RPC only writes columns nothing reads yet.
+**By:** agent. **Record:** ADR-0111.
+
+**Question:** where does the pause deadline live?
+**Answer:** a nullable `managed_box.pause_deadline_at` column, set by the L3 manager. Server timestamps only, on the DB clock.
+**By:** agent. **Record:** migration 0070.
+
+**Question:** how do `set_state` and `retire_revoking` treat `paused`?
+**Answer:** they refuse a move to `paused` and from `paused` to `creating`. Only `pause` and `resume` make those moves, because each also touches tokens and owner clocks in the same transaction.
+**By:** agent. **Record:** `managed_box.rs`.
+
+**Question:** does a paused box count toward slots?
+**Answer:** no for `count_live`, yes for the unique index `managed_box_one_live_per_owner`.
+**By:** agent. **Record:** ADR-0111.
+
+**Question:** what shapes may checkpoint values take?
+**Answer:** branch `^[A-Za-z0-9._/-]{1,200}$` with git ref rules refused (no `..`, no `.lock` suffix, no leading `-`), sha 40 or 64 lowercase hex, Claude session id `^[A-Za-z0-9-]{1,64}$`. Enforced as newtypes at the handler and again by CHECK constraints.
+**By:** agent. **Record:** `checkpoint.rs`, migration 0070.
+
+**Question:** what does `Job.resume` carry before the claim path is built?
+**Answer:** `None` from the store mapping. L3 fills it.
+**By:** agent. **Record:** `store.rs`.
+

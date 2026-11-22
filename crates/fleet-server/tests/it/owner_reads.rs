@@ -670,6 +670,7 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetAskWorker", "SubmitAsk:box-only"),
     ("FleetAskWorker", "PutAskImage:box-only"),
     ("FleetAskWorker", "PollAsk:box-only"),
+    ("FleetBoxLifecycle", "AckCheckpoint:box-only"),
     ("FleetAsks", "ListAsks:scoped"),
     ("FleetAsks", "GetAsk:scoped"),
     ("FleetAsks", "AnswerAsk:scoped"),
