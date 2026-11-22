@@ -15,6 +15,9 @@
 	--color-info: #58a6ff;
 	--color-error: #f85149;
 	--color-neutral: #6e7681;
+	--color-accept: var(--color-success);
+	--color-reject: var(--color-neutral);
+	--color-defer: var(--color-info);
 	--color-transparent: transparent;
 	--color-current: currentColor;
 
@@ -122,8 +125,61 @@
 	}
 }
 
+@layer components {
+	.swipe-card {
+		translate: var(--dx, 0px) var(--dy, 0px);
+		touch-action: pan-y;
+	}
+
+	.swipe-handle {
+		touch-action: none;
+	}
+
+	.swipe-settle {
+		transition: translate 150ms ease-out;
+	}
+
+	.cssvar-width {
+		width: var(--w, 0%);
+	}
+
+	.zoom-surface {
+		touch-action: none;
+		overflow: hidden;
+	}
+
+	.zoom-layer {
+		transform-origin: 0 0;
+		transform: translate(var(--tx, 0px), var(--ty, 0px)) scale(var(--zs, 1));
+	}
+
+	.countdown {
+		animation: countdown var(--dur, 6s) linear forwards;
+		transform-origin: left;
+	}
+
+	.paused .countdown {
+		animation-play-state: paused;
+	}
+
+	@keyframes countdown {
+		from {
+			transform: scaleX(1);
+		}
+		to {
+			transform: scaleX(0);
+		}
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.animate-status-pulse {
+		animation: none;
+	}
+
+	.swipe-settle,
+	.countdown {
+		transition: none;
 		animation: none;
 	}
 }

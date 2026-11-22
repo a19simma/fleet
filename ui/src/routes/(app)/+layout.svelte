@@ -5,6 +5,7 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { navigating, page } from '$app/state';
+	import TabBar from '#lib/components/TabBar.svelte';
 	import type { LayoutData } from './$types';
 
 	interface Props {
@@ -31,6 +32,7 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 			id: 'nav-run',
 			label: 'Run',
 			links: [
+				{ href: '/decisions', label: 'Decisions', ported: true },
 				{ href: '/jobs', label: 'Jobs', ported: true },
 				{ href: '/boxes', label: 'Boxes', ported: true },
 				{ href: '/work', label: 'Work', ported: false },
@@ -63,6 +65,8 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 		const path = page.url.pathname;
 		return path === href || path.startsWith(`${href}/`);
 	}
+
+	const reviewing = $derived(page.route.id === '/(app)/decisions/review');
 
 	const mode = $derived(page.route.id === '/(app)/account' ? 'add' : undefined);
 </script>
@@ -116,20 +120,26 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 	<aside class="sticky top-0 hidden h-screen w-sidebar shrink-0 overflow-y-auto border-e border-line bg-sunken lg:block">
 		{@render nav('wide')}
 	</aside>
-	<details class="mobile-menu border-b border-line bg-sunken lg:hidden">
-		<summary class="flex h-11 cursor-pointer items-center px-4">☰ Menu</summary>
-		{@render nav('narrow')}
-	</details>
+	{#if !reviewing}
+		<details class="mobile-menu border-b border-line bg-sunken lg:hidden">
+			<summary class="flex h-11 cursor-pointer items-center px-4">☰ Menu</summary>
+			{@render nav('narrow')}
+		</details>
+	{/if}
 	<main
 		id="app"
 		tabindex="-1"
 		data-mode={mode}
 		data-csrf={data.csrf}
 		aria-busy={navigating.to !== null ? 'true' : undefined}
-		class="min-w-0 flex-1 p-4 lg:p-6"
+		class="min-w-0 flex-1 p-4 lg:p-6 {reviewing ? '' : 'pb-24 lg:pb-6'}"
 	>
 		<div class="mx-auto max-w-content-list">
 			{@render children()}
 		</div>
 	</main>
 </div>
+
+{#if !reviewing}
+	<TabBar path={page.url.pathname} pending={data.pending} />
+{/if}
