@@ -5,6 +5,8 @@ A decision card: status line, why, question and the option area. Gestures and ac
 <script lang="ts">
 	import { cardStatus } from '#lib/asks/status.js';
 	import type { DecisionAsk } from '#lib/asks/types.js';
+	import { isImageChoice } from '#lib/asks/images.js';
+	import ImageOptions from './ImageOptions.svelte';
 	import OptionArea from './OptionArea.svelte';
 	import StatusBadge from './StatusBadge.svelte';
 
@@ -14,12 +16,24 @@ A decision card: status line, why, question and the option area. Gestures and ac
 		rejected: readonly string[];
 		outOfOptions: boolean;
 		sendFailed?: boolean;
+		imageSelected?: string | undefined;
 		onfocus: (key: string) => void;
 		onrestore: (key: string) => void;
 		onmore: () => void;
 	}
 
-	let { ask, focusedKey, rejected, outOfOptions, sendFailed = false, onfocus, onrestore, onmore }: Props = $props();
+	let {
+		ask,
+		focusedKey,
+		rejected,
+		outOfOptions,
+		sendFailed = false,
+		imageSelected = $bindable(),
+		onfocus,
+		onrestore,
+		onmore
+	}: Props = $props();
+	const images = $derived(isImageChoice(ask));
 	const status = $derived(cardStatus({ state: ask.state, sendFailed }));
 </script>
 
@@ -30,7 +44,9 @@ A decision card: status line, why, question and the option area. Gestures and ac
 	</p>
 	<p class="line-clamp-2 text-small text-muted">{ask.spec.why}</p>
 	<h2 id="q-{ask.id}" tabindex="-1" class="line-clamp-3 text-title font-semibold" data-testid="question">{ask.spec.question}</h2>
-	{#if outOfOptions}
+	{#if images}
+		{#key `${ask.id}.${ask.version}`}<ImageOptions {ask} bind:selected={imageSelected} />{/key}
+	{:else if outOfOptions}
 		<div class="flex-1 rounded-field border border-dashed border-line p-4" data-testid="no-more">
 			<h3 class="font-semibold">No more options</h3>
 			<p class="mt-1 text-muted">You rejected every option. Reroll for new ones, or defer this card.</p>

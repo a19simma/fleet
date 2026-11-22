@@ -7,6 +7,7 @@ Every gesture has a button and a key.
 	import { onMount, tick } from 'svelte';
 	import type { BarAction } from '#lib/asks/bar.js';
 	import { deadline, deadlineUrgent, letter } from '#lib/asks/format.js';
+	import { isImageChoice } from '#lib/asks/images.js';
 	import { lockReason } from '#lib/asks/plan.js';
 	import { pickOutcome, rejectOutcome, steerOutcome } from '#lib/asks/outcome.js';
 	import type { ReviewSession } from '#lib/asks/review.svelte.js';
@@ -39,6 +40,7 @@ Every gesture has a button and a key.
 	let details = $state(false);
 	let rerolling = $state(false);
 	let announce = $state('');
+	let imageSelected = $state<string | undefined>(undefined);
 	let steering = $state(false);
 	let rejecting = $state(false);
 	let planDetails = $state(false);
@@ -57,8 +59,9 @@ Every gesture has a button and a key.
 	const record = $derived(current === undefined ? undefined : session.answers[current.id]);
 	const held = $derived(Object.values(session.answers).filter((r) => r.status === 'held'));
 	const busy = $derived(record?.status === 'rerolling' || current?.state === 'rerolling');
-	const focusedKey = $derived(decision === undefined ? undefined : session.focusedKey(decision));
-	const out = $derived(decision !== undefined && session.outOfOptions(decision));
+	const imageMode = $derived(decision !== undefined && isImageChoice(decision));
+	const focusedKey = $derived(decision === undefined ? undefined : imageMode ? imageSelected : session.focusedKey(decision));
+	const out = $derived(decision !== undefined && !imageMode && session.outOfOptions(decision));
 	const focusedIndex = $derived(decision?.spec.options.findIndex((o) => o.key === focusedKey) ?? -1);
 	const focusedLetter = $derived(focusedIndex < 0 ? '' : letter(focusedIndex));
 	const left = $derived(current === undefined ? 0 : session.rerollsLeft(current));
@@ -110,6 +113,7 @@ Every gesture has a button and a key.
 		const id = current?.id;
 		if (id === lastId) return;
 		lastId = id;
+		imageSelected = undefined;
 		void tick().then(() => {
 			const a = document.activeElement;
 			if (id !== undefined && (a === document.body || a === null)) document.getElementById(`q-${id}`)?.focus();
@@ -145,6 +149,7 @@ Every gesture has a button and a key.
 	}
 
 	function reject(): void {
+		if (imageMode) return;
 		if (plan !== undefined) {
 			rejecting = true;
 			return;
@@ -220,7 +225,8 @@ Every gesture has a button and a key.
 
 	function commit(c: Commit): void {
 		if (c === 'right') {
-			if (plan === undefined) accept();
+			if (imageMode) announce = 'Use the Choose button to confirm an image.';
+			else if (plan === undefined) accept();
 			else approvePlan();
 		} else if (c === 'left') {
 			if (plan === undefined) reject();
@@ -254,7 +260,8 @@ Every gesture has a button and a key.
 		else if (k === 'r' && left > 0) rerolling = true;
 		else if (decision !== undefined && /^[1-9]$/.test(e.key)) {
 			const o = decision.spec.options[Number(e.key) - 1];
-			if (o !== undefined) session.focus(decision.id, o.key);
+			if (o !== undefined && imageMode) imageSelected = o.key;
+			else if (o !== undefined) session.focus(decision.id, o.key);
 		} else return;
 		e.preventDefault();
 	}
@@ -296,6 +303,22 @@ Every gesture has a button and a key.
 			width: 'w-14',
 			onclick: () => (rerolling = true)
 		};
+		if (imageMode)
+			return [
+				{ id: 'defer', label: 'Defer', glyph: '↓', width: 'w-24', onclick: defer },
+				{ ...reroll, label: 'Reroll', width: 'w-28' },
+				{
+					id: 'accept',
+					label: focusedKey === undefined ? 'Choose' : `Choose ${focusedLetter}`,
+					glyph: '✓',
+					aria: focusedKey === undefined ? 'Choose an option first' : `Choose ${focusedLetter}`,
+					primary: true,
+					width: 'w-40',
+					disabled: offline || busy || focusedKey === undefined,
+					reason: offline ? 'Offline. Answers paused.' : focusedKey === undefined ? 'Select an image first' : 'Waiting for the job.',
+					onclick: () => accept()
+				}
+			];
 		if (out)
 			return [
 				{ id: 'defer', label: 'Defer', glyph: '↓', width: 'w-28', onclick: defer },
@@ -382,6 +405,7 @@ Every gesture has a button and a key.
 						rejected={session.rejectedKeys(decision.id)}
 						outOfOptions={out}
 						sendFailed={record?.status === 'failed' || record?.status === 'reroll-failed'}
+						bind:imageSelected
 						onfocus={(k) => session.focus(decision.id, k)}
 						onrestore={(k) => session.restoreOption(decision.id, k)}
 						onmore={() => (details = true)}

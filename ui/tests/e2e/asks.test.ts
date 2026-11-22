@@ -60,7 +60,7 @@ test('keyboard: reject, accept, undo without a request', async ({ page }) => {
 test('swipe right past the threshold accepts and shows the overlay mid drag', async ({ page }) => {
 	await page.clock.install();
 	await page.setViewportSize({ width: 390, height: 844 });
-	await open(page, '/decisions/review?focus=d-pair');
+	await open(page, '/decisions/review?focus=d-text');
 	const box = await page.getByTestId('card').boundingBox();
 	if (box === null) throw new Error('no card');
 	const y = box.y + box.height / 3;
@@ -208,4 +208,77 @@ test('reject sheet confirms with a reason and holds for undo', async ({ page }) 
 	await sheet.getByLabel('Reason (optional)').fill('Too big.');
 	await sheet.getByRole('button', { name: 'Reject plan' }).click();
 	await expect(page.getByTestId('undo-toast')).toContainText('Rejected');
+});
+
+for (const vp of VIEWPORTS) {
+	test(`image options stacked and grid fit and pass axe at ${vp.width}px`, async ({ page }) => {
+		await page.setViewportSize(vp);
+		for (const id of ['d-three', 'd-six']) {
+			await open(page, `/decisions/review?focus=${id}`);
+			await expect(page.getByTestId('image-option').first()).toBeVisible();
+			const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+			expect(overflow).toBeLessThanOrEqual(0);
+			await expectNoAxe(page);
+			await page.screenshot({ path: `test-results/shots/${id}-${vp.width}.png` });
+		}
+	});
+}
+
+test('stacked images: select, then explicit Choose; swipe right never commits', async ({ page }) => {
+	await page.clock.install();
+	await page.setViewportSize({ width: 390, height: 844 });
+	await open(page, '/decisions/review?focus=d-three');
+	const choose = page.locator('[data-action=accept]');
+	await expect(choose).toHaveAttribute('aria-disabled', 'true');
+	const box = await page.getByTestId('card').boundingBox();
+	if (box === null) throw new Error('no card');
+	await page.mouse.move(box.x + 40, box.y + 40);
+	await page.mouse.down();
+	await page.mouse.move(box.x + 300, box.y + 44, { steps: 8 });
+	await page.mouse.up();
+	await expect(page.getByTestId('undo-toast')).toHaveCount(0);
+	await page.getByRole('radio').nth(1).check();
+	await expect(choose).toHaveAccessibleName('Choose B');
+	await choose.click();
+	await expect(page.getByTestId('undo-toast')).toBeVisible();
+});
+
+test('grid: shortlist, pairwise compare, winner is selected and needs Choose', async ({ page }) => {
+	await page.clock.install();
+	await open(page, '/decisions/review?focus=d-six');
+	await page.getByRole('button', { name: 'Shortlist B' }).click();
+	await page.getByRole('button', { name: 'Shortlist D' }).click();
+	await page.getByRole('button', { name: /Compare shortlisted \(2\)/ }).click();
+	const compare = page.getByTestId('image-compare');
+	await expectNoAxe(page);
+	await compare.getByRole('button', { name: 'Pick D' }).click();
+	await expect(page.getByTestId('image-live')).toContainText('D advances, B eliminated');
+	await expect(page.getByTestId('undo-toast')).toHaveCount(0);
+	await expect(page.locator('[data-action=accept]')).toHaveAccessibleName('Choose D');
+	await page.getByRole('button', { name: 'Undo', exact: true }).click();
+	await expect(page.getByTestId('image-compare')).toBeVisible();
+});
+
+test('viewer links zoom across two images and Unlink separates them', async ({ page }) => {
+	await open(page, '/decisions/review?focus=d-pair');
+	await page.getByRole('button', { name: 'Zoom A' }).click();
+	const viewer = page.getByRole('dialog', { name: 'Compare images' });
+	await viewer.getByRole('button', { name: '2x' }).click();
+	const scales = async (): Promise<string[]> =>
+		page.locator('.zoom-layer').evaluateAll((els) => els.map((e) => (e as HTMLElement).style.getPropertyValue('--zs')));
+	expect(await scales()).toEqual(['2', '2']);
+	await expectNoAxe(page);
+	await viewer.getByRole('button', { name: 'Linked' }).click();
+	await viewer.getByRole('button', { name: '3x' }).click();
+	expect(await scales()).toEqual(['3', '2']);
+	await page.keyboard.press('Escape');
+	await expect(page.getByRole('button', { name: 'Zoom A' })).toBeFocused();
+});
+
+test('a failed image shows Retry and passes axe', async ({ page }) => {
+	await page.route('**/img/**', (r) => r.abort());
+	await open(page, '/decisions/review?focus=d-three');
+	await expect(page.getByText('Image failed to load').first()).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Retry image' }).first()).toBeVisible();
+	await expectNoAxe(page);
 });
