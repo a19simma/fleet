@@ -1,6 +1,6 @@
 # Asks: decisions and plans
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0063, ADR-0064 and ADR-0069.
+Status: Proposed 2026-11-22. Built, not wired: the server store (migration 0068), `SubmitAsk`, `PollAsk`, `ListAsks`, `GetAsk`, `AnswerAsk`, the 6 s undo hold and the reaper sweep. Not built: `ReopenAsk`, the revoke RPC, images, and any job-side caller. Builds on ADR-0063, ADR-0064 and ADR-0069.
 
 ## Context
 
@@ -31,8 +31,9 @@ A running Job sometimes needs its owner: a choice between approaches, or approva
 
 ## Consequences
 
-- Migration 0068 is a reserved empty file. The schema lands with the server lane.
-- Wave 0 built the types, validation, proto, auth classification and stubs. Every service method answers `UNIMPLEMENTED`.
+- Migration 0068 holds `ask`, `ask_version`, `ask_image` (table only) and `ask_version_image`. Every query is owner scoped.
+- `ReopenAsk`, `GetAskImage` and `PutAskImage` still refuse: `ReopenAsk` answers `UNIMPLEMENTED`, the image calls answer `FAILED_PRECONDITION`. No revoke RPC exists, because the proto has no field for it; the store has `Asks::revoke`.
+- Nothing outside the tests calls `SubmitAsk` or `PollAsk` yet. fleetd wiring belongs to its own lane.
 - Inferred, not part of the design: Reopen counting as a reroll bounds how often a forgotten plan can come back.
 
 ## Unverified

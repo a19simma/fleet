@@ -2,6 +2,7 @@
 
 mod account_deleted_user;
 mod admin_gate;
+mod ask_rpc;
 mod auth;
 mod batches_rpc;
 mod bootstrap_password;

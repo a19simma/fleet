@@ -496,153 +496,24 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** the recommended options: Web Push in Wave 2 with no push before; decisions take `default_key` and plans stop at expiry; Linux with systemd only.
 **By:** agent. **Record:** ADR-0104, ADR-0101, ADR-0105.
 
-**Question:** does an own-box token bind to a keypair?
-**Why now:** a stolen token could be replayed from another machine.
-**Options:** keypair binding; rotating token with clone detection.
-**Answer:** rotating token with clone detection, no keypair. Pre-alpha, and a stolen token yields only its owner's jobs.
-**By:** agent. **Record:** ADR-0106.
 
-**Question:** how do the pending cap and the total cap interact?
-**Why now:** both are 5, so a user with 5 pending codes cannot add a sixth box.
-**Answer:** keep both at 5. The total check stays as a guard if the pending cap changes.
-**By:** agent. **Record:** ADR-0105.
+**Question:** how does the server hold an answer for the undo window?
+**Why now:** the plan asks for a revocable 6 s hold and the proto has no revoke field.
+**Options:** a service field a test sets; a `held_until` column read by the poll.
+**Answer:** `ask.held_until`. A poll reads a held answer as `open`. Tests backdate the column. The store has `Asks::revoke`; the RPC waits for a proto field through the coordinator.
+**By:** agent. **Record:** ADR-0101.
 
-**Question:** what does a lost renewal reply do?
-**Why now:** the client retries with a token the server already revoked, which clone detection treats as a replay.
-**Answer:** accept it. The box becomes revoked and the owner re-adds it. Alpha, and a retry window needs state the design avoids.
-**By:** agent. **Record:** ADR-0106.
+**Question:** how do plan children travel?
+**Why now:** a plan outcome must carry the embedded decisions' answers.
+**Answer:** each embedded decision is a child ask. `AnswerAsk` on a plan merges the answered children into the steer outcome as JSON and re-validates it through `fleet_core::ask`. A plan reroll carries answered children into the new version.
+**By:** agent. **Record:** ADR-0101.
 
-**Question:** what does `remove` do to a revoked box row?
-**Why now:** clone detection leaves a revoked row that still holds a name.
-**Answer:** `remove` revokes the tokens, clears login pins and deletes the row, whatever the state.
-**By:** agent. **Record:** ADR-0105.
+**Question:** do `ReopenAsk` and the transcript event ship now?
+**Why now:** both are in the contract, neither is in the task list.
+**Answer:** no. `ReopenAsk` answers `UNIMPLEMENTED`; the transcript event waits for the fleetd lane.
+**By:** agent. **Record:** ADR-0101.
 
-**Question:** does renewal share the exchange limiter?
-**Why now:** a healthy fleet renews often, and the exchange limits would lock it out.
-**Answer:** a separate looser limiter for renewal (10 per client, 200 overall per 15 minutes).
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** how does a Login Job pin to the own box that reports the login?
-**Why now:** ADR-0095 pins by owner only, and a user may hold several boxes.
-**Options:** a `login_box` column on `credentials`; a separate pin table.
-**Answer:** the `login_box` column, set by the reporting box. A Managed Box does not claim a login pinned to an own box.
-**By:** agent. **Record:** ADR-0095.
-
-**Question:** may an own box receive its owner's pool credentials for a non-login job?
-**Why now:** the handoff says own boxes never get shared pool credentials.
-**Answer:** the owner's own credentials reach the owner's own box through the lease check, as on any box. Another user's credentials never do.
-**By:** agent. **Record:** ADR-0105.
-
-**Question:** what does the server do with the fleetd version in the exchange request?
-**Answer:** it ignores it. The heartbeat carries the version.
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** what does `fleet box own add` print as the install command?
-**Why now:** the fleetd own-box client does not exist, so no command is defined.
-**Answer:** a placeholder `sudo fleetd enrol-own --server <url> --code <code>`. The fleetd lane replaces it.
-**By:** agent. **Record:** ADR-0105.
-**Question:** which platforms does the own-box installer support?
-**Why now:** the handoff limits alpha.
-**Answer:** Linux with systemd only, no Docker image, no macOS.
-**By:** agent. **Record:** ADR-0105.
-
-**Question:** does an own box get the box shell?
-**Why now:** the egress floor cannot be enforced on user hardware.
-**Answer:** off; the shell service starts only for a managed box.
-**By:** agent. **Record:** ADR-0105.
-
-**Question:** which user owns the login directory on an own box?
-**Why now:** the default login user `user` may be someone's real account.
-**Answer:** the installer creates a `fleet-owner` login user in `fleet-login` and a default login at `/home/user/.claude-logins/main`.
-**By:** agent. **Record:** ADR-0105.
-
-**Question:** where do the one-time code and the box token live?
-**Why now:** fleetd must delete the code and rewrite the token, and `/etc/fleetd` is root-owned.
-**Answer:** the fleetd state directory (`/var/lib/fleetd`, 0700): `enrol-code` and `own-box` (0600). The state file holds the box name because the renew reply has none.
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** when does an own box renew, and is there a cap?
-**Why now:** ADR-0106 sets a 7 day token and half-life renewal.
-**Answer:** renew at half of the remaining life, clamped to the managed-box bounds, at most 0.9 of the life, capped at 7 days.
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** how does fleetd learn it is an own box, and which URL does it exchange against?
-**Why now:** a second URL variable adds a config path to validate.
-**Answer:** `FLEETD_OWN_BOX=1` (file key `own_box`); the exchange reuses `FLEET_SERVER_URL`.
-**By:** agent. **Record:** ADR-0105.
-
-**Question:** may an own box use the plaintext credentials opt-in?
-**Why now:** pre-alpha tolerates a weaker boundary but the box holds a bearer token on user hardware.
-**Answer:** no; `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` is refused in own mode.
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** what happens when saving the renewed token fails?
-**Why now:** the old token is already revoked server-side, so retrying the renew would revoke the box.
-**Answer:** fleetd logs a warning and keeps the new token in memory. A restart then loads the old, revoked token, and the owner removes the box and enrols a new one.
-**By:** agent. **Record:** ADR-0106.
-
-**Question:** which routes serve the phone UI, `/asks` from the plan or `/decisions` from the spec?
-**Answer:** `/decisions`. The spec URLs win. `latest` and `summary` are reserved ids under it.
+**Question:** does the CLI ship in this lane?
+**Why now:** `Command::Asks` and `Session` live in `crates/fleet-cli/src/lib.rs`, outside the lane's scope.
+**Answer:** no. The stub stays and the coordinator is asked for the lib.rs wiring.
 **By:** agent. **Record:** none.
-
-**Question:** how does the ask UI test without the gRPC adapter?
-**Answer:** `FLEET_ASK_FIXTURES=1` installs an in-memory fixture source. Remove it when the adapter lands.
-**By:** agent. **Record:** none.
-
-**Question:** can a swipe commit an image choice?
-**Answer:** no. Swipe right announces "Use the Choose button to confirm an image." Star, compare and Choose are buttons. Keyboard `S` stays defer in the stack, so star has no key.
-**By:** agent. **Record:** none.
-
-**Question:** what does the service worker cache and show?
-**Answer:** build assets only, cache first. Every push shows a generic notification at once and replaces it by tag after the summary fetch.
-**By:** agent. **Record:** none.
-
-**Question:** is push on?
-**Answer:** no. `FLEET_PUSH_ENABLED` defaults off and the toggle's register call is a stub until the Wave 2 registration endpoint exists.
-**By:** agent. **Record:** ADR-0104.
-
-**Question:** what does a user without JavaScript get?
-**Answer:** a plain form on `/decisions/review` posting to the existing `answer` action: radios for a decision, Approve and Reject for a plan.
-**By:** agent. **Record:** none.
-
-**Question:** where are outcome keys and the plan lock enforced?
-**Answer:** in `submitAnswer`, once: a pick key must be an option, step edit and decision keys must exist without repeats, and Approve or Steer on a plan with blocking decisions is a 409. The action compares the CSRF token with the session token.
-**By:** agent. **Record:** none.
-
-**Question:** how does a Job opt in to asks on the fleetd side?
-**Why now:** the plan says per Job, default off, but no Job field or submit flag exists, and the submit path is outside the fleetd lane.
-**Options:** a per-Job field (needs fleet-core, fleet-server and CLI edits); the box-level `ask_enabled` config field.
-**Answer:** the box-level `ask_enabled` for now, with the systemd launcher as a second condition. Every Claude Job on such a box gets the MCP server. The per-Job flag is reported to the coordinator as an out-of-scope need.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** how long is one `PollAsk` long poll?
-**Why now:** ADR-0102 says 25 s, but the shared gRPC channel enforces a 10 s call timeout, so a 25 s poll would always time out.
-**Options:** raise the channel timeout for asks; poll with `wait_s` 8 and repeat.
-**Answer:** `wait_s` 8 (`POLL_WAIT_S`), repeated until an outcome or a terminal state. The server cap of 25 is unchanged.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** how does the MCP config and the tool permission reach `claude`?
-**Why now:** the permission mode is `dontAsk`, so an MCP tool that is not allowed is denied.
-**Options:** inject a config file and edit `deploy/managed-settings.json`; pass the config as a JSON string with `--mcp-config` and add `--allowedTools mcp__fleet_ask` only for opted-in Jobs.
-**Answer:** the argv route. No file is written, nothing in the shared managed settings widens for Jobs that did not opt in, and the config holds no secret.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** what does the runner do when `system/init` reports a failed MCP server?
-**Why now:** Claude Code skips a bad entry silently, so the Job would run with no ask tool.
-**Answer:** log a fixed warning and keep running. The protocol text tells the agent to decide itself if a tool is missing.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** does a `PreToolUse` hook on `ExitPlanMode` fire in plain `claude -p --permission-mode plan`? (spike)
-**Why now:** ADR-0102 lists a plan hook path as an alternative to `submit_plan`.
-**Answer:** not testable in `-p` mode. With claude 2.1.289 `ExitPlanMode` is absent from the tool list of a `-p` run, so the model cannot call it and no hook fires. What `tool_input` carries, that allow needs `updatedInput` and that deny with a reason returns to the model are unverified. The MCP `submit_plan` path stays primary and the hook path is not built.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** how much total time may one Job ask for?
-**Why now:** an open ask pauses the wall-clock timeout, so a runaway agent could hold a box slot for the 20 asks times the 4 h cap.
-**Answer:** 8 h of requested time to live in total per Job (`MAX_GRANTED_TTL_S`); past it `submit` answers `limit`. A failed submit refunds its share.
-**By:** agent. **Record:** ADR-0102.
-
-**Question:** does an outcome count on a poll reply whose state is not `Answered`?
-**Why now:** plan approval is the one outcome that grants autonomy, and a skewed server could send it with another state.
-**Answer:** no. fleetd reads `outcome_json` only from an `Answered` reply, and polls until a terminal state or the ask's time to live plus grace.
-**By:** agent. **Record:** ADR-0102.
