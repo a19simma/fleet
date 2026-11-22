@@ -757,7 +757,16 @@ async fn enrol_at_boot(
         tracing::info!("static box: using the configured box token, no enrolment");
         return Ok(Booted::Static);
     };
-    tracing::info!("managed box: enrolling for a box token");
+    tracing::info!(
+        enrol_url = %managed.enrol_url,
+        token_file = %managed.token_file.display(),
+        token_file_present = managed.token_file.is_file(),
+        managed_env_set = env(crate::enrol_config::MANAGED_ENV).is_some(),
+        enrol_url_env_set = env(crate::enrol_config::ENROL_URL_ENV).is_some(),
+        token_file_env_set = env(crate::enrol_config::TOKEN_FILE_ENV).is_some(),
+        server_url_env_set = env("FLEET_SERVER_URL").is_some(),
+        "managed box: enrolling for a box token"
+    );
     let booted = Enrolment::boot_with_store(
         GrpcEnroller::new(&managed.enrol_url)?,
         managed.token_file.clone(),
@@ -1508,6 +1517,31 @@ mod tests {
             out.contains("static box: using the configured box token"),
             "{out}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_boot_logs_the_resolved_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut config = test_config(&dir, 0)?;
+        config.managed = Some(crate::enrol_config::ManagedConfig {
+            enrol_url: String::from("https://enrol.example.com/"),
+            token_file: dir.path().join("absent-token"),
+        });
+        let env = |name: &str| (name == "FLEETD_MANAGED").then(|| String::from("1"));
+        let booted = enrol_at_boot(&config, &env, Ok(()), std::future::ready(())).await?;
+        assert!(matches!(booted, Booted::Stopped));
+        let out = String::from_utf8(sink.0.lock().unwrap().clone())?;
+        assert!(out.contains("https://enrol.example.com/"), "{out}");
+        assert!(out.contains("token_file_present=false"), "{out}");
+        assert!(out.contains("managed_env_set=true"), "{out}");
+        assert!(out.contains("enrol_url_env_set=false"), "{out}");
         Ok(())
     }
 

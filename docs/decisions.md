@@ -651,3 +651,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** global defaults now, per-user settings later; per-user settings from the start.
 **Answer:** global defaults now: grace 10 min after WAITING_USER, 15 min idle after FINISHED or FAILURE, scratch 24h after scale-down, home 30 days idle. Per-user settings later.
 **By:** agent, on the user's "take recs". **Record:** ADR-0111 (to be written).
+
+## 2026-11-22: box console logs
+
+**Question:** how does the guest journal reach `kubectl logs`, and does fleetd need a new startup line?
+**Why now:** managed boxes fail to enrol and nothing inside the guest is visible.
+**Answer:** a journald drop-in forwards the journal to `/dev/console` at info level. fleetd already logged the managed mode but not its settings, so that one line gains the enrol URL, token path, token file presence and whether each env var was set. No `ExecStartPre` env dump and no `StandardOutput=journal+console` on fleetd: the journald forward already carries fleetd output.
+**By:** agent. **Record:** `deploy/sandbox/image/journald-console.conf`.
