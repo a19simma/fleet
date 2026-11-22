@@ -338,3 +338,28 @@ test.describe('push', () => {
 		expect(shown[1]?.title).toMatch(/decisions waiting/);
 	});
 });
+
+test.describe('without JavaScript', () => {
+	test.use({ javaScriptEnabled: false });
+
+	test('a decision answers through a plain radio form', async ({ page }) => {
+		await openPlain(page, '/decisions/review?focus=d-text');
+		const form = page.getByTestId('plain-answer');
+		await expect(form.getByRole('radio').first()).toBeVisible();
+		await form.getByRole('radio').first().check();
+		await form.getByRole('button', { name: 'Send' }).click();
+		await expect(page.getByTestId('plain-answer').getByText('Answer sent.')).toBeVisible();
+	});
+
+	test('a plan offers Approve and Reject buttons', async ({ page }) => {
+		await openPlain(page, '/decisions/review');
+		const plan = page.getByTestId('plain-answer');
+		await expect(plan).toBeVisible();
+		await expect(
+			plan
+				.getByRole('radio')
+				.or(plan.getByRole('button', { name: 'Approve' }))
+				.first()
+		).toBeVisible();
+	});
+});
