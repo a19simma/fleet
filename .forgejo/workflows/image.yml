@@ -14,12 +14,10 @@ env:
 
 jobs:
   build-server:
-    continue-on-error: ${{ matrix.arch == 'arm64' }}
-    timeout-minutes: ${{ matrix.arch == 'arm64' && 10 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        arch: [amd64]
     runs-on: ${{ matrix.arch == 'arm64' && 'docker-arm' || 'docker' }}
     env:
       DOCKER_BUILDKIT: '1'
@@ -69,12 +67,10 @@ jobs:
         run: docker logout harbor.simonmalm.com || true
 
   build-ui:
-    continue-on-error: ${{ matrix.arch == 'arm64' }}
-    timeout-minutes: ${{ matrix.arch == 'arm64' && 10 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        arch: [amd64]
     runs-on: ${{ matrix.arch == 'arm64' && 'docker-arm' || 'docker' }}
     env:
       DOCKER_BUILDKIT: '1'
