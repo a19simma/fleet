@@ -392,7 +392,7 @@ pub async fn run_with_env(
 fn production_shell(config: &Config) -> ShellService {
     let systemctl = config.systemctl_path.clone();
     let launcher = SystemdShellLauncher::new(SYSTEMD_RUN_BIN, systemctl.clone());
-    let mut sites = BoxSites::new(&config.jobs_dir);
+    let mut sites = BoxSites::new(&config.jobs_dir).with_box_user(config.login.user.clone());
     if let Some(account) = &config.job_user {
         sites = sites.with_job_account(account.clone());
     }

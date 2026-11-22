@@ -615,6 +615,16 @@ async fn shell_never_runs_as_root_or_fleetd_and_hostile_targets_are_refused() ->
     assert_eq!(sites.resolve(&home), None);
     fs::write(&passwd, "other:x:1001:1001::/home/other:/bin/sh\n")?;
     assert_eq!(sites.resolve(&home), None);
+    fs::write(&passwd, "box:x:2000:2000::/home/box:/bin/bash\n")?;
+    assert_eq!(sites.resolve(&home), None);
+    let renamed = BoxSites::new(dir.path().join("jobs"))
+        .with_passwd(&passwd)
+        .with_box_user("box");
+    let resolved = renamed.resolve(&home).ok_or("box user not resolved")?;
+    assert_eq!(
+        (resolved.uid, resolved.workdir),
+        (2000, PathBuf::from("/home/box"))
+    );
     Ok(())
 }
 

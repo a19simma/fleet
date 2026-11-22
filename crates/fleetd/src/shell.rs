@@ -624,6 +624,7 @@ pub struct BoxSites {
     passwd: PathBuf,
     jobs_dir: PathBuf,
     job_account: Option<String>,
+    box_user: String,
     fleetd_uid: u32,
 }
 
@@ -635,8 +636,16 @@ impl BoxSites {
             passwd: PathBuf::from(PASSWD_PATH),
             jobs_dir: jobs_dir.into(),
             job_account: None,
+            box_user: BOX_SHELL_USER.to_owned(),
             fleetd_uid: geteuid().as_raw(),
         }
+    }
+
+    /// Names the account box-home shells run as, [`BOX_SHELL_USER`] by default.
+    #[must_use]
+    pub fn with_box_user(mut self, account: impl Into<String>) -> Self {
+        self.box_user = account.into();
+        self
     }
 
     /// Replaces the account list path.
@@ -674,7 +683,7 @@ impl BoxSites {
     }
 
     fn box_site(&self) -> Option<ShellSite> {
-        let account = self.account(BOX_SHELL_USER)?;
+        let account = self.account(&self.box_user)?;
         account.home.is_absolute().then_some(ShellSite {
             uid: account.uid,
             gid: account.gid,
