@@ -29,6 +29,7 @@ const PORTED_EXACT: ReadonlySet<string> = new Set([
 const PORTED_PATTERNS: readonly RegExp[] = [
 	/^\/_app\//,
 	/^\/decisions\/[^/]+$/,
+	/^\/decisions\/[^/]+\/state$/,
 	/^\/asks\/[^/]+\/v\/\d+\/img\/[0-9a-f]{64}$/,
 	/^\/jobs\/[^/]+$/,
 	/^\/jobs\/[^/]+\/timing$/,

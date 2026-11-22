@@ -10,6 +10,9 @@ export const COMMIT_WIDTH_SHARE = 0.35;
 /** Pixels per millisecond a horizontal fling commits above. */
 export const COMMIT_VELOCITY = 0.5;
 
+/** Least horizontal distance a fast flick must cover to commit, in px. */
+export const MIN_FLICK_PX = 40;
+
 /** Pixels a vertical drag commits at. */
 export const VERTICAL_COMMIT_PX = 80;
 
@@ -31,7 +34,8 @@ export function classifyRelease(dx: number, dy: number, ms: number, width: numbe
 	const axis = lockAxis(dx, dy);
 	if (axis === 'x') {
 		const speed = ms > 0 ? Math.abs(dx) / ms : 0;
-		if (Math.abs(dx) >= width * COMMIT_WIDTH_SHARE || speed > COMMIT_VELOCITY) return dx > 0 ? 'right' : 'left';
+		if (Math.abs(dx) >= width * COMMIT_WIDTH_SHARE || (speed > COMMIT_VELOCITY && Math.abs(dx) >= MIN_FLICK_PX))
+			return dx > 0 ? 'right' : 'left';
 		return 'none';
 	}
 	if (axis === 'y' && Math.abs(dy) >= VERTICAL_COMMIT_PX) return dy < 0 ? 'up' : 'down';

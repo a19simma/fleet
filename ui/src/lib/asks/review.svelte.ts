@@ -75,15 +75,21 @@ export class ReviewSession {
 	readonly #deps: ReviewDeps;
 	readonly #arm: Arm;
 	#disarm: Record<string, () => void> = {};
+	#left: Record<string, number> = {};
+	#armedAt: Record<string, number> = {};
 
 	constructor(initial: readonly Ask[], deps: ReviewDeps, focus?: string) {
 		this.#deps = deps;
 		this.#arm = deps.arm ?? realArm;
 		this.items = [...initial];
 		this.order = initial.filter((a) => a.state === 'open').map((a) => a.id);
+		if (focus !== undefined && this.order.includes(focus)) this.order = [focus, ...this.order.filter((i) => i !== focus)];
+	}
+
+	/** Loads the deferrals of this device and moves those cards to the end. Called once after mount. */
+	restoreDeferred(): void {
 		this.deferred = this.#loadDeferred();
 		for (const id of this.deferred) this.#moveToEnd(id);
-		if (focus !== undefined && this.order.includes(focus)) this.order = [focus, ...this.order.filter((i) => i !== focus)];
 	}
 
 	#loadDeferred(): string[] {
@@ -238,7 +244,28 @@ export class ReviewSession {
 	answer(ask: Ask, outcome: Outcome, label: string): void {
 		this.#disarm[ask.id]?.();
 		this.answers = { ...this.answers, [ask.id]: { id: ask.id, outcome, label, status: 'held', startedAtMs: this.#now() } };
-		this.#disarm[ask.id] = this.#arm(() => void this.#send(ask.id), UNDO_MS);
+		this.#armSend(ask.id, UNDO_MS);
+	}
+
+	#armSend(id: string, ms: number): void {
+		this.#armedAt = { ...this.#armedAt, [id]: this.#now() };
+		this.#left = { ...this.#left, [id]: ms };
+		this.#disarm[id] = this.#arm(() => void this.#send(id), ms);
+	}
+
+	/** Stops the undo clock of `id` while Undo holds focus. */
+	pause(id: string): void {
+		if (this.answers[id]?.status !== 'held' || this.#armedAt[id] === undefined) return;
+		this.#disarm[id]?.();
+		const spent = this.#now() - (this.#armedAt[id] ?? 0);
+		this.#left = { ...this.#left, [id]: Math.max(0, (this.#left[id] ?? UNDO_MS) - spent) };
+		this.#armedAt = without(this.#armedAt, id);
+	}
+
+	/** Restarts the undo clock of `id` with the time it had left. */
+	resume(id: string): void {
+		if (this.answers[id]?.status !== 'held' || this.#armedAt[id] !== undefined) return;
+		this.#armSend(id, this.#left[id] ?? UNDO_MS);
 	}
 
 	#now(): number {

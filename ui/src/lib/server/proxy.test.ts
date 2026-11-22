@@ -42,6 +42,7 @@ describe('isProxied', () => {
 		['/decisions/review', false],
 		['/decisions/review/__data.json', false],
 		['/decisions/d-1', false],
+		['/decisions/d-1/state', false],
 		['/decisions/d-1/x', true],
 		['/manifest.webmanifest', false],
 		['/service-worker.js', false],

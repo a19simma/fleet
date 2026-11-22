@@ -24,6 +24,10 @@ export const variables = defineEnvVars({
 		description: 'path of the projected ServiceAccount token sent as x-fleet-client',
 		schema: (value: string | undefined) => (value === undefined || value === '' ? undefined : value)
 	},
+	FLEET_ASK_FIXTURES: {
+		description: 'set to 1 to serve asks from in-memory fixtures until the ask service is wired',
+		schema: (value: string | undefined) => value === '1'
+	},
 	ORIGIN: {
 		description: 'public origin of the UI, also read by adapter-node',
 		schema: optionalUrl
