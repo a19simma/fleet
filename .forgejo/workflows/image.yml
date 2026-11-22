@@ -123,6 +123,7 @@ jobs:
 
   publish-server:
     needs: [build-server]
+    if: ${{ always() && !cancelled() }}
     runs-on: docker
     env:
       NAME: fleet-server
@@ -172,6 +173,7 @@ jobs:
 
   publish-ui:
     needs: [build-ui]
+    if: ${{ always() && !cancelled() }}
     runs-on: docker
     env:
       NAME: fleet-ui
