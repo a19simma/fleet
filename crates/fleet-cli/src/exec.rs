@@ -70,7 +70,7 @@ const UNAVAILABLE: &str = "the server is unavailable";
 const REQUEST_FAILED: &str = "the shell request failed";
 const STREAM_FAILED: &str = "the shell connection failed";
 const CLOSED: &str = "the shell connection closed";
-const INTERRUPTED: &str = "interrupted";
+const TERMINATED: &str = "terminated";
 const NO_EXIT_CODE: &str = "the shell ended without an exit code";
 const END_CLOSED: &str = "the shell was closed";
 const END_IDLE: &str = "the shell closed after sitting idle";
@@ -328,8 +328,10 @@ impl<R: Read, W: Write> Picker for Chooser<'_, R, W> {
 pub(crate) enum Event {
     /// The window changed size.
     Resized,
-    /// The process was asked to stop.
+    /// The process got SIGINT.
     Interrupted,
+    /// The process got SIGTERM.
+    Terminated,
 }
 
 /// The local terminal: its size, raw mode and the events that reach the shell loop.
@@ -803,7 +805,8 @@ where
                     send(frames, ClientFrame::Resize(ShellResize { cols, rows })).await?;
                 }
                 Event::Resized => flow.resize_pending = true,
-                Event::Interrupted => return Err(CliError::Refused(INTERRUPTED)),
+                Event::Interrupted => return Err(CliError::Interrupted),
+                Event::Terminated => return Err(CliError::Refused(TERMINATED)),
             },
         }
     }
@@ -983,7 +986,7 @@ mod system {
             tokio::select! {
                 _ = signals.winch.recv() => Event::Resized,
                 _ = signals.interrupt.recv() => Event::Interrupted,
-                _ = signals.terminate.recv() => Event::Interrupted,
+                _ = signals.terminate.recv() => Event::Terminated,
             }
         }
     }
@@ -1288,6 +1291,7 @@ mod tests {
     struct Fake {
         log: Arc<Mutex<Vec<&'static str>>>,
         resize: bool,
+        interrupt: bool,
     }
 
     impl Terminal for Fake {
@@ -1308,8 +1312,11 @@ mod tests {
 
         fn event(&mut self) -> impl Future<Output = Event> + Send {
             let fire = std::mem::take(&mut self.resize);
+            let interrupt = self.interrupt;
             async move {
-                if fire {
+                if interrupt {
+                    Event::Interrupted
+                } else if fire {
                     Event::Resized
                 } else {
                     std::future::pending().await
@@ -1342,6 +1349,7 @@ mod tests {
             term: Fake {
                 log: log.clone(),
                 resize: false,
+                interrupt: false,
             },
             input: || mpsc::channel(1).1,
             output: Vec::new(),
@@ -1420,6 +1428,7 @@ mod tests {
             term: Fake {
                 log: log.clone(),
                 resize: false,
+                interrupt: false,
             },
             input: || mpsc::channel(1).1,
             output: Vec::new(),
@@ -1572,7 +1581,21 @@ mod tests {
         Fake {
             log: Arc::default(),
             resize,
+            interrupt: false,
         }
+    }
+
+    #[tokio::test]
+    async fn sigint_during_a_shell_ends_the_session_as_interrupted() {
+        let script = vec![(0, opened_frame()), (1500, exited(Some(0)))];
+        let term = Fake {
+            interrupt: true,
+            ..fake(false)
+        };
+        let (result, _) = drive(script, term, || mpsc::channel(1).1, (Vec::new(), false)).await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, CliError::Interrupted), "{err}");
+        assert_eq!(err.exit_code(), 130);
     }
 
     #[tokio::test]

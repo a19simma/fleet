@@ -12,7 +12,7 @@
 use std::io::Write;
 
 use clap::Subcommand;
-use fleet_core::repo::{RepoRef, ascii_form};
+use fleet_core::repo::{ForgeKind, RepoRef, ascii_form};
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::CredentialNotice;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -25,6 +25,8 @@ use super::{Bearer, CliError, Scrub};
 
 /// A `FleetRepos` client carrying the bearer token.
 pub(crate) type ReposClient = FleetReposClient<InterceptedService<Channel, Bearer>>;
+
+const DEFAULT_HOST: &str = "github.com";
 
 const NO_STRAY: &str = "this action takes one repository reference";
 
@@ -101,6 +103,27 @@ pub(crate) fn parse_ref(text: &str) -> Result<RepoRef, CliError> {
 /// [`RepoRef::locate`] refuses.
 pub(crate) fn locate_ref(text: &str) -> Result<(String, String), CliError> {
     RepoRef::locate(text).map_err(|_| CliError::Credential(CredentialNotice::RepoInvalid))
+}
+
+/// Expands the short form `owner/name` to `https://github.com/owner/name`, the only form the
+/// server takes at submit, and returns every other reference unchanged for the server to judge.
+///
+/// A reference is short when it holds exactly one `/` and no `://`. No full form parses with one
+/// slash, since a host needs a dot and a path needs two segments, so the short form never
+/// shadows one. The expansion is checked with the GitHub grammar and refused with a fixed
+/// notice, so a hostile short form never reaches the server.
+///
+/// # Errors
+///
+/// Returns [`CliError::Credential`] with [`CredentialNotice::RepoInvalid`] for a short form the
+/// GitHub grammar refuses.
+pub(crate) fn expand_short(text: &str) -> Result<String, CliError> {
+    if text.contains("://") || text.matches('/').count() != 1 {
+        return Ok(text.to_owned());
+    }
+    let repo = RepoRef::parse_as(&format!("{DEFAULT_HOST}/{text}"), ForgeKind::Github)
+        .map_err(|_| CliError::Credential(CredentialNotice::RepoInvalid))?;
+    Ok(format!("https://{}/{}", repo.host(), repo.display_path()))
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -232,6 +255,73 @@ mod tests {
                 .as_deref(),
             Some("octo/hello")
         );
+    }
+
+    #[test]
+    fn a_short_reference_expands_to_github_and_hostile_ones_are_refused() {
+        let hostile = [
+            "/",
+            "o/",
+            "/r",
+            "./r",
+            "../r",
+            "o/.",
+            "o/..",
+            "o/.git",
+            "-o/r",
+            "o-/r",
+            "o.x/r",
+            "o_x/r",
+            "o:1/r",
+            "o@x/r",
+            "o/r?x",
+            "o/r#x",
+            "o/%41",
+            "o/r\n",
+            "o/r\r\n",
+            "o/r\u{85}",
+            "o/r\u{2028}",
+            "o/r\u{202e}",
+            " o/r",
+            "o /r",
+            "o/ r",
+            "o/r ",
+            "\u{f6}/r",
+            "o/r\u{fc}",
+            "[::1]/r",
+            "0x7f.1/r",
+        ];
+        for bad in hostile {
+            assert!(
+                matches!(
+                    expand_short(bad),
+                    Err(CliError::Credential(CredentialNotice::RepoInvalid))
+                ),
+                "{bad:?}"
+            );
+        }
+        let owner = format!("{}/r", "o".repeat(40));
+        let name = format!("o/{}", "r".repeat(101));
+        let long = format!("o/{}", "r".repeat(5000));
+        for bad in [owner, name, long] {
+            assert!(expand_short(&bad).is_err());
+        }
+        for (short, full) in [
+            ("o/r", "https://github.com/o/r"),
+            ("Octo/Hello.git", "https://github.com/Octo/Hello"),
+        ] {
+            assert_eq!(expand_short(short).ok().as_deref(), Some(full));
+        }
+        for full in [
+            "github.com/o/r",
+            "https://github.com/o/r",
+            "git.example.com/o/r",
+            "o//r",
+            "o/r/",
+            "o\\r",
+        ] {
+            assert_eq!(expand_short(full).ok().as_deref(), Some(full));
+        }
     }
 
     #[test]

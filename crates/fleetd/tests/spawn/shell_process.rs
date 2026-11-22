@@ -21,8 +21,8 @@ use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{
     ListShellTargetsReply, ListShellTargetsRequest, ShellBoxFrame, ShellBoxHome, ShellClientFrame,
-    ShellEndReason, ShellEnded, ShellJobTarget, ShellRelayFrame, ShellServerFrame, ShellStart,
-    ShellTarget,
+    ShellEndReason, ShellEnded, ShellJobTarget, ShellRelayFrame, ShellResize, ShellServerFrame,
+    ShellStart, ShellTarget,
 };
 use fleetd::shell::{
     BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellLimits, ShellProcess, ShellService,
@@ -225,6 +225,32 @@ async fn pty_round_trip_then_close_ends_the_unit() -> TestResult {
     let end = next_ended(&mut harness.out).await?;
     assert_eq!(end.reason, i32::from(ShellEndReason::ClientClosed));
     assert!(tokio::time::timeout(WIDE, harness.session).await??);
+    assert_gone(pid).await
+}
+
+#[tokio::test]
+async fn a_resize_frame_signals_the_shell_with_sigwinch() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let tail = "trap 'echo got-winch' WINCH; echo armed; while :; do sleep 0.05; done";
+    let mut harness = start_custom(dir.path(), tail, 64, ShellLimits::default());
+    assert!(matches!(
+        next_frame(&mut harness.out).await?,
+        BoxFrame::Ready(_)
+    ));
+    harness.relay.send(Ok(start_frame())).await?;
+    read_until(&mut harness.out, "armed").await?;
+    harness
+        .relay
+        .send(Ok(ShellRelayFrame {
+            frame: Some(RelayFrame::Resize(ShellResize {
+                cols: 120,
+                rows: 40,
+            })),
+        }))
+        .await?;
+    read_until(&mut harness.out, "got-winch").await?;
+    let pid = pid_of(&harness.pid_file).await?;
+    harness.stop.send(true)?;
     assert_gone(pid).await
 }
 

@@ -383,3 +383,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) delete and convert every row; (B) convert the scrub rows into table-driven feature tests, delete a unit only when a hand mutation of its check failed a feature test, keep the rest.
 **Answer:** B. The scrub units in batch, list, stats, telemetry and profile moved into one table per command in `tests/it/scrub.rs`, each red-proved by replacing the scrub calls in its output file. The `add_ref` outcome units, the refuse-mode and secret-in-live-state apply units and the exit-code unit were deleted after a mutation failed an integration test. The readback-tamper unit stays because it uses the private `add_ref_with` seam. Mutating the config missing-token check, the request timeout, the drift model, attribution, allow and deny checks, the apply name-taken and clean-capture checks, the baseline secret, same and name-taken checks, and the sync profile caps failed no integration test, so those rows stay units.
 **By:** agent.
+## 2026-11-21: cli-polish lane
+
+**Question:** why does the box shell not follow a terminal resize? It came up as a bug report.
+**Answer:** the CLI and the server already forward the new size and fleetd sets it on the PTY, but the PTY slave is not the controlling terminal of the `systemd-run` child, so the kernel raises no `SIGWINCH` and `systemd-run` never re-reads the size. fleetd now signals the child with `SIGWINCH` after it sets the size. `setsid` plus `TIOCSCTTY` would need `unsafe`, which the workspace forbids.
+**By:** agent. **Record:** none.
+
+**Question:** which exit status does Ctrl-C give? Outside a shell the CLI installs no handler, so SIGINT already ends it with the shell status 130.
+**Answer:** only `fleet exec` after the open mapped SIGINT to status 1. It now exits 130 through `CliError::Interrupted`. SIGTERM keeps status 1 with the fixed text `terminated`. Exit 143 for SIGTERM is deferred.
+**By:** agent. **Record:** ADR-0096.
+
+**Question:** what does `fleet submit --repo owner/name` mean, and which forms does submit accept?
+**Options:** (A) expand to `https://github.com/owner/name` in the CLI; (B) add a server-side short form.
+**Answer:** A. The server takes only an `https://` URL at submit (`https_url` in `jobs.rs`), and `host/owner/name` is refused there too. A reference with exactly one `/` and no `://` is short, and no full form has one slash. The CLI checks it with the GitHub grammar and refuses a bad one with the fixed `RepoInvalid` notice before any RPC. Every other form goes to the server unchanged. A non-GitHub host needs the full URL.
+**By:** agent. **Record:** none.

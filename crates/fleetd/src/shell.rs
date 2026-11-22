@@ -41,7 +41,7 @@ use fleet_proto::v1::shell_box_frame::Frame as BoxFrame;
 use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{ShellBoxFrame, ShellBoxReady, ShellEndReason, ShellEnded, ShellRelayFrame};
-use rustix::process::geteuid;
+use rustix::process::{Pid, Signal, geteuid, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -156,6 +156,11 @@ pub trait ShellUnit: Send {
     fn stop(&mut self);
     /// The exit code once the shell has exited, `None` while it runs or after a signal.
     fn exit_code(&mut self) -> Option<i32>;
+    /// Tells the shell its terminal changed size.
+    ///
+    /// The PTY slave is not the controlling terminal of the launcher process, so the kernel does
+    /// not raise `SIGWINCH` itself and the launcher has to be signalled.
+    fn resized(&mut self);
 }
 
 /// A started shell: the PTY master and the unit that owns the process.
@@ -361,6 +366,13 @@ impl ShellUnit for ChildUnit {
 
     fn exit_code(&mut self) -> Option<i32> {
         self.child.try_wait().ok().flatten().and_then(|s| s.code())
+    }
+
+    fn resized(&mut self) {
+        let pid = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = kill_process(pid, Signal::WINCH);
+        }
     }
 }
 
@@ -1053,7 +1065,9 @@ impl ShellService {
                             if size.cols > 0 && size.rows > 0 {
                                 let cols = clamp_dimension(size.cols, DEFAULT_COLS);
                                 let rows = clamp_dimension(size.rows, DEFAULT_ROWS);
-                                let _ = set_size(&master, cols, rows);
+                                if set_size(&master, cols, rows).is_ok() {
+                                    unit.resized();
+                                }
                             }
                         }
                         Some(RelayFrame::Close(_)) => {
