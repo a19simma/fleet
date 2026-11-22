@@ -3,7 +3,7 @@ import type { Ask } from '#lib/asks/types.js';
 import { submitAnswer } from '#lib/server/asks/answer.js';
 import { callerOf } from '#lib/server/asks/caller.js';
 import { askSource } from '#lib/server/asks/source.js';
-import { raise } from '#lib/server/rpc.js';
+import { raise, requireSession } from '#lib/server/rpc.js';
 import type { Actions, PageServerLoad } from './$types';
 
 function field(data: FormData, name: string): string | undefined {
@@ -39,7 +39,8 @@ export const actions = {
 		const data = await request.formData();
 		const id = field(data, 'id');
 		const csrf = field(data, 'csrf');
-		if (id === undefined || csrf === undefined) return fail(400, { error: 'That answer was not accepted.' });
+		if (id === undefined || csrf === undefined || csrf === '' || csrf !== requireSession(locals, url).csrfToken)
+			return fail(400, { error: 'That answer was not accepted.' });
 		const res = await submitAnswer(callerOf(locals, url, csrf), id, field(data, 'version'), field(data, 'outcome'));
 		if (!res.ok) return fail(res.status, { error: res.error });
 		return { ok: true as const, ask: res.ask };

@@ -51,4 +51,29 @@ describe('submitAnswer', () => {
 		expect(await submitAnswer(caller, 'd-text', '4', reroll)).toMatchObject({ ok: false, status: 400 });
 		expect(fixtureAsks(NOW).length).toBeGreaterThan(0);
 	});
+
+	it('refuses a pick whose key is not an option of the ask', async () => {
+		expect(await submitAnswer(caller, 'd-text', '1', pick('zzz'))).toMatchObject({ ok: false, status: 400 });
+		expect((await askSource().get(caller, 'd-text'))?.state).toBe('open');
+	});
+
+	it.each([
+		['an unknown step key', { stepEdits: [{ key: 'nope', action: 'skip' }], decisionAnswers: [] }],
+		[
+			'a repeated step key',
+			{
+				stepEdits: [
+					{ key: 's1', action: 'skip' },
+					{ key: 's1', action: 'skip' }
+				],
+				decisionAnswers: []
+			}
+		],
+		['an unknown decision key', { stepEdits: [], decisionAnswers: [{ decisionKey: 'nope', key: 'a' }] }]
+	])('refuses a steer with %s', async (_name, body) => {
+		const plan = await askSource().get(caller, 'p-plan');
+		expect(plan?.kind).toBe('plan');
+		const res = await submitAnswer(caller, 'p-plan', String(plan?.version), JSON.stringify({ outcome: 'steer', ...body }));
+		expect(res).toMatchObject({ ok: false, status: 400 });
+	});
 });

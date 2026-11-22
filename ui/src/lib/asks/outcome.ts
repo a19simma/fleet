@@ -11,7 +11,7 @@ import {
 } from './types.js';
 
 /** Why an outcome cannot be built or sent. Every message is fixed text. */
-export type OutcomeError = 'too-long' | 'empty-pick' | 'no-rerolls' | 'wrong-kind' | 'unknown-outcome';
+export type OutcomeError = 'too-long' | 'empty-pick' | 'no-rerolls' | 'wrong-kind' | 'unknown-outcome' | 'unknown-key';
 
 /** Result of building an outcome. */
 export type OutcomeResult = { readonly ok: true; readonly outcome: Outcome } | { readonly ok: false; readonly error: OutcomeError };
@@ -22,7 +22,8 @@ export const OUTCOME_ERROR_TEXT: Readonly<Record<OutcomeError, string>> = {
 	'empty-pick': 'Choose an option first.',
 	'no-rerolls': 'No rerolls left.',
 	'wrong-kind': 'That action does not fit this card.',
-	'unknown-outcome': 'That action is not available.'
+	'unknown-outcome': 'That action is not available.',
+	'unknown-key': 'That answer does not match this card.'
 };
 
 /** Rerolls left on `ask`. */
@@ -100,6 +101,29 @@ export function outcomeSummary(o: Outcome, optionLetter?: string, version?: numb
 		case 'expired':
 			return 'Expired';
 	}
+}
+
+/**
+ * Whether every key `outcome` names exists in `ask`: a pick in its options, step edits in its steps without repeats,
+ * decision answers in its embedded decisions and their options.
+ */
+export function namesOwnKeys(ask: Ask, outcome: Outcome): boolean {
+	if (outcome.outcome === 'pick') return ask.kind === 'decision' && ask.spec.options.some((o) => o.key === outcome.key);
+	if (outcome.outcome !== 'steer') return true;
+	if (ask.kind !== 'plan') return false;
+	const steps = new Set(ask.spec.steps.map((st) => st.key));
+	const seen = new Set<string>();
+	for (const e of outcome.stepEdits) {
+		if (!steps.has(e.key) || seen.has(e.key)) return false;
+		seen.add(e.key);
+	}
+	const decided = new Set<string>();
+	for (const a of outcome.decisionAnswers) {
+		const d = ask.spec.openDecisions.find((x) => x.key === a.decisionKey);
+		if (d === undefined || decided.has(a.decisionKey) || !d.options.some((o) => o.key === a.key)) return false;
+		decided.add(a.decisionKey);
+	}
+	return true;
 }
 
 const KNOWN = new Set(['pick', 'reroll', 'dismiss', 'approve', 'steer', 'reject']);

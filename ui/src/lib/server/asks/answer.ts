@@ -1,5 +1,5 @@
 import { Code, ConnectError } from '@connectrpc/connect';
-import { parseOutcome, OUTCOME_ERROR_TEXT } from '#lib/asks/outcome.js';
+import { namesOwnKeys, parseOutcome, OUTCOME_ERROR_TEXT } from '#lib/asks/outcome.js';
 import type { Ask } from '#lib/asks/types.js';
 import { askSource, type Caller } from './source.js';
 
@@ -42,6 +42,7 @@ export async function submitAnswer(caller: Caller, id: string, version: unknown,
 	if (ask === undefined) return { ok: false, status: 404, error: ANSWER_ERRORS.gone };
 	const built = parseOutcome(json, ask);
 	if (!built.ok) return { ok: false, status: 400, error: OUTCOME_ERROR_TEXT[built.error] };
+	if (!namesOwnKeys(ask, built.outcome)) return { ok: false, status: 400, error: OUTCOME_ERROR_TEXT['unknown-key'] };
 	try {
 		return { ok: true, ask: await askSource().answer(caller, id, Number(version), built.outcome) };
 	} catch (err) {
