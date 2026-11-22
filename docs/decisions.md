@@ -517,3 +517,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** `Command::Asks` and `Session` live in `crates/fleet-cli/src/lib.rs`, outside the lane's scope.
 **Answer:** no. The stub stays and the coordinator is asked for the lib.rs wiring.
 **By:** agent. **Record:** none.
+
+## 2026-11-22: own-box test and job isolation
+
+**Asked by:** coordinator, planning the own-box test on one Lima VM for simon.
+**Question:** how do concurrent jobs on one own box stay isolated from each other?
+**Why now:** the user wants one Lima VM running several isolated jobs with an owner-set concurrency limit, and asked whether Sysbox or one VM per job is needed for network isolation. Each job already has its own network namespace (`PrivateNetwork=yes`, egress through a per-job unix socket to the fleetd proxy). The shared pieces are the `fleet-job` uid, `/proc`, the job directories and the login directory.
+**Options:** A, a pool of slot users `fleet-job-1..8` on the existing per-job units, with a box-level `fleet-jobs.slice`; B, a Sysbox container per job (needs a launcher rewrite, CE gives weak cross-job isolation, Debian is not a listed distro); C, one Lima VM per job (nested virt needs an M3 or newer Mac with macOS 15 or newer, VMs are created outside fleetd).
+**Answer:** A now. B is deferred, to be revisited when jobs need Docker inside; it stays on the backlog and nothing is built for it. C is rejected for now. If the isolation lane conflicts heavily with other lanes, defer it and run the concurrency, box-facts and Lima lanes without it.
+**By:** user. **Record:** `OWN-BOXES-TEST-PLAN.md` and `RESEARCH-sysbox-job-isolation.md` in the coordinator scratchpad; no ADR yet (ADR-0108 concurrency and ADR-0109 box facts are planned; the isolation ADR follows its lane).
+
+**Question:** defaults for the own-box test.
+**Why now:** the plan needs values before the lanes start.
+**Answer:** per-box concurrency default 1, cap 8, CPU shared by weight; free-disk floor only, no per-job quota; the whole logins root bound per job, narrowing to one label as a follow-up; Debian 13 for the guest if the installer works there, else Ubuntu 24.04; a forge release tag for the install test under the fleet tagging authorization. The Mac host is out of scope for now.
+**By:** agent.
