@@ -245,7 +245,7 @@ Selecting never sends: the stack sends only from its Choose button.
 		</ul>
 		<button
 			type="button"
-			class="h-14 rounded-field border border-line hover:bg-hover aria-disabled:opacity-60"
+			class="h-14 shrink-0 rounded-field border border-line hover:bg-hover aria-disabled:opacity-60"
 			aria-disabled={round.canCompare ? undefined : 'true'}
 			onclick={() => round.canCompare && round.startCompare()}
 		>

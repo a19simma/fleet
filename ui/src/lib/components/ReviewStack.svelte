@@ -421,6 +421,10 @@ Every gesture has a button and a key.
 							planTab = 'versions';
 							planDetails = true;
 						}}
+						onrisks={() => {
+							planTab = 'risks';
+							planDetails = true;
+						}}
 						onstep={(k) => (stepKey = k)}
 					/>
 				{/if}

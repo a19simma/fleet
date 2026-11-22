@@ -17,10 +17,11 @@ Gestures and actions live in the stack.
 		sendFailed?: boolean;
 		onchildren: () => void;
 		onversions: () => void;
+		onrisks: () => void;
 		onstep: (key: string) => void;
 	}
 
-	let { ask, draft, blocking, sendFailed = false, onchildren, onversions, onstep }: Props = $props();
+	let { ask, draft, blocking, sendFailed = false, onchildren, onversions, onrisks, onstep }: Props = $props();
 	const status = $derived(cardStatus({ state: ask.state, sendFailed }));
 	const steps = $derived(ask.spec.steps);
 	const tiers = [3, 4, 6] as const;
@@ -74,7 +75,7 @@ Gestures and actions live in the stack.
 		{/each}
 	</ol>
 	<div class="flex flex-wrap gap-2">
-		<button type="button" class="min-h-11 rounded-field border border-line px-3 text-small hover:bg-hover" onclick={onversions}>
+		<button type="button" class="min-h-11 rounded-field border border-line px-3 text-small hover:bg-hover" onclick={onrisks}>
 			Risks: {riskSummary(steps)}
 		</button>
 		{#if hasDecisions}

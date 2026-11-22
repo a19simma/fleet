@@ -363,3 +363,9 @@ test.describe('without JavaScript', () => {
 		).toBeVisible();
 	});
 });
+
+test('the Risks chip opens the Risks tab', async ({ page }) => {
+	await open(page, '/decisions/review?focus=p-plan');
+	await page.getByRole('button', { name: /^Risks:/ }).click();
+	await expect(page.getByRole('tab', { name: 'Risks' })).toHaveAttribute('aria-selected', 'true');
+});
