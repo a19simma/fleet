@@ -18,9 +18,9 @@ cp "$ROOT/deploy/box/config.toml" "$CTX/deploy/box-config.toml"
 cp "$ROOT"/deploy/sandbox/image/* "$CTX/"
 
 if [ "${2:-}" = "--push" ]; then
-  docker buildx build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX" \
-    --metadata-file "$META" --push
-  digest=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$META")
+  DOCKER_BUILDKIT=1 docker build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX"
+  docker push "$IMAGE" | tee "$META"
+  digest=$(sed -n 's/.*digest: *\(sha256:[0-9a-f]\{64\}\).*/\1/p' "$META" | tail -n 1)
   [ -n "$digest" ] || { echo "no image digest in $META" >&2; exit 1; }
   ref="harbor.simonmalm.com/fleet/fleet-box@$digest"
   echo "pushed $IMAGE"
@@ -29,7 +29,6 @@ if [ "${2:-}" = "--push" ]; then
     printf '%s\n' "$ref" >"$BOX_IMAGE_REF_FILE"
   fi
 else
-  docker buildx build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX" \
-    --load
+  DOCKER_BUILDKIT=1 docker build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX"
   echo "built $IMAGE (context $CTX)"
 fi

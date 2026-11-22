@@ -5,7 +5,7 @@ One fleet box runs as a privileged pod under the `kata-qemu` RuntimeClass. The n
 | File | Purpose |
 |---|---|
 | `block-pv.sh` | Creates a sparse 60G image on the node, attaches it to `/dev/loop20` with a systemd unit. It backs the local block PV. |
-| `build-image.sh <tag> [--push]` | Builds `fleetd` for x86_64 musl in Docker (`Dockerfile.fleetd`) and the box image for linux/amd64 with Docker buildx. With `--push` it prints `repo@sha256:<64 hex>` and writes it to `$BOX_IMAGE_REF_FILE`. The `build-box` CI job runs it. |
+| `build-image.sh <tag> [--push]` | Builds `fleetd` for x86_64 musl in Docker (`Dockerfile.fleetd`) and the box image for linux/amd64 with `docker build`. With `--push` it pushes, reads the digest from the `docker push` output and prints `repo@sha256:<64 hex>` and writes it to `$BOX_IMAGE_REF_FILE`. The `build-box` CI job runs it. |
 | `pin-image.sh <ref> [file]` | Writes a digest-pinned reference into `FLEET_BOXES_IMAGE` in `infra/deployment.yaml`. Refuses anything that is not `repo@sha256:<64 hex>`. |
 | `image/` | Ubuntu 24.04 with systemd as PID 1, Docker, polkit, the deploy units and claude. |
 | `namespace.yaml` | `fleet-boxes`, pod security `privileged`. |

@@ -141,7 +141,7 @@ jobs:
       - name: tooling
         run: |
           apt-get update -qq
-          apt-get install -y -qq docker.io docker-buildx curl >/dev/null
+          apt-get install -y -qq docker.io curl >/dev/null
           docker info >/dev/null
       - name: login
         env:
