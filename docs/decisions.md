@@ -495,3 +495,24 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** push channel, expiry behaviour and self-host platform (the architect's three decisions).
 **Answer:** the recommended options: Web Push in Wave 2 with no push before; decisions take `default_key` and plans stop at expiry; Linux with systemd only.
 **By:** agent. **Record:** ADR-0104, ADR-0101, ADR-0105.
+
+**Question:** how does the server hold an answer for the undo window?
+**Why now:** the plan asks for a revocable 6 s hold and the proto has no revoke field.
+**Options:** a service field a test sets; a `held_until` column read by the poll.
+**Answer:** `ask.held_until`. A poll reads a held answer as `open`. Tests backdate the column. The store has `Asks::revoke`; the RPC waits for a proto field through the coordinator.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** how do plan children travel?
+**Why now:** a plan outcome must carry the embedded decisions' answers.
+**Answer:** each embedded decision is a child ask. `AnswerAsk` on a plan merges the answered children into the steer outcome as JSON and re-validates it through `fleet_core::ask`. A plan reroll carries answered children into the new version.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** do `ReopenAsk` and the transcript event ship now?
+**Why now:** both are in the contract, neither is in the task list.
+**Answer:** no. `ReopenAsk` answers `UNIMPLEMENTED`; the transcript event waits for the fleetd lane.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** does the CLI ship in this lane?
+**Why now:** `Command::Asks` and `Session` live in `crates/fleet-cli/src/lib.rs`, outside the lane's scope.
+**Answer:** no. The stub stays and the coordinator is asked for the lib.rs wiring.
+**By:** agent. **Record:** none.

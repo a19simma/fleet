@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
+use crate::ask::{AskStoreError, Asks};
 use crate::cred::cli_login::{CliLoginError, CliLogins};
 use crate::cred::clock::SystemClock;
 use crate::store::{Store, StoreError};
@@ -39,8 +40,8 @@ pub fn error_kind(err: &StoreError) -> &'static str {
     }
 }
 
-/// One pass: [`Store::reap_expired`], [`Store::reap_work_leases`], then the sweep of ended CLI
-/// sign-in requests. Returns the counts summed.
+/// One pass: [`Store::reap_expired`], [`Store::reap_work_leases`], the sweep of ended CLI
+/// sign-in requests, then the Ask sweep ([`Asks::sweep`]). Returns the counts summed.
 ///
 /// # Errors
 ///
@@ -55,7 +56,17 @@ pub async fn reap_pass(store: &Store) -> Result<u64, StoreError> {
             CliLoginError::Db(db) => StoreError::Database(db),
             _ => StoreError::Database(sqlx::Error::PoolClosed),
         })?;
-    Ok(jobs.saturating_add(attempts).saturating_add(logins))
+    let asks = Asks::new(store.pool().clone())
+        .sweep()
+        .await
+        .map_err(|err| match err {
+            AskStoreError::Db(db) => StoreError::Database(db),
+            _ => StoreError::Database(sqlx::Error::PoolClosed),
+        })?;
+    Ok(jobs
+        .saturating_add(attempts)
+        .saturating_add(logins)
+        .saturating_add(asks))
 }
 
 /// Runs [`reap_pass`] every `period` until `stop` turns true.

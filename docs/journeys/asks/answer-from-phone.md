@@ -1,11 +1,11 @@
 # Journey: answer a Job's Ask from a phone
 
-Status: stub. Nothing is built; every Ask RPC answers `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
+Status: server half built. The Ask RPCs run against the store; fleetd and the phone UI are not built. Stage: alpha (docs/features.md).
 
 - **User**: a signed-in fleet User with a passkey and a Job submitted with asks on.
 - **Critical**: yes. Failure leaves a Job idle with a box slot held. The feature is alpha, so no probe and no SLO run yet.
 - **Features spanned**: asks, phone client, job routing.
-- **Journey test**: not written. It lands with the Wave 1 server and fleetd lanes.
+- **Journey test**: server half in `crates/fleet-server/tests/it/ask_rpc.rs` (`an_answer_from_the_phone_reaches_the_job_after_the_undo_window`), with a fake job client. The fleetd and UI halves are not written.
 
 ## Steps
 

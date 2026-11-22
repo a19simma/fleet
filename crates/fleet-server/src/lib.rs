@@ -1,5 +1,6 @@
 //! The Fleet server: Postgres storage and the session projection behind the gRPC services.
 
+pub mod ask;
 pub mod auth;
 pub mod batches;
 pub mod boxes;

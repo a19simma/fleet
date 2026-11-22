@@ -1,6 +1,6 @@
 # Ask job channel
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0036, ADR-0039 and ADR-0101. Amends ADR-0036 and ADR-0039.
+Status: Proposed 2026-11-22. Server side built, not wired: `SubmitAsk` and `PollAsk` demand a box token and the job lease, with a 25 s long poll. `ServiceName::Ask` and the `ask_enabled` config field are built; fleetd does not call the RPCs yet. Builds on ADR-0036, ADR-0039 and ADR-0101. Amends ADR-0036 and ADR-0039.
 
 ## Context
 
