@@ -15,6 +15,7 @@ env:
 jobs:
   build-server:
     continue-on-error: ${{ matrix.arch == 'arm64' }}
+    timeout-minutes: ${{ matrix.arch == 'arm64' && 10 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +70,7 @@ jobs:
 
   build-ui:
     continue-on-error: ${{ matrix.arch == 'arm64' }}
+    timeout-minutes: ${{ matrix.arch == 'arm64' && 10 || 60 }}
     strategy:
       fail-fast: false
       matrix:
