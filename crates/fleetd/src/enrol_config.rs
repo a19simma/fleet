@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use tonic::codegen::http::Uri;
 
 use crate::Error;
+use crate::enrol::Timing;
 use crate::jobs::{ALLOW_PLAINTEXT_ENV, credential_channel_allowed};
 
 /// Where the projected token is mounted in a managed box.
@@ -108,6 +109,76 @@ pub(crate) fn resolve_managed(
     Ok(Some(ManagedConfig {
         enrol_url,
         token_file,
+    }))
+}
+
+/// Environment variable that turns own-box mode on, `1` or `true`. Off is `0` or `false`.
+pub const OWN_BOX_ENV: &str = "FLEETD_OWN_BOX";
+
+/// Environment variable holding the directory of the own-box code and saved token.
+pub const OWN_BOX_DIR_ENV: &str = "FLEETD_OWN_BOX_DIR";
+
+/// The own-box directory when neither [`OWN_BOX_DIR_ENV`] nor `STATE_DIRECTORY` names one.
+pub const DEFAULT_OWN_BOX_DIR: &str = "/var/lib/fleetd";
+
+/// Where and how an own box enrols (ADR-0105, ADR-0106).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnBoxConfig {
+    /// Absolute directory that holds `enrol-code` before the first start and `own-box`, the
+    /// saved token, after it. It is private to the fleetd user.
+    pub dir: PathBuf,
+    /// Waits and deadlines of the exchange and the renewal. A test shortens them.
+    pub timing: Timing,
+}
+
+/// Whether `url` is a server URL an own box may send its code and token to: `https`, or `http`
+/// for a loopback host, with no userinfo, path or query.
+pub(crate) fn server_url_is_valid(url: &str) -> bool {
+    url_is_valid(url, false)
+}
+
+/// Resolves the own-box settings, `None` when the switch is off.
+///
+/// Env wins over the file. An own box takes its name from the exchange, so a `box_name` is
+/// refused, and it cannot also be a managed box.
+pub(crate) fn resolve_own(
+    env: &dyn Fn(&str) -> Option<String>,
+    own_box: Option<bool>,
+    box_name: Option<&str>,
+    managed: bool,
+) -> Result<Option<OwnBoxConfig>, Error> {
+    let on = match env(OWN_BOX_ENV).as_deref() {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        Some(_) => return Err(redacted(OWN_BOX_ENV)),
+        None => own_box.unwrap_or(false),
+    };
+    if !on {
+        return Ok(None);
+    }
+    if managed {
+        return Err(Error::OwnBox("managed mode is also on"));
+    }
+    if box_name.is_some() {
+        return Err(Error::OwnBox(
+            "box_name is set; an own box takes its name from enrolment",
+        ));
+    }
+    let dir = env(OWN_BOX_DIR_ENV)
+        .or_else(|| {
+            env("STATE_DIRECTORY").and_then(|raw| {
+                raw.split(':')
+                    .find(|part| !part.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .map_or_else(|| PathBuf::from(DEFAULT_OWN_BOX_DIR), PathBuf::from);
+    if !dir.is_absolute() {
+        return Err(redacted(OWN_BOX_DIR_ENV));
+    }
+    Ok(Some(OwnBoxConfig {
+        dir,
+        timing: crate::own_enrol::own_timing(),
     }))
 }
 
@@ -294,5 +365,64 @@ mod tests {
             assert!(text.contains("<redacted>"), "{bad:?}: {text}");
             assert!(!text.contains("token\""), "{bad:?}: {text}");
         }
+    }
+
+    fn own(
+        pairs: &[(&str, &str)],
+        box_name: Option<&str>,
+        managed: bool,
+    ) -> Result<Option<OwnBoxConfig>, Error> {
+        resolve_own(&env_of(pairs), None, box_name, managed)
+    }
+
+    #[test]
+    fn own_mode_is_off_by_default_and_takes_the_state_directory() {
+        assert_eq!(own(&[], None, false).ok(), Some(None));
+        let dir = own(
+            &[(OWN_BOX_ENV, "1"), ("STATE_DIRECTORY", "/var/lib/x:/y")],
+            None,
+            false,
+        )
+        .ok()
+        .flatten()
+        .map(|c| c.dir);
+        assert_eq!(dir, Some(PathBuf::from("/var/lib/x")));
+        let default = own(&[(OWN_BOX_ENV, "true")], None, false)
+            .ok()
+            .flatten()
+            .map(|c| c.dir);
+        assert_eq!(default, Some(PathBuf::from(DEFAULT_OWN_BOX_DIR)));
+    }
+
+    #[test]
+    fn own_mode_refuses_a_name_a_managed_box_and_a_relative_dir_without_echo() {
+        let on = [(OWN_BOX_ENV, "1")];
+        let named = own(&on, Some("alpha"), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(named.starts_with("own box mode: box_name"), "{named}");
+        assert!(!named.contains("alpha"), "{named}");
+        let both = own(&on, None, true).err().map(|e| e.to_string());
+        assert_eq!(
+            both.as_deref(),
+            Some("own box mode: managed mode is also on")
+        );
+        let relative = own(
+            &[(OWN_BOX_ENV, "1"), (OWN_BOX_DIR_ENV, "rel/dir")],
+            None,
+            false,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(
+            relative.contains("<redacted>") && !relative.contains("rel/dir"),
+            "{relative}"
+        );
+        let bad = own(&[(OWN_BOX_ENV, "yes")], None, false)
+            .err()
+            .map(|e| e.to_string());
+        assert!(bad.is_some_and(|text| text.contains("<redacted>")));
     }
 }

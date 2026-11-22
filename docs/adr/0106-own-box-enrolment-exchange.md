@@ -1,6 +1,6 @@
 # Own-box enrolment exchange
 
-Status: Proposed 2026-11-22, server exchange and renewal built and wired with per-client limits (SEC-002); the fleetd client is not built. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
+Status: Proposed 2026-11-22, built and wired end to end. The server exchange and renewal carry per-client limits (SEC-002), and the fleetd client (`own_enrol.rs`) is tested against a fake server. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
 
 ## Context
 

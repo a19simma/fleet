@@ -29,6 +29,7 @@ use crate::jobs::{self, JobPoller};
 use crate::login::{self, LoginReporter};
 use crate::login_status::SYSTEMD_RUN_BIN;
 use crate::managed_settings;
+use crate::own_enrol::{GrpcOwnEnroller, OwnEnrolment};
 use crate::poller::SERVER_URL_ENV;
 use crate::shell::{
     BoxSites, JOB_POLL, SHELL_STOP_GRACE, ShellService, SystemdJobLiveness, SystemdShellLauncher,
@@ -416,21 +417,25 @@ pub async fn run_with_shell(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     tokio::pin!(shutdown);
-    let managed =
-        match enrol_at_boot(&config, check_managed_env(&config, env), shutdown.as_mut()).await? {
-            Booted::Stopped => return Ok(()),
-            Booted::Managed(enrolment) => Some(*enrolment),
-            Booted::Static => None,
-        };
+    let managed = match enrol_at_boot(
+        &config,
+        env,
+        check_enrol_env(&config, env),
+        shutdown.as_mut(),
+    )
+    .await?
+    {
+        Booted::Stopped => return Ok(()),
+        Booted::Held(held) => Some(*held),
+        Booted::Static => None,
+    };
     let identity = match &managed {
-        Some(enrolment) => read_identity(Some(enrolment.box_name())),
+        Some(held) => read_identity(Some(held.box_name())),
         None => read_identity(config.box_name.as_deref()),
     };
-    let token = managed.as_ref().map(Enrolment::token);
+    let token = managed.as_ref().map(Held::token);
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
-    for warning in &config.warnings {
-        tracing::warn!("{warning}");
-    }
+    log_warnings(&config);
     let redactor = load_redactor(&config)?;
     let store = Store::open(
         &config.db_path,
@@ -481,10 +486,15 @@ pub async fn run_with_shell(
         &renew_signal,
         busy_logins,
     );
-    let shell_task =
-        start_shell_service(managed.is_some(), token.as_ref(), env, shell, &renew_signal);
+    let shell_task = start_shell_service(
+        managed.as_ref().is_some_and(Held::is_managed),
+        token.as_ref(),
+        env,
+        shell,
+        &renew_signal,
+    );
     let expiry = Expiry::default();
-    let mut renewal = managed.map(|enrolment| spawn_renewal(enrolment, renew_signal, &expiry));
+    let mut renewal = managed.map(|held| spawn_renewal(held, renew_signal, &expiry));
     let outcome = run_with_hub(
         config,
         store,
@@ -501,10 +511,20 @@ pub async fn run_with_shell(
     .await;
     let _ = renew_stop.send(true);
     stop_tasks(renewal.as_mut(), shell_task).await;
-    for task in [updater_task, login_task].into_iter().flatten() {
+    abort_all([updater_task, login_task]);
+    expiry.finish(outcome)
+}
+
+fn log_warnings(config: &Config) {
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
+}
+
+fn abort_all(tasks: [Option<JoinHandle<()>>; 2]) {
+    for task in tasks.into_iter().flatten() {
         task.abort();
     }
-    expiry.finish(outcome)
 }
 
 async fn stop_tasks(renewal: Option<&mut JoinHandle<()>>, shell_task: Option<JoinHandle<()>>) {
@@ -547,15 +567,11 @@ impl Expiry {
     }
 }
 
-fn spawn_renewal(
-    enrolment: Enrolment<GrpcEnroller>,
-    stop: watch::Receiver<bool>,
-    expiry: &Expiry,
-) -> JoinHandle<()> {
+fn spawn_renewal(held: Held, stop: watch::Receiver<bool>, expiry: &Expiry) -> JoinHandle<()> {
     let failure = expiry.failure.clone();
     let seen = expiry.seen.clone();
     tokio::spawn(async move {
-        if let Err(err) = enrolment.renew(wait_for(stop)).await {
+        if let Err(err) = held.renew(wait_for(stop)).await {
             let _ = failure.set(err);
             seen.notify_one();
         }
@@ -626,10 +642,69 @@ fn start_login_reporter(
     }
 }
 
+enum Held {
+    Managed(Enrolment<GrpcEnroller>),
+    Own(OwnEnrolment<GrpcOwnEnroller, SystemRandom>),
+}
+
+impl Held {
+    fn box_name(&self) -> &str {
+        match self {
+            Self::Managed(enrolment) => enrolment.box_name(),
+            Self::Own(enrolment) => enrolment.box_name(),
+        }
+    }
+
+    fn token(&self) -> Token {
+        match self {
+            Self::Managed(enrolment) => enrolment.token(),
+            Self::Own(enrolment) => enrolment.token(),
+        }
+    }
+
+    fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed(_))
+    }
+
+    async fn renew(self, stop: impl Future<Output = ()>) -> Result<(), EnrolFailure> {
+        match self {
+            Self::Managed(enrolment) => enrolment.renew(stop).await,
+            Self::Own(enrolment) => enrolment.renew(stop).await,
+        }
+    }
+}
+
 enum Booted {
     Static,
-    Managed(Box<Enrolment<GrpcEnroller>>),
+    Held(Box<Held>),
     Stopped,
+}
+
+fn check_enrol_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
+    if config.own_box.is_some() {
+        return check_own_env(env);
+    }
+    check_managed_env(config, env)
+}
+
+fn check_own_env(env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
+    if env(crate::poller::TOKEN_ENV).is_some_and(|token| !token.is_empty()) {
+        return Err(Error::OwnBox(
+            "FLEET_TOKEN is set; an own box enrols for its token",
+        ));
+    }
+    if env(jobs::ALLOW_PLAINTEXT_ENV).is_some_and(|value| !value.is_empty()) {
+        return Err(Error::OwnBox(
+            "FLEETD_ALLOW_PLAINTEXT_CREDENTIALS is not allowed in own box mode",
+        ));
+    }
+    match env(SERVER_URL_ENV) {
+        Some(url) if crate::enrol_config::server_url_is_valid(&url) => Ok(()),
+        Some(url) if !url.is_empty() => {
+            Err(Error::OwnBox("FLEET_SERVER_URL is not a valid server URL"))
+        }
+        _ => Err(Error::OwnBox("FLEET_SERVER_URL is not set")),
+    }
 }
 
 fn check_managed_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
@@ -647,12 +722,37 @@ fn check_managed_env(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> R
     Ok(())
 }
 
+async fn own_at_boot(
+    own: &crate::enrol_config::OwnBoxConfig,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    shutdown: impl Future<Output = ()>,
+) -> Result<Booted, Error> {
+    let url = env(SERVER_URL_ENV).unwrap_or_default();
+    tracing::info!("own box: resuming or exchanging the enrol code");
+    let booted = OwnEnrolment::boot(
+        GrpcOwnEnroller::new(&url)?,
+        &own.dir,
+        SystemRandom::new(),
+        own.timing,
+    );
+    tokio::select! {
+        enrolled = booted => enrolled
+            .map(|enrolment| Booted::Held(Box::new(Held::Own(enrolment))))
+            .map_err(Error::Enrol),
+        () = shutdown => Ok(Booted::Stopped),
+    }
+}
+
 async fn enrol_at_boot(
     config: &Config,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
     checked: Result<(), Error>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<Booted, Error> {
     checked?;
+    if let Some(own) = &config.own_box {
+        return own_at_boot(own, env, shutdown).await;
+    }
     let Some(managed) = &config.managed else {
         tracing::info!("static box: using the configured box token, no enrolment");
         return Ok(Booted::Static);
@@ -666,7 +766,7 @@ async fn enrol_at_boot(
         Timing::default(),
     );
     tokio::select! {
-        enrolled = booted => enrolled.map(|enrolment| Booted::Managed(Box::new(enrolment))).map_err(Error::Enrol),
+        enrolled = booted => enrolled.map(|enrolment| Booted::Held(Box::new(Held::Managed(enrolment)))).map_err(Error::Enrol),
         () = shutdown => Ok(Booted::Stopped),
     }
 }
@@ -1401,7 +1501,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut config = test_config(&dir, 0)?;
         config.managed = None;
-        let booted = enrol_at_boot(&config, Ok(()), std::future::pending()).await?;
+        let booted = enrol_at_boot(&config, &|_| None, Ok(()), std::future::pending()).await?;
         assert!(matches!(booted, Booted::Static));
         let out = String::from_utf8(sink.0.lock().unwrap().clone())?;
         assert!(

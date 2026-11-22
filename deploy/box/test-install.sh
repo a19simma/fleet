@@ -76,7 +76,11 @@ cat >"$stubs/systemd-run" <<'SH'
 echo "systemd-run $*" >>"$CALLS"
 exit "${SANDBOX_EXIT:-0}"
 SH
-for tool in systemctl systemd-sysusers systemd-tmpfiles pkaction; do
+cat >"$stubs/systemctl" <<'SH'
+#!/bin/sh
+echo "systemctl $*" >>"$CALLS"
+SH
+for tool in systemd-sysusers systemd-tmpfiles pkaction; do
   printf '#!/bin/sh\nexit 0\n' >"$stubs/$tool"
 done
 chmod +x "$stubs"/*
@@ -393,6 +397,65 @@ if sh "$here/install.sh" --base-url https://forge.example --repo owner/repo --ta
 else
   echo "ok: relative --root rejected"
 fi
+
+own_args="--enrol abc_DEF-123 --server-url https://fleet.example"
+root="$scratch/own"
+calls="$scratch/own.calls"
+: >"$calls"
+mkdir -p "$root/etc/swarm"
+printf 'FLEETD_PORT=7071\nFLEETD_OWN_BOX=0\n' >"$root/etc/swarm/box.env"
+if run_install "$root" "$calls" $own_args && run_install "$root" "$calls" $own_args; then
+  code="$root/var/lib/fleetd/enrol-code"
+  mode=$(stat -c %a "$code" 2>/dev/null || stat -f %Lp "$code")
+  if [ "$(cat "$code")" = abc_DEF-123 ] && [ "$mode" = 600 ] \
+    && [ "$(grep -c '^FLEETD_OWN_BOX=1$' "$root/etc/swarm/box.env")" = 1 ] \
+    && [ "$(grep -c '^FLEETD_OWN_BOX=0$' "$root/etc/swarm/box.env")" = 0 ] \
+    && grep -qx 'FLEET_SERVER_URL=https://fleet.example' "$root/etc/swarm/box.env" \
+    && grep -qx 'FLEETD_LOGINS_DIR=/home/user/.claude-logins' "$root/etc/swarm/box.env" \
+    && grep -qx 'FLEETD_PORT=7071' "$root/etc/swarm/box.env" \
+    && grep -q '^u fleet-owner ' "$root/etc/sysusers.d/fleet-own.conf" \
+    && grep -q '^d /home/user/.claude-logins/main 2770 fleet-owner fleet-login' "$root/etc/tmpfiles.d/fleet-own.conf" \
+    && grep -qx 'systemctl restart fleetd.service' "$calls" \
+    && grep -q 'claude-real auth login' "$root.log" \
+    && grep -q 'fleet box logins' "$root.log"; then
+    echo "ok: --enrol writes the 0600 code, the own-box env once, the login user and starts fleetd"
+  else
+    echo "FAIL: own-box install outcome: $(cat "$root/etc/swarm/box.env" "$calls" "$root.log")" >&2
+    failures=$((failures + 1))
+  fi
+else
+  echo "FAIL: own-box install did not complete: $(cat "$root.log")" >&2
+  failures=$((failures + 1))
+fi
+
+expect_refused() {
+  label=$1
+  want=$2
+  shift 2
+  r="$scratch/refuse-$label"
+  mkdir -p "$r/etc/swarm"
+  if [ "$label" = with-token ]; then
+    echo FLEET_TOKEN=x >"$r/etc/swarm/secrets.env"
+  fi
+  if run_install "$r" "$scratch/refuse-$label.calls" "$@"; then
+    echo "FAIL: $label was accepted" >&2
+    failures=$((failures + 1))
+  elif grep -q -e "$want" "$r.log" && [ ! -e "$r/var/lib/fleetd/enrol-code" ]; then
+    echo "ok: own-box install refuses $label"
+  else
+    echo "FAIL: $label gave the wrong refusal: $(cat "$r.log")" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+: >"$scratch/refuse-bad-code.calls"
+: >"$scratch/refuse-bad-url.calls"
+: >"$scratch/refuse-no-url.calls"
+: >"$scratch/refuse-with-token.calls"
+expect_refused bad-code 'bad --enrol code' --enrol 'bad code;x' --server-url https://fleet.example
+expect_refused bad-url 'must be https' --enrol abc123 --server-url http://fleet.example
+expect_refused no-url usage --enrol abc123
+expect_refused with-token FLEET_TOKEN --enrol abc123 --server-url https://fleet.example
 
 deploy_dir=$(cd "$here/.." && pwd)
 shipped_line() {

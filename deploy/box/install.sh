@@ -3,6 +3,7 @@ set -eu
 
 usage() {
   echo "usage: install.sh --base-url <https://forge host> --repo <owner/repo> --tag <vX.Y.Z> --claude-version <X.Y.Z> [--update-host <name>] [--root <dir>]" >&2
+  echo "       add --enrol <code> --server-url <https://fleet host> to enrol an own box (ADR-0105)" >&2
   echo "       install.sh --claude-only --claude-version <X.Y.Z> [--update-host <name>] [--root <dir>]" >&2
   exit 2
 }
@@ -13,6 +14,8 @@ tag=""
 root=""
 claude_version=""
 claude_only=0
+enrol_code=""
+server_url=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base-url) [ "$#" -ge 2 ] || usage; base_url="$2"; shift 2 ;;
@@ -21,6 +24,8 @@ while [ "$#" -gt 0 ]; do
     --root) [ "$#" -ge 2 ] || usage; root="$2"; shift 2 ;;
     --claude-version) [ "$#" -ge 2 ] || usage; claude_version="$2"; shift 2 ;;
     --update-host) [ "$#" -ge 2 ] || usage; shift 2 ;;
+    --enrol) [ "$#" -ge 2 ] || usage; enrol_code="$2"; shift 2 ;;
+    --server-url) [ "$#" -ge 2 ] || usage; server_url="$2"; shift 2 ;;
     --claude-only) claude_only=1; shift ;;
     *) usage ;;
   esac
@@ -31,6 +36,16 @@ if [ "$claude_only" -eq 1 ]; then
   [ -z "$base_url" ] && [ -z "$repo" ] && [ -z "$tag" ] || usage
 else
   [ -n "$base_url" ] && [ -n "$repo" ] && [ -n "$tag" ] || usage
+fi
+
+own=0
+if [ -n "$enrol_code" ] || [ -n "$server_url" ]; then
+  [ -n "$enrol_code" ] && [ -n "$server_url" ] && [ "$claude_only" -eq 0 ] || usage
+  own=1
+  case "$enrol_code" in *[!A-Za-z0-9_-]*) echo "install: bad --enrol code" >&2; exit 2 ;; esac
+  [ "${#enrol_code}" -le 256 ] || { echo "install: bad --enrol code" >&2; exit 2; }
+  case "$server_url" in https://*) ;; *) echo "install: --server-url must be https://" >&2; exit 2 ;; esac
+  case "${server_url#https://}" in ""|*[!A-Za-z0-9.:_-]*) echo "install: bad --server-url" >&2; exit 2 ;; esac
 fi
 
 if [ "$claude_only" -eq 0 ]; then
@@ -45,6 +60,11 @@ case "$claude_version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "install: --claude-ve
 case "$claude_version" in *[!0-9.]*) echo "install: bad --claude-version" >&2; exit 2 ;; esac
 
 [ "$(id -u)" -eq 0 ] || { echo "install: run as root" >&2; exit 1; }
+
+if [ "$own" -eq 1 ] && [ -f "$root/etc/swarm/secrets.env" ] && grep -q '^FLEET_TOKEN=' "$root/etc/swarm/secrets.env"; then
+  echo "install: secrets.env sets FLEET_TOKEN; an own box enrols for its token, remove it first" >&2
+  exit 1
+fi
 
 case "$(uname -m)" in
   x86_64) target=x86_64-unknown-linux-musl; claude_arch=x64 ;;
@@ -110,6 +130,13 @@ install -m 0644 "$d/fleetd-systemd.service" "$root/etc/systemd/system/fleetd.ser
 install -d -m 0755 "$root/etc/claude-code"
 install -m 0644 -o root -g root "$d/managed-settings.json" "$root/etc/claude-code/managed-settings.json"
 
+if [ "$own" -eq 1 ]; then
+  printf 'u fleet-owner - "Fleet own box login" /var/lib/fleet-owner /usr/sbin/nologin\nm fleet-owner fleet-login\n' > "$work/fleet-own-sysusers.conf"
+  printf 'd /var/lib/fleet-owner 0700 fleet-owner fleet-owner -\nd /home/user/.claude-logins/main 2770 fleet-owner fleet-login -\n' > "$work/fleet-own-tmpfiles.conf"
+  install -m 0644 "$work/fleet-own-sysusers.conf" "$root/etc/sysusers.d/fleet-own.conf"
+  install -m 0644 "$work/fleet-own-tmpfiles.conf" "$root/etc/tmpfiles.d/fleet-own.conf"
+fi
+
 systemd-sysusers
 systemd-tmpfiles --create
 fi
@@ -158,6 +185,22 @@ fi
 echo 'DISABLE_UPDATES=1' >> "$work/box.env"
 install -m 0644 -o root -g root "$work/box.env" "$box_env"
 
+if [ "$own" -eq 1 ]; then
+  grep -v -e '^FLEET_SERVER_URL=' -e '^FLEETD_OWN_BOX=' -e '^FLEETD_LOGINS_DIR=' -e '^FLEETD_LOGIN_USER=' -e '^FLEETD_LOGIN_GROUP=' -e '^FLEETD_JOBS_DIR=' -e '^FLEET_BOX_NAME=' -e '^FLEETD_MANAGED=' -e '^FLEET_TOKEN=' -e '^FLEETD_ALLOW_PLAINTEXT_CREDENTIALS=' "$box_env" > "$work/box.env" || true
+  {
+    echo "FLEET_SERVER_URL=$server_url"
+    echo 'FLEETD_OWN_BOX=1'
+    echo 'FLEETD_LOGINS_DIR=/home/user/.claude-logins'
+    echo 'FLEETD_LOGIN_USER=fleet-owner'
+    echo 'FLEETD_LOGIN_GROUP=fleet-login'
+    echo 'FLEETD_JOBS_DIR=/var/lib/fleet/jobs'
+  } >> "$work/box.env"
+  install -m 0644 -o root -g root "$work/box.env" "$box_env"
+  install -d -m 0700 -o fleetd -g fleetd "$root/var/lib/fleetd"
+  printf '%s\n' "$enrol_code" > "$work/enrol-code"
+  install -m 0600 -o fleetd -g fleetd "$work/enrol-code" "$root/var/lib/fleetd/enrol-code"
+fi
+
 if [ "$claude_only" -eq 0 ]; then
   systemctl daemon-reload
   systemctl enable fleetd.service >/dev/null
@@ -176,6 +219,14 @@ fi
 
 if [ "$claude_only" -eq 1 ]; then
   echo "installed claude $claude_version ($claude_platform)"
+  exit 0
+fi
+if [ "$own" -eq 1 ]; then
+  systemctl restart fleetd.service
+  echo "installed fleetd $tag ($target) and claude $claude_version ($claude_platform) as an own box; fleetd started and exchanges the one-time code at first start"
+  echo "next: sign in to Claude on this machine. The login stays here: fleet stores no Claude token and never uploads .credentials.json."
+  echo "  sudo -u fleet-owner env CLAUDE_CONFIG_DIR=/home/user/.claude-logins/main /usr/local/bin/claude-real auth login"
+  echo "then check it: fleet box logins"
   exit 0
 fi
 echo "installed fleetd $tag ($target) and claude $claude_version ($claude_platform); not started: enroll the box to write its token and start it"

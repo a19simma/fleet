@@ -5,7 +5,7 @@ use fleet_core::model_allowlist::ModelAllowlist;
 use serde::Deserialize;
 
 use crate::Error;
-use crate::enrol_config::{ManagedConfig, resolve_managed};
+use crate::enrol_config::{ManagedConfig, OwnBoxConfig, resolve_managed, resolve_own};
 use crate::fetch_policy::{FetchCaps, FetchPolicy, HostPattern};
 use crate::jobenv::TelemetryRefused;
 use crate::runner::{
@@ -121,6 +121,7 @@ struct FileConfig {
     managed: Option<bool>,
     enrol_url: Option<String>,
     enrol_token_file: Option<PathBuf>,
+    own_box: Option<bool>,
     ask_enabled: Option<bool>,
 }
 
@@ -301,6 +302,10 @@ pub struct Config {
     /// name then comes from `EnrolBox` and a configured `box_name` is refused. See
     /// [`ManagedConfig`] for the URL and the projected token file.
     pub managed: Option<ManagedConfig>,
+    /// Own-box enrolment (ADR-0105), `None` unless `own_box = true` or `FLEETD_OWN_BOX=1`. The
+    /// box name then comes from the one-time code exchange and a configured `box_name` is
+    /// refused. See [`OwnBoxConfig`].
+    pub own_box: Option<OwnBoxConfig>,
     /// Whether this box serves the `ask` Job socket service (ADR-0102), `false` by default,
     /// config file only. A Job also opts in on submit. Nothing reads it until the asks lane
     /// lands.
@@ -443,6 +448,7 @@ impl Config {
             (file.managed, file.enrol_url, file.enrol_token_file),
             box_name.as_deref(),
         )?;
+        let own_box = resolve_own(&env, file.own_box, box_name.as_deref(), managed.is_some())?;
         Ok(Self {
             http_port,
             socket_path,
@@ -495,6 +501,7 @@ impl Config {
             warnings,
             mise: file.mise,
             managed,
+            own_box,
             ask_enabled: file.ask_enabled.unwrap_or(false),
         })
     }

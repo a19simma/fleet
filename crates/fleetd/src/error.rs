@@ -38,6 +38,8 @@ pub enum Error {
     Enrol(crate::enrol::EnrolFailure),
     /// Managed mode cannot start. The text is fixed and holds no operator value.
     Managed(&'static str),
+    /// Own-box mode cannot start. The text is fixed and holds no operator value.
+    OwnBox(&'static str),
     /// The server acknowledged no event that was sent, so the queue cannot advance.
     AckIgnored {
         /// The `acked_through_seq` the server returned.
@@ -50,9 +52,8 @@ impl Error {
     /// help, 1 otherwise.
     pub fn exit_status(&self) -> u8 {
         match self {
-            Self::Enrol(
-                crate::enrol::EnrolFailure::TokenExpired | crate::enrol::EnrolFailure::Refused(_),
-            ) => crate::enrol::TERMINAL_EXIT_STATUS,
+            Self::Enrol(failure) if failure.is_terminal() => crate::enrol::TERMINAL_EXIT_STATUS,
+            Self::OwnBox(_) => crate::enrol::TERMINAL_EXIT_STATUS,
             _ => 1,
         }
     }
@@ -72,6 +73,7 @@ impl fmt::Display for Error {
             Self::Rpc(status) => write!(f, "server call failed with code {:?}", status.code()),
             Self::Enrol(failure) => write!(f, "managed box could not enrol: {failure}"),
             Self::Managed(reason) => write!(f, "managed mode: {reason}"),
+            Self::OwnBox(reason) => write!(f, "own box mode: {reason}"),
             Self::AckIgnored { acked_through } => {
                 write!(
                     f,
@@ -94,6 +96,7 @@ impl std::error::Error for Error {
             | Self::ReadOnly
             | Self::Rpc(_)
             | Self::Managed(_)
+            | Self::OwnBox(_)
             | Self::Enrol(_)
             | Self::AckIgnored { .. } => None,
         }

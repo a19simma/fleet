@@ -1,6 +1,6 @@
 # Own Boxes
 
-Status: Proposed 2026-11-22, server side and `fleet box own` built and wired (migration 0069, store, RPCs, claim filter, login pin); the fleetd own-box client and the install command are not built. Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
+Status: Proposed 2026-11-22, built and wired end to end. Server side and `fleet box own` (migration 0069, store, RPCs, claim filter, login pin), and the fleetd half (`FLEETD_OWN_BOX`, the exchange and renewal client, the `deploy/box/install.sh --enrol` installer and the login wiring). Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
 
 ## Context
 

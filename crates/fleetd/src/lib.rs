@@ -51,6 +51,7 @@ pub mod managed_settings;
 pub mod netguard;
 pub mod otel;
 pub mod otel_parse;
+pub mod own_enrol;
 pub mod phase;
 pub mod poller;
 mod proc;
@@ -80,7 +81,7 @@ pub use config::{
     LoginConfig, SecretsFile,
 };
 pub use dump::dump;
-pub use enrol_config::ManagedConfig;
+pub use enrol_config::{ManagedConfig, OwnBoxConfig};
 pub use error::Error;
 pub use events::{Enqueued, Limits, OVERFLOW_KIND, QueuedEvent};
 pub use hook::{forward_hook, run_hook};

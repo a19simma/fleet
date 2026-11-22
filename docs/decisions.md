@@ -541,3 +541,42 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** the fleetd own-box client does not exist, so no command is defined.
 **Answer:** a placeholder `sudo fleetd enrol-own --server <url> --code <code>`. The fleetd lane replaces it.
 **By:** agent. **Record:** ADR-0105.
+**Question:** which platforms does the own-box installer support?
+**Why now:** the handoff limits alpha.
+**Answer:** Linux with systemd only, no Docker image, no macOS.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** does an own box get the box shell?
+**Why now:** the egress floor cannot be enforced on user hardware.
+**Answer:** off; the shell service starts only for a managed box.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** which user owns the login directory on an own box?
+**Why now:** the default login user `user` may be someone's real account.
+**Answer:** the installer creates a `fleet-owner` login user in `fleet-login` and a default login at `/home/user/.claude-logins/main`.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** where do the one-time code and the box token live?
+**Why now:** fleetd must delete the code and rewrite the token, and `/etc/fleetd` is root-owned.
+**Answer:** the fleetd state directory (`/var/lib/fleetd`, 0700): `enrol-code` and `own-box` (0600). The state file holds the box name because the renew reply has none.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** when does an own box renew, and is there a cap?
+**Why now:** ADR-0106 sets a 7 day token and half-life renewal.
+**Answer:** renew at half of the remaining life, clamped to the managed-box bounds, at most 0.9 of the life, capped at 7 days.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** how does fleetd learn it is an own box, and which URL does it exchange against?
+**Why now:** a second URL variable adds a config path to validate.
+**Answer:** `FLEETD_OWN_BOX=1` (file key `own_box`); the exchange reuses `FLEET_SERVER_URL`.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** may an own box use the plaintext credentials opt-in?
+**Why now:** pre-alpha tolerates a weaker boundary but the box holds a bearer token on user hardware.
+**Answer:** no; `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` is refused in own mode.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** what happens when saving the renewed token fails?
+**Why now:** the old token is already revoked server-side, so retrying the renew would revoke the box.
+**Answer:** fleetd logs a warning and keeps the new token in memory. A restart then loads the old, revoked token, and the owner removes the box and enrols a new one.
+**By:** agent. **Record:** ADR-0106.
