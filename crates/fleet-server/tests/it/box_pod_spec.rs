@@ -221,7 +221,7 @@ fn settings_flow_into_the_pod_and_the_pvc() {
     settings.token_path = "/run/enrol/jwt".into();
     settings.home_mount_path = "/home/user".into();
     settings.home_size = "3Gi".into();
-    settings.scratch_size = "9Gi".into();
+    settings.scratch_size = "7Gi".into();
     settings.home_storage_class = "home-class".into();
     settings.scratch_storage_class = "scratch-class".into();
     settings.image_pull_secret = "pull".into();
@@ -236,7 +236,7 @@ fn settings_flow_into_the_pod_and_the_pvc() {
         "\"path\":\"jwt\"",
         "\"mountPath\":\"/run/enrol\"",
         "\"mountPath\":\"/home/user\"",
-        "\"storage\":\"9Gi\"",
+        "\"storage\":\"7Gi\"",
         "\"storageClassName\":\"scratch-class\"",
         "\"imagePullSecrets\":[{\"name\":\"pull\"}]",
         "\"terminationGracePeriodSeconds\":90",
