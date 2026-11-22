@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use fleet_cli::profile_store::{
-    RefEntry, RefName, Refs, Store, StoreError, StoreRoot, resolve_store_root,
+    AddRef, RefEntry, RefName, Refs, Store, StoreError, StoreRoot, resolve_store_root,
 };
 use fleet_core::{Profile, ProfileHash};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
@@ -486,4 +486,55 @@ fn error_messages_never_carry_paths() {
     for e in all {
         assert!(!e.to_string().contains('/'));
     }
+}
+
+fn local_entry(p: &Profile) -> RefEntry {
+    RefEntry {
+        hash: p.hash(),
+        origin: "local".to_owned(),
+        provenance: "capture".to_owned(),
+    }
+}
+
+#[test]
+fn add_ref_reports_new_same_and_name_taken_and_writes_only_for_new() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let lock = store.lock()?;
+    let one = profile("one\n");
+    let two = profile("two\n");
+    let name = RefName::new("a")?;
+    assert_eq!(
+        store.add_ref(&lock, name.clone(), &one, local_entry(&one))?,
+        AddRef::New
+    );
+    assert_eq!(store.read_refs()?.get(&name), Some(&local_entry(&one)));
+    assert_eq!(store.get(&one.hash())?, one);
+    let before = store.read_refs()?;
+    assert_eq!(
+        store.add_ref(&lock, name.clone(), &one, local_entry(&one))?,
+        AddRef::Same
+    );
+    assert_eq!(store.read_refs()?, before);
+    assert_eq!(
+        store.add_ref(&lock, name, &two, local_entry(&two))?,
+        AddRef::NameTaken
+    );
+    assert_eq!(store.read_refs()?, before);
+    assert_eq!(store.objects()?, vec![one.hash()]);
+    Ok(())
+}
+
+#[test]
+fn add_ref_refuses_an_entry_hash_that_is_not_the_profiles_and_writes_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = open(dir.path())?;
+    let lock = store.lock()?;
+    let p = profile("one\n");
+    let other = profile("other\n");
+    let result = store.add_ref(&lock, RefName::new("a")?, &p, local_entry(&other));
+    assert_eq!(result, Err(StoreError::Tampered));
+    assert!(store.read_refs()?.iter().next().is_none());
+    assert_eq!(store.objects()?, Vec::new());
+    Ok(())
 }

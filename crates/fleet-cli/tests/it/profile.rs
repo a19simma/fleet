@@ -1674,6 +1674,51 @@ mod local_verbs {
         assert!(out.ends_with("drift: none\n"), "{out}");
     }
 
+    #[tokio::test]
+    async fn capture_drift_refuses_a_secret_in_the_live_state_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = applied_one(home.path()).await;
+        put(
+            &dir,
+            "CLAUDE.md",
+            format!("token fbx_{}\n", "0".repeat(64)).as_bytes(),
+        );
+        let before = snap(home.path());
+        let (result, out) = fleet(
+            home.path(),
+            &[
+                "profile",
+                "use",
+                "two",
+                "--capture-drift",
+                "kept",
+                "--target",
+                arg(&dir),
+            ],
+        )
+        .await;
+        assert_refused(result, 5, SECRET);
+        assert_eq!(out, "");
+        assert_eq!(snap(home.path()), before);
+    }
+
+    #[tokio::test]
+    async fn an_identical_earlier_baseline_lets_the_first_switch_proceed_without_a_new_ref() {
+        let home = tempfile::tempdir().unwrap();
+        source(home.path(), "one", "one\n").await;
+        let dir = live(home.path());
+        put(&dir, "skills/alpha/SKILL.md", b"mine\n");
+        use_ok(home.path(), &dir, &["one"]).await;
+        let refs = store(home.path()).read_refs().unwrap();
+        std::fs::remove_dir_all(store(home.path()).root().join("targets")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        put(&dir, "skills/alpha/SKILL.md", b"mine\n");
+        let out = use_ok(home.path(), &dir, &["one"]).await;
+        assert!(out.starts_with("using one "), "{out}");
+        assert_eq!(store(home.path()).read_refs().unwrap(), refs);
+        assert_eq!(read(&dir, "skills/alpha/SKILL.md"), "alpha skill\n");
+    }
+
     #[test]
     fn both_drift_flags_are_refused_by_the_parser() {
         let err = Cli::try_parse_from([

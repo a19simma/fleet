@@ -1892,16 +1892,6 @@ mod tests {
     }
 
     #[test]
-    fn detail_fields_are_scrubbed_of_the_token() {
-        let text = detail_text(|r| {
-            r.owner = laden();
-            r.authored_prompt = laden();
-        });
-        assert!(!text.contains(TOKEN), "{text}");
-        assert_eq!(text.matches("v-[REDACTED]").count(), 2, "{text}");
-    }
-
-    #[test]
     fn visibility_labels() {
         assert_eq!(
             visibility_label(ProfileVisibility::Private as i32),
@@ -1910,77 +1900,5 @@ mod tests {
         assert_eq!(visibility_label(ProfileVisibility::Shared as i32), "shared");
         assert_eq!(visibility_label(0), "unknown");
         assert_eq!(visibility_label(99), "unknown");
-    }
-
-    fn laden() -> String {
-        format!("v-{TOKEN}")
-    }
-
-    fn version_text(set: impl FnOnce(&mut ProfileVersion)) -> String {
-        let mut reply = ProfileVersion {
-            name: "n".into(),
-            hash: "h".into(),
-            ..ProfileVersion::default()
-        };
-        set(&mut reply);
-        let mut out = Vec::new();
-        write_version(&mut out, &Scrub::new(Some(TOKEN)), &reply).expect("write to a Vec");
-        String::from_utf8(out).expect("utf8")
-    }
-
-    #[test]
-    fn profile_version_name_is_scrubbed_of_the_token() {
-        let text = version_text(|r| r.name = laden());
-        assert!(text.contains("name: v-[REDACTED]\n"), "{text}");
-    }
-
-    #[test]
-    fn profile_version_hash_is_scrubbed_of_the_token() {
-        let text = version_text(|r| r.hash = laden());
-        assert!(text.contains("hash: v-[REDACTED]\n"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn profile_list_name_hash_and_owner_are_scrubbed_of_the_token() {
-        let mut done = false;
-        let mut out = Vec::new();
-        list_pages(
-            |_| {
-                let page = if done {
-                    vec![]
-                } else {
-                    vec![ProfileSummary {
-                        name: laden(),
-                        latest_version: 1,
-                        hash: laden(),
-                        owner: laden(),
-                        ..ProfileSummary::default()
-                    }]
-                };
-                done = true;
-                std::future::ready(Ok(page))
-            },
-            &Scrub::new(Some(TOKEN)),
-            &mut out,
-        )
-        .await
-        .expect("list");
-        let text = String::from_utf8(out).expect("utf8");
-        assert_eq!(
-            text,
-            "v-[REDACTED]\t1\tv-[REDACTED]\tv-[REDACTED]\tunknown\n"
-        );
-    }
-
-    #[test]
-    fn profile_show_content_is_scrubbed_of_the_token() {
-        let reply = ProfileVersion {
-            content_json: format!("{{\"k\":\"{TOKEN}\"}}"),
-            ..ProfileVersion::default()
-        };
-        let mut out = Vec::new();
-        write_content(&mut out, &Scrub::new(Some(TOKEN)), &reply).expect("write to a Vec");
-        let text = String::from_utf8(out).expect("utf8");
-        assert_eq!(text, "content: {\"k\":\"[REDACTED]\"}\n");
     }
 }

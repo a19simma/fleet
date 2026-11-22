@@ -302,6 +302,27 @@ async fn watch_prints_each_change_once_and_exits_ok_on_success() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watch_cuts_a_long_progress_with_an_ellipsis_and_strips_hostile_characters() -> TestResult {
+    let long = format!("{}\u{202E}", "x".repeat(300));
+    let url = serve(scripted(vec![job(
+        "j1",
+        JobState::Succeeded,
+        "done",
+        &long,
+    )]))
+    .await?;
+    let (res, out) = cli(&url, &["watch", "j1"]).await;
+    res?;
+    let first = out.lines().next().ok_or("no output")?;
+    assert_eq!(
+        first,
+        format!("SUCCEEDED\tdone\t{}\u{2026}", "x".repeat(200))
+    );
+    assert!(!out.contains('\u{202E}'), "{out:?}");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_exits_one_for_every_non_success_end() -> TestResult {
     for state in [JobState::Failed, JobState::Cancelled, JobState::Lost] {
         let url = serve(scripted(vec![

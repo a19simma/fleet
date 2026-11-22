@@ -2328,16 +2328,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_split_usage_from_runtime() {
-        assert_eq!(CliError::Usage("x".into()).exit_code(), 2);
-        assert_eq!(CliError::Config(ConfigError::InsecureHttp).exit_code(), 2);
-        assert_eq!(CliError::Connect("x".into()).exit_code(), 1);
-        assert_eq!(CliError::Rpc(Status::internal("x")).exit_code(), 1);
-        assert_eq!(CliError::Io(std::io::Error::other("x")).exit_code(), 1);
-        assert_eq!(CliError::NoTimingReport.exit_code(), 3);
-    }
-
-    #[test]
     fn parse_state_maps_every_named_state_and_rejects_the_rest() {
         for (name, state) in [
             ("queued", JobState::Queued),

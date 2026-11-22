@@ -377,3 +377,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) delete and convert every row; (B) delete a unit only when a mutation of the production check failed it and also failed a covering feature test, keep the rest.
 **Answer:** B. 43 profile_apply units (mapping and refusal rows, golden output rows), 3 update version-gate units and 13 runner::token units were deleted after 107 scripted mutations. Validator tables, boundary caps, floor-merge and prompt rows stay as table KEEP rows. The jobs wiring rows, jobsock listener, forge::http, hook peer-uid, limit, workspace and runtime rows stay: no mutation of their checks failed a feature test and a conversion needs a real second uid, private Stream internals or a credential-bound runner.
 **By:** agent.
+
+**Question:** which fleet-cli unit rows are deleted or converted, and which stay units?
+**Why it arose:** the table marked about 27 token-scrub rows as lacking integration cover and several others as covered by feature tests.
+**Options:** (A) delete and convert every row; (B) convert the scrub rows into table-driven feature tests, delete a unit only when a hand mutation of its check failed a feature test, keep the rest.
+**Answer:** B. The scrub units in batch, list, stats, telemetry and profile moved into one table per command in `tests/it/scrub.rs`, each red-proved by replacing the scrub calls in its output file. The `add_ref` outcome units, the refuse-mode and secret-in-live-state apply units and the exit-code unit were deleted after a mutation failed an integration test. The readback-tamper unit stays because it uses the private `add_ref_with` seam. Mutating the config missing-token check, the request timeout, the drift model, attribution, allow and deny checks, the apply name-taken and clean-capture checks, the baseline secret, same and name-taken checks, and the sync profile caps failed no integration test, so those rows stay units.
+**By:** agent.

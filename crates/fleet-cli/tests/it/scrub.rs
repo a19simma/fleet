@@ -5,14 +5,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clap::Parser;
 use fleet_cli::{Cli, CliError, run_with};
+use fleet_proto::v1::fleet_batches_server::{FleetBatches, FleetBatchesServer};
 use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
+use fleet_proto::v1::fleet_profiles_server::{FleetProfiles, FleetProfilesServer};
+use fleet_proto::v1::fleet_query_server::{FleetQuery, FleetQueryServer};
 use fleet_proto::v1::{
-    CancelJobRequest, GetJobRequest, Job, JobState, JobSummary, ListJobsReply, ListJobsRequest,
-    SubmitJobRequest,
+    BoxView, CancelJobRequest, CreateProfileRequest, GetBatchReply, GetBatchRequest, GetJobRequest,
+    GetProfileRequest, GetStatsReply, GetStatsRequest, Job, JobEvent, JobEventKind, JobState,
+    JobSummary, ListFleetReply, ListFleetRequest, ListInlineContentReply, ListInlineContentRequest,
+    ListJobsReply, ListJobsRequest, ListProfilesReply, ListProfilesRequest, Profile, ProfileRef,
+    ProfileSummary, ProfileVersion, ReadJobEventsReply, ReadJobEventsRequest, ShareProfileRequest,
+    StatsGroup, StuckOutcomes, StuckRuleStats, SubmitBatchReply, SubmitBatchRequest,
+    SubmitJobRequest, UnshareProfileRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
+
+const ELLIPSIS: char = '\u{2026}';
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -78,16 +88,40 @@ impl FleetJobs for Stub {
 
     async fn get_stats(
         &self,
-        _: Request<fleet_proto::v1::GetStatsRequest>,
-    ) -> Result<Response<fleet_proto::v1::GetStatsReply>, Status> {
-        unused()
+        _: Request<GetStatsRequest>,
+    ) -> Result<Response<GetStatsReply>, Status> {
+        Ok(Response::new(GetStatsReply {
+            groups: vec![
+                StatsGroup {
+                    key: laden("key"),
+                    ..StatsGroup::default()
+                },
+                StatsGroup {
+                    key: "g".into(),
+                    stuck_rules: vec![StuckRuleStats {
+                        rule: laden("rule"),
+                        outcomes: Some(StuckOutcomes::default()),
+                    }],
+                    ..StatsGroup::default()
+                },
+            ],
+            ..GetStatsReply::default()
+        }))
     }
 
     async fn read_job_events(
         &self,
-        _: Request<fleet_proto::v1::ReadJobEventsRequest>,
-    ) -> Result<Response<fleet_proto::v1::ReadJobEventsReply>, Status> {
-        unused()
+        request: Request<ReadJobEventsRequest>,
+    ) -> Result<Response<ReadJobEventsReply>, Status> {
+        let after = request.into_inner().after_seq;
+        let events: Vec<JobEvent> = hostile_events()
+            .into_iter()
+            .filter(|event| after.is_none_or(|seq| event.seq > seq))
+            .collect();
+        Ok(Response::new(ReadJobEventsReply {
+            next_seq: events.last().map_or(0, |event| event.seq),
+            events,
+        }))
     }
 
     async fn read_transcript(
@@ -128,12 +162,176 @@ impl FleetJobs for Stub {
     }
 }
 
+fn tool_event(seq: u32, kind: JobEventKind, tool: &str, cmd: String) -> JobEvent {
+    JobEvent {
+        seq,
+        kind: kind as i32,
+        tool: Some(tool.into()),
+        cmd: Some(cmd),
+        ..JobEvent::default()
+    }
+}
+
+fn hostile_events() -> Vec<JobEvent> {
+    vec![
+        tool_event(1, JobEventKind::Tool, "Bash", format!("curl {TOKEN}")),
+        tool_event(2, JobEventKind::Tool, &laden("tool"), "ls".into()),
+        tool_event(
+            3,
+            JobEventKind::Fetch,
+            "WebFetch",
+            format!("https://{TOKEN}.example.com/x"),
+        ),
+        tool_event(
+            4,
+            JobEventKind::Tool,
+            "Bash",
+            format!("{}{TOKEN}", "x".repeat(55)),
+        ),
+        tool_event(
+            5,
+            JobEventKind::Fetch,
+            "WebFetch",
+            format!("https://{}{TOKEN}.example.com/x", "x".repeat(55)),
+        ),
+    ]
+}
+
+fn batch_jobs() -> Vec<Job> {
+    let mut first = hostile_job();
+    first.profile = Some(ProfileRef {
+        name: laden("profile"),
+        version: 1,
+        hash: laden("hash"),
+    });
+    let second = Job {
+        job_id: "job-2".into(),
+        state: JobState::Failed as i32,
+        summary: Some(JobSummary {
+            bundle_sha: Some(format!("{}{TOKEN}", "x".repeat(197))),
+            ..JobSummary::default()
+        }),
+        ..Job::default()
+    };
+    vec![first, second]
+}
+
+#[tonic::async_trait]
+impl FleetQuery for Stub {
+    async fn list_fleet(
+        &self,
+        _: Request<ListFleetRequest>,
+    ) -> Result<Response<ListFleetReply>, Status> {
+        Ok(Response::new(ListFleetReply {
+            as_of_ms: 0,
+            boxes: vec![BoxView {
+                r#box: laden("box"),
+                ..BoxView::default()
+            }],
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl FleetBatches for Stub {
+    async fn submit_batch(
+        &self,
+        _: Request<SubmitBatchRequest>,
+    ) -> Result<Response<SubmitBatchReply>, Status> {
+        unused()
+    }
+
+    async fn get_batch(
+        &self,
+        _: Request<GetBatchRequest>,
+    ) -> Result<Response<GetBatchReply>, Status> {
+        Ok(Response::new(GetBatchReply {
+            batch_id: laden("batch"),
+            repo: laden("repo"),
+            base_sha: laden("base"),
+            jobs: batch_jobs(),
+            ..GetBatchReply::default()
+        }))
+    }
+}
+
+fn hostile_version() -> ProfileVersion {
+    ProfileVersion {
+        name: laden("name"),
+        version: 1,
+        hash: laden("hash"),
+        content_json: format!("{{\"k\":\"{TOKEN}\"}}"),
+        owner: laden("owner"),
+        authored_prompt: laden("prompt"),
+        ..ProfileVersion::default()
+    }
+}
+
+#[tonic::async_trait]
+impl FleetProfiles for Stub {
+    async fn create_profile(
+        &self,
+        _: Request<CreateProfileRequest>,
+    ) -> Result<Response<ProfileVersion>, Status> {
+        unused()
+    }
+
+    async fn get_profile(
+        &self,
+        _: Request<GetProfileRequest>,
+    ) -> Result<Response<ProfileVersion>, Status> {
+        Ok(Response::new(hostile_version()))
+    }
+
+    async fn list_profiles(
+        &self,
+        request: Request<ListProfilesRequest>,
+    ) -> Result<Response<ListProfilesReply>, Status> {
+        let profiles = if request.into_inner().after_name.is_some() {
+            Vec::new()
+        } else {
+            vec![ProfileSummary {
+                name: laden("name"),
+                latest_version: 1,
+                hash: laden("hash"),
+                owner: laden("owner"),
+                ..ProfileSummary::default()
+            }]
+        };
+        Ok(Response::new(ListProfilesReply { profiles }))
+    }
+
+    async fn share_profile(
+        &self,
+        _: Request<ShareProfileRequest>,
+    ) -> Result<Response<Profile>, Status> {
+        unused()
+    }
+
+    async fn unshare_profile(
+        &self,
+        _: Request<UnshareProfileRequest>,
+    ) -> Result<Response<Profile>, Status> {
+        unused()
+    }
+
+    async fn list_inline_content(
+        &self,
+        _: Request<ListInlineContentRequest>,
+    ) -> Result<Response<ListInlineContentReply>, Status> {
+        unused()
+    }
+}
+
 async fn serve() -> Result<String, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(FleetJobsServer::new(Stub))
+            .add_service(FleetQueryServer::new(Stub))
+            .add_service(FleetBatchesServer::new(Stub))
+            .add_service(FleetProfilesServer::new(Stub))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     Ok(url)
@@ -164,25 +362,148 @@ fn assert_redacted(text: &str, row: &str, expected: &str) {
     );
 }
 
+fn assert_rows(text: &str, rows: &[(&str, String)]) {
+    let failed: Vec<&str> = rows
+        .iter()
+        .filter(|(field, expected)| {
+            !text.contains(expected.as_str()) || text.contains(&laden(field))
+        })
+        .map(|(field, _)| *field)
+        .collect();
+    assert_eq!(failed.len(), 0, "rows not redacted: {failed:?} in {text:?}");
+    assert!(!text.contains("client-token"), "{text:?}");
+}
+
+fn rows(table: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    table
+        .iter()
+        .map(|(field, expected)| (*field, (*expected).to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn list_redacts_the_box_name() -> TestResult {
+    let (result, text) = fleet(&["list"], lookup).await?;
+    result?;
+    assert_rows(&text, &rows(&[("box", "\nbox-[REDACTED]\t")]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_show_redacts_every_server_field() -> TestResult {
+    let (result, text) = fleet(&["batch", "show", "b"], lookup).await?;
+    result?;
+    let cut = format!("{}[RED{ELLIPSIS}", "x".repeat(55));
+    let mut table = rows(&[
+        ("batch", "batch: batch-[REDACTED]\n"),
+        ("base", "base_sha: base-[REDACTED]\n"),
+        ("profile", "profile\tprofile-[REDACTED]@1\t-\n"),
+        ("hash", "profile_hash\thash-[REDACTED]\t-\n"),
+        ("bundle", "\nbundle_sha\tbundle-[REDACTED]\t"),
+        ("model", "\nmodel\tmodel-[REDACTED]\t"),
+        ("version", "\nclaude_version\tversion-[REDACTED]\t"),
+        ("rule", "\nstuck_rule\trule-[REDACTED]\t"),
+        ("missing", "\nmissing\tmissing-[REDACTED]\t"),
+        ("repo", "repo: repo-[REDACTED]\n"),
+    ]);
+    table.push(("command", "\tcurl [REDACTED]\n".to_owned()));
+    table.push(("command-cut", format!("\t{cut}\n")));
+    table.push(("stamp-cut", format!("\t{}[RE{ELLIPSIS}\n", "x".repeat(197))));
+    assert_rows(&text, &table);
+    assert!(!text.contains("xcli"), "{text:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stats_redacts_the_group_key_and_the_stuck_rule() -> TestResult {
+    let (result, text) = fleet(&["stats"], lookup).await?;
+    result?;
+    assert_rows(
+        &text,
+        &rows(&[
+            ("key", "\nkey-[REDACTED]\t"),
+            ("rule", "\ng\trule-[REDACTED]\t"),
+        ]),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_tools_redacts_the_tool_name_command_and_fetch_host() -> TestResult {
+    let (result, text) = fleet(&["status", "j", "--tools"], lookup).await?;
+    result?;
+    let cut = format!("{}[RED{ELLIPSIS}\n", "x".repeat(55));
+    assert_rows(
+        &text,
+        &rows(&[
+            ("tool", "\ttool-[REDACTED]\t"),
+            ("cmd", "\tcurl [REDACTED]\n"),
+            ("host", "\t[REDACTED].example.com\n"),
+        ]),
+    );
+    assert!(
+        text.contains(&format!("\tBash\t-\t-\t-\t{cut}")),
+        "{text:?}"
+    );
+    assert!(
+        text.contains(&format!("\tfetch\t-\t-\t-\t{cut}")),
+        "{text:?}"
+    );
+    assert!(!text.contains("xcli"), "{text:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_list_redacts_name_hash_and_owner() -> TestResult {
+    let (result, text) = fleet(&["profile", "list"], lookup).await?;
+    result?;
+    assert_eq!(
+        text,
+        "name-[REDACTED]\t1\thash-[REDACTED]\towner-[REDACTED]\tunknown\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_show_redacts_every_server_field() -> TestResult {
+    let (result, text) = fleet(&["profile", "show", "p"], lookup).await?;
+    result?;
+    assert_rows(
+        &text,
+        &rows(&[
+            ("name", "name: name-[REDACTED]\n"),
+            ("hash", "hash: hash-[REDACTED]\n"),
+            ("owner", "owner: owner-[REDACTED]\n"),
+            ("prompt", "prompt: prompt-[REDACTED]\n"),
+        ]),
+    );
+    assert!(
+        text.contains("content: {\"k\":\"[REDACTED]\"}\n"),
+        "{text:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn status_redacts_every_server_field() -> TestResult {
     let (result, text) = fleet(&["status", "j"], lookup).await?;
     result?;
-    for (row, expected) in [
-        ("job_id", "id: id-[REDACTED]\n"),
-        ("phase", "phase: phase-[REDACTED]\n"),
-        ("branch", "branch: branch-[REDACTED]\n"),
-        ("pr_url", "pr_url: https://[REDACTED]@host.example/pr/1\n"),
-        ("error", "error: error-[REDACTED]\n"),
-        ("stop_reason", "stop_reason: stop-[REDACTED]\n"),
-        ("stuck_rule", "stuck (shadow): rule-[REDACTED] at event -\n"),
-        ("bundle_sha", "bundle_sha: bundle-[REDACTED]\n"),
-        ("claude_version", "claude_version: version-[REDACTED]\n"),
-        ("model", "model: model-[REDACTED]\n"),
-        ("missing", "INCOMPLETE (missing: missing-[REDACTED])\n"),
-    ] {
-        assert_redacted(&text, row, expected);
-    }
+    assert_rows(
+        &text,
+        &rows(&[
+            ("id", "id: id-[REDACTED]\n"),
+            ("phase", "phase: phase-[REDACTED]\n"),
+            ("branch", "branch: branch-[REDACTED]\n"),
+            ("pr_url", "pr_url: https://[REDACTED]@host.example/pr/1\n"),
+            ("error", "error: error-[REDACTED]\n"),
+            ("stop", "stop_reason: stop-[REDACTED]\n"),
+            ("rule", "stuck (shadow): rule-[REDACTED] at event -\n"),
+            ("bundle", "bundle_sha: bundle-[REDACTED]\n"),
+            ("version", "claude_version: version-[REDACTED]\n"),
+            ("model", "model: model-[REDACTED]\n"),
+            ("missing", "INCOMPLETE (missing: missing-[REDACTED])\n"),
+        ]),
+    );
     Ok(())
 }
 
@@ -190,13 +511,14 @@ async fn status_redacts_every_server_field() -> TestResult {
 async fn jobs_redacts_every_server_field() -> TestResult {
     let (result, text) = fleet(&["jobs"], lookup).await?;
     result?;
-    for (row, expected) in [
-        ("job_id", "id-[REDACTED]\tFAILED"),
-        ("repo", "\trepo-[REDACTED]\t"),
-        ("phase", "\tphase-[REDACTED]\n"),
-    ] {
-        assert_redacted(&text, row, expected);
-    }
+    assert_rows(
+        &text,
+        &rows(&[
+            ("id", "id-[REDACTED]\tFAILED"),
+            ("repo", "\trepo-[REDACTED]\t"),
+            ("phase", "\tphase-[REDACTED]\n"),
+        ]),
+    );
     Ok(())
 }
 
@@ -224,13 +546,15 @@ async fn submit_redacts_the_job_id() -> TestResult {
 async fn watch_redacts_every_server_field() -> TestResult {
     let (result, text) = fleet(&["watch", "j"], lookup).await?;
     assert!(result.is_err());
-    for (row, expected) in [
-        ("phase", "FAILED\tphase-[REDACTED]\tprogress-[REDACTED]\n"),
-        ("pr_url", "pr_url: https://[REDACTED]@host.example/pr/1\n"),
-        ("error", "error: error-[REDACTED]\n"),
-    ] {
-        assert_redacted(&text, row, expected);
-    }
+    assert_rows(
+        &text,
+        &rows(&[
+            ("phase", "FAILED\tphase-[REDACTED]\t"),
+            ("progress", "\tprogress-[REDACTED]\n"),
+            ("pr_url", "pr_url: https://[REDACTED]@host.example/pr/1\n"),
+            ("error", "error: error-[REDACTED]\n"),
+        ]),
+    );
     Ok(())
 }
 
