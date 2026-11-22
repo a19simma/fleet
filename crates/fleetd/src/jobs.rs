@@ -1165,6 +1165,25 @@ fn resolve_token(
     )
 }
 
+/// State the job poller shares with other fleetd tasks.
+#[derive(Debug, Clone)]
+pub(crate) struct JobShared {
+    /// The hook hub the runner and the hook sockets use.
+    pub(crate) hub: Arc<HookHub>,
+    /// The logins Jobs run on, read by the login reporter.
+    pub(crate) busy_logins: crate::login::BusyLogins,
+}
+
+impl JobShared {
+    /// A fresh hub and an empty busy set.
+    pub(crate) fn new() -> Self {
+        Self {
+            hub: HookHub::new(),
+            busy_logins: crate::login::BusyLogins::default(),
+        }
+    }
+}
+
 /// Builds the poller when `FLEET_SERVER_URL` is set and non-empty, else `None`.
 ///
 /// Every gRPC client reads `token` at call time when it is given, so a renewal reaches the
@@ -1180,7 +1199,7 @@ pub(crate) fn build(
     token: Option<&Token>,
     box_name: &str,
     redactor: Redactor,
-    hub: Arc<HookHub>,
+    shared: JobShared,
     update: &UpdateWiring,
 ) -> Result<Option<JobPoller>, Error> {
     let Some(url) = env(SERVER_URL_ENV).filter(|url| !url.is_empty()) else {
@@ -1209,6 +1228,7 @@ pub(crate) fn build(
     run.jobs_dir = Some(config.jobs_dir.clone());
     run.job_gid = job_gid(config)?;
     run.login_access = login_access(config)?;
+    run.busy_logins = shared.busy_logins;
     run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
         .filter(|root| !root.is_empty())
         .map(PathBuf::from);
@@ -1246,7 +1266,7 @@ pub(crate) fn build(
     let (end, setup) =
         production_setup(config, end, delivery.as_ref(), gid, &wired.services, hosts);
     let mut agent = AgentRunner::new(run, reporter, redactor)
-        .with_hook_hub(hub)
+        .with_hook_hub(shared.hub)
         .with_launcher(launcher);
     if let Some(preflight) = preflight {
         agent = agent.with_tool_preflight(preflight);
@@ -1590,7 +1610,7 @@ mod tests {
             None,
             "box",
             Redactor::default(),
-            HookHub::new(),
+            JobShared::new(),
             &UpdateWiring::default(),
         )
         .is_ok())
@@ -1611,7 +1631,7 @@ mod tests {
             None,
             "box",
             Redactor::default(),
-            HookHub::new(),
+            JobShared::new(),
             &UpdateWiring::default(),
         )?
         .ok_or("no poller")?;
@@ -1640,7 +1660,7 @@ mod tests {
             None,
             "box",
             Redactor::default(),
-            HookHub::new(),
+            JobShared::new(),
             &UpdateWiring::default(),
         )
         .is_ok())
@@ -1712,7 +1732,7 @@ mod tests {
             None,
             "box",
             Redactor::default(),
-            HookHub::new(),
+            JobShared::new(),
             &wiring,
         )?
         .ok_or("no poller")?;

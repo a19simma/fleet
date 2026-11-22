@@ -345,3 +345,53 @@ async fn the_warning_wraps_and_both_checkbox_labels_match(pool: PgPool) {
     assert_eq!(before("for=\"job-pr\""), before("for=\"job-platform-off\""));
     h.finish().await;
 }
+
+#[sqlx::test]
+async fn a_web_submit_takes_the_default_ready_login(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    sqlx::query(
+        "INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, host, \
+         label, login_state) SELECT id, 'claude_login', 'resident', NULL, NULL, '', 'claude', \
+         'work', 'ready' FROM users WHERE username = 'alice'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let csrf = alice.csrf.clone();
+    let page = h.submit(&alice, Some(&csrf), "k-login", &[]).await;
+    assert_eq!(page.status, 303);
+    let login: Option<String> =
+        sqlx::query_scalar("SELECT claude_login FROM jobs WHERE idempotency_key = 'k-login'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(login.as_deref(), Some("work"));
+    h.finish().await;
+}
+
+#[sqlx::test]
+async fn a_double_submit_with_one_key_keeps_the_first_login(pool: PgPool) {
+    let h = Harness::start(pool).await;
+    let alice = h.session("alice", 'a').await;
+    for label in ["work", "home"] {
+        sqlx::query(
+            "INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, \
+             host, label, login_state) SELECT id, 'claude_login', 'resident', NULL, NULL, '', \
+             'claude', $1, 'ready' FROM users WHERE username = 'alice'",
+        )
+        .bind(label)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    }
+    let csrf = alice.csrf.clone();
+    let first = h.submit(&alice, Some(&csrf), "k-twice", &[]).await;
+    let second = h.submit(&alice, Some(&csrf), "k-twice", &[]).await;
+    assert_eq!(first.status, 303);
+    assert_eq!(second.status, 303);
+    assert_eq!(second.location, first.location);
+    assert!(second.location.starts_with("/jobs/"));
+    assert_eq!(h.jobs().await, 1);
+    h.finish().await;
+}

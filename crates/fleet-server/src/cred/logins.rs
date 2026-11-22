@@ -45,6 +45,16 @@ RETURNING label, login_state, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM login_checked_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint";
 
+const DEFAULT_LOGIN: &str = "\
+SELECT c.label FROM credentials c \
+LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE j.state IN ('QUEUED', 'RUNNING')) AS active, \
+max(j.created_at) AS last_used FROM jobs j \
+WHERE j.user_id = c.user_id AND j.claude_login = c.label) u ON true \
+WHERE c.user_id = $1 AND c.kind = 'claude_login' AND c.host = 'claude' \
+AND c.tombstoned_at IS NULL AND c.login_state = 'ready' \
+AND (c.expires_at IS NULL OR c.expires_at > now()) \
+ORDER BY u.active, u.last_used NULLS FIRST, c.id LIMIT 1";
+
 type Fields = (String, String, i64, Option<i64>, Option<i64>);
 
 /// Latest `expires_at_ms` a report may carry: the end of year 9999.
@@ -177,6 +187,23 @@ impl Logins {
         let fields = write(&mut tx, user_id, name, state, expires).await?;
         tx.commit().await.map_err(storage)?;
         row_of(fields)
+    }
+
+    /// The login a Job of `user_id` takes when it names none (ADR-0100), or `None`.
+    ///
+    /// Ready means the state is `ready` and the reported expiry is unset or in the future.
+    /// Least used means the fewest `QUEUED` and `RUNNING` Jobs on the login, then the oldest
+    /// latest Job creation (a login never used first), then the oldest login row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoginError::Storage`] when the read fails.
+    pub async fn default_login(&self, user_id: i64) -> Result<Option<String>, LoginError> {
+        sqlx::query_scalar(DEFAULT_LOGIN)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)
     }
 
     /// Lists the logins of `user_id`, oldest first.

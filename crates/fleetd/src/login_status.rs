@@ -60,6 +60,18 @@ pub(crate) enum StatusRunner {
     },
     /// A transient systemd unit.
     Systemd(SystemdStatus),
+    /// A recording stand-in that blocks on one login.
+    #[cfg(test)]
+    Probe(std::sync::Arc<Probe>),
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Probe {
+    pub(crate) ran: std::sync::Mutex<Vec<LoginName>>,
+    pub(crate) block: LoginName,
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
 }
 
 impl StatusRunner {
@@ -72,6 +84,19 @@ impl StatusRunner {
         match self {
             Self::Local { claude_bin } => local_status(claude_bin, config_dir, limit).await,
             Self::Systemd(status) => status.run(name, config_dir, limit).await,
+            #[cfg(test)]
+            Self::Probe(probe) => {
+                probe
+                    .ran
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(name.clone());
+                if *name == probe.block {
+                    probe.entered.notify_one();
+                    probe.release.notified().await;
+                }
+                Some((Some(0), Vec::new()))
+            }
         }
     }
 }

@@ -404,3 +404,37 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) probe `BindReadOnlyPaths=/proc/meminfo` beside `ProcSubset=pid` on a Box; (B) drop `ProcSubset=pid`; (C) leave it.
 **Answer:** B. Drop `ProcSubset=pid` from `fleet-agent@.service` and the install smoke command. The setup and install units keep it. Fleet is closed pre-alpha, so the weaker layer is taken.
 **By:** user via coordinator. **Record:** ADR-0099.
+
+## 2026-11-21: default login and idle status check
+
+**Question:** what do "ready" and "least-used" mean for a Job that names no login?
+**Why now:** the orchestrator's routine choice (a Job with no named login takes the least-used ready login) needs a definition before code.
+**Options:** fewest Jobs ever; fewest queued and running Jobs; most recent use only.
+**Answer:** ready is state `ready` with an unset or future expiry. Least used is the fewest `QUEUED` and `RUNNING` Jobs, then the oldest latest Job (never used first), then the oldest row. Fewest-ever favours the newest login forever, and recency alone ignores load.
+**By:** agent. **Record:** ADR-0100.
+
+**Question:** where does the default resolve, and which submit paths use it?
+**Why now:** an empty `claude_login` on `SubmitJob` already means `--no-login`, and a retry compares the stored login with the request.
+**Options:** inside `SubmitJob`; in the CLI by ranking; the server computes it and returns it in `ListLogins`, and the web form calls the same function.
+**Answer:** the last. The CLI and the web form default; the gRPC empty field, the smoke Job, batch, CI fix and judge Jobs do not. The table is in the ADR.
+**By:** agent. **Record:** ADR-0100.
+
+**Question:** does the CLI still refuse several ready logins?
+**Answer:** no. The server picks. The CLI refuses only when logins exist and none is ready.
+**By:** agent. **Record:** ADR-0100.
+
+**Question:** how does the status sweep learn which logins have a running Job?
+**Why now:** the reporter and the runner are separate tasks in fleetd.
+**Options:** ask the server; scan processes; a shared counter.
+**Answer:** a shared `BusyLogins` count. The runner holds a guard for the Job's agent run and the sweep skips held logins. It needs no network call and no process scan.
+**By:** agent. **Record:** ADR-0100.
+
+**Question:** what does the web form do when the user has logins and none is ready?
+**Why now:** review-bugs asked for a refusal like the CLI's.
+**Answer:** keep the ADR: the form submits with no login, as before. The CLI refusal stays the only gate.
+**By:** agent. **Record:** ADR-0100.
+
+**Question:** a double submit with one form key can default to a different login. What happens?
+**Why now:** review-bugs and review-security both flagged a `KeyConflict` on browser resubmit.
+**Answer:** the web submit reads the stored Job's login for the key first and reuses it. It calls the default only for a new key.
+**By:** agent. **Record:** ADR-0100.

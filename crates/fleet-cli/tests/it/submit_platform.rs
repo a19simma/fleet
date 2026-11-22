@@ -119,7 +119,10 @@ impl FleetLogins for NoLogins {
         &self,
         _: Request<ListLoginsRequest>,
     ) -> Result<Response<ListLoginsReply>, Status> {
-        Ok(Response::new(ListLoginsReply { logins: Vec::new() }))
+        Ok(Response::new(ListLoginsReply {
+            logins: Vec::new(),
+            default_login: String::new(),
+        }))
     }
 }
 

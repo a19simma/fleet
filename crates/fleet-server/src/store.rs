@@ -1367,6 +1367,29 @@ impl Store {
         self.submit_job_for(None, request).await
     }
 
+    /// The login of the job `owner` already stored under `key`.
+    ///
+    /// `None` when no such job exists for `owner`. A job with no login gives an empty string,
+    /// the form `SubmitJobRequest.claude_login` takes for "no login".
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Database`] when the query fails.
+    pub async fn stored_login_for_key(
+        &self,
+        owner: i64,
+        key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT claude_login FROM jobs WHERE idempotency_key = $1 AND user_id = $2",
+        )
+        .bind(key)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(login,)| login.unwrap_or_default()))
+    }
+
     /// Queues a job owned by `owner`, or returns the one already stored under the same key.
     ///
     /// Works like [`Store::submit_job`] and binds `owner` as `jobs.user_id`. `None` is the

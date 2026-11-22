@@ -299,6 +299,22 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
             submit_form(options: options, entered: entered, notice: notice_text("platform"), csrf: csrf, username: session.username.clone())
         });
     };
+    let failed = |err: &dyn std::fmt::Debug| {
+        tracing::error!(?err, "web submit login lookup failed");
+        see_other("/submit?notice=failed")
+    };
+    let stored = store
+        .stored_login_for_key(session.user_id, &key)
+        .await
+        .map_err(|err| failed(&err))?;
+    let claude_login = match stored {
+        Some(login) => login,
+        None => crate::cred::logins::Logins::new(store.pool().clone())
+            .default_login(session.user_id)
+            .await
+            .map_err(|err| failed(&err))?
+            .unwrap_or_default(),
+    };
     let request = SubmitJobRequest {
         idempotency_key: key,
         prompt: entered.prompt,
@@ -309,7 +325,7 @@ async fn submit(cx: &Cx, Form(mut form): Form<HashMap<String, String>>) -> Resul
         profile: String::new(),
         environment: entered.environment,
         platform_off,
-        claude_login: String::new(),
+        claude_login,
     };
     match store.submit_job_for(Some(session.user_id), &request).await {
         Ok(job) => Err(see_other(format!("/jobs/{}", job.job_id)).into()),
