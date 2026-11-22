@@ -63,7 +63,7 @@ If the Secret `fleet-master-key` is deleted outside the generator flow, the Exte
 
 ## Box image pin
 
-`FLEET_BOXES_IMAGE` in `deployment.yaml` is empty, which leaves Managed Boxes off. The `build-box` job of `.forgejo/workflows/image.yml` builds the box image on a release tag, pushes it and prints the digest as `repo@sha256:<64 hex>` in the job log and the job summary. It opens no pull request. The maintainer's coordinator pins the value at release with `deploy/sandbox/pin-image.sh` (see Release steps below). Argo CD Image Updater rewrites `image:` fields only and cannot manage an env value. `FLEET_BOX_SHELL` stays unset, so the box shell stays off.
+`FLEET_BOXES_IMAGE` in `deployment.yaml` is empty, which leaves Managed Boxes off. The `build-box` job of `.forgejo/workflows/image.yml` builds the box image on a release tag, pushes it and prints the digest as `repo@sha256:<64 hex>` in the job log and the job summary. It opens no pull request. The maintainer's coordinator pins the value at release with `deploy/sandbox/pin-image.sh` (see Release steps below). Argo CD Image Updater rewrites `image:` fields only and cannot manage an env value. `FLEET_BOX_SHELL` is `on` in `deployment.yaml` since homelab applied the egress floor and the `fleet-enrol` route, so `fleet box setup` can open the Claude sign-in shell.
 
 Pin a digest only after homelab has applied the box cluster objects (ADR-0108) and the `fleet-enrol` route exists: the next sync turns boxes on.
 

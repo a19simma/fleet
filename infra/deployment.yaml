@@ -72,6 +72,8 @@ spec:
               value: system:serviceaccount:fleet-server:fleet-poc,system:serviceaccount:fleet-server:fleet-poc-kit
             - name: FLEET_ENROL_LISTEN
               value: "0.0.0.0:7073"
+            - name: FLEET_BOX_SHELL
+              value: "on"
             - name: FLEET_BOXES_IMAGE
               value: "harbor.simonmalm.com/fleet/fleet-box@sha256:49f6cb53fffbd9e7397c1b0bc0c31aceb5dd75f72544db866e1a7146e607d43b"
             - name: FLEET_BOXES_STORAGE_CLASS
