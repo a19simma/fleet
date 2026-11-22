@@ -5,7 +5,7 @@ import re
 import unittest
 
 IMAGE = pathlib.Path(__file__).resolve().parent.parent / "sandbox" / "image"
-UNITS = ("dockerd", "docker-data", "box-enroll", "fleetd")
+UNITS = ("dockerd", "docker-data", "box-enroll", "box-bootlog", "fleetd")
 
 
 class SandboxImage(unittest.TestCase):

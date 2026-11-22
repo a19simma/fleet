@@ -748,3 +748,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** `blkid -p` finds no signature: format. ext4: `e2fsck -p`, exit above 1 fails. Any other signature: refuse. Device and mount point are arguments so the test can stub them.
 **By:** agent. **Record:** `docker-data.sh`.
 
+
+**Question:** how does the box guest journal reach the node?
+**Why now:** managed boxes boot under Kata and never enrol, and `kubectl logs` is empty.
+**Answer:** `box-bootlog.service` appends `journalctl -b -f` to `/home/box/.fleet-boot.log` on the home volume. Each start keeps the last 1 MiB of the previous log. Only variable names and token file names and sizes are written.
+**By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`.
