@@ -232,6 +232,9 @@ impl Users {
                 "managed_box name".into(),
             )));
         };
+        if !box_name.is_managed() {
+            return Err(refuse(tx, Some(box_id), EnrolReason::WrongState).await);
+        }
         let renewal = match ManagedBoxState::parse(&state) {
             Some(ManagedBoxState::Starting) => false,
             Some(ManagedBoxState::Ready) => true,

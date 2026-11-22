@@ -17,6 +17,7 @@ pub mod layer;
 pub mod list;
 pub mod login;
 pub mod logs;
+pub mod own_box;
 pub mod patch;
 pub mod pool;
 mod pretty;
@@ -57,6 +58,7 @@ use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
+use fleet_proto::v1::fleet_own_box_client::FleetOwnBoxClient;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::fleet_query_client::FleetQueryClient;
 use fleet_proto::v1::fleet_repos_client::FleetReposClient;
@@ -840,6 +842,7 @@ struct Session {
     box_tokens: box_token::BoxTokensClient,
     managed_boxes: box_cmd::ManagedBoxesClient,
     my_box: box_cmd::MyBoxClient,
+    own_boxes: own_box::OwnBoxClient,
     logins: box_cmd::LoginsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
@@ -1082,6 +1085,8 @@ async fn session_with(
         managed_boxes: FleetManagedBoxesClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         my_box: FleetMyBoxClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        own_boxes: FleetOwnBoxClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
@@ -1430,13 +1435,34 @@ async fn run_box_admin(
                 interactive: tty,
             };
             let session = session_with(env, timeouts, false).await?;
-            setup::command(session, options, (tty, timeouts), stdin, out).await
+            Box::pin(setup::command(
+                session,
+                options,
+                (tty, timeouts),
+                stdin,
+                out,
+            ))
+            .await
         }
         box_cmd::BoxAction::Status => {
             let mut session = session(env, timeouts).await?;
             box_cmd::status(&mut session.my_box, &session.scrub, out).await
         }
-        box_cmd::BoxAction::Own => ask::own_box(),
+        box_cmd::BoxAction::Own { action } => {
+            let server = env.as_ref().map_err(Clone::clone)?.config.server.clone();
+            let mut session = session(env, timeouts).await?;
+            match action {
+                own_box::OwnBoxAction::Add { label } => {
+                    own_box::add(&mut session.own_boxes, &session.scrub, &server, label, out).await
+                }
+                own_box::OwnBoxAction::List => {
+                    own_box::list(&mut session.own_boxes, &session.scrub, out).await
+                }
+                own_box::OwnBoxAction::Remove { name } => {
+                    own_box::remove(&mut session.own_boxes, &session.scrub, &name, out).await
+                }
+            }
+        }
         box_cmd::BoxAction::Logins => {
             let mut session = session(env, timeouts).await?;
             box_cmd::logins(&mut session.logins, &session.scrub, out).await
@@ -2066,6 +2092,7 @@ async fn dispatch(
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;
             let mut logins = session.logins;
+            let (mut own_boxes, mut my_box) = (session.own_boxes, session.my_box);
             let claude_login = box_cmd::submit_login(&mut logins, &choice).await?;
             let requested_login = claude_login.clone();
             let mut client = session.jobs;
@@ -2089,6 +2116,13 @@ async fn dispatch(
             }
             writeln!(out, "{}", scrub.ident(&job.job_id))?;
             box_cmd::check_job_login(&requested_login, &job, &scrub, &mut std::io::stderr())?;
+            own_box::warn_if_offline(
+                &mut own_boxes,
+                &mut my_box,
+                !requested_login.is_empty(),
+                &mut std::io::stderr(),
+            )
+            .await;
         }
         Command::Jobs { state, limit } => {
             let state = state.as_deref().map(parse_state).transpose()?;

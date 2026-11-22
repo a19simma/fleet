@@ -495,3 +495,49 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** push channel, expiry behaviour and self-host platform (the architect's three decisions).
 **Answer:** the recommended options: Web Push in Wave 2 with no push before; decisions take `default_key` and plans stop at expiry; Linux with systemd only.
 **By:** agent. **Record:** ADR-0104, ADR-0101, ADR-0105.
+
+**Question:** does an own-box token bind to a keypair?
+**Why now:** a stolen token could be replayed from another machine.
+**Options:** keypair binding; rotating token with clone detection.
+**Answer:** rotating token with clone detection, no keypair. Pre-alpha, and a stolen token yields only its owner's jobs.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** how do the pending cap and the total cap interact?
+**Why now:** both are 5, so a user with 5 pending codes cannot add a sixth box.
+**Answer:** keep both at 5. The total check stays as a guard if the pending cap changes.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** what does a lost renewal reply do?
+**Why now:** the client retries with a token the server already revoked, which clone detection treats as a replay.
+**Answer:** accept it. The box becomes revoked and the owner re-adds it. Alpha, and a retry window needs state the design avoids.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** what does `remove` do to a revoked box row?
+**Why now:** clone detection leaves a revoked row that still holds a name.
+**Answer:** `remove` revokes the tokens, clears login pins and deletes the row, whatever the state.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** does renewal share the exchange limiter?
+**Why now:** a healthy fleet renews often, and the exchange limits would lock it out.
+**Answer:** a separate looser limiter for renewal (10 per client, 200 overall per 15 minutes).
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** how does a Login Job pin to the own box that reports the login?
+**Why now:** ADR-0095 pins by owner only, and a user may hold several boxes.
+**Options:** a `login_box` column on `credentials`; a separate pin table.
+**Answer:** the `login_box` column, set by the reporting box. A Managed Box does not claim a login pinned to an own box.
+**By:** agent. **Record:** ADR-0095.
+
+**Question:** may an own box receive its owner's pool credentials for a non-login job?
+**Why now:** the handoff says own boxes never get shared pool credentials.
+**Answer:** the owner's own credentials reach the owner's own box through the lease check, as on any box. Another user's credentials never do.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** what does the server do with the fleetd version in the exchange request?
+**Answer:** it ignores it. The heartbeat carries the version.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** what does `fleet box own add` print as the install command?
+**Why now:** the fleetd own-box client does not exist, so no command is defined.
+**Answer:** a placeholder `sudo fleetd enrol-own --server <url> --code <code>`. The fleetd lane replaces it.
+**By:** agent. **Record:** ADR-0105.

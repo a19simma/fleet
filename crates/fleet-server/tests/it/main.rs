@@ -77,6 +77,7 @@ mod managed_box_store;
 mod migration_0057;
 mod model_allowlist;
 mod my_box_rpc;
+mod own_box;
 mod owner_reads;
 mod platform_pin;
 mod profile_blob_rpc;
