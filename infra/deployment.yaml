@@ -75,7 +75,7 @@ spec:
             - name: FLEET_BOX_SHELL
               value: "on"
             - name: FLEET_BOXES_IMAGE
-              value: "harbor.simonmalm.com/fleet/fleet-box@sha256:a256a8bd1ae801f0392a438221a89e6cb45180c0f56b3b92468a0582b7a581fb"
+              value: "harbor.simonmalm.com/fleet/fleet-box@sha256:636f55f0c158e673420818b45c40194a5a23581ab93170cf2c90dca023c2dbc3"
             - name: FLEET_BOXES_STORAGE_CLASS
               value: lvm-local-nvme
             - name: FLEET_BOXES_SCRATCH_STORAGE_CLASS
