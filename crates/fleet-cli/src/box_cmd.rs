@@ -66,8 +66,12 @@ pub enum BoxAction {
         )]
         base: String,
     },
-    /// Add a box you host yourself, named `own-<n>`. Needs a per-user API token.
-    Own,
+    /// Add, list or remove a box you host yourself, named `own-<n>`. Needs a per-user API token.
+    Own {
+        /// What to do with an own box.
+        #[command(subcommand)]
+        action: crate::own_box::OwnBoxAction,
+    },
     /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
     Logins,
     /// Start a box for a user. Needs an admin token.

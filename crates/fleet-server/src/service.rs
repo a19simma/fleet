@@ -303,13 +303,24 @@ fn storage_unavailable(err: &StoreError) -> Status {
     Status::unavailable("storage unavailable")
 }
 
+/// `PERMISSION_DENIED` text when the shared box token names an own box.
+///
+/// Only the owner's per-Box token acts as `own-<n>` (ADR-0105).
+pub const OWN_BOX_NEEDS_BOX_TOKEN: &str = "an own box needs its own box token";
+
 /// Refuses a request naming a Box other than the one a per-Box token is bound to. A request
-/// without a [`BoxCaller`] (a static token) passes.
+/// without a [`BoxCaller`] (a static token) passes, unless it names an own box.
 fn bound_box<T>(request: &Request<T>, requested: &str) -> Result<(), Status> {
-    request
-        .extensions()
-        .get::<BoxCaller>()
-        .map_or(Ok(()), |bound| bound.require_box(requested))
+    request.extensions().get::<BoxCaller>().map_or_else(
+        || {
+            if requested.starts_with("own-") {
+                Err(Status::permission_denied(OWN_BOX_NEEDS_BOX_TOKEN))
+            } else {
+                Ok(())
+            }
+        },
+        |bound| bound.require_box(requested),
+    )
 }
 
 fn bound_user<T>(request: &Request<T>) -> Option<i64> {
@@ -355,6 +366,7 @@ pub struct FleetService {
     box_admin: Option<managed_boxes::BoxAdmin>,
     my_box: Option<my_box::MyBox>,
     cli_logins: crate::cred::cli_login::CliLogins,
+    own_boxes: crate::own_box::OwnBoxes,
     web_origin: Option<String>,
     shell: Option<shell::ShellRelay>,
     capabilities: Capabilities,
@@ -391,6 +403,7 @@ impl FleetService {
                 store.pool().clone(),
                 Arc::new(crate::cred::clock::SystemClock),
             ),
+            own_boxes: crate::own_box::OwnBoxes::new(store.pool().clone()),
             store,
             credentials: None,
             environments: None,
@@ -410,6 +423,13 @@ impl FleetService {
     #[must_use]
     pub fn with_web_origin(mut self, origin: Option<&str>) -> Self {
         self.web_origin = origin.map(str::to_owned);
+        self
+    }
+
+    /// Replaces the own box store, for tests that shrink its limits.
+    #[must_use]
+    pub fn with_own_boxes(mut self, own_boxes: crate::own_box::OwnBoxes) -> Self {
+        self.own_boxes = own_boxes;
         self
     }
 
@@ -779,6 +799,9 @@ impl FleetWorker for FleetService {
         let owner = bound_user(&request);
         let name = validate_box(&request.into_inner().r#box)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        if owner.is_none() && name.is_own() {
+            return Err(Status::permission_denied(OWN_BOX_NEEDS_BOX_TOKEN));
+        }
         let job = self
             .store
             .claim_job_for(&name, owner)

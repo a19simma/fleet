@@ -304,8 +304,17 @@ claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
 box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
-AND (claude_login IS NULL OR ($3::bigint IS NOT NULL AND EXISTS ( \
-SELECT 1 FROM managed_box mb WHERE mb.name = $1 AND mb.owner_user_id = $3))) \
+AND (claude_login IS NULL OR ($3::bigint IS NOT NULL AND ((EXISTS ( \
+SELECT 1 FROM managed_box mb WHERE mb.name = $1 AND mb.owner_user_id = $3) \
+AND NOT EXISTS ( \
+SELECT 1 FROM credentials p WHERE p.user_id = $3 AND p.kind = 'claude_login' \
+AND p.host = 'claude' AND p.label = jobs.claude_login AND p.tombstoned_at IS NULL \
+AND p.login_box LIKE 'own-%')) \
+OR EXISTS ( \
+SELECT 1 FROM own_box ob JOIN credentials c ON c.login_box = ob.name \
+WHERE ob.name = $1 AND ob.owner_user_id = $3 AND ob.state = 'enrolled' \
+AND c.user_id = $3 AND c.kind = 'claude_login' AND c.host = 'claude' \
+AND c.label = jobs.claude_login AND c.tombstoned_at IS NULL)))) \
 AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",

@@ -38,3 +38,5 @@ A Claude login lives in one User's Managed Box (ADR-0094). A Job that uses it mu
 ## Amendment 2026-11-22 (ADR-0105, ADR-0106)
 
 The claim filter for a Login Job widens from `sbx-` boxes to `sbx-` and `own-` boxes, owner bound. A Static Box still never takes a Login Job (ADR-0105).
+
+Built in Wave 1: `credentials.login_box` records the box that reported the login. A login reported by an own box is claimed only by that box. A login pinned to an own box is never claimed by a Managed Box. A login with no pin keeps the Managed Box rule.

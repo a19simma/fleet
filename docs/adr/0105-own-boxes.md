@@ -1,6 +1,6 @@
 # Own Boxes
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
+Status: Proposed 2026-11-22, server side and `fleet box own` built and wired (migration 0069, store, RPCs, claim filter, login pin); the fleetd own-box client and the install command are not built. Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
 
 ## Context
 
@@ -31,9 +31,14 @@ A user may want Jobs to run on their own hardware. A Static Box is shared and a 
 ## Consequences
 
 - A Job on an own box runs on hardware the owner controls, so the egress floor and the sandbox of ADR-0092 do not apply. The owner is also the only user of that Job.
-- Migration 0069 is a reserved empty file. Wave 0 built the name class, the proto, the auth arms and stubs. Nothing enrols yet.
+- Migration 0069 adds `own_box`, widens the `box_tokens` name check to `own-` and adds `credentials.login_box`. The server enrols, renews, lists and removes own boxes. fleetd cannot redeem a code yet, so no real own box exists.
 
-## Unverified
+## Verified in Wave 1
 
-- Whether login reporting (ADR-0094) is gated on the `sbx-` class in code. Wave 1 reads it.
-- The owner of a credential in an ADR-0086 pool, which decides the credential rule.
+- Login reporting (ADR-0094) was gated on the Managed Box owner row. `cred/logins.rs` now accepts an enrolled own box of the same user as a second reporter.
+- An ADR-0086 pool belongs to one `user_id`. `GetJobCredentials` releases only for a lease whose job owner is the box token owner, so an own box never reaches another user's credentials. The static client token cannot claim as an `own-` name.
+
+## Decided in Wave 1
+
+- Inferred, not part of the design: the redeem command `fleetd enrol-own --server <url> --code <code>` printed by `fleet box own add` is a placeholder until the fleetd lane defines it.
+- Inferred, not part of the design: `fleet submit` warns only when the Job names a Claude login, every enrolled own box has had no heartbeat for 120 seconds and the user has no Managed Box.

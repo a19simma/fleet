@@ -1,6 +1,6 @@
 # Own-box enrolment exchange
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
+Status: Proposed 2026-11-22, server exchange and renewal built and wired with per-client limits (SEC-002); the fleetd client is not built. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
 
 ## Context
 
@@ -40,3 +40,11 @@ Inferred, not part of the design: per-IP limits share one bucket while the serve
 ## Unverified
 
 - The client IP behind the ingress, as in ADR-0098.
+
+## Amendment 2026-11-22 (Wave 1 server)
+
+- **Limits.** Exchange allows 5 attempts per client address and 20 overall per 15 minutes. Renewal allows 10 and 200. A refused attempt counts, a successful one releases its slot. A client with no resolved address shares one bucket.
+- **Client address.** The handler reads `ClientAddr`, which the trusted proxy hop count of ADR-0098 fills from `X-Forwarded-For`. Behind an ingress that does not set the header, every caller shares the `None` bucket, so the global limit is the only brake.
+- **Refusals.** Every refusal on both paths is `PERMISSION_DENIED` with one fixed text. An expired, used, unknown or malformed code, and an unknown, expired or replayed token, look the same.
+- **Clone detection.** Presenting a token that was revoked before its expiry marks the box `revoked` and revokes its tokens. The owner removes the row and adds a new box.
+- Inferred, not part of the design: a renewal reply lost in transit leaves the client holding the revoked token, and its retry revokes the box.

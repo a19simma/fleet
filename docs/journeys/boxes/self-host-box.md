@@ -11,7 +11,7 @@ Status: stub. Nothing is built; the own-box RPCs answer `UNIMPLEMENTED`. Stage: 
 
 | # | User does | User sees |
 |---|---|---|
-| 1 | Runs `fleet box own` | A one-time enrol code, valid 15 minutes, and the install command |
+| 1 | Runs `fleet box own add` | A one-time enrol code, valid 15 minutes, and the install command |
 | 2 | Runs the install command on their machine | fleetd starts and exchanges the code; the box is named own-<n> |
 | 3 | Signs in to `claude` on the machine | The login shows ready |
 | 4 | Submits a Job | The Job runs on the own box and never on another User's box |

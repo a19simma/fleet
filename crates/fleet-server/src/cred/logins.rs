@@ -4,7 +4,9 @@
 //! holds no ciphertext, no key id and no file bytes, and nothing in this crate opens a Claude
 //! credentials file. [`Logins::report`] takes the user id and box name of a per-Box token. It
 //! locks the token's user row `FOR UPDATE`, which re-reads the actor and serialises the cap check,
-//! then re-reads the box under `FOR SHARE` and refuses a box the user does not own.
+//! then re-reads the box under `FOR SHARE` and refuses a box the user does not own. A Managed
+//! Box (`sbx-`) or an enrolled Own Box (`own-`) qualifies, and the reporting box name is stored
+//! in `login_box`, which pins a Login Job to an Own Box (ADR-0095).
 
 use fleet_core::{LoginName, MAX_LOGINS_PER_USER};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -14,6 +16,9 @@ const LOCK_USER: &str = "SELECT id FROM users WHERE id = $1 FOR UPDATE";
 const OWNED_BOX: &str = "\
 SELECT id FROM managed_box WHERE name = $1 AND owner_user_id = $2 \
 AND state NOT IN ('gone', 'failed_start', 'lost') FOR SHARE";
+
+const OWNED_OWN_BOX: &str = "\
+SELECT id FROM own_box WHERE name = $1 AND owner_user_id = $2 AND state = 'enrolled' FOR SHARE";
 
 const EXISTING: &str = "\
 SELECT id, tombstoned_at IS NOT NULL FROM credentials \
@@ -31,16 +36,20 @@ FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND tombstoned_at 
 
 const INSERT: &str = "\
 INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, host, label, \
-login_state, login_checked_at, expires_at) \
+login_state, login_checked_at, expires_at, login_box) \
 VALUES ($1, 'claude_login', 'resident', NULL, NULL, '', 'claude', $2, $3, \
-CASE WHEN $3 = 'pending' THEN NULL ELSE now() END, to_timestamp($4::bigint / 1000.0)) \
+CASE WHEN $3 = 'pending' THEN NULL ELSE now() END, to_timestamp($4::bigint / 1000.0), $5) \
 RETURNING label, login_state, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM login_checked_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint";
 
 const UPDATE: &str = "\
 UPDATE credentials SET login_state = $2, login_checked_at = now(), \
-expires_at = to_timestamp($3::bigint / 1000.0) WHERE id = $1 \
+expires_at = to_timestamp($3::bigint / 1000.0), login_box = $4 \
+WHERE id = $1 AND (login_box IS NULL OR login_box = $4 \
+OR (login_box NOT LIKE 'own-%' AND $4 NOT LIKE 'own-%') \
+OR (login_box LIKE 'own-%' AND NOT EXISTS (SELECT 1 FROM own_box \
+WHERE name = login_box AND state = 'enrolled'))) \
 RETURNING label, login_state, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM login_checked_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint";
@@ -110,11 +119,11 @@ pub struct LoginRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoginError {
-    /// The user does not own a live Managed Box of this name.
+    /// The user does not own a live Managed Box or an enrolled Own Box of this name.
     NotOwner,
     /// The user already holds [`MAX_LOGINS_PER_USER`] logins.
     CapReached,
-    /// A pending report named a login that exists.
+    /// A pending report named a login that exists, or another box already holds the login.
     NameTaken,
     /// The store failed.
     Storage,
@@ -156,7 +165,8 @@ impl Logins {
     ///
     /// # Errors
     ///
-    /// Returns [`LoginError::NotOwner`] when `box_name` is not a live Managed Box of `user_id`,
+    /// Returns [`LoginError::NotOwner`] when `box_name` is neither a live Managed Box nor an
+    /// enrolled Own Box of `user_id`,
     /// [`LoginError::CapReached`], [`LoginError::NameTaken`] and [`LoginError::Storage`].
     pub async fn report(
         &self,
@@ -177,14 +187,22 @@ impl Logins {
             .await
             .map_err(storage)?
             .ok_or(LoginError::NotOwner)?;
-        sqlx::query_scalar::<_, i64>(OWNED_BOX)
+        let managed = sqlx::query_scalar::<_, i64>(OWNED_BOX)
             .bind(box_name)
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(storage)?
-            .ok_or(LoginError::NotOwner)?;
-        let fields = write(&mut tx, user_id, name, state, expires).await?;
+            .map_err(storage)?;
+        if managed.is_none() {
+            sqlx::query_scalar::<_, i64>(OWNED_OWN_BOX)
+                .bind(box_name)
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?
+                .ok_or(LoginError::NotOwner)?;
+        }
+        let fields = write(&mut tx, user_id, box_name, name, state, expires).await?;
         tx.commit().await.map_err(storage)?;
         row_of(fields)
     }
@@ -226,6 +244,7 @@ impl Logins {
 async fn write(
     tx: &mut Transaction<'_, Postgres>,
     user_id: i64,
+    box_name: &str,
     name: &LoginName,
     state: LoginStateKind,
     expires: Option<i64>,
@@ -243,9 +262,11 @@ async fn write(
             .bind(id)
             .bind(state.as_str())
             .bind(expires)
-            .fetch_one(&mut **tx)
+            .bind(box_name)
+            .fetch_optional(&mut **tx)
             .await
-            .map_err(storage),
+            .map_err(storage)?
+            .ok_or(LoginError::NameTaken),
         None => {
             let held: i64 = sqlx::query_scalar(COUNT)
                 .bind(user_id)
@@ -260,6 +281,7 @@ async fn write(
                 .bind(name.as_str())
                 .bind(state.as_str())
                 .bind(expires)
+                .bind(box_name)
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(storage)
