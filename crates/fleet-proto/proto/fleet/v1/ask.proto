@@ -1,0 +1,192 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+// Asks (ADR-0101, ADR-0102). A running Job asks its owner for a decision or a plan approval.
+// The spec and the outcome travel as canonical JSON that fleet_core::ask validates once at the
+// server boundary, so the proto holds no second copy of the field list. Every refusal is a
+// fixed string: job text is never echoed.
+
+// Box scope, bound to the Job's lease like FleetWorker (ADR-0069).
+service FleetAskWorker {
+  // Creates an Ask, or with ask_id submits version n + 1 of a rerolling Ask. A repeat with the
+  // same idempotency_key returns the first reply.
+  rpc SubmitAsk(SubmitAskRequest) returns (SubmitAskReply);
+  // Uploads one image. Refused with FAILED_PRECONDITION until images are enabled (ADR-0103).
+  rpc PutAskImage(stream PutAskImageChunk) returns (PutAskImageReply);
+  // Long poll, wait_s at most 25. Returns at once when the state is not open or rerolling.
+  rpc PollAsk(PollAskRequest) returns (PollAskReply);
+}
+
+// Client scope, owner scoped. A per-user API token or a session.
+service FleetAsks {
+  rpc ListAsks(ListAsksRequest) returns (ListAsksReply);
+  rpc GetAsk(GetAskRequest) returns (GetAskReply);
+  // A stale version answers FAILED_PRECONDITION, which stops a double swipe.
+  rpc AnswerAsk(AnswerAskRequest) returns (AnswerAskReply);
+  // Reopens an expired plan while rerolls remain. Counts as one reroll.
+  rpc ReopenAsk(ReopenAskRequest) returns (ReopenAskReply);
+  // Refused with FAILED_PRECONDITION until images are enabled (ADR-0103).
+  rpc GetAskImage(GetAskImageRequest) returns (GetAskImageReply);
+}
+
+enum AskKind {
+  ASK_KIND_UNSPECIFIED = 0;
+  ASK_KIND_DECISION = 1;
+  ASK_KIND_PLAN = 2;
+}
+
+enum AskState {
+  ASK_STATE_UNSPECIFIED = 0;
+  ASK_STATE_OPEN = 1;
+  ASK_STATE_REROLLING = 2;
+  ASK_STATE_ANSWERED = 3;
+  ASK_STATE_DISMISSED = 4;
+  ASK_STATE_EXPIRED = 5;
+  ASK_STATE_CANCELLED = 6;
+}
+
+message SubmitAskRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  // At most 64 bytes.
+  string idempotency_key = 4;
+  // Set to submit the next version of a rerolling Ask.
+  optional string ask_id = 5;
+  // Canonical JSON of an AskSpec, at most 48 KiB.
+  string spec_json = 6;
+}
+
+message SubmitAskReply {
+  string ask_id = 1;
+  uint32 version = 2;
+  int64 expires_at_unix = 3;
+}
+
+message PutAskImageHeader {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  uint32 total_bytes = 4;
+}
+
+// The first message holds the header, every later one holds data of at most 256 KiB.
+message PutAskImageChunk {
+  oneof part {
+    PutAskImageHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message PutAskImageReply {
+  string hash = 1;
+}
+
+message PollAskRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string box = 3;
+  string ask_id = 4;
+  // The version the job waits on.
+  uint32 version = 5;
+  // At most 25.
+  uint32 wait_s = 6;
+}
+
+message PollAskReply {
+  AskState state = 1;
+  // The newest version. A reroll outcome carries the job on to version + 1.
+  uint32 version = 2;
+  // Canonical JSON of the Outcome once the Ask left open.
+  optional string outcome_json = 3;
+}
+
+message AskSummary {
+  string ask_id = 1;
+  string job_id = 2;
+  AskKind kind = 3;
+  AskState state = 4;
+  uint32 version = 5;
+  uint32 reroll_count = 6;
+  optional string parent_ask_id = 7;
+  int64 created_at_unix = 8;
+  int64 expires_at_unix = 9;
+  // The question or the plan summary, filtered by fleet_core::text.
+  string title = 10;
+}
+
+message ListAsksRequest {
+  repeated AskState states = 1;
+  optional string job_id = 2;
+  uint32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListAsksReply {
+  repeated AskSummary asks = 1;
+  string next_page_token = 2;
+}
+
+message GetAskRequest {
+  string ask_id = 1;
+}
+
+message AskImageInfo {
+  string hash = 1;
+  string alt = 2;
+  string mime = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 bytes = 6;
+}
+
+message AskVersion {
+  uint32 version = 1;
+  // Canonical JSON of the AskSpec.
+  string spec_json = 2;
+  optional string outcome_json = 3;
+  int64 created_at_unix = 4;
+  repeated AskImageInfo images = 5;
+}
+
+message GetAskReply {
+  AskSummary ask = 1;
+  repeated AskVersion versions = 2;
+  // Embedded decisions of a plan, one per decision key of the newest version.
+  repeated AskSummary children = 3;
+  // Set by the server on expiry with a default ("agent"), or on an answer ("user").
+  optional string decided_by = 4;
+}
+
+message AnswerAskRequest {
+  string ask_id = 1;
+  uint32 version = 2;
+  // Canonical JSON of an Outcome. `expired` is refused.
+  string outcome_json = 3;
+}
+
+message AnswerAskReply {
+  AskState state = 1;
+}
+
+message ReopenAskRequest {
+  string ask_id = 1;
+  uint32 version = 2;
+}
+
+message ReopenAskReply {
+  AskState state = 1;
+}
+
+message GetAskImageRequest {
+  string ask_id = 1;
+  uint32 version = 2;
+  string hash = 3;
+}
+
+message GetAskImageReply {
+  // image/png, image/jpeg or image/webp, from the validated enum.
+  string mime = 1;
+  bytes data = 2;
+}

@@ -94,6 +94,8 @@ pub enum ServiceName {
     Fetch,
     /// The egress proxy (ADR-0031 P2).
     EgressProxy,
+    /// The ask channel of a Job (ADR-0102): decisions and plans for the owner.
+    Ask,
 }
 
 impl ServiceName {
@@ -104,13 +106,14 @@ impl ServiceName {
             Self::Broker => "broker",
             Self::Fetch => "fetch",
             Self::EgressProxy => "egress proxy",
+            Self::Ask => "ask",
         }
     }
 
     /// Parses a handshake line. An unknown name yields `None`.
     #[must_use]
     pub fn parse(line: &[u8]) -> Option<Self> {
-        [Self::Broker, Self::Fetch, Self::EgressProxy]
+        [Self::Broker, Self::Fetch, Self::EgressProxy, Self::Ask]
             .into_iter()
             .find(|name| name.as_str().as_bytes() == line)
     }
@@ -909,6 +912,7 @@ mod tests {
             ServiceName::Broker,
             ServiceName::Fetch,
             ServiceName::EgressProxy,
+            ServiceName::Ask,
         ] {
             assert_eq!(ServiceName::parse(name.as_str().as_bytes()), Some(name));
         }
@@ -1812,17 +1816,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_services_by_three_units_admit_exactly_the_documented_cells() -> TestResult {
-        type Unit = (&'static str, fn(&str) -> String, [bool; 3]);
+    async fn four_services_by_three_units_admit_exactly_the_documented_cells() -> TestResult {
+        type Unit = (&'static str, fn(&str) -> String, [bool; 4]);
         let units: [Unit; 3] = [
-            ("agent", cgroup_of, [true, true, true]),
-            ("install", install_cgroup_of, [false, false, true]),
-            ("env", env_cgroup_of, [false, false, true]),
+            ("agent", cgroup_of, [true, true, true, true]),
+            ("install", install_cgroup_of, [false, false, true, false]),
+            ("env", env_cgroup_of, [false, false, true, false]),
         ];
         let names = [
             (ServiceName::Broker, "broker"),
             (ServiceName::Fetch, "fetch"),
             (ServiceName::EgressProxy, "egress proxy"),
+            (ServiceName::Ask, "ask"),
         ];
         for (unit, cgroup, admits) in units {
             for ((_, word), admitted) in names.into_iter().zip(admits) {

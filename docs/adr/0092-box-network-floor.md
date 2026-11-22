@@ -1,6 +1,6 @@
 # Box network floor
 
-Status: Proposed 2026-11-20, nothing built. Policy draft exists (`deploy/boxes/ciliumnetworkpolicy.yaml`), not applied. Egress probe script written (`deploy/boxes/probe-egress.sh`), not yet run; record in `docs/research/claude-tos-login/homelab.md`. Amends ADR-0049 and ADR-0082. Builds on ADR-0088.
+Status: Proposed 2026-11-20, nothing built. Policy draft exists (`deploy/boxes/ciliumnetworkpolicy.yaml`), not applied. Egress probe script written (`deploy/boxes/probe-egress.sh`), not yet run; record in `docs/research/claude-tos-login/homelab.md`. Amends ADR-0049 and ADR-0082. Builds on ADR-0088. Amended by ADR-0105.
 
 ## Context
 
@@ -20,3 +20,7 @@ fleetd's egress proxy (ADR-0038, ADR-0049) bounds each Job inside the guest. Roo
 
 - The shell stays disabled until a probe from inside a guest shows RFC1918 and node addresses refused and the registry allowed.
 - Inferred, not part of the design: Cilium enforces at the pod's host-side veth, outside the guest, which applies to Kata pods. The Phase 2 probe verifies it.
+
+## Amendment 2026-11-22 (ADR-0105)
+
+The egress floor is not enforceable on user hardware, so it does not extend to own boxes (ADR-0105).

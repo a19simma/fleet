@@ -66,6 +66,8 @@ pub enum BoxAction {
         )]
         base: String,
     },
+    /// Add a box you host yourself, named `own-<n>`. Needs a per-user API token.
+    Own,
     /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
     Logins,
     /// Start a box for a user. Needs an admin token.

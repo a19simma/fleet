@@ -1,6 +1,6 @@
 # Box shell
 
-Status: Proposed 2026-11-20. Built, gated off. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`), fleetd's `ServeShell` loop (started in managed mode, ends a Job-target shell when the Job ends) and the clients `fleet exec` (ADR-0096) and the `fleet box setup` wizard are built and have runtime callers. `FLEET_BOX_SHELL` defaults to off and the egress floor probe (`deploy/boxes/probe-egress.sh`, ADR-0092) has not run, so no deployed server serves the shell. The journey test turns the flag on against fakes. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the configured job account. Amended 2026-11-21 by review: the account comes from the `job_user` key, not from the owner of the Job directory. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092.
+Status: Proposed 2026-11-20. Built, gated off. The server relay (`service/shell.rs`, `shell_session` table, `FLEET_BOX_SHELL`), fleetd's `ServeShell` loop (started in managed mode, ends a Job-target shell when the Job ends) and the clients `fleet exec` (ADR-0096) and the `fleet box setup` wizard are built and have runtime callers. `FLEET_BOX_SHELL` defaults to off and the egress floor probe (`deploy/boxes/probe-egress.sh`, ADR-0092) has not run, so no deployed server serves the shell. The journey test turns the flag on against fakes. Amended 2026-11-20 by the Phase 2 decisions: the web terminal is dropped, the shell gains a Job target (ADR-0095, ADR-0096) and an admin view, and a Job-target shell runs as the configured job account. Amended 2026-11-21 by review: the account comes from the `job_user` key, not from the owner of the Job directory. Amends ADR-0087 (shell mode). Builds on ADR-0016, ADR-0088 and ADR-0092. Amended by ADR-0105.
 
 ## Context
 
@@ -36,3 +36,7 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 - Without keystroke recording there is no forensic replay.
 - The shell can read whatever the User's Jobs leave in the box.
 - A Job-target shell holds the job account's uid. The job account is a member of `fleet-login`, so the shell reads and writes the login directories (ADR-0095). The shell owner is the Job owner, so no other principal gains access.
+
+## Amendment 2026-11-22 (ADR-0105)
+
+The shell does not extend to own boxes in alpha (ADR-0105).

@@ -1,5 +1,6 @@
 //! The `fleet` command line client: job submission and inspection over gRPC.
 
+pub mod ask;
 pub mod auth;
 pub mod batch;
 pub mod box_cmd;
@@ -194,6 +195,14 @@ pub enum Command {
         /// Print the stored stream-json lines unchanged instead of the readable view.
         #[arg(long)]
         raw: bool,
+    },
+    /// List the Asks your Jobs are waiting on. Needs a per-user API token.
+    Asks,
+    /// Answer an Ask by id. Needs a per-user API token.
+    Answer {
+        /// Ask id.
+        #[arg(allow_hyphen_values = true)]
+        id: String,
     },
     /// Request cancellation of a job.
     Cancel {
@@ -1427,6 +1436,7 @@ async fn run_box_admin(
             let mut session = session(env, timeouts).await?;
             box_cmd::status(&mut session.my_box, &session.scrub, out).await
         }
+        box_cmd::BoxAction::Own => ask::own_box(),
         box_cmd::BoxAction::Logins => {
             let mut session = session(env, timeouts).await?;
             box_cmd::logins(&mut session.logins, &session.scrub, out).await
@@ -2147,6 +2157,8 @@ async fn dispatch(
         | Command::Improvement(_)
         | Command::Pitfall(_)
         | Command::Edit(_)) => run_family(family, env, timeouts, stdin, out).await?,
+        Command::Asks => ask::list()?,
+        Command::Answer { id } => ask::answer(&id)?,
         Command::Cancel { id } => {
             let session = session(env, timeouts).await?;
             cancel(session.jobs, &session.scrub, id, out).await?;

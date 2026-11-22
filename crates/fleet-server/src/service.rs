@@ -92,12 +92,14 @@ use tower::layer::util::{Identity, Stack};
 
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
+mod ask;
 mod cli_login;
 mod enrol;
 mod identity;
 mod logins;
 mod managed_boxes;
 mod my_box;
+mod own_box;
 mod shell;
 mod web_api;
 
@@ -2631,6 +2633,14 @@ fn routes(
         fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
+    let ask_worker =
+        fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
+        .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
+    let own_box_enrol =
+        fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service.clone());
     let profiles =
         FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
     Routes::new(ingest)
@@ -2660,6 +2670,10 @@ fn routes(
         .add_service(account)
         .add_service(cli_login)
         .add_service(identity)
+        .add_service(ask_worker)
+        .add_service(asks)
+        .add_service(own_box)
+        .add_service(own_box_enrol)
 }
 
 #[cfg(test)]

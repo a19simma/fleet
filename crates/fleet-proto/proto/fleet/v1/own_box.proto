@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+// Own Boxes (ADR-0105, ADR-0106): a fleetd on the owner's hardware, named own-<n>.
+
+// Client scope, per-user API token or session. Every RPC is owner scoped.
+service FleetOwnBox {
+  // Starts an enrolment: allocates the own-<n> name and a one-time code.
+  rpc AddOwnBox(AddOwnBoxRequest) returns (AddOwnBoxReply);
+  rpc ListOwnBoxes(ListOwnBoxesRequest) returns (ListOwnBoxesReply);
+  // Revokes the box token and removes the row.
+  rpc RemoveOwnBox(RemoveOwnBoxRequest) returns (RemoveOwnBoxReply);
+}
+
+// Anonymous arm (ADR-0098, ADR-0106). The code or the current box token travels in the message
+// body. Refusals are fixed strings that never echo the input.
+service FleetOwnBoxEnrol {
+  // Trades a one-time code for the first box token.
+  rpc ExchangeOwnBoxCode(ExchangeOwnBoxCodeRequest) returns (ExchangeOwnBoxCodeReply);
+  // Trades the current box token for a new one and revokes the old one.
+  rpc RenewOwnBoxToken(RenewOwnBoxTokenRequest) returns (RenewOwnBoxTokenReply);
+}
+
+enum OwnBoxState {
+  OWN_BOX_STATE_UNSPECIFIED = 0;
+  OWN_BOX_STATE_PENDING = 1;
+  OWN_BOX_STATE_ENROLLED = 2;
+  OWN_BOX_STATE_REVOKED = 3;
+}
+
+message AddOwnBoxRequest {
+  // At most 64 chars, filtered by fleet_core::text.
+  string label = 1;
+}
+
+// The only reply that carries the enrol code. It is not stored in the clear.
+message AddOwnBoxReply {
+  string box_name = 1;
+  string code = 2;
+  int64 code_expires_at_unix = 3;
+}
+
+message ListOwnBoxesRequest {}
+
+message OwnBoxInfo {
+  string box_name = 1;
+  string label = 2;
+  OwnBoxState state = 3;
+  optional int64 last_seen_at_unix = 4;
+  optional string fleetd_version = 5;
+  optional int64 token_expires_at_unix = 6;
+}
+
+message ListOwnBoxesReply {
+  repeated OwnBoxInfo boxes = 1;
+}
+
+message RemoveOwnBoxRequest {
+  string box_name = 1;
+}
+
+message RemoveOwnBoxReply {}
+
+message ExchangeOwnBoxCodeRequest {
+  string code = 1;
+  optional string fleetd_version = 2;
+}
+
+message ExchangeOwnBoxCodeReply {
+  string box_name = 1;
+  string box_token = 2;
+  int64 expires_at_unix = 3;
+}
+
+message RenewOwnBoxTokenRequest {
+  string box_token = 1;
+}
+
+message RenewOwnBoxTokenReply {
+  string box_token = 1;
+  int64 expires_at_unix = 2;
+}

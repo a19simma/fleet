@@ -2,6 +2,7 @@
 //!
 //! This crate performs no IO. Callers supply the clock, entropy and identity.
 
+pub mod ask;
 mod box_name;
 pub mod box_token;
 pub mod capability;
@@ -15,6 +16,7 @@ pub mod forge;
 pub mod graph;
 pub mod host;
 mod id;
+pub mod image_meta;
 pub mod layer;
 pub mod login;
 pub mod model_allowlist;

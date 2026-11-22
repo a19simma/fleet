@@ -1,6 +1,6 @@
 # Job protocol
 
-Status: Accepted. Built: the server serves `FleetWorker` and `FleetJobs`, and the daemon claims and reports through them. Supersedes the claim and lease sketch of ADR-0016 where they differ.
+Status: Accepted. Built: the server serves `FleetWorker` and `FleetJobs`, and the daemon claims and reports through them. Supersedes the claim and lease sketch of ADR-0016 where they differ. Amended by ADR-0102.
 
 ADR-0016 placed claim and lease on `FleetIngest` and the heartbeat, with a `CLAIMED` state and a `job_attempts` table. ADR-0020 removes pueue, so a Job no longer needs an intermediate state before it runs.
 
@@ -47,3 +47,7 @@ A Job carries `Job.profile = 22` and `Job.batch_id = 23`, and the `jobs` table r
 ## Amendment (ADR-0033, ADR-0044)
 
 A Job carries `agent`, the runner name (ADR-0044). The worker protocol gains `FleetWorker.GetJobCredentials{job_id, attempt, box}` (ADR-0033).
+
+## Amendment 2026-11-22 (ADR-0102)
+
+`AWAITING_INPUT` is an additive phase string and `JobState` is unchanged (ADR-0102).

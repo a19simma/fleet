@@ -54,9 +54,9 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 
 /// Every RPC a session reaches that changes nothing.
 ///
-/// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto` and
+/// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto`, `ask.proto` and `own_box.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 49] = [
+pub const READ_RPCS: [&str; 53] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -106,11 +106,15 @@ pub const READ_RPCS: [&str; 49] = [
     "/fleet.v1.FleetMyBox/GetMyBox",
     "/fleet.v1.FleetLogins/ListLogins",
     "/fleet.v1.FleetBoxShell/ListShellTargets",
+    "/fleet.v1.FleetAsks/ListAsks",
+    "/fleet.v1.FleetAsks/GetAsk",
+    "/fleet.v1.FleetAsks/GetAskImage",
+    "/fleet.v1.FleetOwnBox/ListOwnBoxes",
 ];
 
 /// Every RPC a session reaches that changes state. It needs a CSRF token on the session arm.
 /// The list exists so the classification test can tell a new RPC from a classified one.
-pub const WRITE_RPCS: [&str; 65] = [
+pub const WRITE_RPCS: [&str; 71] = [
     "/fleet.v1.FleetJobs/SubmitJob",
     "/fleet.v1.FleetJobs/CancelJob",
     "/fleet.v1.FleetProfiles/CreateProfile",
@@ -176,6 +180,12 @@ pub const WRITE_RPCS: [&str; 65] = [
     "/fleet.v1.FleetCliLogin/PollCliLogin",
     "/fleet.v1.FleetCliLogin/ExchangeCliLogin",
     "/fleet.v1.FleetCliLogin/RevokeOwnCliToken",
+    "/fleet.v1.FleetAsks/AnswerAsk",
+    "/fleet.v1.FleetAsks/ReopenAsk",
+    "/fleet.v1.FleetOwnBox/AddOwnBox",
+    "/fleet.v1.FleetOwnBox/RemoveOwnBox",
+    "/fleet.v1.FleetOwnBoxEnrol/ExchangeOwnBoxCode",
+    "/fleet.v1.FleetOwnBoxEnrol/RenewOwnBoxToken",
 ];
 
 /// Whether a gRPC path is in [`READ_RPCS`]. Fails closed: any other path is a write.
@@ -405,12 +415,16 @@ mod tests {
 
     use super::*;
 
-    const PROTO: &str = include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto");
+    const PROTOS: [&str; 3] = [
+        include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/ask.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/own_box.proto"),
+    ];
 
     fn proto_rpcs() -> Vec<String> {
         let mut service = None;
         let mut rpcs = Vec::new();
-        for line in PROTO.lines().map(str::trim) {
+        for line in PROTOS.iter().flat_map(|proto| proto.lines()).map(str::trim) {
             if let Some(rest) = line.strip_prefix("service ") {
                 service = rest.split_whitespace().next();
             } else if let Some(rest) = line.strip_prefix("rpc ") {
@@ -441,7 +455,7 @@ mod tests {
         assert_eq!(unclassified, Vec::<&str>::new());
         let known: BTreeSet<&str> = rpcs.iter().map(String::as_str).collect();
         for listed in READ_RPCS.iter().chain(&WRITE_RPCS) {
-            assert!(known.contains(listed), "{listed} is not in fleet.proto");
+            assert!(known.contains(listed), "{listed} is not in a proto file");
         }
     }
 

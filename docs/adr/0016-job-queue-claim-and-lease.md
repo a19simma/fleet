@@ -1,6 +1,6 @@
 # Job queue, claim and lease
 
-Status: Accepted. Amended by ADR-0088: the KEDA seam is replaced by a reconciler in fleet-server that drives box pods from its own queue state, and the pull-only rule holds. The pueue runner, `CLAIMED` state, heartbeat lease and `retry_on_lost` are superseded by ADR-0020 (built, run by the daemon) and ADR-0021 (built in the server and the daemon).
+Status: Accepted. Amended by ADR-0088: the KEDA seam is replaced by a reconciler in fleet-server that drives box pods from its own queue state, and the pull-only rule holds. The pueue runner, `CLAIMED` state, heartbeat lease and `retry_on_lost` are superseded by ADR-0020 (built, run by the daemon) and ADR-0021 (built in the server and the daemon). Amended by ADR-0102.
 
 A KEDA work queue will later feed Jobs, each a prompt. The first design choices fix how a Box gets work and how a lost Box is told from a slow one.
 
@@ -51,3 +51,7 @@ Accepted 2026-10-24: ADR-0020 and ADR-0021 build this seam and supersede the par
 - **An external broker (SQS, NATS JetStream).** A second stateful service and a second source of truth for Job status.
 - **Server pushes work to Boxes.** Needs an inbound path to each Box and a reachable-Box check before dispatch.
 - **Automatic retry of `LOST` Jobs.** May rerun side effects such as pushes.
+
+## Amendment 2026-11-22 (ADR-0102)
+
+The `PollAsk` long poll is a pull from fleetd. The server still never connects to a box (ADR-0102).

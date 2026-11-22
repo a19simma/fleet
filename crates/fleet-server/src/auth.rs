@@ -116,6 +116,20 @@ pub const BOX_TOKENS_NEED_USER_TOKEN: &str =
 
 const MY_BOX: &str = "/fleet.v1.FleetMyBox/";
 
+const ASK_WORKER: &str = "/fleet.v1.FleetAskWorker/";
+
+const ASKS: &str = "/fleet.v1.FleetAsks/";
+
+const OWN_BOX: &str = "/fleet.v1.FleetOwnBox/";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the ask RPCs.
+pub const ASKS_NEED_USER_TOKEN: &str = "a per-user API token or a session is required for asks";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage own
+/// boxes.
+pub const OWN_BOX_NEEDS_USER_TOKEN: &str =
+    "a per-user API token or a session is required to manage your own boxes";
+
 const LOGINS: &str = "/fleet.v1.FleetLogins/";
 
 const REPORT_LOGIN: &str = "/fleet.v1.FleetLogins/ReportLogin";
@@ -156,12 +170,16 @@ pub const OUT_OF_SCOPE: &str = "bearer token not valid for this service";
 /// The fixed `UNAUTHENTICATED` reason for a missing, unknown or revoked bearer token.
 pub const BEARER_INVALID: &str = "missing or invalid bearer token";
 
-/// The three `FleetCliLogin` RPCs any caller may reach (ADR-0098). The auth layer ignores every
-/// credential on these paths. Any other path of the service is unknown and refused.
-pub const ANONYMOUS_RPCS: [&str; 3] = [
+/// The five RPCs any caller may reach.
+///
+/// Three belong to `FleetCliLogin` (ADR-0098) and two to `FleetOwnBoxEnrol` (ADR-0106). The auth layer ignores every credential on these paths. Any other path
+/// of those services is unknown and refused.
+pub const ANONYMOUS_RPCS: [&str; 5] = [
     "/fleet.v1.FleetCliLogin/StartCliLogin",
     "/fleet.v1.FleetCliLogin/PollCliLogin",
     "/fleet.v1.FleetCliLogin/ExchangeCliLogin",
+    "/fleet.v1.FleetOwnBoxEnrol/ExchangeOwnBoxCode",
+    "/fleet.v1.FleetOwnBoxEnrol/RenewOwnBoxToken",
 ];
 
 /// The one `FleetCliLogin` RPC that acts for a person.
@@ -235,6 +253,7 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(REVOKE_CLI_NEEDS_USER_TOKEN)
     } else if path.starts_with(INGEST)
         || path.starts_with(WORKER)
+        || path.starts_with(ASK_WORKER)
         || path == REPORT_LOGIN
         || path == SERVE_SHELL
     {
@@ -265,6 +284,10 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(SHELL_NEEDS_USER_TOKEN)
     } else if path.starts_with(MY_BOX) {
         Requirement::Person(MY_BOX_NEEDS_USER_TOKEN)
+    } else if path.starts_with(ASKS) {
+        Requirement::Person(ASKS_NEED_USER_TOKEN)
+    } else if path.starts_with(OWN_BOX) {
+        Requirement::Person(OWN_BOX_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {
         Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
     } else if path.starts_with(ACCOUNT) {
@@ -749,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_exact_cli_login_paths_are_anonymous() {
+    fn only_the_five_exact_paths_are_anonymous() {
         for path in ANONYMOUS_RPCS {
             assert_eq!(requirement(path), Requirement::Anonymous, "{path}");
         }
@@ -759,6 +782,11 @@ mod tests {
             "/fleet.v1.FleetCliLogin/startcliLogin",
             "/fleet.v1.FleetCliLogin/Other",
             "//fleet.v1.FleetCliLogin/StartCliLogin",
+            "/fleet.v1.FleetOwnBoxEnrol/",
+            "/fleet.v1.FleetOwnBoxEnrol/ExchangeOwnBoxCode/",
+            "/fleet.v1.FleetOwnBoxEnrol/exchangeOwnBoxCode",
+            "/fleet.v1.FleetOwnBoxEnrol/Other",
+            "//fleet.v1.FleetOwnBoxEnrol/RenewOwnBoxToken",
         ] {
             assert_eq!(requirement(path), Requirement::Unknown, "{path}");
         }
@@ -766,6 +794,19 @@ mod tests {
             requirement(REVOKE_OWN_CLI_TOKEN),
             Requirement::Person(_)
         ));
+        assert_eq!(
+            requirement("/fleet.v1.FleetAskWorker/PollAsk"),
+            Requirement::Box
+        );
+        for path in [
+            "/fleet.v1.FleetAsks/AnswerAsk",
+            "/fleet.v1.FleetOwnBox/AddOwnBox",
+        ] {
+            assert!(
+                matches!(requirement(path), Requirement::Person(_)),
+                "{path}"
+            );
+        }
     }
 
     #[test]

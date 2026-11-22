@@ -667,14 +667,31 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetCliLogin", "PollCliLogin:anonymous"),
     ("FleetCliLogin", "ExchangeCliLogin:anonymous"),
     ("FleetCliLogin", "RevokeOwnCliToken:scoped"),
+    ("FleetAskWorker", "SubmitAsk:box-only"),
+    ("FleetAskWorker", "PutAskImage:box-only"),
+    ("FleetAskWorker", "PollAsk:box-only"),
+    ("FleetAsks", "ListAsks:scoped"),
+    ("FleetAsks", "GetAsk:scoped"),
+    ("FleetAsks", "AnswerAsk:scoped"),
+    ("FleetAsks", "ReopenAsk:scoped"),
+    ("FleetAsks", "GetAskImage:scoped"),
+    ("FleetOwnBox", "AddOwnBox:scoped"),
+    ("FleetOwnBox", "ListOwnBoxes:scoped"),
+    ("FleetOwnBox", "RemoveOwnBox:scoped"),
+    ("FleetOwnBoxEnrol", "ExchangeOwnBoxCode:anonymous"),
+    ("FleetOwnBoxEnrol", "RenewOwnBoxToken:anonymous"),
 ];
 
 #[test]
 fn every_rpc_in_the_proto_is_classified() {
-    let proto = include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto");
+    let protos = [
+        include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/ask.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/own_box.proto"),
+    ];
     let mut found = Vec::new();
     let mut service = "";
-    for line in proto.lines().map(str::trim) {
+    for line in protos.iter().flat_map(|proto| proto.lines()).map(str::trim) {
         if let Some(rest) = line.strip_prefix("service ") {
             service = rest.trim_end_matches('{').trim();
         } else if let Some(rest) = line.strip_prefix("rpc ") {

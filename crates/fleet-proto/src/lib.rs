@@ -864,6 +864,27 @@ pub const MAX_IMPORT_TEXT_BYTES: usize = 524_288;
 /// Most bytes an export may hold in `tasks_json`. A larger project is refused.
 pub const MAX_EXPORT_TASKS_BYTES: usize = 3_145_728;
 
+/// `FAILED_PRECONDITION` message: an `AnswerAsk` named a version that is not the newest, or the
+/// Ask is no longer open.
+pub const ERR_ASK_STALE: &str = "ask is not open at that version";
+
+/// `FAILED_PRECONDITION` message: an image RPC or an image reference while Ask images are off
+/// (ADR-0103).
+pub const ERR_ASK_IMAGES_DISABLED: &str = "ask images are not enabled";
+
+/// `NOT_FOUND` message for every Ask the caller does not own or that does not exist.
+pub const ERR_ASK_NOT_FOUND: &str = "ask not found";
+
+/// `RESOURCE_EXHAUSTED` message: a Job or User reached an Ask cap (ADR-0101).
+pub const ERR_ASK_LIMIT: &str = "too many asks";
+
+/// `FAILED_PRECONDITION` message: the Ask reached its reroll cap.
+pub const ERR_ASK_REROLL_CAP: &str = "ask reached its reroll cap";
+
+/// `PERMISSION_DENIED` message for every refusal of an own-box code or token on the anonymous
+/// arm (ADR-0106). One message for an unknown, used, expired or revoked credential.
+pub const ERR_OWN_BOX_REFUSED: &str = "own box enrolment refused";
+
 #[cfg(test)]
 mod update_host_tests {
     use super::*;

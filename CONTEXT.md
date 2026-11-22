@@ -286,7 +286,7 @@ The static **Box token** `FLEET_TOKEN`, held by every Box that has no **Per-Box 
 _Avoid_: global token
 
 **Needs me**:
-The **Status** of a thing that waits on a **User** act: a Job that needs input, or a Box with state **never** or no heartbeat (ADR-0070, ADR-0071).
+The **Status** of a thing that waits on a **User** act: a pending **Ask**, a Job that has one or otherwise needs input, or a Box with state **never** or no heartbeat (ADR-0070, ADR-0071, ADR-0101).
 
 **Status**:
 One of a closed set of seven words shown with a glyph: Needs me, Failed, Lost, Running, Queued, Done, Inactive. An unknown state maps to Inactive. Sorting follows that order. `DESIGN.md` defines the glyphs (ADR-0070).
@@ -577,6 +577,36 @@ The version and hash of one **Instruction layer** recorded on a Job: Platform at
 
 **Composed instructions**:
 The Platform layer, Profile and Box layer text in that order, that fleetd writes as `CLAUDE.md` with context import lines last, or as `AGENTS.md` with the context text inline (ADR-0080, Proposed).
+
+**Ask**:
+A request from a running **Job** to its owner: a **Decision** or a **Plan**. The owner answers from a phone or the CLI. An answer is data to the model, never a permission grant (ADR-0101).
+_Avoid_: prompt, approval request, question
+
+**Decision**:
+An **Ask** kind with 2 to 5 options. Not an entry of `docs/decisions.md` and not a **Defer** (ADR-0101).
+_Avoid_: poll, vote
+
+**Plan**:
+An **Ask** kind with steps, risks and embedded **Decisions**. It is never approved on its own at expiry (ADR-0101).
+
+**Reroll**:
+The owner asks the Job for new options or a new plan. The **Ask** keeps its id and its version grows by one. Three rerolls at most (ADR-0101).
+
+**Steer**:
+Approve a **Plan** with text or per-step edits that the Job must follow (ADR-0101).
+
+**Ask image**:
+A validated PNG, JPEG or WebP on an option or a step. Refused until images are enabled (ADR-0103).
+
+**Own Box**:
+A fleetd on a **User**'s own hardware, named `own-<n>`, serving that one User (ADR-0105).
+_Avoid_: self-hosted box, BYO box
+
+**Own-box enrol code**:
+A one-time 128-bit code that enrols an **Own Box**. It is distinct from the **Sign-in code** and from the passkey device code (ADR-0106).
+
+**AWAITING_INPUT**:
+The phase of a **Job** that waits on an open **Ask**. `JobState` is unchanged (ADR-0102).
 
 ## Relationships
 
