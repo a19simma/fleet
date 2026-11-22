@@ -1,0 +1,632 @@
+//! The box lifecycle passes of the manager (ADR-0111): pause, resume and the scratch and home
+//! expiry, against Postgres and `FakePlatform`. They need a Postgres superuser URL in
+//! `DATABASE_URL`. Timer tests move stored timestamps with SQL, since the server reads the
+//! Postgres clock.
+
+#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fleet_core::BoxName;
+use fleet_server::boxes::lifecycle::HOME_EXPIRED_REASON;
+use fleet_server::boxes::platform::fake::Op;
+use fleet_server::boxes::{
+    BoxManager, BoxManagerError, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
+    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList, PvcState, VolumeKind,
+};
+use fleet_server::cred::admin::{AdminCommand, run};
+use fleet_server::cred::users::{EnrolTtl, Users};
+use fleet_server::managed_box::{ManagedBox, ManagedBoxState, ManagedBoxes, PodName, PodUid};
+use fleet_server::owner_volume::OwnerVolumes;
+use fleet_server::store::Store;
+use sqlx::PgPool;
+
+const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const SPEC: &str = r#"{"key":"k","question":"Use sqlite or postgres?","why":"w","options":[{"key":"pg","label":"Postgres","detail":"d","consequence":"c"},{"key":"lite","label":"SQLite","detail":"d","consequence":"c"}]}"#;
+
+struct Shared(Arc<FakePlatform>);
+
+impl BoxPlatform for Shared {
+    fn ensure_home_pvc(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.ensure_home_pvc(spec)
+    }
+
+    fn create_pod(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<CreatedPod, PlatformError>> + Send {
+        self.0.create_pod(spec)
+    }
+
+    fn delete_pod(
+        &self,
+        name: &ManagedBoxName,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.delete_pod(name)
+    }
+
+    fn delete_home_pvc(
+        &self,
+        owner: OwnerId,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.delete_home_pvc(owner)
+    }
+
+    fn ensure_scratch_pvc(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.ensure_scratch_pvc(spec)
+    }
+
+    fn delete_scratch_pvc(
+        &self,
+        owner: OwnerId,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.delete_scratch_pvc(owner)
+    }
+
+    fn get_pvc_state(
+        &self,
+        owner: OwnerId,
+        kind: VolumeKind,
+    ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
+        self.0.get_pvc_state(owner, kind)
+    }
+
+    fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
+        self.0.list_pods()
+    }
+}
+
+struct Rig {
+    manager: BoxManager<Shared>,
+    fake: Arc<FakePlatform>,
+    boxes: ManagedBoxes,
+    users: Users,
+    pool: PgPool,
+}
+
+fn config(lifecycle: bool) -> BoxesConfig {
+    BoxesConfig::new(BoxesSettings::defaults(format!(
+        "registry.example.org/fleet/box@sha256:{HEX}"
+    )))
+    .unwrap()
+    .with_scratch_persistent(lifecycle)
+}
+
+fn rig_with(pool: PgPool, lifecycle: bool, slots: usize) -> Rig {
+    let fake = Arc::new(FakePlatform::new());
+    let manager = BoxManager::new(pool.clone(), Shared(Arc::clone(&fake)), config(lifecycle))
+        .with_slots(slots)
+        .with_resume_backoff(Duration::from_millis(1), Duration::from_millis(1));
+    Rig {
+        manager,
+        fake,
+        boxes: ManagedBoxes::new(pool.clone()),
+        users: Users::new(pool.clone()),
+        pool,
+    }
+}
+
+fn rig(pool: PgPool) -> Rig {
+    rig_with(pool, true, 10)
+}
+
+async fn user(rig: &Rig, name: &str) -> OwnerId {
+    let id = run(&rig.pool, &AdminCommand::CreateUser(name.into()), "op")
+        .await
+        .unwrap()
+        .user_id;
+    OwnerId::new(id).unwrap()
+}
+
+async fn enrol(rig: &Rig, row: &ManagedBox) {
+    rig.users
+        .enrol_box(
+            &PodName::new(row.pod_name.as_deref().unwrap()).unwrap(),
+            &PodUid::new(row.pod_uid.as_deref().unwrap()).unwrap(),
+            None,
+            EnrolTtl::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
+    let created = rig.manager.create_for_user(owner).await.unwrap();
+    enrol(rig, &created).await;
+    let row = rig.boxes.get(created.id).await.unwrap().unwrap();
+    assert_eq!(row.state, ManagedBoxState::Ready);
+    row
+}
+
+async fn state(rig: &Rig, id: i64) -> ManagedBoxState {
+    rig.boxes.get(id).await.unwrap().unwrap().state
+}
+
+async fn backdate_ready(rig: &Rig, id: i64, secs: i64) {
+    sqlx::query("UPDATE managed_box SET ready_at = now() - $2 * interval '1 second' WHERE id = $1")
+        .bind(id)
+        .bind(secs)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+}
+
+async fn job(rig: &Rig, job_id: &str, owner: OwnerId, box_name: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, box, attempt, \
+         lease_expires_at, user_id) VALUES ($1, 'p', 'r', 'main', 'b', false, $4, $2, 1, \
+         CASE WHEN $4 = 'RUNNING' THEN now() + interval '120 seconds' END, $3)",
+    )
+    .bind(job_id)
+    .bind(box_name)
+    .bind(owner.get())
+    .bind(state)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+async fn open_ask(rig: &Rig, job_id: &str, owner: OwnerId) {
+    sqlx::query(
+        "INSERT INTO ask (ask_id, job_id, attempt, user_id, kind, state, title, expires_at, created_at) \
+         VALUES ($1, $2, 1, $3, 'decision', 'open', 't', now() + interval '1 day', \
+         now() - interval '2 hours')",
+    )
+    .bind(format!("ask-{job_id}"))
+    .bind(job_id)
+    .bind(owner.get())
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ask_version (ask_id, version, job_id, spec_json, created_at) \
+         VALUES ($1, 1, $2, $3, now() - interval '2 hours')",
+    )
+    .bind(format!("ask-{job_id}"))
+    .bind(job_id)
+    .bind(SPEC)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+async fn ack(rig: &Rig, job_id: &str, age_secs: i64) {
+    sqlx::query(
+        "UPDATE jobs SET checkpoint_branch = 'fleet-wip/j', checkpoint_sha = $2, \
+         claude_session_id = 'sess-1', \
+         checkpoint_acked_at = now() - $3 * interval '1 second' WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .bind(SHA)
+    .bind(age_secs)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+async fn waiting(rig: &Rig, job_id: &str, owner: OwnerId, row: &ManagedBox, ack_age: i64) {
+    job(rig, job_id, owner, row.name.as_str(), "RUNNING").await;
+    open_ask(rig, job_id, owner).await;
+    ack(rig, job_id, ack_age).await;
+}
+
+async fn answer(rig: &Rig, job_id: &str) {
+    sqlx::query("UPDATE ask SET state = 'answered', answered_at = now() WHERE ask_id = $1")
+        .bind(format!("ask-{job_id}"))
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ask_version SET outcome_json = '{\"outcome\":\"pick\",\"key\":\"pg\",\"note\":\"use 17\"}' \
+         WHERE ask_id = $1",
+    )
+    .bind(format!("ask-{job_id}"))
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+async fn job_state(rig: &Rig, job_id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = $1")
+        .bind(job_id)
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap()
+}
+
+async fn set_clocks(rig: &Rig, owner: OwnerId, scratch_secs: i64, home_secs: i64) {
+    sqlx::query(
+        "UPDATE owner_volume SET scratch_expires_at = now() + $2 * interval '1 second', \
+         home_expires_at = now() + $3 * interval '1 second' WHERE owner_user_id = $1",
+    )
+    .bind(owner.get())
+    .bind(scratch_secs)
+    .bind(home_secs)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+}
+
+fn count(rig: &Rig, op: Op) -> usize {
+    rig.fake.calls().into_iter().filter(|c| *c == op).count()
+}
+
+async fn paused_waiting(rig: &Rig, owner: OwnerId) -> ManagedBox {
+    let row = ready(rig, owner).await;
+    waiting(rig, "job-1", owner, &row, 11 * 60).await;
+    backdate_ready(rig, row.id, 3600).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.paused, 1);
+    assert_eq!(state(rig, row.id).await, ManagedBoxState::Paused);
+    row
+}
+
+#[sqlx::test]
+async fn an_acked_ask_pauses_after_ten_minutes_and_an_answer_resumes_on_the_same_scratch(
+    pool: PgPool,
+) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = paused_waiting(&rig, alice).await;
+
+    assert_eq!(rig.fake.pod_names().len(), 0);
+    assert!(rig.fake.has_scratch_pvc(alice));
+    assert!(rig.fake.has_home_pvc(alice));
+    let volume = OwnerVolumes::new(rig.pool.clone())
+        .get(alice.get())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(volume.scratch_expires_at.is_some() && volume.home_expires_at.is_some());
+    assert_eq!(job_state(&rig, "job-1").await, "RUNNING");
+    let ask_state: String = sqlx::query_scalar("SELECT state FROM ask WHERE job_id = 'job-1'")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(ask_state, "open");
+    let tokens: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM box_tokens WHERE box_name = $1 AND revoked_at IS NULL",
+    )
+    .bind(row.name.as_str())
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(tokens, 0);
+
+    let quiet = rig.manager.reconcile_once().await.unwrap();
+    assert!(quiet.is_quiet(), "{quiet:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Paused);
+
+    answer(&rig, "job-1").await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 1);
+    let resumed = rig.boxes.get(row.id).await.unwrap().unwrap();
+    assert_eq!(resumed.state, ManagedBoxState::Starting);
+    assert_eq!(rig.fake.pod_names(), [row.name.as_str().to_owned()]);
+    assert_eq!(job_state(&rig, "job-1").await, "QUEUED");
+    let volume = OwnerVolumes::new(rig.pool.clone())
+        .get(alice.get())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(volume.scratch_expires_at, None);
+    assert_eq!(volume.home_expires_at, None);
+    assert_eq!(count(&rig, Op::EnsureScratchPvc), 2);
+    assert_eq!(count(&rig, Op::DeleteScratchPvc), 0);
+
+    enrol(&rig, &resumed).await;
+    let name = BoxName::new(row.name.as_str()).unwrap();
+    let claimed = Store::new(rig.pool.clone())
+        .claim_job_for(&name, Some(alice.get()))
+        .await
+        .unwrap()
+        .unwrap();
+    let resume = claimed.resume.unwrap();
+    assert_eq!(resume.checkpoint_branch, "fleet-wip/j");
+    assert_eq!(resume.checkpoint_sha, SHA);
+    assert_eq!(resume.claude_session_id.as_deref(), Some("sess-1"));
+    assert!(!resume.checkpoint_missing);
+    assert_eq!(resume.question.as_deref(), Some("Use sqlite or postgres?"));
+    assert_eq!(
+        resume.answer.as_deref(),
+        Some("chose Postgres (pg): use 17")
+    );
+}
+
+#[sqlx::test]
+async fn a_box_that_has_work_or_lacks_a_fresh_ack_never_pauses(pool: PgPool) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = ready(&rig, alice).await;
+    backdate_ready(&rig, row.id, 7200).await;
+    let name = row.name.as_str();
+
+    job(&rig, "running", alice, name, "RUNNING").await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "running job"
+    );
+    sqlx::query("DELETE FROM jobs")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    job(&rig, "queued", alice, "", "QUEUED").await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "queued job"
+    );
+    sqlx::query("DELETE FROM jobs")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO shell_session (user_id, managed_box_id, target_kind, client_kind, \
+         admin_override) VALUES ($1, $2, 'box', 'fleet-cli', false)",
+    )
+    .bind(alice.get())
+    .bind(row.id)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "open shell"
+    );
+    sqlx::query("UPDATE shell_session SET ended_at = now(), end_reason = 'exited'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    job(&rig, "ask", alice, name, "RUNNING").await;
+    open_ask(&rig, "ask", alice).await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready, "no ack");
+
+    ack(&rig, "ask", 7200 + 60).await;
+    sqlx::query("UPDATE ask_version SET created_at = now() - interval '1 hour'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET checkpoint_acked_at = now() - interval '2 hours'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "ack older than the ask"
+    );
+    assert_eq!(count(&rig, Op::DeletePod), 0);
+}
+
+#[sqlx::test]
+async fn the_ask_and_idle_timers_each_hold_until_just_after_their_edge(pool: PgPool) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = ready(&rig, alice).await;
+
+    backdate_ready(&rig, row.id, 15 * 60 - 20).await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "idle before"
+    );
+    backdate_ready(&rig, row.id, 15 * 60 + 20).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.paused, 1);
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Paused,
+        "idle after"
+    );
+
+    let bob = user(&rig, "bob").await;
+    let row = ready(&rig, bob).await;
+    backdate_ready(&rig, row.id, 7200).await;
+    waiting(&rig, "job-b", bob, &row, 10 * 60 - 20).await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Ready,
+        "ask before"
+    );
+    ack(&rig, "job-b", 10 * 60 + 20).await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(
+        state(&rig, row.id).await,
+        ManagedBoxState::Paused,
+        "ask after"
+    );
+}
+
+#[sqlx::test]
+async fn with_the_flag_off_an_idle_box_stays_and_no_scratch_call_is_made(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = ready(&rig, alice).await;
+    backdate_ready(&rig, row.id, 7200).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert!(report.is_quiet());
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert_eq!(count(&rig, Op::EnsureScratchPvc), 0);
+    assert!(
+        OwnerVolumes::new(rig.pool.clone())
+            .get(alice.get())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test]
+async fn a_paused_box_holds_no_slot_but_blocks_a_second_box_for_its_owner(pool: PgPool) {
+    let rig = rig_with(pool, true, 1);
+    let alice = user(&rig, "alice").await;
+    let bob = user(&rig, "bob").await;
+    let row = paused_waiting(&rig, alice).await;
+
+    assert!(matches!(
+        rig.manager.create_for_user(alice).await,
+        Err(BoxManagerError::OwnerHasLiveBox)
+    ));
+    let other = rig.manager.create_for_user(bob).await.unwrap();
+    assert_eq!(other.state, ManagedBoxState::Starting);
+
+    answer(&rig, "job-1").await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 0);
+    assert_eq!(report.resume_waiting, 1);
+    let stuck = rig.boxes.get(row.id).await.unwrap().unwrap();
+    assert_eq!(stuck.state, ManagedBoxState::Paused);
+    assert_eq!(job_state(&rig, "job-1").await, "RUNNING");
+    assert!(rig.manager.waiting_for_slot(&stuck).await.unwrap());
+
+    rig.manager.delete_box(other.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 1);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert_eq!(job_state(&rig, "job-1").await, "QUEUED");
+}
+
+#[sqlx::test]
+async fn an_expired_scratch_is_deleted_and_a_resume_that_follows_recreates_it(pool: PgPool) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = paused_waiting(&rig, alice).await;
+
+    set_clocks(&rig, alice, 30, 3600).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.scratch_deleted, 0, "just before");
+    assert!(rig.fake.has_scratch_pvc(alice));
+
+    set_clocks(&rig, alice, -30, 3600).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.scratch_deleted, 1, "just after");
+    assert!(!rig.fake.has_scratch_pvc(alice));
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Paused);
+
+    answer(&rig, "job-1").await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 1);
+    assert!(rig.fake.has_scratch_pvc(alice));
+}
+
+#[sqlx::test]
+async fn a_resume_that_wins_the_race_keeps_the_expired_scratch(pool: PgPool) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = paused_waiting(&rig, alice).await;
+
+    set_clocks(&rig, alice, -30, 3600).await;
+    answer(&rig, "job-1").await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 1);
+    assert_eq!(report.scratch_deleted, 0);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert!(rig.fake.has_scratch_pvc(alice));
+    assert_eq!(count(&rig, Op::DeleteScratchPvc), 0);
+}
+
+#[sqlx::test]
+async fn a_lost_pod_starts_the_owner_clocks_and_a_stray_pod_of_a_paused_row_is_deleted(
+    pool: PgPool,
+) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = ready(&rig, alice).await;
+    let name = ManagedBoxName::new(row.name.as_str()).unwrap();
+    rig.fake.delete_pod(&name).await.unwrap();
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.lost, 1);
+    let volume = OwnerVolumes::new(rig.pool.clone())
+        .get(alice.get())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(volume.scratch_expires_at.is_some() && volume.home_expires_at.is_some());
+
+    let bob = user(&rig, "bob").await;
+    let paused = paused_waiting_job(&rig, bob).await;
+    let spec = BoxSpec::new(paused.name.as_str(), bob.get()).unwrap();
+    rig.fake.create_pod(&spec).await.unwrap();
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(rig.fake.pod_names().len(), 0);
+    assert_eq!(state(&rig, paused.id).await, ManagedBoxState::Paused);
+}
+
+async fn paused_waiting_job(rig: &Rig, owner: OwnerId) -> ManagedBox {
+    let row = ready(rig, owner).await;
+    waiting(rig, "job-2", owner, &row, 11 * 60).await;
+    backdate_ready(rig, row.id, 3600).await;
+    rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(state(rig, row.id).await, ManagedBoxState::Paused);
+    row
+}
+
+#[sqlx::test]
+async fn home_expiry_deletes_the_volumes_fails_the_waiting_job_and_lets_the_owner_add_a_box(
+    pool: PgPool,
+) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    let row = paused_waiting(&rig, alice).await;
+    sqlx::query(
+        "INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, host, \
+         label, login_state, login_checked_at, login_box) \
+         VALUES ($1, 'claude_login', 'resident', NULL, NULL, '', 'claude', 'main', 'ready', now(), $2)",
+    )
+    .bind(alice.get())
+    .bind(row.name.as_str())
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    set_clocks(&rig, alice, -60, 30).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.home_expired, 0, "just before");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Paused);
+
+    set_clocks(&rig, alice, -60, -30).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.home_expired, 1, "just after");
+    let gone = rig.boxes.get(row.id).await.unwrap().unwrap();
+    assert_eq!(gone.state, ManagedBoxState::Gone);
+    assert_eq!(gone.retire_reason.as_deref(), Some("home_expired"));
+    assert!(!rig.fake.has_home_pvc(alice));
+    assert!(!rig.fake.has_scratch_pvc(alice));
+    assert_eq!(job_state(&rig, "job-1").await, "FAILED");
+    let error: String = sqlx::query_scalar("SELECT error FROM jobs WHERE job_id = 'job-1'")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(error, HOME_EXPIRED_REASON);
+    let login: String =
+        sqlx::query_scalar("SELECT login_state FROM credentials WHERE kind = 'claude_login'")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+    assert_eq!(login, "auth_failed");
+
+    let fresh = rig.manager.create_for_user(alice).await.unwrap();
+    assert_eq!(fresh.state, ManagedBoxState::Starting);
+    assert!(rig.fake.has_home_pvc(alice));
+}

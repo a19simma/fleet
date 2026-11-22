@@ -2,11 +2,14 @@
 //! [`BoxPlatform`] seam over the Kubernetes API (ADR-0088, ADR-0091).
 
 pub mod config;
+pub mod lifecycle;
 pub mod manager;
 pub mod platform;
 pub mod spec;
 
-pub use config::{BoxesConfig, BoxesSettings, ConfigError, ImageRef, ScratchAccessMode};
+pub use config::{
+    BoxesConfig, BoxesSettings, ConfigError, ImageRef, LifecycleConfig, ScratchAccessMode,
+};
 pub use manager::{
     BOX_SLOTS, BOXES_LOCK_KEY, BoxControl, BoxManager, BoxManagerError, RECONCILE_INTERVAL,
     ReconcileReport, START_BOUND_SECS, run_reconciler,

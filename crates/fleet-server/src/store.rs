@@ -1737,6 +1737,12 @@ impl Store {
             .await?;
         let mut job = job_from_row(&row)?;
         checked_layer_pins(&mut job)?;
+        job.resume = crate::checkpoint::resume_info(&mut tx, &job_id)
+            .await
+            .map_err(|e| match e {
+                crate::checkpoint::CheckpointError::Db(db) => StoreError::Database(db),
+                crate::checkpoint::CheckpointError::Lease => StoreError::OutOfRange("resume info"),
+            })?;
         tx.commit().await?;
         Ok(Some(job))
     }

@@ -9,7 +9,9 @@
 
 use std::fmt;
 
-use sqlx::PgPool;
+use fleet_proto::v1::ResumeInfo;
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
 
 use crate::ask::JobLease;
 
@@ -28,6 +30,19 @@ AND state = 'RUNNING' AND lease_expires_at > now()";
 const MARK_MISSING: &str = "\
 UPDATE jobs SET checkpoint_missing = true WHERE job_id = $1 AND checkpoint_acked_at IS NULL \
 AND state IN ('QUEUED', 'RUNNING')";
+
+type ResumeSource = (Option<String>, Option<String>, Option<String>, bool);
+
+const RESUME_SOURCE: &str = "\
+SELECT checkpoint_branch, checkpoint_sha, claude_session_id, checkpoint_missing \
+FROM jobs WHERE job_id = $1 AND attempt > 1 \
+AND (checkpoint_acked_at IS NOT NULL OR checkpoint_missing)";
+
+const LATEST_ASK: &str = "\
+SELECT v.spec_json, v.outcome_json FROM ask a \
+JOIN ask_version v ON v.ask_id = a.ask_id AND v.version = a.version \
+WHERE a.job_id = $1 AND a.parent_ask_id IS NULL AND a.state <> 'cancelled' \
+ORDER BY a.seq DESC LIMIT 1";
 
 const GET: &str = "\
 SELECT checkpoint_branch, checkpoint_sha, claude_session_id, checkpoint_acked_at::text, \
@@ -280,6 +295,93 @@ impl Checkpoints {
             },
         ))
     }
+}
+
+fn question_of(spec: &Value) -> Option<String> {
+    let text = spec.get("question").or_else(|| spec.get("summary"))?;
+    text.as_str().map(str::to_owned)
+}
+
+fn answer_of(spec: &Value, outcome: &Value) -> Option<String> {
+    let note = |outcome: &Value| {
+        outcome
+            .get("note")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(|n| format!(": {n}"))
+            .unwrap_or_default()
+    };
+    Some(match outcome.get("outcome")?.as_str()? {
+        "pick" => {
+            let key = outcome.get("key")?.as_str()?;
+            let label = spec
+                .get("options")
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|o| o.get("key").and_then(Value::as_str) == Some(key))
+                })
+                .and_then(|o| o.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or(key);
+            format!("chose {label} ({key}){}", note(outcome))
+        }
+        "dismiss" => "dismissed the question: decide and record your assumption".to_owned(),
+        "approve" => "approved".to_owned(),
+        "reject" => format!(
+            "rejected{}",
+            outcome
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        ),
+        "expired" => "no answer arrived before the question expired".to_owned(),
+        _ => return None,
+    })
+}
+
+/// The resume data of a freshly claimed Job: the checkpoint it acked or the missing flag, and
+/// the question and answer of its latest Ask. `None` for a first attempt or a Job that never
+/// checkpointed.
+///
+/// # Errors
+///
+/// Returns [`CheckpointError::Db`].
+pub(crate) async fn resume_info(
+    conn: &mut PgConnection,
+    job_id: &str,
+) -> Result<Option<ResumeInfo>, CheckpointError> {
+    let source: Option<ResumeSource> = sqlx::query_as(RESUME_SOURCE)
+        .bind(job_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some((branch, sha, session, missing)) = source else {
+        return Ok(None);
+    };
+    let ask: Option<(String, Option<String>)> = sqlx::query_as(LATEST_ASK)
+        .bind(job_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let (mut question, mut answer) = (None, None);
+    if let Some((spec_json, outcome_json)) = ask
+        && let Ok(spec) = serde_json::from_str::<Value>(&spec_json)
+    {
+        question = question_of(&spec);
+        answer = outcome_json
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|outcome| answer_of(&spec, &outcome));
+    }
+    Ok(Some(ResumeInfo {
+        checkpoint_branch: branch.unwrap_or_default(),
+        checkpoint_sha: sha.unwrap_or_default(),
+        claude_session_id: session,
+        checkpoint_missing: missing,
+        question,
+        answer,
+    }))
 }
 
 #[cfg(test)]
