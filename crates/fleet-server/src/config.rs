@@ -56,7 +56,7 @@ mod internal_client;
 mod web_origins;
 
 pub use boxes::{
-    BOX_SHELL_VAR, BOXES_ENROL_URL_VAR, BOXES_IMAGE_VAR, BOXES_NAMESPACE_VAR,
+    BOX_SHELL_VAR, BOXES_ENROL_URL_VAR, BOXES_IMAGE_VAR, BOXES_LIFECYCLE_VAR, BOXES_NAMESPACE_VAR,
     BOXES_SCRATCH_STORAGE_CLASS_VAR, BOXES_SERVER_URL_VAR, BOXES_STORAGE_CLASS_VAR,
 };
 pub use internal_client::{
@@ -687,6 +687,9 @@ pub struct Config {
     /// Whether the Box shell relay is on, from `FLEET_BOX_SHELL` (`on` or `off`, default `off`,
     /// ADR-0090). `on` needs [`Self::boxes`] and refuses start without it.
     pub box_shell: bool,
+    /// Whether the box lifecycle is on, from `FLEET_BOXES_LIFECYCLE` (`on` or `off`, default
+    /// `off`, ADR-0111). `on` needs [`Self::boxes`] and refuses start without it.
+    pub boxes_lifecycle: bool,
     /// Who may call the internal listener (`FLEET_INTERNAL_CLIENTS`, `FLEET_INTERNAL_ISSUER`,
     /// `FLEET_INTERNAL_JWKS_URL`, `FLEET_INTERNAL_CA_FILE`, `FLEET_INTERNAL_TOKEN_FILE`). `Some`
     /// exactly when [`Self::internal_listen`] or [`Self::enrol_listen`] is: the internal listener
@@ -1247,6 +1250,7 @@ impl Config {
         let listeners = internal_client::resolve(&lookup)?;
         let boxes = boxes::resolve(&lookup)?;
         let box_shell = boxes::resolve_shell(&lookup, boxes.is_some())?;
+        let boxes_lifecycle = boxes::resolve_lifecycle(&lookup, boxes.is_some())?;
         if boxes.is_some() && listeners.enrol.is_none() {
             return Err(ConfigError::Invalid {
                 var: BOXES_IMAGE_VAR,
@@ -1266,6 +1270,7 @@ impl Config {
             enrol_listen: listeners.enrol,
             boxes,
             box_shell,
+            boxes_lifecycle,
             internal_client: listeners.identity,
             database_url: Secret::new(database_url),
             token,

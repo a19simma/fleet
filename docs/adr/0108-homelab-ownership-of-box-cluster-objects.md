@@ -1,6 +1,6 @@
 # Homelab ownership of the box cluster objects
 
-Status: Accepted 2026-11-22, not wired end to end. Amends 0025 and 0088.
+Status: Accepted 2026-11-22, not wired end to end. Amends 0025 and 0088. Amended by ADR-0111 (2026-11-22).
 
 ## Context
 
@@ -12,9 +12,13 @@ Homelab owns the static box cluster objects and applies them through GitOps from
 
 Storage uses the classes that already exist in the cluster: `longhorn` for the box home and `lvm-local-nvme` for scratch. `infra/deployment.yaml` names them through `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS`. The fleet-owned StorageClass objects and the loop-device PVs (`deploy/boxes/storageclass.yaml`, `loop-pvs.sh`, `loop-pvs.yaml`, `reset-slot.sh`) are superseded and kept only as history.
 
-Homelab also adds the gateway route `https://fleet-enrol.simonmalm.com` to the enrol Service port. The quota (11 pods, 21 PVCs) and the `fleet-box-static` namespace are homelab's.
+Homelab also adds the gateway route `https://fleet-enrol.simonmalm.com` to the enrol Service port. The quota (11 pods, 21 PVCs, raised to 24 PVCs by ADR-0111) and the `fleet-box-static` namespace are homelab's.
 
 ## Alternatives rejected
 
 - Operator repo app with a wider Argo CD project: a larger authority grant for a closed pre-alpha.
 - Hand apply: no drift correction.
+
+## Amendment 2026-11-22 (ADR-0111)
+
+The lifecycle adds these cluster objects for homelab to apply before `FLEET_BOXES_LIFECYCLE` goes on: the PVC quota of 24 and scratch class storage of at least 88 GB, a pod admission rule that allows PVC volumes named `^(home|scratch)-[0-9]+$` while the ephemeral rule stays during rollout, a claim policy (scratch Block, at most 8 GB, ReadWriteOncePod, owner label), and a ClusterRole with `persistentvolumes` get and patch for the fleet-server ServiceAccount with a ValidatingAdmissionPolicy that limits it to changing `persistentVolumeReclaimPolicy` on PVs bound in `fleet-boxes` with class `lvm-local-nvme`. The box Role needs no new PVC verbs. Homelab also lists the Released PVs that fleet box scratch left, 21 cluster-wide today, and deletes only those owned by `fleet-boxes`.

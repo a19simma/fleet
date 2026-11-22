@@ -9,6 +9,7 @@ use fleet_core::ProfileError;
 use fleet_core::graph;
 use fleet_core::{Envelope, Redactor};
 use fleet_proto::v1::fleet_batches_server::{FleetBatches, FleetBatchesServer};
+use fleet_proto::v1::fleet_box_lifecycle_server::{FleetBoxLifecycle, FleetBoxLifecycleServer};
 use fleet_proto::v1::fleet_box_tokens_server::{FleetBoxTokens, FleetBoxTokensServer};
 use fleet_proto::v1::fleet_capability_admin_server::{
     FleetCapabilityAdmin, FleetCapabilityAdminServer,
@@ -31,31 +32,32 @@ use fleet_proto::v1::fleet_retro_server::{FleetRetro, FleetRetroServer};
 use fleet_proto::v1::fleet_work_server::{FleetWork, FleetWorkServer};
 use fleet_proto::v1::fleet_worker_server::{FleetWorker, FleetWorkerServer};
 use fleet_proto::v1::{
-    AddHostRequest, AddRepoRequest, AddWorkDepRequest, AddWorkItemRequest, AddWorkNoteRequest,
-    ApproveHostPrivateRequest, CancelJobRequest, CancelWorkRequest, ClaimJobReply, ClaimJobRequest,
-    ClaimWorkRequest, CreateProfileRequest, CreateWorkProjectRequest, CredentialInfo,
-    DeleteCredentialReply, DeleteCredentialRequest, GetBatchReply, GetBatchRequest,
-    GetJobCredentialsReply, GetJobCredentialsRequest, GetJobEnvironmentReply,
-    GetJobEnvironmentRequest, GetJobRequest, GetJobTimingReply, GetJobTimingRequest,
-    GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
-    GetProfileRequest, GetStatsReply, GetStatsRequest, GetWorkItemReply, GetWorkItemRequest,
-    GrantCapabilityRequest, HeartbeatReply, HeartbeatRequest, HostInfo, Job, ListCapabilitiesReply,
-    ListCapabilitiesRequest, ListCredentialsReply, ListCredentialsRequest, ListFleetReply,
-    ListFleetRequest, ListHostRequestsReply, ListHostRequestsRequest, ListHostsReply,
-    ListHostsRequest, ListJobsReply, ListJobsRequest, ListProfilesReply, ListProfilesRequest,
-    ListReposReply, ListReposRequest, ListWorkDefersReply, ListWorkDefersRequest,
-    ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply, ListWorkProjectsRequest,
-    NextWorkReply, NextWorkRequest, Profile, ProfileVersion, PushEventsReply, PushEventsRequest,
-    PutCredentialRequest, QueuedEvent, ReadJobEventsReply, ReadJobEventsRequest,
-    ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest, Rejection, RemoveHostReply,
-    RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest, RemoveWorkDepRequest, RenewLeaseRequest,
-    RepoInfo, ReportAttemptRequest, ReportJobReply, ReportJobRequest, ReportShellLogReply,
-    ReportShellLogRequest, ReportTimingReply, ReportTimingRequest, ResolveWorkDeferRequest,
-    RevokeCapabilityReply, RevokeCapabilityRequest, RevokeHostPrivateRequest, SetWorkSlicesRequest,
-    ShareProfileRequest, StreamShellLogChunk, StreamShellLogRequest, SubmitBatchReply,
-    SubmitBatchRequest, SubmitJobRequest, SubmitJudgeRequest, UnblockWorkRequest,
-    UnshareProfileRequest, UserCapability, VerifyCredentialReply, VerifyCredentialRequest,
-    WorkAttempt, WorkDefer, WorkEvent, WorkItem, WorkProject,
+    AckCheckpointReply, AckCheckpointRequest, AddHostRequest, AddRepoRequest, AddWorkDepRequest,
+    AddWorkItemRequest, AddWorkNoteRequest, ApproveHostPrivateRequest, CancelJobRequest,
+    CancelWorkRequest, ClaimJobReply, ClaimJobRequest, ClaimWorkRequest, CreateProfileRequest,
+    CreateWorkProjectRequest, CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest,
+    GetBatchReply, GetBatchRequest, GetJobCredentialsReply, GetJobCredentialsRequest,
+    GetJobEnvironmentReply, GetJobEnvironmentRequest, GetJobRequest, GetJobTimingReply,
+    GetJobTimingRequest, GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply,
+    GetProfileBlobRequest, GetProfileRequest, GetStatsReply, GetStatsRequest, GetWorkItemReply,
+    GetWorkItemRequest, GrantCapabilityRequest, HeartbeatReply, HeartbeatRequest, HostInfo, Job,
+    ListCapabilitiesReply, ListCapabilitiesRequest, ListCredentialsReply, ListCredentialsRequest,
+    ListFleetReply, ListFleetRequest, ListHostRequestsReply, ListHostRequestsRequest,
+    ListHostsReply, ListHostsRequest, ListJobsReply, ListJobsRequest, ListProfilesReply,
+    ListProfilesRequest, ListReposReply, ListReposRequest, ListWorkDefersReply,
+    ListWorkDefersRequest, ListWorkItemsReply, ListWorkItemsRequest, ListWorkProjectsReply,
+    ListWorkProjectsRequest, NextWorkReply, NextWorkRequest, Profile, ProfileVersion,
+    PushEventsReply, PushEventsRequest, PutCredentialRequest, QueuedEvent, ReadJobEventsReply,
+    ReadJobEventsRequest, ReadTranscriptReply, ReadTranscriptRequest, RecordWorkDeferRequest,
+    Rejection, RemoveHostReply, RemoveHostRequest, RemoveRepoReply, RemoveRepoRequest,
+    RemoveWorkDepRequest, RenewLeaseRequest, RepoInfo, ReportAttemptRequest, ReportJobReply,
+    ReportJobRequest, ReportShellLogReply, ReportShellLogRequest, ReportTimingReply,
+    ReportTimingRequest, ResolveWorkDeferRequest, RevokeCapabilityReply, RevokeCapabilityRequest,
+    RevokeHostPrivateRequest, SetWorkSlicesRequest, ShareProfileRequest, StreamShellLogChunk,
+    StreamShellLogRequest, SubmitBatchReply, SubmitBatchRequest, SubmitJobRequest,
+    SubmitJudgeRequest, UnblockWorkRequest, UnshareProfileRequest, UserCapability,
+    VerifyCredentialReply, VerifyCredentialRequest, WorkAttempt, WorkDefer, WorkEvent, WorkItem,
+    WorkProject,
 };
 use fleet_proto::v1::{
     BoxTokenInfo, IssueBoxTokenReply, IssueBoxTokenRequest, ListBoxTokensReply,
@@ -93,6 +95,7 @@ use tower::layer::util::{Identity, Stack};
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod ask;
+mod checkpoint;
 mod cli_login;
 mod enrol;
 mod identity;
@@ -969,6 +972,16 @@ impl FleetWorker for FleetService {
         timing::report_shell_log(self.store.pool(), request.get_ref(), leased_to)
             .await
             .map(Response::new)
+    }
+}
+
+#[tonic::async_trait]
+impl FleetBoxLifecycle for FleetService {
+    async fn ack_checkpoint(
+        &self,
+        request: Request<AckCheckpointRequest>,
+    ) -> Result<Response<AckCheckpointReply>, Status> {
+        self.handle_ack_checkpoint(request).await
     }
 }
 
@@ -2656,6 +2669,7 @@ fn routes(
         fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
     let identity =
         fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
+    let box_lifecycle = FleetBoxLifecycleServer::new(service.clone());
     let ask_worker =
         fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2694,6 +2708,7 @@ fn routes(
         .add_service(cli_login)
         .add_service(identity)
         .add_service(ask_worker)
+        .add_service(box_lifecycle)
         .add_service(asks)
         .add_service(own_box)
         .add_service(own_box_enrol)

@@ -897,6 +897,7 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
         claude_login: row
             .try_get::<Option<String>, _>("claude_login")?
             .unwrap_or_default(),
+        resume: None,
         ci_retry_attempt: u32::try_from(row.try_get::<i32, _>("ci_retry_attempt")?)
             .map_err(|_| StoreError::OutOfRange("ci retry attempt"))?,
         ci_retry: row

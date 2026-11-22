@@ -270,3 +270,7 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 ## Amendment 2026-11-22 (ADR-0105)
 
 Route B holds on user hardware: unmodified `claude`, the user signs in, no server-side Claude token (ADR-0105).
+
+## Amendment 2026-11-22 (ADR-0111)
+
+Scale to zero is the `paused` state of ADR-0111, and Docker scratch is a persistent per-owner claim kept 24 hours after the pod goes. The earlier lines on ephemeral scratch and scale to zero describe superseded designs.

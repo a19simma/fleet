@@ -6,6 +6,11 @@
 //! `managed_box_one_live_per_owner` refuses a second. The row name is `sbx-<id>` and the
 //! database derives it from the id, so no row exists without it. The move to `ready` belongs
 //! to [`crate::cred::users::Users::enrol_box`] and [`ManagedBoxes::set_state`] refuses it.
+//!
+//! A `paused` row (ADR-0111) has no pod. It stays live for the unique index, so its owner
+//! cannot add a second box, and it holds no slot: [`ManagedBoxes::count_live`] skips it.
+//! [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own the two moves that change the
+//! owner's volume clocks, and [`ManagedBoxes::set_state`] refuses both.
 
 use std::fmt;
 
@@ -49,6 +54,15 @@ const SET_STATE: &str = concat!(
      WHERE id = $1 AND state = ANY($4) RETURNING ",
     columns!()
 );
+const PAUSE: &str = concat!(
+    "UPDATE managed_box SET state = 'paused', pause_deadline_at = NULL \
+     WHERE id = $1 AND state = 'ready' AND pause_deadline_at <= now() RETURNING ",
+    columns!()
+);
+const RESUME: &str = concat!(
+    "UPDATE managed_box SET state = 'creating' WHERE id = $1 AND state = 'paused' RETURNING ",
+    columns!()
+);
 const GET: &str = concat!("SELECT ", columns!(), " FROM managed_box WHERE id = $1");
 const LIST_FOR_OWNER: &str = concat!(
     "SELECT ",
@@ -62,8 +76,8 @@ const LIVE_FOR_OWNER: &str = concat!(
      AND state NOT IN ('gone', 'failed_start', 'lost')"
 );
 
-const COUNT_LIVE: &str =
-    "SELECT count(*) FROM managed_box WHERE state NOT IN ('gone', 'failed_start', 'lost')";
+const COUNT_LIVE: &str = "SELECT count(*) FROM managed_box \
+     WHERE state NOT IN ('paused', 'gone', 'failed_start', 'lost')";
 const LIVE_WITH_AGE: &str = concat!(
     "SELECT ",
     columns!(),
@@ -210,6 +224,9 @@ pub enum ManagedBoxState {
     Ready,
     /// The box is retiring.
     Draining,
+    /// The pod is deleted and the row waits for its owner's next job or answer (ADR-0111). The
+    /// row stays live for the unique index and holds no slot.
+    Paused,
     /// The pod is deleted.
     Gone,
     /// The pod never enrolled.
@@ -220,12 +237,13 @@ pub enum ManagedBoxState {
 
 impl ManagedBoxState {
     /// Every state.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Requested,
         Self::Creating,
         Self::Starting,
         Self::Ready,
         Self::Draining,
+        Self::Paused,
         Self::Gone,
         Self::FailedStart,
         Self::Lost,
@@ -239,6 +257,7 @@ impl ManagedBoxState {
             Self::Starting => "starting",
             Self::Ready => "ready",
             Self::Draining => "draining",
+            Self::Paused => "paused",
             Self::Gone => "gone",
             Self::FailedStart => "failed_start",
             Self::Lost => "lost",
@@ -256,20 +275,23 @@ impl ManagedBoxState {
         matches!(self, Self::Gone | Self::FailedStart | Self::Lost)
     }
 
-    /// Whether [`ManagedBoxes::set_state`] may move a row from `self` to `to`.
+    /// Whether the state machine has an edge from `self` to `to`.
     ///
-    /// `ready` and `requested` are never targets: enrolment owns the first and creation the
-    /// second.
+    /// [`ManagedBoxes::set_state`] allows every edge except two: `ready` to `paused` and
+    /// `paused` to `creating`, which [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own
+    /// because they change the owner's volume clocks. `ready` and `requested` are never
+    /// `set_state` targets: enrolment owns the first and creation the second.
     pub const fn can_move_to(self, to: Self) -> bool {
         use ManagedBoxState::{
-            Creating, Draining, FailedStart, Gone, Lost, Ready, Requested, Starting,
+            Creating, Draining, FailedStart, Gone, Lost, Paused, Ready, Requested, Starting,
         };
         matches!(
             (self, to),
             (Requested, Creating | FailedStart | Gone)
                 | (Creating, Starting | FailedStart | Gone | Lost)
                 | (Starting, FailedStart | Draining | Gone | Lost)
-                | (Ready, Draining | Gone | Lost)
+                | (Ready, Draining | Paused | Gone | Lost)
+                | (Paused, Creating | Gone)
                 | (Draining, Gone | Lost)
         )
     }
@@ -385,6 +407,18 @@ async fn close_tokens(
     Ok(u64::try_from(closed.len()).unwrap_or(u64::MAX))
 }
 
+fn set_state_sources(to: ManagedBoxState) -> Vec<&'static str> {
+    if to == ManagedBoxState::Paused {
+        return Vec::new();
+    }
+    ManagedBoxState::ALL
+        .into_iter()
+        .filter(|s| s.can_move_to(to))
+        .filter(|s| !(*s == ManagedBoxState::Paused && to == ManagedBoxState::Creating))
+        .map(ManagedBoxState::as_str)
+        .collect()
+}
+
 fn row(r: Row) -> Result<ManagedBox, ManagedBoxError> {
     let (
         id,
@@ -494,11 +528,7 @@ impl ManagedBoxes {
         to: ManagedBoxState,
         reason: Option<&RetireReason>,
     ) -> Result<ManagedBox, ManagedBoxError> {
-        let from: Vec<&str> = ManagedBoxState::ALL
-            .into_iter()
-            .filter(|s| s.can_move_to(to))
-            .map(ManagedBoxState::as_str)
-            .collect();
+        let from = set_state_sources(to);
         if from.is_empty() {
             return Err(ManagedBoxError::BadTransition);
         }
@@ -530,11 +560,7 @@ impl ManagedBoxes {
         to: ManagedBoxState,
         reason: Option<&RetireReason>,
     ) -> Result<ManagedBox, ManagedBoxError> {
-        let from: Vec<&str> = ManagedBoxState::ALL
-            .into_iter()
-            .filter(|s| s.can_move_to(to))
-            .map(ManagedBoxState::as_str)
-            .collect();
+        let from = set_state_sources(to);
         if from.is_empty() {
             return Err(ManagedBoxError::BadTransition);
         }
@@ -554,6 +580,97 @@ impl ManagedBoxes {
         close_tokens(&mut tx, &moved.name).await?;
         tx.commit().await?;
         Ok(moved)
+    }
+
+    /// Sets or clears the pause deadline of a `ready` row: `in_secs` from now on the database
+    /// clock, or none when `None`. Returns whether a row changed (ADR-0111).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn set_pause_deadline(
+        &self,
+        id: i64,
+        in_secs: Option<i64>,
+    ) -> Result<bool, ManagedBoxError> {
+        let done = sqlx::query(
+            "UPDATE managed_box SET pause_deadline_at = now() + $2 * interval '1 second' \
+             WHERE id = $1 AND state = 'ready'",
+        )
+        .bind(id)
+        .bind(in_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The ids of `ready` rows whose pause deadline has passed on the database clock, oldest
+    /// first, at most [`MAX_LIVE_ROWS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn past_pause_deadline(&self) -> Result<Vec<i64>, ManagedBoxError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM managed_box WHERE state = 'ready' AND pause_deadline_at <= now() \
+             ORDER BY id LIMIT $1",
+        )
+        .bind(MAX_LIVE_ROWS)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Moves a `ready` row whose pause deadline has passed to `paused`, clears the deadline,
+    /// closes the box's tokens and starts the owner's volume clocks in one transaction. The conditional update takes the
+    /// row lock, so a retire that commits first leaves nothing to pause.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::NoSuchBox`], [`ManagedBoxError::BadTransition`] when the row
+    /// is not `ready` or its deadline is unset or ahead, and [`ManagedBoxError::Db`].
+    pub async fn pause(
+        &self,
+        id: i64,
+        clocks: crate::owner_volume::VolumeTtls,
+    ) -> Result<ManagedBox, ManagedBoxError> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<Row> = sqlx::query_as(PAUSE)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(updated) = updated else {
+            drop(tx);
+            return Err(self.missing_or_stuck(id).await);
+        };
+        let paused = row(updated)?;
+        close_tokens(&mut tx, &paused.name).await?;
+        crate::owner_volume::start_clocks(&mut tx, paused.owner_user_id, clocks, true).await?;
+        tx.commit().await?;
+        Ok(paused)
+    }
+
+    /// Moves a `paused` row to `creating` and clears the owner's volume clocks in one
+    /// transaction, so an expiry that starts later finds nothing to delete. The caller holds
+    /// the create advisory lock and has checked a slot is free.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::NoSuchBox`], [`ManagedBoxError::BadTransition`] when the row
+    /// is not `paused`, and [`ManagedBoxError::Db`].
+    pub async fn resume(&self, id: i64) -> Result<ManagedBox, ManagedBoxError> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<Row> = sqlx::query_as(RESUME)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(updated) = updated else {
+            drop(tx);
+            return Err(self.missing_or_stuck(id).await);
+        };
+        let resumed = row(updated)?;
+        crate::owner_volume::clear_clocks(&mut tx, resumed.owner_user_id).await?;
+        tx.commit().await?;
+        Ok(resumed)
     }
 
     /// Sets `last_activity_at` to now on a `ready` row. Returns whether a row changed.
@@ -620,7 +737,8 @@ impl ManagedBoxes {
             .transpose()
     }
 
-    /// How many rows are not terminal. This is the number of box slots in use.
+    /// How many rows are neither terminal nor `paused`. This is the number of box slots in
+    /// use: a paused row has no pod.
     ///
     /// # Errors
     ///

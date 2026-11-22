@@ -17,7 +17,7 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 - Caps: frame size, rate, a per-User open rate (20 per minute, never refunded), a per-User and a global cap on streams that await their first frame (both answer `RESOURCE_EXHAUSTED` with one fixed text), one session per box, 15 minute idle limit, hard limit set at build time, every read bounded by `take(cap + 1)`, a fixed error string with no client value.
 - A refused open writes a `shell_session` row with end reason `REFUSED` when the box exists and the caller is not its owner and not an admin using the flag, or uses the flag without being an admin. The row holds the box id and the validated `client_kind`, never the client-supplied box name. `ListShellTargets` with `as_admin` writes an `admin_audit` row with action `shell_targets_list` (migration 0066). The server reads the caller's `is_admin` from the user row under `FOR SHARE`, not from the token, and an admin-override session re-reads it on a timer (30 seconds) and ends with `REFUSED` once the User is demoted. Inferred, not part of the design: the box row is also read `FOR SHARE`, so a box change waits for the open transaction.
 - Audit records session details only: who, box, start, end, end reason, byte counts, client kind. The server never stores keystrokes or output.
-- An open shell counts as activity. Idle scale to zero is deferred (ADR-0088), so no box scales away today.
+- An open shell counts as activity and binds the pause deadline: while a shell is open the box does not pause (ADR-0111).
 - The Claude login of ADR-0087 runs in this shell. The `fleet box setup` wizard starts `claude` in it and the User signs in in their own browser. Credentials never pass through the server.
 
 ## Server relay wire contract
@@ -40,3 +40,7 @@ systemd as PID 1 breaks `kubectl exec` in the guest, and a server that dials int
 ## Amendment 2026-11-22 (ADR-0105)
 
 The shell does not extend to own boxes in alpha (ADR-0105).
+
+## Amendment 2026-11-22 (ADR-0111)
+
+An open shell means the box has no pause deadline (ADR-0111).

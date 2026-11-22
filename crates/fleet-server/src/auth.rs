@@ -117,6 +117,7 @@ pub const BOX_TOKENS_NEED_USER_TOKEN: &str =
 const MY_BOX: &str = "/fleet.v1.FleetMyBox/";
 
 const ASK_WORKER: &str = "/fleet.v1.FleetAskWorker/";
+const BOX_LIFECYCLE: &str = "/fleet.v1.FleetBoxLifecycle/";
 
 const ASKS: &str = "/fleet.v1.FleetAsks/";
 
@@ -254,6 +255,7 @@ fn requirement(path: &str) -> Requirement {
     } else if path.starts_with(INGEST)
         || path.starts_with(WORKER)
         || path.starts_with(ASK_WORKER)
+        || path.starts_with(BOX_LIFECYCLE)
         || path == REPORT_LOGIN
         || path == SERVE_SHELL
     {
@@ -794,10 +796,12 @@ mod tests {
             requirement(REVOKE_OWN_CLI_TOKEN),
             Requirement::Person(_)
         ));
-        assert_eq!(
-            requirement("/fleet.v1.FleetAskWorker/PollAsk"),
-            Requirement::Box
-        );
+        for path in [
+            "/fleet.v1.FleetAskWorker/PollAsk",
+            "/fleet.v1.FleetBoxLifecycle/AckCheckpoint",
+        ] {
+            assert_eq!(requirement(path), Requirement::Box, "{path}");
+        }
         for path in [
             "/fleet.v1.FleetAsks/AnswerAsk",
             "/fleet.v1.FleetOwnBox/AddOwnBox",

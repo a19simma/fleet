@@ -259,7 +259,23 @@ A Box run by hand, a VM or the static pod, with a token a User issued (ADR-0069)
 _Avoid_: manual box
 
 **Box slot**:
-One unit of sandbox-node capacity, sized for one 2 vCPU, 4 GB guest. The node has 10 (ADR-0088, ADR-0091).
+One unit of sandbox-node capacity, sized for one 2 vCPU, 4 GB guest. The node has 10, and a Managed Box holds one only while it has a pod (ADR-0088, ADR-0091, ADR-0111).
+
+**Paused box**:
+A Managed Box in state `paused`: no pod and no slot, row, home volume and owner clocks kept. It still blocks a second live box for its User (ADR-0111, Proposed).
+_Avoid_: stopped box, sleeping box, scaled-to-zero box
+
+**Pause deadline**:
+The time after which the server reaper may pause a ready box: 10 minutes after the checkpoint ack of a waiting Ask, or 15 minutes after the last Job ends. A running Job, another non-terminal Job or an open Box shell means no deadline (ADR-0111).
+
+**Checkpoint branch**:
+A work-in-progress branch fleetd pushes to the forge when a Job starts waiting on an Ask, acked to the server with its commit. A box never pauses without the ack (ADR-0111).
+
+**Resume**:
+Creating a fresh pod for a Paused box, cloning its Checkpoint branch and continuing the Claude session, or a fresh session with a continue prompt carrying the question and answer (ADR-0111).
+
+**Scratch claim**:
+The one persistent 8 GB volume per User that holds workdirs and Docker data, shared by that User's pods and Jobs, kept 24 hours after the pod goes and then deleted by the server (ADR-0111).
 
 **Box shell**:
 An interactive PTY session in a Managed Box, owner-only, relayed by the server over a stream fleetd opened (ADR-0090, Proposed).
