@@ -126,3 +126,86 @@ test('offline pauses answers with a banner', async ({ page, context }) => {
 	await expectNoAxe(page);
 	await context.setOffline(false);
 });
+
+const PLAN = '/decisions/review?focus=p-plan';
+
+for (const vp of VIEWPORTS) {
+	test(`plan card fits and passes axe at ${vp.width}px`, async ({ page }) => {
+		await page.setViewportSize(vp);
+		await open(page, PLAN);
+		await expect(page.getByTestId('version-chip')).toHaveText('v2 of 2');
+		const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+		expect(overflow).toBeLessThanOrEqual(0);
+		for (const b of await page.getByTestId('action-bar').getByRole('button').all()) {
+			const box = await b.boundingBox();
+			expect(box?.height).toBeGreaterThanOrEqual(56);
+		}
+		await expectNoAxe(page);
+		await page.screenshot({ path: `test-results/shots/plan-${vp.width}.png` });
+	});
+}
+
+test('plan Approve is locked until the embedded decisions are answered', async ({ page }) => {
+	await page.clock.install();
+	await open(page, PLAN);
+	const approve = page.locator('[data-action=approve]');
+	await expect(approve).toHaveAttribute('aria-disabled', 'true');
+	await expect(approve).toHaveAccessibleDescription('Answer 2 decisions first');
+	await page.keyboard.press('Enter');
+	await expect(page.getByTestId('undo-toast')).toHaveCount(0);
+	await page.getByTestId('decisions-chip').click();
+	await expect(page.getByTestId('breadcrumb')).toContainText('Plan v2');
+	await expectNoAxe(page);
+	for (let i = 0; i < 2; i += 1) {
+		await page.locator('[data-action=accept]').click();
+		await page.clock.fastForward(100);
+	}
+	await expect(page.getByTestId('decisions-chip')).toContainText('Decisions answered');
+	await expect(approve).not.toHaveAttribute('aria-disabled', 'true');
+	await approve.click();
+	await expect(page.getByTestId('undo-toast').first()).toBeVisible();
+});
+
+test('steer sheet stages a note and marks, passes axe and restores after reload', async ({ page }) => {
+	await open(page, PLAN);
+	await page.keyboard.press('s');
+	const sheet = page.getByRole('dialog', { name: /Steer plan v2/ });
+	await expect(sheet).toBeVisible();
+	await sheet.getByLabel('Note for the job').fill('Keep it small.');
+	await sheet.getByTestId('mark-s1').getByText('Skip').click();
+	await expectNoAxe(page);
+	await sheet.getByLabel('Review step by step').check();
+	await expect(sheet.getByText('Step 1 of')).toBeVisible();
+	await expectNoAxe(page);
+	await page.keyboard.press('Escape');
+	await page.reload();
+	await expect(page.getByTestId('review')).toHaveAttribute('data-hydrated', 'true');
+	await expect(page.getByTestId('draft-chip')).toBeVisible();
+});
+
+test('versions tab shows the diff by step key and passes axe', async ({ page }) => {
+	await open(page, PLAN);
+	await page.keyboard.press('v');
+	const sheet = page.getByRole('dialog', { name: 'Plan details' });
+	await expect(sheet.getByRole('tab', { name: 'Versions', selected: true })).toBeVisible();
+	await sheet
+		.getByRole('button', { name: /Compare/ })
+		.first()
+		.click();
+	await expect(sheet.getByText(/added/).first()).toBeVisible();
+	await expectNoAxe(page);
+	await page.screenshot({ path: 'test-results/shots/plan-diff.png' });
+	await page.keyboard.press('Escape');
+	await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('reject sheet confirms with a reason and holds for undo', async ({ page }) => {
+	await page.clock.install();
+	await open(page, PLAN);
+	await page.keyboard.press('x');
+	const sheet = page.getByRole('dialog', { name: 'Reject plan' });
+	await expectNoAxe(page);
+	await sheet.getByLabel('Reason (optional)').fill('Too big.');
+	await sheet.getByRole('button', { name: 'Reject plan' }).click();
+	await expect(page.getByTestId('undo-toast')).toContainText('Rejected');
+});

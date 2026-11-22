@@ -7,7 +7,8 @@ Every gesture has a button and a key.
 	import { onMount, tick } from 'svelte';
 	import type { BarAction } from '#lib/asks/bar.js';
 	import { deadline, deadlineUrgent, letter } from '#lib/asks/format.js';
-	import { pickOutcome } from '#lib/asks/outcome.js';
+	import { lockReason } from '#lib/asks/plan.js';
+	import { pickOutcome, rejectOutcome, steerOutcome } from '#lib/asks/outcome.js';
 	import type { ReviewSession } from '#lib/asks/review.svelte.js';
 	import { swipe } from '#lib/asks/swipe.js';
 	import type { Commit } from '#lib/asks/gesture.js';
@@ -15,6 +16,12 @@ Every gesture has a button and a key.
 	import DecisionCard from './DecisionCard.svelte';
 	import DecisionDetails from './DecisionDetails.svelte';
 	import Notice from './Notice.svelte';
+	import PlanCard from './PlanCard.svelte';
+	import PlanTabs, { type PlanTab } from './PlanTabs.svelte';
+	import RejectSheet from './RejectSheet.svelte';
+	import Sheet from './Sheet.svelte';
+	import SteerSheet from './SteerSheet.svelte';
+	import StepSheet from './StepSheet.svelte';
 	import RerollSheet from './RerollSheet.svelte';
 	import UndoToast from './UndoToast.svelte';
 
@@ -32,11 +39,21 @@ Every gesture has a button and a key.
 	let details = $state(false);
 	let rerolling = $state(false);
 	let announce = $state('');
+	let steering = $state(false);
+	let rejecting = $state(false);
+	let planDetails = $state(false);
+	let planTab = $state<PlanTab>('steps');
+	let stepKey = $state<string | undefined>(undefined);
 	let cardEl: HTMLElement | undefined = $state();
 	let handleEl: HTMLElement | undefined = $state();
 
 	const current = $derived(session.current);
 	const decision = $derived(current?.kind === 'decision' ? current : undefined);
+	const plan = $derived(current?.kind === 'plan' ? current : undefined);
+	const planOf = $derived(session.scope === undefined ? undefined : session.items.find((i) => i.id === session.scope));
+	const draft = $derived(plan === undefined ? undefined : session.draftFor(plan));
+	const blocking = $derived(plan === undefined || draft === undefined ? [] : session.blocking(plan, draft.markMap));
+	const locked = $derived(blocking.length > 0);
 	const record = $derived(current === undefined ? undefined : session.answers[current.id]);
 	const held = $derived(Object.values(session.answers).filter((r) => r.status === 'held'));
 	const busy = $derived(record?.status === 'rerolling' || current?.state === 'rerolling');
@@ -128,10 +145,62 @@ Every gesture has a button and a key.
 	}
 
 	function reject(): void {
+		if (plan !== undefined) {
+			rejecting = true;
+			return;
+		}
 		if (decision === undefined || out) return;
 		const l = focusedLetter;
 		session.rejectOption(decision);
 		announce = session.outOfOptions(decision) ? 'No more options.' : `Option ${l} rejected.`;
+	}
+
+	function approvePlan(keyboard = false): void {
+		if (plan === undefined || draft === undefined || offline || busy) return;
+		if (locked) {
+			announce = `Approve is locked. ${lockReason(blocking.length) ?? ''}`;
+			return;
+		}
+		const answers = session.childAnswers(plan);
+		const staged = draft.hasContent || answers.length > 0;
+		const built = staged ? steerOutcome(draft.note, draft.edits(), answers) : ({ ok: true, outcome: { outcome: 'approve' } } as const);
+		if (!built.ok) return;
+		const label = staged ? 'Approved with steering' : 'Approved';
+		steering = false;
+		session.answer(plan, built.outcome, label);
+		announce = `${label}. Undo available for 6 seconds.`;
+		if (keyboard) void focusUndo();
+	}
+
+	function confirmReject(reason: string): void {
+		const ask = plan;
+		rejecting = false;
+		if (ask === undefined) return;
+		const built = rejectOutcome(reason);
+		if (!built.ok) return;
+		session.answer(ask, built.outcome, 'Rejected');
+		announce = 'Rejected. Undo available for 6 seconds.';
+		void focusUndo();
+	}
+
+	function openDecisions(): void {
+		if (plan === undefined) return;
+		session.openChildren(plan.id);
+		announce = 'Opening the open decisions.';
+	}
+
+	function backToPlan(): void {
+		session.closeChildren();
+		announce = 'Back to the plan.';
+	}
+
+	async function steerReroll(): Promise<void> {
+		const ask = plan;
+		if (ask === undefined || draft === undefined) return;
+		steering = false;
+		announce = 'Asking the job for a new plan.';
+		await session.reroll(ask, draft.note);
+		if (session.answers[ask.id] === undefined) announce = 'New plan ready.';
 	}
 
 	function defer(): void {
@@ -150,25 +219,37 @@ Every gesture has a button and a key.
 	}
 
 	function commit(c: Commit): void {
-		if (c === 'right') accept();
-		else if (c === 'left') reject();
-		else if (c === 'up') details = true;
+		if (c === 'right') {
+			if (plan === undefined) accept();
+			else approvePlan();
+		} else if (c === 'left') {
+			if (plan === undefined) reject();
+			else rerolling = true;
+		} else if (c === 'up') details = true;
 		else if (c === 'down') defer();
 	}
 
 	function key(e: KeyboardEvent): void {
 		const t = e.target;
 		if (t instanceof HTMLElement && t.closest('input,textarea,select,[contenteditable=true]') !== null) return;
-		if (e.ctrlKey || e.metaKey || e.altKey || details || rerolling) return;
+		if (e.ctrlKey || e.metaKey || e.altKey || details || rerolling || steering || rejecting || planDetails || stepKey !== undefined) return;
 		const interactive = t instanceof HTMLElement && t.closest('button,a') !== null;
 		const k = e.key.toLowerCase();
 		if (k === 'z') {
 			const latest = held.at(-1);
 			if (latest !== undefined) session.undo(latest.id);
 		} else if (current === undefined || busy) return;
-		else if (e.key === 'Enter' && !interactive) accept(true);
-		else if (e.key === 'Backspace' || k === 'x') reject();
-		else if (k === 'd') details = true;
+		else if (e.key === 'Enter' && !interactive) {
+			if (plan === undefined) accept(true);
+			else approvePlan(true);
+		} else if (e.key === 'Backspace' || k === 'x') reject();
+		else if (k === 'd') {
+			if (plan === undefined) details = true;
+			else planDetails = true;
+		} else if (k === 'v' && plan !== undefined) {
+			planTab = 'versions';
+			planDetails = true;
+		} else if (k === 's' && plan !== undefined && !e.shiftKey) steering = true;
 		else if (k === 's') defer();
 		else if (k === 'r' && left > 0) rerolling = true;
 		else if (decision !== undefined && /^[1-9]$/.test(e.key)) {
@@ -180,6 +261,31 @@ Every gesture has a button and a key.
 
 	const actions = $derived.by((): BarAction[] => {
 		if (current === undefined) return [];
+		if (plan !== undefined)
+			return [
+				{ id: 'reject', label: 'Reject', glyph: '✕', width: 'w-[76px]', disabled: busy, onclick: reject },
+				{
+					id: 'reroll',
+					label: 'Reroll',
+					glyph: '↻',
+					aria: left === 0 ? 'Reroll plan, no rerolls left' : 'Reroll plan',
+					width: 'w-[76px]',
+					disabled: left === 0 || offline || busy,
+					reason: left === 0 ? 'No rerolls left' : 'Offline',
+					onclick: () => (rerolling = true)
+				},
+				{ id: 'steer', label: 'Steer', glyph: '✎', width: 'w-[76px]', disabled: busy, onclick: () => (steering = true) },
+				{
+					id: 'approve',
+					label: 'Approve',
+					glyph: '✓',
+					primary: true,
+					width: 'w-[106px]',
+					disabled: offline || busy || locked,
+					reason: offline ? 'Offline. Answers paused.' : (lockReason(blocking.length) ?? 'Waiting for the job.'),
+					onclick: () => approvePlan()
+				}
+			];
 		const reroll: BarAction = {
 			id: 'reroll',
 			label: left === 3 ? 'Reroll' : `Reroll ${3 - left} of 3`,
@@ -226,7 +332,7 @@ Every gesture has a button and a key.
 	<header class="flex min-h-14 items-center justify-between gap-2 border-b border-line px-4 pt-[env(safe-area-inset-top)]">
 		<a href="/decisions" class="flex min-h-11 items-center gap-1" data-testid="back">‹ Inbox</a>
 		<span data-testid="position" class="tabular-nums">
-			{#if session.total === 0}Nothing waiting{:else}{session.position} of {session.total}{/if}
+			{#if session.shownTotal === 0}Nothing waiting{:else}{session.position} of {session.shownTotal}{/if}
 		</span>
 		<span class="tabular-nums {urgent ? 'text-warning' : 'text-muted'}">
 			{#if current !== undefined}{#if urgent}<span aria-hidden="true">▲ </span>{/if}{deadline(current.expiresAtMs, now || nowMs)}{/if}
@@ -239,6 +345,12 @@ Every gesture has a button and a key.
 			{/each}
 		</div>
 		<p class="sr-only">{session.doneCount} of {session.total} answered</p>
+	{/if}
+	{#if planOf !== undefined && decision !== undefined}
+		<p class="flex items-center gap-2 px-4 text-small text-muted" data-testid="breadcrumb">
+			<button type="button" class="min-h-11 text-link" onclick={backToPlan}>‹ Plan v{planOf.version}</button>
+			<span>· {decision.spec.key}</span>
+		</p>
 	{/if}
 	{#if offline}<div class="mx-4"><Notice kind="warning">Offline. Answers paused.</Notice></div>{/if}
 	<div class="sr-only" role="status" aria-live="polite" data-testid="live">{announce}</div>
@@ -274,8 +386,19 @@ Every gesture has a button and a key.
 						onrestore={(k) => session.restoreOption(decision.id, k)}
 						onmore={() => (details = true)}
 					/>
-				{:else}
-					<p>This plan opens in the plan review card.</p>
+				{:else if plan !== undefined && draft !== undefined}
+					<PlanCard
+						ask={plan}
+						{draft}
+						blocking={blocking.length}
+						sendFailed={record?.status === 'failed' || record?.status === 'reroll-failed'}
+						onchildren={openDecisions}
+						onversions={() => {
+							planTab = 'versions';
+							planDetails = true;
+						}}
+						onstep={(k) => (stepKey = k)}
+					/>
 				{/if}
 				{#if overlay !== 'none'}
 					<div
@@ -331,6 +454,30 @@ Every gesture has a button and a key.
 	{/if}
 
 	{#if current !== undefined}<div class="mx-auto w-full max-w-xl"><ActionBar {actions} /></div>{/if}
+
+	{#if plan !== undefined && draft !== undefined}
+		<Sheet open={planDetails} title="Plan details" tall onclose={() => (planDetails = false)}>
+			<PlanTabs ask={plan} bind:tab={planTab} marks={draft.markMap} onstep={(k) => ((planDetails = false), (stepKey = k))} />
+		</Sheet>
+		<StepSheet
+			step={plan.spec.steps.find((x) => x.key === stepKey)}
+			mark={stepKey === undefined ? { action: 'keep' } : draft.markFor(stepKey)}
+			onmark={(m) => stepKey !== undefined && draft.setMark(stepKey, m)}
+			onclose={() => (stepKey = undefined)}
+		/>
+		<SteerSheet
+			open={steering}
+			ask={plan}
+			{draft}
+			canApprove={!locked && !offline}
+			rerollsLeft={left}
+			onapprove={() => approvePlan()}
+			onreroll={steerReroll}
+			onclose={() => (steering = false)}
+		/>
+		<RejectSheet open={rejecting} onconfirm={confirmReject} onclose={() => (rejecting = false)} />
+		<RerollSheet open={rerolling} what="plan" {left} onconfirm={confirmReroll} onclose={() => (rerolling = false)} />
+	{/if}
 
 	{#if decision !== undefined}
 		<DecisionDetails

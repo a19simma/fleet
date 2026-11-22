@@ -12,10 +12,13 @@
 		() =>
 			new ReviewSession(
 				data.items,
-				{ deliver: makeDeliver(data.csrf), fetch: fetchAsk, ...(browser ? { store: localStorage } : {}) },
+				{ deliver: makeDeliver(data.csrf), fetch: fetchAsk, ...(browser ? { store: localStorage, drafts: localStorage } : {}) },
 				data.focus
 			)
 	);
+	untrack(() => {
+		if (data.children && data.focus !== undefined) session.openChildren(data.focus);
+	});
 </script>
 
 <svelte:head><title>Review · Fleet</title></svelte:head>

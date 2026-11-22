@@ -1,5 +1,7 @@
 import { rerollOutcome } from './outcome.js';
-import { MAX_REROLLS, type Ask, type DecisionAsk, type Outcome, type PlanAsk } from './types.js';
+import { blockingDecisions } from './plan.js';
+import { SteerDraft, type DraftStore } from './steer.svelte.js';
+import { MAX_REROLLS, type Ask, type DecisionAsk, type DecisionAnswer, type Outcome, type PlanAsk, type StepMark } from './types.js';
 
 /** Length of the undo window, in ms. */
 export const UNDO_MS = 6000;
@@ -48,6 +50,8 @@ export interface ReviewDeps {
 	readonly arm?: Arm;
 	readonly now?: () => number;
 	readonly store?: Pick<Storage, 'getItem' | 'setItem'>;
+	readonly drafts?: DraftStore;
+	readonly onSent?: (ask: Ask, outcome: Outcome) => void;
 }
 
 function without<T>(rec: Record<string, T>, key: string): Record<string, T> {
@@ -76,6 +80,8 @@ export class ReviewSession {
 	readonly #arm: Arm;
 	#disarm: Record<string, () => void> = {};
 	#left: Record<string, number> = {};
+	#drafts: Record<string, SteerDraft> = {};
+	#mounted = false;
 	#armedAt: Record<string, number> = {};
 
 	constructor(initial: readonly Ask[], deps: ReviewDeps, focus?: string) {
@@ -88,6 +94,8 @@ export class ReviewSession {
 
 	/** Loads the deferrals of this device and moves those cards to the end. Called once after mount. */
 	restoreDeferred(): void {
+		this.#mounted = true;
+		for (const d of Object.values(this.#drafts)) d.load();
 		this.deferred = this.#loadDeferred();
 		for (const id of this.deferred) this.#moveToEnd(id);
 	}
@@ -162,9 +170,47 @@ export class ReviewSession {
 		return this.order.length;
 	}
 
-	/** The shown position of the current card, one-based. */
+	/** The shown position of the current card, one-based. Inside a plan's decisions it counts the children. */
 	get position(): number {
-		return this.scope === undefined ? Math.min(this.doneCount + 1, this.total) : 1;
+		if (this.scope === undefined) return Math.min(this.doneCount + 1, this.total);
+		return Math.min(this.scopeTotal - this.scopedChildren.length + 1, this.scopeTotal);
+	}
+
+	/** The steering draft of `plan`'s current version. It loads from storage once the page has mounted. */
+	draftFor(plan: PlanAsk): SteerDraft {
+		const key = `${plan.id}.${plan.version}`;
+		let d = this.#drafts[key];
+		if (d === undefined) {
+			d = new SteerDraft(plan.id, plan.version, this.#deps.drafts);
+			if (this.#mounted) d.load();
+			this.#drafts[key] = d;
+		}
+		return d;
+	}
+
+	/** The pick answers of the plan's child decisions, for a steer outcome. Held answers count. */
+	childAnswers(plan: PlanAsk): DecisionAnswer[] {
+		return plan.children.flatMap((c) => {
+			const o = this.settled(c.id) ? this.answers[c.id]?.outcome : c.state === 'answered' ? c.outcome : undefined;
+			return o?.outcome === 'pick' ? [{ decisionKey: c.spec.key, key: o.key }] : [];
+		});
+	}
+
+	/** Cards in the batch currently shown: the children of the scoped plan, else every pending ask. */
+	get shownTotal(): number {
+		return this.scope === undefined ? this.total : this.scopeTotal;
+	}
+
+	/** Child decisions of the scoped plan that were open when the plan opened. */
+	get scopeTotal(): number {
+		const plan = this.scope === undefined ? undefined : this.items.find((i) => i.id === this.scope);
+		return plan?.kind === 'plan' ? plan.children.filter((c) => c.state === 'open' || this.answers[c.id] !== undefined).length : 0;
+	}
+
+	/** The child decisions of `plan` that still block Approve, counting held answers as answered. */
+	blocking(plan: PlanAsk, marks: ReadonlyMap<string, StepMark>): DecisionAsk[] {
+		const view: PlanAsk = { ...plan, children: plan.children.map((c) => (this.settled(c.id) ? { ...c, state: 'answered' as const } : c)) };
+		return blockingDecisions(view, marks);
 	}
 
 	/** Opens the child decisions of `planId` (the chip on the plan card). */
@@ -245,6 +291,7 @@ export class ReviewSession {
 		this.#disarm[ask.id]?.();
 		this.answers = { ...this.answers, [ask.id]: { id: ask.id, outcome, label, status: 'held', startedAtMs: this.#now() } };
 		this.#armSend(ask.id, UNDO_MS);
+		if (this.scope !== undefined && this.scopedChildren.length === 0) this.scope = undefined;
 	}
 
 	#armSend(id: string, ms: number): void {
@@ -287,8 +334,12 @@ export class ReviewSession {
 		this.#set(id, { status: 'sending' });
 		const res = await this.#deps.deliver(ask, record.outcome);
 		if (this.answers[id]?.status !== 'sending') return;
-		if (res.ok) this.#set(id, { status: 'sent' });
-		else this.#set(id, { status: 'failed', error: res.error });
+		if (res.ok) {
+			this.#set(id, { status: 'sent' });
+			this.#replace(res.ask);
+			if (ask.kind === 'plan' && record.outcome.outcome !== 'reroll') this.draftFor(ask).clear();
+			this.#deps.onSent?.(ask, record.outcome);
+		} else this.#set(id, { status: 'failed', error: res.error });
 	}
 
 	/** Cancels a held answer. Returns false when the window already closed. */

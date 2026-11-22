@@ -22,7 +22,12 @@ export const load = (async ({ locals, url }) => {
 		const full = await Promise.all(open.map((a) => askSource().get(callerOf(locals, url), a.id)));
 		const items = full.filter((a): a is Ask => a !== undefined);
 		const focus = url.searchParams.get('focus') ?? undefined;
-		return { nowMs, items, focus: focus !== undefined && items.some((a) => a.id === focus) ? focus : undefined };
+		return {
+			nowMs,
+			items,
+			focus: focus !== undefined && items.some((a) => a.id === focus) ? focus : undefined,
+			children: url.searchParams.get('children') === '1'
+		};
 	} catch (err) {
 		raise(err);
 	}

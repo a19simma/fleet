@@ -128,3 +128,33 @@ describe('ReviewSession local rejects', () => {
 		expect(session.pending.map((a) => a.id)).toContain('d-text');
 	});
 });
+
+describe('ReviewSession plan hand-off', () => {
+	function planOf(session: ReviewSession) {
+		const p = session.items.find((i) => i.kind === 'plan');
+		if (p?.kind !== 'plan') throw new Error('fixture');
+		return p;
+	}
+
+	it('counts held child answers toward the Approve unlock and relocks on undo', () => {
+		const { session } = setup();
+		const plan = planOf(session);
+		expect(session.blocking(plan, new Map()).length).toBe(2);
+		const [a, b] = plan.children;
+		if (a === undefined || b === undefined) throw new Error('fixture');
+		session.answer(a, { outcome: 'pick', key: 'a' }, 'Accepted A');
+		session.answer(b, { outcome: 'pick', key: 'a' }, 'Accepted A');
+		expect(session.blocking(plan, new Map()).length).toBe(0);
+		session.undo(b.id);
+		expect(session.blocking(plan, new Map()).map((c) => c.id)).toEqual([b.id]);
+	});
+
+	it('returns to the plan card after the last child is answered', () => {
+		const { session } = setup();
+		const plan = planOf(session);
+		session.openChildren(plan.id);
+		expect(session.scopedChildren.length).toBe(2);
+		for (const c of plan.children) session.answer(c, { outcome: 'pick', key: 'a' }, 'Accepted A');
+		expect(session.scope).toBeUndefined();
+	});
+});
