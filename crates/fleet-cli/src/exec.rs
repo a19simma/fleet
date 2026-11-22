@@ -735,6 +735,7 @@ where
         input: Some(input),
         typed: None,
         typed_ahead,
+        ahead_by: None,
     };
     let result = relay(&mut inbound, &frames, &mut guard, &mut display, &mut flow).await;
     if flow.opened {
@@ -749,6 +750,23 @@ struct Flow<F> {
     input: Option<F>,
     typed: Option<mpsc::Receiver<Vec<u8>>>,
     typed_ahead: Option<Vec<u8>>,
+    ahead_by: Option<tokio::time::Instant>,
+}
+
+/// How long the typed-ahead input waits for the shell's first output. Bash discards input that
+/// arrives before its prompt, so the input goes out after the prompt, or after this wait.
+const TYPED_AHEAD_WAIT: Duration = Duration::from_secs(5);
+
+async fn send_typed_ahead<F>(
+    frames: &mpsc::Sender<ShellClientFrame>,
+    flow: &mut Flow<F>,
+) -> Result<(), CliError> {
+    if let Some(bytes) = flow.typed_ahead.take() {
+        for piece in bytes.chunks(SHELL_FRAME_MAX) {
+            send(frames, ClientFrame::Data(piece.to_vec())).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn relay<T, F, O>(
@@ -771,11 +789,7 @@ where
                     Some(ServerFrame::Opened(_)) if !flow.opened => {
                         flow.opened = true;
                         guard.enter()?;
-                        if let Some(bytes) = flow.typed_ahead.take() {
-                            for piece in bytes.chunks(SHELL_FRAME_MAX) {
-                                send(frames, ClientFrame::Data(piece.to_vec())).await?;
-                            }
-                        }
+                        flow.ahead_by = Some(tokio::time::Instant::now() + TYPED_AHEAD_WAIT);
                         if let Some(start) = flow.input.take() {
                             flow.typed = Some(start());
                         }
@@ -784,10 +798,16 @@ where
                             send(frames, ClientFrame::Resize(ShellResize { cols, rows })).await?;
                         }
                     }
-                    Some(ServerFrame::Data(bytes)) => display.data(&bytes).await?,
+                    Some(ServerFrame::Data(bytes)) => {
+                        display.data(&bytes).await?;
+                        send_typed_ahead(frames, flow).await?;
+                    }
                     Some(ServerFrame::Ended(frame)) => return ended(&frame),
                     Some(ServerFrame::Opened(_)) | None => {}
                 }
+            }
+            () = async { tokio::time::sleep_until(flow.ahead_by.unwrap_or_else(tokio::time::Instant::now)).await }, if flow.typed_ahead.is_some() && flow.ahead_by.is_some() => {
+                send_typed_ahead(frames, flow).await?;
             }
             chunk = async { flow.typed.as_mut()?.recv().await }, if flow.typed.is_some() => {
                 match chunk {
@@ -1543,7 +1563,17 @@ mod tests {
         frames: Vec<(u64, ServerFrame)>,
         term: Fake,
         input: impl FnOnce() -> mpsc::Receiver<Vec<u8>>,
+        output: (O, bool),
+    ) -> (Result<(), CliError>, Vec<String>) {
+        drive_ahead(frames, term, input, output, Vec::new()).await
+    }
+
+    async fn drive_ahead<O: AsyncWrite + Unpin>(
+        frames: Vec<(u64, ServerFrame)>,
+        term: Fake,
+        input: impl FnOnce() -> mpsc::Receiver<Vec<u8>>,
         (output, filter_output): (O, bool),
+        typed_ahead: Vec<u8>,
     ) -> (Result<(), CliError>, Vec<String>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let scripted = Scripted {
@@ -1572,7 +1602,14 @@ mod tests {
             box_name: String::new(),
             job_id: None,
         };
-        let result = session(&mut client, (&chosen, false), settings, console, Vec::new()).await;
+        let result = session(
+            &mut client,
+            (&chosen, false),
+            settings,
+            console,
+            typed_ahead,
+        )
+        .await;
         let seen = seen.lock().unwrap().clone();
         (result, seen)
     }
@@ -1765,6 +1802,36 @@ mod tests {
         .await;
         result.unwrap();
         out
+    }
+
+    async fn typed_ahead_seen(script: Vec<(u64, ServerFrame)>) -> Vec<String> {
+        let (result, seen) = drive_ahead(
+            script,
+            fake(false),
+            || mpsc::channel(1).1,
+            (Vec::new(), false),
+            b"ls\n".to_vec(),
+        )
+        .await;
+        result.unwrap();
+        seen
+    }
+
+    #[tokio::test]
+    async fn typed_ahead_goes_out_after_the_first_shell_output() {
+        let seen = typed_ahead_seen(vec![
+            (0, opened_frame()),
+            (100, ServerFrame::Data(b"$ ".to_vec())),
+            (300, exited(Some(0))),
+        ])
+        .await;
+        assert!(seen.contains(&"data:ls\n".to_owned()), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn typed_ahead_waits_while_the_shell_is_silent() {
+        let seen = typed_ahead_seen(vec![(0, opened_frame()), (300, exited(Some(0)))]).await;
+        assert!(!seen.contains(&"data:ls\n".to_owned()), "{seen:?}");
     }
 
     #[tokio::test]
