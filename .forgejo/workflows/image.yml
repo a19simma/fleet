@@ -119,6 +119,83 @@ jobs:
         if: always()
         run: docker logout harbor.simonmalm.com || true
 
+  build-box:
+    runs-on: docker
+    env:
+      DOCKER_BUILDKIT: '1'
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
+      SHA: ${{ github.sha }}
+      BOX_SERVER_URL: ${{ vars.BOX_SERVER_URL }}
+      BOX_ENROL_URL: ${{ vars.BOX_ENROL_URL }}
+    steps:
+      - name: checkout
+        run: |
+          if [ "$REF_TYPE" = tag ] && ! printf '%s\n' "$REF" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
+            echo "tag does not match vX.Y.Z[-pre]" >&2
+            exit 1
+          fi
+          git clone --depth 1 --branch "$REF" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io docker-buildx curl >/dev/null
+          docker info >/dev/null
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            version="${REF#v}"
+          else
+            version="ci-${SHA%"${SHA#???????}"}"
+          fi
+          BOX_IMAGE_REF_FILE="$PWD/../box-image.ref" deploy/sandbox/build-image.sh "$version-amd64" --push
+          ref="$(cat ../box-image.ref)"
+          if ! printf '%s\n' "$ref" | grep -Eqx '[^@[:space:]]+@sha256:[0-9a-f]{64}'; then
+            echo "image reference is not digest-pinned" >&2
+            exit 1
+          fi
+          echo "box image: $ref"
+      - name: open pin pull request
+        if: ${{ env.REF_TYPE == 'tag' }}
+        working-directory: src
+        env:
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          PR_TOKEN: ${{ secrets.BOXES_PR_TOKEN }}
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ secrets.BOXES_PR_TOKEN }}'
+        run: |
+          set -eu
+          if [ -z "$PR_TOKEN" ]; then
+            echo "BOXES_PR_TOKEN is unset, skipping the pin pull request" >&2
+            exit 0
+          fi
+          ref="$(cat ../box-image.ref)"
+          version="${REF#v}"
+          branch="chore/box-image-$version"
+          deploy/sandbox/pin-image.sh "$ref" infra/deployment.yaml
+          git config user.name "fleet-ci"
+          git config user.email "fleet-ci@users.noreply.invalid"
+          git checkout -q -b "$branch"
+          git commit -q -am "chore(infra): pin the box image to $version"
+          git push -q origin "$branch"
+          printf 'header = "Authorization: token %s"\n' "$PR_TOKEN" | curl -fsS -X POST "$API/pulls" -K - \
+            -H 'Content-Type: application/json' \
+            -d "{\"title\":\"chore(infra): pin the box image to $version\",\"head\":\"$branch\",\"base\":\"main\",\"body\":\"Sets FLEET_BOXES_IMAGE to $ref. Merge after the boxes cluster objects are applied.\"}" >/dev/null
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
+
   publish-server:
     needs: [build-server]
     if: ${{ always() && !cancelled() }}

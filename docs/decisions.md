@@ -580,3 +580,33 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** the old token is already revoked server-side, so retrying the renew would revoke the box.
 **Answer:** fleetd logs a warning and keeps the new token in memory. A restart then loads the old, revoked token, and the owner removes the box and enrols a new one.
 **By:** agent. **Record:** ADR-0106.
+
+## 2026-11-22: enable managed boxes on the dev server
+
+**Question:** does `FLEET_ENROL_LISTEN` conflict with the `FLEET_INTERNAL_CLIENTS` allowlist in `infra/deployment.yaml`?
+**Why now:** the rustdoc of `Config::from_env` said the enrolment listener requires no allowlist.
+**Options:** drop the allowlist from the Deployment; keep it and fix the rustdoc.
+**Answer:** keep it. `internal_client::resolve` requires the allowlist when `FLEET_INTERNAL_LISTEN` is on and refuses it only when that listener is off. The Deployment runs both listeners, so the allowlist stays. The rustdoc is corrected.
+**By:** agent. **Record:** `crates/fleet-server/src/config.rs`.
+
+**Question:** which user and home does the box image define?
+**Why now:** the home PVC mounts at `/home/box`, and the image had no such user. fleetd defaults `login_user` to `user` and the units bind `/home/user/.claude-logins`.
+**Options:** mount the home at `/home/user` and create `user`; create `box` and move the logins root to `/home/box`.
+**Answer:** create `box` (uid 2000, member of `fleet-login`) and rewrite the logins root in the image units and tmpfiles to `/home/box`, with `FLEETD_LOGIN_USER=box` and `FLEETD_LOGINS_DIR` in `box.env`. The mount path default stays.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** how does the box image digest reach `FLEET_BOXES_IMAGE`?
+**Why now:** Image Updater rewrites `image:` fields and cannot manage an env value.
+**Options:** a pull request from CI into `infra/deployment.yaml`; a kustomize patch in the operator repo; a manual edit.
+**Answer:** the `build-box` job opens a pull request that writes the digest. The value ships empty, which keeps boxes off until the first pin is merged.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** how does the CI job build `fleetd` for the box image?
+**Why now:** the runner has Docker only, and `build-image.sh` called `cargo zigbuild` on the host.
+**Answer:** a builder Dockerfile (`deploy/sandbox/Dockerfile.fleetd`) exports the binary, the same way `Dockerfile.fleet-server` builds. The local script uses it too.
+**By:** agent. **Record:** ADR-0107.
+
+**Question:** which secret lets the job push a branch and open the pull request?
+**Why now:** the job token is read-only on the repository.
+**Answer:** a new secret `BOXES_PR_TOKEN`. The step skips when it is unset. The maintainer creates it.
+**By:** agent. **Record:** ADR-0107.

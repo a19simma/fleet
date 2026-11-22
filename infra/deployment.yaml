@@ -46,6 +46,11 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
       containers:
         - name: fleet-server
           image: harbor.simonmalm.com/fleet/fleet-server:0.5.0
@@ -56,6 +61,8 @@ spec:
               containerPort: 7071
             - name: health
               containerPort: 7072
+            - name: enrol
+              containerPort: 7073
           env:
             - name: FLEET_LISTEN
               value: "0.0.0.0:7070"
@@ -63,6 +70,10 @@ spec:
               value: "0.0.0.0:7071"
             - name: FLEET_INTERNAL_CLIENTS
               value: system:serviceaccount:fleet-server:fleet-poc,system:serviceaccount:fleet-server:fleet-poc-kit
+            - name: FLEET_ENROL_LISTEN
+              value: "0.0.0.0:7073"
+            - name: FLEET_BOXES_IMAGE
+              value: ""
             - name: FLEET_INTERNAL_ISSUER
               value: https://kubernetes.default.svc.cluster.local
             - name: FLEET_INTERNAL_TOKEN_FILE
