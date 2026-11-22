@@ -397,3 +397,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) expand to `https://github.com/owner/name` in the CLI; (B) add a server-side short form.
 **Answer:** A. The server takes only an `https://` URL at submit (`https_url` in `jobs.rs`), and `host/owner/name` is refused there too. A reference with exactly one `/` and no `://` is short, and no full form has one slash. The CLI checks it with the GitHub grammar and refuses a bad one with the fixed `RepoInvalid` notice before any RPC. Every other form goes to the server unchanged. A non-GitHub host needs the full URL.
 **By:** agent. **Record:** none.
+
+## 2026-11-21: job sandbox hides /proc/meminfo
+
+**Question:** how do jobs read `/proc/meminfo`? It came up because `ProcSubset=pid` in `fleet-agent@.service` removes every non-pid procfs entry.
+**Options:** (A) probe `BindReadOnlyPaths=/proc/meminfo` beside `ProcSubset=pid` on a Box; (B) drop `ProcSubset=pid`; (C) leave it.
+**Answer:** B. Drop `ProcSubset=pid` from `fleet-agent@.service` and the install smoke command. The setup and install units keep it. Fleet is closed pre-alpha, so the weaker layer is taken.
+**By:** user via coordinator. **Record:** ADR-0099.

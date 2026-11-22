@@ -166,11 +166,11 @@ fi
 if ! systemd-run --wait --pipe --quiet --collect \
   -p User=fleet-job -p Group=fleet-work -p UMask=0007 \
   -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
-  -p ProtectProc=invisible -p ProcSubset=pid -p PrivateNetwork=yes -p PrivateTmp=yes \
+  -p ProtectProc=invisible -p PrivateNetwork=yes -p PrivateTmp=yes \
   -p RestrictSUIDSGID=yes -p LockPersonality=yes -p CapabilityBoundingSet= \
   -p InaccessiblePaths=/etc/swarm -p Environment=DISABLE_UPDATES=1 \
-  /usr/local/bin/claude-real --version >/dev/null; then
-  echo "install: fleet-job cannot run /usr/local/bin/claude-real --version under the fleet-agent sandbox" >&2
+  /bin/sh -c '/usr/local/bin/claude-real --version && head -n 1 /proc/meminfo' >/dev/null; then
+  echo "install: fleet-job cannot run /usr/local/bin/claude-real --version or read /proc/meminfo under the fleet-agent sandbox" >&2
   exit 1
 fi
 
