@@ -29,6 +29,9 @@ pub const MAX_TERMINATION_GRACE_SECONDS: i64 = 3600;
 /// guest, so only the Kata class that isolates it from the node may run it.
 pub const ALLOWED_RUNTIME_CLASSES: [&str; 1] = ["kata-qemu"];
 
+/// Largest scratch request in MiB, the cap of the claim policy (ADR-0111).
+pub const MAX_SCRATCH_MIB: u64 = 8 * 1024;
+
 const DIGEST_PREFIX: &str = "sha256:";
 const DIGEST_HEX_LEN: usize = 64;
 
@@ -213,6 +216,11 @@ pub struct BoxesSettings {
     pub home_storage_class: String,
     /// Storage class of the scratch block volume.
     pub scratch_storage_class: String,
+    /// Access mode of the persistent scratch claim. Ignored while `scratch_persistent` is off.
+    pub scratch_access_mode: ScratchAccessMode,
+    /// Whether scratch is one persistent per-owner claim (ADR-0111) instead of an ephemeral
+    /// volume that dies with the pod.
+    pub scratch_persistent: bool,
     /// Name of the image pull secret copied into the namespace.
     pub image_pull_secret: String,
     /// Pod `terminationGracePeriodSeconds`.
@@ -240,11 +248,37 @@ impl BoxesSettings {
             scratch_size: "8Gi".to_owned(),
             home_storage_class: "fleet-box-home".to_owned(),
             scratch_storage_class: "fleet-box-scratch".to_owned(),
+            scratch_access_mode: ScratchAccessMode::ReadWriteOncePod,
+            scratch_persistent: false,
             image_pull_secret: "harbor-registry".to_owned(),
             termination_grace_seconds: 60,
             image: image.into(),
             server_url: None,
             enrol_url: None,
+        }
+    }
+}
+
+/// Access mode of the persistent scratch claim.
+///
+/// `ReadWriteOncePod` keeps a second pod off the claim. Whether the lvm driver supports it for
+/// `Block` volumes is unverified, so `ReadWriteOnce` is the documented fallback and the
+/// claim policy in `deploy/boxes` must then admit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScratchAccessMode {
+    /// `ReadWriteOncePod`.
+    #[default]
+    ReadWriteOncePod,
+    /// `ReadWriteOnce`.
+    ReadWriteOnce,
+}
+
+impl ScratchAccessMode {
+    /// The Kubernetes access mode string.
+    pub const fn as_k8s(self) -> &'static str {
+        match self {
+            Self::ReadWriteOncePod => "ReadWriteOncePod",
+            Self::ReadWriteOnce => "ReadWriteOnce",
         }
     }
 }
@@ -264,6 +298,8 @@ pub struct BoxesConfig {
     scratch_size: String,
     home_storage_class: String,
     scratch_storage_class: String,
+    scratch_access_mode: ScratchAccessMode,
+    scratch_persistent: bool,
     image_pull_secret: String,
     termination_grace_seconds: i64,
     image: ImageRef,
@@ -307,6 +343,16 @@ fn quantity(value: &str) -> bool {
         && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn mebibytes(value: &str) -> u64 {
+    let (digits, unit) = value
+        .strip_suffix("Gi")
+        .map_or_else(|| (value.trim_end_matches("Mi"), 1), |gi| (gi, 1024));
+    digits
+        .parse::<u64>()
+        .unwrap_or(u64::MAX)
+        .saturating_mul(unit)
+}
+
 fn absolute_path(value: &str) -> Option<Vec<&str>> {
     let rest = value.strip_prefix('/')?;
     if !value.bytes().all(|b| b.is_ascii_graphic()) || value.len() > 255 {
@@ -338,6 +384,8 @@ impl BoxesConfig {
             scratch_size,
             home_storage_class,
             scratch_storage_class,
+            scratch_access_mode,
+            scratch_persistent,
             image_pull_secret,
             termination_grace_seconds,
             image,
@@ -381,7 +429,7 @@ impl BoxesConfig {
         if !quantity(&home_size) {
             return Err(bad("home_size"));
         }
-        if !quantity(&scratch_size) {
+        if !quantity(&scratch_size) || mebibytes(&scratch_size) > MAX_SCRATCH_MIB {
             return Err(bad("scratch_size"));
         }
         if !(1..=MAX_TERMINATION_GRACE_SECONDS).contains(&termination_grace_seconds) {
@@ -405,12 +453,21 @@ impl BoxesConfig {
             scratch_size,
             home_storage_class,
             scratch_storage_class,
+            scratch_access_mode,
+            scratch_persistent,
             image_pull_secret,
             termination_grace_seconds,
             image,
             server_url,
             enrol_url,
         })
+    }
+
+    /// Turns the persistent per-owner scratch claim on or off (ADR-0111).
+    #[must_use]
+    pub const fn with_scratch_persistent(mut self, persistent: bool) -> Self {
+        self.scratch_persistent = persistent;
+        self
     }
 
     /// Namespace every box lives in.
@@ -471,6 +528,16 @@ impl BoxesConfig {
     /// Storage class of the scratch block volume.
     pub fn scratch_storage_class(&self) -> &str {
         &self.scratch_storage_class
+    }
+
+    /// Access mode of the persistent scratch claim.
+    pub const fn scratch_access_mode(&self) -> ScratchAccessMode {
+        self.scratch_access_mode
+    }
+
+    /// Whether scratch is one persistent claim per owner instead of an ephemeral volume.
+    pub const fn scratch_persistent(&self) -> bool {
+        self.scratch_persistent
     }
 
     /// Name of the image pull secret.
@@ -743,6 +810,20 @@ mod tests {
                 Some(ConfigError::InvalidField("scratch_size")),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn scratch_is_capped_at_the_claim_policy_size() {
+        for (size, ok) in [
+            ("8Gi", true),
+            ("8192Mi", true),
+            ("9Gi", false),
+            ("8193Mi", false),
+        ] {
+            let mut s = settings();
+            s.scratch_size = size.into();
+            assert_eq!(BoxesConfig::new(s).is_ok(), ok, "{size}");
         }
     }
 

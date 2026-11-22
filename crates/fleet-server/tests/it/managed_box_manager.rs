@@ -15,7 +15,7 @@ use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
     BOX_SLOTS, BOXES_LOCK_KEY, BoxManager, BoxManagerError, BoxPlatform, BoxSpec, BoxesConfig,
     BoxesSettings, CreatedPod, FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
-    PodPhase, ReconcileReport, START_BOUND_SECS, run_reconciler,
+    PodPhase, PvcState, ReconcileReport, START_BOUND_SECS, VolumeKind, run_reconciler,
 };
 use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::{EnrolTtl, Users};
@@ -71,6 +71,28 @@ impl BoxPlatform for Probe {
 
     fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         self.inner.list_pods()
+    }
+
+    fn ensure_scratch_pvc(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.inner.ensure_scratch_pvc(spec)
+    }
+
+    fn delete_scratch_pvc(
+        &self,
+        owner: OwnerId,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.inner.delete_scratch_pvc(owner)
+    }
+
+    fn get_pvc_state(
+        &self,
+        owner: OwnerId,
+        kind: VolumeKind,
+    ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
+        self.inner.get_pvc_state(owner, kind)
     }
 }
 

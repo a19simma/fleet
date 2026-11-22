@@ -5,9 +5,9 @@ metadata:
   namespace: fleet-boxes
 spec:
   hard:
-    pods: "10"
-    persistentvolumeclaims: "20"
-    fleet-box-home.storageclass.storage.k8s.io/persistentvolumeclaims: "10"
-    fleet-box-scratch.storageclass.storage.k8s.io/persistentvolumeclaims: "10"
-    fleet-box-home.storageclass.storage.k8s.io/requests.storage: 20Gi
-    fleet-box-scratch.storageclass.storage.k8s.io/requests.storage: 80Gi
+    pods: "11"
+    persistentvolumeclaims: "24"
+    fleet-box-home.storageclass.storage.k8s.io/persistentvolumeclaims: "11"
+    fleet-box-scratch.storageclass.storage.k8s.io/persistentvolumeclaims: "11"
+    fleet-box-home.storageclass.storage.k8s.io/requests.storage: 22Gi
+    fleet-box-scratch.storageclass.storage.k8s.io/requests.storage: 88Gi

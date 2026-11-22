@@ -14,7 +14,7 @@ use fleet_server::auth::{ADMIN_REQUIRED, BearerAuth, Caller};
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
     BoxControl, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
-    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
+    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList, PvcState, VolumeKind,
 };
 use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run};
@@ -64,6 +64,28 @@ impl BoxPlatform for Shared {
 
     fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
         self.0.list_pods()
+    }
+
+    fn ensure_scratch_pvc(
+        &self,
+        spec: &BoxSpec,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.ensure_scratch_pvc(spec)
+    }
+
+    fn delete_scratch_pvc(
+        &self,
+        owner: OwnerId,
+    ) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        self.0.delete_scratch_pvc(owner)
+    }
+
+    fn get_pvc_state(
+        &self,
+        owner: OwnerId,
+        kind: VolumeKind,
+    ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
+        self.0.get_pvc_state(owner, kind)
     }
 }
 
