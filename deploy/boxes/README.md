@@ -182,7 +182,7 @@ The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress on
 
 `deploy/fleetd-systemd.service` sets `ProtectHome=tmpfs` and binds the logins root `/home/user/.claude-logins` read-only (ADR-0087, ADR-0095), so fleetd sees that root and nothing else under `/home`. `fleet-agent@.service` binds the same root writable. The directives passed `systemd-analyze verify` only. Inferred, not part of the design: they expose only the root and keep it writable under `ProtectSystem=strict`; neither ran on a live host.
 
-The polkit draft `deploy/polkit/60-fleet-shell.rules.draft` is not applied. It allows `fleetd` to start, stop, kill and reset `fleet-shell@<id>.service` only. Polkit cannot see the `User=` of a transient unit, so it cannot forbid `User=root` or `User=fleetd`: fleetd enforces that before it calls `systemd-run`.
+The polkit rule `deploy/polkit/40-fleet-shell.rules` is installed in the box image and runs before `50-fleet-agent.rules`, which answers NO for any other unit, so it falls through with NOT_HANDLED. It allows `fleetd` to start, stop, kill and reset `fleet-shell@<id>.service` only. Polkit cannot see the `User=` of a transient unit, so it cannot forbid `User=root` or `User=fleetd`: fleetd enforces that before it calls `systemd-run`.
 
 ## Unverified
 

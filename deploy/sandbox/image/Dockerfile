@@ -36,6 +36,7 @@ RUN chmod 0755 /usr/local/bin/fleetd \
  && install -m 0644 $d/sysusers.d/fleet.conf /etc/sysusers.d/fleet.conf \
  && install -m 0644 $d/tmpfiles.d/fleet.conf /etc/tmpfiles.d/fleet.conf \
  && install -m 0644 $d/polkit/50-fleet-agent.rules /etc/polkit-1/rules.d/50-fleet-agent.rules \
+ && install -m 0644 $d/polkit/40-fleet-shell.rules /etc/polkit-1/rules.d/40-fleet-shell.rules \
  && install -m 0644 $d/fleet-agent@.service $d/fleet-env@.service $d/fleet-tool-install@.service /etc/systemd/system/ \
  && install -m 0644 $d/fleetd-systemd.service /etc/systemd/system/fleetd.service \
  && install -m 0644 $d/managed-settings.json /etc/claude-code/managed-settings.json \

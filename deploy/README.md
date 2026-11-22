@@ -160,6 +160,7 @@ Test the script with `python3 -m unittest deploy/tests/test_smoke.py`. It drives
 | `sysusers.d/fleet.conf` | `/etc/sysusers.d/fleet.conf` |
 | `tmpfiles.d/fleet.conf` | `/etc/tmpfiles.d/fleet.conf` |
 | `polkit/50-fleet-agent.rules` | `/etc/polkit-1/rules.d/50-fleet-agent.rules` |
+| `polkit/40-fleet-shell.rules` | `/etc/polkit-1/rules.d/40-fleet-shell.rules` (managed box image only) |
 | `fleet-agent@.service` | `/etc/systemd/system/fleet-agent@.service` |
 | `fleet-tool-install@.service` | `/etc/systemd/system/fleet-tool-install@.service` |
 | `fleetd-systemd.service` | `/etc/systemd/system/fleetd.service`, replacing the legacy unit |

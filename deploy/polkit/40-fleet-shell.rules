@@ -14,5 +14,5 @@ polkit.addRule(function(action, subject) {
         verbs.indexOf(verb) !== -1) {
         return polkit.Result.YES;
     }
-    return polkit.Result.NO;
+    return polkit.Result.NOT_HANDLED;
 });
