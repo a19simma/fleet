@@ -21,6 +21,7 @@ use tonic::transport::Channel;
 use crate::AgentLauncher;
 use crate::Error;
 use crate::agent_config::Bundle;
+use crate::ask::{AskGates, AskIdentity, AskService, AskWiring, GrpcAskBackend};
 use crate::backoff::SystemRandom;
 use crate::bg_command::{BgConfig, PueueCli};
 use crate::broker::{Broker, MirrorGit};
@@ -63,6 +64,7 @@ const ERR_WORKSPACE: &str = "workspace could not be prepared";
 const ERR_PREPARE_TIMEOUT: &str = "workspace preparation timed out";
 const ERR_SHUTDOWN: &str = "agent stopped by daemon shutdown";
 const ERR_BROKER: &str = "job broker could not be set up";
+const ERR_ASKS: &str = "job ask service could not be set up";
 const ERR_REPO_HOST: &str = "repository host refused";
 
 /// Admits one Job repository host in every service that gates egress, and returns the guards
@@ -79,6 +81,7 @@ pub struct DaemonRunner<R> {
     agent: Arc<AgentRunner<R>>,
     box_name: String,
     broker: Option<BrokerWiring>,
+    asks: Option<AskWiring>,
     credentials: Option<Arc<CredentialBook>>,
     environment: Option<Arc<EnvironmentClient>>,
     delivery: Option<Arc<EnvDelivery>>,
@@ -140,6 +143,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
             agent: Arc::new(agent),
             box_name: box_name.to_owned(),
             broker: None,
+            asks: None,
             credentials: None,
             environment: None,
             delivery: None,
@@ -368,6 +372,13 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         self
     }
 
+    /// Registers the ask service of each job in `wiring` before its agent launches.
+    #[must_use]
+    pub fn with_asks(mut self, wiring: AskWiring) -> Self {
+        self.asks = Some(wiring);
+        self
+    }
+
     async fn load_profile(&self, job: &Job, mut shutdown: Shutdown) -> Result<(), RunError> {
         let work = self.agent.load_profile(job, &self.box_name);
         let guarded = tokio::select! {
@@ -544,6 +555,27 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         }
     }
 
+    /// Registers the ask service of `job` before the agent launches. A failure fails the job
+    /// with a fixed message; the detail only goes to the log.
+    async fn register_asks(&self, job: &Job) -> Result<(), RunError> {
+        let Some(wiring) = &self.asks else {
+            return Ok(());
+        };
+        let identity = AskIdentity {
+            job_id: job.job_id.clone(),
+            attempt: job.attempt,
+            box_name: self.box_name.clone(),
+        };
+        match wiring.register(identity, &self.agent.job_redactor(&job.job_id)) {
+            Ok(()) => Ok(()),
+            Err(detail) => {
+                tracing::warn!(detail, "job ask service could not be set up");
+                self.agent.fail_job(job, ERR_ASKS).await;
+                Err(RunError)
+            }
+        }
+    }
+
     /// The hosts `job` may reach: with a credential book, the entries the server sent for it;
     /// without one, or when the reply names none, `github.com` when it is the wiring's host and
     /// nothing else.
@@ -710,7 +742,10 @@ impl<R: Reporter + Send + Sync + 'static> JobRunner for DaemonRunner<R> {
         };
         let result = match self.prepare(&job, shutdown.clone()).await {
             Ok(path) => match self.register_broker(&job, &path).await {
-                Ok(()) => self.execute(&job, &path, shutdown).await,
+                Ok(()) => match self.register_asks(&job).await {
+                    Ok(()) => self.execute(&job, &path, shutdown).await,
+                    Err(stop) => Err(stop),
+                },
                 Err(stop) => Err(stop),
             },
             Err(stop) => Err(stop),
@@ -874,6 +909,10 @@ pub struct JobServices<R = SystemResolver, D = TcpDialer> {
     pub end: JobEnd,
     /// The registry behind the `Broker` service, filled at claim time.
     pub broker: PerJob<DynBroker>,
+    /// The registry behind the `Ask` service, filled at claim time.
+    pub asks: PerJob<AskService>,
+    /// The open-ask gates the agent runner reads.
+    pub gates: AskGates,
     /// The egress proxy behind the `EgressProxy` service.
     pub proxy: Arc<ConnectProxy<R, D>>,
     /// Admits a Job repository host in the egress proxy and the fetch service.
@@ -974,6 +1013,12 @@ where
         })
     };
     let broker = PerJob::new();
+    let asks = PerJob::new();
+    let gates = AskGates::new();
+    let end = end.unregistering(asks.clone()).on_end({
+        let gates = gates.clone();
+        move |job_id| gates.forget(job_id)
+    });
     let jobs_dir = PathBuf::from(&config.jobs_dir);
     let end = end.unregistering(broker.clone()).on_end(move |job_id| {
         if let Some(scratch) = broker_scratch_path(&jobs_dir, job_id) {
@@ -983,13 +1028,65 @@ where
     services.insert(ServiceName::Broker, Arc::new(broker.clone()));
     services.insert(ServiceName::Fetch, fetch);
     services.insert(ServiceName::EgressProxy, Arc::new(Arc::clone(&proxy)));
+    if config.ask_enabled {
+        services.insert(ServiceName::Ask, Arc::new(asks.clone()));
+    }
     JobServices {
         services,
         end,
         broker,
+        asks,
+        gates,
         proxy,
         admit,
     }
+}
+
+/// The [`RunConfig`] of a box: the binaries, the job dirs, the login pool and the limits.
+fn run_config(
+    config: &Config,
+    env: &dyn Fn(&str) -> Option<String>,
+    busy_logins: crate::login::BusyLogins,
+) -> Result<RunConfig, Error> {
+    let mut run = agent_binaries(config);
+    run.jobs_dir = Some(config.jobs_dir.clone());
+    run.job_gid = job_gid(config)?;
+    run.login_access = login_access(config)?;
+    run.busy_logins = busy_logins;
+    run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
+    apply_limits(&mut run, config);
+    run.env_passthrough
+        .clone_from(&config.agent_env_passthrough);
+    if let Some(dir) = &config.agent_config_dir {
+        run.bundle = Bundle::from_dir(dir).map_err(|err| Error::InvalidValue {
+            name: "agent_config_dir",
+            value: err.to_string(),
+        })?;
+    }
+    Ok(run)
+}
+
+/// The ask wiring of a box: `None` unless `ask_enabled` is set and the launcher is systemd, the
+/// only launcher that serves a job socket.
+fn ask_wiring(
+    config: &Config,
+    (asks, gates): (&PerJob<AskService>, &AskGates),
+    channel: &Channel,
+    token: &Token,
+    redactor: &Redactor,
+) -> Result<Option<AskWiring>, Error> {
+    if !config.ask_enabled || config.agent_launcher != AgentLauncher::Systemd {
+        return Ok(None);
+    }
+    let backend = GrpcAskBackend::new(channel.clone(), token)?;
+    Ok(Some(AskWiring::new(
+        asks.clone(),
+        gates.clone(),
+        Arc::new(backend),
+        redactor.clone(),
+    )))
 }
 
 /// The tool pre-flight of a box: `None` without a `[mise]` table, so every tool profile fails
@@ -1224,23 +1321,7 @@ pub(crate) fn build(
             .with_revoker(Arc::new(crate::revoke::Revoker::github())),
     );
     let environment = Arc::new(EnvironmentClient::shared(channel.clone(), &token)?);
-    let mut run = agent_binaries(config);
-    run.jobs_dir = Some(config.jobs_dir.clone());
-    run.job_gid = job_gid(config)?;
-    run.login_access = login_access(config)?;
-    run.busy_logins = shared.busy_logins;
-    run.logins_dir = env(crate::login::LOGINS_DIR_ENV)
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from);
-    apply_limits(&mut run, config);
-    run.env_passthrough
-        .clone_from(&config.agent_env_passthrough);
-    if let Some(dir) = &config.agent_config_dir {
-        run.bundle = Bundle::from_dir(dir).map_err(|err| Error::InvalidValue {
-            name: "agent_config_dir",
-            value: err.to_string(),
-        })?;
-    }
+    let mut run = run_config(config, env, shared.busy_logins)?;
     let workspace = job_workspace(config, &mut run).with_redactor(redactor.clone());
     let feeds = Arc::new(FeedBook::default());
     let wired = job_services(config, &feeds);
@@ -1262,6 +1343,14 @@ pub(crate) fn build(
         String::new(),
         redactor.clone(),
     );
+    let asks = ask_wiring(
+        config,
+        (&wired.asks, &wired.gates),
+        &channel,
+        &token,
+        &redactor,
+    )?;
+    let gates = wired.gates.clone();
     let end = wired.end.on_end(book.end_hook());
     let (end, setup) =
         production_setup(config, end, delivery.as_ref(), gid, &wired.services, hosts);
@@ -1272,6 +1361,9 @@ pub(crate) fn build(
         agent = agent.with_tool_preflight(preflight);
     }
     agent = agent.with_setup_opt(setup);
+    if asks.is_some() {
+        agent = agent.with_ask_gates(gates);
+    }
     let transport = GrpcTimingTransport::new(channel.clone(), &token)?;
     agent = wire_agent(agent, config, transport, env, &PUEUE_SEARCH_DIRS);
     let mut runner = DaemonRunner::new(
@@ -1286,6 +1378,9 @@ pub(crate) fn build(
     .with_environment(environment)
     .with_repo_hosts(admit)
     .with_broker(wiring);
+    if let Some(asks) = asks {
+        runner = runner.with_asks(asks);
+    }
     if let Some(delivery) = delivery {
         runner = runner.with_delivery(delivery);
     }

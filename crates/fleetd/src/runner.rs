@@ -68,10 +68,14 @@ use fleet_proto::{
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, Sleep};
 use tonic::{Code, Status};
 
 use crate::agent_config::{Bundle, JUDGE_PROTOCOL, JobDir, protocol_for};
+use crate::ask::{
+    ASK_PROTOCOL, AskGate, AskGates, MCP_ALLOWED_TOOLS, init_reports_failure, mcp_config,
+};
 use crate::askpass;
 use crate::cred::{CredentialBook, JobCredentials};
 use crate::env_setup::{ERR_SETUP, EnvSetup, PHASE_SETUP};
@@ -245,6 +249,11 @@ pub const MAX_PROGRESS_CHARS: usize = 200;
 const RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 const PHASE: &str = "agent";
+
+/// The phase a job reports while an Ask is open.
+pub const PHASE_AWAITING_INPUT: &str = "AWAITING_INPUT";
+
+const MCP_IDLE_ENV: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
 const ERR_START: &str = "agent could not start";
 pub(crate) const ERR_LOGIN: &str = "login directory is not available";
 const ANTHROPIC_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
@@ -888,6 +897,7 @@ pub struct AgentRunner<R> {
     timing: Option<TimingWiring>,
     gathered: Mutex<HashMap<String, Gathered>>,
     pub(crate) publishing: Mutex<HashMap<String, Arc<JobPublish>>>,
+    asks: Option<AskGates>,
 }
 
 #[derive(Debug, Default)]
@@ -957,6 +967,7 @@ impl<R: Reporter> AgentRunner<R> {
             kimi_homes: Mutex::new(HashMap::new()),
             carries: Mutex::new(HashMap::new()),
             phases: Mutex::new(HashMap::new()),
+            asks: None,
             profiles: Mutex::new(HashMap::new()),
             notes: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
@@ -1432,6 +1443,21 @@ impl<R: Reporter> AgentRunner<R> {
         self
     }
 
+    /// Injects the ask MCP server into each Claude job that has a gate in `gates`, and pauses
+    /// the job's wall-clock timeout while one of its Asks is open.
+    #[must_use]
+    pub fn with_ask_gates(mut self, gates: AskGates) -> Self {
+        self.asks = Some(gates);
+        self
+    }
+
+    fn ask_gate(&self, job: &Job) -> Option<Arc<AskGate>> {
+        if job.kind() == JobKind::Judge {
+            return None;
+        }
+        self.asks.as_ref()?.get(&job.job_id)
+    }
+
     /// Runs `end` when a job ends, see [`AgentRunner::end_job`].
     #[must_use]
     pub fn with_job_end(mut self, end: JobEnd) -> Self {
@@ -1726,9 +1752,13 @@ impl<R: Reporter> AgentRunner<R> {
             }
         };
         let capture = self.start_capture(job, t0, telemetry).await;
+        let gate = self.ask_gate(job);
         let mut ctl = Ctl {
             deadline: Box::pin(tokio::time::sleep(self.config.timeout)),
             shutdown,
+            asks: gate
+                .as_ref()
+                .map(|gate| (Arc::clone(gate), gate.subscribe())),
         };
         let end = self.drive(proc.as_mut(), stdout, stream, &mut ctl).await;
         if end.is_err() {
@@ -1889,6 +1919,7 @@ impl<R: Reporter> AgentRunner<R> {
         let mut ctl = Ctl {
             deadline: Box::pin(tokio::time::sleep(self.config.finish_timeout)),
             shutdown,
+            asks: None,
         };
         let progress = stream.progress.clone();
         let mut phases = Phases::default();
@@ -2239,12 +2270,19 @@ impl<R: Reporter> AgentRunner<R> {
             if !open && let Some(done) = status.take() {
                 break done;
             }
+            let awaiting = ctl.awaiting();
+            if !awaiting {
+                ctl.resume();
+            }
             tokio::select! {
                 read = lines.next_line(), if open => {
                     if !lines.line.is_empty() {
                         let line = lines.line.strip_suffix(b"\n").unwrap_or(&lines.line);
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         stream.observe_agent_line(line);
+                        if ctl.asks.is_some() && init_reports_failure(line) {
+                            tracing::warn!("the ask MCP server failed to start");
+                        }
                         stream.push(&redactor, &String::from_utf8_lossy(line));
                         lines.line.clear();
                     }
@@ -2262,7 +2300,18 @@ impl<R: Reporter> AgentRunner<R> {
                 () = drain_expired(&mut drain) => open = false,
                 reply = stream.reply(), if stream.in_flight() => stream.settle(reply)?,
                 _ = tick.tick() => stream.beat(self.config.report_interval),
-                () = &mut ctl.deadline => return Err(End::Timeout),
+                () = &mut ctl.deadline, if !awaiting => return Err(End::Timeout),
+                () = gate_changed(&mut ctl.asks) => {
+                    if ctl.awaiting() {
+                        stream.set_phase(PHASE_AWAITING_INPUT);
+                    } else {
+                        ctl.resume();
+                        stream.set_phase(PHASE);
+                    }
+                    if !stream.failing {
+                        stream.start();
+                    }
+                }
                 () = ctl.shutdown.requested() => return Err(End::Shutdown),
             }
         };
@@ -2405,6 +2454,12 @@ impl<R: Reporter> AgentRunner<R> {
         } else {
             protocol_for(&self.launcher.job_services())
         };
+        let asking = self.ask_gate(job).is_some();
+        let protocol = if asking {
+            std::borrow::Cow::Owned(format!("{protocol}\n\n{ASK_PROTOCOL}"))
+        } else {
+            protocol
+        };
         let mut argv: Vec<OsString> = vec![self.config.claude_bin.clone().into_os_string()];
         argv.extend(
             [
@@ -2456,7 +2511,20 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
-        let env = self.claude_env(job, home);
+        let mut env = self.claude_env(job, home);
+        if asking {
+            argv.extend(
+                [
+                    "--mcp-config",
+                    mcp_config(&job.job_id).as_str(),
+                    "--strict-mcp-config",
+                    "--allowedTools",
+                    MCP_ALLOWED_TOOLS,
+                ]
+                .map(OsString::from),
+            );
+            env.insert(MCP_IDLE_ENV.into(), "0".into());
+        }
         AgentSpec {
             argv,
             env,
@@ -2661,16 +2729,44 @@ enum Stop {
     Shutdown,
 }
 
+async fn gate_changed(asks: &mut Option<(Arc<AskGate>, watch::Receiver<bool>)>) {
+    if let Some((_, open)) = asks
+        && open.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 struct Ctl {
     deadline: Pin<Box<Sleep>>,
     shutdown: Shutdown,
+    asks: Option<(Arc<AskGate>, watch::Receiver<bool>)>,
 }
 
 impl Ctl {
+    fn awaiting(&self) -> bool {
+        self.asks.as_ref().is_some_and(|(_, open)| *open.borrow())
+    }
+
+    fn resume(&mut self) {
+        let Some((gate, _)) = &self.asks else { return };
+        let credit = gate.take_credit();
+        if credit.is_zero() {
+            return;
+        }
+        let deadline = self.deadline.deadline() + credit;
+        self.deadline.as_mut().reset(deadline);
+    }
+
     async fn race<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Stop> {
+        let awaiting = self.awaiting();
+        if !awaiting {
+            self.resume();
+        }
         tokio::select! {
             value = work => Ok(value),
-            () = &mut self.deadline => Err(Stop::Timeout),
+            () = &mut self.deadline, if !awaiting => Err(Stop::Timeout),
             () = self.shutdown.requested() => Err(Stop::Shutdown),
         }
     }
@@ -4996,6 +5092,135 @@ mod tests {
             runner.end_job(&job);
         }
         Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct Phases0(Arc<Mutex<Vec<String>>>);
+
+    impl Reporter for Phases0 {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
+
+        fn report(
+            &self,
+            request: ReportJobRequest,
+        ) -> impl Future<Output = Result<ReportJobReply, Status>> + Send {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.phase);
+            std::future::ready(Ok(ReportJobReply::default()))
+        }
+    }
+
+    fn asking_runner(
+        dir: &Path,
+        gates: &crate::ask::AskGates,
+        reporter: Phases0,
+        launcher: Arc<FakeLauncher>,
+    ) -> AgentRunner<Phases0> {
+        AgentRunner::new(test_config(dir), reporter, Redactor::default())
+            .with_launcher(launcher)
+            .with_ask_gates(gates.clone())
+    }
+
+    #[test]
+    fn the_mcp_server_is_injected_only_into_a_job_that_has_an_ask_gate() {
+        let jobs = Path::new("/jobs");
+        let gates = crate::ask::AskGates::new();
+        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
+        let runner = asking_runner(jobs, &gates, Phases0::default(), launcher);
+        let home = Path::new("/jobs/home");
+        let plain = runner.agent_spec(&test_job(), Path::new("/work"), home);
+        assert!(!plain.argv.contains(&OsString::from("--mcp-config")));
+        assert!(!plain.env.contains_key(&OsString::from(super::MCP_IDLE_ENV)));
+        let _gate = gates.gate("job1");
+        let asking = runner.agent_spec(&test_job(), Path::new("/work"), home);
+        let at = |flag: &str| asking.argv.iter().position(|arg| arg == flag);
+        let config = at("--mcp-config").and_then(|at| asking.argv.get(at + 1));
+        let config: serde_json::Value =
+            serde_json::from_str(config.and_then(|arg| arg.to_str()).unwrap_or_default())
+                .expect("config json");
+        assert_eq!(config["mcpServers"]["fleet_ask"]["type"], "stdio");
+        assert_eq!(
+            config["mcpServers"]["fleet_ask"]["env"]["FLEET_JOB_ID"],
+            "job1"
+        );
+        assert!(at("--strict-mcp-config").is_some());
+        let allowed = at("--allowedTools").and_then(|at| asking.argv.get(at + 1));
+        assert_eq!(allowed, Some(&OsString::from("mcp__fleet_ask")));
+        assert_eq!(
+            asking.env.get(&OsString::from(super::MCP_IDLE_ENV)),
+            Some(&OsString::from("0"))
+        );
+        let protocol = at("--append-system-prompt").and_then(|at| asking.argv.get(at + 1));
+        assert!(
+            protocol
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|text| text.contains(crate::ask::ASK_PROTOCOL))
+        );
+    }
+
+    async fn run_with_gate(ttl: Duration) -> (Option<AgentOutcome>, Duration, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gates = crate::ask::AskGates::new();
+        let gate = gates.gate("job1");
+        let reporter = Phases0::default();
+        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), true));
+        let mut runner = asking_runner(dir.path(), &gates, reporter.clone(), launcher);
+        runner.config.timeout = Duration::from_millis(400);
+        let (_trigger, shutdown) = Shutdown::channel();
+        let job = test_job();
+        let started = tokio::time::Instant::now();
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            gate.open("ask-1", ttl);
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            gate.close("ask-1");
+        };
+        let run = async {
+            let outcome = runner.run(&job, dir.path(), shutdown).await;
+            (outcome.ok(), started.elapsed())
+        };
+        let ((outcome, ended), ()) = tokio::join!(run, driver);
+        let phases = reporter
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (outcome, ended, phases)
+    }
+
+    #[tokio::test]
+    async fn an_open_ask_pauses_the_timeout_and_reports_awaiting_input() {
+        let (outcome, ended, phases) = run_with_gate(Duration::from_secs(10)).await;
+        assert_eq!(
+            outcome,
+            Some(AgentOutcome::Failed {
+                exit_code: None,
+                error: ERR_TIMEOUT
+            })
+        );
+        assert!(ended >= Duration::from_millis(1100), "{ended:?}");
+        assert!(ended < Duration::from_millis(2000), "{ended:?}");
+        let last_open = phases
+            .iter()
+            .rposition(|phase| phase == super::PHASE_AWAITING_INPUT);
+        assert!(last_open.is_some(), "{phases:?}");
+        assert!(last_open.is_some_and(|at| phases.iter().skip(at).any(|phase| phase == "agent")));
+    }
+
+    #[tokio::test]
+    async fn the_credit_for_an_open_ask_is_capped_by_its_ttl() {
+        let (outcome, ended, _) = run_with_gate(Duration::from_millis(100)).await;
+        assert!(outcome.is_some());
+        assert!(ended >= Duration::from_millis(850), "{ended:?}");
+        assert!(ended < Duration::from_millis(1050), "{ended:?}");
     }
 }
 
