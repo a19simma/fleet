@@ -28,6 +28,14 @@ export const variables = defineEnvVars({
 		description: 'set to 1 to serve asks from in-memory fixtures until the ask service is wired',
 		schema: (value: string | undefined) => value === '1'
 	},
+	FLEET_PUSH_ENABLED: {
+		description: 'set to 1 to show the push switch in the decision inbox; off by default until the push sender lands',
+		schema: (value: string | undefined) => value === '1'
+	},
+	FLEET_VAPID_PUBLIC_KEY: {
+		description: 'public VAPID key the push switch subscribes with',
+		schema: (value: string | undefined) => (value === undefined || value === '' ? undefined : value)
+	},
 	ORIGIN: {
 		description: 'public origin of the UI, also read by adapter-node',
 		schema: optionalUrl

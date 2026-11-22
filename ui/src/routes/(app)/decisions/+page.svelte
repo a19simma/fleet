@@ -1,6 +1,7 @@
 <script lang="ts">
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
+	import PushToggle from '#lib/components/PushToggle.svelte';
 	import RowLink from '#lib/components/RowLink.svelte';
 	import type { PageProps } from './$types';
 
@@ -11,6 +12,8 @@
 <svelte:head><title>Decisions · Fleet</title></svelte:head>
 
 <PageHeader title="Decisions" />
+
+{#if data.push !== undefined}<PushToggle vapidKey={data.push.vapidKey} register={() => Promise.resolve(false)} />{/if}
 
 {#if count === 0}
 	<EmptyState title="All caught up" hint="Nothing is waiting for you." />

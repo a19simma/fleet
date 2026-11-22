@@ -15,6 +15,11 @@ async function open(page: Page, path = '/decisions/review'): Promise<void> {
 	await expect(page.getByTestId('review')).toHaveAttribute('data-hydrated', 'true');
 }
 
+async function openPlain(page: Page, path: string): Promise<void> {
+	await page.setExtraHTTPHeaders({ cookie: `__Host-fleet_session=${E2E_SESSION}` });
+	await page.goto(path);
+}
+
 async function expectNoAxe(page: Page): Promise<void> {
 	const result = await new AxeBuilder({ page }).analyze();
 	expect(result.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.target.join(' ')) }))).toEqual([]);
@@ -281,4 +286,55 @@ test('a failed image shows Retry and passes axe', async ({ page }) => {
 	await expect(page.getByText('Image failed to load').first()).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Retry image' }).first()).toBeVisible();
 	await expectNoAxe(page);
+});
+
+test('manifest, service worker and the notification routes', async ({ page, request }) => {
+	await openPlain(page, '/decisions');
+	const link = await page.locator('link[rel=manifest]').getAttribute('href');
+	expect(link).toBe('/manifest.webmanifest');
+	const manifest = await (await request.get('/manifest.webmanifest')).json();
+	expect(manifest).toMatchObject({ display: 'standalone', start_url: '/decisions', scope: '/' });
+	const sw = await request.get('/service-worker.js');
+	expect(sw.status()).toBe(200);
+	expect(sw.headers()['content-type']).toContain('javascript');
+	const headers = { cookie: `__Host-fleet_session=${E2E_SESSION}` };
+	const summary = await (await request.get('/decisions/summary', { headers })).json();
+	expect(summary.count).toBeGreaterThan(1);
+	const latest = await request.get('/decisions/latest', { headers, maxRedirects: 0 });
+	expect(latest.status()).toBe(303);
+	expect(latest.headers()['location']).toMatch(/^\/decisions\/review\?focus=/);
+});
+
+test.describe('push', () => {
+	test.use({ permissions: ['notifications'] });
+
+	test('an empty push shows a generic notification at once, then replaces it by tag', async ({ page, context }) => {
+		await openPlain(page, '/decisions');
+		await context.grantPermissions(['notifications'], { origin: new URL(page.url()).origin });
+		await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+		const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+		const shown = await worker.evaluate(async () => {
+			interface Scope {
+				registration: { showNotification: (title: string, o: { body: string; tag: string }) => Promise<void> };
+				dispatchEvent: (e: Event) => boolean;
+			}
+			const sw = globalThis as unknown as Scope;
+			const calls: { title: string; body: string; tag: string }[] = [];
+			globalThis.fetch = () => Promise.resolve(Response.json({ count: 3 }));
+			sw.registration.showNotification = (title, o) => {
+				calls.push({ title, body: o.body, tag: o.tag });
+				return Promise.resolve();
+			};
+			let pending: Promise<unknown> = Promise.resolve();
+			const event = new Event('push') as Event & { waitUntil: (p: Promise<unknown>) => void };
+			event.waitUntil = (p) => (pending = p);
+			sw.dispatchEvent(event);
+			await pending;
+			return calls;
+		});
+		expect(shown).toHaveLength(2);
+		expect(shown[0]).toEqual({ title: 'Fleet', body: 'Something needs you.', tag: 'fleet-ask' });
+		expect(shown[1]?.tag).toBe('fleet-ask');
+		expect(shown[1]?.title).toMatch(/decisions waiting/);
+	});
 });
