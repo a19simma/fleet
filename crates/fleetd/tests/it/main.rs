@@ -30,6 +30,7 @@ mod minisign;
 mod mirror_owner;
 mod otel;
 mod otel_parse;
+mod own_box;
 mod peek;
 mod poller;
 mod profile_golden;

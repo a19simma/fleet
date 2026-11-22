@@ -1,6 +1,6 @@
 # Own Boxes
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
+Status: Proposed 2026-11-22, contract and stubs built in Wave 0. The fleetd half is built and wired: `FLEETD_OWN_BOX`, the exchange and renewal client, the `deploy/box/install.sh --enrol` installer and the login wiring. The server half is still a stub. Builds on ADR-0069, ADR-0087, ADR-0094 and ADR-0095. Amends ADR-0069, ADR-0093, ADR-0095 and ADR-0098 (through ADR-0106).
 
 ## Context
 

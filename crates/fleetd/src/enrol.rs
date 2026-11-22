@@ -113,7 +113,7 @@ impl Timing {
             .max(MIN_RENEW_WAIT)
     }
 
-    fn expiry(&self, started: Instant, valid_for: Duration) -> Instant {
+    pub(crate) fn expiry(&self, started: Instant, valid_for: Duration) -> Instant {
         started
             .checked_add(valid_for)
             .unwrap_or_else(|| started + self.max_wait)
@@ -144,6 +144,28 @@ pub enum EnrolFailure {
     Refused(EnrolRefusal),
     /// The box token expired and every renewal failed.
     TokenExpired,
+    /// An own box has neither a saved token nor an enrol code file (ADR-0106).
+    OwnCodeMissing,
+    /// The own-box enrol code file is unreadable, too large or holds a byte outside the code
+    /// alphabet.
+    OwnCodeUnusable,
+    /// The server refused an own-box code or token: unknown, used, expired or revoked.
+    OwnRefused,
+}
+
+impl EnrolFailure {
+    /// Whether no restart can change this failure, so fleetd exits with [`TERMINAL_EXIT_STATUS`].
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::TokenExpired
+                | Self::Refused(_)
+                | Self::OwnCodeMissing
+                | Self::OwnCodeUnusable
+                | Self::OwnRefused
+        )
+    }
 }
 
 impl fmt::Display for EnrolFailure {
@@ -161,6 +183,9 @@ impl fmt::Display for EnrolFailure {
                 write!(f, "enrolment refused by the server: {}", marker.as_str())
             }
             Self::TokenExpired => f.write_str("box token expired and could not be renewed"),
+            Self::OwnCodeMissing => f.write_str("own box has no saved token and no enrol code"),
+            Self::OwnCodeUnusable => f.write_str("own box enrol code file is not usable"),
+            Self::OwnRefused => f.write_str("own box enrolment refused by the server"),
         }
     }
 }
@@ -226,7 +251,7 @@ impl GrpcEnroller {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

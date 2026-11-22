@@ -1,6 +1,6 @@
 # Default login and idle status check
 
-Status: Proposed 2026-11-21. Built and wired in the server, the CLI and fleetd, where `FLEETD_LOGINS_DIR` is set (no image sets it yet, ADR-0094). Builds on ADR-0094 and ADR-0095. Amends ADR-0095 (the CLI no longer refuses several ready logins) and ADR-0094 (the sweep skips a login a Job is running on).
+Status: Proposed 2026-11-21. Built and wired in the server, the CLI and fleetd, where `FLEETD_LOGINS_DIR` is set (only the own-box installer sets it, ADR-0094). Builds on ADR-0094 and ADR-0095. Amends ADR-0095 (the CLI no longer refuses several ready logins) and ADR-0094 (the sweep skips a login a Job is running on).
 
 ## Context
 

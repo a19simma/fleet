@@ -1,6 +1,6 @@
 # Own-box enrolment exchange
 
-Status: Proposed 2026-11-22, contract and stubs built in Wave 0, no runtime path calls it yet. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
+Status: Proposed 2026-11-22, contract and stubs built in Wave 0. The fleetd client is built and wired (`own_enrol.rs`, tested against a fake server); the server handlers are still stubs. Builds on ADR-0089 and ADR-0105. Amends ADR-0098 (two more anonymous paths).
 
 ## Context
 

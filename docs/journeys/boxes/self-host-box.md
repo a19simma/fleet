@@ -1,19 +1,19 @@
 # Journey: host your own box and run a Job on it
 
-Status: stub. Nothing is built; the own-box RPCs answer `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
+Status: fleetd half built; the server half is still a stub and its RPCs answer `UNIMPLEMENTED`. Stage: alpha (docs/features.md).
 
 - **User**: a signed-in fleet User with a Linux machine that runs systemd.
 - **Critical**: no. It serves Users who bring their own hardware.
 - **Features spanned**: own-boxes, claude-logins, job routing.
-- **Journey test**: not written. It lands with the Wave 1 lanes.
+- **Journey test**: `journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_revoked` in `crates/fleetd/tests/it/own_box.rs`. It covers the fleetd half against a fake server: enrol, claim an owner job, renew at half life, stop on revocation. Steps 1, 4 and 5 need the server lane and have no test yet; the installer is checked by `deploy/box/test-install.sh`, not on a live host.
 
 ## Steps
 
 | # | User does | User sees |
 |---|---|---|
 | 1 | Runs `fleet box own` | A one-time enrol code, valid 15 minutes, and the install command |
-| 2 | Runs the install command on their machine | fleetd starts and exchanges the code; the box is named own-<n> |
-| 3 | Signs in to `claude` on the machine | The login shows ready |
+| 2 | Runs `install.sh --enrol <code> --server-url <url>` on their machine | fleetd starts, exchanges the code and stores its token; the box is named own-<n> |
+| 3 | Signs in to `claude` as the installer prints | The login shows ready in `fleet box logins` |
 | 4 | Submits a Job | The Job runs on the own box and never on another User's box |
 | 5 | Removes the box | The token is revoked and the box leaves the list |
 
