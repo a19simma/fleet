@@ -13,13 +13,14 @@ A decision card: status line, why, question and the option area. Gestures and ac
 		focusedKey: string | undefined;
 		rejected: readonly string[];
 		outOfOptions: boolean;
+		sendFailed?: boolean;
 		onfocus: (key: string) => void;
 		onrestore: (key: string) => void;
 		onmore: () => void;
 	}
 
-	let { ask, focusedKey, rejected, outOfOptions, onfocus, onrestore, onmore }: Props = $props();
-	const status = $derived(cardStatus({ state: ask.state }));
+	let { ask, focusedKey, rejected, outOfOptions, sendFailed = false, onfocus, onrestore, onmore }: Props = $props();
+	const status = $derived(cardStatus({ state: ask.state, sendFailed }));
 </script>
 
 <div class="flex min-h-0 flex-1 flex-col gap-2" role="group" aria-roledescription="decision card" aria-labelledby="q-{ask.id}">

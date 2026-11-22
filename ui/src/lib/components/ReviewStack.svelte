@@ -269,6 +269,7 @@ Every gesture has a button and a key.
 						{focusedKey}
 						rejected={session.rejectedKeys(decision.id)}
 						outOfOptions={out}
+						sendFailed={record?.status === 'failed' || record?.status === 'reroll-failed'}
 						onfocus={(k) => session.focus(decision.id, k)}
 						onrestore={(k) => session.restoreOption(decision.id, k)}
 						onmore={() => (details = true)}
