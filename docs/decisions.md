@@ -638,3 +638,16 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** 0108 is taken.
 **Answer:** own-box concurrency is ADR-0109 and box facts is ADR-0110. Later lanes use them.
 **By:** user. **Record:** this entry.
+
+## 2026-11-22: box lifecycle and scratch
+
+**Question:** when does a managed box scale down, and what survives?
+**Why now:** scratch is Retain and leaks, and ADR-0088 defers idle scale to zero.
+**Answer:** WORKING and WAITING_JOB keep the pod. WAITING_USER pushes a WIP checkpoint branch and its question, then scales to zero after a grace. FINISHED and FAILURE scale to zero after idle. Resume is a fresh pod on the checkpoint branch with the Claude transcript from the home volume and a continue prompt that carries the answer. Home persists, deleted after 30 idle days with the box record kept. Scratch is one persistent claim per user, shared by that user's pods and jobs, kept after scale-down for a time limit (24h proposed), then deleted by the server.
+**By:** user. **Record:** ADR-0111 (to be written).
+
+**Question:** timer values and who sets them.
+**Why now:** the lifecycle needs numbers before it is built.
+**Options:** global defaults now, per-user settings later; per-user settings from the start.
+**Answer:** global defaults now: grace 10 min after WAITING_USER, 15 min idle after FINISHED or FAILURE, scratch 24h after scale-down, home 30 days idle. Per-user settings later.
+**By:** agent, on the user's "take recs". **Record:** ADR-0111 (to be written).
