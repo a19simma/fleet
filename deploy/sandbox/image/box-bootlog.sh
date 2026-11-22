@@ -22,7 +22,7 @@ names() {
   echo "--- enrol token files (name and size only)"
   if [ -d "$enrol" ]; then
     for f in "$enrol"/*; do
-      [ -f "$f" ] && echo "$(basename "$f") $(wc -c <"$f") bytes"
+      [ -f "$f" ] && echo "$(basename "$f") $(wc -c <"$f" | tr -d ' ') bytes"
     done
   else
     echo "no $enrol directory"
