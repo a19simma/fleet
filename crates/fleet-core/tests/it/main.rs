@@ -1,5 +1,6 @@
 //! Integration tests for fleet-core, built as one binary.
 
+mod ask;
 mod credential_kind;
 mod envelope_wire;
 mod environment;

@@ -1,6 +1,6 @@
 # Per-job unix socket
 
-Status: Proposed 2026-10-28. The socket is built in `jobsock.rs` and wired for `fetch` and `egress proxy` under the systemd launcher (ADR-0038, ADR-0039). The `broker` service is registered under the systemd launcher (ADR-0037). Mount isolation is unverified. Amends ADR-0031 (P2 proxy socket). Amended by ADR-0067.
+Status: Proposed 2026-10-28. The socket is built in `jobsock.rs` and wired for `fetch` and `egress proxy` under the systemd launcher (ADR-0038, ADR-0039). The `broker` service is registered under the systemd launcher (ADR-0037). Mount isolation is unverified. Amends ADR-0031 (P2 proxy socket). Amended by ADR-0067. Amended by ADR-0102.
 
 ADR-0037 (credential broker), the fetch tool and the P2 egress proxy each need a channel from the agent to fleetd that carries the identity of one Job. ADR-0031 P2 plans one global `/run/fleet/proxy.sock`, which cannot tell Jobs apart. All agent Jobs share one uid (`fleet-job`), so the peer uid identifies no Job.
 
@@ -45,3 +45,7 @@ The socket exists only for `agent_launcher = "systemd"`. In `direct` mode the ag
 ADR-0067 makes the peer check admit the cgroup unit `fleet-env@<job id>` for the `egress proxy` service only. The `broker` and `fetch` services close a `fleet-env@` peer with no reply.
 
 See ADR-0067.
+
+## Amendment 2026-11-22 (ADR-0102)
+
+`ServiceName::Ask` joins the closed enum (ADR-0102).

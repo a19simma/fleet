@@ -1,6 +1,6 @@
 # Job login routing
 
-Status: Proposed 2026-11-20, amended by ADR-0100. Built and wired in submit, claim and the fleetd runner; a login Job runs only on a box whose fleetd has `FLEETD_LOGINS_DIR`, which no image sets yet (ADR-0094). Shared login directory built and wired in the runner and the status sweep: fleetd verifies the directory and changes nothing. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Built: the `jobs.claude_login` column, submit validation, the claim filter, the fleetd runner env, `fleet submit --login` and `--no-login`, and the box and login lines of `fleet status`. Not built: login inheritance for CI fix Jobs, batch submit and the web submit form. Builds on ADR-0069, ADR-0087, ADR-0089 and ADR-0094. Amends ADR-0044 (the Claude runner sets no token variable for a login Job).
+Status: Proposed 2026-11-20, amended by ADR-0100. Built and wired in submit, claim and the fleetd runner; a login Job runs only on a box whose fleetd has `FLEETD_LOGINS_DIR`, which no image sets yet (ADR-0094). Shared login directory built and wired in the runner and the status sweep: fleetd verifies the directory and changes nothing. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Built: the `jobs.claude_login` column, submit validation, the claim filter, the fleetd runner env, `fleet submit --login` and `--no-login`, and the box and login lines of `fleet status`. Not built: login inheritance for CI fix Jobs, batch submit and the web submit form. Builds on ADR-0069, ADR-0087, ADR-0089 and ADR-0094. Amends ADR-0044 (the Claude runner sets no token variable for a login Job). Amended by ADR-0105, ADR-0106.
 
 ## Context
 
@@ -34,3 +34,7 @@ A Claude login lives in one User's Managed Box (ADR-0094). A Job that uses it mu
 - A Login Job waits while its owner's box is not `ready`. It never runs on a Static Box.
 - Two Jobs may refresh one login at the same moment. If Claude Code does not coordinate this, a Job can fail with an auth error and the login can go `auth_failed` until the User signs in again. The concurrent-refresh spike measures it.
 - The Job table, the claim query and the submit validation change in one migration and one claim-path test set. A security-boundary test shows a Static Box and another User's box never claim a Login Job.
+
+## Amendment 2026-11-22 (ADR-0105, ADR-0106)
+
+The claim filter for a Login Job widens from `sbx-` boxes to `sbx-` and `own-` boxes, owner bound. A Static Box still never takes a Login Job (ADR-0105).

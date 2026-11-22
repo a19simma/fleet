@@ -1,6 +1,6 @@
 # Self-service Managed Box creation
 
-Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089.
+Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089. Amended by ADR-0105.
 
 ## Context
 
@@ -42,3 +42,7 @@ The admin RPCs carry a target user field. A self-service call must not carry one
 - A User who repeats add and admin-delete cycles hits the per-User limit first. The global limit bounds the burst across Users.
 - The refusal rows and the audit table give the signals a reviewer reads: adds per hour and refusals by kind.
 - Open product question: whether a User may delete their own box. Phase 2 leaves it with admins.
+
+## Amendment 2026-11-22 (ADR-0105)
+
+`fleet box own` is a sibling of `fleet box add` for a box the user hosts. Self-service add for a Managed Box is unchanged (ADR-0105).

@@ -75,7 +75,7 @@ The set is closed. Labels are Title Case, each with a glyph and a colour, so sta
 | Exhausted | ◌ | `status-pool-exhausted` | neutral glyph, muted text |
 | Near limit | ◑ | `status-pool-near` | info |
 
-Needs me applies to tokens expiring within 7 days and to Boxes with no heartbeat. It never applies to jobs. The Running pulse stops under `prefers-reduced-motion: reduce`.
+Needs me applies to tokens expiring within 7 days, to Boxes with no heartbeat, to a pending Ask and to a Job with a pending Ask (ADR-0101). It applies to no other Job. The Running pulse stops under `prefers-reduced-motion: reduce`.
 
 Disabled, Exhausted and Near limit apply only to Credential Pool members and their limit windows (ADR-0086, `docs/design/credential-pools.md`). A pool table sorts Disabled, Exhausted, Near limit, then Done labelled "OK", then Inactive labelled "No data". Pool rows are the one exception to one-line rows: the Credential cell stacks the label over the fingerprint in a 48px row.
 

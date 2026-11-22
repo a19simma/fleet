@@ -1,6 +1,6 @@
 # Server-side work tracker
 
-Status: Proposed 2026-11-09, partly built (store, graph RPCs, claim with slice leases, lease TTL and renew, report with derived counts and a redacted 8 KiB evidence tail, notes, defers, lease reaper, CLI `fleet work`, import and export, repo binding in the store, web pages; not built: an RPC that sets the repo of an existing project). Builds on ADR-0042 (users, owner scope), ADR-0059 (repository registry) and ADR-0063 (hostile text). Extended by ADR-0065 and ADR-0066.
+Status: Proposed 2026-11-09, partly built (store, graph RPCs, claim with slice leases, lease TTL and renew, report with derived counts and a redacted 8 KiB evidence tail, notes, defers, lease reaper, CLI `fleet work`, import and export, repo binding in the store, web pages; not built: an RPC that sets the repo of an existing project). Builds on ADR-0042 (users, owner scope), ADR-0059 (repository registry) and ADR-0063 (hostile text). Extended by ADR-0065 and ADR-0066. Amended by ADR-0101.
 
 A ralph loop keeps its work graph in `.ralph/tasks.json`, `.ralph/slices.json` and `.ralph/progress.md` on one machine. One conductor reads them, so a second operator, a second machine or the web UI cannot see the graph, and a crashed worker leaves a stale line nobody reaps. Fleet already stores Jobs, Users and a repository registry. This ADR moves the graph into the server so agents and people claim and report work through one API.
 
@@ -35,3 +35,7 @@ A ralph loop keeps its work graph in `.ralph/tasks.json`, `.ralph/slices.json` a
 - **A lease per Work item instead of per Slice.** It does not stop two items that touch the same paths.
 - **Reuse `job` rows as Work items.** A Job is one run on one Box. A Work item has many Attempts, dependencies and Slices, and exists before any Box runs it.
 - **An external tracker (GitHub issues, Linear).** The loop needs lease and Slice semantics no tracker offers, and a hard dependency on a third party for a private-network tool.
+
+## Amendment 2026-11-22 (ADR-0101)
+
+An Ask decision is not a `WorkDefer` (ADR-0101).

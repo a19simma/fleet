@@ -801,8 +801,8 @@ impl Users {
     /// # Errors
     ///
     /// Returns [`UserError::NoSuchUser`], [`UserError::BoxNameTaken`] when an active token holds
-    /// the name or the name is a Managed Box name (`sbx-`, issued only by the enrolment
-    /// exchange), [`UserError::TooManyBoxTokens`] at the cap of user-issued tokens and
+    /// the name or the name is a Managed Box or Own Box name (`sbx-` or `own-`, issued only by an
+    /// enrolment exchange), [`UserError::TooManyBoxTokens`] at the cap of user-issued tokens and
     /// [`UserError::Db`].
     pub async fn issue_box_token(
         &self,
@@ -811,7 +811,7 @@ impl Users {
         label: &BoxTokenLabel,
         ttl: BoxTokenTtl,
     ) -> Result<NewBoxToken, UserError> {
-        if box_name.is_managed() {
+        if box_name.is_managed() || box_name.is_own() {
             return Err(UserError::BoxNameTaken);
         }
         let mut tx = self.pool.begin().await?;

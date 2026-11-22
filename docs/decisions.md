@@ -438,3 +438,60 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** review-bugs and review-security both flagged a `KeyConflict` on browser resubmit.
 **Answer:** the web submit reads the stored Job's login for the key first and reuses it. It calls the default only for a new key.
 **By:** agent. **Record:** ADR-0100.
+
+## 2026-11-22: asks and own boxes contract (Wave 0)
+
+**Asked by:** the ask-contract lane, while writing the Wave 0 contract.
+
+**Question:** which ADR numbers do the new ADRs take?
+**Why now:** ADR-0099 and ADR-0100 are taken on main, so the plan's 0099 to 0104 shifted.
+**Options:** renumber from 0101; take the free numbers elsewhere.
+**Answer:** 0101 asks, 0102 job channel, 0103 images, 0104 phone and push, 0105 Own Boxes, 0106 enrolment exchange.
+**By:** agent. **Record:** ADR-0101 to ADR-0106.
+
+**Question:** does the 4 hour TTL cap apply to plans too?
+**Why now:** the plan caps decisions at 4 hours and gives plans a 2 hour default with no cap.
+**Options:** cap plans at 4 hours; cap plans higher.
+**Answer:** one cap of 4 hours for both kinds. A longer wait pins a box slot.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** how does Reopen (U22) interact with the reroll cap?
+**Why now:** Reopen revives an expired plan and could loop forever.
+**Options:** free reopen; reopen counts as a reroll.
+**Answer:** it counts as a reroll, works only while the Job is alive and rerolls remain, and applies to plans only.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** is the reroll cap 3 rerolls or 3 versions?
+**Why now:** designer item U21.
+**Answer:** 3 rerolls, so version 4 is the last.
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** how do spec and outcome cross the wire?
+**Why now:** a proto field per spec field puts two field lists in the tree.
+**Options:** typed proto messages; canonical JSON strings validated once by `fleet_core::ask`.
+**Answer:** JSON strings (`spec_json`, `outcome_json`).
+**By:** agent. **Record:** ADR-0101.
+
+**Question:** is renewal of an own-box token anonymous?
+**Why now:** clone detection needs the replayed token to reach the handler, and the auth layer rejects an unknown token first.
+**Options:** authenticated renewal; anonymous with the token in the body.
+**Answer:** anonymous. ADR-0098's list grows from 3 to 5 paths.
+**By:** agent. **Record:** ADR-0106.
+
+**Question:** may a user mint a box token for an `own-` name?
+**Why now:** widening `BoxName` to accept `own-` would let `issue_box_token` accept it.
+**Answer:** no. `issue_box_token` refuses `own-` names with `BoxNameTaken`. Only the enrolment exchange creates one.
+**By:** agent. **Record:** ADR-0105.
+
+**Question:** what does fleetd do with `ask_enabled`?
+**Why now:** the plan says opt-in and default off.
+**Answer:** a config file field, default false. The runner wiring belongs to the fleetd lane.
+**By:** agent. **Record:** ADR-0102.
+
+**Question:** what happens to a spec that names an image before Wave 2?
+**Answer:** it is refused while `IMAGES_ENABLED` is false.
+**By:** agent. **Record:** ADR-0103.
+
+**Question:** push channel, expiry behaviour and self-host platform (the architect's three decisions).
+**Answer:** the recommended options: Web Push in Wave 2 with no push before; decisions take `default_key` and plans stop at expiry; Linux with systemd only.
+**By:** agent. **Record:** ADR-0104, ADR-0101, ADR-0105.

@@ -1,6 +1,6 @@
 # Claude login registry
 
-Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and no image sets it yet, so no runtime path reports a login. The status check unit and the shared login directory are built where `FLEETD_LOGINS_DIR` is set. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Job routing to a login is built and wired (ADR-0095), but a login Job runs only where `FLEETD_LOGINS_DIR` is set, so it is also not wired on a deployed box. Builds on ADR-0040, ADR-0087, ADR-0090 and ADR-0091.
+Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and no image sets it yet, so no runtime path reports a login. The status check unit and the shared login directory are built where `FLEETD_LOGINS_DIR` is set. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Job routing to a login is built and wired (ADR-0095), but a login Job runs only where `FLEETD_LOGINS_DIR` is set, so it is also not wired on a deployed box. Builds on ADR-0040, ADR-0087, ADR-0090 and ADR-0091. Amended by ADR-0105.
 
 ## Context
 
@@ -31,3 +31,7 @@ ADR-0087 puts each Claude login in `~/.claude-logins/<name>/` on the User's home
 - A User signs in again in the Box shell when a login goes `auth_failed`. There is no automatic repair of a dead refresh token (ADR-0087).
 - Losing the home volume loses every login directory while the rows remain, until the next status check marks them `auth_failed` (ADR-0091).
 - The grep acceptance for the server crate is: no read of `.credentials.json`.
+
+## Amendment 2026-11-22 (ADR-0105)
+
+Own boxes report logins the same way. Whether the registry gates on the `sbx-` class in code is unverified (ADR-0105).

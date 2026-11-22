@@ -1,6 +1,6 @@
 # One hostile-text set
 
-Status: Proposed 2026-11-09, built (SAN-1a to SAN-1k). Amends ADR-0062 decision 2 (scope of the sanitiser). Builds on ADR-0022 and ADR-0062.
+Status: Proposed 2026-11-09, built (SAN-1a to SAN-1k). Amends ADR-0062 decision 2 (scope of the sanitiser). Builds on ADR-0022 and ADR-0062. Amended by ADR-0101, ADR-0103.
 
 Before this change six places kept their own hand-cut list of characters to strip or refuse: the CLI, the fleetd shell recorder, the CI log cleaner, the proto validators, the profile prompt validator and the fetch body check. The lists could disagree, and the fetch table claimed Unicode 18.0.0 while the crate that tests it ships 16.0.0.
 
@@ -29,3 +29,7 @@ Before this change six places kept their own hand-cut list of characters to stri
 - **One set with no joiner carve-out.** It refuses Persian, Hindi, Hebrew and emoji text in profile names, labels and similar fields.
 - **A joiner carve-out on strip paths too.** It leaves the secret-splitting hole open for the paths that already alter text.
 - **Adding the blank characters to the shared set.** It strips legitimate braille and emoji presentation text from every transcript.
+
+## Amendment 2026-11-22 (ADR-0101, ADR-0103)
+
+Ask text, option labels, step text and image `alt` pass the same set in `fleet_core::ask` (ADR-0101).

@@ -121,6 +121,7 @@ struct FileConfig {
     managed: Option<bool>,
     enrol_url: Option<String>,
     enrol_token_file: Option<PathBuf>,
+    ask_enabled: Option<bool>,
 }
 
 /// How agents are started.
@@ -300,6 +301,10 @@ pub struct Config {
     /// name then comes from `EnrolBox` and a configured `box_name` is refused. See
     /// [`ManagedConfig`] for the URL and the projected token file.
     pub managed: Option<ManagedConfig>,
+    /// Whether this box serves the `ask` Job socket service (ADR-0102), `false` by default,
+    /// config file only. A Job also opts in on submit. Nothing reads it until the asks lane
+    /// lands.
+    pub ask_enabled: bool,
 }
 
 impl Config {
@@ -490,6 +495,7 @@ impl Config {
             warnings,
             mise: file.mise,
             managed,
+            ask_enabled: file.ask_enabled.unwrap_or(false),
         })
     }
 }

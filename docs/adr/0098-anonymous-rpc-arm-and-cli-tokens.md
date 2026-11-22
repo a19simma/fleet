@@ -1,6 +1,6 @@
 # Anonymous RPC arm and CLI tokens
 
-Status: Accepted 2026-11-21, server side built and wired (migration, token expiry, `FleetCliLogin` RPCs, the `Anonymous` arm, the reaper sweep). The approval pages are built and wired (ADR-0097). The CLI is built and wired (ADR-0097). `StartCliLogin` answers `UNAVAILABLE` when the server has no web origin. Amends ADR-0042 and ADR-0072. Serves ADR-0097.
+Status: Accepted 2026-11-21, server side built and wired (migration, token expiry, `FleetCliLogin` RPCs, the `Anonymous` arm, the reaper sweep). The approval pages are built and wired (ADR-0097). The CLI is built and wired (ADR-0097). `StartCliLogin` answers `UNAVAILABLE` when the server has no web origin. Amends ADR-0042 and ADR-0072. Serves ADR-0097. Amended by ADR-0106.
 
 ## Context
 
@@ -50,3 +50,7 @@ API tokens still cannot mint or revoke tokens other than their own CLI token (AD
 ## Unverified
 
 - The client IP that tonic exposes behind the ingress; this is a gap until measured on the dev instance.
+
+## Amendment 2026-11-22 (ADR-0106)
+
+The exact anonymous list grows from three paths to five: `ExchangeOwnBoxCode` and `RenewOwnBoxToken` of `FleetOwnBoxEnrol`. Both are tagged `anonymous` in `CLASSIFIED` and have a threat note in ADR-0106.
