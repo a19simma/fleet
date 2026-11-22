@@ -495,3 +495,31 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** push channel, expiry behaviour and self-host platform (the architect's three decisions).
 **Answer:** the recommended options: Web Push in Wave 2 with no push before; decisions take `default_key` and plans stop at expiry; Linux with systemd only.
 **By:** agent. **Record:** ADR-0104, ADR-0101, ADR-0105.
+
+**Question:** which routes serve the phone UI, `/asks` from the plan or `/decisions` from the spec?
+**Answer:** `/decisions`. The spec URLs win. `latest` and `summary` are reserved ids under it.
+**By:** agent. **Record:** none.
+
+**Question:** how does the ask UI test without the gRPC adapter?
+**Answer:** `FLEET_ASK_FIXTURES=1` installs an in-memory fixture source. Remove it when the adapter lands.
+**By:** agent. **Record:** none.
+
+**Question:** can a swipe commit an image choice?
+**Answer:** no. Swipe right announces "Use the Choose button to confirm an image." Star, compare and Choose are buttons. Keyboard `S` stays defer in the stack, so star has no key.
+**By:** agent. **Record:** none.
+
+**Question:** what does the service worker cache and show?
+**Answer:** build assets only, cache first. Every push shows a generic notification at once and replaces it by tag after the summary fetch.
+**By:** agent. **Record:** none.
+
+**Question:** is push on?
+**Answer:** no. `FLEET_PUSH_ENABLED` defaults off and the toggle's register call is a stub until the Wave 2 registration endpoint exists.
+**By:** agent. **Record:** ADR-0104.
+
+**Question:** what does a user without JavaScript get?
+**Answer:** a plain form on `/decisions/review` posting to the existing `answer` action: radios for a decision, Approve and Reject for a plan.
+**By:** agent. **Record:** none.
+
+**Question:** where are outcome keys and the plan lock enforced?
+**Answer:** in `submitAnswer`, once: a pick key must be an option, step edit and decision keys must exist without repeats, and Approve or Steer on a plan with blocking decisions is a 409. The action compares the CSRF token with the session token.
+**By:** agent. **Record:** none.
