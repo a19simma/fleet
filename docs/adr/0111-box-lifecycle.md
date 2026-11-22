@@ -1,6 +1,6 @@
 # Box lifecycle: pause, resume and per-owner volumes
 
-Status: Proposed 2026-11-22. Built, not wired: migration `0070_box_lifecycle.sql`, the `paused` state, `owner_volume`, the per-job checkpoint columns, their store methods (`ManagedBoxes::pause`, `resume`, `set_pause_deadline`, `OwnerVolumes`, `Checkpoints`), the `FleetBoxLifecycle.AckCheckpoint` RPC and the `ResumeInfo` message exist and `FLEET_BOXES_LIFECYCLE` is read, defaulting to off. No reaper pass, resume path, platform change or fleetd code calls them. Amends ADR-0088, ADR-0090, ADR-0091, ADR-0093 and ADR-0108. Builds on ADR-0021, ADR-0089 and ADR-0102.
+Status: Proposed 2026-11-22. Built, not wired: migration `0070_box_lifecycle.sql`, the `paused` state, `owner_volume`, the per-job checkpoint columns, their store methods (`ManagedBoxes::pause`, `resume`, `set_pause_deadline`, `OwnerVolumes`, `Checkpoints`), the `FleetBoxLifecycle.AckCheckpoint` RPC and the `ResumeInfo` message exist and `FLEET_BOXES_LIFECYCLE` is read, defaulting to off. No reaper pass, resume path or platform change calls them. fleetd checkpoints on an open Ask and builds the resume start behind the box config keys `lifecycle` and `resume_session` (default off); the server never sends `ResumeInfo` yet. Amends ADR-0088, ADR-0090, ADR-0091, ADR-0093 and ADR-0108. Builds on ADR-0021, ADR-0089 and ADR-0102.
 
 ## Context
 
@@ -36,5 +36,5 @@ ADR-0088 defers idle scale to zero, so a Managed Box pod stays until an admin de
 - Idle boxes free their slot, so more than ten Users can hold boxes. Inferred, not part of the design: the PVC quota of 24, not the slot cap, then bounds how many owners hold volumes, and a create that hits it is refused. Sizing that bound is open.
 - Raw block residue may remain after a logical volume is reused. Accepted for pre-alpha. Inferred, not part of the design: homelab confirms whether the provisioner zeroes a released volume.
 - A resume costs a pod start (10 to 17 seconds measured, ADR-0088) plus a clone, and may lose the in-process Claude state if `--resume` fails across pods.
-- Docker data survives a pause only on scratch within 24 hours. `docker-data.sh` formats a device today and wipes it on every start. It must format only a blank device and run `fsck` after an unclean stop before scratch persists.
+- Docker data survives a pause only on scratch within 24 hours. `docker-data.sh` formats only a blank device (`blkid -p` finds no signature), runs `e2fsck -p` on an ext4 device and refuses any other signature.
 - Homelab applies the quota, role and policy changes (ADR-0108) before the flag goes on.

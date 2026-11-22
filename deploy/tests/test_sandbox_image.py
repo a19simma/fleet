@@ -18,10 +18,11 @@ class SandboxImage(unittest.TestCase):
         )
         self.assertNotIn("multi-user.target.wants", dockerfile)
 
-    def test_scratch_is_formatted_unconditionally(self):
+    def test_scratch_is_formatted_only_when_blank(self):
         script = (IMAGE / "docker-data.sh").read_text()
-        self.assertIn("mkfs.ext4 -q -F", script)
-        self.assertNotIn("blkid", script)
+        self.assertIn("blkid -p", script)
+        self.assertNotIn("mkfs.ext4 -q -F", script)
+        self.assertIn("e2fsck -p", script)
 
     def test_requiredby_units_exist(self):
         self.assertIn(

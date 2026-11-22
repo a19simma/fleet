@@ -486,7 +486,7 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
             job,
             tokio::time::timeout(
                 self.agent.prepare_timeout(),
-                workspace.prepare(&job.job_id, &job.repo, &job.base_ref),
+                workspace.prepare(&job.job_id, &job.repo, crate::resume::start_ref(job)),
             ),
         );
         let guarded = tokio::select! {
@@ -1322,6 +1322,11 @@ pub(crate) fn build(
     );
     let environment = Arc::new(EnvironmentClient::shared(channel.clone(), &token)?);
     let mut run = run_config(config, env, shared.busy_logins)?;
+    run.lifecycle = config.lifecycle.then(|| crate::runner::Lifecycle {
+        box_name: box_name.to_owned(),
+        resume_session: config.resume_session,
+        checkpoint: crate::checkpoint::Policy::default(),
+    });
     let workspace = job_workspace(config, &mut run).with_redactor(redactor.clone());
     let feeds = Arc::new(FeedBook::default());
     let wired = job_services(config, &feeds);

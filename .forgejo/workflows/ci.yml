@@ -41,6 +41,7 @@ jobs:
       - run: src/infra/check-kinds.sh
       - run: src/infra/test-check-kinds.sh
       - run: src/deploy/sandbox/test-pin-image.sh
+      - run: src/deploy/sandbox/image/test-docker-data.sh
 
   ui:
     runs-on: docker

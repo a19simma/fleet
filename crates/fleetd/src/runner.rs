@@ -57,9 +57,9 @@ use fleet_core::{LoginName, Redactor};
 use fleet_proto::pool::{ErrorClass, wire_error_class};
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
-    GetJobLayersReply, GetJobLayersRequest, GetJobTranscriptReply, GetJobTranscriptRequest,
-    GetProfileBlobReply, GetProfileBlobRequest, Job, JobCi, JobKind, JobState, JobVerdict,
-    ReportJobReply, ReportJobRequest, TranscriptChunk,
+    AckCheckpointReply, AckCheckpointRequest, GetJobLayersReply, GetJobLayersRequest,
+    GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest,
+    Job, JobCi, JobKind, JobState, JobVerdict, ReportJobReply, ReportJobRequest, TranscriptChunk,
 };
 use fleet_proto::{
     MAX_CHUNKS_PER_REPORT, MAX_MODEL_BYTES, MAX_TRANSCRIPT_BYTES, MAX_VERDICT_REASON_BYTES,
@@ -389,6 +389,20 @@ pub trait Reporter: Send + Sync {
     ) -> impl Future<Output = Result<GetJobTranscriptReply, Status>> + Send {
         std::future::ready(Err(Status::unimplemented("transcripts are not served")))
     }
+
+    /// Acks the pushed checkpoint of the job in `request` over `FleetBoxLifecycle.AckCheckpoint`.
+    ///
+    /// The default refuses, so a reporter that cannot reach the server never acks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the gRPC status when the call fails.
+    fn ack_checkpoint(
+        &self,
+        _request: AckCheckpointRequest,
+    ) -> impl Future<Output = Result<AckCheckpointReply, Status>> + Send {
+        std::future::ready(Err(Status::unimplemented("checkpoints are not acked")))
+    }
 }
 
 /// How the agent is started and paced.
@@ -469,6 +483,21 @@ pub struct RunConfig {
     pub login_access: Option<crate::login::LoginAccess>,
     /// The logins Jobs run on now, shared with the login reporter so it checks idle logins only.
     pub busy_logins: crate::login::BusyLogins,
+    /// The box lifecycle (ADR-0111), `None` while it is off: no checkpoint on an open Ask and no
+    /// resume of a Job that carries [`fleet_proto::v1::ResumeInfo`].
+    pub lifecycle: Option<Lifecycle>,
+}
+
+/// What a box needs to take part in the lifecycle of ADR-0111.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lifecycle {
+    /// The box name the checkpoint ack carries.
+    pub box_name: String,
+    /// Whether a resumed Job may run `claude --resume`. Off, every resume starts a fresh agent
+    /// with the continue prompt.
+    pub resume_session: bool,
+    /// The bound and the retries of the checkpoint push and ack.
+    pub checkpoint: crate::checkpoint::Policy,
 }
 
 impl RunConfig {
@@ -505,6 +534,7 @@ impl RunConfig {
             logins_dir: None,
             login_access: None,
             busy_logins: crate::login::BusyLogins::default(),
+            lifecycle: None,
         }
     }
 }
@@ -952,6 +982,10 @@ impl<R: Reporter> AgentRunner<R> {
             _ => None,
         };
         Some((host, token))
+    }
+
+    pub(crate) const fn reporter(&self) -> &R {
+        &self.reporter
     }
 
     /// A runner that reports through `reporter` and redacts with `redactor`.
@@ -1754,6 +1788,7 @@ impl<R: Reporter> AgentRunner<R> {
         let capture = self.start_capture(job, t0, telemetry).await;
         let gate = self.ask_gate(job);
         let mut ctl = Ctl {
+            cwd: cwd.to_path_buf(),
             deadline: Box::pin(tokio::time::sleep(self.config.timeout)),
             shutdown,
             asks: gate
@@ -1917,6 +1952,7 @@ impl<R: Reporter> AgentRunner<R> {
         let mut stream = self.resume(job);
         let redactor = self.job_redactor(&job.job_id);
         let mut ctl = Ctl {
+            cwd: PathBuf::new(),
             deadline: Box::pin(tokio::time::sleep(self.config.finish_timeout)),
             shutdown,
             asks: None,
@@ -2261,6 +2297,7 @@ impl<R: Reporter> AgentRunner<R> {
         let mut open = true;
         let mut status = None;
         let mut drain: Option<Pin<Box<Sleep>>> = None;
+        let mut checkpoint = CheckpointRun::default();
         let mut tick = tokio::time::interval_at(
             Instant::now() + self.config.flush_interval,
             self.config.flush_interval,
@@ -2280,6 +2317,7 @@ impl<R: Reporter> AgentRunner<R> {
                         let line = lines.line.strip_suffix(b"\n").unwrap_or(&lines.line);
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         stream.observe_agent_line(line);
+                        stream.note_session(line);
                         if ctl.asks.is_some() && init_reports_failure(line) {
                             tracing::warn!("the ask MCP server failed to start");
                         }
@@ -2301,12 +2339,30 @@ impl<R: Reporter> AgentRunner<R> {
                 reply = stream.reply(), if stream.in_flight() => stream.settle(reply)?,
                 _ = tick.tick() => stream.beat(self.config.report_interval),
                 () = &mut ctl.deadline, if !awaiting => return Err(End::Timeout),
+                outcome = checkpoint.finished() => {
+                    if outcome == crate::checkpoint::Outcome::Failed {
+                        crate::checkpoint::FAILED_LINE.clone_into(&mut stream.progress);
+                    }
+                    if !stream.failing {
+                        stream.start();
+                    }
+                }
                 () = gate_changed(&mut ctl.asks) => {
                     if ctl.awaiting() {
                         stream.set_phase(PHASE_AWAITING_INPUT);
+                        if let Some(lifecycle) = &self.config.lifecycle {
+                            checkpoint.begin(self.checkpoint(
+                                stream.job,
+                                ctl.cwd.clone(),
+                                lifecycle.box_name.clone(),
+                                stream.session.clone(),
+                                lifecycle.checkpoint,
+                            ));
+                        }
                     } else {
                         ctl.resume();
                         stream.set_phase(PHASE);
+                        checkpoint.end();
                     }
                     if !stream.failing {
                         stream.start();
@@ -2443,12 +2499,30 @@ impl<R: Reporter> AgentRunner<R> {
             .map_err(|_| LoginUnavailable)
     }
 
+    fn resume_start(
+        &self,
+        job: &Job,
+        task: &str,
+        env: &BTreeMap<OsString, OsString>,
+        judge: bool,
+    ) -> Option<crate::resume::Start> {
+        let lifecycle = self.config.lifecycle.as_ref().filter(|_| !judge)?;
+        let config_dir = env
+            .get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        crate::resume::plan(job, task, &config_dir, lifecycle.resume_session)
+    }
+
     fn claude_spec(&self, job: &Job, cwd: &Path, home: &Path) -> AgentSpec {
         let applied = self.profile_for(job);
         let judge = job.kind() == JobKind::Judge;
-        let prompt = applied
+        let task = applied
             .as_deref()
             .map_or(job.prompt.as_str(), |applied| applied.prompt.as_str());
+        let mut env = self.claude_env(job, home);
+        let start = self.resume_start(job, task, &env, judge);
+        let (prompt, session) = crate::resume::split(start.as_ref(), task);
         let protocol = if judge {
             std::borrow::Cow::Borrowed(JUDGE_PROTOCOL)
         } else {
@@ -2511,7 +2585,9 @@ impl<R: Reporter> AgentRunner<R> {
             argv.push("--disallowedTools".into());
             argv.extend(DENIED_TOOLS.map(OsString::from));
         }
-        let mut env = self.claude_env(job, home);
+        if let Some(session) = session {
+            argv.extend(["--resume", session].map(OsString::from));
+        }
         if asking {
             argv.extend(
                 [
@@ -2738,7 +2814,47 @@ async fn gate_changed(asks: &mut Option<(Arc<AskGate>, watch::Receiver<bool>)>) 
     std::future::pending::<()>().await;
 }
 
+/// The checkpoint of the open Ask stretch the drive loop is in. It starts once per stretch and is
+/// dropped when the last Ask closes.
+struct CheckpointRun<F> {
+    running: Option<Pin<Box<F>>>,
+    taken: bool,
+}
+
+impl<F> Default for CheckpointRun<F> {
+    fn default() -> Self {
+        Self {
+            running: None,
+            taken: false,
+        }
+    }
+}
+
+impl<F: Future<Output = crate::checkpoint::Outcome>> CheckpointRun<F> {
+    fn begin(&mut self, checkpoint: F) {
+        if !self.taken {
+            self.taken = true;
+            self.running = Some(Box::pin(checkpoint));
+        }
+    }
+
+    fn end(&mut self) {
+        self.taken = false;
+        self.running = None;
+    }
+
+    async fn finished(&mut self) -> crate::checkpoint::Outcome {
+        let outcome = match &mut self.running {
+            Some(running) => running.as_mut().await,
+            None => std::future::pending().await,
+        };
+        self.running = None;
+        outcome
+    }
+}
+
 struct Ctl {
+    cwd: PathBuf,
     deadline: Pin<Box<Sleep>>,
     shutdown: Shutdown,
     asks: Option<(Arc<AskGate>, watch::Receiver<bool>)>,
@@ -2806,6 +2922,7 @@ struct Stream<'a, R> {
     result_text: Option<String>,
     model: Option<String>,
     limits: LimitSink,
+    session: Option<String>,
 }
 
 /// True when `job` runs under a runner whose output the telemetry parser reads: Claude, and every
@@ -2871,6 +2988,13 @@ impl<'a, R: Reporter> Stream<'a, R> {
             result_text: carry.result_text,
             model: carry.model,
             limits: carry.limits.unwrap_or_default(),
+            session: None,
+        }
+    }
+
+    fn note_session(&mut self, line: &[u8]) {
+        if self.session.is_none() && has_output_parser(self.job) {
+            self.session = crate::resume::session_id_of(line);
         }
     }
 
@@ -5213,6 +5337,94 @@ mod tests {
             .rposition(|phase| phase == super::PHASE_AWAITING_INPUT);
         assert!(last_open.is_some(), "{phases:?}");
         assert!(last_open.is_some_and(|at| phases.iter().skip(at).any(|phase| phase == "agent")));
+    }
+
+    #[derive(Clone, Default)]
+    struct Spy {
+        progress: Arc<Mutex<Vec<String>>>,
+        acks: Arc<Mutex<usize>>,
+    }
+
+    impl Reporter for Spy {
+        fn job_layers(
+            &self,
+            _request: fleet_proto::v1::GetJobLayersRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::GetJobLayersReply, Status>> + Send
+        {
+            std::future::ready(Ok(fleet_proto::v1::GetJobLayersReply::default()))
+        }
+
+        fn report(
+            &self,
+            request: ReportJobRequest,
+        ) -> impl Future<Output = Result<ReportJobReply, Status>> + Send {
+            self.progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.progress);
+            std::future::ready(Ok(ReportJobReply::default()))
+        }
+
+        fn ack_checkpoint(
+            &self,
+            _request: fleet_proto::v1::AckCheckpointRequest,
+        ) -> impl Future<Output = Result<fleet_proto::v1::AckCheckpointReply, Status>> + Send
+        {
+            *self.acks.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            std::future::ready(Ok(fleet_proto::v1::AckCheckpointReply::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_checkpoint_keeps_the_agent_running_never_acks_and_sets_the_status_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gates = crate::ask::AskGates::new();
+        let gate = gates.gate("job1");
+        let spy = Spy::default();
+        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), true));
+        let mut config = test_config(dir.path());
+        config.timeout = Duration::from_millis(400);
+        config.lifecycle = Some(super::Lifecycle {
+            box_name: "b".into(),
+            resume_session: false,
+            checkpoint: crate::checkpoint::Policy {
+                bound: Duration::from_secs(5),
+                retries: 1,
+                backoff: Duration::from_millis(1),
+            },
+        });
+        let runner = AgentRunner::new(config, spy.clone(), Redactor::default())
+            .with_launcher(launcher)
+            .with_ask_gates(gates.clone());
+        let (_trigger, shutdown) = Shutdown::channel();
+        let job = test_job();
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            gate.open("ask-1", Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gate.close("ask-1");
+        };
+        let run = runner.run(&job, dir.path(), shutdown);
+        let (outcome, ()) = tokio::join!(run, driver);
+        assert_eq!(
+            outcome.ok(),
+            Some(AgentOutcome::Failed {
+                exit_code: None,
+                error: ERR_TIMEOUT
+            })
+        );
+        assert_eq!(*spy.acks.lock().unwrap_or_else(PoisonError::into_inner), 0);
+        let progress = spy
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            progress
+                .iter()
+                .any(|line| line == crate::checkpoint::FAILED_LINE),
+            "{progress:?}"
+        );
     }
 
     #[tokio::test]

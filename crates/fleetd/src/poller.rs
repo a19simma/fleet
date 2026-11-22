@@ -24,11 +24,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fleet_proto::MAX_PROFILE_MESSAGE_BYTES;
+use fleet_proto::v1::fleet_box_lifecycle_client::FleetBoxLifecycleClient;
 use fleet_proto::v1::fleet_worker_client::FleetWorkerClient;
 use fleet_proto::v1::{
-    ClaimJobRequest, GetJobLayersReply, GetJobLayersRequest, GetJobTranscriptReply,
-    GetJobTranscriptRequest, GetProfileBlobReply, GetProfileBlobRequest, Job, ReportJobReply,
-    ReportJobRequest, ReportTimingReply, ReportTimingRequest,
+    AckCheckpointReply, AckCheckpointRequest, ClaimJobRequest, GetJobLayersReply,
+    GetJobLayersRequest, GetJobTranscriptReply, GetJobTranscriptRequest, GetProfileBlobReply,
+    GetProfileBlobRequest, Job, ReportJobReply, ReportJobRequest, ReportTimingReply,
+    ReportTimingRequest,
 };
 use tokio::sync::watch;
 use tonic::codegen::http::Uri;
@@ -264,9 +266,25 @@ fn attach_client(channel: Channel, token: &Token) -> Result<Client, Error> {
         .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES))
 }
 
+type LifecycleClient = FleetBoxLifecycleClient<InterceptedService<Channel, Attach>>;
+
+fn attach_lifecycle(channel: Channel, token: &Token) -> Result<LifecycleClient, Error> {
+    token.header()?;
+    let token = token.clone();
+    let attach: Attach = Box::new(move |mut request| {
+        let header = token
+            .header()
+            .map_err(|_| Status::unauthenticated("token is not usable"))?;
+        request.metadata_mut().insert("authorization", header);
+        Ok(request)
+    });
+    Ok(FleetBoxLifecycleClient::with_interceptor(channel, attach))
+}
+
 /// Sends job reports to the Fleet server over `ReportJob` with the bearer token attached.
 pub struct GrpcReporter {
     client: tokio::sync::Mutex<Client>,
+    lifecycle: tokio::sync::Mutex<LifecycleClient>,
 }
 
 impl fmt::Debug for GrpcReporter {
@@ -282,9 +300,11 @@ impl GrpcReporter {
     ///
     /// Fails when the token is not a valid header value. The error never contains it.
     pub fn new(channel: Channel, token: &Token) -> Result<Self, Error> {
+        let lifecycle = attach_lifecycle(channel.clone(), token)?;
         let client = attach_client(channel, token)?;
         Ok(Self {
             client: tokio::sync::Mutex::new(client),
+            lifecycle: tokio::sync::Mutex::new(lifecycle),
         })
     }
 }
@@ -320,6 +340,16 @@ impl Reporter for GrpcReporter {
     ) -> Result<GetJobTranscriptReply, Status> {
         let mut client = self.client.lock().await;
         backstop(client.get_job_transcript(request))
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn ack_checkpoint(
+        &self,
+        request: AckCheckpointRequest,
+    ) -> Result<AckCheckpointReply, Status> {
+        let mut client = self.lifecycle.lock().await;
+        backstop(client.ack_checkpoint(request))
             .await
             .map(tonic::Response::into_inner)
     }
