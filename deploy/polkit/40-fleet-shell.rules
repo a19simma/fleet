@@ -8,6 +8,9 @@ polkit.addRule(function(action, subject) {
     var unit = action.lookup("unit");
     var verb = action.lookup("verb");
     var verbs = ["start", "stop", "kill", "reset-failed"];
+    if (!unit && !verb) {
+        return polkit.Result.YES;
+    }
     if (unit && verb &&
         (/^fleet-shell@[0-9a-z]{1,64}\.service$/.test(unit) ||
          /^fleet-login-status@[0-9a-z-]{1,64}\.service$/.test(unit)) &&
