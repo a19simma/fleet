@@ -1,16 +1,16 @@
 # Managed Box cluster manifests (drafts)
 
-Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` ships none of these kinds (ADR-0025: `infra/` carries only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount in `fleet-server`). The homelab copies these files, edits the placeholders and applies them. Design: ADR-0088 (provisioning), ADR-0089 (enrolment), ADR-0091 (storage), ADR-0092 (admission and network floor).
+Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` ships none of these kinds (ADR-0025: `infra/` carries only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount in `fleet-server`). Homelab owns the cluster objects through GitOps (ADR-0108, accepted): it copies these files, edits the placeholders and syncs them from its own repository. Storage uses the existing classes `longhorn` (home) and `lvm-local-nvme` (scratch), set through `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS` in `infra/deployment.yaml`. `storageclass.yaml`, `loop-pvs.sh`, `loop-pvs.yaml` and `reset-slot.sh` are superseded by that choice and kept as history; homelab does not apply them. Design: ADR-0088 (provisioning), ADR-0089 (enrolment), ADR-0091 (storage), ADR-0092 (admission and network floor).
 
 | File | Kind | Purpose |
 |---|---|---|
 | `serviceaccount.yaml` | ServiceAccount | `fleet-box` in `fleet-boxes`. No RBAC, token automount off. |
 | `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. |
 | `resourcequota.yaml` | ResourceQuota | 10 pods, 20 PVCs. |
-| `storageclass.yaml` | StorageClass x2 | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
-| `loop-pvs.sh` | node script | Creates 10 home and 10 scratch loop devices on the sandbox node. |
-| `reset-slot.sh` | node script | The only way to reuse a slot: wipes the image, then frees the PV. |
-| `loop-pvs.yaml` | PersistentVolume x20 | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
+| `storageclass.yaml` | StorageClass x2 (superseded) | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
+| `loop-pvs.sh` | node script (superseded) | Creates 10 home and 10 scratch loop devices on the sandbox node. |
+| `reset-slot.sh` | node script (superseded) | The only way to reuse a slot: wipes the image, then frees the PV. |
+| `loop-pvs.yaml` | PersistentVolume x20 (superseded) | 10 `Filesystem` home PVs of 2Gi, 10 `Block` scratch PVs of 8Gi. |
 | `ciliumnetworkpolicy.yaml` | CiliumNetworkPolicy | DRAFT egress floor for `fleet-boxes` (ADR-0092), not applied. Needs Cilium; placeholders for node, API and hosts. |
 | `probe-egress.sh` | node script | Egress probe, run inside a box guest. See Egress probe. |
 | `admission-policy.yaml` | ValidatingAdmissionPolicy x2, bindings x2 | What a compromised fleet-server can still create in `fleet-boxes`: one container running `/sbin/init`, no args, `envFrom`, hooks or `valueFrom` env, no `hostAliases`, `dnsConfig`, non-default `dnsPolicy` or `hostUsers: true`, projected tokens of at most 3600 s, no claim `volumeName` or `dataSource`, runtime class `kata-qemu` only. |
@@ -70,11 +70,11 @@ Run these before applying. Each one is read-only.
 
 ## Apply
 
-The homelab runs these in order. Do not apply anything from the fleet repo directly.
+The homelab runs these in order. Do not apply anything from the fleet repo directly. Steps 1 to 3 are superseded: skip them, the cluster already has `longhorn` and `lvm-local-nvme`.
 
-1. `kubectl apply -f storageclass.yaml`
-2. On the sandbox node, as root: `sudo bash loop-pvs.sh`. It installs `/usr/local/sbin/fleet-box-slot`, creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats a home only when `blkid -p` reports no signature (status 2; any other failure aborts the unit), mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes or reformats anything with a filesystem. A loop device bound to another or a deleted file makes the unit fail. Re-running it is safe.
-3. `kubectl apply -f loop-pvs.yaml`, then `kubectl get pv` shows 20 `Available` volumes.
+1. (Superseded.) `kubectl apply -f storageclass.yaml`
+2. (Superseded.) On the sandbox node, as root: `sudo bash loop-pvs.sh`. It installs `/usr/local/sbin/fleet-box-slot`, creates sparse images under `/var/lib/fleet-box`, attaches `/dev/loop30` to `/dev/loop39` for scratch and `/dev/loop40` to `/dev/loop49` for homes, formats a home only when `blkid -p` reports no signature (status 2; any other failure aborts the unit), mounts the homes at `/var/lib/fleet-box/home/<slot>`, and installs one systemd unit per device. Peak use is 100 GB if every image fills, which fits the 200 GB disk (ADR-0091). The script never deletes or reformats anything with a filesystem. A loop device bound to another or a deleted file makes the unit fail. Re-running it is safe.
+3. (Superseded.) `kubectl apply -f loop-pvs.yaml`, then `kubectl get pv` shows 20 `Available` volumes.
 4. `kubectl apply -f serviceaccount.yaml -f rbac.yaml -f resourcequota.yaml`
 5. Raise the RuntimeClass overhead (next section) through the homelab chart.
 6. In `admission-policy.yaml` replace `registry.example/fleet/fleet-box@sha256:` in the `registryPrefix` variable with the real registry path of the box image, ending in `@sha256:`. Then `kubectl apply -f admission-policy.yaml`.
@@ -94,7 +94,9 @@ Roll back by deleting the two bindings first, then the policies, then the rest.
 
 The CEL expressions are unverified against a live API server, including the `quantity()` comparisons and the `has()` chains on `ephemeral.volumeClaimTemplate`. Step 8 and a real box create are the test.
 
-## Slot reuse
+## Slot reuse (superseded)
+
+This section applies only to the loop-device PVs, which the existing storage classes replace.
 
 Inferred, not part of the design, and unverified: a local PV with no provisioner has no deleter. When a box pod ends, its ephemeral scratch PVC is deleted and the PV goes to `Released` with its old `claimRef`. It stays unusable and holds the previous box's Docker data. A home PV does the same if an admin deletes the home PVC. `reset-slot.sh` is the only reset path. Never clear `claimRef` by hand: the PV would come back `Available` with the previous user's data on it.
 
@@ -139,8 +141,10 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_HOME_MOUNT_PATH` | `/home/box` | `home_mount_path` |
 | `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
 | `FLEET_BOXES_SCRATCH_SIZE` | `8Gi` | `scratch_size` |
-| `FLEET_BOXES_HOME_STORAGE_CLASS` | `fleet-box-home` | `home_storage_class` |
-| `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch` | `scratch_storage_class` |
+| `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `longhorn` | `home_storage_class` |
+| `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch`; `infra/deployment.yaml` sets `lvm-local-nvme` | `scratch_storage_class` |
+| `FLEET_BOXES_SERVER_URL` | unset | `server_url` |
+| `FLEET_BOXES_ENROL_URL` | unset | `enrol_url` |
 | `FLEET_BOXES_IMAGE_PULL_SECRET` | `harbor-registry` | `image_pull_secret` |
 | `FLEET_BOXES_TERMINATION_GRACE_SECONDS` | `60` | `termination_grace_seconds` |
 

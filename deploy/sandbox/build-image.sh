@@ -19,8 +19,6 @@ cp "$ROOT"/deploy/sandbox/image/* "$CTX/"
 
 if [ "${2:-}" = "--push" ]; then
   docker buildx build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX" \
-    --build-arg "BOX_SERVER_URL=${BOX_SERVER_URL:-}" \
-    --build-arg "BOX_ENROL_URL=${BOX_ENROL_URL:-}" \
     --metadata-file "$META" --push
   digest=$(sed -n 's/.*"containerimage.digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$META")
   [ -n "$digest" ] || { echo "no image digest in $META" >&2; exit 1; }
@@ -32,8 +30,6 @@ if [ "${2:-}" = "--push" ]; then
   fi
 else
   docker buildx build --platform linux/amd64 -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX" \
-    --build-arg "BOX_SERVER_URL=${BOX_SERVER_URL:-}" \
-    --build-arg "BOX_ENROL_URL=${BOX_ENROL_URL:-}" \
     --load
   echo "built $IMAGE (context $CTX)"
 fi

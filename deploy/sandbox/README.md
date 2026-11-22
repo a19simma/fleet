@@ -25,18 +25,13 @@ mise run sandbox:apply      # namespace, pull secret copy, PV, PVC, pod
 
 A managed box needs no Secret. fleetd enrols at boot through `EnrolService.EnrolBox` with the pod's projected service account token (default file `/run/box-enrol/token`, set by `FLEETD_ENROL_TOKEN_FILE` or `enrol_token_file`), takes its box name and 24 h token from the reply and renews the token at two thirds of the lifetime.
 
-Build the image with the settings baked into `/etc/swarm/box.env`, because a pod gets no environment from systemd:
+The image bakes no URL. fleet-server sets `FLEET_SERVER_URL`, `FLEETD_MANAGED=1` and `FLEETD_ENROL_URL` in the pod environment from `FLEET_BOXES_SERVER_URL` and `FLEET_BOXES_ENROL_URL`, and a drop-in on `fleetd.service` (`PassEnvironment=`) hands them to fleetd, because systemd does not pass the pod environment to services. Unverified: `PassEnvironment=` delivering them under Kata.
 
 ```
-BOX_SERVER_URL=https://fleet.example BOX_ENROL_URL=https://fleet-enrol.example:7073 build-image.sh <tag>
+build-image.sh <tag> [--push]
 ```
 
-In CI the two values are the repository variables `BOX_SERVER_URL` and `BOX_ENROL_URL`, and the job opens its pin pull request with the secret `BOXES_PR_TOKEN`. Without that secret the job builds and pushes only.
-
-| Build variable | Written as | Meaning |
-| --- | --- | --- |
-| `BOX_SERVER_URL` | `FLEET_SERVER_URL` | The server the box reports to. |
-| `BOX_ENROL_URL` | `FLEETD_MANAGED=1`, `FLEETD_ENROL_URL` | The enrol listener. Both variables must be set, else the image stays static-only. |
+In CI the `build-box` job builds and pushes the image and prints the digest in the job log and job summary. It opens no pull request. The coordinator pins the digest at release with `pin-image.sh` (Release steps in `infra/README.md`).
 
 The same keys work in `/etc/fleetd/config.toml` as `managed`, `enrol_url` and `enrol_token_file`; `managed-config.example.toml` shows them. fleetd refuses to start with `FLEET_TOKEN` or `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` set in managed mode, so the enrol URL is `https` or loopback. fleetd logs `managed box` or `static box` at start, which tells a static pod with a misnamed Secret key from a managed one.
 

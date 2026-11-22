@@ -74,6 +74,14 @@ spec:
               value: "0.0.0.0:7073"
             - name: FLEET_BOXES_IMAGE
               value: ""
+            - name: FLEET_BOXES_STORAGE_CLASS
+              value: longhorn
+            - name: FLEET_BOXES_SCRATCH_STORAGE_CLASS
+              value: lvm-local-nvme
+            - name: FLEET_BOXES_SERVER_URL
+              value: https://fleet.simonmalm.com
+            - name: FLEET_BOXES_ENROL_URL
+              value: https://fleet-enrol.simonmalm.com
             - name: FLEET_INTERNAL_ISSUER
               value: https://kubernetes.default.svc.cluster.local
             - name: FLEET_INTERNAL_TOKEN_FILE

@@ -2,8 +2,9 @@
 //!
 //! Boxes are on exactly when `FLEET_BOXES_IMAGE` is set to a digest-pinned image reference.
 //! `FLEET_BOXES_NAMESPACE`, `FLEET_BOXES_STORAGE_CLASS` and `FLEET_BOXES_SCRATCH_STORAGE_CLASS`
-//! override the defaults of [`BoxesSettings::defaults`] and are refused when the image is unset,
-//! so a half-set configuration does not silently leave boxes off. Boxes also need
+//! override the defaults of [`BoxesSettings::defaults`]; `FLEET_BOXES_SERVER_URL` and
+//! `FLEET_BOXES_ENROL_URL` set the `https` URLs the guest receives. They are read only when the
+//! image is set, so a Deployment can carry them while boxes are off. Boxes also need
 //! `FLEET_ENROL_LISTEN`, since a pod that cannot enrol never leaves `starting`; that check is
 //! in [`super::Config::from_lookup`]. Every refusal names the variable and holds a fixed
 //! reason: no value is echoed.
@@ -29,6 +30,13 @@ pub const BOXES_SCRATCH_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_SCRATCH_STORAGE_C
 /// Managed Boxes.
 pub const BOX_SHELL_VAR: &str = "FLEET_BOX_SHELL";
 
+/// Variable with the `https` URL boxes report to, passed to the guest as `FLEET_SERVER_URL`.
+pub const BOXES_SERVER_URL_VAR: &str = "FLEET_BOXES_SERVER_URL";
+
+/// Variable with the `https` URL of the enrolment listener as boxes reach it, passed to the
+/// guest as `FLEETD_ENROL_URL` with `FLEETD_MANAGED=1`.
+pub const BOXES_ENROL_URL_VAR: &str = "FLEET_BOXES_ENROL_URL";
+
 const NEEDS_IMAGE: &str = "requires FLEET_BOXES_IMAGE";
 
 fn present(lookup: &impl Fn(&str) -> Option<String>, var: &str) -> Option<String> {
@@ -47,17 +55,19 @@ fn var_of(err: BoxesError) -> &'static str {
         Some("namespace") => BOXES_NAMESPACE_VAR,
         Some("home_storage_class") => BOXES_STORAGE_CLASS_VAR,
         Some("scratch_storage_class") => BOXES_SCRATCH_STORAGE_CLASS_VAR,
+        Some("server_url") => BOXES_SERVER_URL_VAR,
+        Some("enrol_url") => BOXES_ENROL_URL_VAR,
         _ => BOXES_IMAGE_VAR,
     }
 }
 
-/// Reads the box settings. `None` when `FLEET_BOXES_IMAGE` is unset or empty.
+/// Reads the box settings. `None` when `FLEET_BOXES_IMAGE` is unset or empty; the overrides are
+/// then ignored.
 ///
 /// # Errors
 ///
 /// [`ConfigError::Invalid`] naming the variable when the image is not a digest-pinned
-/// reference, a name or class is not a DNS-1123 subdomain, or an override is set without the
-/// image.
+/// reference, a name or class is not a DNS-1123 subdomain, or a URL is not an `https` origin.
 pub(super) fn resolve(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<BoxesConfig>, ConfigError> {
@@ -71,18 +81,14 @@ pub(super) fn resolve(
             BOXES_SCRATCH_STORAGE_CLASS_VAR,
             present(lookup, BOXES_SCRATCH_STORAGE_CLASS_VAR),
         ),
+        (BOXES_SERVER_URL_VAR, present(lookup, BOXES_SERVER_URL_VAR)),
+        (BOXES_ENROL_URL_VAR, present(lookup, BOXES_ENROL_URL_VAR)),
     ];
     let Some(image) = present(lookup, BOXES_IMAGE_VAR) else {
-        return match overrides.into_iter().find(|(_, value)| value.is_some()) {
-            Some((var, _)) => Err(ConfigError::Invalid {
-                var,
-                reason: NEEDS_IMAGE.to_owned(),
-            }),
-            None => Ok(None),
-        };
+        return Ok(None);
     };
     let mut settings = BoxesSettings::defaults(image);
-    let [namespace, home, scratch] = overrides;
+    let [namespace, home, scratch, server, enrol] = overrides;
     if let Some(value) = namespace.1 {
         settings.namespace = value;
     }
@@ -92,6 +98,8 @@ pub(super) fn resolve(
     if let Some(value) = scratch.1 {
         settings.scratch_storage_class = value;
     }
+    settings.server_url = server.1;
+    settings.enrol_url = enrol.1;
     BoxesConfig::new(settings)
         .map(Some)
         .map_err(|err| invalid(var_of(err), err))
@@ -157,6 +165,35 @@ mod tests {
         for (value, boxes_on) in [("on", false), ("ON", true), ("true", true), ("1", true)] {
             let (var, _) = var_and_reason(resolve_shell(&lookup(value), boxes_on).map(|_| None));
             assert_eq!(var, BOX_SHELL_VAR);
+        }
+    }
+
+    #[test]
+    fn guest_urls_are_https_origins_and_idle_without_the_image() {
+        let config = run(&[
+            (BOXES_IMAGE_VAR, &image()),
+            (BOXES_SERVER_URL_VAR, "https://fleet.example"),
+            (BOXES_ENROL_URL_VAR, "https://fleet-enrol.example:7073"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.server_url(), Some("https://fleet.example"));
+        assert_eq!(config.enrol_url(), Some("https://fleet-enrol.example:7073"));
+        for var in [BOXES_SERVER_URL_VAR, BOXES_ENROL_URL_VAR] {
+            for bad in [
+                "http://fleet.example",
+                "https://u@fleet.example",
+                "https://fleet.example/path",
+                "https://fleet.example?q=1",
+                "https://",
+                "https://a b",
+            ] {
+                let (named, reason) =
+                    var_and_reason(run(&[(BOXES_IMAGE_VAR, &image()), (var, bad)]));
+                assert_eq!(named, var, "{bad:?}");
+                assert_eq!(reason, "boxes config field invalid");
+            }
+            assert!(run(&[(var, "https://fleet.example")]).unwrap().is_none());
         }
     }
 

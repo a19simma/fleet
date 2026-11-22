@@ -126,8 +126,6 @@ jobs:
       REF: ${{ inputs.tag || github.ref_name }}
       REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
       SHA: ${{ github.sha }}
-      BOX_SERVER_URL: ${{ vars.BOX_SERVER_URL }}
-      BOX_ENROL_URL: ${{ vars.BOX_ENROL_URL }}
     steps:
       - name: checkout
         run: |
@@ -165,33 +163,9 @@ jobs:
             exit 1
           fi
           echo "box image: $ref"
-      - name: open pin pull request
-        if: ${{ env.REF_TYPE == 'tag' }}
-        working-directory: src
-        env:
-          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
-          PR_TOKEN: ${{ secrets.BOXES_PR_TOKEN }}
-          GIT_CONFIG_COUNT: '1'
-          GIT_CONFIG_KEY_0: http.extraheader
-          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ secrets.BOXES_PR_TOKEN }}'
-        run: |
-          set -eu
-          if [ -z "$PR_TOKEN" ]; then
-            echo "BOXES_PR_TOKEN is unset, skipping the pin pull request" >&2
-            exit 0
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf 'Box image digest: `%s`\n' "$ref" >>"$GITHUB_STEP_SUMMARY"
           fi
-          ref="$(cat ../box-image.ref)"
-          version="${REF#v}"
-          branch="chore/box-image-$version"
-          deploy/sandbox/pin-image.sh "$ref" infra/deployment.yaml
-          git config user.name "fleet-ci"
-          git config user.email "fleet-ci@users.noreply.invalid"
-          git checkout -q -b "$branch"
-          git commit -q -am "chore(infra): pin the box image to $version"
-          git push -q origin "$branch"
-          printf 'header = "Authorization: token %s"\n' "$PR_TOKEN" | curl -fsS -X POST "$API/pulls" -K - \
-            -H 'Content-Type: application/json' \
-            -d "{\"title\":\"chore(infra): pin the box image to $version\",\"head\":\"$branch\",\"base\":\"main\",\"body\":\"Sets FLEET_BOXES_IMAGE to $ref. Merge after the boxes cluster objects are applied.\"}" >/dev/null
       - name: logout
         if: always()
         run: docker logout harbor.simonmalm.com || true
