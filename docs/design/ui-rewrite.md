@@ -158,7 +158,7 @@ Consequences and risks:
 
 ### Build and release
 
-- New `Dockerfile.fleet-ui`: a `node:24` build stage that runs `npm ci`, the build and `npm prune --omit=dev`, then runtime `gcr.io/distroless/nodejs24-debian13:nonroot`, `CMD ["build/index.js"]`. Both base images are pinned by digest.
+- New `Dockerfile.fleet-ui`: a build stage on the digest-pinned `fleet-ui-builder` image (`npm ci` baked in, ADR-0114) that runs the build and `npm prune --omit=dev`, then runtime `gcr.io/distroless/nodejs24-debian13:nonroot`, `CMD ["build/index.js"]`. Both base images are pinned by digest.
 - `image.yml` gains a second image job family for `fleet-ui` with the same tag scheme as `fleet-server`. Two images, two containers, one front. Rejected: Node and the Rust binary in one image, because distroless has no shell for a supervisor and Docker recommends one service per container.
 - `Dockerfile.fleet-server` is unchanged. No Node enters the Rust build, and `cargo build` needs no Node.
 - `release.yml` is unchanged. It ships box tarballs and `install.sh`, and the server already ships as an image only.

@@ -1,9 +1,8 @@
-FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS build
-WORKDIR /src
-COPY ui/package.json ui/package-lock.json ui/.npmrc ./ui/
-WORKDIR /src/ui
-RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci
-COPY ui ./
+ARG UI_BUILDER_IMAGE=harbor.simonmalm.com/fleet/fleet-ui-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM --platform=$BUILDPLATFORM ${UI_BUILDER_IMAGE} AS build
+COPY --chown=node:node ui/package.json ui/package-lock.json ui/.npmrc /tmp/manifest/
+RUN cd /tmp/manifest && sha256sum -c /home/node/ui-manifest.sha256
+COPY --chown=node:node ui ./
 RUN npm run build && npm prune --omit=dev
 
 FROM gcr.io/distroless/nodejs24-debian13:nonroot@sha256:9fc11f6ee65993285c0fe3c4c9bbc4fd275fd4470572f58834ce490df91056e3
