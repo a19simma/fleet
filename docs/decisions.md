@@ -967,3 +967,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the standing rule asks for it before structural changes.
 - Answer: no. The handoff carries the accepted architect plan.
 - By: agent. Record: ADR-0116.
+
+## 2026-11-23: forgejo repos become runnable
+
+**Question:** what makes a non-GitHub repository runnable, given fleetd already delivers a per-host token?
+**Options:** (A) any registered row; (B) a live `forgejo_pat` for the owner and host, read at list time; (C) a stored column set at add.
+**Answer:** B. A stored column goes stale when the credential is deleted or expires. `github.com` stays runnable because the App mints its token.
+**By:** agent. **Record:** ADR-0068 Runnable.
