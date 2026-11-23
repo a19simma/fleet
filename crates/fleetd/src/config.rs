@@ -90,6 +90,7 @@ struct FileConfig {
     agent_config_dir: Option<PathBuf>,
     agent_env_passthrough: Option<Vec<String>>,
     max_turns: Option<i64>,
+    max_jobs: Option<i64>,
     max_budget_usd: Option<f64>,
     agent_timeout_secs: Option<i64>,
     ci_deadline_secs: Option<i64>,
@@ -214,6 +215,9 @@ pub struct Config {
     /// Agentic turns one job may take, 1 to 1000, 100 by default. Always passed as
     /// `--max-turns`. See [`crate::runner::DEFAULT_MAX_TURNS`].
     pub max_turns: u32,
+    /// Jobs the box runs at once, 1 to [`crate::poller::MAX_JOBS_LIMIT`], 1 by default, config
+    /// file only. The poller claims while fewer jobs than this run (ADR-0109).
+    pub max_jobs: usize,
     /// Dollars one job may spend, above 0 and at most 1000, 5.0 by default. Always passed as
     /// `--max-budget-usd`. See [`crate::runner::DEFAULT_MAX_BUDGET_USD`].
     pub max_budget_usd: f64,
@@ -484,6 +488,7 @@ impl Config {
             agent_config_dir: file.agent_config_dir,
             agent_env_passthrough,
             max_turns: resolve_max_turns(file.max_turns)?,
+            max_jobs: resolve_max_jobs(file.max_jobs)?,
             max_budget_usd,
             agent_timeout: resolve_agent_timeout(file.agent_timeout_secs)?,
             ci_deadline: resolve_ci_deadline(file.ci_deadline_secs)?,
@@ -877,6 +882,19 @@ fn resolve_max_turns(raw: Option<i64>) -> Result<u32, Error> {
         })
 }
 
+fn resolve_max_jobs(raw: Option<i64>) -> Result<usize, Error> {
+    let Some(raw) = raw else {
+        return Ok(1);
+    };
+    usize::try_from(raw)
+        .ok()
+        .filter(|jobs| (1..=crate::poller::MAX_JOBS_LIMIT).contains(jobs))
+        .ok_or_else(|| Error::InvalidValue {
+            name: "max_jobs",
+            value: raw.to_string(),
+        })
+}
+
 fn resolve_agent_timeout(raw: Option<i64>) -> Result<Duration, Error> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_TIMEOUT);
@@ -1165,6 +1183,25 @@ mod tests {
             MAX_AGENT_TIMEOUT_SECS + RUNTIME_MAX_HEADROOM_SECS,
             UNIT_RUNTIME_MAX_SECS
         );
+    }
+
+    #[test]
+    fn max_jobs_defaults_to_one_and_accepts_one_to_eight_only() {
+        let jobs = |text: &str| Config::resolve(Some(text), &env_of(&[])).map(|c| c.max_jobs);
+        assert_eq!(jobs("").unwrap(), 1);
+        assert_eq!(jobs("max_jobs = 8").unwrap(), 8);
+        for text in ["max_jobs = 0", "max_jobs = 9", "max_jobs = -1"] {
+            assert!(
+                matches!(
+                    jobs(text),
+                    Err(Error::InvalidValue {
+                        name: "max_jobs",
+                        ..
+                    })
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]
