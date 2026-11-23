@@ -42,6 +42,7 @@ jobs:
       - run: src/infra/test-check-kinds.sh
       - run: src/deploy/sandbox/test-pin-image.sh
       - run: src/deploy/sandbox/test-pin-base-image.sh
+      - run: src/deploy/builder/test-builder.sh
       - run: src/deploy/sandbox/image/test-docker-data.sh
       - run: src/deploy/sandbox/image/test-box-bootlog.sh
 
