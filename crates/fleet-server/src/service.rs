@@ -95,6 +95,7 @@ use tower::layer::util::{Identity, Stack};
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod ask;
+mod box_facts;
 mod checkpoint;
 mod cli_login;
 mod enrol;
@@ -105,6 +106,11 @@ mod my_box;
 mod own_box;
 mod shell;
 mod web_api;
+
+pub use box_facts::{
+    FACTS_BOX_NAME_INVALID, FACTS_BOX_NAME_REQUIRED, FACTS_BOX_NOT_OWNED, FACTS_INVALID,
+    FACTS_NEED_USER_TOKEN, FACTS_NOT_FOUND, FACTS_STORE_FAILED,
+};
 
 pub use logins::{
     LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_EXPIRY_INVALID, LOGIN_NAME_INVALID,
@@ -2607,6 +2613,13 @@ async fn serve_routes(
     .await
 }
 
+fn box_facts_server(
+    service: FleetService,
+) -> fleet_proto::v1::fleet_box_facts_server::FleetBoxFactsServer<FleetService> {
+    fleet_proto::v1::fleet_box_facts_server::FleetBoxFactsServer::new(service)
+        .max_decoding_message_size(fleet_core::box_facts::MAX_FACTS_BYTES + 1024)
+}
+
 fn routes(
     store: &Store,
     auth: &BearerAuth,
@@ -2662,6 +2675,7 @@ fn routes(
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
     let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
+    let box_facts = box_facts_server(service.clone());
     let box_shell =
         fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
             .max_decoding_message_size(SHELL_MESSAGE_MAX);
@@ -2704,6 +2718,7 @@ fn routes(
         .add_service(managed_boxes)
         .add_service(my_box)
         .add_service(logins)
+        .add_service(box_facts)
         .add_service(box_shell)
         .add_service(account)
         .add_service(cli_login)

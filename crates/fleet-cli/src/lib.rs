@@ -4,6 +4,7 @@ pub mod ask;
 pub mod auth;
 pub mod batch;
 pub mod box_cmd;
+pub mod box_facts;
 pub mod box_token;
 pub mod catalog;
 pub mod config;
@@ -845,6 +846,7 @@ struct Session {
     my_box: box_cmd::MyBoxClient,
     own_boxes: own_box::OwnBoxClient,
     logins: box_cmd::LoginsClient,
+    box_facts: box_facts::FactsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
@@ -1091,6 +1093,11 @@ async fn session_with(
             .max_decoding_message_size(MAX_DECODE_BYTES),
         logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
+        box_facts: fleet_proto::v1::fleet_box_facts_client::FleetBoxFactsClient::with_interceptor(
+            channel.clone(),
+            token.clone(),
+        )
+        .max_decoding_message_size(MAX_DECODE_BYTES),
         identity: FleetIdentityClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         repos: FleetReposClient::with_interceptor(channel.clone(), token.clone())
@@ -1476,6 +1483,17 @@ async fn run_box_admin(
                 }
             }
         }
+        box_cmd::BoxAction::Facts { name, json } => {
+            let mut session = session(env, timeouts).await?;
+            box_facts::facts(
+                &mut session.box_facts,
+                &session.scrub,
+                name.as_deref(),
+                json,
+                out,
+            )
+            .await
+        }
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;
             let mut session = session(env, timeouts).await?;
@@ -1741,7 +1759,7 @@ async fn run_profile(
             dry_run,
         } => profile::local::recover(target.as_deref(), store.as_deref(), dry_run, local, out),
         ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
-        ProfileAction::Pull(args) => run_pull(&args, env, local, timeouts, out).await,
+        ProfileAction::Pull(args) => Box::pin(run_pull(&args, env, local, timeouts, out)).await,
         ProfileAction::Create { name, file } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;

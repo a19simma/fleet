@@ -313,6 +313,13 @@ fn login_names(root: &Path) -> Vec<LoginName> {
     names
 }
 
+pub(crate) fn directory_names(root: &Path) -> Vec<String> {
+    login_names(root)
+        .iter()
+        .map(|name| name.as_str().to_owned())
+        .collect()
+}
+
 /// The names to send in a `SyncLogins`: every login directory under `root`, or `None` when the
 /// root cannot be read or holds more than [`MAX_LOGIN_SYNC_NAMES`] of them, so a failed or cut
 /// listing never removes a login.

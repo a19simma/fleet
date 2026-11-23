@@ -33,6 +33,7 @@ pub mod env_setup;
 pub mod envd;
 mod error;
 pub mod events;
+pub mod facts;
 mod feed;
 pub mod fetch;
 pub mod fetch_policy;

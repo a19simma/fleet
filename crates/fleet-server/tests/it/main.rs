@@ -6,6 +6,7 @@ mod ask_rpc;
 mod auth;
 mod batches_rpc;
 mod bootstrap_password;
+mod box_facts_rpc;
 mod box_lifecycle_manager;
 mod box_lifecycle_store;
 mod box_pod_spec;

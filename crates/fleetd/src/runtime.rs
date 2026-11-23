@@ -22,6 +22,7 @@ use crate::enrol::{EnrolFailure, Enrolment, GrpcEnroller, Timing};
 use crate::enrol_store::{DEFAULT_PATH as SAVED_TOKEN_PATH, TokenStore};
 use crate::env_launcher::{DEFAULT_RUN_ROOT, SystemdSetupLauncher};
 use crate::events::Limits;
+use crate::facts::{self, FactsReporter};
 use crate::heartbeat::Heartbeat;
 use crate::http1::{Failure, roundtrip};
 use crate::jobenv::group_id;
@@ -478,7 +479,7 @@ pub async fn run_with_shell(
         }
     };
     let (renew_stop, renew_signal) = watch::channel(false);
-    let login_task = start_login_reporter(
+    let [login_task, facts_task] = start_reporters(
         managed.is_some(),
         token.as_ref(),
         env,
@@ -511,8 +512,22 @@ pub async fn run_with_shell(
     .await;
     let _ = renew_stop.send(true);
     stop_tasks(renewal.as_mut(), shell_task).await;
-    abort_all([updater_task, login_task]);
+    abort_all([updater_task, login_task, facts_task]);
     expiry.finish(outcome)
+}
+
+fn start_reporters(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+    stop: &watch::Receiver<bool>,
+    busy_logins: login::BusyLogins,
+) -> [Option<JoinHandle<()>>; 2] {
+    [
+        start_login_reporter(managed, token, env, config, stop, busy_logins),
+        start_facts_reporter(managed, token, env, config, stop),
+    ]
 }
 
 fn log_warnings(config: &Config) {
@@ -521,7 +536,7 @@ fn log_warnings(config: &Config) {
     }
 }
 
-fn abort_all(tasks: [Option<JoinHandle<()>>; 2]) {
+fn abort_all(tasks: [Option<JoinHandle<()>>; 3]) {
     for task in tasks.into_iter().flatten() {
         task.abort();
     }
@@ -637,6 +652,59 @@ fn start_login_reporter(
         Ok(reporter) => Some(tokio::spawn(reporter.run(wait_for(stop.clone())))),
         Err(err) => {
             tracing::warn!(%err, "login reports disabled");
+            None
+        }
+    }
+}
+
+fn start_facts_reporter(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    let token = token.filter(|_| managed)?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    let user = config
+        .job_user
+        .as_deref()
+        .unwrap_or(config.login.user.as_str());
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let account = crate::shell::passwd_account(&passwd, user);
+    let home = account
+        .as_ref()
+        .map_or_else(|| PathBuf::from("/"), |account| account.home.clone());
+    let runner = match account {
+        Some(account)
+            if config.agent_launcher == crate::AgentLauncher::Systemd
+                && account.uid != 0
+                && account.uid != rustix::process::geteuid().as_raw() =>
+        {
+            facts::ProbeRunner::Systemd {
+                systemd_run: PathBuf::from(SYSTEMD_RUN_BIN),
+                systemctl: config.systemctl_path.clone(),
+                uid: account.uid,
+                gid: account.gid,
+                home: home.clone(),
+            }
+        }
+        _ => facts::ProbeRunner::Local { home: home.clone() },
+    };
+    let sources = facts::Sources::system(config.jobs_dir.clone(), home);
+    match FactsReporter::new(&url, token, runner, sources) {
+        Ok(reporter) => {
+            let reporter = reporter
+                .with_image(env(facts::IMAGE_ENV).unwrap_or_default())
+                .with_logins_root(
+                    env(login::LOGINS_DIR_ENV)
+                        .filter(|root| !root.is_empty())
+                        .map(PathBuf::from),
+                );
+            Some(tokio::spawn(reporter.run(wait_for(stop.clone()))))
+        }
+        Err(err) => {
+            tracing::warn!(%err, "box facts reports disabled");
             None
         }
     }
