@@ -77,9 +77,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa"
 LOCK
 base=$(sh "$here/deps-hash.sh" "$work/hash")
-sed -i 's/^version = "0.6.10"/version = "0.6.11"/' "$work/hash/Cargo.lock"
+sed 's/^version = "0.6.10"/version = "0.6.11"/' "$work/hash/Cargo.lock" >"$work/hash/Cargo.lock.new" && mv "$work/hash/Cargo.lock.new" "$work/hash/Cargo.lock"
 [ "$base" = "$(sh "$here/deps-hash.sh" "$work/hash")" ]
-sed -i 's/^version = "1.0.229"/version = "1.0.230"/' "$work/hash/Cargo.lock"
+sed 's/^version = "1.0.229"/version = "1.0.230"/' "$work/hash/Cargo.lock" >"$work/hash/Cargo.lock.new" && mv "$work/hash/Cargo.lock.new" "$work/hash/Cargo.lock"
 [ "$base" != "$(sh "$here/deps-hash.sh" "$work/hash")" ]
 
 cp "$root/deploy/ui-builder/Dockerfile" "$work/hash/deploy/ui-builder/"
