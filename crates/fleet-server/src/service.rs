@@ -2748,27 +2748,9 @@ fn build_routes(
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
     let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
-    let box_facts = box_facts_server(service.clone());
-    let box_shell =
-        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
-            .max_decoding_message_size(SHELL_MESSAGE_MAX);
-    let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
-    let cli_login =
-        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
-    let identity =
-        fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
-    let box_lifecycle = FleetBoxLifecycleServer::new(service.clone());
-    let ask_worker =
-        fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
-            .max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
-        .max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
-    let own_box_enrol =
-        fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service.clone());
-    let profiles =
-        FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
-    Routes::new(ingest)
+    let profiles = FleetProfilesServer::new(service.clone())
+        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
+    let routes = Routes::new(ingest)
         .add_service(query)
         .add_service(worker)
         .add_service(jobs)
@@ -2790,7 +2772,30 @@ fn build_routes(
         .add_service(boxes)
         .add_service(managed_boxes)
         .add_service(my_box)
-        .add_service(logins)
+        .add_service(logins);
+    add_session_services(routes, service)
+}
+
+fn add_session_services(routes: Routes, service: FleetService) -> Routes {
+    let box_facts = box_facts_server(service.clone());
+    let box_shell =
+        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
+            .max_decoding_message_size(SHELL_MESSAGE_MAX);
+    let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
+    let cli_login =
+        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
+    let identity =
+        fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
+    let box_lifecycle = FleetBoxLifecycleServer::new(service.clone());
+    let ask_worker =
+        fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
+        .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
+    let own_box_enrol =
+        fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service);
+    routes
         .add_service(box_facts)
         .add_service(box_shell)
         .add_service(account)
