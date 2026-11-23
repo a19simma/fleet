@@ -811,6 +811,14 @@ impl FleetWorker for FleetService {
             .claim_job_for(&name, owner)
             .await
             .map_err(|err| worker_error(&err))?;
+        if let Some(claimed) = &job {
+            tracing::info!(
+                job_id = claimed.job_id.as_str(),
+                attempt = claimed.attempt,
+                box_name = name.as_str(),
+                "job started"
+            );
+        }
         let lease_s = if job.is_some() {
             u32::try_from(self.store.lease().as_secs()).unwrap_or(u32::MAX)
         } else {
@@ -943,6 +951,15 @@ impl FleetWorker for FleetService {
             .report_job_with(&name, &request, hook.as_ref())
             .await
             .map_err(|err| worker_error(&err))?;
+        if let Some(state) = request.terminal_state {
+            tracing::info!(
+                job_id = request.job_id.as_str(),
+                attempt = request.attempt,
+                box_name = name.as_str(),
+                state = state,
+                "job finished"
+            );
+        }
         Ok(Response::new(reply))
     }
 
@@ -2161,6 +2178,7 @@ impl FleetJobs for FleetService {
             .submit_job_for(owner, &request.into_inner())
             .await
             .map_err(|err| jobs_error(&err))?;
+        tracing::info!(job_id = job.job_id.as_str(), "job queued");
         Ok(Response::new(job))
     }
 

@@ -1051,6 +1051,10 @@ impl ShellService {
             Target::Job(job) => Some(job.job_id.clone()),
             Target::BoxHome(_) | Target::LoginToken(_) => None,
         };
+        let token_login = match &target {
+            Target::LoginToken(token) => LoginName::new(&token.login).ok(),
+            Target::BoxHome(_) | Target::Job(_) => None,
+        };
         let Some(site) = self.sites.resolve(&target) else {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;
             return false;
@@ -1061,6 +1065,10 @@ impl ShellService {
             cols: clamp_dimension(start.cols, DEFAULT_COLS),
             rows: clamp_dimension(start.rows, DEFAULT_ROWS),
         };
+        let started = Instant::now();
+        if let Some(login) = &token_login {
+            tracing::info!(login = login.as_str(), "login token store started");
+        }
         let blocking = Arc::clone(&self.launcher);
         let launched = tokio::task::spawn_blocking(move || blocking.launch(&spec)).await;
         let Ok(Ok(process)) = launched else {
@@ -1069,6 +1077,13 @@ impl ShellService {
             return false;
         };
         self.pump(process, job_id, relay, out, shutdown).await;
+        if let Some(login) = &token_login {
+            tracing::info!(
+                login = login.as_str(),
+                duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "login token store finished"
+            );
+        }
         true
     }
 

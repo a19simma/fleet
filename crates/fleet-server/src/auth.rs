@@ -47,10 +47,10 @@ use std::sync::Once;
 use std::task::{Context, Poll};
 
 use fleet_core::{BOX_TOKEN_PREFIX, Redactor, constant_time_eq};
-use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::http::{HeaderValue, Request, Response};
 use tonic::transport::server::TcpConnectInfo;
+use tonic::{Code, Status};
 use tower::{Layer, Service};
 
 use crate::config::{Secret, Token};
@@ -62,6 +62,8 @@ const WORKER: &str = "/fleet.v1.FleetWorker/";
 const ENVIRONMENTS: &str = "/fleet.v1.FleetEnvironments/";
 const BOX_TOKENS: &str = "/fleet.v1.FleetBoxTokens/";
 const SESSION: &str = "/fleet.v1.FleetSession/";
+
+const GET_SESSION: &str = "/fleet.v1.FleetSession/GetSession";
 const ACCOUNT: &str = "/fleet.v1.FleetAccount/";
 const IDENTITY: &str = "/fleet.v1.FleetIdentity/";
 const LAYERS: &str = fleet_proto::LAYERS_PATH;
@@ -750,11 +752,20 @@ where
                         .get::<TcpConnectInfo>()
                         .and_then(TcpConnectInfo::remote_addr);
                     let code = status.code();
-                    tracing::warn!(
-                        ?peer,
-                        ?code,
-                        "rejected request: unauthenticated or out of scope"
-                    );
+                    let credentialed =
+                        presented.authorization.is_some() || presented.session != Metadata::Absent;
+                    if request.uri().path() == GET_SESSION
+                        && code == Code::Unauthenticated
+                        && !credentialed
+                    {
+                        tracing::debug!(?peer, "anonymous session probe");
+                    } else {
+                        tracing::warn!(
+                            ?peer,
+                            ?code,
+                            "rejected request: unauthenticated or out of scope"
+                        );
+                    }
                     Ok(status.into_http())
                 }
             }

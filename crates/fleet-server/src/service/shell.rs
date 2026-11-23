@@ -1010,8 +1010,33 @@ impl ShellRelay {
         out: mpsc::Sender<ServerItem>,
     ) {
         let mut counts = Counts::default();
+        let opened_at = Instant::now();
+        let login = match &plan.open.target {
+            TargetKind::LoginToken(login) => Some(login.clone()),
+            TargetKind::BoxHome | TargetKind::Job(_) => None,
+        };
+        if let Some(login) = &login {
+            tracing::info!(
+                session,
+                login = login.as_str(),
+                box_name = plan.box_name.as_str(),
+                "login token session open"
+            );
+        }
         let (reason, exit_code) = self.drive(&plan, &mut client, &out, &mut counts).await;
         self.record_end(session, reason, &counts).await;
+        if let Some(login) = &login {
+            tracing::info!(
+                session,
+                login = login.as_str(),
+                box_name = plan.box_name.as_str(),
+                reason = reason.db(),
+                bytes_to_box = counts.to_box,
+                bytes_from_box = counts.from_box,
+                duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "login token session closed"
+            );
+        }
         drop(guard);
         let ended = ShellServerFrame {
             frame: Some(shell_server_frame::Frame::Ended(ShellEnded {

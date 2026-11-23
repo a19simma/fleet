@@ -562,6 +562,16 @@ impl LoginReporter {
         }
         let pending = watch.pending(&all, Instant::now());
         let names = if everything { all } else { pending };
+        if names.is_empty() {
+            return;
+        }
+        tracing::info!(
+            full = everything,
+            logins = names.len(),
+            period_s = self.period.as_secs(),
+            watch_period_s = self.watch_period.as_secs(),
+            "login sweep started"
+        );
         for name in names {
             if self.busy.is_busy(&name) {
                 continue;
@@ -574,7 +584,20 @@ impl LoginReporter {
                 tracing::warn!("login directory skipped: it is not available");
                 continue;
             };
+            tracing::info!(login = name.as_str(), "login status check started");
+            let check_started = Instant::now();
             let checked = check(&self.runner, &name, &dir.path).await;
+            tracing::info!(
+                login = name.as_str(),
+                result = match checked {
+                    Check::Ready { .. } => "ready",
+                    Check::AuthFailed => "auth_failed",
+                    Check::Unknown => "unknown",
+                },
+                duration_ms =
+                    u64::try_from(check_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "login status check finished"
+            );
             if self.busy.is_busy(&name) {
                 continue;
             }
@@ -630,7 +653,7 @@ impl LoginReporter {
             .metadata_mut()
             .insert("authorization", authorization);
         match tokio::time::timeout(REQUEST_TIMEOUT, client.report_login(request)).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => tracing::info!(login = name.as_str(), "login report sent"),
             Ok(Err(status)) => tracing::warn!(code = ?status.code(), "login report failed"),
             Err(_) => tracing::warn!("login report failed: timed out"),
         }
