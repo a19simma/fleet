@@ -1,0 +1,50 @@
+name: image-base
+
+on:
+  push:
+    branches: [main]
+    paths: ['deploy/sandbox/image/base.Dockerfile']
+  workflow_dispatch:
+
+env:
+  REGISTRY: harbor.simonmalm.com/fleet
+
+jobs:
+  build-box-base:
+    runs-on: docker
+    env:
+      DOCKER_BUILDKIT: '1'
+      SHA: ${{ github.sha }}
+    steps:
+      - name: checkout
+        run: git clone --depth 1 --branch "${{ github.ref_name }}" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get -o Acquire::Retries=5 update -qq
+          apt-get -o Acquire::Retries=5 install -y -qq docker.io >/dev/null
+          docker info >/dev/null
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          tag="base-${SHA%"${SHA#???????}"}"
+          image="$REGISTRY/fleet-box-base"
+          docker build --platform linux/amd64 -f deploy/sandbox/image/base.Dockerfile -t "$image:$tag" deploy/sandbox/image
+          docker push "$image:$tag" | tee ../push.log
+          digest=$(sed -n 's/.*digest: *\(sha256:[0-9a-f]\{64\}\).*/\1/p' ../push.log | tail -n 1)
+          [ -n "$digest" ] || { echo "no image digest in push output" >&2; exit 1; }
+          echo "box base image: $image@$digest"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf 'Box base image digest: `%s`\n' "$image@$digest" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
