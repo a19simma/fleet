@@ -2419,6 +2419,15 @@ message ReportLoginRequest {
   // Set by fleetd when the login directory holds a setup token. UNSPECIFIED creates the row as
   // OAUTH and leaves an existing row unchanged (ADR-0116).
   LoginAuth login_auth = 4;
+  // How the login's credential reaches the owner's other boxes (ADR-0121). Unspecified means
+  // setup token, the default.
+  FanoutMode fanout_mode = 5;
+}
+
+enum FanoutMode {
+  FANOUT_MODE_UNSPECIFIED = 0;
+  FANOUT_MODE_SETUP_TOKEN = 1;
+  FANOUT_MODE_INTERACTIVE_FANOUT = 2;
 }
 
 message ClaudeLoginInfo {
@@ -2501,11 +2510,25 @@ message ShellLoginToken {
   string login = 1;
 }
 
+// A prompt that prints one derived credential frame for the login `login` on the box that holds
+// the real sign-in (ADR-0121). Refused until the fan-out lanes land.
+message ShellLoginDerive {
+  string login = 1;
+}
+
+// A prompt that reads one derived credential frame and installs it for the login `login`
+// (ADR-0121). Refused until the fan-out lanes land.
+message ShellLoginInstall {
+  string login = 1;
+}
+
 message ShellTarget {
   oneof target {
     ShellBoxHome box_home = 1;
     ShellJobTarget job = 2;
     ShellLoginToken login_token = 3;
+    ShellLoginDerive login_derive = 4;
+    ShellLoginInstall login_install = 5;
   }
 }
 

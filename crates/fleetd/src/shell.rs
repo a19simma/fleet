@@ -782,6 +782,7 @@ impl ShellSites for BoxSites {
                     ..site
                 })
             }
+            Target::LoginDerive(_) | Target::LoginInstall(_) => None,
         }
     }
 }
@@ -1049,11 +1050,17 @@ impl ShellService {
         };
         let job_id = match &target {
             Target::Job(job) => Some(job.job_id.clone()),
-            Target::BoxHome(_) | Target::LoginToken(_) => None,
+            Target::BoxHome(_)
+            | Target::LoginToken(_)
+            | Target::LoginDerive(_)
+            | Target::LoginInstall(_) => None,
         };
         let token_login = match &target {
             Target::LoginToken(token) => LoginName::new(&token.login).ok(),
-            Target::BoxHome(_) | Target::Job(_) => None,
+            Target::BoxHome(_)
+            | Target::Job(_)
+            | Target::LoginDerive(_)
+            | Target::LoginInstall(_) => None,
         };
         let Some(site) = self.sites.resolve(&target) else {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;

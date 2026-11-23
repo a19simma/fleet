@@ -649,6 +649,7 @@ impl LoginReporter {
             state: state.into(),
             expires_at_ms,
             login_auth: fleet_proto::v1::LoginAuth::Unspecified.into(),
+            fanout_mode: fleet_proto::v1::FanoutMode::Unspecified.into(),
         });
         request
             .metadata_mut()

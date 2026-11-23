@@ -19,6 +19,17 @@ pub const DEFAULT_OAUTH_LOGIN_JOBS: u32 = 1;
 /// root holds more directories than this, and the server refuses a longer list.
 pub const MAX_LOGIN_SYNC_NAMES: usize = 64;
 
+/// How a login's credential reaches the owner's other boxes (ADR-0121).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FanoutMode {
+    /// The owner stores a long-lived setup token on each box (ADR-0115).
+    #[default]
+    SetupToken,
+    /// The login box derives an access-token-only credential and the server relays it.
+    InteractiveFanout,
+}
+
 /// Longest login name, in bytes.
 pub const MAX_LOGIN_NAME_BYTES: usize = 32;
 
