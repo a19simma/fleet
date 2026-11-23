@@ -20,6 +20,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fleet_core::BoxName;
 use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
 use fleet_proto::v1::{AddMyBoxRequest, GetMyBoxRequest, MyBoxInfo};
 use sqlx::PgPool;
@@ -191,6 +192,7 @@ impl Refusal {
         match self {
             Self::RateLimited => "rate_limited",
             Self::Box(BoxManagerError::OwnerHasLiveBox) => "already_has_box",
+            Self::Box(BoxManagerError::NameTaken) => "name_taken",
             Self::Box(BoxManagerError::AtCapacity) => "no_free_slot",
             Self::Box(BoxManagerError::Busy) => "busy",
             Self::Box(_) => "failed",
@@ -281,9 +283,14 @@ impl MyBox {
         refusal.status()
     }
 
-    async fn create(&self, user: i64, owner: OwnerId) -> Result<ManagedBox, Refusal> {
+    async fn create(
+        &self,
+        user: i64,
+        owner: OwnerId,
+        name: Option<BoxName>,
+    ) -> Result<ManagedBox, Refusal> {
         let slot = self.limiter.reserve(user).ok_or(Refusal::RateLimited)?;
-        match self.control.create_for_user(owner).await {
+        match self.control.create_for_user(owner, name).await {
             Ok(row) => Ok(row),
             Err(err) => {
                 if !spends_budget(&err) {
@@ -294,7 +301,12 @@ impl MyBox {
         }
     }
 
-    async fn attempt(&self, user: i64, owner: OwnerId) -> Result<MyBoxInfo, Status> {
+    async fn attempt(
+        &self,
+        user: i64,
+        owner: OwnerId,
+        name: Option<BoxName>,
+    ) -> Result<MyBoxInfo, Status> {
         if !self.limiter.attempt(user) {
             return Err(self.refuse(user, Refusal::RateLimited).await);
         }
@@ -307,7 +319,7 @@ impl MyBox {
             return Err(self.refuse(user, refusal).await);
         }
         self.require_user(user).await?;
-        match self.create(user, owner).await {
+        match self.create(user, owner, name).await {
             Ok(row) => {
                 self.record(user, "added", Some(row.id)).await?;
                 Ok(info_of(&row))
@@ -316,10 +328,10 @@ impl MyBox {
         }
     }
 
-    async fn add(&self, user: i64) -> Result<MyBoxInfo, Status> {
+    async fn add(&self, user: i64, name: Option<BoxName>) -> Result<MyBoxInfo, Status> {
         let owner = OwnerId::new(user).map_err(|_| Status::permission_denied(NEEDS_USER_TOKEN))?;
         let this = self.clone();
-        tokio::spawn(async move { this.attempt(user, owner).await })
+        tokio::spawn(async move { this.attempt(user, owner, name).await })
             .await
             .map_err(|_| Status::internal(STORE_FAILED))?
     }
@@ -377,7 +389,16 @@ impl FleetMyBox for FleetService {
         request: Request<AddMyBoxRequest>,
     ) -> Result<Response<MyBoxInfo>, Status> {
         let user = user_of(&request)?;
-        self.my_box()?.add(user).await.map(Response::new)
+        let name = request
+            .get_ref()
+            .name
+            .as_deref()
+            .map(|raw| {
+                BoxName::custom(raw)
+                    .map_err(|_| Status::invalid_argument(fleet_core::BAD_CUSTOM_NAME_TEXT))
+            })
+            .transpose()?;
+        self.my_box()?.add(user, name).await.map(Response::new)
     }
 
     async fn get_my_box(

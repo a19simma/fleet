@@ -237,7 +237,7 @@ The bearer token a Box uses with the server, `FLEET_TOKEN`, in box scope (ADR-00
 _Avoid_: token, worker token
 
 **Managed Box**:
-A Box whose pod fleet-server creates and deletes, one per User, named `sbx-<id>` (ADR-0088, Proposed).
+A Box whose pod fleet-server creates and deletes, one per User, named `sbx-` and six hex digits, or a name its User chose (ADR-0088, ADR-0093, Proposed).
 _Avoid_: sandbox (outside login mode), runner pod, worker, self-service box
 
 The act of creating one for yourself is "add a box", `fleet box add` (ADR-0093, Proposed).

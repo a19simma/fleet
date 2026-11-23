@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 
+use fleet_core::BoxName;
 use k8s_openapi::api::core::v1::{
     Container, EmptyDirVolumeSource, EnvVar, EphemeralVolumeSource, LocalObjectReference,
     PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate,
@@ -56,9 +57,6 @@ pub const SANDBOX_KEY: &str = "fleet.dev/sandbox";
 
 /// Bytes of the owner digest kept in [`LABEL_OWNER`]; the label is twice this many hex digits.
 pub const OWNER_DIGEST_BYTES: usize = 16;
-
-/// Most digits in the numeric part of a box name.
-pub const MAX_NAME_DIGITS: usize = 19;
 
 /// Name of the memory-backed `/run` volume.
 pub const VOLUME_RUN: &str = "run";
@@ -103,7 +101,7 @@ pub const BOX_SIZE: BoxSize = BoxSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpecError {
-    /// The box name is not `sbx-` followed by 1 to [`MAX_NAME_DIGITS`] ASCII digits.
+    /// The box name is not a Managed Box name.
     InvalidBoxName,
     /// The owner id is not positive.
     InvalidOwner,
@@ -127,28 +125,20 @@ impl fmt::Display for SpecError {
 
 impl std::error::Error for SpecError {}
 
-/// A validated Managed Box name: `sbx-` and 1 to [`MAX_NAME_DIGITS`] ASCII digits.
-///
-/// Local until `fleet_core::BoxName` accepts the `sbx-` class.
+/// A validated Managed Box name: generated (`sbx-<hex>`) or chosen by the owner, and a valid
+/// DNS label, since it is also the pod name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ManagedBoxName(String);
 
 impl ManagedBoxName {
-    const PREFIX: &'static str = "sbx-";
-
     /// Validates and wraps a box name.
     ///
     /// # Errors
     ///
-    /// Returns [`SpecError::InvalidBoxName`] for anything but `sbx-<digits>`.
+    /// Returns [`SpecError::InvalidBoxName`] for a name outside the Managed Box classes.
     pub fn new(raw: &str) -> Result<Self, SpecError> {
-        match raw.strip_prefix(Self::PREFIX) {
-            Some(digits)
-                if (1..=MAX_NAME_DIGITS).contains(&digits.len())
-                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                Ok(Self(raw.to_owned()))
-            }
+        match BoxName::new(raw) {
+            Ok(name) if name.is_managed() => Ok(Self(raw.to_owned())),
             _ => Err(SpecError::InvalidBoxName),
         }
     }
@@ -224,7 +214,7 @@ impl BoxSpec {
     ///
     /// # Errors
     ///
-    /// Returns a [`SpecError`] for a name outside `sbx-<digits>` or an owner id below 1.
+    /// Returns a [`SpecError`] for a name outside the Managed Box classes or an owner id below 1.
     pub fn new(box_name: &str, owner_id: i64) -> Result<Self, SpecError> {
         Ok(Self {
             box_name: ManagedBoxName::new(box_name)?,
@@ -260,13 +250,13 @@ fn storage(size: &str) -> VolumeResourceRequirements {
     }
 }
 
-fn guest_env(config: &BoxesConfig) -> Option<Vec<EnvVar>> {
+fn guest_env(config: &BoxesConfig) -> Vec<EnvVar> {
     let var = |name: &str, value: &str| EnvVar {
         name: name.to_owned(),
         value: Some(value.to_owned()),
         value_from: None,
     };
-    let mut env = Vec::new();
+    let mut env = vec![var("FLEET_BOXES_IMAGE", config.image().as_str())];
     if let Some(url) = config.server_url() {
         env.push(var("FLEET_SERVER_URL", url));
     }
@@ -274,7 +264,7 @@ fn guest_env(config: &BoxesConfig) -> Option<Vec<EnvVar>> {
         env.push(var("FLEETD_MANAGED", "1"));
         env.push(var("FLEETD_ENROL_URL", url));
     }
-    (!env.is_empty()).then_some(env)
+    env
 }
 
 fn memory_dir(name: &str) -> Volume {
@@ -367,7 +357,7 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
         name: CONTAINER_NAME.to_owned(),
         image: Some(config.image().as_str().to_owned()),
         command: Some(vec![BOX_COMMAND.to_owned()]),
-        env: guest_env(config),
+        env: Some(guest_env(config)),
         security_context: Some(SecurityContext {
             privileged: Some(true),
             ..SecurityContext::default()
@@ -499,17 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn names_follow_the_sbx_class() {
-        for ok in ["sbx-0", "sbx-7", "sbx-1234567890123456789"] {
+    fn names_follow_the_managed_classes() {
+        for ok in [
+            "sbx-0",
+            "sbx-7",
+            "sbx-0a1b2c",
+            "sbx-1234567890123456789",
+            "dev",
+            concat!("my-box", "-2"),
+        ] {
             assert!(ManagedBoxName::new(ok).is_ok(), "{ok}");
         }
         for bad in [
             "",
             "sbx-",
             concat!("bo", "x-7"),
-            "sbx7",
+            "own-7",
             "SBX-7",
-            "sbx-7a",
             "sbx--7",
             "sbx-+7",
             " sbx-7",
@@ -519,9 +515,11 @@ mod tests {
             "sbx-7\u{2028}",
             "sbx-\u{661}",
             "sbx-7/../x",
-            "sbx-12345678901234567890",
+            "sbx-123456789012345678901",
             "sbx-7.x",
             "a/sbx-7",
+            "dev.pod",
+            "-dev",
         ] {
             assert_eq!(
                 ManagedBoxName::new(bad).err(),
@@ -542,7 +540,7 @@ mod tests {
             Some(SpecError::InvalidOwner)
         );
         assert_eq!(
-            BoxSpec::new("nope", 1).err(),
+            BoxSpec::new("own-1", 1).err(),
             Some(SpecError::InvalidBoxName)
         );
     }

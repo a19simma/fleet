@@ -40,8 +40,8 @@ use fleet_server::environments::{EnvironmentService, EnvironmentStore};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
-    EnrolHandler, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
-    serve_with_boxes,
+    EnrolHandler, FanoutLimits, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
+    serve_with_fanout,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -405,8 +405,13 @@ async fn run_with(config: Config) -> Result<(), BoxError> {
     Box::pin(run_boxed(config)).await
 }
 
+fn warn_startup(config: &Config) {
+    warn_repo_hosts_ignored(config);
+    warn_exposed(config);
+}
+
 async fn run_boxed(config: Config) -> Result<(), BoxError> {
-    warn_repo_hosts_ignored(&config);
+    warn_startup(&config);
     let Identities { client, enrol } = identities(&config)?;
     let github_app = load_github_app(&config).await?;
     let pool = connect_pool(&config).await?;
@@ -431,7 +436,6 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
         password,
     )?;
 
-    warn_exposed(&config);
     let grpc = TcpIncoming::from(TcpListener::bind(config.listen).await?);
     let internal = bind_internal(config.internal_listen, client).await?;
     let enrol = bind_internal(config.enrol_listen, enrol).await?;
@@ -474,7 +478,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
         stop_rx.clone(),
     );
     let grpc_server = async {
-        serve_with_boxes(
+        serve_with_fanout(
             &store,
             &auth,
             web,
@@ -484,6 +488,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
                 box_control,
                 config.box_shell.then(ShellLimits::default),
             ),
+            config.login_fanout.then(FanoutLimits::default),
             update,
             grpc,
             stopped(stop_rx.clone()),

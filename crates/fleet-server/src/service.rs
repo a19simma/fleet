@@ -92,6 +92,7 @@ use tower::layer::util::{Identity, Stack};
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod ask;
+mod box_facts;
 mod checkpoint;
 mod cli_login;
 mod enrol;
@@ -103,12 +104,18 @@ mod own_box;
 mod shell;
 mod web_api;
 
+pub use box_facts::{
+    FACTS_BOX_NAME_INVALID, FACTS_BOX_NAME_REQUIRED, FACTS_BOX_NOT_OWNED, FACTS_INVALID,
+    FACTS_NEED_USER_TOKEN, FACTS_NOT_FOUND, FACTS_STORE_FAILED,
+};
+
 pub use logins::{
     LOGIN_BOX_NOT_OWNED, LOGIN_CAP_INVALID, LOGIN_CAP_REACHED, LOGIN_EXPIRY_INVALID,
     LOGIN_NAME_INVALID, LOGIN_NAME_TAKEN, LOGIN_NOT_FOUND, LOGIN_OAUTH_CAP, LOGIN_STATE_INVALID,
     LOGIN_STORE_FAILED, LOGINS_NEED_USER_TOKEN,
 };
 
+pub use crate::fanout::FanoutLimits;
 pub use shell::{
     MAX_CLIENT_KIND_BYTES, MAX_JOB_ID_BYTES, MAX_TERMINAL_DIM, SHELL_BOX_NOT_READY,
     SHELL_BOX_TOKEN_REQUIRED, SHELL_BUSY, SHELL_FIRST_FRAME_LATE, SHELL_MESSAGE_MAX,
@@ -370,6 +377,7 @@ pub struct FleetService {
     own_boxes: crate::own_box::OwnBoxes,
     web_origin: Option<String>,
     shell: Option<shell::ShellRelay>,
+    fanout: Option<Arc<shell::Scheduler>>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -412,6 +420,7 @@ impl FleetService {
             box_admin: None,
             my_box: None,
             shell: None,
+            fanout: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
@@ -2547,9 +2556,37 @@ pub async fn serve_with_boxes(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_with_fanout(store, auth, web, services, None, update, incoming, shutdown).await
+}
+
+/// Same as [`serve_with_boxes`] with the interactive login fan-out (ADR-0121) on when `fanout`
+/// holds limits. It needs the Box shell in `services`.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the server.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends serve_with_boxes without changing its callers"
+)]
+pub async fn serve_with_fanout(
+    store: &Store,
+    auth: &BearerAuth,
+    web: Web,
+    services: BoxServices,
+    fanout: Option<FanoutLimits>,
+    update: UpdateRelay,
+    incoming: TcpIncoming,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     let (credentials, environments, boxes, shell) = services;
     serve_routes(
-        routes(store, auth, credentials, environments, update, boxes, shell),
+        build_routes(
+            store,
+            auth,
+            (credentials, environments, update, boxes, shell),
+            fanout,
+        ),
         auth,
         web,
         incoming,
@@ -2601,6 +2638,13 @@ async fn serve_routes(
     .await
 }
 
+fn box_facts_server(
+    service: FleetService,
+) -> fleet_proto::v1::fleet_box_facts_server::FleetBoxFactsServer<FleetService> {
+    fleet_proto::v1::fleet_box_facts_server::FleetBoxFactsServer::new(service)
+        .max_decoding_message_size(fleet_core::box_facts::MAX_FACTS_BYTES + 1024)
+}
+
 fn routes(
     store: &Store,
     auth: &BearerAuth,
@@ -2610,6 +2654,29 @@ fn routes(
     boxes: Option<Arc<dyn BoxControl>>,
     shell: Option<ShellLimits>,
 ) -> Routes {
+    build_routes(
+        store,
+        auth,
+        (credentials, environments, update, boxes, shell),
+        None,
+    )
+}
+
+type RouteParts = (
+    Option<CredentialService>,
+    Option<EnvironmentService>,
+    UpdateRelay,
+    Option<Arc<dyn BoxControl>>,
+    Option<ShellLimits>,
+);
+
+fn build_routes(
+    store: &Store,
+    auth: &BearerAuth,
+    parts: RouteParts,
+    fanout: Option<FanoutLimits>,
+) -> Routes {
+    let (credentials, environments, update, boxes, shell) = parts;
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
         Err(error) => {
@@ -2625,6 +2692,7 @@ fn routes(
         .with_environments(environments)
         .with_box_control(boxes)
         .with_box_shell(shell)
+        .with_login_fanout(fanout)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2655,26 +2723,9 @@ fn routes(
         fleet_proto::v1::fleet_managed_boxes_server::FleetManagedBoxesServer::new(service.clone());
     let my_box = fleet_proto::v1::fleet_my_box_server::FleetMyBoxServer::new(service.clone());
     let logins = fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(service.clone());
-    let box_shell =
-        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
-            .max_decoding_message_size(SHELL_MESSAGE_MAX);
-    let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
-    let cli_login =
-        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
-    let identity =
-        fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
-    let box_lifecycle = FleetBoxLifecycleServer::new(service.clone());
-    let ask_worker =
-        fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
-            .max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
-        .max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
-    let own_box_enrol =
-        fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service.clone());
-    let profiles =
-        FleetProfilesServer::new(service).max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
-    Routes::new(ingest)
+    let profiles = FleetProfilesServer::new(service.clone())
+        .max_decoding_message_size(MAX_PROFILE_MESSAGE_BYTES);
+    let routes = Routes::new(ingest)
         .add_service(query)
         .add_service(worker)
         .add_service(jobs)
@@ -2695,7 +2746,31 @@ fn routes(
         .add_service(boxes)
         .add_service(managed_boxes)
         .add_service(my_box)
-        .add_service(logins)
+        .add_service(logins);
+    add_session_services(routes, service)
+}
+
+fn add_session_services(routes: Routes, service: FleetService) -> Routes {
+    let box_facts = box_facts_server(service.clone());
+    let box_shell =
+        fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
+            .max_decoding_message_size(SHELL_MESSAGE_MAX);
+    let account = fleet_proto::v1::fleet_account_server::FleetAccountServer::new(service.clone());
+    let cli_login =
+        fleet_proto::v1::fleet_cli_login_server::FleetCliLoginServer::new(service.clone());
+    let identity =
+        fleet_proto::v1::fleet_identity_server::FleetIdentityServer::new(service.clone());
+    let box_lifecycle = FleetBoxLifecycleServer::new(service.clone());
+    let ask_worker =
+        fleet_proto::v1::fleet_ask_worker_server::FleetAskWorkerServer::new(service.clone())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
+        .max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
+    let own_box_enrol =
+        fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service);
+    routes
+        .add_service(box_facts)
         .add_service(box_shell)
         .add_service(account)
         .add_service(cli_login)

@@ -28,6 +28,9 @@ fn container_golden() -> Value {
             "command": [
               "/sbin/init"
             ],
+            "env": [
+              {"name": "FLEET_BOXES_IMAGE", "value": IMAGE}
+            ],
             "image": "registry.example/fleet/fleet-box@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "name": "box",
             "resources": {
@@ -265,15 +268,15 @@ fn guest_urls_become_the_container_env() {
     assert_eq!(
         pod["spec"]["containers"][0]["env"],
         json!([
+            {"name": "FLEET_BOXES_IMAGE", "value": IMAGE},
             {"name": "FLEET_SERVER_URL", "value": "https://fleet.example"},
             {"name": "FLEETD_MANAGED", "value": "1"},
             {"name": "FLEETD_ENROL_URL", "value": "https://fleet-enrol.example"},
         ])
     );
-    assert!(
-        manifest(&pod_default())["spec"]["containers"][0]
-            .get("env")
-            .is_none()
+    assert_eq!(
+        manifest(&pod_default())["spec"]["containers"][0]["env"],
+        json!([{"name": "FLEET_BOXES_IMAGE", "value": IMAGE}])
     );
 }
 

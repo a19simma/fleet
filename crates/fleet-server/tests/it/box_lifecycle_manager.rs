@@ -139,7 +139,7 @@ async fn enrol(rig: &Rig, row: &ManagedBox) {
 }
 
 async fn ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
-    let created = rig.manager.create_for_user(owner).await.unwrap();
+    let created = rig.manager.create_for_user(owner, None).await.unwrap();
     enrol(rig, &created).await;
     let row = rig.boxes.get(created.id).await.unwrap().unwrap();
     assert_eq!(row.state, ManagedBoxState::Ready);
@@ -484,10 +484,10 @@ async fn a_paused_box_holds_no_slot_but_blocks_a_second_box_for_its_owner(pool: 
     let row = paused_waiting(&rig, alice).await;
 
     assert!(matches!(
-        rig.manager.create_for_user(alice).await,
+        rig.manager.create_for_user(alice, None).await,
         Err(BoxManagerError::OwnerHasLiveBox)
     ));
-    let other = rig.manager.create_for_user(bob).await.unwrap();
+    let other = rig.manager.create_for_user(bob, None).await.unwrap();
     assert_eq!(other.state, ManagedBoxState::Starting);
 
     answer(&rig, "job-1").await;
@@ -626,7 +626,7 @@ async fn home_expiry_deletes_the_volumes_fails_the_waiting_job_and_lets_the_owne
             .unwrap();
     assert_eq!(login, "auth_failed");
 
-    let fresh = rig.manager.create_for_user(alice).await.unwrap();
+    let fresh = rig.manager.create_for_user(alice, None).await.unwrap();
     assert_eq!(fresh.state, ManagedBoxState::Starting);
     assert!(rig.fake.has_home_pvc(alice));
 }

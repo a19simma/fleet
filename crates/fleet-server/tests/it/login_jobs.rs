@@ -36,7 +36,8 @@ async fn user(pool: &PgPool, username: &str) -> i64 {
 
 async fn managed_box(pool: &PgPool, owner: i64) -> BoxName {
     let name: String = sqlx::query_scalar(
-        "INSERT INTO managed_box (owner_user_id, state) VALUES ($1, 'ready') RETURNING name",
+        "INSERT INTO managed_box (owner_user_id, name, state) \
+         VALUES ($1, 'sbx-' || substr(md5(random()::text), 1, 6), 'ready') RETURNING name",
     )
     .bind(owner)
     .fetch_one(pool)

@@ -801,8 +801,8 @@ impl Users {
     /// # Errors
     ///
     /// Returns [`UserError::NoSuchUser`], [`UserError::BoxNameTaken`] when an active token holds
-    /// the name or the name is a Managed Box or Own Box name (`sbx-` or `own-`, issued only by an
-    /// enrolment exchange), [`UserError::TooManyBoxTokens`] at the cap of user-issued tokens and
+    /// the name or the name is a Managed Box name (generated `sbx-` or chosen) or Own Box name (`own-`),
+    /// issued only by an enrolment exchange, [`UserError::TooManyBoxTokens`] at the cap of user-issued tokens and
     /// [`UserError::Db`].
     pub async fn issue_box_token(
         &self,

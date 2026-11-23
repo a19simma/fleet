@@ -1017,3 +1017,108 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** B. A loginless Job is now refused at release. A login Job is claimed only by a managed or own box owned by the submitter, and the static box token cannot claim it, so a rebuilt test needs an own-box enrolment. The own-box journey (`own_box.rs`) and `journey_box_setup` cover the claim and run with a login. The CLI, server and fleetd halves each keep their own tests.
 **By:** agent. **Record:** ADR-0118.
 
+
+## 2026-11-23: fan-out fleetd scripts (L2)
+
+**Question:** how do the derive and install scripts parse JSON, frame the credential and read the expiry?
+**Options:** (A) `jq` on the box; (B) `python3`; (C) a fleetd-side parser that opens the file. For the frame: argv or `printf`, or a here-document. For the sidecar: override the status expiry, or report both.
+**Answer:** A, because the template build already installs `jq` and C breaks the rule that fleetd opens no credential file; `jq` added to the sandbox image. A here-document carries the frame, because systemd expands `%` and `${` in unit command lines and an argument would leak into the process list. Install turns off canonical mode, because a terminal line holds 4095 bytes. The sidecar replaces the status expiry, and an expired one reports `AuthFailed`, as `classify` does for `loginExpiresAt`. The install-ready marker `FLEET-LOGIN-INSTALL-READY` lives in fleetd for now; the server lane moves it to fleet-core if it needs it.
+**By:** agent. **Record:** ADR-0121.
+### 2026-11-23: How are managed boxes named?
+- Why it arose: the name was `sbx-<id>` from the row id, so each failed box used a number and the first healthy box was `sbx-11`.
+- Options: keep the id; a short random id; a name the user chooses.
+- Answer: default `sbx-` plus the last six hex digits of a UUIDv7 (the random tail), retried on a clash. `fleet box add --name` and `fleet box setup --name` set a name instead. The integer id stays the key.
+- By: user (handoff). Record: ADR-0093.
+
+### 2026-11-23: Must a chosen name be unique per user or across users?
+- Why it arose: the handoff says unique per user, but the name is also the pod name in the one `fleet-boxes` namespace, and every lookup by name (shell, token, login pin) reads `managed_box.name` alone.
+- Options: per-user names with a hidden pod name; names unique across all users.
+- Answer: unique across all users, which the existing `managed_box_name_key` already enforces. The refusal text is the same whoever holds the name, so it does not reveal other users' boxes, and a refused name spends the add attempt window.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: Which prefixes does a chosen name refuse?
+- Why it arose: the handoff names `sbx-` and `own-`. `box-<digits>` is the static box class, and a chosen name of that form would collide with a static box token.
+- Answer: `box-` is refused too. `BoxName` now has four disjoint classes, and `is_managed` is true for generated, older and chosen names.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: Does the generated name keep the old digit form?
+- Why it arose: existing boxes are `sbx-<digits>`, and a generated name is `sbx-<6 hex>`.
+- Answer: the `sbx-` class accepts one to 20 lowercase hex digits, a superset of both. Migration 0072 drops the generated-column expression, so existing names stay, and widens the name checks on `managed_box`, `box_tokens` and `credentials.login_box`.
+- By: agent. Record: ADR-0093.
+
+
+### 2026-11-23: Does a chosen name free up when its box ends?
+- Why it arose: `managed_box_name_key` is a full unique constraint, so a `gone`, `failed_start` or `lost` row keeps its name, and the same `--name` after a failed start answers "name taken".
+- Answer: the name stays held. Lookups, tokens and logins key on the name alone, and a second row with the same name would make them ambiguous. Reusing a name needs those keys to carry the box id first.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: What happens to a foreign pod when a create clashes on the pod name?
+- Why it arose: a chosen name can equal a pod the server did not create. The failed create then ran `delete_pod` by name.
+- Answer: a create that fails with `AlreadyExists` skips the pod delete and only moves the row to `failed_start`.
+- By: agent. Record: ADR-0093.
+## 2026-11-23: box facts (lane box-facts)
+
+### 2026-11-23: Where does the snapshot live and what is the taken time?
+- Why it arose: the handoff allowed one row of JSON or typed columns.
+- Options: typed columns; `jsonb`; a history table.
+- Answer: one `box_facts` row per owner and box name with `jsonb` facts, replaced on each report. The taken time is the server clock at the report.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: Which `PATH`, `HOME` and account do the probes use?
+- Why it arose: the handoff asks for probes that see what a job sees, and a job's `PATH` depends on its resolved tools.
+- Options: fleetd's own environment; the account's tool directories plus the system tail; the exact job `PATH`.
+- Answer: `HOME` of the job account (`job_user`, else the login user), `PATH` of its `.cargo/bin`, `.local/bin` and the system tail, run as that account under the systemd launcher. The tool cache is left out; ADR-0110 records the gap under "Inferred, not part of the design:".
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: How does an empty box name resolve, and what does a foreign box return?
+- Why it arose: the CLI defaults to the own box, and a user may hold a managed box and own boxes.
+- Options: the caller's newest box; the only box with facts, else an error; refuse an empty name.
+- Answer: the only box with a snapshot; two or more ask for a name; a box of another user returns the same `NOT_FOUND` as an unknown box, so no box name leaks.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: How does the box learn its image?
+- Why it arose: the pod env carried no image, so the digest fact would be empty.
+- Options: leave it empty; add the image to the pod env; fleetd asks the server.
+- Answer: `guest_env` in `crates/fleet-server/src/boxes/spec.rs` now always sets `FLEET_BOXES_IMAGE` from the server config. This is the one edit outside the facts files, and its test changed with it. An own box has no such variable and reports an empty image.
+- By: agent. Record: `crates/fleet-server/src/boxes/spec.rs`.
+
+### 2026-11-23: What does "login names and their state count" report?
+- Why it arose: fleetd learns login state only by running `claude auth status`, which the facts timer must not do.
+- Answer: the login directory names that pass `LoginName` and their count (the CLI prints `n: a, b`). Login state stays in `fleet box logins`.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff fixed the design and the change copies the login reporter pattern.
+- By: agent. Record: ADR-0110.
+## 2026-11-23: login fan-out server broker
+
+### Which box ids can be a fan-out source?
+- Why it arose: logins can report from a managed box or an Own Box, and the two tables have separate id spaces.
+- Answer: managed boxes only, keyed by `managed_box.id`. An Own Box report in interactive mode is refused with a fixed text.
+- By: agent. Record: ADR-0121.
+
+### Where does the per-target expiry live?
+- Why it arose: the handoff names one `login_fanout` table, but a skipped target needs its own expiry to be retried.
+- Answer: a second table `login_fanout_target` keyed by owner, login and box id, cascading from `login_fanout`.
+- By: agent. Record: ADR-0121.
+
+### Where does the broker learn the expiry without storing the token?
+- Why it arose: the server may hold no token, and the push threshold needs a time.
+- Answer: it parses `claudeAiOauth.expiresAt` from the in-memory frame with a typed struct and keeps only that number. A frame without it is a failed derive. Unverified against the fleetd scripts.
+- By: agent. Record: ADR-0121.
+
+### How does the flag relate to the box shell?
+- Why it arose: the broker rides the shell hub.
+- Answer: `FLEET_LOGIN_FANOUT=on` refuses start without `FLEET_BOX_SHELL=on`, like the other gated flags.
+- By: agent. Record: ADR-0121.
+
+### How is the scheduler wired without changing `serve_with_boxes`?
+- Why it arose: the fleetd journey tests call `serve_with_boxes` and fleetd is not this lane's to edit.
+- Answer: new `serve_with_fanout` takes the limits; `serve_with_boxes` calls it with none. The scheduler task aborts when the last service clone drops.
+- By: agent. Record: ADR-0121.
+
+### Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted architect plan.
+- By: agent. Record: ADR-0121.

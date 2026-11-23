@@ -1,4 +1,4 @@
-//! Conversions between the ADR-0086 wire enums and the fleet-core pool enums.
+//! Conversions between the ADR-0116 wire enums and the fleet-core limit enums.
 
 use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, Window};
 use fleet_proto::limit::{

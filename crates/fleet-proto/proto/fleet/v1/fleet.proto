@@ -2320,7 +2320,11 @@ service FleetMyBox {
   rpc GetMyBox(GetMyBoxRequest) returns (MyBoxInfo);
 }
 
-message AddMyBoxRequest {}
+// `name` is the box name the user chose: 1 to 24 bytes of a-z, 0-9 and hyphen, not starting
+// with `box-`, `sbx-` or `own-`. Unset, the server generates `sbx-<six hex digits>`.
+message AddMyBoxRequest {
+  optional string name = 1;
+}
 
 message GetMyBoxRequest {}
 
@@ -2651,3 +2655,60 @@ message ExchangeCliLoginReply {
 message RevokeOwnCliTokenRequest {}
 
 message RevokeOwnCliTokenReply {}
+
+// Box facts (ADR-0110). ReportBoxFacts takes a per-Box token and stores the latest snapshot of the
+// box. GetBoxFacts takes a per-user token: the caller reads a box it owns, an admin any box.
+// A snapshot holds fixed fields, no environment value, login content or file list.
+service FleetBoxFacts {
+  rpc ReportBoxFacts(ReportBoxFactsRequest) returns (ReportBoxFactsReply);
+  rpc GetBoxFacts(GetBoxFactsRequest) returns (GetBoxFactsReply);
+}
+
+enum ToolState {
+  TOOL_STATE_UNSPECIFIED = 0;
+  TOOL_STATE_PRESENT = 1;
+  TOOL_STATE_MISSING = 2;
+  TOOL_STATE_TIMED_OUT = 3;
+  TOOL_STATE_FAILED = 4;
+}
+
+// One allowlisted tool. `path` and `version` (first line of `--version`) are empty unless the tool
+// is present.
+message ToolFact {
+  string name = 1;
+  ToolState state = 2;
+  string path = 3;
+  string version = 4;
+}
+
+message BoxFacts {
+  string fleetd_version = 1;
+  string fleetd_build = 2;
+  string image_digest = 3;
+  string os = 4;
+  string kernel = 5;
+  uint32 cpu_count = 6;
+  uint64 memory_total_bytes = 7;
+  optional uint64 jobs_disk_free_bytes = 8;
+  optional uint64 home_disk_free_bytes = 9;
+  uint32 job_slots = 10;
+  repeated string login_names = 11;
+  repeated ToolFact tools = 12;
+}
+
+message ReportBoxFactsRequest {
+  BoxFacts facts = 1;
+}
+
+message ReportBoxFactsReply {}
+
+// `box_name` empty means the caller's only box with facts.
+message GetBoxFactsRequest {
+  string box_name = 1;
+}
+
+message GetBoxFactsReply {
+  string box_name = 1;
+  BoxFacts facts = 2;
+  uint64 taken_at_ms = 3;
+}

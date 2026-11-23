@@ -14,7 +14,7 @@ ADR-0086 let a User store several agent Credentials of one kind and made the ser
 - **Codex and Kimi runners are removed.** They drew their key from the pool and have no other source. A Job whose agent is `codex` or `kimi` is refused by fleetd with the same fixed text. A later ADR can restore them on a box-local credential.
 - **Limit path stays.** The login backoff of ADR-0116 keeps `ReportJob.limits`, error class `credential_limit`, `jobs.credential_requeues`, `credentials.limited_until` and the `LOGIN_BACKOFF_BASE` and `REQUEUE` constants. The tables `credential_limits` and `credential_limit_events` are removed, since only the pool read them. The fleet-core module `pool` is renamed `limit` and keeps the observation bounds and the `Window`, `LimitStatus`, `LimitSource` and `LimitReason` enums.
 - **Surfaces.** The `FleetCredentialPools` service and its messages are removed from the proto. Removed field numbers and names are reserved. `PutCredentialRequest` and `CredentialInfo` lose `label` and `priority`. The `fleet credential pools`, `enable` and agent-kind `add` and `rm` commands, the `--no-login` flag, and the web pool page are removed.
-- **Migration.** Migration `0072` drops the three pool tables and the two credential columns, and deletes every `credentials` row whose kind is not a forge kind or `claude_login`. Earlier migrations stay as they are.
+- **Migration.** Migration `0075` drops the three pool tables and the two credential columns, and deletes every `credentials` row whose kind is not a forge kind or `claude_login`. Earlier migrations stay as they are.
 
 ## Consequences
 

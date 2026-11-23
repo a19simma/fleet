@@ -125,7 +125,7 @@ impl BoxAdmin {
         let tx = self.locked(actor).await?;
         let row = self
             .control
-            .create_for_user(owner)
+            .create_for_user(owner, None)
             .await
             .map_err(|err| status_of(&err))?;
         if let Err(status) = Self::audit_and_commit(tx, "box_create", &row, actor).await {
@@ -183,6 +183,7 @@ pub(super) fn status_of(err: &BoxManagerError) -> Status {
         }
         BoxManagerError::NoSuchOwner => Status::not_found(NO_SUCH_USER),
         BoxManagerError::OwnerHasLiveBox => Status::already_exists(OWNER_HAS_BOX),
+        BoxManagerError::NameTaken => Status::already_exists(fleet_core::NAME_TAKEN_TEXT),
         BoxManagerError::NoSuchBox => Status::not_found(NO_SUCH_BOX),
         BoxManagerError::Platform(_) => Status::unavailable(PLATFORM_FAILED),
         _ => Status::internal(STORE_FAILED),

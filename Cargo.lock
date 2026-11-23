@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1492,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "icu_casemap",
  "idna",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-forge"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "fleet-core",
  "serde_json",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "fleet-core",
  "prost",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "argon2",
  "axum",
@@ -1570,6 +1570,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "webpki-roots",
@@ -1578,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "axum",
  "clap",

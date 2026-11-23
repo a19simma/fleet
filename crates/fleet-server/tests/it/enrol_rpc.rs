@@ -137,7 +137,7 @@ impl Rig {
     }
 
     async fn starting(&self) -> i64 {
-        let row = self.boxes.create(self.owner).await.unwrap();
+        let row = self.boxes.create(self.owner, None).await.unwrap();
         self.boxes
             .record_pod(
                 row.id,
@@ -201,7 +201,8 @@ async fn a_valid_projected_token_enrols_a_starting_box(pool: PgPool) {
     let rig = start(pool).await;
     let id = rig.starting().await;
     let reply = rig.enrol_as_pod(None).await.unwrap();
-    assert_eq!(reply.box_name, format!("sbx-{id}"));
+    let stored = rig.boxes.get(id).await.unwrap().unwrap().name;
+    assert_eq!(reply.box_name, stored.as_str());
     assert!(reply.box_token.starts_with("fbx_"));
     let ttl = reply.expires_at_unix - i64::try_from(now()).unwrap();
     assert!((24 * 3600 - 120..=24 * 3600 + 120).contains(&ttl), "{ttl}");

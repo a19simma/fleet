@@ -1,4 +1,4 @@
-//! Schema tests for migration 0072, which removes the agent-credential pool (ADR-0118).
+//! Schema tests for migration 0075, which removes the agent-credential pool (ADR-0118).
 //! They need a Postgres superuser URL in `DATABASE_URL`.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use std::borrow::Cow;
 
-const REMOVAL_VERSION: i64 = 72;
+const REMOVAL_VERSION: i64 = 75;
 
 const AGENT_KINDS: [&str; 5] = [
     "anthropic_api_key",

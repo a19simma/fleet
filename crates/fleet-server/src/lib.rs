@@ -3,12 +3,14 @@
 pub mod ask;
 pub mod auth;
 pub mod batches;
+pub mod box_facts;
 pub mod boxes;
 pub mod catalog_convert;
 pub mod checkpoint;
 pub mod config;
 pub mod cred;
 pub mod environments;
+pub mod fanout;
 pub mod hosts;
 pub mod inline_review;
 pub mod jobs;
