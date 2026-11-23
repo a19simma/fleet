@@ -119,6 +119,7 @@ Questions 1 to 7 are from the first pass. Questions 8 and 9 are narrowed by the 
 3. Does running Claude Code jobs unattended, queued by Fleet on a user's subscription, stay inside "ordinary, individual usage"?
 4. Is "Fleet hosts Claude Code and the user signs in" the "platform hosts Claude Code" case the legal page describes? What does "intermediate" exclude?
 5. Can a user supply a `setup-token` to their own sandbox?
+5a. Can the user's CLI send a `setup-token` through Fleet's shell relay into their own box, when the server holds it only in memory in transit and stores and logs nothing (ADR-0115)?
 6. Who is the contracting party and who is billed when a Team or Enterprise seat is used inside a Fleet-hosted sandbox? The seat terms were not read.
 7. Is a written approval available? Who at Anthropic grants it? The legal text names three approval hooks: Consumer Terms 3.7 "where we otherwise explicitly permit it", Commercial Terms D.4(a) "except as expressly approved by Anthropic", and the Usage Policy "without prior authorization from Anthropic".
 8. Narrowed. The Consumer Terms were read: section 2 bars sharing credentials and making an Account available to anyone else. What remains open is whether operator custody counts (question 13).

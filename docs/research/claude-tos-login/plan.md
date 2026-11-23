@@ -139,7 +139,7 @@ These tasks put one static box pod on the sandbox node with the spike's image be
 | SBX-13 | fleetd refresher and reader roles (only if S1a and S1b pass). Lease loop, self-fencing at half the TTL, derived-copy writer on guest tmpfs polled every 5 seconds, stale-token state machine, `auth_failed` reported by the holder only, error classifier built from the SBX-0 strings, the idle refresher rule from P5, lease release in `preStop`. | `crates/fleetd/src/` (new `login_share.rs`, runner) | 5, 12 |
 | SBX-14 | Final removal of the stored path. Delete `CredentialKind::ClaudeSubscriptionToken`, the `FLEET_STORED_CLAUDE_TOKEN` flag, the purge command and the notice code. Add a migration that drops the stored rows. Rewrite every ADR status line, `docs/adr/README.md` row and doc that names the kind. Runs one release after the flag defaults off, with the maintainer's approval. | `crates/`, `docs/` | 11, SBX-9 pass |
 | SBX-15 | Built: `fleet box setup` wizard (`crates/fleet-cli/src/setup.rs`) with the in-box Claude login as one step, a Git and secrets pointer and a smoke Job. Needs the box shell, which is flag off. Replaces the earlier `fleet login claude`, which no longer exists as a command. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/` (login create check) | 2, 5, 6b |
-| SBX-16 | Out of scope for Route B. `fleet setup-token`. Row and note kept, no acceptance work. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/cred/` | 3 |
+| SBX-16 | Out of scope for Route B as a server-side `fleet setup-token`. The box-local variant is built (ADR-0115): `fleet box setup --token-env` or `--token-stdin`. Details below. | `crates/fleet-cli/src/`, `crates/fleet-server/src/cred/` | 3 |
 | SBX-17 | Built, gated off (ADR-0096). `fleet exec`, a fuzzy picker over the User's box and its running jobs. Details below. | `crates/fleet-cli/src/` | 5, 6b, 15 |
 
 ## Wizard and exec tasks
@@ -156,11 +156,12 @@ Dependencies: SBX-2 (`MAX_LOGINS_PER_USER`), SBX-5, SBX-6b. Uses the owner-only 
 - A login name is validated once at the boundary as a path-safe name before it forms a directory. Without a name the wizard uses a fixed default.
 - The other wizard steps are the box (add and wait for `ready`), a pointer to `fleet repo add` and `fleet env`, and a smoke Job. A login name is asked for with the default `personal`; `--login <name>` skips the question.
 
-### SBX-16: `fleet setup-token` (out of scope)
+### SBX-16: `fleet setup-token` (server-side store out of scope, box-local token built)
 
 Dependencies: SBX-3 (the stored path and `FLEET_STORED_CLAUDE_TOKEN`). Builds on ADR-0087 (Migration) and ADR-0086.
 
-- Route B does not include this command. It would store a token in the credential pool, which invariant (c) bars. No acceptance work is planned.
+- Route B does not include a command that stores a token in the credential pool, which invariant (c) bars. No acceptance work is planned for it.
+- ADR-0115 adds the box-local variant: `fleet box setup --login <name>` with `--token-env <VAR>` or `--token-stdin` writes the token to `oauth-token` in the login directory in the box, and the server holds none.
 - The existing stored-token path (`FLEET_STORED_CLAUDE_TOKEN`, ADR-0087 Migration) keeps its deprecation plan: notice (SBX-11), flag off, removal (SBX-14).
 - If the command is ever built, the earlier note applies: it runs `claude setup-token` on the User's own machine, never prints or logs the token value, and SBX-14 removes it with the stored path.
 

@@ -39,6 +39,18 @@ use crate::transport::endpoint;
 /// Environment variable holding the absolute path of the logins root.
 pub const LOGINS_DIR_ENV: &str = "FLEETD_LOGINS_DIR";
 
+/// The program and script that start a Claude process with the login's setup token.
+///
+/// The script reads `$CLAUDE_CONFIG_DIR/oauth-token` when it exists and is readable, exports its
+/// content as `CLAUDE_CODE_OAUTH_TOKEN` and `exec`s the arguments after the script. The shell
+/// reads the file, so fleetd never opens it and the value reaches no env file and no `spec.json`.
+pub(crate) const PICKUP: [&str; 4] = [
+    "/bin/sh",
+    "-c",
+    "[ -r \"$CLAUDE_CONFIG_DIR/oauth-token\" ] && CLAUDE_CODE_OAUTH_TOKEN=$(cat \"$CLAUDE_CONFIG_DIR/oauth-token\") && export CLAUDE_CODE_OAUTH_TOKEN; exec \"$@\"",
+    "sh",
+];
+
 /// The uid that must own a login directory and the gid it must carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoginAccess {
@@ -192,8 +204,11 @@ async fn run_status(
     config_dir: &Path,
     limit: Duration,
 ) -> Option<(Option<i32>, Vec<u8>)> {
-    let mut command = Command::new(claude_bin);
+    let [shell, flag, script, name] = PICKUP;
+    let mut command = Command::new(shell);
     command
+        .args([flag, script, name])
+        .arg(claude_bin)
         .args(["auth", "status"])
         .env_clear()
         .env("CLAUDE_CONFIG_DIR", config_dir);
@@ -810,6 +825,27 @@ mod tests {
             uid: meta.uid(),
             gid: meta.gid(),
         })
+    }
+
+    fn pickup_output(config_dir: &Path) -> std::io::Result<String> {
+        let [shell, flag, script, name] = PICKUP;
+        let out = std::process::Command::new(shell)
+            .args([flag, script, name, "/bin/sh", "-c"])
+            .arg("printf %s \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\"")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CLAUDE_CONFIG_DIR", config_dir)
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn the_pickup_exports_the_token_only_when_the_file_exists() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(pickup_output(dir.path())?, "unset");
+        std::fs::write(dir.path().join("oauth-token"), "canary_pickup-0123")?;
+        assert_eq!(pickup_output(dir.path())?, "canary_pickup-0123");
+        Ok(())
     }
 
     #[test]

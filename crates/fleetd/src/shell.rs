@@ -35,7 +35,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use fleet_core::{SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
+use fleet_core::{LoginName, SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
 use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::shell_box_frame::Frame as BoxFrame;
 use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
@@ -58,6 +58,9 @@ use crate::workspace::validate_job_id;
 
 /// Account the box target runs as.
 pub const BOX_SHELL_USER: &str = "user";
+
+/// Program that runs [`TOKEN_SCRIPT`].
+pub const TOKEN_SHELL: &str = "/bin/sh";
 
 /// Shell program the systemd launcher starts.
 pub const DEFAULT_SHELL: &str = "/bin/bash";
@@ -114,9 +117,43 @@ const LIST_CAP: u64 = 64 * 1024;
 const MAX_STALE_UNITS: usize = 256;
 const MAX_TRACKED_JOBS: usize = 1024;
 
+/// What a shell runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEntry {
+    /// A login shell.
+    Login,
+    /// The fixed [`TOKEN_SCRIPT`] for this login: it reads one setup token and stores it in the
+    /// login directory.
+    StoreToken(LoginName),
+}
+
+/// The script behind [`ShellEntry::StoreToken`], run as `sh -c <script> sh <login>`.
+///
+/// It runs as the box user with a umask of 007, so the token file ends with mode 0660 and the
+/// group of the setgid login directory. The token is read by the `read` builtin, checked against
+/// `[A-Za-z0-9_-]`, and written by the `echo` builtin to a fresh `noclobber` file that `mv`
+/// renames over `oauth-token`, so a link planted in the group-writable directory is replaced and
+/// never followed. It never appears in an argument list or the environment. The script holds no
+/// `%` and no `$$`, which systemd expands in a unit command line. Echo is off before the ready
+/// marker, so the terminal never repeats the token.
+pub const TOKEN_SCRIPT: &str = "umask 007; d=\"$HOME/.claude-logins/$1\"; \
+[ ! -L \"$d\" ] || exit 1; \
+install -d -m 2770 \"$d\" || exit 1; \
+stty -echo || exit 1; \
+echo FLEET-LOGIN-TOKEN-READY; \
+IFS= read -r t || exit 1; \
+case $t in ''|*[!A-Za-z0-9_-]*) exit 1;; esac; \
+set -C; \
+n=\"$d/.oauth-token.new\"; \
+rm -f -- \"$n\"; \
+echo \"$t\" > \"$n\" || exit 1; \
+mv -f -- \"$n\" \"$d/oauth-token\" || { rm -f -- \"$n\"; exit 1; }";
+
 /// Where one shell runs and as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSite {
+    /// What the shell runs.
+    pub entry: ShellEntry,
     /// The uid the shell runs as. Never 0 and never fleetd's.
     pub uid: u32,
     /// The gid the shell runs as.
@@ -392,6 +429,7 @@ impl Drop for ChildUnit {
 pub struct LocalLauncher {
     program: PathBuf,
     args: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 impl LocalLauncher {
@@ -401,7 +439,15 @@ impl LocalLauncher {
         Self {
             program: program.into(),
             args,
+            env: Vec::new(),
         }
+    }
+
+    /// Sets one environment variable of the program, next to `TERM`.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
     }
 }
 
@@ -413,6 +459,7 @@ impl ShellLauncher for LocalLauncher {
             .args(&self.args)
             .env_clear()
             .env("TERM", TERM)
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
@@ -521,8 +568,19 @@ impl SystemdShellLauncher {
             argv.push(format!("--slice={slice}"));
         }
         argv.push("--".to_owned());
-        argv.push(self.shell.display().to_string());
-        argv.push("-l".to_owned());
+        match &spec.site.entry {
+            ShellEntry::Login => {
+                argv.push(self.shell.display().to_string());
+                argv.push("-l".to_owned());
+            }
+            ShellEntry::StoreToken(login) => {
+                argv.push(TOKEN_SHELL.to_owned());
+                argv.push("-c".to_owned());
+                argv.push(TOKEN_SCRIPT.to_owned());
+                argv.push("sh".to_owned());
+                argv.push(login.as_str().to_owned());
+            }
+        }
         argv
     }
 }
@@ -685,6 +743,7 @@ impl BoxSites {
     fn box_site(&self) -> Option<ShellSite> {
         let account = self.account(&self.box_user)?;
         account.home.is_absolute().then_some(ShellSite {
+            entry: ShellEntry::Login,
             uid: account.uid,
             gid: account.gid,
             workdir: account.home,
@@ -702,6 +761,7 @@ impl BoxSites {
             .ok()?
             .is_dir()
             .then(|| ShellSite {
+                entry: ShellEntry::Login,
                 uid: account.uid,
                 gid: account.gid,
                 workdir: dir,
@@ -715,6 +775,13 @@ impl ShellSites for BoxSites {
         match target {
             Target::BoxHome(_) => self.box_site(),
             Target::Job(job) => self.job_site(&job.job_id),
+            Target::LoginToken(token) => {
+                let login = LoginName::new(&token.login).ok()?;
+                self.box_site().map(|site| ShellSite {
+                    entry: ShellEntry::StoreToken(login),
+                    ..site
+                })
+            }
         }
     }
 }
@@ -982,7 +1049,7 @@ impl ShellService {
         };
         let job_id = match &target {
             Target::Job(job) => Some(job.job_id.clone()),
-            Target::BoxHome(_) => None,
+            Target::BoxHome(_) | Target::LoginToken(_) => None,
         };
         let Some(site) = self.sites.resolve(&target) else {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;

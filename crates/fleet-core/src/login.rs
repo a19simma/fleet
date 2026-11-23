@@ -40,6 +40,10 @@ impl fmt::Display for LoginNameError {
 
 impl std::error::Error for LoginNameError {}
 
+/// The line the box prints, after it turned echo off, when it waits for a setup token on the
+/// login-token shell target (ADR-0115). The client sends the token only after it has read this.
+pub const LOGIN_TOKEN_READY: &str = "FLEET-LOGIN-TOKEN-READY";
+
 /// A validated Claude login name: 1 to 32 bytes of `a-z`, `0-9` and `-`, not starting with a
 /// hyphen.
 ///

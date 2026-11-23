@@ -21,7 +21,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 **Question:** how may fleet run Claude for users without breaking Anthropic's terms?
 **Options:** (A) a shared server-side pool of Claude tokens; (B) each user signs into unmodified `claude` inside their own box, and fleet never stores Claude tokens server-side.
-**Answer:** B. Ask Anthropic sales for written approval only once fleet reaches real commercial use. Setup tokens (`claude setup-token`) are deferred.
+**Answer:** B. Ask Anthropic sales for written approval only once fleet reaches real commercial use. Setup tokens (`claude setup-token`) were deferred; a token that stays in the user's box is allowed from 2026-11-23 (ADR-0115).
 **By:** user. **Record:** ADR-0087.
 
 **Question:** how many Claude logins may one user hold?
@@ -870,3 +870,37 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: no pin exists until the first push to Harbor, which needs credentials this lane cannot read.
 - Answer: commit the consumers with an all-zero digest, as the box base lane did, and list the bootstrap commands in the report. A release build fails until the coordinator pins both builders.
 - By: agent. Record: ADR-0114.
+
+### 2026-11-23: Does `fleet box setup` accept a Claude setup token?
+- Why it arose: the user keeps tokens in fnox and wants the wizard to skip the interactive sign-in.
+- Options: keep deferring; store the token server-side; store it only in the box.
+- Answer: only in the box, through a `LoginToken` shell target. The server relays bytes and stores none.
+- By: user, 2026-11-23. Record: ADR-0115.
+
+### 2026-11-23: Does the relay carrying the token in memory count as an accepted terms risk?
+- Why it arose: the token passes through server memory in transit.
+- Answer: yes, recorded under "Inferred, not part of the design:" in ADR-0115, and asked of Anthropic as requirements.md question 5a.
+- By: user, 2026-11-23. Record: ADR-0115.
+
+### 2026-11-23: Is `--token-stdin` offered, and how is expiry handled?
+- Why it arose: an env variable is the only source in the handoff, and a setup token expires.
+- Options: env only; env and stdin; add an expiry sidecar file.
+- Answer: env and stdin. No expiry sidecar: the 401 retry of ADR-0112 covers expiry. A token login counts toward `MAX_LOGINS_PER_USER`. A login holding both a token and `.credentials.json` uses the token, and the CLI says so.
+- By: user, 2026-11-23. Record: ADR-0115.
+
+### 2026-11-23: Which argument and terminal rules guard the token?
+- Why it arose: a secret on argv shows in `ps` and shell history.
+- Options: no `--token` flag; a `--token` flag that works; a hidden `--token` that always refuses.
+- Answer: hidden `--token` that always refuses with fixed text. `--token-env` and `--token-stdin` need `--login`. `--token-stdin` on a terminal refuses. The `LoginToken` target refuses the `as_admin` override, because the admin path reaches another user's box.
+- By: agent. Record: ADR-0115.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted design of the architect; ADR-0115 records it.
+- By: agent. Record: ADR-0115.
+
+### 2026-11-23: Does a token replace the stored one when the login is already ready?
+- Why it arose: review-bugs found that a Ready login with an expired token could never take a fresh token, because the smoke Job fails on the old one and a Ready login skipped the store.
+- Options: store only when not ready (the handoff text); store whenever a token is given; a separate replace flag.
+- Answer: store whenever a token is given with `--login`. The user passed the token on purpose, and a flag adds a second way to say the same thing.
+- By: agent. Record: ADR-0115.

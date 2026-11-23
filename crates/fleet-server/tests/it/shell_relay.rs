@@ -16,8 +16,8 @@ use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer;
 use fleet_proto::v1::{
     ListShellTargetsRequest, ShellBoxFrame, ShellBoxReady, ShellClientFrame, ShellEndReason,
-    ShellEnded, ShellJobTarget, ShellOpen, ShellTarget, shell_box_frame, shell_client_frame,
-    shell_relay_frame, shell_server_frame, shell_target,
+    ShellEnded, ShellJobTarget, ShellLoginToken, ShellOpen, ShellTarget, shell_box_frame,
+    shell_client_frame, shell_relay_frame, shell_server_frame, shell_target,
 };
 use fleet_server::auth::{ADMIN_REQUIRED, BoxCaller, Caller, Credential};
 use fleet_server::service::{
@@ -36,6 +36,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 const WAIT: Duration = Duration::from_secs(5);
 const NOT_YET: Duration = Duration::from_millis(300);
 const MARKER: &[u8] = b"SECRET-MARKER-9f3a41c7";
+const TOKEN_CANARY: &[u8] = b"sk-canary-token-0d51b7e2\n";
 
 struct Rig {
     addr: SocketAddr,
@@ -176,6 +177,20 @@ fn open_frame(box_name: &str, as_admin: bool) -> ShellClientFrame {
 fn data_frame(bytes: &[u8]) -> ShellClientFrame {
     ShellClientFrame {
         frame: Some(shell_client_frame::Frame::Data(bytes.to_vec())),
+    }
+}
+
+fn login_token_open_frame(login: &str) -> ShellClientFrame {
+    let Some(shell_client_frame::Frame::Open(mut open)) = open_frame("", false).frame else {
+        unreachable!("open_frame builds an open frame")
+    };
+    open.target = Some(ShellTarget {
+        target: Some(shell_target::Target::LoginToken(ShellLoginToken {
+            login: login.to_owned(),
+        })),
+    });
+    ShellClientFrame {
+        frame: Some(shell_client_frame::Frame::Open(open)),
     }
 }
 
@@ -661,7 +676,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn leaks(text: &str) -> bool {
-    text.contains(std::str::from_utf8(MARKER).unwrap()) || text.contains(&hex(MARKER))
+    [MARKER, TOKEN_CANARY.split_at(TOKEN_CANARY.len() - 1).0]
+        .into_iter()
+        .any(|bytes| {
+            text.contains(std::str::from_utf8(bytes).unwrap()) || text.contains(&hex(bytes))
+        })
 }
 
 async fn every_table(pool: &PgPool) -> String {
@@ -733,6 +752,63 @@ async fn no_shell_byte_reaches_a_table_or_a_log_line(pool: PgPool) {
     assert!(!leaks(&every_table(&rig.pool).await));
     let lines = captured.0.lock().unwrap().join("\n");
     assert!(!leaks(&lines));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_login_token_session_relays_the_token_and_keeps_none_of_it(pool: PgPool) {
+    let captured = Captured::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(captured.clone()))
+        .unwrap();
+    let rig = start(pool, Some(shrunk())).await;
+    let _peer = fleetd(&rig).await;
+    let mut session = Session::open(&rig, (rig.alice, false), login_token_open_frame("work"))
+        .await
+        .unwrap();
+    session.opened().await;
+    session.echoed(TOKEN_CANARY).await;
+    let Session { tx, mut replies } = session;
+    drop(tx);
+    while tokio::time::timeout(WAIT, replies.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some()
+    {}
+    let rows = audit(&rig).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "box");
+    assert_eq!(rows[0].5, i64::try_from(TOKEN_CANARY.len()).unwrap());
+    assert!(!leaks(&every_table(&rig.pool).await));
+    let lines = captured.0.lock().unwrap().join("\n");
+    assert!(!leaks(&lines));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_login_token_open_with_a_bad_name_or_the_admin_override_is_refused(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    for login in ["", "Work", "a/b", "..", "-x", "a b", &"a".repeat(33)] {
+        let refused = Session::open(&rig, (rig.alice, false), login_token_open_frame(login))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{login:?}");
+    }
+    let Some(shell_client_frame::Frame::Open(mut open)) = login_token_open_frame("work").frame
+    else {
+        unreachable!("login_token_open_frame builds an open frame")
+    };
+    open.as_admin = true;
+    let refused = Session::open(
+        &rig,
+        (rig.alice, true),
+        ShellClientFrame {
+            frame: Some(shell_client_frame::Frame::Open(open)),
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refused.code(), Code::InvalidArgument);
 }
 
 async fn peer_that<F>(rig: &Rig, behave: F) -> Peer

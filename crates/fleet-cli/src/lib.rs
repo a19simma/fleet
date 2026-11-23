@@ -28,6 +28,7 @@ pub mod profile_sync;
 pub mod repo;
 pub mod retro;
 pub mod setup;
+pub mod setup_token;
 pub mod stats;
 pub mod telemetry;
 pub mod timing;
@@ -1407,6 +1408,7 @@ async fn run_host(
 async fn run_box_admin(
     action: box_cmd::BoxAction,
     env: &Resolution,
+    setup_token: Option<setup_token::SetupToken>,
     (timeouts, tty): (bool, bool),
     stdin: &mut impl Read,
     out: &mut impl Write,
@@ -1421,6 +1423,7 @@ async fn run_box_admin(
             login,
             repo,
             base,
+            ..
         } => {
             let login = login
                 .as_deref()
@@ -1433,6 +1436,7 @@ async fn run_box_admin(
                 repo,
                 base,
                 interactive: tty,
+                token: setup_token,
             };
             let session = session_with(env, timeouts, false).await?;
             Box::pin(setup::command(
@@ -1980,6 +1984,7 @@ async fn run_flags(
     } = cli;
     let local = profile::local::LocalEnv::from_lookup(&lookup);
     let snapshot = config::EnvSnapshot::capture(&lookup);
+    let setup_token = box_setup_token(&command, &lookup, flags.tty, stdin)?;
     drop(lookup);
     let probe_shadow = matches!(
         command,
@@ -2014,9 +2019,47 @@ async fn run_flags(
         }
     }
     let env = resolve(server, insecure, &snapshot, stores, probe_shadow).await;
-    Box::pin(dispatch(command, &env, &local, flags, stdin, out))
-        .await
-        .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
+    Box::pin(dispatch(
+        command,
+        &env,
+        (&local, setup_token),
+        flags,
+        stdin,
+        out,
+    ))
+    .await
+    .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
+}
+
+fn box_setup_token(
+    command: &Command,
+    lookup: &impl Fn(&str) -> Option<String>,
+    tty: bool,
+    stdin: &mut impl Read,
+) -> Result<Option<setup_token::SetupToken>, CliError> {
+    let Command::BoxAdmin {
+        action:
+            box_cmd::BoxAction::Setup {
+                token_env,
+                token_stdin,
+                token,
+                ..
+            },
+    } = command
+    else {
+        return Ok(None);
+    };
+    if token.is_some() {
+        return Err(CliError::Refused(setup_token::TOKEN_ARGV));
+    }
+    if *token_stdin && tty {
+        return Err(CliError::Refused(setup_token::TOKEN_STDIN_TERMINAL));
+    }
+    match (token_env, token_stdin) {
+        (Some(name), _) => setup_token::SetupToken::from_env(name, lookup).map(Some),
+        (None, true) => setup_token::SetupToken::from_reader(stdin).map(Some),
+        (None, false) => Ok(None),
+    }
 }
 
 async fn run_logs(
@@ -2045,7 +2088,7 @@ struct Flags {
 async fn dispatch(
     command: Command,
     env: &Resolution,
-    local: &profile::local::LocalEnv,
+    (local, setup_token): (&profile::local::LocalEnv, Option<setup_token::SetupToken>),
     flags: Flags,
     stdin: &mut impl Read,
     out: &mut impl Write,
@@ -2187,7 +2230,15 @@ async fn dispatch(
         Command::Auth { action } => run_auth(action, env, timeouts, out).await?,
         Command::Host { action } => run_host(action, env, timeouts, out).await?,
         Command::BoxAdmin { action } => {
-            Box::pin(run_box_admin(action, env, (timeouts, tty), stdin, out)).await?;
+            Box::pin(run_box_admin(
+                action,
+                env,
+                setup_token,
+                (timeouts, tty),
+                stdin,
+                out,
+            ))
+            .await?;
         }
         Command::BoxToken { action } => run_box_token(action, env, timeouts, out).await?,
         Command::Repo { action } => run_repo(action, env, timeouts, out).await?,

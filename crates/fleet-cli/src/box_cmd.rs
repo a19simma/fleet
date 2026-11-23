@@ -78,6 +78,23 @@ pub enum BoxAction {
             allow_hyphen_values = true
         )]
         base: String,
+        /// Take the Claude setup token (from `claude setup-token`) from this environment
+        /// variable instead of the interactive sign-in. The token is stored on the box only.
+        /// Needs --login.
+        #[arg(
+            long,
+            value_name = "VAR",
+            requires = "login",
+            conflicts_with = "token_stdin"
+        )]
+        token_env: Option<String>,
+        /// Read the Claude setup token from standard input instead of the interactive sign-in.
+        /// Needs --login.
+        #[arg(long, requires = "login")]
+        token_stdin: bool,
+        /// Refused: a token on the command line leaks into shell history and process lists.
+        #[arg(long, hide = true, value_name = "TOKEN", allow_hyphen_values = true)]
+        token: Option<String>,
     },
     /// Add, list or remove a box you host yourself, named `own-<n>`. Needs a per-user API token.
     Own {
