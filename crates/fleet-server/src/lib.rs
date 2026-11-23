@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod cred;
 pub mod environments;
+pub mod fanout;
 pub mod hosts;
 pub mod inline_review;
 pub mod jobs;

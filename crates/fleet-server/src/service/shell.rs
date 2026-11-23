@@ -45,6 +45,9 @@ use tonic::{Request, Response, Status, Streaming};
 use super::FleetService;
 use crate::auth::{ADMIN_REQUIRED, BoxCaller, Caller, Credential};
 
+mod internal;
+pub(super) use internal::Scheduler;
+
 /// `FAILED_PRECONDITION` text while `FLEET_BOX_SHELL` is off.
 pub const SHELL_OFF: &str = "box shell is off";
 

@@ -118,6 +118,7 @@ pub use logins::{
     LOGIN_STORE_FAILED, LOGINS_NEED_USER_TOKEN,
 };
 
+pub use crate::fanout::FanoutLimits;
 pub use shell::{
     MAX_CLIENT_KIND_BYTES, MAX_JOB_ID_BYTES, MAX_TERMINAL_DIM, SHELL_BOX_NOT_READY,
     SHELL_BOX_TOKEN_REQUIRED, SHELL_BUSY, SHELL_FIRST_FRAME_LATE, SHELL_MESSAGE_MAX,
@@ -379,6 +380,7 @@ pub struct FleetService {
     own_boxes: crate::own_box::OwnBoxes,
     web_origin: Option<String>,
     shell: Option<shell::ShellRelay>,
+    fanout: Option<Arc<shell::Scheduler>>,
     capabilities: Capabilities,
     update: UpdateRelay,
     timing_reply_cap: usize,
@@ -421,6 +423,7 @@ impl FleetService {
             box_admin: None,
             my_box: None,
             shell: None,
+            fanout: None,
             update: UpdateRelay::default(),
             timing_reply_cap: MAX_JOB_TIMING_REPLY_BYTES,
             work_redactor: Redactor::default()
@@ -2577,9 +2580,37 @@ pub async fn serve_with_boxes(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_with_fanout(store, auth, web, services, None, update, incoming, shutdown).await
+}
+
+/// Same as [`serve_with_boxes`] with the interactive login fan-out (ADR-0121) on when `fanout`
+/// holds limits. It needs the Box shell in `services`.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the server.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends serve_with_boxes without changing its callers"
+)]
+pub async fn serve_with_fanout(
+    store: &Store,
+    auth: &BearerAuth,
+    web: Web,
+    services: BoxServices,
+    fanout: Option<FanoutLimits>,
+    update: UpdateRelay,
+    incoming: TcpIncoming,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     let (credentials, environments, boxes, shell) = services;
     serve_routes(
-        routes(store, auth, credentials, environments, update, boxes, shell),
+        build_routes(
+            store,
+            auth,
+            (credentials, environments, update, boxes, shell),
+            fanout,
+        ),
         auth,
         web,
         incoming,
@@ -2647,6 +2678,29 @@ fn routes(
     boxes: Option<Arc<dyn BoxControl>>,
     shell: Option<ShellLimits>,
 ) -> Routes {
+    build_routes(
+        store,
+        auth,
+        (credentials, environments, update, boxes, shell),
+        None,
+    )
+}
+
+type RouteParts = (
+    Option<CredentialService>,
+    Option<EnvironmentService>,
+    UpdateRelay,
+    Option<Arc<dyn BoxControl>>,
+    Option<ShellLimits>,
+);
+
+fn build_routes(
+    store: &Store,
+    auth: &BearerAuth,
+    parts: RouteParts,
+    fanout: Option<FanoutLimits>,
+) -> Routes {
+    let (credentials, environments, update, boxes, shell) = parts;
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
         Err(error) => {
@@ -2662,6 +2716,7 @@ fn routes(
         .with_environments(environments)
         .with_box_control(boxes)
         .with_box_shell(shell)
+        .with_login_fanout(fanout)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);

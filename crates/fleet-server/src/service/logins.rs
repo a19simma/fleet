@@ -9,8 +9,9 @@
 use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
-    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginAuth, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SyncLoginsReply, SyncLoginsRequest,
+    ClaudeLoginInfo, FanoutMode, ListLoginsReply, ListLoginsRequest, LoginAuth, LoginState,
+    RemoveLoginReply, RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SyncLoginsReply,
+    SyncLoginsRequest,
 };
 use tonic::{Request, Response, Status};
 
@@ -150,6 +151,17 @@ impl FleetLogins for FleetService {
         if message.expires_at_ms.is_some_and(|ms| ms > MAX_EXPIRES_MS) {
             return Err(Status::invalid_argument(LOGIN_EXPIRY_INVALID));
         }
+        let mode = FanoutMode::try_from(message.fanout_mode).unwrap_or(FanoutMode::Unspecified);
+        if mode == FanoutMode::InteractiveFanout {
+            if !self.login_fanout_running() {
+                return Err(Status::failed_precondition(crate::fanout::FANOUT_OFF));
+            }
+            if !bound.box_name.starts_with("sbx-") {
+                return Err(Status::failed_precondition(
+                    crate::fanout::FANOUT_NEEDS_MANAGED_BOX,
+                ));
+            }
+        }
         let logins = Logins::new(self.store.pool().clone());
         let before = logins.list(bound.user_id).await.ok().map(|rows| {
             rows.into_iter()
@@ -173,6 +185,16 @@ impl FleetLogins for FleetService {
             )
             .await
             .map_err(status_of)?;
+        let fanout = crate::fanout::FanoutStore::new(self.store.pool().clone());
+        let stored = match mode {
+            FanoutMode::InteractiveFanout => fanout
+                .enable(bound.user_id, &name, &bound.box_name)
+                .await
+                .map(drop),
+            FanoutMode::SetupToken => fanout.disable(bound.user_id, &name).await,
+            FanoutMode::Unspecified => Ok(()),
+        };
+        stored.map_err(|_| Status::internal(LOGIN_STORE_FAILED))?;
         if let Some(before) = before.filter(|before| *before != Some(state.as_str())) {
             tracing::info!(
                 login = name.as_str(),
