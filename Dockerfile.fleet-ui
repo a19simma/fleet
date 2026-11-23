@@ -1,4 +1,4 @@
-ARG UI_BUILDER_IMAGE=harbor.simonmalm.com/fleet/fleet-ui-builder@sha256:0000000000000000000000000000000000000000000000000000000000000000
+ARG UI_BUILDER_IMAGE=harbor.simonmalm.com/fleet/fleet-ui-builder@sha256:3f5ca4dee0052a1fa99243b904f93cb50f9f9b769c8081685b75f11d98c45e6e
 FROM --platform=$BUILDPLATFORM ${UI_BUILDER_IMAGE} AS build
 COPY --chown=node:node ui/package.json ui/package-lock.json ui/.npmrc /tmp/manifest/
 RUN cd /tmp/manifest && sha256sum -c /home/node/ui-manifest.sha256
