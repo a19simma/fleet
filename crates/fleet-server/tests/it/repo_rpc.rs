@@ -541,7 +541,7 @@ async fn a_forgejo_host_has_no_credential_until_repo_8(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn a_non_github_row_lists_as_not_runnable(pool: PgPool) {
+async fn a_forgejo_row_without_a_credential_lists_as_not_runnable(pool: PgPool) {
     let mut h = harness(pool, Setup::new(Echo::new())).await;
     sqlx::query(
         "INSERT INTO user_repos (user_id, host, path, forge_kind) VALUES ($1, 'git.example.org', 'o/n', 'forgejo')",
@@ -570,6 +570,39 @@ async fn a_non_github_row_lists_as_not_runnable(pool: PgPool) {
             ("github.com".to_owned(), true)
         ]
     );
+}
+
+#[sqlx::test]
+async fn a_forgejo_row_with_a_stored_forgejo_pat_lists_as_runnable(pool: PgPool) {
+    let mut h = harness(pool, Setup::new(Echo::new())).await;
+    sqlx::query(
+        "INSERT INTO user_repos (user_id, host, path, forge_kind) VALUES ($1, 'git.example.org', 'o/n', 'forgejo')",
+    )
+    .bind(h.alice_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.creds
+        .put_for_host(
+            h.alice_id,
+            "git.example.org",
+            CredentialKind::ForgejoPat,
+            CredentialShape::StaticSecret,
+            Secret::new("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let alice = h.alice.clone();
+    let listed = h
+        .client
+        .list_repos(as_token(&alice, ListReposRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.repos.len(), 1);
+    assert!(listed.repos[0].runnable);
 }
 
 #[sqlx::test]

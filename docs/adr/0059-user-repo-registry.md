@@ -129,10 +129,9 @@ lands with the verifier, ahead of any registry code.
 
 ### Runnable
 
-`fleet repo list` prints a `runnable` field per row. It is false for every non-GitHub host until
-fleetd delivers a token per host. Today `RepoPolicy` in `crates/fleetd/src/workspace.rs`
-carries a single `token_host`, and the Gitea slot in `crates/fleetd/src/forge/gitea.rs` returns
-`ForgeError::Unsupported`. A row on a host that is not runnable still lists and still verifies.
+`fleet repo list` prints a `runnable` field per row. It is false for a non-GitHub host whose owner
+stores no `forgejo_pat` for it. ADR-0068 added per-host delivery in fleetd (`RepoPolicy`, askpass and
+`GetJobCredentials`). A row on a host that is not runnable still lists and still verifies.
 
 ### Relation to the App ceiling
 
@@ -220,6 +219,6 @@ lands.
 
 ## Amendment (ADR-0068)
 
-FLEET_REPO_HOSTS is now a seed for the `git_hosts` table. Any User adds a host, of kind `forgejo` only. `allow_private` moves from operator config to an admin-approved row flag with `approved_ips`. The SSRF controls and the hostile-input table of ADR-0068 apply to every User-supplied host. "Reuse the fleetd `Forge` trait" in Considered and rejected is reversed: one `fleet-forge` interface serves server verify and fleetd operations. `runnable` is true once per-host delivery lands. "A User never supplies one" (a subpath) still stands: a User supplies only a host. The Operator config paragraph on host entries moves to the host normaliser, with the same rejection list.
+FLEET_REPO_HOSTS is now a seed for the `git_hosts` table. Any User adds a host, of kind `forgejo` only. `allow_private` moves from operator config to an admin-approved row flag with `approved_ips`. The SSRF controls and the hostile-input table of ADR-0068 apply to every User-supplied host. "Reuse the fleetd `Forge` trait" in Considered and rejected is reversed: one `fleet-forge` interface serves server verify and fleetd operations. `runnable` is true once per-host delivery lands, and it has: a non-GitHub row is runnable when its owner has a live `forgejo_pat` for the host (ADR-0068). "A User never supplies one" (a subpath) still stands: a User supplies only a host. The Operator config paragraph on host entries moves to the host normaliser, with the same rejection list.
 
 See ADR-0068.

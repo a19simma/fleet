@@ -31,7 +31,10 @@ push = EXCLUDED.push, verified_at = now() \
 RETURNING (EXTRACT(EPOCH FROM verified_at) * 1000)::bigint AS verified_ms";
 
 const LIST: &str = "\
-SELECT host, path, forge_kind, push, (EXTRACT(EPOCH FROM verified_at) * 1000)::bigint AS verified_ms \
+SELECT host, path, forge_kind, push, (EXTRACT(EPOCH FROM verified_at) * 1000)::bigint AS verified_ms, \
+(host = 'github.com' OR EXISTS (SELECT 1 FROM credentials c WHERE c.user_id = user_repos.user_id \
+AND c.kind = 'forgejo_pat' AND c.host = user_repos.host AND c.label = 'default' \
+AND c.tombstoned_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > now()))) AS runnable \
 FROM user_repos WHERE user_id = $1 ORDER BY host, path";
 
 const DELETE: &str = "DELETE FROM user_repos WHERE user_id = $1 AND host = $2 AND path = $3";
@@ -49,6 +52,9 @@ pub struct RepoRow {
     pub push: Option<bool>,
     /// When the repository was last verified, in milliseconds since the Unix epoch.
     pub verified_at_ms: i64,
+    /// Whether fleetd can clone and push this repository: the host is GitHub, or the owner has a
+    /// live `forgejo_pat` stored for the host.
+    pub runnable: bool,
 }
 
 /// A repository to register.
@@ -269,6 +275,7 @@ impl RepoStore {
                     forge_kind: row.try_get("forge_kind")?,
                     push: row.try_get("push")?,
                     verified_at_ms: row.try_get("verified_ms")?,
+                    runnable: row.try_get("runnable")?,
                 })
             })
             .collect::<Result<_, sqlx::Error>>()
