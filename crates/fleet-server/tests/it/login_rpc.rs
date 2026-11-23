@@ -49,6 +49,7 @@ fn report(
         name: name.to_owned(),
         state: state.into(),
         expires_at_ms: Some(4_102_444_800_000),
+        fanout_mode: fleet_proto::v1::FanoutMode::Unspecified.into(),
     });
     request.extensions_mut().insert(BoxCaller {
         token_id: 1,

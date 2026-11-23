@@ -9,6 +9,7 @@ pub mod capability;
 pub mod catalog;
 pub mod credential;
 mod ct;
+pub mod derived;
 mod envelope;
 pub mod environment;
 mod error;
@@ -37,6 +38,7 @@ mod validate;
 pub use box_name::BoxName;
 pub use credential::GITHUB_INSTALLATION_TOKEN_PREFIX;
 pub use ct::constant_time_eq;
+pub use derived::{DerivedCredential, DerivedCredentialError};
 pub use envelope::{Envelope, Identity, Priority, SCHEMA_VERSION, Source, kind};
 pub use error::Error;
 pub use id::EventId;
@@ -45,8 +47,8 @@ pub use layer::{
     MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
 };
 pub use login::{
-    LOGIN_TOKEN_READY, LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES, MAX_LOGIN_SYNC_NAMES,
-    MAX_LOGINS_PER_USER,
+    FanoutMode, LOGIN_TOKEN_READY, LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES,
+    MAX_LOGIN_SYNC_NAMES, MAX_LOGINS_PER_USER,
 };
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use pool::{
@@ -65,7 +67,7 @@ pub use redact::{
     BOX_TOKEN_HEX_LEN, BOX_TOKEN_PREFIX, INSTALLATION_TOKEN_MIN_BODY, MIN_SECRET_LEN, PLACEHOLDER,
     Redactor,
 };
-pub use shell::{SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
+pub use shell::{DERIVED_CREDENTIAL_MAX, SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
 pub use validate::{
     ENV_FLAG_ALLOWLIST, MAX_BUDGET_CENTS, MAX_COMPONENT_BYTES, MAX_ENTRIES, MAX_FILE_BYTES,
     MAX_MODEL_BYTES, MAX_PATH_BYTES, MAX_RULE_BYTES, MAX_RULES, MAX_SKILL_NAME_LEN, MAX_TOOLS,

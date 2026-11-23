@@ -648,6 +648,7 @@ impl LoginReporter {
             name: name.as_str().to_owned(),
             state: state.into(),
             expires_at_ms,
+            fanout_mode: fleet_proto::v1::FanoutMode::Unspecified.into(),
         });
         request
             .metadata_mut()
