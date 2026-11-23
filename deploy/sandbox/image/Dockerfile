@@ -1,15 +1,10 @@
-FROM ubuntu:24.04
+ARG BASE_IMAGE=harbor.simonmalm.com/fleet/fleet-box-base@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+FROM ${BASE_IMAGE}
 
 ARG DOCKER_VERSION=29.9.3
 ARG DOCKER_SHA256=3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973
 ARG CLAUDE_VERSION=2.1.289
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      systemd systemd-sysv dbus polkitd iptables kmod procps xz-utils ca-certificates curl iproute2 git \
- && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
  && echo "${DOCKER_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
