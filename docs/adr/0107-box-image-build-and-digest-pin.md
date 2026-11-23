@@ -1,6 +1,6 @@
 # Box image build and digest pin
 
-Status: Draft 2026-11-22, built, not run on CI. Amends 0088 (image source). Revised 2026-11-22: no pin pull request, no baked URLs.
+Status: Draft 2026-11-22, built, not run on CI. Amends 0088 (image source). Revised 2026-11-22: no pin pull request, no baked URLs. Amended by 0113 (2026-11-23): the apt layer moves to a pinned base image.
 
 ## Context
 
