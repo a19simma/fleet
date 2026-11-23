@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -298,6 +298,7 @@ struct Double {
     began: Arc<Notify>,
     gate: Arc<Notify>,
     saw_shutdown: Arc<AtomicBool>,
+    shutdowns: Arc<AtomicUsize>,
     leased: Arc<AtomicBool>,
 }
 
@@ -309,6 +310,7 @@ impl Double {
             began: Arc::default(),
             gate: Arc::default(),
             saw_shutdown: Arc::default(),
+            shutdowns: Arc::default(),
             leased: Arc::default(),
         }
     }
@@ -347,7 +349,10 @@ impl JobRunner for Double {
             Mode::Gate => {
                 tokio::select! {
                     () = self.gate.notified() => {}
-                    () = shutdown.requested() => self.saw_shutdown.store(true, Ordering::SeqCst),
+                    () = shutdown.requested() => {
+                        self.saw_shutdown.store(true, Ordering::SeqCst);
+                        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 Ok(())
             }
@@ -446,6 +451,41 @@ async fn one_job_at_a_time() -> Test {
     assert_eq!(rig.claims(), 2);
     assert_eq!(runner.started(), ["job-a", "job-b"]);
     running.stop_within(Duration::from_secs(1)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_jobs_two_runs_two_jobs_and_claims_no_third_until_one_ends() -> Test {
+    let rig = rig(vec![
+        Step::Job("job-a"),
+        Step::Job("job-b"),
+        Step::Job("job-c"),
+    ]);
+    let runner = Double::new(Mode::Gate);
+    let running = start(poller(&rig, runner.clone(), 0.5)?.with_max_jobs(2));
+
+    pause(120).await;
+    assert_eq!(rig.claims(), 2);
+    assert_eq!(runner.started(), ["job-a", "job-b"]);
+
+    runner.gate.notify_one();
+    pause(10).await;
+    assert_eq!(rig.claims(), 3);
+    assert_eq!(runner.started().len(), 3);
+    running.stop_within(Duration::from_secs(1)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_signals_and_drains_every_running_job() -> Test {
+    let rig = rig(vec![Step::Job("job-a"), Step::Job("job-b")]);
+    let runner = Double::new(Mode::Gate);
+    let running = start(poller(&rig, runner.clone(), 0.5)?.with_max_jobs(2));
+    pause(10).await;
+    assert_eq!(runner.started().len(), 2);
+    let before = Instant::now();
+    running.stop_within(Duration::from_secs(1)).await?;
+    assert_eq!(runner.shutdowns.load(Ordering::SeqCst), 2);
+    assert!(before.elapsed() < SHUTDOWN_GRACE);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

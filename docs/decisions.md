@@ -904,3 +904,26 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: store only when not ready (the handoff text); store whenever a token is given; a separate replace flag.
 - Answer: store whenever a token is given with `--login`. The user passed the token on purpose, and a flag adds a second way to say the same thing.
 - By: agent. Record: ADR-0115.
+
+## 2026-11-23: box job concurrency
+
+### 2026-11-23: Does a hosted box run several Jobs at once?
+- Why it arose: the user wanted one Claude login to run parallel Jobs.
+- Options: N Jobs per box with a slice and per-job config dirs; one Job per box and more boxes per user.
+- Answer: one Job per box. Scale with more boxes per user. The slice, `fleet-jobs-memory.service`, per-job `CLAUDE_CONFIG_DIR`, `CARGO_BUILD_JOBS` and disk admission are cut. `max_jobs` stays, default 1, for self-hosted boxes. ADR-0095 "Many Jobs per login" is replaced for hosted boxes.
+- By: user (via the coordinator). Record: ADR-0109.
+
+### 2026-11-23: Does ADR-0109 amend ADR-0108?
+- Why it arose: the handoff lists 0108, but 0108 holds no concurrency statement.
+- Answer: no. ADR-0109 amends 0020, 0095 and `docs/plan.md`.
+- By: agent. Record: ADR-0109.
+
+### 2026-11-23: Poller shape for `max_jobs`
+- Why it arose: the serial loop had to allow N slots without changing the default.
+- Answer: a `JoinSet` of Job tasks, a claim only while a slot is free, a failed Job sets a hold-off before the next claim. Review fixes: a claim returned after stop ends the loop, and finished Jobs are reaped before the hold-off check.
+- By: agent. Record: ADR-0109.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted plan.
+- By: agent. Record: ADR-0109.

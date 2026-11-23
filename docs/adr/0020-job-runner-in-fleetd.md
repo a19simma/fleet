@@ -1,6 +1,6 @@
 # Job runner in fleetd
 
-Status: Accepted. The workspace, agent runner, push and pull request step, poller and gRPC reporter are built and run by the daemon while `FLEET_SERVER_URL` and `FLEET_TOKEN` are set. Cancel and lease-lost handling are built in the runner. Supersedes the pueue and `fleet-job` parts of ADR-0016 and the "No git" rule of ADR-0011.
+Status: Accepted. The workspace, agent runner, push and pull request step, poller and gRPC reporter are built and run by the daemon while `FLEET_SERVER_URL` and `FLEET_TOKEN` are set. Cancel and lease-lost handling are built in the runner. Supersedes the pueue and `fleet-job` parts of ADR-0016 and the "No git" rule of ADR-0011. Amended by ADR-0109 (concurrency).
 
 ADR-0016 sketched Jobs as pueue tasks started by `fleet-job`. pueue has no Kubernetes story, adds a callback and poll layer, and `fleet-job` does not exist. The goal is a Job that runs on a Box, shows up in the server and ends on a pushed branch with a pull request.
 
@@ -26,7 +26,7 @@ fleetd runs each Job itself, as a child process in a git worktree. There is no p
 - The `pueue status` view of a running Job is gone. `fleet status` and `fleet logs` replace it.
 - ADR-0011's "No git" rule changes: fleetd pushes `swarm/<job_id>` and holds a GitHub credential (ADR-0024).
 - The default `jobs_dir` is inside `StateDirectory=fleetd`, so `fleetd.service` needs no extra path. A `jobs_dir` elsewhere needs a `ReadWritePaths` entry, because `ProtectSystem=strict` otherwise blocks the worktrees.
-- Concurrency is 1. A Box runs one Job at a time.
+- Concurrency is 1 by default. Amended by ADR-0109: `max_jobs` lets a Box run up to 8 Jobs at once.
 - Job cost stays deferred. The stream-json `result` object carries it, and v1 does not forward it.
 - After the terminal report fleetd removes the job's worktree and its `.finish-<id>` scratch dir and keeps the bare mirror. A removal failure is logged by job id only. A workspace prepare failure, a shutdown during prepare and a killed fleetd leave the worktree behind. Inferred, not part of the design: no cleanup of old worktrees is specified, so an operator removes them from `jobs_dir`.
 
