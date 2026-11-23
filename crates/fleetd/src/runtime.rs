@@ -342,8 +342,9 @@ fn probe_timeout(period: Duration) -> Duration {
 /// shutdown it stops the listeners, aborting any that outlast a 10 second grace period,
 /// checkpoints the WAL and removes the socket file. While `FLEET_SERVER_URL` is set it
 /// also sends a heartbeat every 30 seconds with `FLEET_TOKEN` as the bearer token, and a
-/// job poller claims one job at a time. On shutdown the poller stops the running job's
-/// process group and the runner reports it `FAILED`, within 15 seconds. The unit's
+/// job poller claims up to `max_jobs` jobs at once, one by default. On shutdown the poller stops
+/// every running job's process group and each runner reports its job `FAILED`, within 15
+/// seconds in all. The unit's
 /// `TimeoutStopSec=15` equals that grace, so systemd can send `SIGKILL` before the final
 /// report and cleanup finish. A bad URL or token disables the poller with a warning.
 ///
@@ -696,6 +697,7 @@ fn start_facts_reporter(
         Ok(reporter) => {
             let reporter = reporter
                 .with_image(env(facts::IMAGE_ENV).unwrap_or_default())
+                .with_job_slots(u32::try_from(config.max_jobs).unwrap_or(u32::MAX))
                 .with_logins_root(
                     env(login::LOGINS_DIR_ENV)
                         .filter(|root| !root.is_empty())

@@ -191,6 +191,7 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 | `FleetLogins` | `ListLogins` | Client | Per-user API token of the login owner. It lists only the caller's logins (ADR-0094). |
 | `FleetLogins` | `ReportLogin` | Box | Box token of the box's owner only. A token of another User's box is refused and the row stays unchanged (ADR-0094). |
 | `FleetLogins` | `RemoveLogin` | Client | Per-user API token of the login owner. It deletes only the caller's own row; another User's name answers like an unknown one (ADR-0112). |
+| `FleetLogins` | `SetLoginCap` | Client | Per-user API token of the login owner. It changes only the caller's own row; another User's name answers like an unknown one (ADR-0116). |
 | `FleetLogins` | `SyncLogins` | Box | Box token of the box's owner only. It deletes only that User's `ready` or `auth_failed` rows absent from the sent names (ADR-0112). |
 | `FleetBoxFacts` | `ReportBoxFacts` | Box | Box token of the box's owner only. The server validates every field and refuses a report outside the limits with one fixed message (ADR-0110). |
 | `FleetBoxFacts` | `GetBoxFacts` | Client | Per-user API token. A user reads only a box they own; an admin reads any named box. Another user's box answers like an unknown one (ADR-0110). |

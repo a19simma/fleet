@@ -58,7 +58,7 @@ Defaults accepted with the cut:
 
 - Reconcile polls stat-only (size and mtime) every 30 to 60 s and parses a transcript only when it changed.
 - Subagent hand-back prompts are marked `synthetic`.
-- fleetd runs one Job at a time.
+- fleetd runs one Job at a time by default; `max_jobs` raises it to 8 (ADR-0109).
 - The hook gap is accepted, because the recovery poll covers it (ADR-0012).
 - ADRs 0011 to 0017 are Accepted.
 

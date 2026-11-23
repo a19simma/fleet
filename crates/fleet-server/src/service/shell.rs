@@ -30,9 +30,10 @@ use fleet_core::{BoxName, LoginName, SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_ID
 use fleet_proto::v1::fleet_box_shell_server::FleetBoxShell;
 use fleet_proto::v1::{
     ListShellTargetsReply, ListShellTargetsRequest, ShellBoxFrame, ShellBoxHome, ShellClientFrame,
-    ShellEndReason, ShellEnded, ShellJobTarget, ShellLoginToken, ShellOpen, ShellOpened,
-    ShellRelayFrame, ShellResize, ShellServerFrame, ShellStart, ShellTarget, ShellTargetInfo,
-    shell_box_frame, shell_client_frame, shell_relay_frame, shell_server_frame, shell_target,
+    ShellEndReason, ShellEnded, ShellJobTarget, ShellLoginDerive, ShellLoginInstall,
+    ShellLoginToken, ShellOpen, ShellOpened, ShellRelayFrame, ShellResize, ShellServerFrame,
+    ShellStart, ShellTarget, ShellTargetInfo, shell_box_frame, shell_client_frame,
+    shell_relay_frame, shell_server_frame, shell_target,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
@@ -243,6 +244,8 @@ enum TargetKind {
     BoxHome,
     Job(String),
     LoginToken(LoginName),
+    LoginDerive(LoginName),
+    LoginInstall(LoginName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +307,18 @@ impl Open {
                 }
                 TargetKind::LoginToken(LoginName::new(&token.login).map_err(|_| invalid())?)
             }
+            Some(shell_target::Target::LoginDerive(derive)) => {
+                if open.as_admin {
+                    return Err(invalid());
+                }
+                TargetKind::LoginDerive(LoginName::new(&derive.login).map_err(|_| invalid())?)
+            }
+            Some(shell_target::Target::LoginInstall(install)) => {
+                if open.as_admin {
+                    return Err(invalid());
+                }
+                TargetKind::LoginInstall(LoginName::new(&install.login).map_err(|_| invalid())?)
+            }
         };
         if !dimension(open.cols) || !dimension(open.rows) || !client_kind_ok(&open.client_kind) {
             return Err(invalid());
@@ -360,6 +375,16 @@ impl Plan {
                 }
                 TargetKind::LoginToken(login) => {
                     shell_target::Target::LoginToken(ShellLoginToken {
+                        login: login.as_str().to_owned(),
+                    })
+                }
+                TargetKind::LoginDerive(login) => {
+                    shell_target::Target::LoginDerive(ShellLoginDerive {
+                        login: login.as_str().to_owned(),
+                    })
+                }
+                TargetKind::LoginInstall(login) => {
+                    shell_target::Target::LoginInstall(ShellLoginInstall {
                         login: login.as_str().to_owned(),
                     })
                 }
@@ -811,10 +836,13 @@ impl ShellRelay {
 
     async fn record_start(tx: &mut Transaction<'_, Postgres>, plan: &Plan) -> Result<i64, Status> {
         let (kind, job) = match &plan.open.target {
-            TargetKind::BoxHome | TargetKind::LoginToken(_) => ("box", None),
+            TargetKind::BoxHome
+            | TargetKind::LoginToken(_)
+            | TargetKind::LoginDerive(_)
+            | TargetKind::LoginInstall(_) => ("box", None),
             TargetKind::Job(id) => ("job", Some(id.as_str())),
         };
-        sqlx::query_scalar(START)
+        let session = sqlx::query_scalar(START)
             .bind(plan.user_id)
             .bind(plan.box_id)
             .bind(kind)
@@ -823,7 +851,13 @@ impl ShellRelay {
             .bind(plan.admin_override)
             .fetch_one(&mut **tx)
             .await
-            .map_err(store_failed)
+            .map_err(store_failed)?;
+        if let TargetKind::LoginToken(login) = &plan.open.target {
+            crate::cred::logins::Logins::mark_token(tx, plan.user_id, login)
+                .await
+                .map_err(|_| Status::internal(SHELL_STORE_FAILED))?;
+        }
+        Ok(session)
     }
 
     async fn record_end(&self, session: i64, reason: EndReason, counts: &Counts) {
@@ -1010,8 +1044,36 @@ impl ShellRelay {
         out: mpsc::Sender<ServerItem>,
     ) {
         let mut counts = Counts::default();
+        let opened_at = Instant::now();
+        let login = match &plan.open.target {
+            TargetKind::LoginToken(login) => Some(login.clone()),
+            TargetKind::BoxHome
+            | TargetKind::Job(_)
+            | TargetKind::LoginDerive(_)
+            | TargetKind::LoginInstall(_) => None,
+        };
+        if let Some(login) = &login {
+            tracing::info!(
+                session,
+                login = login.as_str(),
+                box_name = plan.box_name.as_str(),
+                "login token session open"
+            );
+        }
         let (reason, exit_code) = self.drive(&plan, &mut client, &out, &mut counts).await;
         self.record_end(session, reason, &counts).await;
+        if let Some(login) = &login {
+            tracing::info!(
+                session,
+                login = login.as_str(),
+                box_name = plan.box_name.as_str(),
+                reason = reason.db(),
+                bytes_to_box = counts.to_box,
+                bytes_from_box = counts.from_box,
+                duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "login token session closed"
+            );
+        }
         drop(guard);
         let ended = ShellServerFrame {
             frame: Some(shell_server_frame::Frame::Ended(ShellEnded {
@@ -1292,6 +1354,57 @@ mod tests {
             80,
         ));
         assert!(accepted.is_ok_and(|parsed| parsed.box_name.as_deref() == Some("sbx-12")));
+    }
+
+    fn login_open(target: shell_target::Target, as_admin: bool) -> ShellOpen {
+        ShellOpen {
+            box_name: String::new(),
+            target: Some(ShellTarget {
+                target: Some(target),
+            }),
+            cols: 80,
+            rows: 24,
+            as_admin,
+            client_kind: "fleet-cli".to_owned(),
+        }
+    }
+
+    fn fanout_targets(login: &str) -> [shell_target::Target; 2] {
+        [
+            shell_target::Target::LoginDerive(ShellLoginDerive {
+                login: login.to_owned(),
+            }),
+            shell_target::Target::LoginInstall(ShellLoginInstall {
+                login: login.to_owned(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn fanout_targets_round_trip_through_parse_and_wire() {
+        for target in fanout_targets("work") {
+            let open = Open::parse(login_open(target.clone(), false)).unwrap();
+            let plan = Plan {
+                user_id: 1,
+                box_id: 1,
+                box_name: "sbx-1".to_owned(),
+                open,
+                admin_override: false,
+            };
+            assert_eq!(plan.wire_target().target, Some(target));
+        }
+    }
+
+    #[test]
+    fn fanout_targets_refuse_a_bad_login_and_the_admin_override() {
+        for target in fanout_targets("Work") {
+            let refused = Open::parse(login_open(target, false)).unwrap_err();
+            assert_eq!(refused.message(), SHELL_OPEN_INVALID);
+        }
+        for target in fanout_targets("work") {
+            let refused = Open::parse(login_open(target, true)).unwrap_err();
+            assert_eq!(refused.message(), SHELL_OPEN_INVALID);
+        }
     }
 
     #[sqlx::test]

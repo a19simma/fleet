@@ -58,9 +58,6 @@ const PROBE_SCRIPT: &str =
 
 const NOT_FOUND_CODE: i32 = 127;
 
-/// Configured job slots. fleetd runs one job at a time until the concurrency setting lands.
-pub const JOB_SLOTS: u32 = 1;
-
 /// A tool the probe looks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tool {
@@ -384,7 +381,12 @@ fn clipped(text: &str) -> String {
 }
 
 /// Everything but the toolchain.
-pub(crate) fn system_facts(sources: &Sources, image: &str, login_names: Vec<String>) -> BoxFacts {
+pub(crate) fn system_facts(
+    sources: &Sources,
+    image: &str,
+    job_slots: u32,
+    login_names: Vec<String>,
+) -> BoxFacts {
     BoxFacts {
         fleetd_version: env!("CARGO_PKG_VERSION").to_owned(),
         fleetd_build: option_env!("FLEETD_BUILD").map(clipped).unwrap_or_default(),
@@ -398,7 +400,7 @@ pub(crate) fn system_facts(sources: &Sources, image: &str, login_names: Vec<Stri
         ),
         jobs_disk_free_bytes: free_bytes(&sources.jobs_dir),
         home_disk_free_bytes: free_bytes(&sources.home),
-        job_slots: JOB_SLOTS,
+        job_slots,
         login_names,
         tools: Vec::new(),
     }
@@ -427,6 +429,7 @@ pub struct FactsReporter {
     runner: ProbeRunner,
     sources: Sources,
     image: String,
+    job_slots: u32,
     logins_root: Option<PathBuf>,
     period: Duration,
 }
@@ -451,6 +454,7 @@ impl FactsReporter {
             runner,
             sources,
             image: String::new(),
+            job_slots: 1,
             logins_root: None,
             period: FACTS_PERIOD,
         })
@@ -460,6 +464,13 @@ impl FactsReporter {
     #[must_use]
     pub fn with_image(mut self, image: String) -> Self {
         self.image = image;
+        self
+    }
+
+    /// Sets the job slot count the snapshot carries, 1 by default.
+    #[must_use]
+    pub const fn with_job_slots(mut self, slots: u32) -> Self {
+        self.job_slots = slots;
         self
     }
 
@@ -483,7 +494,7 @@ impl FactsReporter {
             .as_deref()
             .map(crate::login::directory_names)
             .unwrap_or_default();
-        let mut facts = system_facts(&self.sources, &self.image, logins);
+        let mut facts = system_facts(&self.sources, &self.image, self.job_slots, logins);
         facts.tools = toolchain(|tool| self.runner.run(tool, PROBE_TIMEOUT)).await;
         facts
     }
@@ -663,14 +674,14 @@ mod tests {
             jobs_dir: dir.path().to_path_buf(),
             home: dir.path().join("missing"),
         };
-        let facts = system_facts(&sources, "repo@sha256:abc", vec!["work".to_owned()]);
+        let facts = system_facts(&sources, "repo@sha256:abc", 3, vec!["work".to_owned()]);
         assert_eq!(facts.memory_total_bytes, 2048 * 1024);
         assert_eq!(facts.os, "Debian GNU/Linux 13");
         assert_eq!(facts.kernel, "6.8.0-test");
         assert_eq!(facts.image_digest, "repo@sha256:abc");
         assert!(facts.jobs_disk_free_bytes.is_some());
         assert_eq!(facts.home_disk_free_bytes, None);
-        assert_eq!(facts.job_slots, JOB_SLOTS);
+        assert_eq!(facts.job_slots, 3);
         assert_eq!(facts.login_names, ["work"]);
         Ok(())
     }

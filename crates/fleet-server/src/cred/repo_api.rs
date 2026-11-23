@@ -62,7 +62,7 @@ fn kind_name(kind: ForgeKind) -> &'static str {
 
 fn info(row: RepoRow) -> RepoInfo {
     RepoInfo {
-        runnable: row.host == GITHUB_HOST,
+        runnable: row.runnable,
         host: row.host,
         path: row.path,
         forge_kind: row.forge_kind,
@@ -188,6 +188,7 @@ impl RepoService {
             forge_kind: kind_name(kind).to_owned(),
             push: verdict.push,
             verified_at_ms,
+            runnable: true,
         }))
     }
 

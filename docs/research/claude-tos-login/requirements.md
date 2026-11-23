@@ -117,6 +117,7 @@ Questions 1 to 7 are from the first pass. Questions 8 and 9 are narrowed by the 
 1. Does relaying the terminal that carries the login URL and the pasted authorization code count as "intermediate Claude.ai credentials or session tokens"? That phrase is in the Claude Code docs, not in the legal text. The code is single use and bound to a PKCE verifier held in the sandbox, which is an argument that it does not.
 2. Does a per-login encrypted volume on Fleet's infrastructure count as "store"? The operator holds the key in the default design.
 3. Does running Claude Code jobs unattended, queued by Fleet on a user's subscription, stay inside "ordinary, individual usage"?
+3a. Does running several Claude Code jobs in parallel on one subscription login (a default of three for a setup-token login, up to eight, ADR-0116) stay inside "ordinary, individual usage"? Does Anthropic set a limit on parallel sessions of one login?
 4. Is "Fleet hosts Claude Code and the user signs in" the "platform hosts Claude Code" case the legal page describes? What does "intermediate" exclude?
 5. Can a user supply a `setup-token` to their own sandbox?
 5a. Can the user's CLI send a `setup-token` through Fleet's shell relay into their own box, when the server holds it only in memory in transit and stores and logs nothing (ADR-0115)?
@@ -130,7 +131,7 @@ Questions 1 to 7 are from the first pass. Questions 8 and 9 are narrowed by the 
 13. Does one login running on several pods in Fleet's cluster, with Fleet holding the volume key, "make your Account available to anyone else"? Does a derived access-token copy distributed to reader pods count as intermediating a credential?
 14. What is the Consumer Terms text for a consumer outside the EEA and Switzerland, and does it differ on automated access, commercial use or credential sharing?
 
-Recommendation: send questions 1, 2, 3, 7, 10, 11, 12, 13 and 14 to Anthropic sales. Amended 2026-11-20 by the owner's Route B decision (ADR-0087): building does not wait for the answer, and the owner sends the questions once fleet reaches real commercial use. Until an answer arrives, the API key and cloud-provider paths are the only commercial paths the legal text clearly allows.
+Recommendation: send questions 1, 2, 3, 3a, 7, 10, 11, 12, 13 and 14 to Anthropic sales. Amended 2026-11-20 by the owner's Route B decision (ADR-0087): building does not wait for the answer, and the owner sends the questions once fleet reaches real commercial use. Until an answer arrives, the API key and cloud-provider paths are the only commercial paths the legal text clearly allows.
 
 ## Verified and unverified
 

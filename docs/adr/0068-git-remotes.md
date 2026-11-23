@@ -120,7 +120,7 @@ Token scopes for Forgejo: `read:repository`, `write:repository`, `write:issue`, 
 
 ### Runnable
 
-`runnable` is true for a repository whose host has a credential for the owner and a delivering fleetd. Once fleetd delivers a token per host (the delivery tasks of the plan), every verified row is runnable.
+`runnable` is true for a repository on `github.com`, and for a repository on any other host when its owner has a live `forgejo_pat` stored for that host. fleetd already delivers that token per host through `GetJobCredentials` and askpass, so the stored credential is the only condition. `ListRepos` computes the flag from `credentials` at read time.
 
 ## Hostile-input table
 

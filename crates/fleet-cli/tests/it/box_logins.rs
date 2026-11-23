@@ -74,6 +74,13 @@ impl FleetLogins for Stub {
         self.removed.lock().unwrap().push(request.into_inner().name);
         Ok(Response::new(RemoveLoginReply {}))
     }
+
+    async fn set_login_cap(
+        &self,
+        _: Request<fleet_proto::v1::SetLoginCapRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn run_box(

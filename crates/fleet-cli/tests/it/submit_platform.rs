@@ -136,6 +136,13 @@ impl FleetLogins for NoLogins {
     ) -> Result<Response<fleet_proto::v1::RemoveLoginReply>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn set_login_cap(
+        &self,
+        _: Request<fleet_proto::v1::SetLoginCapRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn serve() -> Result<(String, Recorder), Box<dyn std::error::Error>> {

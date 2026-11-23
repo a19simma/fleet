@@ -1,6 +1,6 @@
 # Box facts
 
-Status: Proposed 2026-11-23. Built and wired for every enrolled box whose fleetd has a box token: `ReportBoxFacts`, `GetBoxFacts`, migration `0071_box_facts.sql`, the fleetd collector and `fleet box facts`. The probes are unverified on a real box. Builds on ADR-0090, ADR-0096 and ADR-0112.
+Status: Proposed 2026-11-23. Built and wired for every enrolled box whose fleetd has a box token: `ReportBoxFacts`, `GetBoxFacts`, migration `0073_box_facts.sql`, the fleetd collector and `fleet box facts`. The probes are unverified on a real box. Builds on ADR-0090, ADR-0096, ADR-0109 and ADR-0112.
 
 ## Context
 
@@ -9,7 +9,7 @@ Nothing reports what a box is. `kubectl exec` fails on the Kata VM, so the owner
 ## Decision
 
 - **One snapshot per box.** fleetd collects a fixed fact set when it starts and every 10 minutes after, and sends it with `ReportBoxFacts` on the box token, as login reports do. A box restart restarts fleetd, so the snapshot refreshes after a restart. The server keeps the latest snapshot in `box_facts` (owner, box name, `jsonb` facts, server time) and replaces it on every report. A failed report is retried after 30 seconds. There is no history. The taken time is the server clock at the report, not the box clock.
-- **The fact list.** fleetd version and build, the image reference (`FLEET_BOXES_IMAGE`, which the server now sets in the pod env), OS (`PRETTY_NAME`), kernel, CPU count, memory total, free bytes under the jobs directory and the home of the job account, `job_slots` (1 until the concurrency lane lands), the login directory names, and 13 tools: cargo, rustc, rustup, mise, cargo-nextest, node, npm, git, docker, claude, pueue, psql and postgres. A tool reports `present` with its path and the first line of its version output, `missing`, `timed_out` or `failed`.
+- **The fact list.** fleetd version and build, the image reference (`FLEET_BOXES_IMAGE`, which the server now sets in the pod env), OS (`PRETTY_NAME`), kernel, CPU count, memory total, free bytes under the jobs directory and the home of the job account, `job_slots` (`max_jobs`, ADR-0109), the login directory names, and 13 tools: cargo, rustc, rustup, mise, cargo-nextest, node, npm, git, docker, claude, pueue, psql and postgres. A tool reports `present` with its path and the first line of its version output, `missing`, `timed_out` or `failed`.
 - **Probes.** Each tool runs as one `sh -c` script with the tool name and flags as positional arguments (`command -v` then `exec`), so no value is interpolated into a shell string. The environment holds `PATH` and `HOME` only. `PATH` is `<home>/.cargo/bin:<home>/.local/bin:/usr/local/bin:/usr/bin:/bin`. Under the systemd launcher each probe is a transient unit as the job account (`job_user`, else the login user) with `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateNetwork=yes`, `NoNewPrivileges=yes`, no capabilities and `RuntimeMaxSec`. Without systemd the probe is a child of fleetd with the same environment. Each probe unit has a unique name. A probe times out after 5 seconds and fleetd reads at most 4 KiB of its output. Exit code 127 means missing.
 - **Limits.** Every text field is at most 256 bytes with no control character, a snapshot lists at most 32 tools and 64 login names, and its encoded size is at most 16 KiB. The limits are constants in `fleet_core::box_facts`. The server validates the snapshot once in `ReportBoxFacts` and refuses a violation with one fixed message that names no field and echoes no value. fleetd cuts its own text to the same limits, so a conforming box never trips them. Login names pass `LoginName`.
 - **Never reported.** Environment values, secrets, login contents, file lists and any host name. The box name comes from the token, not the report.
@@ -27,7 +27,6 @@ Nothing reports what a box is. `kubectl exec` fails on the Kata VM, so the owner
 
 - A web page for the facts.
 - A trigger to refresh on demand. The period is 10 minutes.
-- `max_jobs` from the concurrency lane. `job_slots` reads 1 until it lands.
 - Facts for a box that is off. The last snapshot stays and its taken time shows the age.
 
 ## Consequences
