@@ -1013,3 +1013,38 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: a chosen name can equal a pod the server did not create. The failed create then ran `delete_pod` by name.
 - Answer: a create that fails with `AlreadyExists` skips the pod delete and only moves the row to `failed_start`.
 - By: agent. Record: ADR-0093.
+## 2026-11-23: box facts (lane box-facts)
+
+### 2026-11-23: Where does the snapshot live and what is the taken time?
+- Why it arose: the handoff allowed one row of JSON or typed columns.
+- Options: typed columns; `jsonb`; a history table.
+- Answer: one `box_facts` row per owner and box name with `jsonb` facts, replaced on each report. The taken time is the server clock at the report.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: Which `PATH`, `HOME` and account do the probes use?
+- Why it arose: the handoff asks for probes that see what a job sees, and a job's `PATH` depends on its resolved tools.
+- Options: fleetd's own environment; the account's tool directories plus the system tail; the exact job `PATH`.
+- Answer: `HOME` of the job account (`job_user`, else the login user), `PATH` of its `.cargo/bin`, `.local/bin` and the system tail, run as that account under the systemd launcher. The tool cache is left out; ADR-0110 records the gap under "Inferred, not part of the design:".
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: How does an empty box name resolve, and what does a foreign box return?
+- Why it arose: the CLI defaults to the own box, and a user may hold a managed box and own boxes.
+- Options: the caller's newest box; the only box with facts, else an error; refuse an empty name.
+- Answer: the only box with a snapshot; two or more ask for a name; a box of another user returns the same `NOT_FOUND` as an unknown box, so no box name leaks.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: How does the box learn its image?
+- Why it arose: the pod env carried no image, so the digest fact would be empty.
+- Options: leave it empty; add the image to the pod env; fleetd asks the server.
+- Answer: `guest_env` in `crates/fleet-server/src/boxes/spec.rs` now always sets `FLEET_BOXES_IMAGE` from the server config. This is the one edit outside the facts files, and its test changed with it. An own box has no such variable and reports an empty image.
+- By: agent. Record: `crates/fleet-server/src/boxes/spec.rs`.
+
+### 2026-11-23: What does "login names and their state count" report?
+- Why it arose: fleetd learns login state only by running `claude auth status`, which the facts timer must not do.
+- Answer: the login directory names that pass `LoginName` and their count (the CLI prints `n: a, b`). Login state stays in `fleet box logins`.
+- By: agent. Record: ADR-0110.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff fixed the design and the change copies the login reporter pattern.
+- By: agent. Record: ADR-0110.

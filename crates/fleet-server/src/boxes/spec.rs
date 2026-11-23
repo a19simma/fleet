@@ -250,13 +250,13 @@ fn storage(size: &str) -> VolumeResourceRequirements {
     }
 }
 
-fn guest_env(config: &BoxesConfig) -> Option<Vec<EnvVar>> {
+fn guest_env(config: &BoxesConfig) -> Vec<EnvVar> {
     let var = |name: &str, value: &str| EnvVar {
         name: name.to_owned(),
         value: Some(value.to_owned()),
         value_from: None,
     };
-    let mut env = Vec::new();
+    let mut env = vec![var("FLEET_BOXES_IMAGE", config.image().as_str())];
     if let Some(url) = config.server_url() {
         env.push(var("FLEET_SERVER_URL", url));
     }
@@ -264,7 +264,7 @@ fn guest_env(config: &BoxesConfig) -> Option<Vec<EnvVar>> {
         env.push(var("FLEETD_MANAGED", "1"));
         env.push(var("FLEETD_ENROL_URL", url));
     }
-    (!env.is_empty()).then_some(env)
+    env
 }
 
 fn memory_dir(name: &str) -> Volume {
@@ -357,7 +357,7 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
         name: CONTAINER_NAME.to_owned(),
         image: Some(config.image().as_str().to_owned()),
         command: Some(vec![BOX_COMMAND.to_owned()]),
-        env: guest_env(config),
+        env: Some(guest_env(config)),
         security_context: Some(SecurityContext {
             privileged: Some(true),
             ..SecurityContext::default()

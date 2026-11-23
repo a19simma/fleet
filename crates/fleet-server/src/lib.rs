@@ -3,6 +3,7 @@
 pub mod ask;
 pub mod auth;
 pub mod batches;
+pub mod box_facts;
 pub mod boxes;
 pub mod catalog_convert;
 pub mod checkpoint;

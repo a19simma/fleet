@@ -117,6 +117,16 @@ pub enum BoxAction {
         #[command(subcommand)]
         action: Option<LoginsAction>,
     },
+    /// Show the latest facts of a box: image, resources and installed tools. Needs a per-user API
+    /// token. Without a name, your only box. An admin may name any box.
+    Facts {
+        /// Box name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Print one JSON object instead of the table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a box for a user. Needs an admin token.
     Create {
         /// The user's numeric id.
