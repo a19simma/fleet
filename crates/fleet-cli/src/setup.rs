@@ -9,7 +9,8 @@
 //! group `fleet-login`, runs `claude auth login` with a `CLAUDE_CONFIG_DIR`, and opens the written
 //! files to the group (ADR-0095). Then it hands the terminal to the User, who signs in with their own
 //! browser and pastes the code themselves. It never types a code or a token and never reads a
-//! credential file. The step ends when fleetd reports the login `ready`, seen through
+//! credential file. With a [`SetupToken`] the step sends the token through the shell relay to a
+//! fixed prompt on the box instead (ADR-0115). The step ends when fleetd reports the login `ready`, seen through
 //! `ListLogins`. Every server field prints through [`Scrub`]. A refusal is fixed text and holds
 //! no value the User typed.
 
@@ -27,6 +28,7 @@ use tonic::Code;
 
 use super::box_cmd::{LoginsClient, MyBoxClient, refuse_logins, refuse_own};
 use super::exec::bounded;
+use super::setup_token::{self, SetupToken};
 use super::{CliError, Client, Scrub, Session, batch, exec, repo, state_name};
 
 const DEFAULT_LOGIN: &str = "personal";
@@ -49,6 +51,8 @@ const NO_LOGIN_NAME: &str = "name a Claude login with --login <name>";
 const ANSWER_TOO_LONG: &str = "the answer is too long";
 const LOGIN_EXPIRED: &str =
     "the Claude login token expired, re-run: fleet box setup --login <name>";
+const TOKEN_EXPIRED: &str =
+    "the Claude setup token was rejected as expired, make a new one with: claude setup-token";
 const RESIGN_PROMPT: &str = "sign in to this login again? [y/N]: ";
 const EXPIRED_TOKEN: &str = "OAuth access token has expired";
 const SMOKE_LATE: &str = "smoke job is still running, follow it with: fleet watch <id>";
@@ -158,6 +162,13 @@ pub(crate) trait ShellApi {
     /// Types the sign-in command into the box shell, hands the terminal to the User and returns
     /// when the shell ends.
     fn sign_in(&mut self, name: &LoginName) -> impl Future<Output = Result<(), CliError>> + Send;
+    /// Stores the setup token in the login directory `name` on the box through the shell relay
+    /// and returns when the box's prompt has exited.
+    fn store_token(
+        &mut self,
+        name: &LoginName,
+        token: &SetupToken,
+    ) -> impl Future<Output = Result<(), CliError>> + Send;
 }
 
 /// Submits and reads the smoke Job.
@@ -203,6 +214,7 @@ pub(crate) struct Options {
     pub(crate) repo: Option<String>,
     pub(crate) base: String,
     pub(crate) interactive: bool,
+    pub(crate) token: Option<SetupToken>,
 }
 
 /// Every wait of the wizard. Each is a deadline with a fixed message when it runs out.
@@ -415,6 +427,28 @@ async fn resign_in<S: ShellApi>(shell: &mut S, name: &LoginName) -> Result<(), C
     }
 }
 
+async fn token_login<L: LoginApi, S: ShellApi>(
+    (api, shell): (&mut L, &mut S),
+    (name, token): (&LoginName, &SetupToken),
+    exists: bool,
+    limits: Limits,
+    out: &mut impl Write,
+) -> Result<LoginName, CliError> {
+    if exists {
+        writeln!(
+            out,
+            "login {name} already exists: its setup token wins over its Claude sign-in"
+        )?;
+    }
+    writeln!(out, "storing the setup token in your box")?;
+    shell.store_token(name, token).await?;
+    let count = timeout(limits.login_wait, wait_for_login(api, name, limits.poll))
+        .await
+        .map_err(|_| CliError::Refused(LOGIN_NOT_READY))??;
+    writeln!(out, "login {name} ready ({count} of {MAX_LOGINS_PER_USER})")?;
+    Ok(name.clone())
+}
+
 async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     parts: (&mut L, &mut S, &mut P),
     options: &Options,
@@ -436,6 +470,12 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     }
     match decision {
         Decision::SignIn(name) => {
+            if let Some(token) = options.token.as_ref() {
+                let exists = listed.iter().any(|login| login.name == name.as_str());
+                return token_login((api, shell), (&name, token), exists, limits, out)
+                    .await
+                    .map(Some);
+            }
             if !options.interactive {
                 return Err(CliError::Refused(NEEDS_TERMINAL));
             }
@@ -451,6 +491,13 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
             Ok(Some(name))
         }
         Decision::Done | Decision::AskFirst | Decision::AskAnother => {
+            if decision == Decision::Done
+                && let (Some(token), Some(name)) = (options.token.as_ref(), options.login.as_ref())
+            {
+                return token_login((api, shell), (name, token), true, limits, out)
+                    .await
+                    .map(Some);
+            }
             let ready = listed.iter().find(|login| login.phase == LoginPhase::Ready);
             let chosen = options
                 .login
@@ -592,6 +639,9 @@ where
             out,
             "the smoke job failed: the OAuth token of login {name} has expired"
         )?;
+        if options.token.is_some() {
+            return Err(CliError::Refused(TOKEN_EXPIRED));
+        }
         if !options.interactive || !is_yes(prompt.ask(RESIGN_PROMPT)?.as_deref()) {
             return Err(CliError::Refused(LOGIN_EXPIRED));
         }
@@ -706,6 +756,10 @@ impl ShellApi for RealShell {
             command.into_bytes(),
         )
         .await
+    }
+
+    async fn store_token(&mut self, name: &LoginName, token: &SetupToken) -> Result<(), CliError> {
+        setup_token::store(&mut self.client, self.deadline, name, token).await
     }
 }
 
@@ -960,9 +1014,22 @@ mod tests {
     struct FakeShell {
         log: Log,
         ends: bool,
+        stored: Arc<Mutex<Vec<String>>>,
     }
 
     impl ShellApi for FakeShell {
+        fn store_token(
+            &mut self,
+            _: &LoginName,
+            token: &SetupToken,
+        ) -> impl Future<Output = Result<(), CliError>> + Send {
+            note(&self.log, "store token");
+            if let Ok(mut stored) = self.stored.lock() {
+                stored.push(format!("{token:?}"));
+            }
+            std::future::ready(Ok(()))
+        }
+
         fn sign_in(&mut self, _: &LoginName) -> impl Future<Output = Result<(), CliError>> + Send {
             note(&self.log, "shell");
             let guard = DropNote(self.log.clone());
@@ -1059,6 +1126,7 @@ mod tests {
             repo: None,
             base: "main".to_owned(),
             interactive: true,
+            token: None,
         })
     }
 
@@ -1081,6 +1149,7 @@ mod tests {
             shell: FakeShell {
                 log: log.clone(),
                 ends: false,
+                stored: Arc::default(),
             },
             jobs: FakeJobs {
                 log: log.clone(),
@@ -1510,6 +1579,73 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(seen(&log), ["submit"]);
+        Ok(())
+    }
+
+    fn token_options(login: &str) -> Result<Options, CliError> {
+        let mut options = options(true, Some(login))?;
+        options.token = Some(SetupToken::new("canary_token-0123")?);
+        Ok(options)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_stores_in_the_box_instead_of_signing_in_and_never_prints() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![], vec![login("work", LoginPhase::Ready)]],
+            vec![],
+        );
+        let (result, text) = run_wizard(&mut deps, &token_options("work")?).await;
+        result?;
+        assert_eq!(seen(&log), ["store token", "submit"]);
+        assert!(text.contains("storing the setup token"), "{text}");
+        assert!(!text.contains("canary_token"), "{text}");
+        let stored = deps
+            .shell
+            .stored
+            .lock()
+            .map_err(|err| err.to_string())?
+            .clone();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored.join("").contains("canary_token"), "{stored:?}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_replaces_the_stored_one_when_the_login_is_already_ready() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("work", LoginPhase::Ready)]],
+            vec![],
+        );
+        let (result, text) = run_wizard(&mut deps, &token_options("work")?).await;
+        result?;
+        assert_eq!(seen(&log), ["store token", "submit"]);
+        assert!(text.contains("storing the setup token"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_smoke_with_a_token_refuses_with_fixed_text() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("work", LoginPhase::Ready)]],
+            vec![],
+        );
+        deps.jobs.script = VecDeque::from([JobPhase::Ended("failed")]);
+        deps.jobs.error = "API Error: 401 OAuth access token has expired".to_owned();
+        let (result, _) = run_wizard(&mut deps, &token_options("work")?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(TOKEN_EXPIRED))),
+            "{result:?}"
+        );
+        assert_eq!(seen(&log), ["store token", "submit"]);
         Ok(())
     }
 

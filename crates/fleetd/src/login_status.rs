@@ -138,10 +138,15 @@ impl SystemdStatus {
             format!("--property=RuntimeMaxSec={}", STATUS_UNIT_MAX.as_secs()),
             format!("--setenv=CLAUDE_CONFIG_DIR={}", config_dir.display()),
             "--".to_owned(),
+        ]
+        .into_iter()
+        .chain(crate::login::PICKUP.map(str::to_owned))
+        .chain([
             self.claude_bin.display().to_string(),
             "auth".to_owned(),
             "status".to_owned(),
-        ]
+        ])
+        .collect()
     }
 
     async fn run(
@@ -230,6 +235,10 @@ mod tests {
                 "--property=RuntimeMaxSec=60",
                 "--setenv=CLAUDE_CONFIG_DIR=/home/user/.claude-logins/personal",
                 "--",
+                "/bin/sh",
+                "-c",
+                crate::login::PICKUP[2],
+                "sh",
                 "/usr/local/bin/claude-real",
                 "auth",
                 "status",

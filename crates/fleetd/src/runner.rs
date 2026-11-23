@@ -2588,6 +2588,9 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(session) = session {
             argv.extend(["--resume", session].map(OsString::from));
         }
+        if matches!(self.login_dir(job), Ok(Some(_))) {
+            argv = with_pickup(argv);
+        }
         if asking {
             argv.extend(
                 [
@@ -3520,6 +3523,13 @@ fn cut(text: &mut String, max: usize) -> bool {
     true
 }
 
+/// `argv` run through [`crate::login::PICKUP`], so the shell exports the login's setup token.
+fn with_pickup(mut argv: Vec<OsString>) -> Vec<OsString> {
+    let mut wrapped: Vec<OsString> = crate::login::PICKUP.map(OsString::from).into();
+    wrapped.append(&mut argv);
+    wrapped
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3768,6 +3778,42 @@ mod tests {
         assert_eq!(flag("--max-budget-usd"), Some(OsString::from("1.5")));
         assert_eq!(flag("-p"), Some(OsString::from("do it")));
         assert_eq!(flag("--permission-mode"), Some(OsString::from("dontAsk")));
+    }
+
+    #[test]
+    fn a_login_job_wraps_claude_in_the_pickup_and_holds_no_token_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CANARY: &str = "sk-ant-oat01-canary_runner_0123456789";
+        let logins = tempfile::tempdir()?;
+        std::fs::create_dir(logins.path().join("work"))?;
+        std::fs::write(logins.path().join("work/oauth-token"), CANARY)?;
+        let mut config = test_config(Path::new("/jobs"));
+        config.logins_dir = Some(logins.path().to_path_buf());
+        let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default());
+        let mut job = test_job();
+        job.claude_login = "work".into();
+        let spec = runner.agent_spec(&job, Path::new("/work"), Path::new("/jobs/home"));
+        let wrapper: Vec<OsString> = crate::login::PICKUP.map(OsString::from).into();
+        assert_eq!(spec.argv[..4], wrapper[..]);
+        assert_eq!(spec.argv.get(4), Some(&OsString::from("claude-fake")));
+        assert_eq!(
+            spec.env.get(&OsString::from("CLAUDE_CONFIG_DIR")),
+            Some(&logins.path().join("work").into_os_string())
+        );
+        let leaked = spec
+            .argv
+            .iter()
+            .chain(spec.env.values())
+            .any(|value| value.to_string_lossy().contains(CANARY));
+        assert!(!leaked);
+        assert!(
+            !spec
+                .env
+                .contains_key(&OsString::from("CLAUDE_CODE_OAUTH_TOKEN"))
+        );
+        let plain = runner.agent_spec(&test_job(), Path::new("/work"), Path::new("/jobs/home"));
+        assert_eq!(plain.argv.first(), Some(&OsString::from("claude-fake")));
+        Ok(())
     }
 
     #[test]

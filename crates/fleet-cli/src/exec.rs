@@ -48,7 +48,7 @@ use super::{Bearer, CliError, Scrub};
 /// A `FleetBoxShell` client carrying the bearer token.
 pub(crate) type ShellClient = FleetBoxShellClient<InterceptedService<Channel, Bearer>>;
 
-const CLIENT_KIND: &str = "cli";
+pub(crate) const CLIENT_KIND: &str = "cli";
 const CHANNEL_DEPTH: usize = 8;
 const MAX_DIMENSION: u32 = 1000;
 const DEFAULT_COLS: u32 = 80;
@@ -122,6 +122,7 @@ impl Entry {
         let job_id = match info.target?.target? {
             Target::BoxHome(_) => None,
             Target::Job(job) => Some(job.job_id),
+            Target::LoginToken(_) => return None,
         };
         Some(Self {
             box_name: info.box_name,
@@ -607,7 +608,7 @@ fn refuse_list(status: &Status) -> CliError {
     })
 }
 
-fn refuse_open(status: &Status, job: bool) -> CliError {
+pub(crate) fn refuse_open(status: &Status, job: bool) -> CliError {
     CliError::Refused(match status.code() {
         Code::NotFound if job => NO_JOB,
         Code::NotFound => NO_BOX,
@@ -620,7 +621,7 @@ fn refuse_open(status: &Status, job: bool) -> CliError {
     })
 }
 
-fn refuse_stream(status: &Status) -> CliError {
+pub(crate) fn refuse_stream(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
         Code::Unavailable => UNAVAILABLE,
         _ => STREAM_FAILED,
@@ -636,7 +637,7 @@ fn exit_status(code: i32) -> u8 {
     u8::try_from(status.min(255)).unwrap_or(255)
 }
 
-fn ended(frame: &ShellEnded) -> Result<(), CliError> {
+pub(crate) fn ended(frame: &ShellEnded) -> Result<(), CliError> {
     match ShellEndReason::try_from(frame.reason) {
         Ok(ShellEndReason::Exited) => match frame.exit_code {
             Some(0) => Ok(()),

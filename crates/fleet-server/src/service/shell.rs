@@ -26,13 +26,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use fleet_core::{BoxName, SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
+use fleet_core::{BoxName, LoginName, SHELL_FRAME_MAX, SHELL_HARD_LIMIT, SHELL_IDLE_LIMIT};
 use fleet_proto::v1::fleet_box_shell_server::FleetBoxShell;
 use fleet_proto::v1::{
     ListShellTargetsReply, ListShellTargetsRequest, ShellBoxFrame, ShellBoxHome, ShellClientFrame,
-    ShellEndReason, ShellEnded, ShellJobTarget, ShellOpen, ShellOpened, ShellRelayFrame,
-    ShellResize, ShellServerFrame, ShellStart, ShellTarget, ShellTargetInfo, shell_box_frame,
-    shell_client_frame, shell_relay_frame, shell_server_frame, shell_target,
+    ShellEndReason, ShellEnded, ShellJobTarget, ShellLoginToken, ShellOpen, ShellOpened,
+    ShellRelayFrame, ShellResize, ShellServerFrame, ShellStart, ShellTarget, ShellTargetInfo,
+    shell_box_frame, shell_client_frame, shell_relay_frame, shell_server_frame, shell_target,
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
@@ -242,6 +242,7 @@ impl EndReason {
 enum TargetKind {
     BoxHome,
     Job(String),
+    LoginToken(LoginName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +298,12 @@ impl Open {
                 }
                 TargetKind::Job(job.job_id)
             }
+            Some(shell_target::Target::LoginToken(token)) => {
+                if open.as_admin {
+                    return Err(invalid());
+                }
+                TargetKind::LoginToken(LoginName::new(&token.login).map_err(|_| invalid())?)
+            }
         };
         if !dimension(open.cols) || !dimension(open.rows) || !client_kind_ok(&open.client_kind) {
             return Err(invalid());
@@ -350,6 +357,11 @@ impl Plan {
                 TargetKind::BoxHome => shell_target::Target::BoxHome(ShellBoxHome {}),
                 TargetKind::Job(id) => {
                     shell_target::Target::Job(ShellJobTarget { job_id: id.clone() })
+                }
+                TargetKind::LoginToken(login) => {
+                    shell_target::Target::LoginToken(ShellLoginToken {
+                        login: login.as_str().to_owned(),
+                    })
                 }
             }),
         }
@@ -799,7 +811,7 @@ impl ShellRelay {
 
     async fn record_start(tx: &mut Transaction<'_, Postgres>, plan: &Plan) -> Result<i64, Status> {
         let (kind, job) = match &plan.open.target {
-            TargetKind::BoxHome => ("box", None),
+            TargetKind::BoxHome | TargetKind::LoginToken(_) => ("box", None),
             TargetKind::Job(id) => ("job", Some(id.as_str())),
         };
         sqlx::query_scalar(START)

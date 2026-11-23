@@ -2465,10 +2465,18 @@ message ShellJobTarget {
   string job_id = 1;
 }
 
+// A prompt that stores one Claude setup token in the login directory `login` (ADR-0115). The
+// client sends the token as one data frame after the box's ready marker. The relay carries the
+// bytes and keeps none.
+message ShellLoginToken {
+  string login = 1;
+}
+
 message ShellTarget {
   oneof target {
     ShellBoxHome box_home = 1;
     ShellJobTarget job = 2;
+    ShellLoginToken login_token = 3;
   }
 }
 

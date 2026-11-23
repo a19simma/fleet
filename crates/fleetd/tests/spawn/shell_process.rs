@@ -21,12 +21,13 @@ use fleet_proto::v1::shell_relay_frame::Frame as RelayFrame;
 use fleet_proto::v1::shell_target::Target;
 use fleet_proto::v1::{
     ListShellTargetsReply, ListShellTargetsRequest, ShellBoxFrame, ShellBoxHome, ShellClientFrame,
-    ShellEndReason, ShellEnded, ShellJobTarget, ShellRelayFrame, ShellResize, ShellServerFrame,
-    ShellStart, ShellTarget,
+    ShellEndReason, ShellEnded, ShellJobTarget, ShellLoginToken, ShellRelayFrame, ShellResize,
+    ShellServerFrame, ShellStart, ShellTarget,
 };
 use fleetd::shell::{
-    BoxSites, JobLiveness, LocalLauncher, ShellLauncher, ShellLimits, ShellProcess, ShellService,
-    ShellSite, ShellSites, ShellSpec, SystemdJobLiveness, SystemdShellLauncher,
+    BoxSites, JobLiveness, LocalLauncher, ShellEntry, ShellLauncher, ShellLimits, ShellProcess,
+    ShellService, ShellSite, ShellSites, ShellSpec, SystemdJobLiveness, SystemdShellLauncher,
+    TOKEN_SCRIPT,
 };
 use fleetd::token::Token;
 use rustix::io::Errno;
@@ -75,6 +76,7 @@ struct Harness {
 
 fn site() -> ShellSite {
     ShellSite {
+        entry: ShellEntry::Login,
         uid: 4242,
         gid: 4343,
         workdir: PathBuf::from("/home/user"),
@@ -1086,5 +1088,151 @@ async fn real_unit_runs_as_user() -> TestResult {
     read_until(&mut out, &format!("uid={expected}=end")).await?;
     relay.send(Ok(data(b"exit\n"))).await?;
     assert!(tokio::time::timeout(WIDE, session).await??);
+    Ok(())
+}
+
+const TOKEN_CANARY: &str = "sk-ant-oat01-canary_pty_0123456789";
+
+struct TokenRun {
+    after_marker: String,
+    ended: ShellEnded,
+}
+
+async fn run_token_script(home: &Path, line: &[u8]) -> Result<TokenRun, Box<dyn Error>> {
+    let launcher = LocalLauncher::new(
+        "/bin/sh",
+        vec![
+            "-c".to_owned(),
+            TOKEN_SCRIPT.to_owned(),
+            "sh".to_owned(),
+            "work".to_owned(),
+        ],
+    )
+    .with_env("HOME", home.display().to_string())
+    .with_env("PATH", "/usr/bin:/bin");
+    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())));
+    let (relay, relay_rx) = mpsc::channel(8);
+    let (out_tx, mut out) = mpsc::channel(64);
+    let (_stop, stop_rx) = watch::channel(false);
+    let session =
+        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
+    assert!(matches!(next_frame(&mut out).await?, BoxFrame::Ready(_)));
+    relay.send(Ok(start_frame())).await?;
+    let mut seen = Vec::new();
+    let marker = fleet_core::login::LOGIN_TOKEN_READY;
+    let at = loop {
+        match next_frame(&mut out).await? {
+            BoxFrame::Data(bytes) => {
+                seen.extend_from_slice(&bytes);
+                if let Some(at) = String::from_utf8_lossy(&seen).find(marker) {
+                    break at + marker.len();
+                }
+            }
+            BoxFrame::Ready(_) => {}
+            BoxFrame::Ended(_) => return Err("ended before the marker".into()),
+        }
+    };
+    let mut after = seen.split_off(at.min(seen.len()));
+    relay.send(Ok(data(line))).await?;
+    let ended = loop {
+        match next_frame(&mut out).await? {
+            BoxFrame::Data(bytes) => after.extend_from_slice(&bytes),
+            BoxFrame::Ended(end) => break end,
+            BoxFrame::Ready(_) => {}
+        }
+    };
+    tokio::time::timeout(WIDE, session).await??;
+    Ok(TokenRun {
+        after_marker: String::from_utf8_lossy(&after).into_owned(),
+        ended,
+    })
+}
+
+#[tokio::test]
+async fn the_token_script_stores_the_line_unechoed_with_group_modes() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let line = format!("{TOKEN_CANARY}\n");
+    let run = run_token_script(home.path(), line.as_bytes()).await?;
+    assert!(
+        !run.after_marker.contains(TOKEN_CANARY),
+        "{:?}",
+        run.after_marker
+    );
+    assert_eq!(run.ended.reason, i32::from(ShellEndReason::Exited));
+    let dir = home.path().join(".claude-logins/work");
+    let file = dir.join("oauth-token");
+    assert_eq!(fs::read_to_string(&file)?.trim_end(), TOKEN_CANARY);
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o7777, 0o660);
+    assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o7777, 0o2770);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_line_stores_nothing() -> TestResult {
+    let home = tempfile::tempdir()?;
+    run_token_script(home.path(), b"\n").await?;
+    assert!(!home.path().join(".claude-logins/work/oauth-token").exists());
+    Ok(())
+}
+
+fn token_target(login: &str) -> Target {
+    Target::LoginToken(ShellLoginToken {
+        login: login.to_owned(),
+    })
+}
+
+#[test]
+fn a_login_token_target_resolves_for_a_valid_name_and_is_refused_for_any_other() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let passwd = dir.path().join("passwd");
+    fs::write(&passwd, "user:x:1001:1001:g:/home/user:/bin/bash\n")?;
+    let sites = BoxSites::new(dir.path().join("jobs")).with_passwd(&passwd);
+    let site = sites
+        .resolve(&token_target("work"))
+        .ok_or("valid name refused")?;
+    assert_eq!(
+        site.entry,
+        ShellEntry::StoreToken(fleet_core::login::LoginName::new("work")?)
+    );
+    assert_eq!(
+        (site.uid, site.workdir),
+        (1001, PathBuf::from("/home/user"))
+    );
+    let long = "a".repeat(33);
+    for bad in [
+        "",
+        "-x",
+        "A",
+        "a b",
+        "a/b",
+        "../x",
+        "a\nb",
+        "x;id",
+        long.as_str(),
+    ] {
+        assert_eq!(sites.resolve(&token_target(bad)), None, "{bad:?}");
+    }
+    fs::write(&passwd, "user:x:0:0::/root:/bin/sh\n")?;
+    assert_eq!(sites.resolve(&token_target("work")), None);
+    Ok(())
+}
+
+#[test]
+fn the_token_unit_runs_the_fixed_script_with_the_name_as_a_separate_argument() -> TestResult {
+    let launcher = SystemdShellLauncher::new("/usr/bin/systemd-run", "/usr/bin/systemctl");
+    let spec = ShellSpec {
+        session: "abc123".to_owned(),
+        site: ShellSite {
+            entry: ShellEntry::StoreToken(fleet_core::login::LoginName::new("work")?),
+            ..site()
+        },
+        cols: 80,
+        rows: 24,
+    };
+    let argv = launcher.argv(&spec);
+    let tail = &argv[argv.len() - 5..];
+    assert_eq!(tail, ["/bin/sh", "-c", TOKEN_SCRIPT, "sh", "work"]);
+    assert!(TOKEN_SCRIPT.contains(fleet_core::login::LOGIN_TOKEN_READY));
+    assert!(!argv.iter().any(|arg| arg.contains(TOKEN_CANARY)));
     Ok(())
 }
