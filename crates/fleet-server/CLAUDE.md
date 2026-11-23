@@ -18,6 +18,7 @@
 - **Recovery and reset tasks.** Enumerate every credential class of the user (passkeys, sessions, api tokens, setup codes) and test that each is revoked.
 - **A new RPC or service in `fleet.proto` needs a classification.** Add the RPC to `CLASSIFIED` in `tests/it/owner_reads.rs` and to the ADR-0042 table, then run `cargo nextest run -p fleet-server --test owner_reads`. `every_rpc_in_the_proto_is_classified` enumerates the proto, and FGJ-3 went red on it after a service add. The same RPCs also go in `READ_RPCS` or `WRITE_RPCS` in `auth/session.rs`, which require every non-box RPC in exactly one list; the box setup RPCs (`GetMyBox`, `AddMyBox`, the logins and shell RPCs) failed a session test until they were added.
 - **A jobs column migration breaks the old-schema pin.** `tests/it/job_profile_snapshot_schema.rs` creates `jobs` as the previous release had it. When a migration adds a `jobs` column (`claude_login` did), extend that test's old-schema definition and expected column list in the same commit, or it fails on the new column.
+- **Login cap defaults live in two places.** `login_cap(auth, max_jobs)` in migration `0071` holds the defaults 3 (token) and 1 (oauth); `fleet_core::DEFAULT_TOKEN_LOGIN_JOBS` and `DEFAULT_OAUTH_LOGIN_JOBS` hold the same numbers, and `login_cap.rs` fails when they differ. The claim locks the owner's login rows before the claim statement (ADR-0116), so a new statement that locks login rows and job rows together takes the login rows first.
 
 ## Capabilities and admin
 

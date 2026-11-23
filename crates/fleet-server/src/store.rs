@@ -315,11 +315,20 @@ SELECT 1 FROM own_box ob JOIN credentials c ON c.login_box = ob.name \
 WHERE ob.name = $1 AND ob.owner_user_id = $3 AND ob.state = 'enrolled' \
 AND c.user_id = $3 AND c.kind = 'claude_login' AND c.host = 'claude' \
 AND c.label = jobs.claude_login AND c.tombstoned_at IS NULL)))) \
+AND NOT EXISTS ( \
+SELECT 1 FROM credentials l WHERE l.user_id = jobs.user_id AND l.kind = 'claude_login' \
+AND l.host = 'claude' AND l.label = jobs.claude_login AND l.tombstoned_at IS NULL \
+AND (l.limited_until > to_timestamp($4::bigint / 1000.0) OR ( \
+SELECT count(*) FROM jobs r WHERE r.user_id = l.user_id AND r.claude_login = l.label \
+AND r.state = 'RUNNING') >= login_cap(l.login_auth, l.max_jobs))) \
 AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \
 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
     job_columns!()
 );
+
+const LOCK_OWNER_LOGINS: &str = "SELECT id FROM credentials WHERE user_id = $1 \
+AND kind = 'claude_login' AND tombstoned_at IS NULL ORDER BY id FOR NO KEY UPDATE";
 
 const SELECT_PROFILE_BLOB: &str = "SELECT content FROM profile_blob WHERE hash = $1";
 
@@ -1678,7 +1687,9 @@ impl Store {
     /// becomes `RUNNING` with the box, the attempt incremented, `claimed_at` set and the
     /// lease expiry one store lease after the claim. Cancelled and other non-queued jobs
     /// are skipped, and so is a queued job whose `not_before` is after the store clock's now
-    /// (ADR-0086 requeue). An empty queue returns `None`. The claim clears any Box layer pin of
+    /// (ADR-0086 requeue). A Login Job whose login runs its cap of `RUNNING` Jobs, or is in
+    /// backoff after a limit hit, is skipped and the next eligible job is taken (ADR-0116). An
+    /// empty queue returns `None`. The claim clears any Box layer pin of
     /// an earlier attempt, and a static claim pins no Box layer.
     ///
     /// # Errors
@@ -1691,7 +1702,10 @@ impl Store {
     /// Claims the oldest queued job like [`Store::claim_job`], only among jobs `owner` owns.
     ///
     /// `Some(user)` is a per-Box token (ADR-0069). `None` is a static box token, the shared
-    /// pool, and claims any job.
+    /// pool, and claims any job without a login.
+    ///
+    /// With `Some(user)` the transaction first locks the user's live login rows `FOR UPDATE` in
+    /// id order, so two claimers cannot both pass the cap count of one login (ADR-0116).
     ///
     /// With `Some(user)` the claim transaction also pins the newest Box layer of `user` for
     /// `box_name` on a Job outside a Batch or in a Batch submitted with `with_box_layer`
@@ -1714,6 +1728,12 @@ impl Store {
         owner: Option<i64>,
     ) -> Result<Option<Job>, StoreError> {
         let mut tx = self.pool.begin().await?;
+        if let Some(owner) = owner {
+            sqlx::query(LOCK_OWNER_LOGINS)
+                .bind(owner)
+                .fetch_all(&mut *tx)
+                .await?;
+        }
         let row = sqlx::query(CLAIM_JOB)
             .bind(box_name.as_str())
             .bind(self.lease.as_secs_f64())

@@ -1,6 +1,6 @@
 # Box-local Claude setup token
 
-Status: Proposed 2026-11-23. Built and wired in the CLI, the server relay and fleetd, where the box shell is enabled. Not run on a live box: the PTY echo behaviour of the real `systemd-run --pty` unit, `claude auth status` with `CLAUDE_CODE_OAUTH_TOKEN` set, and the read of `oauth-token` through the `fleet-agent@` unit are built to the plan and unverified. Amends 0087 (setup tokens are no longer out of scope when they stay on the box) and 0095 (a box-local setup token is now an option next to the shared login directory). Builds on 0090, 0094, 0096 and 0112.
+Status: Proposed 2026-11-23. Built and wired in the CLI, the server relay and fleetd, where the box shell is enabled. Not run on a live box: the PTY echo behaviour of the real `systemd-run --pty` unit, `claude auth status` with `CLAUDE_CODE_OAUTH_TOKEN` set, and the read of `oauth-token` through the `fleet-agent@` unit are built to the plan and unverified. Amends 0087 (setup tokens are no longer out of scope when they stay on the box) and 0095 (a box-local setup token is now an option next to the shared login directory). Builds on 0090, 0094, 0096 and 0112. Amended by 0116: a token login runs three Jobs at once by default.
 
 ## Context
 
@@ -26,7 +26,7 @@ ADR-0087 bars the server from collecting `claude setup-token` tokens, and ADR-00
 
 - The relay carries the token in server memory in transit, in one data frame. The server stores and logs nothing of it, and a hub test with a canary checks the session tables and the log output.
 - An agent process in a Login Job shares the box user's uid and reads `oauth-token` and the exported variable, as it reads `.credentials.json` today (ADR-0024 Known limit). The token is hidden from other uids only.
-- A box that holds the token file runs every Login Job under the token, until the user deletes the file.
+- A box that holds the token file runs every Login Job under the token, until the user deletes the file. Opening the `LoginToken` shell marks the login a `token` login in the server, which sets its default cap of parallel Jobs to 3 (ADR-0116).
 - Claude does not refresh a setup token. Expiry ends in a failed smoke Job and a fixed refusal.
 
 ## Inferred, not part of the design:

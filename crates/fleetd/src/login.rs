@@ -648,6 +648,7 @@ impl LoginReporter {
             name: name.as_str().to_owned(),
             state: state.into(),
             expires_at_ms,
+            login_auth: fleet_proto::v1::LoginAuth::Unspecified.into(),
         });
         request
             .metadata_mut()
@@ -1022,6 +1023,12 @@ mod tests {
             &self,
             _: Request<fleet_proto::v1::RemoveLoginRequest>,
         ) -> Result<tonic::Response<fleet_proto::v1::RemoveLoginReply>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn set_login_cap(
+            &self,
+            _: Request<fleet_proto::v1::SetLoginCapRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::ClaudeLoginInfo>, tonic::Status> {
             Err(tonic::Status::unimplemented("test"))
         }
     }

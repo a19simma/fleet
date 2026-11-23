@@ -38,7 +38,10 @@ mod select;
 
 pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
 pub use pools::{DEFAULT_ROW_PRIORITY, PoolMember, WindowState};
-pub use requeue::{ERR_LIMITS_EXHAUSTED, LimitReport, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT};
+pub use requeue::{
+    ERR_LIMITS_EXHAUSTED, LOGIN_BACKOFF_BASE, LimitReport, MAX_CREDENTIAL_REQUEUES,
+    MAX_EXHAUSTED_WAIT,
+};
 
 pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};

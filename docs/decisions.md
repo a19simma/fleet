@@ -939,3 +939,31 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: leave the WARN; downgrade the known probe case; add the probe path to the anonymous list.
 - Answer: log an `Unauthenticated` `GetSession` that carries no credential at debug and keep the WARN for every other rejection. The anonymous list stays as it is, so the auth boundary does not change.
 - By: agent. Source of the second pod IP: unverified, no cluster access in this lane.
+
+### 2026-11-23: What does the per-login cap count, and where does the default come from?
+- Why it arose: the handoff names a cap and an "active count" without saying which Job states count or how a login learns it is a token login.
+- Options: count `QUEUED` and `RUNNING`; count `RUNNING` only. Store the cap as a not-null column; store null for the default.
+- Answer: the cap compares `RUNNING` Jobs, and `ListLogins` returns both `running_jobs` (the cap's count) and the existing `active_jobs`. `max_jobs` is nullable and a SQL function `login_cap` turns null into 3 for `token` and 1 for `oauth`, so a login that flips to `token` follows the new default and a chosen 1 stays a chosen 1.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: How does a login become a token login?
+- Why it arose: ADR-0115 stores the token in the box and the server holds no record of it.
+- Options: a `login_auth` field on `ReportLogin` only; mark on opening the `LoginToken` shell only; both.
+- Answer: both. fleetd sends `UNSPECIFIED` until the fleetd lane fills the field, so the shell open marks the login now. A login stored before this change is `oauth` until the owner stores a token again.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: How is the claim serialised, and how does the backoff grow?
+- Why it arose: a count check with no lock lets two claimers both pass; the handoff asks for no new column for the doubling.
+- Options: lock the candidate login row after the pick; lock the owner's login rows before the claim statement. Doubling stored per login; doubling per Job requeue.
+- Answer: lock all of the owner's live login rows `FOR UPDATE` in id order before the claim statement, which costs one User's claims running one at a time. The backoff doubles per requeue of the Job (`5 min` times `2^requeues`), takes a future reset time first, never shortens a stored `limited_until`, and any exhausted observation of any kind counts for a Login Job.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: Does the credential proxy principle change this lane?
+- Why it arose: the standing principle of 2026-11-23 bars new places where the job can read a credential.
+- Answer: no credential value is read, stored or emitted here. The ADR-0115 env variable stays as the known exception, stated in ADR-0116.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted architect plan.
+- By: agent. Record: ADR-0116.
