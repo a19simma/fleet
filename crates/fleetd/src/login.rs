@@ -131,6 +131,43 @@ pub enum Check {
     Unknown,
 }
 
+/// Most bytes of the fan-out sidecar that are read.
+const FANOUT_EXPIRES_CAP: u64 = 32;
+
+/// Reads the fan-out expiry sidecar of the login directory `dir`, in epoch milliseconds.
+///
+/// fleetd opens no credential file, only this non-secret sidecar, and never through a symlink.
+pub fn fanout_expiry(dir: &Path) -> Option<u64> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(dir.join(crate::shell::FANOUT_EXPIRES_FILE))
+        .ok()?;
+    let mut raw = Vec::new();
+    file.take(FANOUT_EXPIRES_CAP + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > FANOUT_EXPIRES_CAP {
+        return None;
+    }
+    std::str::from_utf8(&raw).ok()?.trim().parse().ok()
+}
+
+/// Lets an installed fan-out expiry replace the status expiry of a ready login. An expiry at or
+/// before `now_ms` is `AuthFailed`, as in [`classify`].
+pub(crate) fn with_fanout_expiry(checked: Check, sidecar: Option<u64>, now_ms: u64) -> Check {
+    match (checked, sidecar) {
+        (Check::Ready { .. }, Some(ms)) if ms <= now_ms => Check::AuthFailed,
+        (Check::Ready { .. }, Some(ms)) => Check::Ready {
+            expires_at_ms: Some(ms),
+        },
+        (other, _) => other,
+    }
+}
+
 /// Reads `loginExpiresAt` from the status output.
 ///
 /// Inferred, not part of the design: the value is milliseconds since the epoch, the unit of
@@ -586,7 +623,11 @@ impl LoginReporter {
             };
             tracing::info!(login = name.as_str(), "login status check started");
             let check_started = Instant::now();
-            let checked = check(&self.runner, &name, &dir.path).await;
+            let checked = with_fanout_expiry(
+                check(&self.runner, &name, &dir.path).await,
+                fanout_expiry(&dir.path),
+                now_ms(),
+            );
             tracing::info!(
                 login = name.as_str(),
                 result = match checked {
@@ -668,6 +709,45 @@ mod tests {
 
     fn name(raw: &str) -> LoginName {
         LoginName::new(raw).expect("valid login name")
+    }
+
+    #[test]
+    fn the_sidecar_expiry_replaces_the_status_expiry_and_an_expired_one_fails_the_login() {
+        let ready = Check::Ready {
+            expires_at_ms: Some(5),
+        };
+        assert_eq!(
+            with_fanout_expiry(ready, Some(2_000), 1_000),
+            Check::Ready {
+                expires_at_ms: Some(2_000)
+            }
+        );
+        assert_eq!(
+            with_fanout_expiry(ready, Some(1_000), 1_000),
+            Check::AuthFailed
+        );
+        assert_eq!(with_fanout_expiry(ready, None, 1_000), ready);
+        assert_eq!(
+            with_fanout_expiry(Check::Unknown, Some(2_000), 1_000),
+            Check::Unknown
+        );
+    }
+
+    #[test]
+    fn the_sidecar_is_read_bounded_and_never_through_a_symlink() -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        let side = dir.path().join(crate::shell::FANOUT_EXPIRES_FILE);
+        assert_eq!(fanout_expiry(dir.path()), None);
+        std::fs::write(&side, "1700000000000\n")?;
+        assert_eq!(fanout_expiry(dir.path()), Some(1_700_000_000_000));
+        std::fs::write(&side, "9".repeat(64))?;
+        assert_eq!(fanout_expiry(dir.path()), None);
+        std::fs::remove_file(&side)?;
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "1700000000000\n")?;
+        std::os::unix::fs::symlink(&target, &side)?;
+        assert_eq!(fanout_expiry(dir.path()), None);
+        Ok(())
     }
 
     #[test]

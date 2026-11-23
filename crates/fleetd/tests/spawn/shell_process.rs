@@ -25,9 +25,9 @@ use fleet_proto::v1::{
     ShellServerFrame, ShellStart, ShellTarget,
 };
 use fleetd::shell::{
-    BoxSites, JobLiveness, LocalLauncher, ShellEntry, ShellLauncher, ShellLimits, ShellProcess,
-    ShellService, ShellSite, ShellSites, ShellSpec, SystemdJobLiveness, SystemdShellLauncher,
-    TOKEN_SCRIPT,
+    BoxSites, DERIVE_SCRIPT, INSTALL_SCRIPT, JobLiveness, LOGIN_INSTALL_READY, LocalLauncher,
+    ShellEntry, ShellLauncher, ShellLimits, ShellProcess, ShellService, ShellSite, ShellSites,
+    ShellSpec, SystemdJobLiveness, SystemdShellLauncher, TOKEN_SCRIPT,
 };
 use fleetd::token::Token;
 use rustix::io::Errno;
@@ -1182,19 +1182,331 @@ fn token_target(login: &str) -> Target {
 }
 
 #[test]
-fn fanout_targets_are_refused_until_the_fanout_lanes_land() -> TestResult {
+fn fanout_targets_resolve_for_a_valid_name_and_are_refused_for_any_other() -> TestResult {
     let dir = tempfile::tempdir()?;
     let passwd = dir.path().join("passwd");
     fs::write(&passwd, "user:x:1001:1001:g:/home/user:/bin/bash\n")?;
     let sites = BoxSites::new(dir.path().join("jobs")).with_passwd(&passwd);
-    let valid = Target::LoginDerive(fleet_proto::v1::ShellLoginDerive {
-        login: "work".to_owned(),
-    });
-    let install = Target::LoginInstall(fleet_proto::v1::ShellLoginInstall {
-        login: "work".to_owned(),
-    });
-    assert!(sites.resolve(&valid).is_none());
-    assert!(sites.resolve(&install).is_none());
+    let derive = |login: &str| {
+        Target::LoginDerive(fleet_proto::v1::ShellLoginDerive {
+            login: login.to_owned(),
+        })
+    };
+    let install = |login: &str| {
+        Target::LoginInstall(fleet_proto::v1::ShellLoginInstall {
+            login: login.to_owned(),
+        })
+    };
+    let name = fleet_core::login::LoginName::new("work")?;
+    assert_eq!(
+        sites.resolve(&derive("work")).map(|site| site.entry),
+        Some(ShellEntry::DeriveCredential(name.clone()))
+    );
+    assert_eq!(
+        sites.resolve(&install("work")).map(|site| site.entry),
+        Some(ShellEntry::InstallCredential(name))
+    );
+    assert_eq!(sites.resolve(&derive("../x")), None);
+    assert_eq!(sites.resolve(&install("a b")), None);
+    Ok(())
+}
+
+#[test]
+fn the_fanout_units_run_their_fixed_script_with_the_name_as_a_separate_argument() -> TestResult {
+    let launcher = SystemdShellLauncher::new("/usr/bin/systemd-run", "/usr/bin/systemctl");
+    let login = fleet_core::login::LoginName::new("work")?;
+    for (entry, script) in [
+        (ShellEntry::DeriveCredential(login.clone()), DERIVE_SCRIPT),
+        (ShellEntry::InstallCredential(login), INSTALL_SCRIPT),
+    ] {
+        let spec = ShellSpec {
+            session: "abc123".to_owned(),
+            site: ShellSite { entry, ..site() },
+            cols: 80,
+            rows: 24,
+        };
+        let argv = launcher.argv(&spec);
+        let tail = &argv[argv.len() - 5..];
+        assert_eq!(tail, ["/bin/sh", "-c", script, "sh", "work"]);
+        assert!(!script.contains('%'));
+        assert!(!script.contains("${"));
+        assert!(!script.contains("$$"));
+    }
+    assert!(INSTALL_SCRIPT.contains(LOGIN_INSTALL_READY));
+    let cap = fleet_core::DERIVED_CREDENTIAL_MAX;
+    assert!(DERIVE_SCRIPT.contains(&format!("-lt {cap}")));
+    assert!(INSTALL_SCRIPT.contains(&format!("-lt {cap}")));
+    Ok(())
+}
+
+const ACCESS_CANARY: &str = "sk-ant-oat01-canary_access_0123456789";
+const REFRESH_CANARY: &str = "sk-ant-ort01-canary_refresh_0123456789";
+const EXPIRES_MS: u64 = 1_900_000_000_123;
+
+struct FakeBox {
+    home: tempfile::TempDir,
+    bin: tempfile::TempDir,
+}
+
+impl FakeBox {
+    fn new(credentials: &str) -> Result<Self, Box<dyn Error>> {
+        let home = tempfile::tempdir()?;
+        let bin = tempfile::tempdir()?;
+        let claude = bin.path().join("claude");
+        fs::write(&claude, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
+        let dir = home.path().join(".claude-logins/work");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(".credentials.json"), credentials)?;
+        Ok(Self { home, bin })
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.home.path().join(".claude-logins/work")
+    }
+
+    fn launcher(&self, script: &str) -> LocalLauncher {
+        let path = format!("{}:/usr/bin:/bin:/usr/local/bin", self.bin.path().display());
+        LocalLauncher::new(
+            "/bin/sh",
+            vec![
+                "-c".to_owned(),
+                script.to_owned(),
+                "sh".to_owned(),
+                "work".to_owned(),
+            ],
+        )
+        .with_env("HOME", self.home.path().display().to_string())
+        .with_env("PATH", path)
+    }
+}
+
+fn full_credentials() -> String {
+    format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{ACCESS_CANARY}","refreshToken":"{REFRESH_CANARY}","expiresAt":{EXPIRES_MS},"scopes":["user:inference"],"subscriptionType":"max"}}}}"#
+    )
+}
+
+async fn open_session(
+    launcher: LocalLauncher,
+) -> Result<
+    (
+        Relay,
+        mpsc::Receiver<ShellBoxFrame>,
+        tokio::task::JoinHandle<bool>,
+        watch::Sender<bool>,
+    ),
+    Box<dyn Error>,
+> {
+    let service = ShellService::new(Arc::new(launcher), Arc::new(FixedSites(site())));
+    let (relay, relay_rx) = mpsc::channel(8);
+    let (out_tx, mut out) = mpsc::channel(64);
+    let (stop, stop_rx) = watch::channel(false);
+    let session =
+        tokio::spawn(async move { service.serve_session(relay_rx, out_tx, stop_rx).await });
+    assert!(matches!(next_frame(&mut out).await?, BoxFrame::Ready(_)));
+    relay.send(Ok(start_frame())).await?;
+    Ok((relay, out, session, stop))
+}
+
+async fn run_derive(fake: &FakeBox) -> Result<(String, ShellEnded), Box<dyn Error>> {
+    let (_relay, mut out, session, _stop) = open_session(fake.launcher(DERIVE_SCRIPT)).await?;
+    let mut seen = Vec::new();
+    let ended = loop {
+        match next_frame(&mut out).await? {
+            BoxFrame::Data(bytes) => seen.extend_from_slice(&bytes),
+            BoxFrame::Ended(end) => break end,
+            BoxFrame::Ready(_) => {}
+        }
+    };
+    tokio::time::timeout(WIDE, session).await??;
+    Ok((String::from_utf8_lossy(&seen).into_owned(), ended))
+}
+
+async fn run_install(fake: &FakeBox, line: &[u8]) -> Result<ShellEnded, Box<dyn Error>> {
+    let (relay, mut out, session, _stop) = open_session(fake.launcher(INSTALL_SCRIPT)).await?;
+    let mut seen = Vec::new();
+    loop {
+        match next_frame(&mut out).await? {
+            BoxFrame::Data(bytes) => {
+                seen.extend_from_slice(&bytes);
+                if String::from_utf8_lossy(&seen).contains(LOGIN_INSTALL_READY) {
+                    break;
+                }
+            }
+            BoxFrame::Ready(_) => {}
+            BoxFrame::Ended(end) => return Ok(end),
+        }
+    }
+    for chunk in line.chunks(1024) {
+        relay.send(Ok(data(chunk))).await?;
+    }
+    let ended = loop {
+        match next_frame(&mut out).await? {
+            BoxFrame::Ended(end) => break end,
+            BoxFrame::Data(_) | BoxFrame::Ready(_) => {}
+        }
+    };
+    tokio::time::timeout(WIDE, session).await??;
+    Ok(ended)
+}
+
+fn frame_of(shown: &str) -> Result<String, Box<dyn Error>> {
+    let line = shown
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .ok_or("no frame printed")?;
+    Ok(line.to_owned())
+}
+
+fn exited_clean(end: &ShellEnded) -> bool {
+    end.reason == i32::from(ShellEndReason::Exited) && end.exit_code == Some(0)
+}
+
+#[tokio::test]
+async fn derive_then_install_moves_an_access_token_only_credential_between_boxes() -> TestResult {
+    let login = FakeBox::new(&full_credentials())?;
+    let (shown, ended) = run_derive(&login).await?;
+    assert!(exited_clean(&ended), "{ended:?}");
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    let frame = frame_of(&shown)?;
+    assert!(!frame.contains(REFRESH_CANARY));
+    assert!(!frame.contains("refreshToken"));
+    assert!(frame.contains(ACCESS_CANARY));
+    assert!(!shown.contains('\r'));
+    assert!(frame.len() < fleet_core::DERIVED_CREDENTIAL_MAX);
+
+    let owner = FakeBox::new("{}")?;
+    fs::remove_file(owner.dir().join(".credentials.json"))?;
+    let ended = run_install(&owner, format!("{frame}\n").as_bytes()).await?;
+    assert!(exited_clean(&ended), "{ended:?}");
+    let installed = fs::read_to_string(owner.dir().join(".credentials.json"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&installed)?;
+    let oauth = parsed
+        .get("claudeAiOauth")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("no claudeAiOauth")?;
+    let mut keys: Vec<&str> = oauth.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["accessToken", "expiresAt", "scopes", "subscriptionType"]
+    );
+    assert!(!installed.contains(REFRESH_CANARY));
+    assert_eq!(
+        fs::metadata(owner.dir().join(".credentials.json"))?
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o660
+    );
+    let sidecar = owner.dir().join(fleetd::shell::FANOUT_EXPIRES_FILE);
+    assert_eq!(
+        fs::read_to_string(&sidecar)?.trim_end(),
+        EXPIRES_MS.to_string()
+    );
+    assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o7777, 0o660);
+    assert_eq!(fleetd::login::fanout_expiry(&owner.dir()), Some(EXPIRES_MS));
+    Ok(())
+}
+
+#[tokio::test]
+async fn derive_drops_a_refresh_token_present_in_the_login_file() -> TestResult {
+    let login = FakeBox::new(&full_credentials())?;
+    let (shown, _) = run_derive(&login).await?;
+    assert!(!shown.contains(REFRESH_CANARY), "{shown:?}");
+    assert!(!shown.contains("refreshToken"), "{shown:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn derive_refuses_a_login_with_a_stored_setup_token() -> TestResult {
+    let login = FakeBox::new(&full_credentials())?;
+    fs::write(login.dir().join("oauth-token"), "x")?;
+    let (shown, ended) = run_derive(&login).await?;
+    assert!(!exited_clean(&ended));
+    assert!(!shown.contains(ACCESS_CANARY), "{shown:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn derive_refuses_a_credential_file_without_an_access_token() -> TestResult {
+    let login = FakeBox::new(r#"{"claudeAiOauth":{"refreshToken":"r","expiresAt":1}}"#)?;
+    let (shown, ended) = run_derive(&login).await?;
+    assert!(!exited_clean(&ended));
+    assert!(!shown.contains('{'), "{shown:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_refuses_a_symlinked_login_directory() -> TestResult {
+    let owner = FakeBox::new("{}")?;
+    let real = owner.home.path().join("real");
+    fs::rename(owner.dir(), &real)?;
+    symlink(&real, owner.dir())?;
+    let frame = frame_of(&run_derive(&FakeBox::new(&full_credentials())?).await?.0)?;
+    let ended = run_install(&owner, format!("{frame}\n").as_bytes()).await?;
+    assert!(!exited_clean(&ended));
+    assert!(!real.join(fleetd::shell::FANOUT_EXPIRES_FILE).exists());
+    assert!(!fs::read_to_string(real.join(".credentials.json"))?.contains(ACCESS_CANARY));
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_refuses_a_login_with_a_stored_setup_token() -> TestResult {
+    let owner = FakeBox::new("{}")?;
+    fs::write(owner.dir().join("oauth-token"), "x")?;
+    let frame = frame_of(&run_derive(&FakeBox::new(&full_credentials())?).await?.0)?;
+    let ended = run_install(&owner, format!("{frame}\n").as_bytes()).await?;
+    assert!(!exited_clean(&ended));
+    assert!(
+        !owner
+            .dir()
+            .join(fleetd::shell::FANOUT_EXPIRES_FILE)
+            .exists()
+    );
+    assert!(!fs::read_to_string(owner.dir().join(".credentials.json"))?.contains(ACCESS_CANARY));
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_refuses_an_oversize_frame() -> TestResult {
+    let owner = FakeBox::new("{}")?;
+    let pad = "a".repeat(fleet_core::DERIVED_CREDENTIAL_MAX);
+    let frame = format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{pad}","expiresAt":{EXPIRES_MS},"scopes":[],"subscriptionType":"max"}}}}"#
+    );
+    let ended = run_install(&owner, format!("{frame}\n").as_bytes()).await?;
+    assert!(!exited_clean(&ended));
+    assert!(
+        !owner
+            .dir()
+            .join(fleetd::shell::FANOUT_EXPIRES_FILE)
+            .exists()
+    );
+    assert_eq!(
+        fs::read_to_string(owner.dir().join(".credentials.json"))?,
+        "{}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn install_refuses_a_frame_that_still_carries_a_refresh_token() -> TestResult {
+    let owner = FakeBox::new("{}")?;
+    let frame = full_credentials();
+    let ended = run_install(&owner, format!("{frame}\n").as_bytes()).await?;
+    assert!(!exited_clean(&ended));
+    assert!(
+        !owner
+            .dir()
+            .join(fleetd::shell::FANOUT_EXPIRES_FILE)
+            .exists()
+    );
+    assert_eq!(
+        fs::read_to_string(owner.dir().join(".credentials.json"))?,
+        "{}"
+    );
     Ok(())
 }
 

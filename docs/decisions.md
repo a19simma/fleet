@@ -974,3 +974,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) any registered row; (B) a live `forgejo_pat` for the owner and host, read at list time; (C) a stored column set at add.
 **Answer:** B. A stored column goes stale when the credential is deleted or expires. `github.com` stays runnable because the App mints its token.
 **By:** agent. **Record:** ADR-0068 Runnable.
+
+## 2026-11-23: fan-out fleetd scripts (L2)
+
+**Question:** how do the derive and install scripts parse JSON, frame the credential and read the expiry?
+**Options:** (A) `jq` on the box; (B) `python3`; (C) a fleetd-side parser that opens the file. For the frame: argv or `printf`, or a here-document. For the sidecar: override the status expiry, or report both.
+**Answer:** A, because the template build already installs `jq` and C breaks the rule that fleetd opens no credential file; `jq` added to the sandbox image. A here-document carries the frame, because systemd expands `%` and `${` in unit command lines and an argument would leak into the process list. Install turns off canonical mode, because a terminal line holds 4095 bytes. The sidecar replaces the status expiry, and an expired one reports `AuthFailed`, as `classify` does for `loginExpiresAt`. The install-ready marker `FLEET-LOGIN-INSTALL-READY` lives in fleetd for now; the server lane moves it to fleet-core if it needs it.
+**By:** agent. **Record:** ADR-0121.

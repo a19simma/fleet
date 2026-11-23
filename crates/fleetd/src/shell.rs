@@ -59,7 +59,7 @@ use crate::workspace::validate_job_id;
 /// Account the box target runs as.
 pub const BOX_SHELL_USER: &str = "user";
 
-/// Program that runs [`TOKEN_SCRIPT`].
+/// Program that runs [`TOKEN_SCRIPT`], [`DERIVE_SCRIPT`] and [`INSTALL_SCRIPT`].
 pub const TOKEN_SHELL: &str = "/bin/sh";
 
 /// Shell program the systemd launcher starts.
@@ -125,7 +125,84 @@ pub enum ShellEntry {
     /// The fixed [`TOKEN_SCRIPT`] for this login: it reads one setup token and stores it in the
     /// login directory.
     StoreToken(LoginName),
+    /// The fixed [`DERIVE_SCRIPT`] for this login: it prints one access-token-only credential
+    /// frame.
+    DeriveCredential(LoginName),
+    /// The fixed [`INSTALL_SCRIPT`] for this login: it reads one frame and installs it.
+    InstallCredential(LoginName),
 }
+
+impl ShellEntry {
+    fn script(&self) -> Option<(&'static str, &LoginName)> {
+        match self {
+            Self::Login => None,
+            Self::StoreToken(login) => Some((TOKEN_SCRIPT, login)),
+            Self::DeriveCredential(login) => Some((DERIVE_SCRIPT, login)),
+            Self::InstallCredential(login) => Some((INSTALL_SCRIPT, login)),
+        }
+    }
+}
+
+/// The line [`INSTALL_SCRIPT`] prints, after it turned echo off, when it waits for one frame.
+pub const LOGIN_INSTALL_READY: &str = "FLEET-LOGIN-INSTALL-READY";
+
+/// The script behind [`ShellEntry::DeriveCredential`], run as `sh -c <script> sh <login>`.
+///
+/// It refuses a symlinked login directory, a directory holding `oauth-token` (a setup-token
+/// login) and a missing `.credentials.json`. It runs `claude auth status` with
+/// `CLAUDE_CONFIG_DIR` set to the login directory first, so a refresh the CLI performs on a
+/// status call lands before the file is read. `jq` copies `accessToken`, `expiresAt`, `scopes`
+/// and `subscriptionType` into one compact line, which drops `refreshToken`. The line is held in
+/// a shell variable and refused above
+/// [`fleet_core::DERIVED_CREDENTIAL_MAX`] bytes. Output post-processing is off, so the frame
+/// carries no carriage return. The script holds no `%`, no `${` and no `$$`, which systemd
+/// expands in a unit command line. The frame leaves by a here-document, never an argument.
+pub const DERIVE_SCRIPT: &str = "umask 077; LC_ALL=C; d=\"$HOME/.claude-logins/$1\"; \
+[ ! -L \"$d\" ] && [ -d \"$d\" ] || exit 1; \
+[ ! -e \"$d/oauth-token\" ] || exit 1; \
+stty -echo -opost || exit 1; \
+CLAUDE_CONFIG_DIR=$d claude auth status >/dev/null 2>&1 || exit 1; \
+f=\"$d/.credentials.json\"; \
+[ -f \"$f\" ] && [ ! -L \"$f\" ] || exit 1; \
+o=$(jq -ce '.claudeAiOauth | select(type == \"object\" and (.accessToken | type == \"string\" and length > 0) and (.expiresAt | type == \"number\")) | {claudeAiOauth: {accessToken, expiresAt, scopes, subscriptionType}}' \"$f\") || exit 1; \
+[ -n \"$o\" ] && [ \"$(expr \"$o\" : '.*')\" -lt 4096 ] || exit 1; \
+cat <<FLEET_FRAME\n$o\nFLEET_FRAME\n";
+
+/// The script behind [`ShellEntry::InstallCredential`], run as `sh -c <script> sh <login>`.
+///
+/// It refuses a symlinked or missing login directory and a directory holding `oauth-token`, turns
+/// echo and line editing off (a canonical terminal line holds at most 4095 bytes), prints [`LOGIN_INSTALL_READY`] and reads one line of at most
+/// [`fleet_core::DERIVED_CREDENTIAL_MAX`] bytes. `jq` accepts it only when it has the single key
+/// `claudeAiOauth` holding exactly `accessToken`, `expiresAt`, `scopes` and `subscriptionType`,
+/// with a non-empty string token and a numeric expiry, so a `refreshToken` is refused. The umask
+/// is 007: both files end with mode 0660 in the group of the setgid login directory. The frame is
+/// written by a here-document, never an argument, to a fresh `noclobber` temp file that `mv` renames into place,
+/// so a link planted in the group-writable directory is replaced and never followed.
+/// `.credentials.json` goes first, then the non-secret sidecar `fanout-expires` with the expiry
+/// in epoch milliseconds, which is all fleetd reads.
+pub const INSTALL_SCRIPT: &str = "umask 007; LC_ALL=C; d=\"$HOME/.claude-logins/$1\"; \
+[ ! -L \"$d\" ] && [ -d \"$d\" ] || exit 1; \
+[ ! -e \"$d/oauth-token\" ] || exit 1; \
+stty -echo -icanon || exit 1; \
+echo FLEET-LOGIN-INSTALL-READY; \
+IFS= read -r t || exit 1; \
+[ -n \"$t\" ] && [ \"$(expr \"$t\" : '.*')\" -lt 4096 ] || exit 1; \
+v=$(jq -ce 'select(keys == [\"claudeAiOauth\"]) | select(.claudeAiOauth | type == \"object\" and (keys == [\"accessToken\", \"expiresAt\", \"scopes\", \"subscriptionType\"]) and (.accessToken | type == \"string\" and length > 0) and (.expiresAt | type == \"number\"))' <<FLEET_FRAME\n$t\nFLEET_FRAME\n) || exit 1; \
+[ -n \"$v\" ] || exit 1; \
+e=$(jq -r '.claudeAiOauth.expiresAt | floor | tostring' <<FLEET_FRAME\n$v\nFLEET_FRAME\n) || exit 1; \
+case $e in ''|*[!0-9]*) exit 1;; esac; \
+set -C; \
+n=\"$d/.credentials.json.new\"; \
+rm -f -- \"$n\"; \
+cat > \"$n\" <<FLEET_FRAME\n$v\nFLEET_FRAME\n[ -s \"$n\" ] || { rm -f -- \"$n\"; exit 1; }; \
+mv -f -- \"$n\" \"$d/.credentials.json\" || { rm -f -- \"$n\"; exit 1; }; \
+m=\"$d/.fanout-expires.new\"; \
+rm -f -- \"$m\"; \
+echo \"$e\" > \"$m\" || exit 1; \
+mv -f -- \"$m\" \"$d/fanout-expires\" || { rm -f -- \"$m\"; exit 1; }";
+
+/// Name of the sidecar [`INSTALL_SCRIPT`] writes next to `.credentials.json`.
+pub const FANOUT_EXPIRES_FILE: &str = "fanout-expires";
 
 /// The script behind [`ShellEntry::StoreToken`], run as `sh -c <script> sh <login>`.
 ///
@@ -573,12 +650,14 @@ impl SystemdShellLauncher {
                 argv.push(self.shell.display().to_string());
                 argv.push("-l".to_owned());
             }
-            ShellEntry::StoreToken(login) => {
-                argv.push(TOKEN_SHELL.to_owned());
-                argv.push("-c".to_owned());
-                argv.push(TOKEN_SCRIPT.to_owned());
-                argv.push("sh".to_owned());
-                argv.push(login.as_str().to_owned());
+            entry => {
+                if let Some((script, login)) = entry.script() {
+                    argv.push(TOKEN_SHELL.to_owned());
+                    argv.push("-c".to_owned());
+                    argv.push(script.to_owned());
+                    argv.push("sh".to_owned());
+                    argv.push(login.as_str().to_owned());
+                }
             }
         }
         argv
@@ -782,7 +861,20 @@ impl ShellSites for BoxSites {
                     ..site
                 })
             }
-            Target::LoginDerive(_) | Target::LoginInstall(_) => None,
+            Target::LoginDerive(derive) => {
+                let login = LoginName::new(&derive.login).ok()?;
+                self.box_site().map(|site| ShellSite {
+                    entry: ShellEntry::DeriveCredential(login),
+                    ..site
+                })
+            }
+            Target::LoginInstall(install) => {
+                let login = LoginName::new(&install.login).ok()?;
+                self.box_site().map(|site| ShellSite {
+                    entry: ShellEntry::InstallCredential(login),
+                    ..site
+                })
+            }
         }
     }
 }
