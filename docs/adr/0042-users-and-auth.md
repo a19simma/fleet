@@ -190,6 +190,8 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 | `FleetMyBox` | `GetMyBox` | Client | Same rule as `AddMyBox`. It reads only the caller's own box (ADR-0093). |
 | `FleetLogins` | `ListLogins` | Client | Per-user API token of the login owner. It lists only the caller's logins (ADR-0094). |
 | `FleetLogins` | `ReportLogin` | Box | Box token of the box's owner only. A token of another User's box is refused and the row stays unchanged (ADR-0094). |
+| `FleetLogins` | `RemoveLogin` | Client | Per-user API token of the login owner. It deletes only the caller's own row; another User's name answers like an unknown one (ADR-0112). |
+| `FleetLogins` | `SyncLogins` | Box | Box token of the box's owner only. It deletes only that User's `ready` or `auth_failed` rows absent from the sent names (ADR-0112). |
 | `FleetBoxShell` | `OpenShell` | Client | Per-user API token of the box owner. An admin opens a shell in another box only with the explicit admin flag, and the audit row records it (ADR-0090). |
 | `FleetBoxShell` | `ServeShell` | Box | Box token of the box that serves the shell; fleetd opens the stream outbound (ADR-0090). |
 | `FleetBoxShell` | `ListShellTargets` | Client | Per-user API token. It lists the caller's own box and that box's running Jobs; an admin sees every box (ADR-0096). |

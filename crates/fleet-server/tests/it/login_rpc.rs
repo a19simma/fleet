@@ -4,10 +4,12 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
-use fleet_proto::v1::{ListLoginsRequest, LoginState, ReportLoginRequest};
+use fleet_proto::v1::{
+    ListLoginsRequest, LoginState, RemoveLoginRequest, ReportLoginRequest, SyncLoginsRequest,
+};
 use fleet_server::auth::{BoxCaller, Caller};
 use fleet_server::service::{
-    FleetService, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_NAME_TAKEN,
+    FleetService, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_NAME_TAKEN, LOGIN_NOT_FOUND,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -276,4 +278,166 @@ async fn no_default_login_exists_while_none_is_ready(pool: PgPool) {
     let listed = svc.list_logins(list).await.unwrap().into_inner();
     assert_eq!(listed.logins.len(), 1);
     assert_eq!(listed.default_login, "");
+}
+
+fn sync(user_id: i64, box_name: &str, names: &[&str]) -> Request<SyncLoginsRequest> {
+    let mut request = Request::new(SyncLoginsRequest {
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+    });
+    request.extensions_mut().insert(BoxCaller {
+        token_id: 1,
+        user_id,
+        box_name: box_name.to_owned(),
+    });
+    request
+}
+
+fn remove(user_id: i64, name: &str) -> Request<RemoveLoginRequest> {
+    let mut request = Request::new(RemoveLoginRequest {
+        name: name.to_owned(),
+    });
+    request.extensions_mut().insert(Caller {
+        user_id,
+        is_admin: false,
+    });
+    request
+}
+
+async fn labels(pool: &PgPool) -> Vec<String> {
+    rows(pool).await.into_iter().map(|row| row.0).collect()
+}
+
+#[sqlx::test]
+async fn a_sync_removes_the_logins_whose_directory_is_gone_and_keeps_pending_ones(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for (name, state) in [
+        ("kept", LoginState::Ready),
+        ("vanished", LoginState::Ready),
+        ("expired", LoginState::AuthFailed),
+        ("naming", LoginState::Pending),
+    ] {
+        svc.report_login(report(alice, &sbx, name, state))
+            .await
+            .unwrap();
+    }
+    let reply = svc
+        .sync_logins(sync(alice, &sbx, &["kept"]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.removed, 2);
+    assert_eq!(labels(&pool).await, vec!["kept", "naming"]);
+}
+
+#[sqlx::test]
+async fn a_sync_from_another_users_box_token_removes_nothing(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let sbx = managed_box(&pool, alice).await;
+    let bobs_box = managed_box(&pool, bob).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    let refused = svc
+        .sync_logins(sync(alice, &bobs_box, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(refused.message(), LOGIN_BOX_NOT_OWNED);
+    svc.sync_logins(sync(bob, &bobs_box, &[])).await.unwrap();
+    assert_eq!(labels(&pool).await, vec!["work"]);
+}
+
+#[sqlx::test]
+async fn removing_a_login_deletes_only_the_callers_own_row(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let sbx = managed_box(&pool, alice).await;
+    let bobs_box = managed_box(&pool, bob).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    svc.report_login(report(bob, &bobs_box, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    let unknown = svc
+        .remove_login(remove(alice, "nothing"))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), Code::NotFound);
+    assert_eq!(unknown.message(), LOGIN_NOT_FOUND);
+    svc.remove_login(remove(alice, "work")).await.unwrap();
+    let owners: Vec<i64> =
+        sqlx::query_scalar("SELECT user_id FROM credentials WHERE kind = 'claude_login'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(owners, vec![bob]);
+    let again = svc.remove_login(remove(alice, "work")).await.unwrap_err();
+    assert_eq!(again.message(), LOGIN_NOT_FOUND);
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+}
+
+#[sqlx::test]
+async fn the_list_carries_the_active_jobs_and_the_last_day_of_use_per_login(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for name in ["busy", "idle"] {
+        svc.report_login(report(alice, &sbx, name, LoginState::Ready))
+            .await
+            .unwrap();
+    }
+    for (job, state, age_hours, tokens_in, tokens_out, cost) in [
+        ("j1", "RUNNING", 1, 100_i64, 50_i64, 0.5_f64),
+        ("j2", "SUCCEEDED", 2, 10, 5, 0.25),
+        ("j3", "SUCCEEDED", 30, 1000, 1000, 9.0),
+    ] {
+        sqlx::query(
+            "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, user_id, \
+             claude_login, created_at) VALUES ($1, 'p', 'r', 'main', 'b', false, $2, $3, 'busy', \
+             now() - make_interval(hours => $4))",
+        )
+        .bind(job)
+        .bind(state)
+        .bind(alice)
+        .bind(age_hours)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO job_summary (job_id, tokens_in, tokens_out, cost_est_usd, complete, missing) \
+             VALUES ($1, $2, $3, $4, true, '{}')",
+        )
+        .bind(job)
+        .bind(tokens_in)
+        .bind(tokens_out)
+        .bind(cost)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut list = Request::new(ListLoginsRequest {});
+    list.extensions_mut().insert(Caller {
+        user_id: alice,
+        is_admin: false,
+    });
+    let listed = svc.list_logins(list).await.unwrap().into_inner();
+    let busy = listed.logins.iter().find(|l| l.name == "busy").unwrap();
+    assert_eq!(
+        (busy.active_jobs, busy.jobs_24h, busy.tokens_24h),
+        (1, 2, 165)
+    );
+    assert!((busy.cost_24h_usd - 0.75).abs() < 1e-9);
+    let idle = listed.logins.iter().find(|l| l.name == "idle").unwrap();
+    assert_eq!(
+        (idle.active_jobs, idle.jobs_24h, idle.tokens_24h),
+        (0, 0, 0)
+    );
 }

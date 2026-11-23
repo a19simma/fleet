@@ -44,7 +44,9 @@ pub use layer::{
     BoxLayer, BoxLayerMode, Composed, LayerError, LayerHash, MAX_INSTRUCTION_BYTES,
     MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
 };
-pub use login::{LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES, MAX_LOGINS_PER_USER};
+pub use login::{
+    LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES, MAX_LOGIN_SYNC_NAMES, MAX_LOGINS_PER_USER,
+};
 pub use normalize::{HookAllowlist, normalize_hook};
 pub use pool::{
     COOLDOWN_BASE, COOLDOWN_CAP, CredentialLabel, LabelError, LimitReason, LimitSource,

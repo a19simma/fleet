@@ -135,6 +135,8 @@ const LOGINS: &str = "/fleet.v1.FleetLogins/";
 
 const REPORT_LOGIN: &str = "/fleet.v1.FleetLogins/ReportLogin";
 
+const SYNC_LOGINS: &str = "/fleet.v1.FleetLogins/SyncLogins";
+
 const BOX_SHELL: &str = "/fleet.v1.FleetBoxShell/";
 
 const SERVE_SHELL: &str = "/fleet.v1.FleetBoxShell/ServeShell";
@@ -257,6 +259,7 @@ fn requirement(path: &str) -> Requirement {
         || path.starts_with(ASK_WORKER)
         || path.starts_with(BOX_LIFECYCLE)
         || path == REPORT_LOGIN
+        || path == SYNC_LOGINS
         || path == SERVE_SHELL
     {
         Requirement::Box

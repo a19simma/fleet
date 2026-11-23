@@ -1,6 +1,6 @@
 # Claude login registry
 
-Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and only the own-box installer sets it (ADR-0105), so a managed box still reports no login. The status check unit and the shared login directory are built where `FLEETD_LOGINS_DIR` is set. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Job routing to a login is built and wired (ADR-0095), but a login Job runs only where `FLEETD_LOGINS_DIR` is set, so it is also not wired on a deployed managed box. Builds on ADR-0040, ADR-0087, ADR-0090 and ADR-0091. Amended by ADR-0105.
+Status: Proposed 2026-11-20. Built, not wired: the `FleetLogins` RPCs, the `claude_login` migration (`0063`), the fleetd reporter (`login.rs`) and `fleet box logins` exist. fleetd reports only when `FLEETD_LOGINS_DIR` names an absolute logins root, and only the own-box installer sets it (ADR-0105), so a managed box still reports no login. The status check unit and the shared login directory are built where `FLEETD_LOGINS_DIR` is set. The unit directives are shipped (`ProtectHome=tmpfs` with a bind of `/home/user/.claude-logins` in `fleetd-systemd.service` and `fleet-agent@.service`, `deploy/boxes/README.md`) and passed `systemd-analyze verify` only: no live host ran them. Job routing to a login is built and wired (ADR-0095), but a login Job runs only where `FLEETD_LOGINS_DIR` is set, so it is also not wired on a deployed managed box. Builds on ADR-0040, ADR-0087, ADR-0090 and ADR-0091. Amended by ADR-0105 and ADR-0112.
 
 ## Context
 
@@ -15,9 +15,9 @@ ADR-0087 puts each Claude login in `~/.claude-logins/<name>/` on the User's home
 - **Status check unit.** `claude auth status` runs in a transient unit `fleet-login-status@<name>.service`, started with `systemd-run --wait --pipe --collect`. The unit carries `ProtectSystem=strict`, `ProtectHome=tmpfs`, a bind of the logins root, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`, `KillMode=control-group`, `RuntimeMaxSec=60`, the uid in `login_status_user` (default the box user) and `SupplementaryGroups` of the login group. fleetd refuses uid 0 and its own uid at startup and then disables login reports. On the client timeout fleetd runs `systemctl kill --kill-whom=all` and `systemctl stop` on the unit. A box without the systemd launcher runs the check as a child of fleetd, as before. Unverified: whether a Claude refresh renames a new file in with mode 0600, which third-party reports say (hive PR 17678). If so, a file last written by a Job is unreadable to the box user and the check can misreport. Switching `login_status_user` to the Job account is the fix if a live-host `strace` confirms it. Also unverified: that `systemd-run --uid` loads the supplementary groups and that `--wait` returns the exit code of `claude auth status` (the fallback is `systemctl show -p ExecMainStatus`), and the polkit rule for `fleet-login-status@` in the draft `deploy/polkit/60-fleet-shell.rules.draft`, which is not installed.
 - **States.** `ready` and `auth_failed` come from ADR-0087. Inferred, not part of the design: a `pending` state covers the time between the wizard naming a login and the first successful report.
 - **Owner binding.** `ReportLogin` accepts only the box token of the box's owner. A token of another User's box is refused and the row stays unchanged.
-- **Listing.** `ListLogins` and `fleet box logins` print name, state and expiry. Every printed server field goes through `Scrub`.
+- **Listing.** `ListLogins` and `fleet box logins` print name, state, expiry and, after ADR-0112, the Jobs running now and the Jobs, tokens and estimated cost of the last 24 hours. Every printed server field goes through `Scrub`.
 - **Report rules.** Inferred, not part of the design: a report for an existing name updates state, check time and expiry. A `pending` report for an existing name is refused as a name collision. A `ready` or `auth_failed` report for a new name creates the row, subject to the cap. The row lives in `credentials` with `host = 'claude'` and the name in `label`. `ListCredentials` skips `claude_login` rows. Pool membership of a login (ADR-0086) is not built.
-- **Removal.** Removing a login removes the row. Removing the directory is a Box shell action by the User. Inferred, not part of the design: Phase 2 builds no `fleet box logins remove`.
+- **Removal.** Removing a login removes the row. Removing the directory is a Box shell action by the User. `fleet box logins remove` deletes the row and prints the command that removes the directory (ADR-0112). A sweep also removes a row whose directory is gone (ADR-0112).
 
 ## Alternatives rejected
 
@@ -29,9 +29,13 @@ ADR-0087 puts each Claude login in `~/.claude-logins/<name>/` on the User's home
 ## Consequences
 
 - A User signs in again in the Box shell when a login goes `auth_failed`. There is no automatic repair of a dead refresh token (ADR-0087).
-- Losing the home volume loses every login directory while the rows remain, until the next status check marks them `auth_failed` (ADR-0091).
+- Losing the home volume loses every login directory. The next full sweep removes the rows (ADR-0112).
 - The grep acceptance for the server crate is: no read of `.credentials.json`.
 
 ## Amendment 2026-11-22 (ADR-0105)
 
 Own boxes report logins the same way. Whether the registry gates on the `sbx-` class in code is unverified (ADR-0105).
+
+## Amendment 2026-11-23 (ADR-0112)
+
+`SyncLogins` removes a `ready` or `auth_failed` row whose directory fleetd did not find. `RemoveLogin` and `fleet box logins remove` delete a row on request. `ListLogins` carries usage figures per login.

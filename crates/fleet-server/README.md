@@ -17,7 +17,7 @@ The hosted Fleet service. It stores box state, jobs, transcripts, job timing and
 | `FleetJudge`, `FleetBatches`, `FleetCredentials` | see `crates/fleet-proto/proto/fleet/v1/fleet.proto` | client |
 | `FleetCapabilityAdmin` | `GrantCapability`, `RevokeCapability`, `ListCapabilities` | admin user API token |
 | `FleetMyBox` | `AddMyBox`, `GetMyBox` (ADR-0093): the owner is the User behind the token, the request names none. Re-reads the actor row `FOR SHARE`, 3 adds per User and 20 in total per hour, one `box_user_audit` row per add or refusal. Refuses the shared client token, a Static Box token and a Per-Box token | client scope, per-user API token of the owner |
-| `FleetLogins` | `ListLogins` (owner), `ReportLogin` (box token of the box owner) (ADR-0094) | client and box |
+| `FleetLogins` | `ListLogins` (owner, with usage figures), `RemoveLogin` (owner), `ReportLogin` and `SyncLogins` (box token of the box owner) (ADR-0094, ADR-0112) | client and box |
 | `FleetBoxShell` | `OpenShell` (box owner), `ListShellTargets` (owner, admin sees all), `ServeShell` (box token) (ADR-0090, ADR-0096) | client and box |
 
 `GET /healthz` answers on the health listener. The box and client tokens are the two static bearer tokens. A per-user API token carries a user, and the admin service accepts only a token whose user has `users.is_admin` set (ADR-0056). Every other request goes to the web UI.

@@ -17,7 +17,7 @@ use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
     AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
     GetMyBoxRequest, Job, ListLoginsReply, ListLoginsRequest, ListManagedBoxesRequest, LoginState,
-    ManagedBoxInfo, MyBoxInfo,
+    ManagedBoxInfo, MyBoxInfo, RemoveLoginRequest,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -34,9 +34,22 @@ pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<Channel, Beare
 /// A `FleetLogins` client carrying the bearer token.
 pub(crate) type LoginsClient = FleetLoginsClient<InterceptedService<Channel, Bearer>>;
 
-const LOGINS_HEADER: &str = "name\tstate\tchecked\texpires";
+const LOGINS_HEADER: &str =
+    "name\tstate\tchecked\texpires\tactive\tjobs_24h\ttokens_24h\tcost_24h_usd";
 
 const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\tretired";
+
+/// A `fleet box logins` action.
+#[derive(Debug, Subcommand)]
+pub enum LoginsAction {
+    /// Remove one of your Claude logins from the server. The files stay in the box until you
+    /// delete them there.
+    Remove {
+        /// Login name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+    },
+}
 
 /// A `fleet box` action.
 #[derive(Debug, Subcommand)]
@@ -72,8 +85,13 @@ pub enum BoxAction {
         #[command(subcommand)]
         action: crate::own_box::OwnBoxAction,
     },
-    /// List your Claude logins: name, state, last check and expiry. Needs a per-user API token.
-    Logins,
+    /// List your Claude logins: name, state, last check, expiry and the last day of use, or remove
+    /// one. Needs a per-user API token.
+    Logins {
+        /// Without an action, list the logins.
+        #[command(subcommand)]
+        action: Option<LoginsAction>,
+    },
     /// Start a box for a user. Needs an admin token.
     Create {
         /// The user's numeric id.
@@ -240,11 +258,15 @@ fn state_name(info: &ClaudeLoginInfo) -> &'static str {
 
 fn login_row(scrub: &Scrub, info: &ClaudeLoginInfo) -> String {
     format!(
-        "{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
         scrub.ident(&info.name),
         state_name(info),
         stamp_ms(info.last_checked_at_ms),
         stamp_ms(info.expires_at_ms),
+        info.active_jobs,
+        info.jobs_24h,
+        info.tokens_24h,
+        info.cost_24h_usd,
     )
 }
 
@@ -269,6 +291,55 @@ pub(crate) async fn logins(
     for info in &reply.logins {
         writeln!(out, "{}", login_row(scrub, info))?;
     }
+    Ok(())
+}
+
+const BAD_REMOVE_NAME: &str = "login name: a-z, 0-9 and hyphen, at most 32 characters";
+
+fn refuse_remove(status: &Status) -> CliError {
+    CliError::Refused(match status.code() {
+        Code::PermissionDenied => "a per-user API token is required to remove a login",
+        Code::NotFound => "you have no login of that name, list yours with: fleet box logins",
+        Code::InvalidArgument => "the server refused the login name",
+        Code::Unauthenticated => "the server refused the token",
+        Code::Unavailable => "the server is unavailable",
+        _ => "the request failed",
+    })
+}
+
+/// Removes the caller's login `name` from the server and prints how to delete its files.
+///
+/// The server row goes. The directory in the box stays: fleetd mounts the logins root read-only,
+/// so only the box user removes it, and a directory left behind is listed again by the next
+/// sweep.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for a name that is not a [`LoginName`], [`CliError::Refused`] with
+/// fixed text for a server refusal, including a name the caller does not hold, and
+/// [`CliError::Io`] when writing fails.
+pub(crate) async fn remove_login(
+    client: &mut LoginsClient,
+    scrub: &Scrub,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let name = LoginName::new(name).map_err(|_| CliError::Usage(BAD_REMOVE_NAME.to_owned()))?;
+    client
+        .remove_login(RemoveLoginRequest {
+            name: name.as_str().to_owned(),
+        })
+        .await
+        .map_err(|s| refuse_remove(&s))?;
+    writeln!(out, "removed login {}", scrub.ident(name.as_str()))?;
+    writeln!(
+        out,
+        "its files stay in your box until you delete them there, or the next sweep lists it again:"
+    )?;
+    writeln!(
+        out,
+        "  run fleet exec, choose the box, then: rm -rf ~/.claude-logins/{name}"
+    )?;
     Ok(())
 }
 

@@ -6,6 +6,10 @@ use std::str::FromStr;
 /// Most Claude logins one User may register (ADR-0087, ADR-0094).
 pub const MAX_LOGINS_PER_USER: usize = 5;
 
+/// Most names one `SyncLogins` request carries (ADR-0112). fleetd skips the sync when the logins
+/// root holds more directories than this, and the server refuses a longer list.
+pub const MAX_LOGIN_SYNC_NAMES: usize = 64;
+
 /// Longest login name, in bytes.
 pub const MAX_LOGIN_NAME_BYTES: usize = 32;
 
