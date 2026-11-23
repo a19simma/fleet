@@ -358,7 +358,7 @@ async fn refused_with(h: &Harness, alice: &Session, body: &str, code: &str, text
 async fn a_refused_box_name_alone_names_the_box_field(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    let body = format!("{}&days=30", issue_body(&alice, "laptop", "work"));
+    let body = format!("{}&days=30", issue_body(&alice, "Laptop", "work"));
     refused_with(
         &h,
         &alice,

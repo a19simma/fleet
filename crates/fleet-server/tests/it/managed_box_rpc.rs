@@ -204,7 +204,11 @@ async fn create_list_delete_cycle_audits_each_write(pool: PgPool) {
         .into_inner();
     assert_eq!(made.owner_user_id, alice);
     assert_eq!(made.state, "starting");
-    assert_eq!(made.name, format!("sbx-{}", made.id));
+    assert!(
+        made.name.len() == 10 && made.name.starts_with("sbx-"),
+        "{}",
+        made.name
+    );
     assert_eq!(rig.fake.pod_names(), vec![made.name.clone()]);
 
     let listed = boxes

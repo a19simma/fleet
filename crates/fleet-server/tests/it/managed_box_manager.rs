@@ -181,7 +181,7 @@ async fn backdate(rig: &Rig, id: i64, seconds: i32) {
 }
 
 async fn ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
-    let created = rig.manager.create_for_user(owner).await.unwrap();
+    let created = rig.manager.create_for_user(owner, None).await.unwrap();
     rig.users
         .enrol_box(
             &PodName::new(created.pod_name.as_deref().unwrap()).unwrap(),
@@ -209,7 +209,7 @@ fn spec_for(name: &str, owner: i64) -> BoxSpec {
 async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    let row = rig.manager.create_for_user(alice).await.unwrap();
+    let row = rig.manager.create_for_user(alice, None).await.unwrap();
     assert_eq!(row.state, ManagedBoxState::Starting);
     assert_eq!(row.owner_user_id, alice.get());
     assert_eq!(row.pod_name.as_deref(), Some(row.name.as_str()));
@@ -227,8 +227,8 @@ async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
 async fn a_user_with_a_live_box_gets_a_distinct_error_and_no_second_pod(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    rig.manager.create_for_user(alice).await.unwrap();
-    let again = rig.manager.create_for_user(alice).await;
+    rig.manager.create_for_user(alice, None).await.unwrap();
+    let again = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(again, Err(BoxManagerError::OwnerHasLiveBox)),
         "{again:?}"
@@ -241,7 +241,7 @@ async fn a_user_with_a_live_box_gets_a_distinct_error_and_no_second_pod(pool: Pg
 async fn an_unknown_owner_is_refused_before_the_platform_is_changed(pool: PgPool) {
     let rig = rig(pool);
     let missing = OwnerId::new(987_654).unwrap();
-    let result = rig.manager.create_for_user(missing).await;
+    let result = rig.manager.create_for_user(missing, None).await;
     assert!(
         matches!(result, Err(BoxManagerError::NoSuchOwner)),
         "{result:?}"
@@ -255,9 +255,9 @@ async fn the_slot_cap_refuses_before_any_row_or_platform_call(pool: PgPool) {
     let rig = rig_with(pool, 1, None);
     let alice = user(&rig, "alice").await;
     let bob = user(&rig, "bob").await;
-    let first = rig.manager.create_for_user(alice).await.unwrap();
+    let first = rig.manager.create_for_user(alice, None).await.unwrap();
     let calls = rig.fake.calls().len();
-    let refused = rig.manager.create_for_user(bob).await;
+    let refused = rig.manager.create_for_user(bob, None).await;
     assert!(
         matches!(refused, Err(BoxManagerError::AtCapacity)),
         "{refused:?}"
@@ -266,7 +266,7 @@ async fn the_slot_cap_refuses_before_any_row_or_platform_call(pool: PgPool) {
     assert!(!rig.fake.has_home_pvc(bob));
     assert_eq!(rig.store.list_for_owner(bob.get()).await.unwrap(), []);
     rig.manager.delete_box(first.id).await.unwrap();
-    rig.manager.create_for_user(bob).await.unwrap();
+    rig.manager.create_for_user(bob, None).await.unwrap();
 }
 
 #[sqlx::test]
@@ -275,7 +275,7 @@ async fn a_failing_pvc_marks_failed_start_and_frees_the_owner(pool: PgPool) {
     let alice = user(&rig, "alice").await;
     rig.fake
         .inject_error(Op::EnsureHomePvc, PlatformError::Unavailable);
-    let failed = rig.manager.create_for_user(alice).await;
+    let failed = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(
             failed,
@@ -289,7 +289,7 @@ async fn a_failing_pvc_marks_failed_start_and_frees_the_owner(pool: PgPool) {
     assert_eq!(rows[0].retire_reason.as_deref(), Some("create_failed"));
     assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
     assert_eq!(stuck_rows(&rig).await, 0);
-    rig.manager.create_for_user(alice).await.unwrap();
+    rig.manager.create_for_user(alice, None).await.unwrap();
 }
 
 #[sqlx::test]
@@ -298,7 +298,7 @@ async fn a_failing_pod_create_after_the_pvc_cleans_up_and_keeps_the_pvc(pool: Pg
     let alice = user(&rig, "alice").await;
     rig.fake
         .inject_error(Op::CreatePod, PlatformError::Rejected);
-    let failed = rig.manager.create_for_user(alice).await;
+    let failed = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(
             failed,
@@ -328,7 +328,7 @@ async fn a_failing_record_after_the_pod_exists_deletes_the_pod(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
     let bob = user(&rig, "bob").await;
-    let squatter = rig.store.create(bob.get()).await.unwrap();
+    let squatter = rig.store.create(bob.get(), None).await.unwrap();
     rig.store
         .record_pod(
             squatter.id,
@@ -337,7 +337,7 @@ async fn a_failing_record_after_the_pod_exists_deletes_the_pod(pool: PgPool) {
         )
         .await
         .unwrap();
-    let failed = rig.manager.create_for_user(alice).await;
+    let failed = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(
             failed,
@@ -360,7 +360,7 @@ async fn a_failed_cleanup_delete_still_returns_the_original_cause(pool: PgPool) 
     rig.fake.inject_error(Op::CreatePod, PlatformError::Timeout);
     rig.fake
         .inject_error(Op::DeletePod, PlatformError::Unavailable);
-    let failed = rig.manager.create_for_user(alice).await;
+    let failed = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(
             failed,
@@ -458,7 +458,7 @@ async fn delete_of_a_lost_box_still_revokes_its_token(pool: PgPool) {
 async fn delete_of_a_requested_row_goes_straight_to_gone(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    let row = rig.store.create(alice.get()).await.unwrap();
+    let row = rig.store.create(alice.get(), None).await.unwrap();
     let done = rig.manager.delete_box(row.id).await.unwrap();
     assert_eq!(done.state, ManagedBoxState::Gone);
     assert_eq!(done.retire_reason.as_deref(), Some("deleted"));
@@ -482,7 +482,7 @@ async fn every_operation_is_busy_while_the_lock_is_held_elsewhere(pool: PgPool) 
     let row = ready(&rig, user(&rig, "bob").await).await;
     let tx = hold_lock(&pool).await;
     assert!(matches!(
-        rig.manager.create_for_user(alice).await,
+        rig.manager.create_for_user(alice, None).await,
         Err(BoxManagerError::Busy)
     ));
     assert!(matches!(
@@ -496,7 +496,7 @@ async fn every_operation_is_busy_while_the_lock_is_held_elsewhere(pool: PgPool) 
     assert_eq!(rig.store.list_for_owner(alice.get()).await.unwrap(), []);
     assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
     tx.commit().await.unwrap();
-    rig.manager.create_for_user(alice).await.unwrap();
+    rig.manager.create_for_user(alice, None).await.unwrap();
     rig.manager.delete_box(row.id).await.unwrap();
     rig.manager.reconcile_once().await.unwrap();
 }
@@ -516,11 +516,11 @@ async fn a_second_call_during_a_running_create_is_busy_and_the_lock_is_released_
     let bob = user(&rig, "bob").await;
     let first = {
         let manager = Arc::clone(&rig.manager);
-        tokio::spawn(async move { manager.create_for_user(alice).await })
+        tokio::spawn(async move { manager.create_for_user(alice, None).await })
     };
     timeout(OUTER, entered.notified()).await.unwrap();
     assert!(matches!(
-        rig.manager.create_for_user(bob).await,
+        rig.manager.create_for_user(bob, None).await,
         Err(BoxManagerError::Busy)
     ));
     assert!(matches!(
@@ -533,7 +533,7 @@ async fn a_second_call_during_a_running_create_is_busy_and_the_lock_is_released_
     assert_eq!(rig.store.list_for_owner(bob.get()).await.unwrap(), []);
     let after = tokio::spawn({
         let manager = Arc::clone(&rig.manager);
-        async move { manager.create_for_user(bob).await }
+        async move { manager.create_for_user(bob, None).await }
     });
     timeout(OUTER, entered.notified()).await.unwrap();
     release.notify_one();
@@ -545,12 +545,12 @@ async fn reconcile_fails_a_starting_box_past_the_bound_and_spares_a_fresh_one(po
     let rig = rig(pool);
     let slow = rig
         .manager
-        .create_for_user(user(&rig, "alice").await)
+        .create_for_user(user(&rig, "alice").await, None)
         .await
         .unwrap();
     let fresh = rig
         .manager
-        .create_for_user(user(&rig, "bob").await)
+        .create_for_user(user(&rig, "bob").await, None)
         .await
         .unwrap();
     backdate(&rig, slow.id, i32::try_from(START_BOUND_SECS).unwrap() + 30).await;
@@ -603,7 +603,7 @@ async fn reconcile_marks_lost_when_the_pod_vanished_and_revokes_tokens(pool: PgP
     let enrolled = ready(&rig, user(&rig, "alice").await).await;
     let waiting = rig
         .manager
-        .create_for_user(user(&rig, "bob").await)
+        .create_for_user(user(&rig, "bob").await, None)
         .await
         .unwrap();
     rig.fake.delete_pod(&pod_name(&enrolled)).await.unwrap();
@@ -637,7 +637,7 @@ async fn reconcile_deletes_labelled_pods_with_no_live_row(pool: PgPool) {
         .create_pod(&spec_for("sbx-99999", 7))
         .await
         .unwrap();
-    let retired = rig.manager.create_for_user(alice).await.unwrap();
+    let retired = rig.manager.create_for_user(alice, None).await.unwrap();
     rig.manager.delete_box(retired.id).await.unwrap();
     rig.fake
         .create_pod(&pod_spec(&retired, alice))
@@ -664,8 +664,8 @@ async fn reconcile_fails_interrupted_creates_and_deletes_their_pods(pool: PgPool
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
     let bob = user(&rig, "bob").await;
-    let requested = rig.store.create(alice.get()).await.unwrap();
-    let creating = rig.store.create(bob.get()).await.unwrap();
+    let requested = rig.store.create(alice.get(), None).await.unwrap();
+    let creating = rig.store.create(bob.get(), None).await.unwrap();
     rig.store
         .set_state(creating.id, ManagedBoxState::Creating, None)
         .await
@@ -699,12 +699,12 @@ async fn reconcile_finishes_a_draining_box_whose_pod_is_gone_and_spares_one_with
     let rig = rig(pool);
     let a = rig
         .manager
-        .create_for_user(user(&rig, "alice").await)
+        .create_for_user(user(&rig, "alice").await, None)
         .await
         .unwrap();
     let b = rig
         .manager
-        .create_for_user(user(&rig, "bob").await)
+        .create_for_user(user(&rig, "bob").await, None)
         .await
         .unwrap();
     for row in [&a, &b] {
@@ -751,7 +751,7 @@ async fn reconcile_treats_a_failed_or_succeeded_pod_as_gone(pool: PgPool) {
     let enrolled = ready(&rig, user(&rig, "alice").await).await;
     let waiting = rig
         .manager
-        .create_for_user(user(&rig, "bob").await)
+        .create_for_user(user(&rig, "bob").await, None)
         .await
         .unwrap();
     assert!(rig.fake.set_phase(enrolled.name.as_str(), PodPhase::Failed));
@@ -773,7 +773,7 @@ async fn reconcile_treats_a_failed_or_succeeded_pod_as_gone(pool: PgPool) {
     assert_eq!(active_tokens(&rig, enrolled.name.as_str()).await, 0);
     assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
     let owner = user(&rig, "carol").await;
-    assert!(rig.manager.create_for_user(owner).await.is_ok());
+    assert!(rig.manager.create_for_user(owner, None).await.is_ok());
 }
 
 #[sqlx::test]
@@ -809,7 +809,7 @@ async fn pods_the_rows_do_not_cover_still_take_a_slot(pool: PgPool) {
         .await
         .unwrap();
     let alice = user(&rig, "alice").await;
-    let refused = rig.manager.create_for_user(alice).await;
+    let refused = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(refused, Err(BoxManagerError::AtCapacity)),
         "{refused:?}"
@@ -819,7 +819,7 @@ async fn pods_the_rows_do_not_cover_still_take_a_slot(pool: PgPool) {
         0
     );
     rig.fake.set_phase("sbx-99999", PodPhase::Succeeded);
-    assert!(rig.manager.create_for_user(alice).await.is_ok());
+    assert!(rig.manager.create_for_user(alice, None).await.is_ok());
 }
 
 #[sqlx::test]
@@ -827,7 +827,7 @@ async fn reconcile_changes_nothing_when_the_pods_cannot_be_listed(pool: PgPool) 
     let rig = rig(pool);
     let row = rig
         .manager
-        .create_for_user(user(&rig, "alice").await)
+        .create_for_user(user(&rig, "alice").await, None)
         .await
         .unwrap();
     rig.fake.delete_pod(&pod_name(&row)).await.unwrap();
@@ -851,7 +851,7 @@ async fn a_failed_pod_delete_is_counted_and_retried_next_pass(pool: PgPool) {
     let rig = rig(pool);
     let slow = rig
         .manager
-        .create_for_user(user(&rig, "alice").await)
+        .create_for_user(user(&rig, "alice").await, None)
         .await
         .unwrap();
     backdate(&rig, slow.id, i32::try_from(START_BOUND_SECS).unwrap() + 30).await;
@@ -877,7 +877,7 @@ async fn a_failed_orphan_delete_does_not_stop_the_other_work(pool: PgPool) {
     let rig = rig(pool);
     let waiting = rig
         .manager
-        .create_for_user(user(&rig, "alice").await)
+        .create_for_user(user(&rig, "alice").await, None)
         .await
         .unwrap();
     rig.fake
@@ -959,4 +959,26 @@ async fn the_reconciler_does_not_start_when_stop_is_already_set(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(rig.fake.calls(), []);
+}
+
+#[sqlx::test]
+async fn a_pod_clash_on_create_does_not_delete_the_other_pod(pool: PgPool) {
+    let rig = rig(pool);
+    let alice = user(&rig, "alice").await;
+    rig.fake
+        .inject_error(Op::CreatePod, PlatformError::AlreadyExists);
+    let failed = rig.manager.create_for_user(alice, None).await;
+    assert!(
+        matches!(
+            failed,
+            Err(BoxManagerError::Platform(PlatformError::AlreadyExists))
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rig.fake.calls(),
+        [Op::ListPods, Op::EnsureHomePvc, Op::CreatePod]
+    );
+    let rows = rig.store.list_for_owner(alice.get()).await.unwrap();
+    assert_eq!(rows[0].state, ManagedBoxState::FailedStart);
 }

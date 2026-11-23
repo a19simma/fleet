@@ -1414,11 +1414,12 @@ async fn run_box_admin(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     match action {
-        box_cmd::BoxAction::Add => {
+        box_cmd::BoxAction::Add { name } => {
             let mut session = session(env, timeouts).await?;
-            box_cmd::add(&mut session.my_box, &session.scrub, out).await
+            box_cmd::add(&mut session.my_box, &session.scrub, name, out).await
         }
         box_cmd::BoxAction::Setup {
+            name,
             no_smoke,
             login,
             repo,
@@ -1431,6 +1432,7 @@ async fn run_box_admin(
                 .transpose()
                 .map_err(|err| CliError::Usage(err.to_string()))?;
             let options = setup::Options {
+                name,
                 smoke: !no_smoke,
                 login,
                 repo,

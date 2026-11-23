@@ -30,24 +30,35 @@ fn info(name: &str, state: &str) -> MyBoxInfo {
 #[derive(Clone)]
 struct Stub {
     add: Result<MyBoxInfo, Status>,
-    existing: MyBoxInfo,
+    existing: Option<MyBoxInfo>,
     seen: Arc<Mutex<Vec<&'static str>>>,
+    asked_name: Arc<Mutex<Option<String>>>,
 }
 
 #[tonic::async_trait]
 impl FleetMyBox for Stub {
-    async fn add_my_box(&self, _: Request<AddMyBoxRequest>) -> Result<Response<MyBoxInfo>, Status> {
+    async fn add_my_box(
+        &self,
+        request: Request<AddMyBoxRequest>,
+    ) -> Result<Response<MyBoxInfo>, Status> {
         self.seen.lock().unwrap().push("add");
+        *self.asked_name.lock().unwrap() = request.into_inner().name;
         self.add.clone().map(Response::new)
     }
 
     async fn get_my_box(&self, _: Request<GetMyBoxRequest>) -> Result<Response<MyBoxInfo>, Status> {
         self.seen.lock().unwrap().push("get");
-        Ok(Response::new(self.existing.clone()))
+        self.existing
+            .clone()
+            .map(Response::new)
+            .ok_or_else(|| Status::not_found("none"))
     }
 }
 
-async fn run_add(stub: Stub) -> Result<(Result<(), CliError>, String), Box<dyn std::error::Error>> {
+async fn run_add(
+    stub: Stub,
+    extra: &[&str],
+) -> Result<(Result<(), CliError>, String), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(
@@ -55,7 +66,9 @@ async fn run_add(stub: Stub) -> Result<(Result<(), CliError>, String), Box<dyn s
             .add_service(FleetMyBoxServer::new(stub))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let parsed = Cli::try_parse_from(["fleet", "--server", &url, "box", "add"])?;
+    let mut argv = vec!["fleet", "--server", &url, "box", "add"];
+    argv.extend_from_slice(extra);
+    let parsed = Cli::try_parse_from(argv)?;
     let env: HashMap<String, String> =
         HashMap::from([("FLEET_CLIENT_TOKEN".to_owned(), API_TOKEN.to_owned())]);
     let mut out = Vec::new();
@@ -74,10 +87,11 @@ async fn run_add(stub: Stub) -> Result<(Result<(), CliError>, String), Box<dyn s
 async fn add_prints_the_new_box_name_and_state() -> TestResult {
     let stub = Stub {
         add: Ok(info("sbx-4", "starting")),
-        existing: info("sbx-9", "ready"),
+        existing: Some(info("sbx-9", "ready")),
         seen: Arc::default(),
+        asked_name: Arc::default(),
     };
-    let (result, out) = run_add(stub.clone()).await?;
+    let (result, out) = run_add(stub.clone(), &[]).await?;
     result?;
     assert_eq!(out, "sbx-4\tstarting\n");
     assert_eq!(*stub.seen.lock().unwrap(), ["add"]);
@@ -88,12 +102,74 @@ async fn add_prints_the_new_box_name_and_state() -> TestResult {
 async fn add_with_a_box_already_present_prints_it_and_exits_zero() -> TestResult {
     let stub = Stub {
         add: Err(Status::already_exists("x")),
-        existing: info("sbx-9", "ready"),
+        existing: Some(info("sbx-9", "ready")),
         seen: Arc::default(),
+        asked_name: Arc::default(),
     };
-    let (result, out) = run_add(stub.clone()).await?;
+    let (result, out) = run_add(stub.clone(), &[]).await?;
     result?;
     assert_eq!(out, "you already have box sbx-9 (ready)\n");
     assert_eq!(*stub.seen.lock().unwrap(), ["add", "get"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_sends_the_chosen_name() -> TestResult {
+    let stub = Stub {
+        add: Ok(info("dev", "starting")),
+        existing: None,
+        seen: Arc::default(),
+        asked_name: Arc::default(),
+    };
+    let (result, out) = run_add(stub.clone(), &["--name", "dev"]).await?;
+    result?;
+    assert_eq!(out, "dev\tstarting\n");
+    assert_eq!(stub.asked_name.lock().unwrap().as_deref(), Some("dev"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_without_a_name_sends_none() -> TestResult {
+    let stub = Stub {
+        add: Ok(info("sbx-0a1b2c", "starting")),
+        existing: None,
+        seen: Arc::default(),
+        asked_name: Arc::default(),
+    };
+    run_add(stub.clone(), &[]).await?.0?;
+    assert_eq!(*stub.asked_name.lock().unwrap(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_taken_name_is_refused_with_fixed_text() -> TestResult {
+    let stub = Stub {
+        add: Err(Status::already_exists("dev is held by bob")),
+        existing: None,
+        seen: Arc::default(),
+        asked_name: Arc::default(),
+    };
+    let (result, out) = run_add(stub, &["--name", "dev"]).await?;
+    assert!(matches!(
+        result,
+        Err(CliError::Refused(text)) if text == fleet_core::NAME_TAKEN_TEXT
+    ));
+    assert_eq!(out, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_name_shows_the_name_rule() -> TestResult {
+    let stub = Stub {
+        add: Err(Status::invalid_argument("echo of Bad_Name")),
+        existing: None,
+        seen: Arc::default(),
+        asked_name: Arc::default(),
+    };
+    let (result, _) = run_add(stub, &["--name", "Bad_Name"]).await?;
+    assert!(matches!(
+        result,
+        Err(CliError::Refused(text)) if text == fleet_core::BAD_CUSTOM_NAME_TEXT
+    ));
     Ok(())
 }

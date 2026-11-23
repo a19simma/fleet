@@ -2369,7 +2369,11 @@ service FleetMyBox {
   rpc GetMyBox(GetMyBoxRequest) returns (MyBoxInfo);
 }
 
-message AddMyBoxRequest {}
+// `name` is the box name the user chose: 1 to 24 bytes of a-z, 0-9 and hyphen, not starting
+// with `box-`, `sbx-` or `own-`. Unset, the server generates `sbx-<six hex digits>`.
+message AddMyBoxRequest {
+  optional string name = 1;
+}
 
 message GetMyBoxRequest {}
 

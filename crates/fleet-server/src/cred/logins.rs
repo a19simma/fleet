@@ -5,7 +5,7 @@
 //! credentials file. [`Logins::report`] takes the user id and box name of a per-Box token. It
 //! locks the token's user row `FOR UPDATE`, which re-reads the actor and serialises the cap check,
 //! then re-reads the box under `FOR SHARE` and refuses a box the user does not own. A Managed
-//! Box (`sbx-`) or an enrolled Own Box (`own-`) qualifies, and the reporting box name is stored
+//! Box (generated `sbx-` or chosen name) or an enrolled Own Box (`own-`) qualifies, and the reporting box name is stored
 //! in `login_box`, which pins a Login Job to an Own Box (ADR-0095).
 
 use fleet_core::{LoginName, MAX_LOGINS_PER_USER};

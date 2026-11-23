@@ -432,16 +432,16 @@ mod tests {
     async fn invalid_box_name_is_invalid_argument() {
         let addr = spawn();
         let mut client = ingest(addr, Header::right());
-        let err = client.heartbeat(heartbeat("alpha")).await.unwrap_err();
+        let err = client.heartbeat(heartbeat("Alpha")).await.unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         let err = client
-            .heartbeat(heartbeat("secret-raw-input"))
+            .heartbeat(heartbeat("Secret-Raw-Input"))
             .await
             .unwrap_err();
         assert_eq!(err.message(), "invalid box name");
-        assert!(!err.message().contains("secret-raw-input"));
+        assert!(!err.message().contains("Secret-Raw-Input"));
         let err = client
-            .push_events(push(vec![wire_event(1, "alpha", "{}")]))
+            .push_events(push(vec![wire_event(1, "Alpha", "{}")]))
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
@@ -481,12 +481,12 @@ mod tests {
         let addr = spawn();
         let mut client = ingest(addr, Header::right());
         let err = client
-            .push_events(push(vec![wire_event(1, "raw-secret-name", "{}")]))
+            .push_events(push(vec![wire_event(1, "Raw-Secret-Name", "{}")]))
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(
-            !err.message().contains("raw-secret-name"),
+            !err.message().contains("Raw-Secret-Name"),
             "{}",
             err.message()
         );

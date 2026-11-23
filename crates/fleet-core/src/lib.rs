@@ -34,7 +34,7 @@ pub mod tools;
 pub mod transcript;
 mod validate;
 
-pub use box_name::BoxName;
+pub use box_name::{BAD_CUSTOM_NAME_TEXT, BoxName, MAX_CUSTOM_NAME_BYTES, NAME_TAKEN_TEXT};
 pub use credential::GITHUB_INSTALLATION_TOKEN_PREFIX;
 pub use ct::constant_time_eq;
 pub use envelope::{Envelope, Identity, Priority, SCHEMA_VERSION, Source, kind};

@@ -757,7 +757,7 @@ mod tests {
         let good = v1::Envelope::from(&sample());
 
         let mut wire = good.clone();
-        wire.r#box = "other".into();
+        wire.r#box = "Other".into();
         assert_eq!(Envelope::try_from(wire), Err(ConvertError::InvalidBox));
 
         let mut wire = good.clone();
@@ -785,13 +785,13 @@ mod tests {
     #[test]
     fn invalid_box_message_does_not_echo_the_input() {
         let mut wire = v1::Envelope::from(&sample());
-        wire.r#box = "secret-raw-input".into();
+        wire.r#box = "Secret-Raw-Input".into();
         let message = match Envelope::try_from(wire) {
             Err(err) => err.to_string(),
             Ok(_) => String::new(),
         };
         assert!(message.contains("invalid box name"), "{message}");
-        assert!(!message.contains("secret-raw-input"), "{message}");
+        assert!(!message.contains("Secret-Raw-Input"), "{message}");
     }
 
     #[test]
@@ -801,7 +801,7 @@ mod tests {
             Ok(box_name())
         );
         assert_eq!(
-            validate_box("secret-raw-input"),
+            validate_box("Secret-Raw-Input"),
             Err(ConvertError::InvalidBox)
         );
     }

@@ -26,7 +26,7 @@ use fleet_proto::v1::{
 use tokio::time::{sleep, timeout};
 use tonic::Code;
 
-use super::box_cmd::{LoginsClient, MyBoxClient, refuse_logins, refuse_own};
+use super::box_cmd::{LoginsClient, MyBoxClient, existing_box, refuse_logins, refuse_own};
 use super::exec::bounded;
 use super::setup_token::{self, SetupToken};
 use super::{CliError, Client, Scrub, Session, batch, exec, repo, state_name};
@@ -148,7 +148,8 @@ pub(crate) trait BoxApi {
     /// The live box, or `None` when the caller has none.
     fn get(&mut self) -> impl Future<Output = Result<Option<BoxView>, CliError>> + Send;
     /// Adds the caller's box.
-    fn add(&mut self) -> impl Future<Output = Result<BoxView, CliError>> + Send;
+    fn add(&mut self, name: Option<&str>)
+    -> impl Future<Output = Result<BoxView, CliError>> + Send;
 }
 
 /// Lists the caller's Claude logins.
@@ -209,6 +210,7 @@ pub(crate) struct Deps<B, L, S, J, P> {
 /// What the User asked for.
 #[derive(Debug, Clone)]
 pub(crate) struct Options {
+    pub(crate) name: Option<String>,
     pub(crate) smoke: bool,
     pub(crate) login: Option<LoginName>,
     pub(crate) repo: Option<String>,
@@ -319,6 +321,7 @@ async fn wait_for_box<B: BoxApi>(api: &mut B, limits: Limits) -> Result<BoxView,
 
 async fn box_step<B: BoxApi>(
     api: &mut B,
+    name: Option<&str>,
     limits: Limits,
     scrub: &Scrub,
     out: &mut impl Write,
@@ -327,7 +330,7 @@ async fn box_step<B: BoxApi>(
         view
     } else {
         writeln!(out, "no box yet, adding one")?;
-        api.add().await?
+        api.add(name).await?
     };
     let name = scrub.ident(&view.name);
     match view.phase {
@@ -630,7 +633,7 @@ where
         jobs,
         prompt,
     } = deps;
-    box_step(boxes, limits, scrub, out).await?;
+    box_step(boxes, options.name.as_deref(), limits, scrub, out).await?;
     let login = login_step((logins, shell, prompt), options, limits, out).await?;
     git_and_secrets_step(out)?;
     let mut smoke = smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
@@ -677,14 +680,14 @@ impl BoxApi for RealBoxes {
         }
     }
 
-    async fn add(&mut self) -> Result<BoxView, CliError> {
-        match bounded(self.deadline, self.client.add_my_box(AddMyBoxRequest {})).await? {
+    async fn add(&mut self, name: Option<&str>) -> Result<BoxView, CliError> {
+        let request = AddMyBoxRequest {
+            name: name.map(str::to_owned),
+        };
+        match bounded(self.deadline, self.client.add_my_box(request)).await? {
             Ok(reply) => Ok(box_view(&reply.into_inner())),
             Err(status) if status.code() == Code::AlreadyExists => {
-                let info = bounded(self.deadline, self.client.get_my_box(GetMyBoxRequest {}))
-                    .await?
-                    .map_err(|status| refuse_own(&status))?
-                    .into_inner();
+                let info = bounded(self.deadline, existing_box(&mut self.client)).await??;
                 Ok(box_view(&info))
             }
             Err(status) => Err(refuse_own(&status)),
@@ -981,7 +984,10 @@ mod tests {
             std::future::ready(Ok(next(&mut self.script).flatten()))
         }
 
-        fn add(&mut self) -> impl Future<Output = Result<BoxView, CliError>> + Send {
+        fn add(
+            &mut self,
+            _: Option<&str>,
+        ) -> impl Future<Output = Result<BoxView, CliError>> + Send {
             note(&self.log, "add");
             std::future::ready(Ok(view("starting")))
         }
@@ -1118,6 +1124,7 @@ mod tests {
 
     fn options(smoke: bool, login: Option<&str>) -> Result<Options, CliError> {
         Ok(Options {
+            name: None,
             smoke,
             login: login
                 .map(LoginName::new)

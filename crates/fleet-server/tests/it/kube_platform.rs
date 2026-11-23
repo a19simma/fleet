@@ -500,7 +500,7 @@ async fn list_pods_skips_a_malformed_item_and_keeps_the_rest() {
     let bad = [
         item("sbx-1", None, Some("sbx-1"), Some("Running")),
         item("sbx-1", Some("u"), None, Some("Running")),
-        item("sbx-1", Some("u"), Some("not-a-box"), Some("Running")),
+        item("sbx-1", Some("u"), Some("Not-A-Box"), Some("Running")),
         item("sbx-1", Some("u"), Some("sbx-1\n"), Some("Running")),
         json!({"metadata": {"uid": "u", "labels": {LABEL_MANAGED_BOX: "sbx-1"}}}),
     ];

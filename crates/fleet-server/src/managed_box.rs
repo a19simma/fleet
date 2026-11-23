@@ -3,8 +3,9 @@
 //!
 //! [`ManagedBoxes`] creates a row for an owner, records the pod the server created, moves the
 //! state and reads rows. A user has at most one live row: the partial unique index
-//! `managed_box_one_live_per_owner` refuses a second. The row name is `sbx-<id>` and the
-//! database derives it from the id, so no row exists without it. The move to `ready` belongs
+//! `managed_box_one_live_per_owner` refuses a second. The row name is `sbx-<six hex digits>`
+//! from [`mint_name`], or a name the owner chose, and `managed_box_name_key` keeps it unique.
+//! The integer id stays the key; nothing derives it from the name. The move to `ready` belongs
 //! to [`crate::cred::users::Users::enrol_box`] and [`ManagedBoxes::set_state`] refuses it.
 //!
 //! A `paused` row (ADR-0111) has no pod. It stays live for the unique index, so its owner
@@ -13,9 +14,11 @@
 //! owner's volume clocks, and [`ManagedBoxes::set_state`] refuses both.
 
 use std::fmt;
+use std::sync::Arc;
 
 use fleet_core::BoxName;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 /// Longest pod name, in bytes: a DNS-1123 subdomain.
 pub const MAX_POD_NAME_BYTES: usize = 253;
@@ -41,7 +44,7 @@ macro_rules! columns {
 }
 
 const INSERT: &str = concat!(
-    "INSERT INTO managed_box (owner_user_id) VALUES ($1) RETURNING ",
+    "INSERT INTO managed_box (owner_user_id, name) VALUES ($1, $2) RETURNING ",
     columns!()
 );
 const RECORD_POD: &str = concat!(
@@ -304,6 +307,8 @@ pub enum ManagedBoxError {
     NoSuchOwner,
     /// The owner already has a live Managed Box.
     OwnerHasLiveBox,
+    /// Another box already has the chosen name, or every generated name clashed.
+    NameTaken,
     /// No Managed Box has the id.
     NoSuchBox,
     /// The row is not in a state the operation moves from, or the target is not allowed.
@@ -319,6 +324,7 @@ impl fmt::Display for ManagedBoxError {
         f.write_str(match self {
             Self::NoSuchOwner => "no such user",
             Self::OwnerHasLiveBox => "the user already has a managed box",
+            Self::NameTaken => "the box name is taken",
             Self::NoSuchBox => "no such managed box",
             Self::BadTransition => "managed box state change refused",
             Self::PodUidTaken => "pod uid already recorded",
@@ -342,7 +348,7 @@ pub struct ManagedBox {
     pub id: i64,
     /// The user the box serves.
     pub owner_user_id: i64,
-    /// The box name, `sbx-<id>`.
+    /// The box name: generated `sbx-<hex>`, chosen by the owner, or an older `sbx-<id>`.
     pub name: BoxName,
     /// The pod the server created, once recorded.
     pub pod_name: Option<String>,
@@ -447,33 +453,87 @@ fn row(r: Row) -> Result<ManagedBox, ManagedBoxError> {
     })
 }
 
+/// Where generated box names get their randomness: one UUID per call.
+pub type UuidSource = Arc<dyn Fn() -> Uuid + Send + Sync>;
+
+/// Most generated names tried for one insert before the insert gives up.
+pub const NAME_ATTEMPTS: usize = 8;
+
+const NAME_KEY: &str = "managed_box_name_key";
+
+/// Mints the generated box name `sbx-<six hex digits>` from the last three bytes of a UUID.
+///
+/// The UUID comes from `next`, a `UUIDv7` in the server, so the leading timestamp digits are
+/// dropped and only the random tail names the box.
+pub fn mint_name(next: &(dyn Fn() -> Uuid + Send + Sync)) -> BoxName {
+    BoxName::generated(*next().as_bytes())
+}
+
 /// Reads and writes `managed_box` rows.
 #[derive(Clone)]
 pub struct ManagedBoxes {
     pool: PgPool,
+    uuids: UuidSource,
 }
 
 impl ManagedBoxes {
-    /// A store over `pool`.
-    pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
+    /// A store over `pool` that names boxes from fresh `UUIDv7` values.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            uuids: Arc::new(Uuid::now_v7),
+        }
     }
 
-    /// Inserts a `requested` row for `owner_user_id`. The database sets the name to
-    /// `sbx-<id>` in the same statement.
+    /// Replaces the source of generated names.
+    #[must_use]
+    pub fn with_uuid_source(mut self, uuids: UuidSource) -> Self {
+        self.uuids = uuids;
+        self
+    }
+
+    /// Inserts a `requested` row for `owner_user_id` named `chosen`, or named by
+    /// [`mint_name`] when `chosen` is `None`. A generated name that clashes is replaced and the
+    /// insert retried, up to [`NAME_ATTEMPTS`] times.
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::OwnerHasLiveBox`] when the owner has a non-terminal row,
+    /// [`ManagedBoxError::NameTaken`] when `chosen` is in use or every generated name clashed,
     /// [`ManagedBoxError::NoSuchOwner`] and [`ManagedBoxError::Db`].
-    pub async fn create(&self, owner_user_id: i64) -> Result<ManagedBox, ManagedBoxError> {
+    pub async fn create(
+        &self,
+        owner_user_id: i64,
+        chosen: Option<&BoxName>,
+    ) -> Result<ManagedBox, ManagedBoxError> {
+        let attempts = if chosen.is_some() { 1 } else { NAME_ATTEMPTS };
+        for _ in 0..attempts {
+            let name = chosen.cloned().unwrap_or_else(|| mint_name(&*self.uuids));
+            match self.insert(owner_user_id, &name).await {
+                Err(ManagedBoxError::NameTaken) => {}
+                other => return other,
+            }
+        }
+        Err(ManagedBoxError::NameTaken)
+    }
+
+    async fn insert(
+        &self,
+        owner_user_id: i64,
+        name: &BoxName,
+    ) -> Result<ManagedBox, ManagedBoxError> {
         let inserted: Row = sqlx::query_as(INSERT)
             .bind(owner_user_id)
+            .bind(name.as_str())
             .fetch_one(&self.pool)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db) if db.is_unique_violation() => {
-                    ManagedBoxError::OwnerHasLiveBox
+                    if db.constraint() == Some(NAME_KEY) {
+                        ManagedBoxError::NameTaken
+                    } else {
+                        ManagedBoxError::OwnerHasLiveBox
+                    }
                 }
                 sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
                     ManagedBoxError::NoSuchOwner

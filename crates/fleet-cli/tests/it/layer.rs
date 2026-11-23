@@ -412,13 +412,13 @@ async fn an_invalid_box_name_is_a_usage_error_and_sends_nothing() {
     let fake = Fake::new(Reply::Ok);
     let addr = serve(fake.clone()).await;
     for args in [
-        ["layer", "show", "box", "laptop"],
+        ["layer", "show", "box", "Laptop"],
         ["layer", "pull", "box", concat!("box-", "1\n")],
     ] {
         let (result, out) = home.cli(addr, &args).await;
         let (code, message) = refusal(result);
         assert_eq!((code, message.as_str()), (2, INVALID_BOX));
-        assert!(!message.contains("laptop"));
+        assert!(!message.contains("Laptop"));
         assert_eq!(out, "");
     }
     assert_eq!(fake.calls(), Calls::new());

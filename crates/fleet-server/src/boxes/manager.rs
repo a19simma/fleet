@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use fleet_core::BoxName;
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
@@ -73,6 +74,8 @@ pub enum BoxManagerError {
     NoSuchOwner,
     /// The owner already has a live box.
     OwnerHasLiveBox,
+    /// The chosen box name is in use, or every generated name clashed.
+    NameTaken,
     /// No box has the id.
     NoSuchBox,
     /// The platform call failed.
@@ -88,6 +91,7 @@ impl fmt::Display for BoxManagerError {
             Self::AtCapacity => "no free box slot",
             Self::NoSuchOwner => "no such user",
             Self::OwnerHasLiveBox => "the user already has a managed box",
+            Self::NameTaken => "the box name is taken",
             Self::NoSuchBox => "no such managed box",
             Self::Platform(e) => e.reason(),
             Self::Store(_) => "managed box store error",
@@ -108,6 +112,7 @@ impl From<ManagedBoxError> for BoxManagerError {
         match e {
             ManagedBoxError::NoSuchOwner => Self::NoSuchOwner,
             ManagedBoxError::OwnerHasLiveBox => Self::OwnerHasLiveBox,
+            ManagedBoxError::NameTaken => Self::NameTaken,
             ManagedBoxError::NoSuchBox => Self::NoSuchBox,
             other => Self::Store(other),
         }
@@ -212,8 +217,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// platform.
 pub trait BoxControl: Send + Sync {
     /// See [`BoxManager::create_for_user`].
-    fn create_for_user(&self, owner: OwnerId)
-    -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
+    fn create_for_user(
+        &self,
+        owner: OwnerId,
+        name: Option<BoxName>,
+    ) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
 
     /// See [`BoxManager::delete_box`].
     fn delete_box(&self, box_id: i64) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>>;
@@ -313,22 +321,30 @@ impl<P: BoxPlatform> BoxManager<P> {
     ///
     /// Returns [`BoxManagerError::Busy`], [`BoxManagerError::AtCapacity`],
     /// [`BoxManagerError::NoSuchOwner`], [`BoxManagerError::OwnerHasLiveBox`],
-    /// [`BoxManagerError::Platform`] and [`BoxManagerError::Store`].
-    pub async fn create_for_user(&self, owner: OwnerId) -> Result<ManagedBox, BoxManagerError> {
+    /// [`BoxManagerError::NameTaken`], [`BoxManagerError::Platform`] and [`BoxManagerError::Store`].
+    pub async fn create_for_user(
+        &self,
+        owner: OwnerId,
+        name: Option<BoxName>,
+    ) -> Result<ManagedBox, BoxManagerError> {
         let lock = self.lock().await?;
-        let result = self.create_locked(owner).await;
+        let result = self.create_locked(owner, name.as_ref()).await;
         Self::release(lock).await;
         result
     }
 
-    async fn create_locked(&self, owner: OwnerId) -> Result<ManagedBox, BoxManagerError> {
+    async fn create_locked(
+        &self,
+        owner: OwnerId,
+        name: Option<&BoxName>,
+    ) -> Result<ManagedBox, BoxManagerError> {
         if self.store.live_for_owner(owner.get()).await?.is_some() {
             return Err(BoxManagerError::OwnerHasLiveBox);
         }
         if !self.has_free_slot().await? {
             return Err(BoxManagerError::AtCapacity);
         }
-        let row = self.store.create(owner.get()).await?;
+        let row = self.store.create(owner.get(), name).await?;
         let Ok(spec) = BoxSpec::new(row.name.as_str(), owner.get()) else {
             self.abandon(&row, None, Why::CreateFailed).await;
             return Err(BoxManagerError::Store(ManagedBoxError::BadTransition));
@@ -352,8 +368,9 @@ impl<P: BoxPlatform> BoxManager<P> {
         let created = match self.platform.create_pod(&spec).await {
             Ok(created) => created,
             Err(e) => {
-                self.abandon(&row, Some(spec.box_name()), Why::CreateFailed)
-                    .await;
+                let foreign = matches!(e, PlatformError::AlreadyExists);
+                let pod = (!foreign).then(|| spec.box_name());
+                self.abandon(&row, pod, Why::CreateFailed).await;
                 return Err(e.into());
             }
         };
@@ -895,8 +912,9 @@ impl<P: BoxPlatform + 'static> BoxControl for BoxManager<P> {
     fn create_for_user(
         &self,
         owner: OwnerId,
+        name: Option<BoxName>,
     ) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>> {
-        Box::pin(Self::create_for_user(self, owner))
+        Box::pin(Self::create_for_user(self, owner, name))
     }
 
     fn delete_box(&self, box_id: i64) -> BoxFuture<'_, Result<ManagedBox, BoxManagerError>> {
@@ -972,6 +990,7 @@ mod tests {
             BoxManagerError::AtCapacity,
             BoxManagerError::NoSuchOwner,
             BoxManagerError::OwnerHasLiveBox,
+            BoxManagerError::NameTaken,
             BoxManagerError::NoSuchBox,
             BoxManagerError::Platform(PlatformError::Unavailable),
             BoxManagerError::Store(ManagedBoxError::BadTransition),

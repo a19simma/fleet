@@ -47,6 +47,7 @@ argon2 = "0.5.3"
 url = "2.5.8"
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 base64 = "0.22"
+uuid = { version = "1", default-features = false, features = ["v7"] }
 
 [features]
 test-support = []
