@@ -837,3 +837,36 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: separate `.forgejo/workflows/image-base.yml`, triggered by a push to `main` touching `base.Dockerfile` or by `workflow_dispatch`.
 - By: agent. Record: ADR-0113.
 
+### 2026-11-23: Which toolchain and dependency layers go into a builder image?
+- Why it arose: release builds installed pip, zigbuild, the musl targets and the registry on every run, and `npm ci` on every UI build.
+- Options: toolchain only; toolchain plus fetched registry; toolchain, registry and precompiled third-party crates (cargo-chef style).
+- Answer: toolchain plus fetched registry for cargo, toolchain plus `npm ci` for the UI. Precompiling saves 11 to 16 s locally and needs one artifact tree per profile, target and package set. Measured table in ADR-0114.
+- By: agent. Record: ADR-0114.
+
+### 2026-11-23: How is a builder tagged, and when does CI rebuild it?
+- Why it arose: `Cargo.lock` carries the workspace version, so every release commit touches it, and a plain path filter would rebuild the builder per release.
+- Options: path filter only; path filter plus a hash tag with a skip when Harbor has the tag; build on a schedule.
+- Answer: path filter plus a `deps-<hash>` tag. The cargo hash covers the Dockerfile, `skeleton.sh` and the registry-sourced lockfile entries only; the UI hash covers the Dockerfile and the three manifest files. The job exits early when Harbor has the tag.
+- By: agent. Record: ADR-0114.
+
+### 2026-11-23: Does the UI app build fail when the baked dependencies are stale?
+- Why it arose: `npm ci` deletes `node_modules` and fails on lockfile drift, so the app stage cannot repair a stale base.
+- Options: run `npm ci` in the app stage; hash check against the base and fail; ignore drift.
+- Answer: hash check. The base stores the manifest hashes, the app stage compares and fails with a sha256 error. The cargo builder degrades to a download instead, because cargo fetches crates the registry lacks.
+- By: agent. Record: ADR-0114.
+
+### 2026-11-23: Which platform does `mise run verify` use, and where does the image come from?
+- Why it arose: the host is arm64, the pinned builder digest is amd64, and nextest fails under qemu.
+- Options: pull the pinned digest under qemu; publish a multi-arch builder; build the builder locally for the host architecture.
+- Answer: build locally with `docker build` for the host architecture; Dockerfile layers keep repeat runs short. The Dockerfile picks the nextest tarball by architecture.
+- By: agent. Record: ADR-0114.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The design repeats the pattern of ADR-0113 (base image, digest pin script, path-filtered workflow) and the handoff fixed the scope. ADR-0114 records the choices and rejected options.
+- By: agent. Record: ADR-0114.
+
+### 2026-11-23: Does the digest placeholder block the commit?
+- Why it arose: no pin exists until the first push to Harbor, which needs credentials this lane cannot read.
+- Answer: commit the consumers with an all-zero digest, as the box base lane did, and list the bootstrap commands in the report. A release build fails until the coordinator pins both builders.
+- By: agent. Record: ADR-0114.

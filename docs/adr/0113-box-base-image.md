@@ -1,6 +1,6 @@
 # Box base image
 
-Status: Draft 2026-11-23, built, not run on CI. Amends 0107 (image source).
+Status: Draft 2026-11-23, built, not run on CI. Amends 0107 (image source). Pattern reused by 0114.
 
 ## Context
 
