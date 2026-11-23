@@ -66,6 +66,14 @@ fi
 rm -f "$tmp"
 """
 
+[tasks.verify]
+description = "Run fmt, clippy, nextest and doc tests as a non-root user in the builder image against a throwaway postgres:17"
+run = "sh deploy/builder/verify.sh"
+
+[tasks."verify-ui"]
+description = "Run svelte-check, lint, vitest, build and the css class check in the ui builder image"
+run = "sh deploy/ui-builder/verify.sh"
+
 [tasks."ui:css:check"]
 description = "Build the SvelteKit UI and fail when a template class is missing from the built CSS"
 dir = "ui"
