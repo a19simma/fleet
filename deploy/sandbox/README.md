@@ -7,7 +7,9 @@ One fleet box runs as a privileged pod under the `kata-qemu` RuntimeClass. The n
 | `block-pv.sh` | Creates a sparse 60G image on the node, attaches it to `/dev/loop20` with a systemd unit. It backs the local block PV. |
 | `build-image.sh <tag> [--push]` | Builds `fleetd` for x86_64 musl in Docker (`Dockerfile.fleetd`) and the box image for linux/amd64 with `docker build`. With `--push` it pushes, reads the digest from the `docker push` output and prints `repo@sha256:<64 hex>` and writes it to `$BOX_IMAGE_REF_FILE`. The `build-box` CI job runs it. |
 | `pin-image.sh <ref> [file]` | Writes a digest-pinned reference into `FLEET_BOXES_IMAGE` in `infra/deployment.yaml`. Refuses anything that is not `repo@sha256:<64 hex>`. |
-| `image/` | Ubuntu 24.04 with systemd as PID 1, Docker, polkit, the deploy units and claude. |
+| `pin-base-image.sh <ref> [file]` | Writes a digest-pinned reference into `ARG BASE_IMAGE` in `image/Dockerfile`. Refuses anything that is not `repo@sha256:<64 hex>`. `test-pin-base-image.sh` checks it. |
+| `image/base.Dockerfile` | The apt layer (systemd, polkit, git and the rest) on Ubuntu 24.04. Built by the `image-base` workflow only when this file changes, and pinned by digest in `image/Dockerfile`. |
+| `image/` | The box image on the pinned base: Docker, the deploy units and claude. |
 | `namespace.yaml` | `fleet-boxes`, pod security `privileged`. |
 | `box.yaml` | Local block PV and PVC, and the box pod. |
 | `smoke.yaml` | A busybox pod for checking the guest kernel. |
@@ -31,7 +33,7 @@ The image bakes no URL. fleet-server sets `FLEET_SERVER_URL`, `FLEETD_MANAGED=1`
 build-image.sh <tag> [--push]
 ```
 
-In CI the `build-box` job builds and pushes the image and prints the digest in the job log and job summary. It opens no pull request. The coordinator pins the digest at release with `pin-image.sh` (Release steps in `infra/README.md`).
+In CI the `build-box` job builds and pushes the image and prints the digest in the job log and job summary. It opens no pull request. The apt layer lives in the base image (ADR-0113), so a release runs no apt for it. The coordinator pins the digest at release with `pin-image.sh` (Release steps in `infra/README.md`).
 
 The same keys work in `/etc/fleetd/config.toml` as `managed`, `enrol_url` and `enrol_token_file`; `managed-config.example.toml` shows them. fleetd refuses to start with `FLEET_TOKEN` or `FLEETD_ALLOW_PLAINTEXT_CREDENTIALS` set in managed mode, so the enrol URL is `https` or loopback. fleetd logs `managed box` or `static box` at start, which tells a static pod with a misnamed Secret key from a managed one.
 

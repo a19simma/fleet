@@ -819,3 +819,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: keep the shared Managed Box rule, since a replaced box keeps the home volume and exact binding would strand rows. Let a user clear a tombstone on their own login. Both are written in ADR-0112.
 - By: agent
 
+### 2026-11-23: Which apt layer goes into a base image, and what else?
+- Why it arose: the v0.6.10 `build-box` job stalled on `apt-get install` against a slow Ubuntu mirror. The user chose to take apt off the release path (option 3).
+- Options: base image with the apt layer only; base image with apt, the docker static binary and claude.
+- Answer: apt only. The docker and claude downloads are pinned by version and sha256, come from CDNs that did not stall, and change when a version bumps; moving them would force a base rebuild per bump. Not measured.
+- By: agent. Record: ADR-0113.
+
+### 2026-11-23: Does the `tooling` step of `build-box` need the same treatment?
+- Why it arose: it runs `apt-get install docker.io curl` on the runner, the same mirror that stalled.
+- Options: leave it; add `Acquire::Retries`; bake a runner image.
+- Answer: leave `build-box` as is, as the handoff said. The step is the same exposure and still on the release path. Report to the coordinator: a pre-baked runner image with docker is the real fix; retries are a cheap mitigation. The new `build-box-base` job sets `Acquire::Retries=5` on its own tooling step.
+- By: agent. Record: ADR-0113.
+
+### 2026-11-23: Where does the base build job live?
+- Why it arose: `image.yml` triggers on tags; a main-push trigger with a path filter would run every job in it (server, ui, box) on each base change.
+- Options: add `if:` guards to every job; a separate workflow.
+- Answer: separate `.forgejo/workflows/image-base.yml`, triggered by a push to `main` touching `base.Dockerfile` or by `workflow_dispatch`.
+- By: agent. Record: ADR-0113.
+
