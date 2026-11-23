@@ -28,6 +28,9 @@ fn container_golden() -> Value {
             "command": [
               "/sbin/init"
             ],
+            "env": [
+              {"name": "FLEET_BOXES_IMAGE", "value": IMAGE}
+            ],
             "image": "registry.example/fleet/fleet-box@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "name": "box",
             "resources": {

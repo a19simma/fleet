@@ -287,7 +287,8 @@ mod tests {
                 .await
                 .unwrap();
         let (box_id, name): (i64, String) = sqlx::query_as(
-            "INSERT INTO managed_box (owner_user_id, state) VALUES ($1, 'ready') RETURNING id, name",
+            "INSERT INTO managed_box (owner_user_id, name, state) \
+             VALUES ($1, 'sbx-' || substr(md5(random()::text), 1, 6), 'ready') RETURNING id, name",
         )
         .bind(owner)
         .fetch_one(&pool)

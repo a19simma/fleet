@@ -575,6 +575,10 @@ async fn a_forgejo_row_without_a_credential_lists_as_not_runnable(pool: PgPool) 
 #[sqlx::test]
 async fn a_forgejo_row_with_a_stored_forgejo_pat_lists_as_runnable(pool: PgPool) {
     let mut h = harness(pool, Setup::new(Echo::new())).await;
+    sqlx::query("INSERT INTO git_hosts (host, kind) VALUES ('git.example.org', 'forgejo')")
+        .execute(&h.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO user_repos (user_id, host, path, forge_kind) VALUES ($1, 'git.example.org', 'o/n', 'forgejo')",
     )

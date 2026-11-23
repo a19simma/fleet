@@ -114,7 +114,8 @@ async fn user(pool: &PgPool, name: &str) -> i64 {
 
 async fn managed_box(pool: &PgPool, owner: i64, state: &str) -> (i64, String) {
     sqlx::query_as(
-        "INSERT INTO managed_box (owner_user_id, state) VALUES ($1, $2) RETURNING id, name",
+        "INSERT INTO managed_box (owner_user_id, name, state) \
+         VALUES ($1, 'sbx-' || substr(md5(random()::text), 1, 6), $2) RETURNING id, name",
     )
     .bind(owner)
     .bind(state)
