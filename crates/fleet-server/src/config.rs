@@ -52,6 +52,7 @@ impl std::error::Error for ConfigError {}
 use crate::web::MAX_TRUSTED_HOPS;
 
 mod boxes;
+mod fanout;
 mod internal_client;
 mod web_origins;
 
@@ -59,6 +60,7 @@ pub use boxes::{
     BOX_SHELL_VAR, BOXES_ENROL_URL_VAR, BOXES_IMAGE_VAR, BOXES_LIFECYCLE_VAR, BOXES_NAMESPACE_VAR,
     BOXES_SCRATCH_STORAGE_CLASS_VAR, BOXES_SERVER_URL_VAR, BOXES_STORAGE_CLASS_VAR,
 };
+pub use fanout::LOGIN_FANOUT_VAR;
 pub use internal_client::{
     ClientSubject, DEFAULT_CA_FILE, DEFAULT_JWKS_URL, DEFAULT_TOKEN_FILE, ENROL_LISTEN_VAR,
     INTERNAL_AUDIENCE, INTERNAL_CA_FILE_VAR, INTERNAL_CLIENTS_VAR, INTERNAL_ISSUER_VAR,
@@ -687,6 +689,9 @@ pub struct Config {
     /// Whether the Box shell relay is on, from `FLEET_BOX_SHELL` (`on` or `off`, default `off`,
     /// ADR-0090). `on` needs [`Self::boxes`] and refuses start without it.
     pub box_shell: bool,
+    /// Whether the interactive login fan-out is on, from `FLEET_LOGIN_FANOUT` (`on` or `off`,
+    /// default `off`, ADR-0121). `on` needs [`Self::box_shell`] and refuses start without it.
+    pub login_fanout: bool,
     /// Whether the box lifecycle is on, from `FLEET_BOXES_LIFECYCLE` (`on` or `off`, default
     /// `off`, ADR-0111). `on` needs [`Self::boxes`] and refuses start without it.
     pub boxes_lifecycle: bool,
@@ -1228,9 +1233,7 @@ impl Config {
                 reason: format!("required when {GITHUB_APP_ID_VAR} is set"),
             });
         }
-        let update_manifest = lookup(UPDATE_MANIFEST_VAR)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let update_manifest = update_manifest(&lookup);
         let update_source = update_source(&lookup, update_manifest.is_some())?;
         let web_origin = lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty());
         let web_extra_origins = ExtraOrigins::parse(
@@ -1271,6 +1274,7 @@ impl Config {
             enrol_listen: listeners.enrol,
             boxes,
             box_shell,
+            login_fanout: fanout::resolve(&lookup, box_shell)?,
             boxes_lifecycle,
             internal_client: listeners.identity,
             database_url: Secret::new(database_url),
@@ -1306,6 +1310,12 @@ impl Config {
             )?),
         })
     }
+}
+
+fn update_manifest(lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    lookup(UPDATE_MANIFEST_VAR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]

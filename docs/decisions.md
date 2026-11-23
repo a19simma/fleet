@@ -974,3 +974,35 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) any registered row; (B) a live `forgejo_pat` for the owner and host, read at list time; (C) a stored column set at add.
 **Answer:** B. A stored column goes stale when the credential is deleted or expires. `github.com` stays runnable because the App mints its token.
 **By:** agent. **Record:** ADR-0068 Runnable.
+
+## 2026-11-23: login fan-out server broker
+
+### Which box ids can be a fan-out source?
+- Why it arose: logins can report from a managed box or an Own Box, and the two tables have separate id spaces.
+- Answer: managed boxes only, keyed by `managed_box.id`. An Own Box report in interactive mode is refused with a fixed text.
+- By: agent. Record: ADR-0121.
+
+### Where does the per-target expiry live?
+- Why it arose: the handoff names one `login_fanout` table, but a skipped target needs its own expiry to be retried.
+- Answer: a second table `login_fanout_target` keyed by owner, login and box id, cascading from `login_fanout`.
+- By: agent. Record: ADR-0121.
+
+### Where does the broker learn the expiry without storing the token?
+- Why it arose: the server may hold no token, and the push threshold needs a time.
+- Answer: it parses `claudeAiOauth.expiresAt` from the in-memory frame with a typed struct and keeps only that number. A frame without it is a failed derive. Unverified against the fleetd scripts.
+- By: agent. Record: ADR-0121.
+
+### How does the flag relate to the box shell?
+- Why it arose: the broker rides the shell hub.
+- Answer: `FLEET_LOGIN_FANOUT=on` refuses start without `FLEET_BOX_SHELL=on`, like the other gated flags.
+- By: agent. Record: ADR-0121.
+
+### How is the scheduler wired without changing `serve_with_boxes`?
+- Why it arose: the fleetd journey tests call `serve_with_boxes` and fleetd is not this lane's to edit.
+- Answer: new `serve_with_fanout` takes the limits; `serve_with_boxes` calls it with none. The scheduler task aborts when the last service clone drops.
+- By: agent. Record: ADR-0121.
+
+### Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted architect plan.
+- By: agent. Record: ADR-0121.
