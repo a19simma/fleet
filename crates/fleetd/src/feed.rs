@@ -90,7 +90,7 @@ impl Feed {
         }
     }
 
-    /// Marks the feed as belonging to a runner with no output parser (Codex and Kimi).
+    /// Marks the feed as belonging to a runner with no output parser.
     ///
     /// Such a feed reads none of the agent's lines, and its summary carries no figure, is
     /// incomplete and lists `parser` as missing (ADR-0044). Fetch events and dropped-subagent notes still reach it.

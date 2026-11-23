@@ -4,7 +4,7 @@
 //! [`BearerAuth::resolve`] and the session arm all read it. The box token and a per-Box `fbx_`
 //! token (a [`BoxCaller`], ADR-0069) reach `FleetIngest` and `FleetWorker` only. The client scope
 //! covers `FleetQuery`, `FleetJobs`, `FleetJudge`, `FleetProfiles`, `FleetBatches`,
-//! `FleetCredentials`, `FleetCredentialPools`, `FleetRepos`, `FleetWork`, `FleetRetro`,
+//! `FleetCredentials`, `FleetRepos`, `FleetWork`, `FleetRetro`,
 //! `FleetEdit`, `FleetEnvironments`, `FleetHosts`, `FleetBoxTokens`, `FleetBoxes`, `FleetAccount`
 //! and `FleetLayers`. Any other path is denied.
 //!
@@ -71,14 +71,13 @@ const LAYERS: &str = fleet_proto::LAYERS_PATH;
 /// The Job pins read, which needs a signed-in user: the shared client token names no owner.
 pub const JOB_PINS: &str = "/fleet.v1.FleetJobs/GetJobPins";
 
-const CLIENT_SERVICES: [&str; 18] = [
+const CLIENT_SERVICES: [&str; 17] = [
     "/fleet.v1.FleetQuery/",
     "/fleet.v1.FleetJobs/",
     "/fleet.v1.FleetJudge/",
     "/fleet.v1.FleetProfiles/",
     "/fleet.v1.FleetBatches/",
     "/fleet.v1.FleetCredentials/",
-    "/fleet.v1.FleetCredentialPools/",
     "/fleet.v1.FleetRepos/",
     "/fleet.v1.FleetWork/",
     "/fleet.v1.FleetRetro/",

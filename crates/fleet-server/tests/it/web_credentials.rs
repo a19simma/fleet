@@ -15,7 +15,6 @@ use fleet_core::credential::Secret;
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::capability::Capabilities;
-use fleet_server::cred::clock::{Clock, ManualClock};
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
 use fleet_server::cred::store::CredentialStore;
 use fleet_server::cred::{CredentialService, FileSealer, Users};
@@ -34,8 +33,6 @@ const EVIL: &str = "https://evil.example.com";
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
 const PAT_B: &str = "github_pat_22ZYXWVUT9zyxwvutsrqponmlk";
 const CLASSIC: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
-const ANT_B: &str = "sk-ant-api03-zyxwvutsrqponmlkjihgfe";
 const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const EXPIRY_MS: i64 = 1_900_000_000_000;
 static KEY_FILES: AtomicUsize = AtomicUsize::new(0);
@@ -125,22 +122,11 @@ impl Harness {
     }
 
     async fn start_with(pool: PgPool, configured: bool) -> Self {
-        Self::start_full(pool, configured, None).await
-    }
-
-    async fn start_at(pool: PgPool, now_ms: u64) -> Self {
-        Self::start_full(pool, true, Some(Arc::new(ManualClock::at_ms(now_ms)))).await
-    }
-
-    async fn start_full(pool: PgPool, configured: bool, clock: Option<Arc<dyn Clock>>) -> Self {
         let store = Store::new(pool.clone());
         store.migrate().await.unwrap();
         let users = Users::new(pool.clone());
         let github = FakeGithub::ok();
-        let mut cred_store = CredentialStore::new(pool.clone(), Arc::new(sealer()));
-        if let Some(clock) = clock {
-            cred_store = cred_store.with_clock(clock);
-        }
+        let cred_store = CredentialStore::new(pool.clone(), Arc::new(sealer()));
         let service = CredentialService::new(cred_store, Arc::new(github.clone()));
         let auth = WebAuth::new(pool.clone(), users, ORIGIN, Some("example.com")).unwrap();
         let web = if configured {
@@ -305,20 +291,22 @@ async fn the_page_is_off_when_credentials_are_not_configured(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn the_page_lists_every_kind_and_no_refreshing_file_option(pool: PgPool) {
+async fn the_page_lists_every_forge_kind_and_no_refreshing_file_option(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     let page = h.page(&alice, "").await;
     assert_eq!(page.status, 200);
-    for kind in [
+    for kind in ["github_pat", "github_app", "forgejo_pat"] {
+        assert!(page.body.contains(kind), "{kind}");
+    }
+    for removed in [
         "anthropic_api_key",
         "claude_subscription_token",
-        "github_pat",
         "kimi_membership_key",
         "kimi_platform_key",
         "codex_api_key",
     ] {
-        assert!(page.body.contains(kind), "{kind}");
+        assert!(!page.body.contains(removed), "{removed}");
     }
     assert!(!page.body.contains("refreshing_file"));
     assert!(page.body.contains("not set"));
@@ -425,15 +413,9 @@ async fn put_shows_login_fingerprint_and_expiry_and_never_the_value(pool: PgPool
         .unwrap();
     assert!(page.body.contains(&fingerprint));
     assert_eq!(h.github.calls(), 1);
-    let ant = h.put(&alice, "anthropic_api_key", ANT).await;
-    assert_eq!(ant.status, 303);
     let page = h.page(&alice, "").await;
-    assert!(!page.body.contains(ANT) && !page.body.contains(PAT));
     assert!(page.body.contains("never"));
-    assert_eq!(page.body.matches("/credentials/verify").count(), 1);
     assert_eq!(page.body.matches("/credentials/delete").count(), 1);
-    assert_eq!(page.body.matches("/credentials/remove?id=").count(), 1);
-    assert!(section(&page.body, "anthropic_api_key").contains(">No data<"));
     h.finish().await;
 }
 
@@ -504,19 +486,19 @@ async fn a_github_refusal_and_an_outage_store_nothing(pool: PgPool) {
 async fn invalid_and_unknown_input_is_refused_with_a_fixed_notice(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    let put = h.put(&alice, "anthropic_api_key", "short").await;
-    assert_eq!(
-        put.location(),
-        "/credentials?notice=invalid#pool-anthropic_api_key"
-    );
-    let put = h.put(&alice, "gitlab_pat", ANT).await;
+    let put = h.put(&alice, "github_pat", "short").await;
     assert_eq!(put.location(), "/credentials?notice=invalid");
-    let body = format!("csrf={}&kind=anthropic_api_key", alice.csrf);
+    for kind in [
+        "gitlab_pat",
+        "anthropic_api_key",
+        "claude_subscription_token",
+    ] {
+        let put = h.put(&alice, kind, PAT).await;
+        assert_eq!(put.location(), "/credentials?notice=invalid", "{kind}");
+    }
+    let body = format!("csrf={}&kind=github_pat", alice.csrf);
     let put = h.act(&alice, "put", &body).await;
-    assert_eq!(
-        put.location(),
-        "/credentials?notice=invalid#pool-anthropic_api_key"
-    );
+    assert_eq!(put.location(), "/credentials?notice=invalid");
     assert_eq!(stored(&h.pool).await, 0);
     h.finish().await;
 }
@@ -526,14 +508,11 @@ async fn a_shape_field_cannot_select_refreshing_file(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
     let body = format!(
-        "csrf={}&kind=anthropic_api_key&shape=refreshing_file&value={ANT}",
+        "csrf={}&kind=github_pat&shape=refreshing_file&value={PAT}",
         alice.csrf
     );
     let put = h.act(&alice, "put", &body).await;
-    assert_eq!(
-        put.location(),
-        "/credentials?notice=saved#pool-anthropic_api_key"
-    );
+    assert_eq!(put.location(), "/credentials?notice=saved");
     let shape: String = sqlx::query_scalar("SELECT shape FROM credentials")
         .fetch_one(&h.pool)
         .await
@@ -546,8 +525,9 @@ async fn a_shape_field_cannot_select_refreshing_file(pool: PgPool) {
 async fn every_post_needs_a_session_and_the_csrf_token(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    h.put(&alice, "anthropic_api_key", ANT).await;
-    let id = id_of(&h.pool, alice.user_id, "anthropic_api_key").await;
+    h.put(&alice, "github_pat", PAT).await;
+    let calls = h.github.calls();
+    let id = id_of(&h.pool, alice.user_id, "github_pat").await;
     let bodies = [
         ("put", format!("kind=github_pat&value={PAT}")),
         ("put", format!("csrf=wrong&kind=github_pat&value={PAT}")),
@@ -570,7 +550,7 @@ async fn every_post_needs_a_session_and_the_csrf_token(pool: PgPool) {
         assert_eq!(anonymous.status, 403, "{action} anonymous");
     }
     assert_eq!(stored(&h.pool).await, 1);
-    assert_eq!(h.github.calls(), 0);
+    assert_eq!(h.github.calls(), calls);
     h.finish().await;
 }
 
@@ -578,7 +558,7 @@ async fn every_post_needs_a_session_and_the_csrf_token(pool: PgPool) {
 async fn a_foreign_origin_is_refused(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    let body = format!("csrf={}&kind=anthropic_api_key&value={ANT}", alice.csrf);
+    let body = format!("csrf={}&kind=github_pat&value={PAT}", alice.csrf);
     let reply = h
         .send(
             "POST",
@@ -596,8 +576,8 @@ async fn a_foreign_origin_is_refused(pool: PgPool) {
 async fn delete_removes_the_row_and_is_final(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
-    h.put(&alice, "anthropic_api_key", ANT).await;
-    let id = id_of(&h.pool, alice.user_id, "anthropic_api_key").await;
+    h.put(&alice, "github_pat", PAT).await;
+    let id = id_of(&h.pool, alice.user_id, "github_pat").await;
     let body = format!("csrf={}&id={id}", alice.csrf);
     let gone = h.act(&alice, "delete", &body).await;
     assert_eq!(gone.location(), "/credentials?notice=deleted");
@@ -647,10 +627,11 @@ async fn user_b_cannot_see_delete_or_verify_user_a_rows(pool: PgPool) {
 async fn verify_reports_valid_and_invalid_and_refuses_kinds_without_a_verifier(pool: PgPool) {
     let h = Harness::start(pool).await;
     let alice = h.session("alice", 'a').await;
+    add_host(&h.pool, HOST_A).await;
     h.put(&alice, "github_pat", PAT).await;
-    h.put(&alice, "anthropic_api_key", ANT).await;
+    put_for(&h, &alice, "forgejo_pat", FORGEJO, HOST_A).await;
     let gh = id_of(&h.pool, alice.user_id, "github_pat").await;
-    let ant = id_of(&h.pool, alice.user_id, "anthropic_api_key").await;
+    let ant = id_of(&h.pool, alice.user_id, "forgejo_pat").await;
     let body = format!("csrf={}&id={gh}", alice.csrf);
     let ok = h.act(&alice, "verify", &body).await;
     assert_eq!(ok.location(), "/credentials?notice=verified");
@@ -982,780 +963,6 @@ async fn the_host_actions_need_a_session_and_the_csrf_token(pool: PgPool) {
     h.finish().await;
 }
 
-const NOW: i64 = 1_800_000_000_000;
-const MINUTE: i64 = 60_000;
-const ANT_KIND: &str = "anthropic_api_key";
-const POOL_ANCHOR: &str = "#pool-anthropic_api_key";
-
-#[derive(Clone, Copy)]
-struct Lim {
-    window: &'static str,
-    status: &'static str,
-    remaining: Option<i64>,
-    limit: Option<i64>,
-    util: Option<i16>,
-    reset_ms: Option<i64>,
-    observed_ms: i64,
-    reason: &'static str,
-}
-
-impl Lim {
-    const fn new(window: &'static str, status: &'static str) -> Self {
-        Self {
-            window,
-            status,
-            remaining: None,
-            limit: None,
-            util: None,
-            reset_ms: None,
-            observed_ms: NOW - 4 * MINUTE,
-            reason: "none",
-        }
-    }
-}
-
-async fn seed(pool: &PgPool, id: i64, lim: Lim) {
-    sqlx::query(
-        "INSERT INTO credential_limits (credential_id, \"window\", status, remaining, \"limit\", \
-         utilization, reset_at, observed_at, source, reason) VALUES ($1, $2, $3, $4, $5, $6, \
-         to_timestamp($7::bigint / 1000.0), to_timestamp($8::bigint / 1000.0), 'header', $9)",
-    )
-    .bind(id)
-    .bind(lim.window)
-    .bind(lim.status)
-    .bind(lim.remaining)
-    .bind(lim.limit)
-    .bind(lim.util)
-    .bind(lim.reset_ms)
-    .bind(lim.observed_ms)
-    .bind(lim.reason)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn put_member(h: &Harness, who: &Session, label: &str, priority: &str, value: &str) -> Reply {
-    let body = format!(
-        "csrf={}&kind={ANT_KIND}&label={}&priority={}&value={value}",
-        who.csrf,
-        enc(label),
-        enc(priority)
-    );
-    h.act(who, "put", &body).await
-}
-
-async fn member_id(pool: &PgPool, user_id: i64, label: &str) -> i64 {
-    sqlx::query_scalar("SELECT id FROM credentials WHERE user_id = $1 AND label = $2")
-        .bind(user_id)
-        .bind(label)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-fn section<'a>(body: &'a str, kind: &str) -> &'a str {
-    let start = body.find(&format!("id=\"pool-{kind}\"")).unwrap();
-    let rest = &body[start..];
-    let end = rest[1..].find("<h2").map_or(rest.len(), |e| e + 1);
-    &rest[..end]
-}
-
-fn stamp(ms: i64) -> String {
-    fleet_core::stamp::utc_stamp(u64::try_from(ms).unwrap())
-}
-
-async fn disabled_rows(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM credential_limits WHERE status = 'disabled'")
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-#[sqlx::test]
-async fn an_ok_member_shows_its_value_countdown_and_age(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(
-        &h.pool,
-        id,
-        Lim {
-            remaining: Some(1200),
-            limit: Some(5000),
-            reset_ms: Some(NOW + 134 * MINUTE),
-            ..Lim::new("five_hour", "ok")
-        },
-    )
-    .await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("Anthropic API key"), "{ant}");
-    assert!(ant.contains("1 of 8"));
-    assert!(ant.contains("1 of 1 usable"));
-    assert!(ant.contains("status-done"));
-    assert!(ant.contains(">OK<"));
-    assert!(ant.contains("5-hour"));
-    assert!(ant.contains("1,200 of 5,000 left"));
-    assert!(ant.contains("in 2h 14m"));
-    assert!(ant.contains(&stamp(NOW + 134 * MINUTE)));
-    assert!(ant.contains("4m ago"));
-    assert!(ant.contains(">work<"));
-    assert!(ant.contains("aria-labelledby=\"pool-anthropic_api_key\""));
-    assert!(!ant.contains("/credentials/enable"));
-    assert!(ant.contains(&format!("/credentials/remove?id={id}")));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_warning_window_shows_near_limit(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(
-        &h.pool,
-        id,
-        Lim {
-            util: Some(6250),
-            ..Lim::new("seven_day", "warning")
-        },
-    )
-    .await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("status-pool-near"), "{ant}");
-    assert!(ant.contains(">Near limit<"));
-    assert!(ant.contains("Weekly"));
-    assert!(ant.contains("62% used"));
-    assert!(ant.contains("1 of 1 usable"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn an_exhausted_pool_shows_the_reset_and_a_passed_reset_counts_as_usable(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "personal", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "personal").await;
-    seed(
-        &h.pool,
-        id,
-        Lim {
-            remaining: Some(0),
-            reset_ms: Some(NOW + 72 * MINUTE),
-            reason: "usage_limit",
-            ..Lim::new("five_hour", "exhausted")
-        },
-    )
-    .await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("status-pool-exhausted"), "{ant}");
-    assert!(ant.contains(">Exhausted<"));
-    assert!(ant.contains("0 left"));
-    assert!(ant.contains("in 1h 12m"));
-    assert!(ant.contains("Usage limit reached"));
-    assert!(ant.contains("0 of 1 usable"));
-    assert!(ant.contains("next reset in 1h 12m"));
-    assert!(ant.contains(&format!(
-        "No usable credential. Jobs of this kind wait until {}, in 1h 12m.",
-        stamp(NOW + 72 * MINUTE)
-    )));
-    assert!(ant.contains("notice-warning"));
-    assert!(!ant.contains("/credentials/enable"));
-    put_member(&h, &alice, "work", "", ANT_B).await;
-    let work = member_id(&h.pool, alice.user_id, "work").await;
-    seed(
-        &h.pool,
-        work,
-        Lim {
-            remaining: Some(0),
-            reset_ms: Some(NOW - 12 * MINUTE),
-            reason: "usage_limit",
-            ..Lim::new("five_hour", "exhausted")
-        },
-    )
-    .await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("reset 12m ago"), "{ant}");
-    assert!(ant.contains("1 of 2 usable"));
-    assert!(!ant.contains("No usable credential."));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_disabled_member_offers_enable_and_an_all_disabled_pool_says_it_needs_you(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(
-        &h.pool,
-        id,
-        Lim {
-            reason: "auth_failed",
-            ..Lim::new("five_hour", "disabled")
-        },
-    )
-    .await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("status-pool-disabled"), "{ant}");
-    assert!(ant.contains(">Disabled<"));
-    assert!(ant.contains("Provider refused the key"));
-    assert!(ant.contains("action=\"/credentials/enable\""));
-    assert!(ant.contains(&format!("name=\"id\" value=\"{id}\"")));
-    assert!(ant.contains("Enable<span class=\"sr-only\"> work</span>"));
-    assert!(ant.contains("Remove<span class=\"sr-only\"> work</span>"));
-    assert!(ant.contains("notice-error"));
-    assert!(ant.contains(
-        "Every credential in this pool needs you. Jobs of this kind fail until you enable or replace one."
-    ));
-    assert!(ant.contains("0 of 1 usable"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn an_empty_pool_shows_one_line_and_no_table(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(
-        ant.contains("No Anthropic API keys. Add one below."),
-        "{ant}"
-    );
-    assert!(ant.contains("empty-state"));
-    assert!(ant.contains("0 of 8"));
-    assert!(!ant.contains("<table"));
-    assert!(!ant.contains("usable"));
-    let claude = section(&page.body, "claude_subscription_token");
-    assert!(claude.contains("No Claude subscriptions. Add one below."));
-    assert!(page.body.contains("Forge credentials"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_member_without_observations_shows_no_data(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("status-inactive"), "{ant}");
-    assert!(ant.contains(">No data<"));
-    assert!(ant.contains("No observations yet"));
-    assert!(ant.contains("1 of 1 usable"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_full_pool_marks_its_kind_option_and_the_server_refuses_a_ninth(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    for n in 0..fleet_core::pool::MAX_POOL_SIZE {
-        let put = put_member(&h, &alice, &format!("key {n}"), "", &format!("{ANT}{n}")).await;
-        assert_eq!(
-            put.location(),
-            format!("/credentials?notice=saved{POOL_ANCHOR}")
-        );
-    }
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(ant.contains("8 of 8, full"), "{ant}");
-    let start = page.body.find("id=\"credential-kind\"").unwrap();
-    let select = &page.body[start..];
-    let select = &select[..select.find("</select>").unwrap()];
-    assert!(
-        select.contains("<option value=\"anthropic_api_key\">Anthropic API key (full)</option>"),
-        "{select}"
-    );
-    assert!(!select.contains("disabled"), "{select}");
-    assert!(select.contains("<option value=\"codex_api_key\">Codex API key</option>"));
-    let ninth = put_member(&h, &alice, "ninth", "", ANT_B).await;
-    assert_eq!(
-        ninth.location(),
-        format!("/credentials?notice=pool_full{POOL_ANCHOR}")
-    );
-    assert_eq!(stored(&h.pool).await, 8);
-    let page = h.page(&alice, "?notice=pool_full").await;
-    assert!(
-        page.body
-            .contains("This pool already holds 8 credentials. Remove one first.")
-    );
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn replacing_a_label_in_a_full_pool_succeeds(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    for n in 0..fleet_core::pool::MAX_POOL_SIZE {
-        put_member(&h, &alice, &format!("key {n}"), "", &format!("{ANT}{n}")).await;
-    }
-    let before: String =
-        sqlx::query_scalar("SELECT fingerprint FROM credentials WHERE label = 'key 0'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    let replace = put_member(&h, &alice, "key 0", "", ANT_B).await;
-    assert_eq!(
-        replace.location(),
-        format!("/credentials?notice=saved{POOL_ANCHOR}")
-    );
-    assert_eq!(stored(&h.pool).await, 8);
-    let after: String =
-        sqlx::query_scalar("SELECT fingerprint FROM credentials WHERE label = 'key 0'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_ne!(before, after);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_priority_field_has_no_default_and_an_empty_replace_keeps_the_priority(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let page = h.page(&alice, "").await;
-    let start = page.body.find("id=\"credential-priority\"").unwrap();
-    let input = &page.body[start..];
-    let input = &input[..input.find('>').unwrap()];
-    assert!(!input.contains("value="), "{input}");
-    assert!(input.contains("placeholder=\"100\""), "{input}");
-    put_member(&h, &alice, "work", "7", ANT).await;
-    let replace = put_member(&h, &alice, "work", "", ANT_B).await;
-    assert_eq!(
-        replace.location(),
-        format!("/credentials?notice=saved{POOL_ANCHOR}")
-    );
-    let priority: i32 =
-        sqlx::query_scalar("SELECT priority::int4 FROM credentials WHERE label = 'work'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(priority, 7);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn an_enable_failure_returns_to_the_member_pool(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(&h.pool, id, Lim::new("five_hour", "disabled")).await;
-    let page = h.page(&alice, "").await;
-    let ant = section(&page.body, ANT_KIND);
-    assert!(
-        ant.contains(&format!("name=\"kind\" value=\"{ANT_KIND}\"")),
-        "{ant}"
-    );
-    let gone = h
-        .act(
-            &alice,
-            "delete",
-            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
-        )
-        .await;
-    assert_eq!(
-        gone.location(),
-        format!("/credentials?notice=deleted{POOL_ANCHOR}")
-    );
-    let reply = h
-        .act(
-            &alice,
-            "enable",
-            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
-        )
-        .await;
-    assert_eq!(
-        reply.location(),
-        format!("/credentials?notice=not_found{POOL_ANCHOR}")
-    );
-    let forge = h
-        .act(
-            &alice,
-            "enable",
-            &format!("csrf={}&id={id}&kind=github_pat", alice.csrf),
-        )
-        .await;
-    assert_eq!(forge.location(), "/credentials?notice=not_found");
-    let hostile = h
-        .act(
-            &alice,
-            "enable",
-            &format!("csrf={}&id={id}&kind=%0D%0Aevil", alice.csrf),
-        )
-        .await;
-    assert_eq!(hostile.location(), "/credentials?notice=not_found");
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn enable_clears_the_disabled_window(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(&h.pool, id, Lim::new("five_hour", "disabled")).await;
-    let reply = h
-        .act(&alice, "enable", &format!("csrf={}&id={id}", alice.csrf))
-        .await;
-    assert_eq!(
-        reply.location(),
-        format!("/credentials?notice=enabled{POOL_ANCHOR}")
-    );
-    assert_eq!(disabled_rows(&h.pool).await, 0);
-    let page = h.page(&alice, "?notice=enabled").await;
-    assert!(
-        page.body
-            .contains("Credential enabled. It is picked again from the next job.")
-    );
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn enable_needs_the_csrf_token_and_refuses_another_users_credential(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let bob = h.session("bob", 'b').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    seed(&h.pool, id, Lim::new("five_hour", "disabled")).await;
-    for body in [format!("id={id}"), format!("csrf=wrong&id={id}")] {
-        let reply = h.act(&alice, "enable", &body).await;
-        assert_eq!(reply.status, 403, "{body}");
-    }
-    let foreign = h
-        .act(&bob, "enable", &format!("csrf={}&id={id}", bob.csrf))
-        .await;
-    assert_eq!(foreign.location(), "/credentials?notice=not_found");
-    let junk = h
-        .act(&alice, "enable", &format!("csrf={}&id=x{id}", alice.csrf))
-        .await;
-    assert_eq!(junk.location(), "/credentials?notice=not_found");
-    assert_eq!(disabled_rows(&h.pool).await, 1);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn the_remove_page_confirms_and_refuses_another_users_credential(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let bob = h.session("bob", 'b').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    let fingerprint: String = sqlx::query_scalar("SELECT fingerprint FROM credentials")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    let path = format!("/credentials/remove?id={id}");
-    let page = h
-        .send("GET", &path, &[("Cookie", &alice.cookie)], b"")
-        .await;
-    assert_eq!(page.status, 200);
-    assert!(page.body.contains("Remove work?"), "{}", page.body);
-    assert!(page.body.contains(&fingerprint));
-    assert!(page.body.contains("This cannot be undone."));
-    assert!(
-        page.body
-            .contains("This is the last usable credential of this kind.")
-    );
-    assert!(page.body.contains("action=\"/credentials/delete\""));
-    assert!(page.body.contains(&format!("name=\"id\" value=\"{id}\"")));
-    assert!(
-        page.body
-            .contains("href=\"/credentials#pool-anthropic_api_key\"")
-    );
-    assert!(!page.body.contains(ANT));
-    let foreign = h.send("GET", &path, &[("Cookie", &bob.cookie)], b"").await;
-    assert_eq!(foreign.status, 404);
-    assert!(!foreign.body.contains("work") && !foreign.body.contains(&fingerprint));
-    for bad in [
-        "/credentials/remove?id=abc",
-        "/credentials/remove",
-        "/credentials/remove?id=999999",
-    ] {
-        let reply = h.send("GET", bad, &[("Cookie", &alice.cookie)], b"").await;
-        assert_eq!(reply.status, 404, "{bad}");
-    }
-    let anonymous = h.send("GET", &path, &[], b"").await;
-    assert_eq!(anonymous.status, 303);
-    let foreign = h
-        .act(
-            &bob,
-            "delete",
-            &format!("csrf={}&id={id}&kind={ANT_KIND}", bob.csrf),
-        )
-        .await;
-    assert_eq!(
-        foreign.location(),
-        format!("/credentials?notice=not_found{POOL_ANCHOR}")
-    );
-    for body in [
-        format!("id={id}&kind={ANT_KIND}"),
-        format!("csrf=wrong&id={id}&kind={ANT_KIND}"),
-    ] {
-        assert_eq!(h.act(&alice, "delete", &body).await.status, 403);
-    }
-    assert_eq!(stored(&h.pool).await, 1);
-    let gone = h
-        .act(
-            &alice,
-            "delete",
-            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
-        )
-        .await;
-    assert_eq!(
-        gone.location(),
-        format!("/credentials?notice=deleted{POOL_ANCHOR}")
-    );
-    assert_eq!(stored(&h.pool).await, 0);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn add_needs_the_csrf_token_and_never_touches_another_users_member(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let bob = h.session("bob", 'b').await;
-    for csrf in ["", "csrf=wrong&"] {
-        let body = format!("{csrf}kind={ANT_KIND}&label=work&priority=5&value={ANT}");
-        assert_eq!(h.act(&alice, "put", &body).await.status, 403, "{csrf}");
-    }
-    assert_eq!(stored(&h.pool).await, 0);
-    put_member(&h, &alice, "work", "7", ANT).await;
-    let before: (String, i16) =
-        sqlx::query_as("SELECT fingerprint, priority FROM credentials WHERE user_id = $1")
-            .bind(alice.user_id)
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    let put = put_member(&h, &bob, "work", "1", ANT_B).await;
-    assert_eq!(
-        put.location(),
-        format!("/credentials?notice=saved{POOL_ANCHOR}")
-    );
-    let after: (String, i16) =
-        sqlx::query_as("SELECT fingerprint, priority FROM credentials WHERE user_id = $1")
-            .bind(alice.user_id)
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(before, after);
-    assert_eq!(after.1, 7);
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_hostile_label_is_refused_with_the_fixed_notice_and_never_echoed(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let long = "a".repeat(65);
-    for label in [
-        " lead",
-        "trail ",
-        long.as_str(),
-        "a\rb",
-        "a\r\nb",
-        "a\nb",
-        "a\u{85}b",
-        "a\u{2028}b",
-        "a\u{200b}b",
-        "a\tb",
-        "a\0b",
-        "caf\u{e9}",
-        "\u{ff57}ork",
-    ] {
-        let put = put_member(&h, &alice, label, "", ANT).await;
-        assert_eq!(
-            put.location(),
-            format!("/credentials?notice=label_invalid{POOL_ANCHOR}"),
-            "{label:?}"
-        );
-        assert!(!put.head.contains(&enc(label)));
-    }
-    assert_eq!(stored(&h.pool).await, 0);
-    let page = h.page(&alice, "?notice=label_invalid").await;
-    assert!(
-        page.body
-            .contains("Labels are 1 to 64 printable ASCII characters")
-    );
-    let max = "b".repeat(64);
-    for label in ["work", "my key-2", max.as_str(), "<i>x</i>"] {
-        let put = put_member(&h, &alice, label, "", ANT).await;
-        assert_eq!(
-            put.location(),
-            format!("/credentials?notice=saved{POOL_ANCHOR}"),
-            "{label}"
-        );
-    }
-    let page = h.page(&alice, "").await;
-    assert!(!page.body.contains("<i>x</i>"));
-    assert!(page.body.contains("&lt;i&gt;x&lt;/i&gt;"));
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_hostile_priority_is_refused_and_the_bounds_come_from_the_server(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let over = (fleet_server::cred::api::MAX_PRIORITY + 1).to_string();
-    for priority in [
-        "-1",
-        over.as_str(),
-        "99999999999999999999",
-        "+5",
-        " 5",
-        "5 ",
-        "1.5",
-        "1e3",
-        "0x10",
-        "abc",
-        "\u{0665}",
-        "5\r\n",
-    ] {
-        let put = put_member(&h, &alice, "work", priority, ANT).await;
-        assert_eq!(
-            put.location(),
-            format!("/credentials?notice=priority_invalid{POOL_ANCHOR}"),
-            "{priority:?}"
-        );
-    }
-    assert_eq!(stored(&h.pool).await, 0);
-    let page = h.page(&alice, "?notice=priority_invalid").await;
-    assert!(page.body.contains(&format!(
-        "Priority is a whole number from 0 to {}.",
-        fleet_server::cred::api::MAX_PRIORITY
-    )));
-    assert!(page.body.contains(&format!(
-        "max=\"{}\"",
-        fleet_server::cred::api::MAX_PRIORITY
-    )));
-    let max = fleet_server::cred::api::MAX_PRIORITY.to_string();
-    for (label, priority, want) in [
-        ("a", "0", 0_i16),
-        ("b", max.as_str(), i16::MAX),
-        ("c", "", 100),
-    ] {
-        let put = put_member(&h, &alice, label, priority, ANT).await;
-        assert_eq!(
-            put.location(),
-            format!("/credentials?notice=saved{POOL_ANCHOR}")
-        );
-        let stored_priority: i16 =
-            sqlx::query_scalar("SELECT priority FROM credentials WHERE label = $1")
-                .bind(label)
-                .fetch_one(&h.pool)
-                .await
-                .unwrap();
-        assert_eq!(stored_priority, want, "{priority}");
-    }
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_posted_token_appears_in_no_response(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    let put = put_member(&h, &alice, "work", "3", ANT).await;
-    let bad = put_member(&h, &alice, " bad", "3", ANT_B).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    let page = h.page(&alice, "?notice=saved").await;
-    let remove = h
-        .send(
-            "GET",
-            &format!("/credentials/remove?id={id}"),
-            &[("Cookie", &alice.cookie)],
-            b"",
-        )
-        .await;
-    for reply in [&put, &bad, &page, &remove] {
-        for secret in [ANT, ANT_B] {
-            assert!(!reply.head.contains(secret) && !reply.body.contains(secret));
-        }
-    }
-    h.finish().await;
-}
-
-#[sqlx::test]
-async fn a_removed_label_can_be_added_again(pool: PgPool) {
-    let h = Harness::start_at(pool, NOW.unsigned_abs()).await;
-    let alice = h.session("alice", 'a').await;
-    put_member(&h, &alice, "work", "", ANT).await;
-    let id = member_id(&h.pool, alice.user_id, "work").await;
-    let gone = h
-        .act(
-            &alice,
-            "delete",
-            &format!("csrf={}&id={id}&kind={ANT_KIND}", alice.csrf),
-        )
-        .await;
-    assert_eq!(
-        gone.location(),
-        format!("/credentials?notice=deleted{POOL_ANCHOR}")
-    );
-    let again = put_member(&h, &alice, "work", "", ANT_B).await;
-    assert_eq!(
-        again.location(),
-        format!("/credentials?notice=saved{POOL_ANCHOR}")
-    );
-    let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM credentials WHERE label = 'work' AND tombstoned_at IS NULL",
-    )
-    .fetch_one(&h.pool)
-    .await
-    .unwrap();
-    assert_eq!(live, 1);
-    let page = h.page(&alice, "").await;
-    assert!(page.body.contains("A removed label can be reused."));
-    assert!(page.body.contains("Forge kinds only."));
-    h.finish().await;
-}
-
-fn pool_section_of<'a>(body: &'a str, kind: &str) -> &'a str {
-    let anchor = body
-        .find(&format!("id=\"pool-{kind}\""))
-        .unwrap_or(body.len());
-    let start = body[..anchor].rfind("<section").unwrap_or(anchor);
-    let end = body[start..]
-        .find("</section>")
-        .map_or(body.len(), |e| start + e);
-    &body[start..end]
-}
-
-#[sqlx::test]
-async fn an_agent_redirect_notice_renders_inside_the_target_pool_section(pool: PgPool) {
-    let h = Harness::start(pool).await;
-    let alice = h.session("alice", 'a').await;
-    let put = h.put(&alice, "anthropic_api_key", ANT).await;
-    assert_eq!(
-        put.location(),
-        "/credentials?notice=saved#pool-anthropic_api_key"
-    );
-    let cases = [
-        ("saved", "notice-success", "Saved."),
-        ("label_invalid", "notice-error", "Labels are 1 to 64"),
-    ];
-    for (code, tone, text) in cases {
-        let page = h.page(&alice, &format!("?notice={code}")).await;
-        let section = pool_section_of(&page.body, "anthropic_api_key");
-        assert!(section.contains("pool-notice"), "{code}: {section}");
-        let at = section.find("pool-notice").unwrap();
-        let tag = &section[section[..at].rfind('<').unwrap_or(0)..];
-        let tag = &tag[..tag.find("</p>").unwrap_or(tag.len())];
-        assert!(tag.contains(&format!("notice {tone} ")), "{tag}");
-        assert!(tag.contains("role=\"status\""), "{tag}");
-        assert!(tag.contains(text), "{tag}");
-    }
-    let plain = h.page(&alice, "").await;
-    assert!(!plain.body.contains("pool-notice"));
-    h.finish().await;
-}
-
 #[sqlx::test]
 async fn the_page_notice_uses_the_design_tone_classes(pool: PgPool) {
     let h = Harness::start(pool).await;
@@ -1763,10 +970,8 @@ async fn the_page_notice_uses_the_design_tone_classes(pool: PgPool) {
     for (code, tone) in [
         ("saved", "notice-success"),
         ("deleted", "notice-success"),
-        ("enabled", "notice-success"),
         ("verified", "notice-success"),
         ("invalid", "notice-error"),
-        ("pool_full", "notice-error"),
     ] {
         let page = h.page(&alice, &format!("?notice={code}")).await;
         assert!(
@@ -1777,19 +982,4 @@ async fn the_page_notice_uses_the_design_tone_classes(pool: PgPool) {
         );
     }
     h.finish().await;
-}
-
-#[test]
-fn the_pool_stylesheet_carries_the_audit_rules() {
-    let css = include_str!("../../ui/input.css");
-    for rule in [
-        "content: attr(data-label) / \"\";",
-        ".pool-credential span:first-child { overflow-wrap: anywhere; }",
-        ".pool-window { white-space: nowrap; }",
-        "main form a.link { display: inline-flex; align-items: center; min-block-size: 24px; }",
-        ".put-form :where(fieldset, button) { inline-size: 100%; }",
-        "section:has(:target) .pool-notice { display: block; }",
-    ] {
-        assert!(css.contains(rule), "{rule}");
-    }
 }

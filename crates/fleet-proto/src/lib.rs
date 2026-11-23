@@ -8,8 +8,8 @@ mod classify;
 mod convert;
 
 mod enrol_refusal;
+pub mod limit;
 mod notice;
-pub mod pool;
 pub use classify::{Reason, classify};
 pub use convert::{
     ConvertError, LayerPinConvertError, LayerPins, PinnedLayer, ProfileConvertError,
@@ -262,8 +262,10 @@ pub const MAX_CREDENTIALS_PER_USER: usize = 64;
 /// `FAILED_PRECONDITION` message: the job owner stored no GitHub credential.
 pub const PRECONDITION_NO_GITHUB: &str = "no github credential";
 
-/// `FAILED_PRECONDITION` message: the job owner stored no credential for the job's agent.
-pub const PRECONDITION_NO_AGENT: &str = "no agent credential";
+/// `FAILED_PRECONDITION` message: the Job runs under no Claude login. The server stores no agent
+/// credential, so only a login on the box can run the agent (ADR-0118).
+pub const PRECONDITION_NO_AGENT: &str =
+    "job has no claude login: the server holds no agent credential";
 
 /// `FAILED_PRECONDITION` message: a credential the job needs has expired.
 pub const PRECONDITION_EXPIRED: &str = "credential expired";
@@ -700,8 +702,6 @@ impl std::fmt::Debug for v1::PutCredentialRequest {
             .field("value", &"<redacted>")
             .field("expires_at_ms", &self.expires_at_ms)
             .field("host", &self.host)
-            .field("label", &self.label)
-            .field("priority", &self.priority)
             .finish()
     }
 }

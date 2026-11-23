@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use fleet_core::Redactor;
-use fleet_core::credential::CredentialKind;
-use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
+use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, Window};
 use fleet_proto::v1::{
     GetJobLayersReply, GetJobLayersRequest, GetProfileBlobReply, GetProfileBlobRequest,
     JobErrorClass, ReportJobReply, ReportJobRequest,
@@ -147,7 +146,7 @@ async fn run_after(agent: &str, stdout: Vec<u8>, code: i32, exited_before: bool)
         None,
         None,
     );
-    stream.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+    stream.limits.bind();
     if exited_before {
         stream.limits.observe(earlier_run());
         stream.limits.mark_exit();
@@ -221,11 +220,7 @@ async fn a_rejected_event_before_a_cap_result_fails_plain_and_keeps_the_limits()
             );
             let terminal = ran.terminal.unwrap_or_default();
             assert_eq!(terminal.error_class, None, "{subtype} {code}");
-            assert_eq!(
-                terminal.limits.first().map(|l| l.kind.as_str()),
-                Some("claude_subscription_token"),
-                "{subtype} {code}"
-            );
+            assert_eq!(terminal.limits.len(), 1, "{subtype} {code}");
         }
     }
 }
@@ -283,21 +278,6 @@ async fn the_limit_text_on_claude_stdout_fails_the_run_with_credential_limit() {
             error: ERR_CREDENTIAL_LIMIT,
         })
     );
-}
-
-#[tokio::test]
-async fn a_non_claude_agent_never_reads_claude_limit_lines() {
-    for agent in ["codex", "kimi"] {
-        let ran = run(agent, lines(&[REJECTED, "You've hit your limit"]), 0).await;
-        assert_ne!(
-            ran.outcome,
-            Some(AgentOutcome::Failed {
-                exit_code: Some(0),
-                error: ERR_CREDENTIAL_LIMIT,
-            }),
-            "{agent}"
-        );
-    }
 }
 
 #[tokio::test]

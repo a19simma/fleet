@@ -2,34 +2,18 @@
 
 use std::path::Path;
 
-use fleet_core::credential::{CredentialKind, Secret};
-
 use super::AgentRunner;
-use crate::cred::JobCredentials;
 use crate::runner::RunConfig;
 
 /// The `Job.agent` name of this runner.
 pub const NAME: &str = "claude";
 
-/// The environment variable that carries an Anthropic API key.
+/// The environment variable that carries an Anthropic API key. A job never gets one (ADR-0118).
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
-/// The environment variable that carries a Claude subscription token.
+/// The environment variable that carries a Claude subscription token. A job never gets one
+/// from the box environment (ADR-0115, ADR-0118).
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-
-/// The model credential `held` gives Claude Code: the environment variable name and the secret.
-///
-/// A `claude_subscription_token` wins over an `anthropic_api_key` when both are held, the
-/// server's pick order in ADR-0086, so the child never sees two. `None` when `held` has neither.
-#[must_use]
-pub fn model_env(held: &JobCredentials) -> Option<(&'static str, &Secret)> {
-    held.get(CredentialKind::ClaudeSubscriptionToken)
-        .map(|secret| (OAUTH_TOKEN_ENV, secret))
-        .or_else(|| {
-            held.get(CredentialKind::AnthropicApiKey)
-                .map(|secret| (API_KEY_ENV, secret))
-        })
-}
 
 /// Why [`TelemetryEnv::new`] refused its input. The text never carries the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

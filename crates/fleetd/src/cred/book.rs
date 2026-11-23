@@ -43,7 +43,6 @@ struct Held {
     credentials: Arc<JobCredentials>,
     attempt: u32,
     box_name: String,
-    login_job: bool,
     retry_at_ms: u64,
     skewed: bool,
     fetched_at_ms: u64,
@@ -77,7 +76,6 @@ struct Snapshot {
     credentials: Arc<JobCredentials>,
     attempt: u32,
     box_name: String,
-    login_job: bool,
     schedule: Schedule,
 }
 
@@ -366,37 +364,16 @@ impl CredentialBook {
     /// [`CredentialFailure::Malformed`], [`CredentialFailure::AppIdentityMissing`] or
     /// [`CredentialFailure::AppIdentityInvalid`]; the well-formed installation token in such a
     /// reply is revoked, because the server already minted and committed it. A reply that holds no
-    /// GitHub credential or no agent credential is [`CredentialFailure::NoGithub`] or
-    /// [`CredentialFailure::NoAgent`], the same as the server's own answer.
+    /// GitHub credential is [`CredentialFailure::NoGithub`], the same as the server's own answer.
+    /// The server holds no agent credential (ADR-0118), so a reply never needs one.
     pub async fn fetch(
         &self,
         job_id: &str,
         attempt: u32,
         box_name: &str,
     ) -> Result<Arc<JobCredentials>, CredentialFailure> {
-        self.fetch_for(job_id, attempt, box_name, false).await
-    }
-
-    /// [`CredentialBook::fetch`] for a job that may be a Login Job. A Login Job runs under a
-    /// signed-in login directory, so its reply needs no model credential, and every refresh of
-    /// the entry keeps that rule.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`CredentialBook::fetch`], except that a reply with only a forge credential
-    /// is accepted when `login_job` is set.
-    pub async fn fetch_for(
-        &self,
-        job_id: &str,
-        attempt: u32,
-        box_name: &str,
-        login_job: bool,
-    ) -> Result<Arc<JobCredentials>, CredentialFailure> {
         self.end(job_id);
-        let credentials = Arc::new(
-            self.fetch_waiting(job_id, attempt, box_name, login_job)
-                .await?,
-        );
+        let credentials = Arc::new(self.fetch_waiting(job_id, attempt, box_name).await?);
         let fetched_at_ms = self.clock.now_ms();
         self.held
             .lock()
@@ -407,7 +384,6 @@ impl CredentialBook {
                     credentials: Arc::clone(&credentials),
                     attempt,
                     box_name: box_name.to_owned(),
-                    login_job,
                     retry_at_ms: 0,
                     refused: None,
                     skewed: false,
@@ -506,7 +482,6 @@ impl CredentialBook {
             credentials: current,
             attempt,
             box_name,
-            login_job,
             schedule,
         }) = self.snapshot(job_id)
         else {
@@ -524,10 +499,7 @@ impl CredentialBook {
             }
             RefreshState::Due { usable, skewed } => (usable, skewed),
         };
-        let renewed = match self
-            .fetch_checked(job_id, attempt, &box_name, login_job)
-            .await
-        {
+        let renewed = match self.fetch_checked(job_id, attempt, &box_name).await {
             Ok(fresh) => self.renewed(&current, &fresh),
             Err(failure) => Err(failure),
         };
@@ -571,14 +543,10 @@ impl CredentialBook {
         job_id: &str,
         attempt: u32,
         box_name: &str,
-        login_job: bool,
     ) -> Result<JobCredentials, CredentialFailure> {
         let mut retries = self.rate_retries;
         loop {
-            match self
-                .fetch_checked(job_id, attempt, box_name, login_job)
-                .await
-            {
+            match self.fetch_checked(job_id, attempt, box_name).await {
                 Err(CredentialFailure::RateLimited) if retries > 0 => {
                     retries -= 1;
                     tracing::warn!(
@@ -597,13 +565,8 @@ impl CredentialBook {
         job_id: &str,
         attempt: u32,
         box_name: &str,
-        login_job: bool,
     ) -> Result<JobCredentials, CredentialFailure> {
-        match self
-            .client
-            .fetch(job_id, attempt, box_name, login_job)
-            .await
-        {
+        match self.client.fetch(job_id, attempt, box_name).await {
             Ok(credentials) => Ok(credentials),
             Err(Rejected { failure, tokens }) => {
                 for token in tokens {
@@ -638,7 +601,6 @@ impl CredentialBook {
             credentials: Arc::clone(&entry.credentials),
             attempt: entry.attempt,
             box_name: entry.box_name.clone(),
-            login_job: entry.login_job,
             schedule: Schedule {
                 expiry: entry.credentials.app_expires_at_ms(),
                 retry_at_ms: entry.retry_at_ms,

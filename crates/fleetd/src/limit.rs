@@ -1,29 +1,24 @@
-//! Bounded primitives for provider limit signals and the per-attempt observation sink (ADR-0086).
+//! Bounded primitives for provider limit signals and the per-attempt observation sink (ADR-0116, ADR-0118).
 //!
-//! Provider parsers read raw input only through [`read_header_value`] and [`read_json_line`],
-//! turn fields into numbers only through [`parse_u64`], [`parse_rfc3339_ms`] and
-//! [`parse_go_duration`], and hand a [`Signal`] to a [`LimitSink`]. Every failure drops the
+//! Provider parsers read raw input only through [`read_json_line`], turn fields into numbers
+//! only through [`parse_u64`], and hand a [`Signal`] to a [`LimitSink`]. Every failure drops the
 //! observation: nothing here returns provider text.
 //!
-//! The runner feeds each agent stdout line to [`claude`], the only parser a runtime path
-//! calls. [`anthropic`], [`openai`] and [`kimi`] are built, not wired.
+//! The runner feeds each agent stdout line to [`claude`], the only provider parser. The server
+//! holds no agent credential (ADR-0118), so the observations describe a box-local Claude login.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use fleet_core::credential::CredentialKind;
-use fleet_core::pool::{
+use fleet_core::limit::{
     LimitReason, LimitSource, LimitStatus, MAX_LIMIT_OBSERVATIONS, MAX_RESET_AHEAD,
     MAX_UTILIZATION_BP, Window,
 };
-use fleet_proto::pool::{wire_reason, wire_source, wire_status, wire_window};
+use fleet_proto::limit::{wire_reason, wire_source, wire_status, wire_window};
 use fleet_proto::v1::CredentialLimitObservation;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
-
-/// Most bytes of one provider header value a parser reads.
-pub const MAX_HEADER_VALUE_BYTES: usize = 256;
 
 /// Most bytes of one JSON line a parser reads, newline excluded.
 pub const MAX_JSON_LINE_BYTES: usize = 64 * 1024;
@@ -33,58 +28,6 @@ pub const MAX_SKIP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Most bytes [`parse_u64`] accepts: the digits of `u64::MAX`.
 pub const MAX_INTEGER_BYTES: usize = 20;
-
-/// Most bytes [`parse_rfc3339_ms`] accepts: nanosecond fraction and a numeric offset.
-pub const MAX_RFC3339_BYTES: usize = 35;
-
-/// Most bytes [`parse_go_duration`] accepts.
-pub const MAX_DURATION_BYTES: usize = 64;
-
-/// Why [`check_header_value`] dropped a header value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeaderDrop {
-    /// More bytes than the cap.
-    TooLong,
-    /// A byte outside visible ASCII, space and tab, or a read error.
-    Hostile,
-}
-
-/// Reads one header value of at most `cap` bytes from `reader`.
-///
-/// Leading and trailing spaces and tabs are trimmed. Any control byte or non-ASCII byte drops
-/// the value.
-///
-/// # Errors
-///
-/// [`HeaderDrop::TooLong`] past `cap` bytes, [`HeaderDrop::Hostile`] otherwise.
-pub fn check_header_value(reader: impl Read, cap: usize) -> Result<String, HeaderDrop> {
-    let mut buf = Vec::new();
-    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    reader
-        .take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|_| HeaderDrop::Hostile)?;
-    if buf.len() > cap {
-        return Err(HeaderDrop::TooLong);
-    }
-    let ows = |byte: &u8| *byte == b' ' || *byte == b'\t';
-    let start = buf.iter().position(|b| !ows(b)).unwrap_or(buf.len());
-    let end = buf.iter().rposition(|b| !ows(b)).map_or(start, |i| i + 1);
-    let value = buf.get(start..end).unwrap_or_default();
-    if value
-        .iter()
-        .any(|&b| !(b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b)))
-    {
-        return Err(HeaderDrop::Hostile);
-    }
-    String::from_utf8(value.to_vec()).map_err(|_| HeaderDrop::Hostile)
-}
-
-/// [`check_header_value`] capped at [`MAX_HEADER_VALUE_BYTES`], `None` on any drop.
-#[must_use]
-pub fn read_header_value(reader: impl Read) -> Option<String> {
-    check_header_value(reader, MAX_HEADER_VALUE_BYTES).ok()
-}
 
 /// One read of [`read_json_line`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,203 +112,10 @@ const fn ascii_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    bytes.iter().try_fold(0_u32, |acc, &b| {
-        acc.checked_mul(10)?.checked_add(u32::from(ascii_digit(b)?))
-    })
-}
-
-const fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-const fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = month as i64;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Parses an RFC 3339 date-time into Unix milliseconds.
-///
-/// Grammar: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`, `T` and `Z` in either case. A
-/// leap second, a time before 1970 and any other byte drop the value.
-#[must_use]
-pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
-    let b = text.as_bytes();
-    if b.len() > MAX_RFC3339_BYTES {
-        return None;
-    }
-    let (head, rest) = b.split_at_checked(19)?;
-    let [
-        y1,
-        y2,
-        y3,
-        y4,
-        b'-',
-        mo1,
-        mo2,
-        b'-',
-        d1,
-        d2,
-        b'T' | b't',
-        h1,
-        h2,
-        b':',
-        mi1,
-        mi2,
-        b':',
-        s1,
-        s2,
-    ] = <[u8; 19]>::try_from(head).ok()?
-    else {
-        return None;
-    };
-    let year = i64::from(digits(&[y1, y2, y3, y4])?);
-    let month = digits(&[mo1, mo2])?;
-    let day = digits(&[d1, d2])?;
-    let hour = digits(&[h1, h2])?;
-    let minute = digits(&[mi1, mi2])?;
-    let second = digits(&[s1, s2])?;
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let (millis, zone) = match rest.split_first() {
-        Some((b'.', tail)) => {
-            let len = tail.iter().take_while(|c| c.is_ascii_digit()).count();
-            if len == 0 || len > 9 {
-                return None;
-            }
-            let (frac, zone) = tail.split_at_checked(len)?;
-            let mut padded = [b'0'; 3];
-            for (slot, digit) in padded.iter_mut().zip(frac) {
-                *slot = *digit;
-            }
-            (digits(&padded)?, zone)
-        }
-        _ => (0, rest),
-    };
-    let offset_minutes: i64 = match *zone {
-        [b'Z' | b'z'] => 0,
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
-            let oh = digits(&[h1, h2])?;
-            let om = digits(&[m1, m2])?;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let total = i64::from(oh * 60 + om);
-            if sign == b'-' { -total } else { total }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(year, month, day);
-    let seconds =
-        days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
-            - offset_minutes * 60;
-    let seconds = u64::try_from(seconds).ok()?;
-    seconds.checked_mul(1_000)?.checked_add(u64::from(millis))
-}
-
-/// Parses a Go `time.Duration` string such as `6m0s`, `1h30m` or `250ms`.
-///
-/// Units are `ns`, `us`, `ms`, `s`, `m` and `h`, ASCII only, each at most once and from the
-/// largest to the smallest, as Go's `Duration.String` writes them. A sign, a repeated or
-/// out-of-order unit, a value past `i64::MAX` nanoseconds and any other byte drop the value. A
-/// bare `0` is zero.
-#[must_use]
-pub fn parse_go_duration(text: &str) -> Option<Duration> {
-    let b = text.as_bytes();
-    if b.is_empty() || b.len() > MAX_DURATION_BYTES {
-        return None;
-    }
-    if b == b"0" {
-        return Some(Duration::ZERO);
-    }
-    let max = u128::from(i64::MAX.unsigned_abs());
-    let mut total: u128 = 0;
-    let mut last_unit = u128::MAX;
-    let mut rest = b;
-    while !rest.is_empty() {
-        let int_len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-        let (int_part, tail) = rest.split_at_checked(int_len)?;
-        let int = int_part.iter().try_fold(0_u128, |acc, &d| {
-            let next = acc
-                .checked_mul(10)?
-                .checked_add(u128::from(ascii_digit(d)?))?;
-            (next <= max).then_some(next)
-        })?;
-        let (frac_part, tail) = match tail.split_first() {
-            Some((b'.', after)) => {
-                let len = after.iter().take_while(|c| c.is_ascii_digit()).count();
-                after.split_at_checked(len)?
-            }
-            _ => (&[][..], tail),
-        };
-        if int_part.is_empty() && frac_part.is_empty() {
-            return None;
-        }
-        let (frac, scale) = frac_part
-            .iter()
-            .take(18)
-            .try_fold((0_u128, 1_u128), |(f, sc), &d| {
-                Some((f * 10 + u128::from(ascii_digit(d)?), sc * 10))
-            })?;
-        let unit_len = tail
-            .iter()
-            .take_while(|c| **c != b'.' && !c.is_ascii_digit())
-            .count();
-        let (unit_part, tail) = tail.split_at_checked(unit_len)?;
-        let unit: u128 = match unit_part {
-            b"ns" => 1,
-            b"us" => 1_000,
-            b"ms" => 1_000_000,
-            b"s" => 1_000_000_000,
-            b"m" => 60_000_000_000,
-            b"h" => 3_600_000_000_000,
-            _ => return None,
-        };
-        if unit >= last_unit {
-            return None;
-        }
-        last_unit = unit;
-        total = total
-            .checked_add(int.checked_mul(unit)?)?
-            .checked_add(frac.checked_mul(unit)? / scale)?;
-        if total > max {
-            return None;
-        }
-        rest = tail;
-    }
-    Some(Duration::from_nanos(u64::try_from(total).ok()?))
-}
-
-/// What an HTTP status from a model API says about the Credential, if anything.
+/// What an HTTP status from a model API says about the login, if anything.
 ///
 /// 429 is `exhausted` with `rate_limited`, 401 and 403 are `disabled` with `auth_failed`. 529,
-/// every other 5xx and every other status say nothing about the Credential.
+/// every other 5xx and every other status say nothing about the login.
 #[must_use]
 pub const fn status_signal(code: u16) -> Option<(LimitStatus, LimitReason)> {
     match code {
@@ -375,38 +125,7 @@ pub const fn status_signal(code: u16) -> Option<(LimitStatus, LimitReason)> {
     }
 }
 
-fn header(headers: &[(&str, &[u8])], name: &str) -> Option<String> {
-    let mut found = headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    let (_, value) = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    check_header_value(*value, MAX_HEADER_VALUE_BYTES).ok()
-}
-
-const fn header_signal(
-    window: Window,
-    status: LimitStatus,
-    reason: LimitReason,
-    reset_at_ms: Option<u64>,
-    now_ms: u64,
-) -> Signal {
-    Signal {
-        window,
-        status,
-        remaining: None,
-        limit: None,
-        utilization_bp: None,
-        reset_at_ms,
-        observed_at_ms: now_ms,
-        source: LimitSource::Header,
-        reason,
-    }
-}
-
-/// One parsed provider limit signal for the agent Credential, before range checks.
+/// One parsed provider limit signal for the box-local login, before range checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signal {
     /// Limit window.
@@ -461,13 +180,13 @@ struct Held {
     before_exit: bool,
 }
 
-/// Observations of one Job attempt for the agent Credential kind, newest per window.
+/// Observations of one Job attempt for its Claude login, newest per window.
 ///
 /// A non-blocking signal never replaces a blocking one held for the same window, so a later
 /// `allowed` line cannot clear a limit seen in the same attempt. One entry per window keeps a drain under [`MAX_LIMIT_OBSERVATIONS`]; `cap` shrinks it in tests.
 #[derive(Debug)]
 pub(crate) struct Collector {
-    kind: Option<CredentialKind>,
+    bound: bool,
     cap: usize,
     exited: bool,
     held: BTreeMap<&'static str, Held>,
@@ -486,19 +205,19 @@ pub struct Drained {
 impl Collector {
     pub(crate) const fn with_cap(cap: usize) -> Self {
         Self {
-            kind: None,
+            bound: false,
             cap,
             exited: false,
             held: BTreeMap::new(),
         }
     }
 
-    pub(crate) const fn bind(&mut self, kind: CredentialKind) {
-        self.kind = Some(kind);
+    pub(crate) const fn bind(&mut self) {
+        self.bound = true;
     }
 
     pub(crate) fn observe(&mut self, signal: Signal, now_ms: u64) -> bool {
-        if self.kind.is_none() || self.cap == 0 || !signal.admissible(now_ms) {
+        if !self.bound || self.cap == 0 || !signal.admissible(now_ms) {
             return false;
         }
         let key = signal.window.wire_name();
@@ -547,20 +266,19 @@ impl Collector {
 
     pub(crate) fn drain(&mut self) -> Drained {
         let blocked = self.blocked();
-        let Some(kind) = self.kind else {
+        if !self.bound {
             return Drained::default();
-        };
+        }
         let limits = std::mem::take(&mut self.held)
             .into_values()
-            .map(|held| wire(kind, &held.signal))
+            .map(|held| wire(&held.signal))
             .collect();
         Drained { limits, blocked }
     }
 }
 
-fn wire(kind: CredentialKind, signal: &Signal) -> CredentialLimitObservation {
+fn wire(signal: &Signal) -> CredentialLimitObservation {
     CredentialLimitObservation {
-        kind: kind.wire_name().to_owned(),
         window: wire_window(signal.window).into(),
         status: wire_status(signal.status).into(),
         remaining: signal.remaining,
@@ -582,8 +300,7 @@ pub fn unix_ms(time: SystemTime) -> u64 {
 
 /// Shared handle to the observations of one Job attempt.
 ///
-/// The runner binds the kind of the model Credential it gave the agent, marks the agent exit,
-/// and drains the sink into the terminal `ReportJob`. Parsers call [`LimitSink::observe`].
+/// The runner binds the sink for a Job that runs under a login, marks the agent exit, and drains the sink into the terminal `ReportJob`. Parsers call [`LimitSink::observe`].
 /// Before [`LimitSink::bind`] every signal is dropped.
 #[derive(Debug, Clone)]
 pub struct LimitSink {
@@ -611,9 +328,9 @@ impl LimitSink {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the Credential kind every observation is reported under.
-    pub fn bind(&self, kind: CredentialKind) {
-        self.lock().bind(kind);
+    /// Starts keeping observations.
+    pub fn bind(&self) {
+        self.lock().bind();
     }
 
     /// Keeps `signal` when it passes the wire range checks and is the newest for its window.
@@ -650,10 +367,7 @@ impl LimitSink {
     }
 }
 
-pub mod anthropic;
 pub mod claude;
-pub mod kimi;
-pub mod openai;
 
 #[cfg(test)]
 mod tests;

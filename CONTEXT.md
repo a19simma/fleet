@@ -129,7 +129,7 @@ One secret a **User** stores for a Job: an agent key or token, or a forge token.
 _Avoid_: token, secret, key
 
 **Credential kind**:
-Which service a **Credential** is for: `anthropic_api_key`, `claude_subscription_token`, `github_pat`, `github_app`, `kimi_membership_key`, `kimi_platform_key` or `codex_api_key` (ADR-0043, ADR-0058).
+Which service a **Credential** is for: `github_pat`, `github_app`, `forgejo_pat` or `claude_login` (ADR-0058, ADR-0094, ADR-0118).
 _Avoid_: credential type, service name
 
 **Credential shape**:

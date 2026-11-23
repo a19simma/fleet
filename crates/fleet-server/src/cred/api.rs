@@ -6,14 +6,11 @@
 use std::sync::Arc;
 
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret, validate};
-use fleet_core::pool::CredentialLabel;
-use fleet_proto::pool::ErrorClass;
+use fleet_proto::limit::ErrorClass;
 use fleet_proto::v1::{
-    CredentialInfo, CredentialPool, CredentialPoolMember, CredentialWindowState,
-    DeleteCredentialReply, DeleteCredentialRequest, EnableCredentialReply, EnableCredentialRequest,
-    GetJobCredentialsReply, GitIdentity, JobCredential, JobHostCredential,
-    ListCredentialPoolsReply, ListCredentialsReply, PutCredentialRequest, VerifyCredentialReply,
-    VerifyCredentialRequest,
+    CredentialInfo, DeleteCredentialReply, DeleteCredentialRequest, GetJobCredentialsReply,
+    GitIdentity, JobCredential, JobHostCredential, ListCredentialsReply, PutCredentialRequest,
+    VerifyCredentialReply, VerifyCredentialRequest,
 };
 use fleet_proto::{MAX_CREDENTIAL_VALUE_BYTES, MAX_CREDENTIALS_PER_USER};
 use tonic::Status;
@@ -22,24 +19,9 @@ use super::github::{GithubApi, GithubError, GithubUser, MAX_EXPIRY_MS};
 use super::limit::LimitObservation;
 use super::repo_api::RepoService;
 use super::store::{
-    CredentialStore, CredentialSummary, DEFAULT_LABEL, LimitReport, PoolMember, ReleasedCredential,
-    StoreError, WindowState, credential_host,
+    CredentialStore, CredentialSummary, LimitReport, ReleasedCredential, StoreError,
+    credential_host,
 };
-
-/// `INVALID_ARGUMENT` message for a label outside the `CredentialLabel` grammar. It never
-/// carries the label.
-pub const ERR_INVALID_LABEL: &str = "invalid credential label";
-
-/// The priority a new Credential gets when the put names none; the `credentials.priority`
-/// column default in migration 0057.
-pub const DEFAULT_PRIORITY: u32 = 100;
-
-/// The highest priority a put accepts: the largest `smallint`.
-pub const MAX_PRIORITY: u32 = 32_767;
-
-/// `INVALID_ARGUMENT` message for a priority above [`MAX_PRIORITY`]. It never carries the
-/// priority.
-pub const ERR_INVALID_PRIORITY: &str = "invalid credential priority";
 
 /// The credential RPC logic over a sealed store and a GitHub seam.
 #[derive(Clone)]
@@ -65,20 +47,6 @@ fn store_status(err: &StoreError) -> Status {
             tracing::error!(%err, "credential storage failed");
             Status::new(err.code(), "storage unavailable")
         }
-        StoreError::NoUsable {
-            kind,
-            earliest_reset_ms,
-        } => {
-            let detail = fleet_proto::v1::NoUsableCredential {
-                kind: kind.wire_name().to_owned(),
-                earliest_reset_at_ms: earliest_reset_ms.and_then(|ms| u64::try_from(ms).ok()),
-            };
-            Status::with_details(
-                err.code(),
-                err.to_string(),
-                tonic_prost::prost::Message::encode_to_vec(&detail).into(),
-            )
-        }
         _ => Status::new(err.code(), err.to_string()),
     }
 }
@@ -99,34 +67,6 @@ fn info(summary: CredentialSummary) -> CredentialInfo {
         login: summary.login,
         expires_at_ms: summary.expires_at_ms.and_then(|ms| u64::try_from(ms).ok()),
         host: summary.host,
-        label: Some(summary.label),
-        priority: u32::try_from(summary.priority).ok(),
-    }
-}
-
-fn wire_ms(ms: i64) -> u64 {
-    u64::try_from(ms).unwrap_or_default()
-}
-
-fn wire_window(state: WindowState) -> CredentialWindowState {
-    CredentialWindowState {
-        window: fleet_proto::pool::wire_window(state.window).into(),
-        status: fleet_proto::pool::wire_status(state.status).into(),
-        remaining: state.remaining.and_then(|n| u64::try_from(n).ok()),
-        limit: state.limit.and_then(|n| u64::try_from(n).ok()),
-        utilization_bp: state.utilization_bp.and_then(|n| u32::try_from(n).ok()),
-        reset_at_ms: state.reset_at_ms.and_then(|ms| u64::try_from(ms).ok()),
-        observed_at_ms: wire_ms(state.observed_at_ms),
-        age_ms: wire_ms(state.age_ms),
-        source: fleet_proto::pool::wire_source(state.source).into(),
-        reason: fleet_proto::pool::wire_reason(state.reason).into(),
-    }
-}
-
-fn wire_member(member: PoolMember) -> CredentialPoolMember {
-    CredentialPoolMember {
-        credential: Some(info(member.credential)),
-        windows: member.windows.into_iter().map(wire_window).collect(),
     }
 }
 
@@ -177,7 +117,7 @@ impl CredentialService {
 
     /// The [`ReportHook`](crate::store::ReportHook) that records the validated limit
     /// `observations` of a Box report and acts on its error `class` inside the report
-    /// transaction (ADR-0086). See [`CredentialStore::report_hook`].
+    /// transaction (ADR-0116, ADR-0118). See [`CredentialStore::report_hook`].
     #[must_use]
     pub fn report_hook(
         &self,
@@ -223,14 +163,6 @@ impl CredentialService {
     /// grammar or a kind stored for a host of another kind, `FAILED_PRECONDITION` with
     /// `PRECONDITION_HOST_UNKNOWN` for a host that is not in the host table.
     ///
-    /// The label follows ADR-0086: none means `default`, an existing label replaces that
-    /// Credential and a new one adds a pool member. `INVALID_ARGUMENT` with
-    /// [`ERR_INVALID_LABEL`] for a label outside the `CredentialLabel` grammar or with the
-    /// store's forge-label message for a forge kind with another label, `RESOURCE_EXHAUSTED`
-    /// for a new member of a full pool. The priority is stored on insert and on a replace;
-    /// none means [`DEFAULT_PRIORITY`] for a new Credential and keeps the stored one on a
-    /// replace. `INVALID_ARGUMENT` with [`ERR_INVALID_PRIORITY`] above [`MAX_PRIORITY`].
-    ///
     /// `UNAVAILABLE` when GitHub or storage cannot answer. Nothing is stored on any error.
     pub async fn put(
         &self,
@@ -250,20 +182,6 @@ impl CredentialService {
         validate(kind, CredentialShape::StaticSecret, &request.value)
             .map_err(|fault| Status::invalid_argument(fault.to_string()))?;
         let host = credential_host(kind, &request.host).map_err(|e| store_status(&e))?;
-        let label = request
-            .label
-            .as_deref()
-            .map(CredentialLabel::new)
-            .transpose()
-            .map_err(|_| Status::invalid_argument(ERR_INVALID_LABEL))?;
-        let priority = request
-            .priority
-            .map(i16::try_from)
-            .transpose()
-            .map_err(|_| Status::invalid_argument(ERR_INVALID_PRIORITY))?;
-        let stored_label = label
-            .as_ref()
-            .map_or(DEFAULT_LABEL, CredentialLabel::as_str);
         let mut expires_at_ms = match request.expires_at_ms {
             Some(ms) => Some(
                 i64::try_from(ms)
@@ -279,9 +197,7 @@ impl CredentialService {
             .await
             .map_err(|e| store_status(&e))?;
         if existing.len() >= MAX_CREDENTIALS_PER_USER
-            && existing
-                .iter()
-                .all(|c| c.kind != kind || c.host != host || c.label != stored_label)
+            && existing.iter().all(|c| c.kind != kind || c.host != host)
         {
             return Err(Status::resource_exhausted("too many credentials"));
         }
@@ -306,12 +222,10 @@ impl CredentialService {
         }
         let summary = self
             .store
-            .put_member(
+            .put_for_host(
                 user_id,
                 &host,
                 kind,
-                label.as_ref(),
-                priority,
                 CredentialShape::StaticSecret,
                 value,
                 login,
@@ -339,67 +253,6 @@ impl CredentialService {
         Ok(ListCredentialsReply { credentials })
     }
 
-    /// Lists the Pools of `user_id`: one per agent kind with a live member, in kind wire-name
-    /// order, each member with its windows in window-name order (ADR-0086). `age_ms` is the
-    /// store [`Clock`](super::clock::Clock) time minus `observed_at_ms`.
-    ///
-    /// # Errors
-    ///
-    /// `INTERNAL` when a stored kind or limit value is unknown, `UNAVAILABLE` when storage
-    /// fails.
-    pub async fn pools(&self, user_id: i64) -> Result<ListCredentialPoolsReply, Status> {
-        let members = self
-            .store
-            .pool_members(user_id, None)
-            .await
-            .map_err(|e| store_status(&e))?;
-        let mut pools: Vec<CredentialPool> = Vec::new();
-        for member in members {
-            let kind = member.credential.kind.wire_name();
-            if pools.last().is_none_or(|pool| pool.kind != kind) {
-                pools.push(CredentialPool {
-                    kind: kind.to_owned(),
-                    members: Vec::new(),
-                });
-            }
-            if let Some(pool) = pools.last_mut() {
-                pool.members.push(wire_member(member));
-            }
-        }
-        Ok(ListCredentialPoolsReply { pools })
-    }
-
-    /// Clears every `disabled` window of an agent Credential of `user_id` and answers the
-    /// member as it stands after the clear (`fleet credential enable`).
-    ///
-    /// # Errors
-    ///
-    /// `NOT_FOUND` with the fixed `credential not found` for an id that is unknown, another
-    /// user's, tombstoned or a forge kind, with nothing written. `UNAVAILABLE` when storage
-    /// fails.
-    pub async fn enable(
-        &self,
-        user_id: i64,
-        request: &EnableCredentialRequest,
-    ) -> Result<EnableCredentialReply, Status> {
-        let id = row_id(request.id)?;
-        self.store
-            .enable(user_id, id)
-            .await
-            .map_err(|e| store_status(&e))?;
-        let member = self
-            .store
-            .pool_members(user_id, Some(id))
-            .await
-            .map_err(|e| store_status(&e))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| store_status(&StoreError::NotFound))?;
-        Ok(EnableCredentialReply {
-            member: Some(wire_member(member)),
-        })
-    }
-
     /// Deletes a credential of `user_id`. A credential with mint history is tombstoned, not
     /// removed, and cannot be replaced.
     ///
@@ -421,7 +274,8 @@ impl CredentialService {
         Ok(DeleteCredentialReply {})
     }
 
-    /// Releases the credentials of the owner of the job a Box holds the lease for.
+    /// Releases the forge credential of the owner of the job a Box holds the lease for. The
+    /// server holds no agent credential (ADR-0118).
     ///
     /// A released `github_app` credential carries `expires_at_ms` and the bot `GitIdentity`; a
     /// PAT carries neither.
@@ -429,8 +283,7 @@ impl CredentialService {
     /// `hosts` holds exactly one entry, for the Job repository host: its name, kind,
     /// `allow_private` and `approved_ips` as stored when the reply is built, and the owner's
     /// credential for that host. On a Forgejo host that credential is the `forgejo_pat` and
-    /// `credentials` holds agent credentials only; on `github.com` it repeats the forge entry of
-    /// `credentials`. No credential of another host is released (ADR-0068).
+    /// `credentials` is empty; on `github.com` it repeats the forge entry of `credentials`. No credential of another host is released (ADR-0068).
     ///
     /// # Errors
     ///
@@ -445,9 +298,9 @@ impl CredentialService {
     /// the owner binding, with `PRECONDITION_APP_REPO` when the Job repository is not allowed
     /// (neither falls back to a PAT), with `PRECONDITION_APP_MINT_CAP` when the per-Job mint
     /// cap is reached (terminal), with `PRECONDITION_APP_MINT_RATE` when the per-User mint rate
-    /// limit is reached (retryable; no PAT fallback), and with another
-    /// message when the owner has no GitHub credential, no credential the agent accepts, or a
-    /// needed credential is expired.
+    /// limit is reached (retryable; no PAT fallback), with `PRECONDITION_NO_AGENT` when the job
+    /// has no Claude login, and with another message when the owner has no GitHub credential or
+    /// the forge credential is expired.
     ///
     /// `NOT_FOUND` when a credential row vanishes during release.
     ///
@@ -607,7 +460,7 @@ mod tests {
             (
                 StoreError::NoAgentCredential,
                 Code::FailedPrecondition,
-                Some("no agent credential"),
+                Some(fleet_proto::PRECONDITION_NO_AGENT),
             ),
             (
                 StoreError::Expired,
@@ -673,16 +526,6 @@ mod tests {
                 assert_eq!(status.message(), message, "{err}");
             }
         }
-    }
-
-    #[test]
-    fn the_wire_priority_bounds_match_the_store_column() {
-        assert_eq!(
-            i16::try_from(DEFAULT_PRIORITY).ok(),
-            Some(super::super::store::DEFAULT_ROW_PRIORITY)
-        );
-        assert_eq!(i16::try_from(MAX_PRIORITY).ok(), Some(i16::MAX));
-        assert!(i16::try_from(MAX_PRIORITY + 1).is_err());
     }
 
     #[test]

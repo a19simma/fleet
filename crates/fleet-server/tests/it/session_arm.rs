@@ -260,7 +260,7 @@ async fn a_read_without_csrf_passes(pool: PgPool) {
         "/fleet.v1.FleetWork/ExportWork",
         "/fleet.v1.FleetBoxes/ListBoxesPage",
         "/fleet.v1.FleetAccount/ListPasskeys",
-        "/fleet.v1.FleetCredentialPools/ListCredentialPools",
+        "/fleet.v1.FleetCredentials/ListCredentials",
     ] {
         auth.resolve_request(path, &with_session(COOKIE.as_bytes(), None))
             .await
@@ -283,7 +283,7 @@ async fn every_write_shape_needs_csrf(pool: PgPool) {
         "/fleet.v1.FleetAccount/CreateDeviceCode",
         "/fleet.v1.FleetEnvironments/PutEnvironmentSecret",
         "/fleet.v1.FleetBoxTokens/IssueBoxToken",
-        "/fleet.v1.FleetCredentialPools/EnableCredential",
+        "/fleet.v1.FleetCredentials/DeleteCredential",
     ] {
         let result = auth
             .resolve_request(path, &with_session(COOKIE.as_bytes(), None))
@@ -735,11 +735,11 @@ async fn a_session_seen_over_a_minute_ago_is_rewritten(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn enable_credential_with_the_right_csrf_passes(pool: PgPool) {
+async fn delete_credential_with_the_right_csrf_passes(pool: PgPool) {
     let id = live(&pool, false).await;
     let done = auth(&pool)
         .resolve_request(
-            "/fleet.v1.FleetCredentialPools/EnableCredential",
+            "/fleet.v1.FleetCredentials/DeleteCredential",
             &with_session(COOKIE.as_bytes(), Some(CSRF.as_bytes())),
         )
         .await

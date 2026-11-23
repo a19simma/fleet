@@ -14,7 +14,6 @@ use fleet_core::credential::{
     fingerprint, validate,
 };
 use fleet_core::host::{HostError, HostKind, HostName};
-use fleet_core::pool::{CredentialLabel, MAX_POOL_SIZE};
 use fleet_proto::MAX_CREDENTIALS_PER_USER;
 use sqlx::{PgPool, Row};
 
@@ -31,13 +30,8 @@ use super::seal::{Aad, SealError, Sealer};
 
 #[path = "app_lane.rs"]
 mod app_lane;
-mod limits;
-mod pools;
 mod requeue;
-mod select;
 
-pub use limits::{PRIOR_HITS, STREAK_SCAN_CAP, cooldown_for};
-pub use pools::{DEFAULT_ROW_PRIORITY, PoolMember, WindowState};
 pub use requeue::{
     ERR_LIMITS_EXHAUSTED, LOGIN_BACKOFF_BASE, LimitReport, MAX_CREDENTIAL_REQUEUES,
     MAX_EXHAUSTED_WAIT,
@@ -47,28 +41,17 @@ pub use app_lane::MintPolicy;
 use app_lane::{MintScope, MintedToken};
 
 const UPSERT: &str = "\
-INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host, label, \
-priority) \
-VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7, $8, $9) \
+INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint, login, expires_at, host, label) \
+VALUES ($1, $2, $3, '\\x'::bytea, 'pending', $4, $5, to_timestamp($6::bigint / 1000.0), $7, 'default') \
 ON CONFLICT (user_id, kind, host, label) DO UPDATE SET shape = EXCLUDED.shape, \
-fingerprint = EXCLUDED.fingerprint, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at, \
-priority = COALESCE($10, credentials.priority) \
-WHERE credentials.tombstoned_at IS NULL RETURNING id, priority";
+fingerprint = EXCLUDED.fingerprint, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at \
+WHERE credentials.tombstoned_at IS NULL RETURNING id";
 
 const LOCK_USER: &str = "SELECT pg_advisory_xact_lock($1)";
 
 const COUNT_OTHERS: &str = "\
-SELECT count(*) FROM credentials WHERE user_id = $1 AND NOT (kind = $2 AND host = $3 AND label = $4) \
+SELECT count(*) FROM credentials WHERE user_id = $1 AND NOT (kind = $2 AND host = $3 AND label = 'default') \
 AND kind <> 'claude_login' AND tombstoned_at IS NULL";
-
-const ENSURE_POOL: &str =
-    "INSERT INTO credential_pools (user_id, kind) VALUES ($1, $2) ON CONFLICT DO NOTHING";
-
-const LOCK_POOL: &str =
-    "SELECT user_id FROM credential_pools WHERE user_id = $1 AND kind = $2 FOR UPDATE";
-
-const COUNT_POOL_OTHERS: &str = "\
-SELECT count(*) FROM credentials WHERE user_id = $1 AND kind = $2 AND label <> $3 AND tombstoned_at IS NULL";
 
 const KIND_OF_LIVE: &str = "SELECT kind FROM credentials WHERE id = $1 AND user_id = $2 AND kind <> 'claude_login' \
      AND tombstoned_at IS NULL";
@@ -82,18 +65,18 @@ INSERT INTO credential_audit (user_id, host, kind, action, outcome) VALUES ($1, 
 
 const SELECT_FOR_HOST: &str = "\
 SELECT id, shape, fingerprint, login, (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms, \
-ciphertext, key_id, label, priority FROM credentials \
+ciphertext, key_id FROM credentials \
 WHERE user_id = $1 AND kind = $2 AND host = $3 AND label = 'default' AND tombstoned_at IS NULL FOR SHARE";
 
 const STORE_SEALED: &str = "UPDATE credentials SET ciphertext = $1, key_id = $2 WHERE id = $3";
 
 const LIST: &str = "\
-SELECT id, kind, shape, fingerprint, login, host, label, priority, \
+SELECT id, kind, shape, fingerprint, login, host, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
 FROM credentials WHERE user_id = $1 AND kind <> 'claude_login' AND tombstoned_at IS NULL ORDER BY id";
 
 const LIST_FOR_HOST: &str = "\
-SELECT id, kind, shape, fingerprint, login, host, label, priority, \
+SELECT id, kind, shape, fingerprint, login, host, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint AS expires_ms \
 FROM credentials WHERE user_id = $1 AND host = $2 AND kind <> 'claude_login' AND tombstoned_at IS NULL ORDER BY id";
 
@@ -115,7 +98,7 @@ const SELECT_FOR_USE: &str = "\
 SELECT kind, ciphertext, key_id FROM credentials WHERE id = $1 AND user_id = $2 AND tombstoned_at IS NULL FOR SHARE";
 
 const SELECT_LEASE: &str = "\
-SELECT user_id, agent, repo, claude_login FROM jobs \
+SELECT user_id, repo, claude_login FROM jobs \
 WHERE job_id = $1 AND attempt = $2 AND box = $3 AND state = 'RUNNING' \
 AND lease_expires_at > now() FOR SHARE";
 
@@ -480,18 +463,12 @@ pub(super) fn armed_guard_for_test(
     }
 }
 
-fn wanted_kinds(agent: &str) -> Vec<&'static str> {
-    let mut wanted: Vec<&'static str> = agent_kinds(agent)
-        .iter()
-        .map(|kind| kind.wire_name())
-        .collect();
-    wanted.extend(
-        CredentialKind::ALL
-            .into_iter()
-            .filter(|kind| kind.is_forge())
-            .map(CredentialKind::wire_name),
-    );
-    wanted
+fn forge_kinds() -> Vec<&'static str> {
+    CredentialKind::ALL
+        .into_iter()
+        .filter(|kind| kind.is_forge())
+        .map(CredentialKind::wire_name)
+        .collect()
 }
 
 struct AppCredential {
@@ -805,23 +782,14 @@ fn hostless_host() -> ReleasedHost {
 
 fn select_github_lane(
     found: &mut Vec<(i64, CredentialKind, bool)>,
-    login_job: bool,
 ) -> Result<CredentialKind, StoreError> {
     let forge = found
         .iter()
         .map(|(_, kind, _)| *kind)
-        .filter(|kind| kind.is_forge())
         .min_by_key(|kind| *kind != CredentialKind::GithubApp)
         .ok_or(StoreError::NoGithub)?;
-    found.retain(|(_, kind, _)| !kind.is_forge() || *kind == forge);
-    if !login_job && found.iter().all(|(_, kind, _)| kind.is_forge()) {
-        return Err(StoreError::NoAgentCredential);
-    }
-    let forge_expired = found
-        .iter()
-        .any(|(_, kind, expired)| kind.is_forge() && *expired);
-    found.retain(|(_, kind, expired)| kind.is_forge() || !*expired);
-    if forge_expired || (!login_job && found.iter().all(|(_, kind, _)| kind.is_forge())) {
+    found.retain(|(_, kind, _)| *kind == forge);
+    if found.iter().any(|(_, _, expired)| *expired) {
         return Err(StoreError::Expired);
     }
     Ok(forge)
@@ -864,50 +832,8 @@ impl fmt::Debug for ReleasedCredential {
 pub const fn required_capability(kind: CredentialKind) -> Option<Capability> {
     match kind {
         CredentialKind::GithubApp => Some(Capability::ForgeGithubApp),
-        CredentialKind::AnthropicApiKey
-        | CredentialKind::ClaudeSubscriptionToken
-        | CredentialKind::GithubPat
-        | CredentialKind::ForgejoPat
-        | CredentialKind::KimiMembershipKey
-        | CredentialKind::KimiPlatformKey
-        | CredentialKind::CodexApiKey => None,
+        CredentialKind::GithubPat | CredentialKind::ForgejoPat => None,
     }
-}
-
-fn agent_kinds(agent: &str) -> &'static [CredentialKind] {
-    match agent {
-        "claude" => &[
-            CredentialKind::AnthropicApiKey,
-            CredentialKind::ClaudeSubscriptionToken,
-        ],
-        "codex" => &[CredentialKind::CodexApiKey],
-        "kimi" => &[
-            CredentialKind::KimiMembershipKey,
-            CredentialKind::KimiPlatformKey,
-        ],
-        _ => &[],
-    }
-}
-
-/// The order in which an agent's interchangeable kinds are tried, first preferred.
-///
-/// The kinds [`agent_kinds`] lists for one agent are alternatives: any one usable credential
-/// satisfies the job. Flat-rate subscription kinds come before metered API kinds, so paid API
-/// credit is spent only when every subscription is out. Changing the preference is a change to
-/// this list alone.
-const AGENT_KIND_PREFERENCE: [CredentialKind; 5] = [
-    CredentialKind::ClaudeSubscriptionToken,
-    CredentialKind::AnthropicApiKey,
-    CredentialKind::KimiMembershipKey,
-    CredentialKind::KimiPlatformKey,
-    CredentialKind::CodexApiKey,
-];
-
-fn preference_rank(kind: CredentialKind) -> usize {
-    AGENT_KIND_PREFERENCE
-        .iter()
-        .position(|preferred| *preferred == kind)
-        .unwrap_or(AGENT_KIND_PREFERENCE.len())
 }
 
 /// What a user sees of a stored credential. It holds no secret material.
@@ -927,10 +853,6 @@ pub struct CredentialSummary {
     pub expires_at_ms: Option<i64>,
     /// The normalised host the credential is stored for.
     pub host: String,
-    /// The User-chosen label; `default` for a forge kind and for a put that named none.
-    pub label: String,
-    /// Selection order within the pool, lower first (ADR-0086).
-    pub priority: i16,
 }
 
 /// Why a store operation failed. Messages are fixed text.
@@ -954,7 +876,8 @@ pub enum StoreError {
     /// The job repository host is not in the host table, lost its grant, or the owner stored no
     /// credential for it. One fixed error covers every cause (ADR-0068, ADR-0033).
     NoHostCredential,
-    /// The job owner stored no credential of a kind the job agent accepts.
+    /// The job has no Claude login, so it has no agent credential to run with. The server holds
+    /// none (ADR-0118).
     NoAgentCredential,
     /// A credential the job needs is past its expiry.
     Expired,
@@ -985,47 +908,12 @@ pub enum StoreError {
     HostUnknown,
     /// The credential kind does not belong to the kind of this host.
     HostKindMismatch,
-    /// The User's pool of this kind already holds the most live Credentials allowed
-    /// (ADR-0086, `MAX_POOL_SIZE`).
-    PoolFull,
-    /// A forge kind was given a label other than `default`. Forge kinds keep one Credential
-    /// per host (ADR-0086).
-    ForgeLabel,
-    /// No live member of the pool is usable at selection time (ADR-0086).
-    ///
-    /// `earliest_reset_ms` is the earliest instant, in milliseconds since the Unix epoch, at
-    /// which a member becomes usable. It counts only members that are neither disabled,
-    /// expired nor held by an `exhausted` window with no `reset_at`, and is `None` when no
-    /// such member exists.
-    NoUsable {
-        /// The agent kind whose pool has no usable member.
-        kind: CredentialKind,
-        /// Earliest usable instant across the pool, when one is known.
-        earliest_reset_ms: Option<i64>,
-    },
     /// The database failed.
     Db(sqlx::Error),
 }
 
 /// `INVALID_ARGUMENT` message: the credential kind does not belong to the host.
 pub const ERR_HOST_KIND_MISMATCH: &str = "credential kind does not fit the host";
-
-/// `RESOURCE_EXHAUSTED` message: the pool of this kind holds `MAX_POOL_SIZE` live Credentials.
-pub const ERR_POOL_FULL: &str = "credential pool is full (8 per kind)";
-
-const _: () = assert!(
-    MAX_POOL_SIZE == 8,
-    "ERR_POOL_FULL names MAX_POOL_SIZE; change both together"
-);
-
-/// `INVALID_ARGUMENT` message: a forge kind takes only the `default` label.
-pub const ERR_FORGE_LABEL: &str = "forge credentials take only the default label";
-
-/// `FAILED_PRECONDITION` message: no member of the pool is usable (ADR-0086).
-pub const ERR_NO_USABLE: &str = "no usable credential";
-
-/// The label a Credential gets when the put names none, and the only label of a forge kind.
-pub const DEFAULT_LABEL: &str = "default";
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1037,7 +925,7 @@ impl fmt::Display for StoreError {
             Self::LeaseDenied => f.write_str(fleet_proto::ERR_LEASE_MISMATCH),
             Self::NoGithub => f.write_str("no github credential"),
             Self::NoHostCredential => f.write_str(fleet_proto::PRECONDITION_HOST_NO_CREDENTIAL),
-            Self::NoAgentCredential => f.write_str("no agent credential"),
+            Self::NoAgentCredential => f.write_str(fleet_proto::PRECONDITION_NO_AGENT),
             Self::Expired => f.write_str("credential expired"),
             Self::CapabilityDenied => f.write_str(ERR_CAPABILITY_NOT_GRANTED),
             Self::MintFailed => f.write_str(fleet_proto::PRECONDITION_APP_MINT),
@@ -1050,9 +938,6 @@ impl fmt::Display for StoreError {
             Self::HostInvalid(e) => f.write_str(e.as_str()),
             Self::HostUnknown => f.write_str(fleet_proto::PRECONDITION_HOST_UNKNOWN),
             Self::HostKindMismatch => f.write_str(ERR_HOST_KIND_MISMATCH),
-            Self::PoolFull => f.write_str(ERR_POOL_FULL),
-            Self::ForgeLabel => f.write_str(ERR_FORGE_LABEL),
-            Self::NoUsable { .. } => f.write_str(ERR_NO_USABLE),
             Self::Seal(e) => e.fmt(f),
             Self::Db(_) => f.write_str("credential store database error"),
         }
@@ -1067,10 +952,9 @@ impl StoreError {
             Self::Invalid(_)
             | Self::InvalidExpiry
             | Self::HostInvalid(_)
-            | Self::HostKindMismatch
-            | Self::ForgeLabel => tonic::Code::InvalidArgument,
+            | Self::HostKindMismatch => tonic::Code::InvalidArgument,
             Self::NotFound => tonic::Code::NotFound,
-            Self::TooMany | Self::PoolFull => tonic::Code::ResourceExhausted,
+            Self::TooMany => tonic::Code::ResourceExhausted,
             Self::LeaseDenied | Self::CapabilityDenied => tonic::Code::PermissionDenied,
             Self::NoGithub
             | Self::NoHostCredential
@@ -1083,8 +967,7 @@ impl StoreError {
             | Self::Tombstoned
             | Self::InstallationDenied
             | Self::RepoDenied
-            | Self::HostUnknown
-            | Self::NoUsable { .. } => tonic::Code::FailedPrecondition,
+            | Self::HostUnknown => tonic::Code::FailedPrecondition,
             Self::Seal(_) => tonic::Code::Internal,
             Self::Db(_) => tonic::Code::Unavailable,
         }
@@ -1128,13 +1011,11 @@ pub struct CredentialStore {
     pool: PgPool,
     sealer: Arc<dyn Sealer>,
     limit: usize,
-    pool_cap: usize,
     gate: fn(CredentialKind) -> Option<Capability>,
     app: Option<Arc<AppLane>>,
     policy: MintPolicy,
     file_repos: bool,
     clock: Arc<dyn Clock>,
-    streak_cap: u32,
     max_requeues: i16,
     max_wait: Duration,
 }
@@ -1196,41 +1077,6 @@ async fn require_host(
     }
 }
 
-/// Inserts the `credential_pools` row of `user_id` and `kind` if missing and locks it `FOR UPDATE`.
-///
-/// Every pool path takes its locks in one order (ADR-0086), so two of them never wait on each
-/// other in a cycle:
-///
-/// 1. the `jobs` row, `FOR SHARE` on a path that reads a lease and `FOR UPDATE` on the
-///    `ReportJob` path that records limits and requeues;
-/// 2. `credential_pools` rows `FOR UPDATE`, in ascending kind wire-name order;
-/// 3. `user_capabilities` rows `FOR SHARE`;
-/// 4. `git_hosts` rows `FOR SHARE`;
-/// 5. the per-user advisory lock;
-/// 6. `credentials` rows, the `github_app` and `forgejo_pat` rows included.
-///
-/// A path skips the steps it does not need and never goes back to an earlier one.
-/// `put_labelled`, `delete_for_host`, `record_limits`, `enable`, `select_for_job`,
-/// `release_for_job` and the [`LimitReport`] hook follow it. Unlocked reads may come anywhere;
-/// a member set read before step 2 is never trusted for selection.
-async fn lock_pool(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    user_id: i64,
-    kind: CredentialKind,
-) -> Result<(), StoreError> {
-    sqlx::query(ENSURE_POOL)
-        .bind(user_id)
-        .bind(kind.wire_name())
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(LOCK_POOL)
-        .bind(user_id)
-        .bind(kind.wire_name())
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
 fn summaries(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<CredentialSummary>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1244,8 +1090,6 @@ fn summaries(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<CredentialSummary>, S
             login: row.try_get("login")?,
             expires_at_ms: row.try_get("expires_ms")?,
             host: row.try_get("host")?,
-            label: row.try_get("label")?,
-            priority: row.try_get("priority")?,
         });
     }
     Ok(out)
@@ -1296,13 +1140,11 @@ impl CredentialStore {
             pool,
             sealer,
             limit,
-            pool_cap: MAX_POOL_SIZE,
             gate: required_capability,
             app: None,
             policy: MintPolicy::default(),
             file_repos: false,
             clock: Arc::new(SystemClock),
-            streak_cap: STREAK_SCAN_CAP,
             max_requeues: MAX_CREDENTIAL_REQUEUES,
             max_wait: MAX_EXHAUSTED_WAIT,
         }
@@ -1320,14 +1162,6 @@ impl CredentialStore {
         self
     }
 
-    /// Reads back at most `cap` earlier events per cooldown hit count instead of
-    /// [`STREAK_SCAN_CAP`]. A seam for tests that saturate the count with few rows.
-    #[must_use]
-    pub const fn with_streak_cap(mut self, cap: u32) -> Self {
-        self.streak_cap = cap;
-        self
-    }
-
     /// Allows `max_requeues` credential limit requeues per Job instead of
     /// [`MAX_CREDENTIAL_REQUEUES`] and a wait of at most `max_wait` instead of
     /// [`MAX_EXHAUSTED_WAIT`]. A seam for tests that cross either cap cheaply.
@@ -1335,14 +1169,6 @@ impl CredentialStore {
     pub const fn with_requeue_caps(mut self, max_requeues: i16, max_wait: Duration) -> Self {
         self.max_requeues = max_requeues;
         self.max_wait = max_wait;
-        self
-    }
-
-    /// Caps each pool at `cap` live Credentials instead of [`MAX_POOL_SIZE`]. A seam for tests
-    /// that cross the cap with few rows.
-    #[must_use]
-    pub const fn with_pool_cap(mut self, cap: usize) -> Self {
-        self.pool_cap = cap;
         self
     }
 
@@ -1433,11 +1259,12 @@ impl CredentialStore {
     /// Validates, seals and stores `value` for `host`, replacing the user's credential of the
     /// same kind and host (ADR-0068).
     ///
-    /// The row is keyed by `(user, kind, host, label)` with the label `default`; see
-    /// [`CredentialStore::put_labelled`] for the pool rules. `host` goes through
-    /// [`credential_host`], then the row of `git_hosts` is read under `FOR SHARE` in the same transaction: the host must
-    /// exist and its kind must be [`CredentialKind::host_kind`]. One `credential_audit` row
-    /// with outcome `stored` is written in the same transaction.
+    /// The row is keyed by `(user, kind, host, label)` with the label `default`. `host` goes
+    /// through [`credential_host`], then the row of `git_hosts` is read under `FOR SHARE` in the
+    /// same transaction: the host must exist and its kind must be [`CredentialKind::host_kind`].
+    /// One `credential_audit` row with outcome `stored` is written in the same transaction.
+    /// Locks follow the order capability, `git_hosts`, the per-user lock, then the credential
+    /// row.
     ///
     /// # Errors
     ///
@@ -1458,95 +1285,6 @@ impl CredentialStore {
         login: Option<String>,
         expires_at_ms: Option<i64>,
     ) -> Result<CredentialSummary, StoreError> {
-        self.put_labelled(
-            user_id,
-            host,
-            kind,
-            None,
-            shape,
-            value,
-            login,
-            expires_at_ms,
-        )
-        .await
-    }
-
-    /// Validates, seals and stores `value` under `label` in the User's pool of `kind`
-    /// (ADR-0086).
-    ///
-    /// `None` is the label `default`. The row is keyed by `(user, kind, host, label)`: an
-    /// existing label is replaced in place and keeps its id, a new label adds a member. An
-    /// agent kind first inserts its `credential_pools` row if missing and locks it `FOR
-    /// UPDATE`, then refuses a new member once the pool holds the cap of live members
-    /// ([`MAX_POOL_SIZE`] unless [`CredentialStore::with_pool_cap`] shrank it). A forge kind
-    /// takes only the `default` label, so it keeps one Credential per host. The per-User cap
-    /// counts every live Credential except the row being replaced. A replace of an agent
-    /// Credential clears its `disabled` windows with `source = manual`, as
-    /// [`CredentialStore::enable`] does. Locks follow the order stated on `lock_pool`: pool,
-    /// capability, `git_hosts`, the per-user lock, then the Credential row.
-    ///
-    /// # Errors
-    ///
-    /// Every error of [`CredentialStore::put_for_host`], plus [`StoreError::ForgeLabel`] for
-    /// a forge kind with another label and [`StoreError::PoolFull`] for a new member of a
-    /// full pool. A refusal writes nothing.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the credential, its host, its label and the owner are separate inputs of one write"
-    )]
-    pub async fn put_labelled(
-        &self,
-        user_id: i64,
-        host: &str,
-        kind: CredentialKind,
-        label: Option<&CredentialLabel>,
-        shape: CredentialShape,
-        value: Secret,
-        login: Option<String>,
-        expires_at_ms: Option<i64>,
-    ) -> Result<CredentialSummary, StoreError> {
-        self.put_member(
-            user_id,
-            host,
-            kind,
-            label,
-            None,
-            shape,
-            value,
-            login,
-            expires_at_ms,
-        )
-        .await
-    }
-
-    /// [`CredentialStore::put_labelled`] with a `priority` (ADR-0086).
-    ///
-    /// `Some` stores that priority on insert and on a replace. `None` stores
-    /// [`DEFAULT_ROW_PRIORITY`] on insert and keeps the stored priority on a replace.
-    ///
-    /// # Errors
-    ///
-    /// Every error of [`CredentialStore::put_labelled`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the credential, its host, its label, its priority and the owner are separate inputs of one write"
-    )]
-    pub async fn put_member(
-        &self,
-        user_id: i64,
-        host: &str,
-        kind: CredentialKind,
-        label: Option<&CredentialLabel>,
-        priority: Option<i16>,
-        shape: CredentialShape,
-        value: Secret,
-        login: Option<String>,
-        expires_at_ms: Option<i64>,
-    ) -> Result<CredentialSummary, StoreError> {
-        let label = label.map_or(DEFAULT_LABEL, CredentialLabel::as_str);
-        if !kind.is_agent() && label != DEFAULT_LABEL {
-            return Err(StoreError::ForgeLabel);
-        }
         let host = credential_host(kind, host)?;
         let text = std::str::from_utf8(value.expose()).map_err(|_| CredentialError::Whitespace)?;
         validate(kind, shape, text)?;
@@ -1555,18 +1293,6 @@ impl CredentialStore {
         }
         let print = fingerprint(&value);
         let mut tx = self.pool.begin().await?;
-        if kind.is_agent() {
-            lock_pool(&mut tx, user_id, kind).await?;
-            let members: i64 = sqlx::query_scalar(COUNT_POOL_OTHERS)
-                .bind(user_id)
-                .bind(kind.wire_name())
-                .bind(label)
-                .fetch_one(&mut *tx)
-                .await?;
-            if usize::try_from(members).map_or(true, |n| n >= self.pool_cap) {
-                return Err(StoreError::PoolFull);
-            }
-        }
         self.require_capability(&mut tx, user_id, kind).await?;
         require_host(&mut tx, kind, &host).await?;
         sqlx::query(LOCK_USER)
@@ -1577,13 +1303,12 @@ impl CredentialStore {
             .bind(user_id)
             .bind(kind.wire_name())
             .bind(&host)
-            .bind(label)
             .fetch_one(&mut *tx)
             .await?;
         if usize::try_from(others).map_or(true, |n| n >= self.limit) {
             return Err(StoreError::TooMany);
         }
-        let (id, priority): (i64, i16) = sqlx::query_as(UPSERT)
+        let id: i64 = sqlx::query_scalar(UPSERT)
             .bind(user_id)
             .bind(kind.wire_name())
             .bind(shape.wire_name())
@@ -1591,15 +1316,9 @@ impl CredentialStore {
             .bind(&login)
             .bind(expires_at_ms)
             .bind(&host)
-            .bind(label)
-            .bind(priority.unwrap_or(DEFAULT_ROW_PRIORITY))
-            .bind(priority)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(StoreError::Tombstoned)?;
-        if kind.is_agent() {
-            limits::clear_disabled(&mut tx, id, self.clock.now_ms()).await?;
-        }
         let aad = Aad::new(&user_id.to_string(), &id.to_string(), kind);
         let sealed = self.sealer.seal(&aad, value.expose())?;
         sqlx::query(STORE_SEALED)
@@ -1625,8 +1344,6 @@ impl CredentialStore {
             login,
             expires_at_ms,
             host,
-            label: label.to_owned(),
-            priority,
         })
     }
 
@@ -1736,9 +1453,7 @@ impl CredentialStore {
     /// SEC-022). The history check runs under `FOR UPDATE` on the row, the lock every mint
     /// takes before it writes its first audit row. Any other credential is removed.
     ///
-    /// For an agent kind the `credential_pools` row of the User and kind is inserted if missing
-    /// and locked `FOR UPDATE` first, then `git_hosts` is read `FOR SHARE`, then the Credential
-    /// row is locked, in the order stated on `lock_pool` (ADR-0086).
+    /// `git_hosts` is read `FOR SHARE` first, then the Credential row is locked.
     ///
     /// # Errors
     ///
@@ -1760,9 +1475,6 @@ impl CredentialStore {
             .fetch_optional(&mut *tx)
             .await?;
         let kind = kind_of(live_kind.as_deref().ok_or(StoreError::NotFound)?)?;
-        if kind.is_agent() {
-            lock_pool(&mut tx, user_id, kind).await?;
-        }
         let wanted = host_for_kind(kind, parsed)?;
         require_host(&mut tx, kind, &wanted).await?;
         let row = sqlx::query(LOCK_FOR_DELETE)
@@ -1804,10 +1516,9 @@ impl CredentialStore {
 
     /// Opens the user's credential of `kind` stored for exactly `host`. No use row is written.
     ///
-    /// The row is selected by `(user, kind, host)` and the label `default`, so a pool member
-    /// with another label is never opened here. A credential of the same
-    /// kind stored for another host is never returned, so a token reaches only the host it was
-    /// stored for (ADR-0068).
+    /// The row is selected by `(user, kind, host)` and the label `default`. A credential of the
+    /// same kind stored for another host is never returned, so a token reaches only the host it
+    /// was stored for (ADR-0068).
     ///
     /// # Errors
     ///
@@ -1846,8 +1557,6 @@ impl CredentialStore {
             login: row.try_get("login")?,
             expires_at_ms: row.try_get("expires_ms")?,
             host,
-            label: row.try_get("label")?,
-            priority: row.try_get("priority")?,
         };
         tx.commit().await?;
         Ok((summary, Secret::new(text)))
@@ -1894,38 +1603,19 @@ impl CredentialStore {
         Ok((kind, Secret::new(text)))
     }
 
-    /// Releases the credentials of the owner of a leased job and records each use.
+    /// Releases the forge credential of the owner of a leased job and records its use.
     ///
     /// The lease must match on job, attempt and box, and the job must be `RUNNING` with an
-    /// unexpired lease. The owner and the agent come from the job row, never from the request.
-    /// The reply holds one agent credential, of the most preferred kind the agent accepts that
-    /// has a usable member, plus one forge credential. One use row is written per credential,
-    /// in the same transaction as the reads on the PAT path.
+    /// unexpired lease. The owner comes from the job row, never from the request. The reply
+    /// holds one forge credential. The server holds no agent credential (ADR-0118): a job whose
+    /// `claude_login` is unset is refused with [`StoreError::NoAgentCredential`] after the
+    /// lease, host, forge and expiry checks, before any use row is written or any App token is
+    /// minted. A job with a Claude login runs on that login on the Box and gets the forge
+    /// credential only. One use row is written for the forge credential, in the same
+    /// transaction as the reads on the PAT path.
     ///
-    /// The kinds an agent accepts form one group of alternatives. The agent credential is picked
-    /// by the ADR-0086 selection for the lease `attempt` (`jobs.attempt`, which each claim raises
-    /// by one) inside the release transaction, with now read from the store clock, trying the
-    /// group's kinds that hold a live, unexpired member in `AGENT_KIND_PREFERENCE` order and
-    /// taking the first kind with a usable member. Only that credential is picked and released.
-    /// Stickiness is per group: a repeat fetch in one attempt gets the credential the attempt
-    /// already picked, of whichever group kind, as long as that credential stays usable, even
-    /// when a more preferred kind has since become usable. When it has become unusable the
-    /// selection runs again and the attempt's pick rows of every other kind of the agent's
-    /// static group are deleted, so `job_credential_pick` holds at most one agent row per attempt
-    /// and group. The static group is fixed per agent (claude: `anthropic_api_key` and
-    /// `claude_subscription_token`; kimi: `kimi_membership_key` and `kimi_platform_key`; codex:
-    /// `codex_api_key`), so a row of a kind whose members were all removed is deleted too.
-    ///
-    /// When no kind of the group has a usable member the release fails with
-    /// [`StoreError::NoUsable`], naming the kind with the earliest known reset across the group
-    /// (or the most preferred kind when none is known), and the transaction rolls back: no pick,
-    /// no use row, no secret. A group with no live, unexpired member fails earlier, with
-    /// [`StoreError::NoAgentCredential`] or [`StoreError::Expired`].
-    ///
-    /// Locks follow the order stated on `lock_pool`: the job row, then the pool row of every
-    /// accepted agent kind `FOR UPDATE` in ascending wire-name order, then capabilities, then
-    /// `git_hosts`, then credential rows. The member set is read only after the pool locks, so a
-    /// member committed by a concurrent add is either seen or waits for this release.
+    /// Locks follow the order: the job row, then capabilities, then `git_hosts`, then credential
+    /// rows.
     ///
     /// The Job repository host comes from the job row and is read live from `git_hosts` under
     /// `FOR SHARE` in the same transaction, so `allow_private` and `approved_ips` in the reply
@@ -1971,10 +1661,8 @@ impl CredentialStore {
     /// or `failed`, the token is revoked and a `revoked` or `revoke_failed` row follows. A guard
     /// revokes the token on a task when this future is dropped between the mint and the reply.
     ///
-    /// Expired credentials of an agent kind are skipped. The release fails with
-    /// [`StoreError::Expired`] only when the GitHub credential is expired or when every
-    /// credential of a kind the agent accepts is expired. Checks run in this order: lease,
-    /// GitHub, agent, expiry.
+    /// The release fails with [`StoreError::Expired`] when the forge credential is expired.
+    /// Checks run in this order: lease, host, forge, expiry, agent.
     ///
     /// The opened plaintext moves into a [`Secret`] without a copy, and the [`Secret`] zeroes
     /// its buffer on drop. The reply built for the Box holds a plain `String` copy of each
@@ -1990,8 +1678,7 @@ impl CredentialStore {
     /// Returns [`StoreError::Expired`] when a needed credential is past its expiry.
     /// Returns [`StoreError::CapabilityDenied`] when the owner lacks the capability a stored
     /// kind needs, which also happens after the mint when the recheck fails.
-    /// Returns [`StoreError::NoAgentCredential`] when the owner has none the agent accepts.
-    /// Returns [`StoreError::NoUsable`] when no kind of the agent group has a usable member.
+    /// Returns [`StoreError::NoAgentCredential`] when the job has no Claude login.
     /// Returns [`StoreError::NotFound`] when the credential row is gone or tombstoned after
     /// the mint.
     /// Returns [`StoreError::MintFailed`] when the App lane is absent, the installation id is
@@ -2026,21 +1713,13 @@ impl CredentialStore {
             .await?
             .ok_or(StoreError::LeaseDenied)?;
         let user_id: i64 = lease.try_get("user_id")?;
-        let agent: String = lease.try_get("agent")?;
         let repo: String = lease.try_get("repo")?;
         let login_job = lease
             .try_get::<Option<String>, _>("claude_login")?
             .is_some_and(|login| !login.is_empty());
-        let agent = if login_job { String::new() } else { agent };
-        let group = agent_kinds(&agent);
-        let mut pools = group.to_vec();
-        pools.sort_by_key(|kind| kind.wire_name());
-        for kind in pools {
-            lock_pool(&mut tx, user_id, kind).await?;
-        }
         let target = job_target(&repo);
         let forgejo = Self::forgejo_target(&mut tx, target.as_ref()).await?;
-        let wanted = wanted_kinds(&agent);
+        let wanted = forge_kinds();
         let mut found = Self::releasable(&mut tx, user_id, &wanted).await?;
         if forgejo {
             found.retain(|(_, kind, _)| !kind.is_forge());
@@ -2061,20 +1740,12 @@ impl CredentialStore {
         if forgejo {
             let target = target.ok_or(StoreError::NoHostCredential)?;
             return self
-                .release_forgejo(
-                    tx,
-                    (job_id, attempt, group, login_job),
-                    user_id,
-                    found,
-                    host,
-                    &target,
-                )
+                .release_forgejo(tx, job_id, login_job, user_id, host, &target)
                 .await;
         }
-        let forge = select_github_lane(&mut found, login_job)?;
+        let forge = select_github_lane(&mut found)?;
         if !login_job {
-            self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
-                .await?;
+            return Err(StoreError::NoAgentCredential);
         }
         let lane = self.app_lane(&mut tx, user_id, forge, &found).await?;
         let mut released = Vec::with_capacity(found.len());
@@ -2206,9 +1877,9 @@ impl CredentialStore {
     async fn release_forgejo(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        (job_id, attempt, group, login_job): (&str, i32, &[CredentialKind], bool),
+        job_id: &str,
+        login_job: bool,
         user_id: i64,
-        mut found: Vec<(i64, CredentialKind, bool)>,
         mut host: ReleasedHost,
         target: &JobTarget,
     ) -> Result<JobRelease, StoreError> {
@@ -2220,31 +1891,18 @@ impl CredentialStore {
             .ok_or(StoreError::NoHostCredential)?;
         let pat_id: i64 = pat.try_get("id")?;
         let pat_expired: bool = pat.try_get("expired")?;
-        if !login_job && found.is_empty() {
-            return Err(StoreError::NoAgentCredential);
-        }
-        found.retain(|(_, _, expired)| !*expired);
-        if pat_expired || (!login_job && found.is_empty()) {
+        if pat_expired {
             return Err(StoreError::Expired);
         }
         if !login_job {
-            self.pick_agents(&mut tx, user_id, job_id, attempt, group, &mut found)
-                .await?;
-        }
-        let mut released = Vec::with_capacity(found.len());
-        let mut ids = Vec::with_capacity(found.len() + 1);
-        for (id, _, _) in found {
-            let (kind, value) = self.unseal(&mut tx, user_id, id).await?;
-            ids.push(id);
-            released.push(plain_release(kind, value));
+            return Err(StoreError::NoAgentCredential);
         }
         let (kind, value) = self.unseal(&mut tx, user_id, pat_id).await?;
-        ids.push(pat_id);
         host.forgejo = Some(plain_release(kind, value));
-        record_uses(&mut tx, &ids, job_id).await?;
+        record_uses(&mut tx, &[pat_id], job_id).await?;
         tx.commit().await?;
         Ok(JobRelease {
-            credentials: released,
+            credentials: Vec::new(),
             host,
         })
     }

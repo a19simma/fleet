@@ -19,7 +19,6 @@ pub mod login;
 pub mod logs;
 pub mod own_box;
 pub mod patch;
-pub mod pool;
 mod pretty;
 pub mod profile;
 pub mod profile_apply;
@@ -48,7 +47,6 @@ use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
 use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
-use fleet_proto::v1::fleet_credential_pools_client::FleetCredentialPoolsClient;
 use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
 use fleet_proto::v1::fleet_edit_client::FleetEditClient;
 use fleet_proto::v1::fleet_environments_client::FleetEnvironmentsClient;
@@ -157,12 +155,8 @@ pub enum Command {
         no_platform_layer: bool,
         /// Claude login the job runs under. Without it the server picks your ready login with the
         /// fewest queued and running jobs, and a user with no login submits as before.
-        #[arg(long, value_name = "NAME", conflicts_with = "no_login")]
+        #[arg(long, value_name = "NAME")]
         login: Option<String>,
-        /// Opt out of your Claude login and use a stored credential. Only for a user who has
-        /// logins: everyone else submits without it.
-        #[arg(long)]
-        no_login: bool,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -272,8 +266,7 @@ pub enum Command {
         #[command(subcommand)]
         action: layer::LayerAction,
     },
-    /// Store, list, delete and verify credentials, and manage agent credential pools. Secrets
-    /// are read from stdin.
+    /// Store, list, delete and verify git credentials. Secrets are read from stdin.
     Credential {
         /// The credential action.
         #[command(subcommand)]
@@ -838,7 +831,6 @@ struct Session {
     profiles: profile::ProfilesClient,
     batches: batch::BatchesClient,
     credentials: credential::CredentialsClient,
-    pools: pool::PoolsClient,
     hosts: host::HostsClient,
     box_tokens: box_token::BoxTokensClient,
     managed_boxes: box_cmd::ManagedBoxesClient,
@@ -1077,8 +1069,6 @@ async fn session_with(
             .max_decoding_message_size(MAX_DECODE_BYTES),
         credentials: FleetCredentialsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
-        pools: FleetCredentialPoolsClient::with_interceptor(channel.clone(), token.clone())
-            .max_decoding_message_size(MAX_DECODE_BYTES),
         hosts: FleetHostsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         box_tokens: FleetBoxTokensClient::with_interceptor(channel.clone(), token.clone())
@@ -1244,65 +1234,6 @@ async fn run_credential(
             let id = credential::parse_id(&id)?;
             let mut session = session(env, timeouts).await?;
             credential::verify(&mut session.credentials, &session.scrub, id, out).await
-        }
-        credential::CredentialAction::Pool(action) => {
-            run_pool(action, env, timeouts, stdin, out).await
-        }
-    }
-}
-
-async fn run_pool(
-    action: pool::PoolAction,
-    env: &Resolution,
-    timeouts: bool,
-    stdin: &mut impl Read,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    match action {
-        pool::PoolAction::Add {
-            kind,
-            label,
-            priority,
-        } => {
-            let add = pool::Add {
-                kind: pool::parse_pool_kind(&kind)?,
-                label: pool::parse_label(&label)?,
-                priority,
-            };
-            let value = credential::read_secret(stdin)?;
-            let mut session = session(env, timeouts).await?;
-            pool::add(
-                &mut session.pools,
-                &mut session.credentials,
-                &session.scrub,
-                add,
-                value,
-                out,
-            )
-            .await
-        }
-        pool::PoolAction::Pools => {
-            let mut session = session(env, timeouts).await?;
-            pool::list(&mut session.pools, &session.scrub, out).await
-        }
-        pool::PoolAction::Enable { kind, label } => {
-            let kind = pool::parse_pool_kind(&kind)?;
-            let label = pool::parse_label(&label)?;
-            let mut session = session(env, timeouts).await?;
-            pool::enable(&mut session.pools, &session.scrub, kind, &label, out).await
-        }
-        pool::PoolAction::Rm { kind, label } => {
-            let kind = pool::parse_pool_kind(&kind)?;
-            let label = pool::parse_label(&label)?;
-            let mut session = session(env, timeouts).await?;
-            pool::remove(
-                &mut session.pools,
-                &mut session.credentials,
-                kind,
-                &label,
-                out,
-            )
-            .await
         }
     }
 }
@@ -2129,13 +2060,11 @@ async fn dispatch(
             no_env,
             no_platform_layer,
             login,
-            no_login,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
             let repo = repo::expand_short(&repo)?;
-            let choice =
-                box_cmd::LoginChoice::from_flags(login.as_deref(), no_login, agent.as_deref())?;
+            let choice = box_cmd::LoginChoice::from_flags(login.as_deref(), agent.as_deref())?;
             let prompt = read_prompt(prompt, stdin)?;
             let session = session(env, timeouts).await?;
             let scrub = session.scrub;

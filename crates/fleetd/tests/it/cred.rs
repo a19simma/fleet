@@ -185,10 +185,7 @@ fn wire(kind: &str, shape: &str, value: &str) -> JobCredential {
 
 fn good() -> GetJobCredentialsReply {
     GetJobCredentialsReply {
-        credentials: vec![
-            wire("github_pat", "static_secret", GITHUB),
-            wire("anthropic_api_key", "static_secret", AGENT),
-        ],
+        credentials: vec![wire("github_pat", "static_secret", GITHUB)],
         hosts: Vec::new(),
     }
 }
@@ -221,16 +218,11 @@ async fn serve(
 }
 
 #[tokio::test]
-async fn a_fetch_sends_the_lease_and_the_bearer_and_holds_both_values() -> TestResult {
+async fn a_fetch_sends_the_lease_and_the_bearer_and_holds_the_forge_value() -> TestResult {
     let (book, fake) = serve(Ok(good())).await?;
     let held = book.fetch("job1", 3, &box_name()).await?;
     assert_eq!(held.github().map(Secret::expose), Some(GITHUB.as_bytes()));
-    assert_eq!(
-        held.get(CredentialKind::AnthropicApiKey)
-            .map(Secret::expose),
-        Some(AGENT.as_bytes())
-    );
-    assert_eq!(held.iter().count(), 2);
+    assert_eq!(held.iter().count(), 1);
     let seen = fake.seen.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, format!("Bearer {TOKEN}"));
@@ -322,27 +314,15 @@ async fn each_fixed_server_error_maps_to_its_own_failure_and_holds_nothing() -> 
 async fn a_reply_that_breaks_a_server_rule_is_malformed() -> TestResult {
     let long = "x".repeat(fleet_proto::MAX_CREDENTIAL_VALUE_BYTES + 1);
     let replies = [
+        vec![wire("nope", "static_secret", GITHUB)],
+        vec![wire("github_pat", "refreshing_file", GITHUB)],
+        vec![wire("github_pat", "static_secret", "short")],
+        vec![wire("github_pat", "static_secret", &long)],
         vec![
             wire("github_pat", "static_secret", GITHUB),
-            wire("nope", "static_secret", AGENT),
-        ],
-        vec![
-            wire("github_pat", "refreshing_file", GITHUB),
-            wire("anthropic_api_key", "static_secret", AGENT),
-        ],
-        vec![
             wire("github_pat", "static_secret", GITHUB),
-            wire("anthropic_api_key", "static_secret", "short"),
         ],
-        vec![
-            wire("github_pat", "static_secret", GITHUB),
-            wire("anthropic_api_key", "static_secret", &long),
-        ],
-        vec![
-            wire("github_pat", "static_secret", GITHUB),
-            wire("anthropic_api_key", "static_secret", AGENT),
-            wire("anthropic_api_key", "static_secret", AGENT),
-        ],
+        vec![wire("anthropic_api_key", "static_secret", AGENT)],
     ];
     for credentials in replies {
         let (book, _fake) = serve(Ok(GetJobCredentialsReply {
@@ -381,10 +361,6 @@ fn app_without_expiry() -> JobCredential {
     app
 }
 
-fn agent_wire() -> JobCredential {
-    wire("anthropic_api_key", "static_secret", AGENT)
-}
-
 async fn app_fetch(
     credentials: Vec<JobCredential>,
 ) -> Result<
@@ -405,8 +381,7 @@ async fn app_fetch(
 
 #[tokio::test]
 async fn an_installation_token_reply_is_held_as_the_github_token_with_its_identity() -> TestResult {
-    let (got, book) =
-        app_fetch(vec![app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL), agent_wire()]).await?;
+    let (got, book) = app_fetch(vec![app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL)]).await?;
     let held = got?;
     assert_eq!(
         held.github().map(Secret::expose),
@@ -511,7 +486,7 @@ async fn a_hostile_identity_fails_closed_with_the_fixed_reason_and_holds_nothing
     }
     assert!(cases.len() >= 40);
     for (name, email, field) in cases {
-        let (got, book) = app_fetch(vec![app_wire(APP_TOKEN, &name, &email), agent_wire()]).await?;
+        let (got, book) = app_fetch(vec![app_wire(APP_TOKEN, &name, &email)]).await?;
         assert_eq!(
             got.err(),
             Some(CredentialFailure::AppIdentityInvalid),
@@ -533,7 +508,7 @@ async fn the_longest_legal_identity_passes() -> TestResult {
     let email = format!("1+{slug}[bot]@users.noreply.github.com");
     assert_eq!(name.len(), 64);
     assert_eq!(email.len(), 128);
-    let (got, _book) = app_fetch(vec![app_wire(APP_TOKEN, &name, &email), agent_wire()]).await?;
+    let (got, _book) = app_fetch(vec![app_wire(APP_TOKEN, &name, &email)]).await?;
     assert!(got.is_ok());
     Ok(())
 }
@@ -542,7 +517,7 @@ async fn the_longest_legal_identity_passes() -> TestResult {
 async fn an_installation_token_without_an_identity_fails_closed() -> TestResult {
     let mut app = app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL);
     app.git_identity = None;
-    let (got, book) = app_fetch(vec![app, agent_wire()]).await?;
+    let (got, book) = app_fetch(vec![app]).await?;
     assert_eq!(got.err(), Some(CredentialFailure::AppIdentityMissing));
     assert!(book.get("job1").is_none());
     assert_eq!(
@@ -565,31 +540,31 @@ async fn a_broken_installation_token_reply_is_malformed() -> TestResult {
     let mut pat_identity = wire("github_pat", "static_secret", GITHUB);
     pat_identity.git_identity = app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL).git_identity;
     let replies = [
-        vec![wire("github_app", "static_secret", APP_TOKEN), agent_wire()],
-        vec![app_wire("ghs_short", BOT_NAME, BOT_EMAIL), agent_wire()],
-        vec![app_wire(&long, BOT_NAME, BOT_EMAIL), agent_wire()],
-        vec![app_wire(GITHUB, BOT_NAME, BOT_EMAIL), agent_wire()],
-        vec![
-            app_wire("ghs_AbCdEfGhIjKlMnOpQrSt UvWxYz0123", BOT_NAME, BOT_EMAIL),
-            agent_wire(),
-        ],
-        vec![
-            app_wire("ghs_AbCdEfGhIjKlMnOpQrStUvWx\nYz0123", BOT_NAME, BOT_EMAIL),
-            agent_wire(),
-        ],
-        vec![refreshing, agent_wire()],
+        vec![wire("github_app", "static_secret", APP_TOKEN)],
+        vec![app_wire("ghs_short", BOT_NAME, BOT_EMAIL)],
+        vec![app_wire(&long, BOT_NAME, BOT_EMAIL)],
+        vec![app_wire(GITHUB, BOT_NAME, BOT_EMAIL)],
+        vec![app_wire(
+            "ghs_AbCdEfGhIjKlMnOpQrSt UvWxYz0123",
+            BOT_NAME,
+            BOT_EMAIL,
+        )],
+        vec![app_wire(
+            "ghs_AbCdEfGhIjKlMnOpQrStUvWx\nYz0123",
+            BOT_NAME,
+            BOT_EMAIL,
+        )],
+        vec![refreshing],
         vec![
             app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL),
             app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL),
-            agent_wire(),
         ],
         vec![
             app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL),
             wire("github_pat", "static_secret", GITHUB),
-            agent_wire(),
         ],
-        vec![pat_identity, agent_wire()],
-        vec![app_without_expiry(), agent_wire()],
+        vec![pat_identity],
+        vec![app_without_expiry()],
     ];
     for credentials in replies {
         let (got, book) = app_fetch(credentials).await?;
@@ -600,32 +575,7 @@ async fn a_broken_installation_token_reply_is_malformed() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_installation_token_alone_still_needs_an_agent_credential() -> TestResult {
-    let (got, _book) = app_fetch(vec![app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL)]).await?;
-    assert_eq!(got.err(), Some(CredentialFailure::NoAgent));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reply_without_github_or_without_an_agent_credential_fails_closed() -> TestResult {
-    let (book, _fake) = serve(Ok(GetJobCredentialsReply {
-        credentials: vec![wire("anthropic_api_key", "static_secret", AGENT)],
-        hosts: Vec::new(),
-    }))
-    .await?;
-    assert_eq!(
-        book.fetch("job1", 1, &box_name()).await.err(),
-        Some(CredentialFailure::NoGithub)
-    );
-    let (book, _fake) = serve(Ok(GetJobCredentialsReply {
-        credentials: vec![wire("github_pat", "static_secret", GITHUB)],
-        hosts: Vec::new(),
-    }))
-    .await?;
-    assert_eq!(
-        book.fetch("job1", 1, &box_name()).await.err(),
-        Some(CredentialFailure::NoAgent)
-    );
+async fn a_reply_without_a_github_credential_fails_closed() -> TestResult {
     let (book, _fake) = serve(Ok(GetJobCredentialsReply::default())).await?;
     assert_eq!(
         book.fetch("job1", 1, &box_name()).await.err(),
@@ -645,10 +595,7 @@ async fn values_at_the_length_bounds_pass_and_one_byte_outside_fails() -> TestRe
     ] {
         let value = "k".repeat(len);
         let (book, _fake) = serve(Ok(GetJobCredentialsReply {
-            credentials: vec![
-                wire("github_pat", "static_secret", GITHUB),
-                wire("codex_api_key", "static_secret", &value),
-            ],
+            credentials: vec![wire("github_pat", "static_secret", &value)],
             hosts: Vec::new(),
         }))
         .await?;
@@ -667,7 +614,7 @@ async fn no_debug_or_error_text_carries_a_value() -> TestResult {
         let _ = write!(text, "{credential:?} {:?}", credential.value());
     }
     assert!(text.contains("REDACTED"), "{text}");
-    for secret in [GITHUB, AGENT, TOKEN] {
+    for secret in [GITHUB, TOKEN] {
         assert!(!text.contains(secret), "{text}");
     }
     let client = CredentialClient::new(channel("http://127.0.0.1:1")?, TOKEN)?;
@@ -686,7 +633,7 @@ async fn no_debug_or_error_text_carries_a_value() -> TestResult {
         CredentialFailure::Malformed,
     ] {
         let text = format!("{failure:?} {failure}");
-        assert!(!text.contains(GITHUB) && !text.contains(AGENT), "{text}");
+        assert!(!text.contains(GITHUB), "{text}");
     }
     Ok(())
 }
@@ -707,10 +654,10 @@ async fn the_redactor_masks_every_held_value() -> TestResult {
     let (book, _fake) = serve(Ok(good())).await?;
     let held = book.fetch("job1", 1, &box_name()).await?;
     let redactor = held.redactor();
-    assert_eq!(redactor.len(), 2);
-    let line = format!("push with {GITHUB} and call with {AGENT}");
+    assert_eq!(redactor.len(), 1);
+    let line = format!("push with {GITHUB}");
     let clean = redactor.redact_str(&line);
-    assert!(!clean.contains(GITHUB) && !clean.contains(AGENT), "{clean}");
+    assert!(!clean.contains(GITHUB), "{clean}");
     Ok(())
 }
 
@@ -849,7 +796,6 @@ async fn the_reply_debug_text_carries_no_value() -> TestResult {
     let reply = good();
     for text in [format!("{reply:?}"), format!("{reply:#?}")] {
         assert!(!text.contains(GITHUB), "{text}");
-        assert!(!text.contains(AGENT), "{text}");
         assert!(text.contains("<redacted>"), "{text}");
     }
     Ok(())
@@ -949,7 +895,7 @@ async fn lane_with_logins(
     let (tx, reports) = mpsc::unbounded_channel();
     let mut config = RunConfig::new("claude-fake", false);
     config.report_interval = Duration::from_millis(50);
-    config.logins_dir = logins;
+    config.logins_dir = Some(logins.unwrap_or_else(|| dir.path().join("logins")));
     let agent = AgentRunner::new(
         config,
         Scripted {
@@ -975,6 +921,7 @@ async fn lane_with_logins(
 fn repo_job() -> Job {
     Job {
         repo: "file:///nonexistent".into(),
+        claude_login: "work".into(),
         ..job()
     }
 }
@@ -1011,20 +958,17 @@ async fn run_drops_the_credentials_after_a_fetch_that_succeeded() -> TestResult 
 }
 
 #[tokio::test]
-async fn run_fails_a_claude_job_with_no_claude_credential_and_never_uses_the_box_token()
--> TestResult {
-    let reply = GetJobCredentialsReply {
-        credentials: vec![
-            wire("github_pat", "static_secret", GITHUB),
-            wire("codex_api_key", "static_secret", AGENT),
-        ],
-        hosts: Vec::new(),
-    };
-    let mut lane = lane(Ok(reply), Renew::Quiet, None).await?;
+async fn run_fails_a_job_with_no_login_before_any_fetch_and_never_uses_the_box_token() -> TestResult
+{
+    let mut lane = lane(Ok(forge_only()), Renew::Quiet, None).await?;
     let (_trigger, shutdown) = Shutdown::channel();
-    let result = bounded(Box::pin(lane.runner.run(repo_job(), shutdown))).await?;
+    let nologin = Job {
+        claude_login: String::new(),
+        ..repo_job()
+    };
+    let result = bounded(Box::pin(lane.runner.run(nologin, shutdown))).await?;
     assert!(result.is_err());
-    assert_eq!(lane.fake.steps(), ["credentials"]);
+    assert_eq!(lane.fake.steps().len(), 0);
     let all = drain(&mut lane.reports);
     let last = terminal(&all).ok_or("no terminal report")?;
     assert_eq!(last.terminal_state, Some(JobState::Failed as i32));
@@ -1041,7 +985,7 @@ fn forge_only() -> GetJobCredentialsReply {
 }
 
 #[tokio::test]
-async fn a_login_does_not_relax_the_agent_credential_check_for_a_codex_job() -> TestResult {
+async fn a_removed_agent_fails_with_the_no_agent_text_even_with_a_login() -> TestResult {
     let logins = tempfile::tempdir()?;
     let mut lane = lane_with_logins(
         Ok(forge_only()),
@@ -1058,33 +1002,10 @@ async fn a_login_does_not_relax_the_agent_credential_check_for_a_codex_job() -> 
     };
     let result = bounded(Box::pin(lane.runner.run(codex, shutdown))).await?;
     assert!(result.is_err());
+    assert_eq!(lane.fake.steps().len(), 0);
     let all = drain(&mut lane.reports);
     let last = terminal(&all).ok_or("no terminal report")?;
     assert_eq!(last.error.as_deref(), Some(ERR_NO_AGENT));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_claude_login_job_passes_the_agent_credential_check_with_a_forge_only_reply() -> TestResult
-{
-    let logins = tempfile::tempdir()?;
-    let mut lane = lane_with_logins(
-        Ok(forge_only()),
-        Renew::Quiet,
-        None,
-        Some(logins.path().to_path_buf()),
-    )
-    .await?;
-    let (_trigger, shutdown) = Shutdown::channel();
-    let claude = Job {
-        claude_login: "work".into(),
-        ..repo_job()
-    };
-    let result = bounded(Box::pin(lane.runner.run(claude, shutdown))).await?;
-    assert!(result.is_err());
-    let all = drain(&mut lane.reports);
-    let last = terminal(&all).ok_or("no terminal report")?;
-    assert!(last.error.as_deref().is_some_and(|e| e != ERR_NO_AGENT));
     Ok(())
 }
 
@@ -1238,7 +1159,7 @@ async fn a_bad_identity_fails_the_job_with_the_fixed_reason_before_any_clone() -
         });
         let mut lane = lane(
             Ok(GetJobCredentialsReply {
-                credentials: vec![app, agent_wire()],
+                credentials: vec![app],
                 hosts: Vec::new(),
             }),
             Renew::Quiet,
@@ -1289,7 +1210,7 @@ fn app_reply(token: &str, expires_ms: Option<u64>) -> GetJobCredentialsReply {
     let mut app = app_wire(token, BOT_NAME, BOT_EMAIL);
     app.expires_at_ms = expires_ms;
     GetJobCredentialsReply {
-        credentials: vec![app, agent_wire()],
+        credentials: vec![app],
         hosts: Vec::new(),
     }
 }
@@ -1362,12 +1283,6 @@ async fn one_second_under_the_window_refreshes_once_and_swaps_the_token() -> Tes
     assert_eq!(calls(&fake), 2);
     let identity = fresh.git_identity().ok_or("identity")?;
     assert_eq!(identity.name(), BOT_NAME);
-    assert_eq!(
-        fresh
-            .get(CredentialKind::AnthropicApiKey)
-            .map(Secret::expose),
-        Some(AGENT.as_bytes())
-    );
     Ok(())
 }
 
@@ -2278,17 +2193,13 @@ fn rejected_replies() -> Vec<(&'static str, CredentialFailure, GetJobCredentials
     no_identity.git_identity = None;
     let bad_identity = app_wire(NEW_TOKEN, "bad\nname", BOT_EMAIL);
     let ok_app = app_wire(NEW_TOKEN, BOT_NAME, BOT_EMAIL);
-    let two_forges = vec![
-        ok_app,
-        wire("github_pat", "static_secret", GITHUB),
-        agent_wire(),
-    ];
+    let two_forges = vec![ok_app, wire("github_pat", "static_secret", GITHUB)];
     vec![
         (
             "identity missing",
             CredentialFailure::AppIdentityMissing,
             GetJobCredentialsReply {
-                credentials: vec![no_identity, agent_wire()],
+                credentials: vec![no_identity],
                 hosts: Vec::new(),
             },
         ),
@@ -2296,7 +2207,7 @@ fn rejected_replies() -> Vec<(&'static str, CredentialFailure, GetJobCredentials
             "identity invalid",
             CredentialFailure::AppIdentityInvalid,
             GetJobCredentialsReply {
-                credentials: vec![bad_identity, agent_wire()],
+                credentials: vec![bad_identity],
                 hosts: Vec::new(),
             },
         ),
@@ -2515,7 +2426,7 @@ fn pat_entry() -> JobHostCredential {
 
 fn forgejo_reply(hosts: Vec<JobHostCredential>) -> GetJobCredentialsReply {
     GetJobCredentialsReply {
-        credentials: vec![agent_wire()],
+        credentials: Vec::new(),
         hosts,
     }
 }
@@ -2669,7 +2580,7 @@ async fn a_github_entry_that_differs_from_the_forge_credential_is_malformed() ->
 async fn an_installation_token_job_keeps_the_app_rules_with_a_host_entry() -> TestResult {
     let app = || app_wire(APP_TOKEN, BOT_NAME, BOT_EMAIL);
     let held = held_for(GetJobCredentialsReply {
-        credentials: vec![app(), agent_wire()],
+        credentials: vec![app()],
         hosts: vec![github_entry("github.com", app())],
     })
     .await?;
@@ -2683,7 +2594,7 @@ async fn an_installation_token_job_keeps_the_app_rules_with_a_host_entry() -> Te
     let mut no_identity = app();
     no_identity.git_identity = None;
     let got = fetch_reply(GetJobCredentialsReply {
-        credentials: vec![no_identity.clone(), agent_wire()],
+        credentials: vec![no_identity.clone()],
         hosts: vec![github_entry("github.com", no_identity)],
     })
     .await?;
@@ -2693,7 +2604,7 @@ async fn an_installation_token_job_keeps_the_app_rules_with_a_host_entry() -> Te
     assert_malformed(
         "no expiry",
         GetJobCredentialsReply {
-            credentials: vec![no_expiry.clone(), agent_wire()],
+            credentials: vec![no_expiry.clone()],
             hosts: vec![github_entry("github.com", no_expiry)],
         },
     )
@@ -2701,7 +2612,7 @@ async fn an_installation_token_job_keeps_the_app_rules_with_a_host_entry() -> Te
     assert_malformed(
         "app token on a forgejo host",
         GetJobCredentialsReply {
-            credentials: vec![agent_wire()],
+            credentials: Vec::new(),
             hosts: vec![host_entry(FORGEJO_HOST, "forgejo", Some(app()))],
         },
     )
@@ -2716,7 +2627,7 @@ async fn a_refresh_swaps_the_token_and_keeps_the_host_entry() -> TestResult {
             ..app_wire(t, BOT_NAME, BOT_EMAIL)
         };
         GetJobCredentialsReply {
-            credentials: vec![app(token), agent_wire()],
+            credentials: vec![app(token)],
             hosts: vec![github_entry("github.com", app(token))],
         }
     };
@@ -2747,7 +2658,7 @@ async fn a_refresh_that_changes_the_host_set_is_refused_and_keeps_the_held_token
             ..app_wire(t, BOT_NAME, BOT_EMAIL)
         };
         GetJobCredentialsReply {
-            credentials: vec![app(token), agent_wire()],
+            credentials: vec![app(token)],
             hosts: hosts
                 .into_iter()
                 .map(|h| JobHostCredential {
@@ -2757,11 +2668,7 @@ async fn a_refresh_that_changes_the_host_set_is_refused_and_keeps_the_held_token
                 .collect(),
         }
     };
-    let (url, fake) = spawn_fake(Ok(reply(
-        APP_TOKEN,
-        vec![github_entry("github.com", agent_wire())],
-    )))
-    .await?;
+    let (url, fake) = spawn_fake(Ok(reply(APP_TOKEN, vec![pat_entry()]))).await?;
     let clock = TestClock::at(NOW_MS);
     let client = CredentialClient::new(channel(&url)?, TOKEN)?;
     let book = Arc::new(CredentialBook::new(client).with_clock(clock));

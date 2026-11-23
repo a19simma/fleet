@@ -194,35 +194,21 @@ impl<R: Reporter> AgentRunner<R> {
         }
     }
 
-    /// Puts the holder's model credential into `env` and drops `ANTHROPIC_API_KEY` and
-    /// `CLAUDE_CODE_OAUTH_TOKEN` from the box environment. The Codex and Kimi runners clear
-    /// their own key variables.
+    /// Drops `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` from the box environment of a job.
     ///
-    /// With a book attached, a job gets `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` from
-    /// its held credentials only. A job with none held gets neither, and the box values never
-    /// stand in. Judge jobs fetch no credentials and keep the base environment. Without a book
-    /// `env` is left as it is.
-    pub(crate) fn apply_model_env(
+    /// The server holds no agent credential (ADR-0118), so with a book attached no job gets
+    /// either variable and the box values never stand in. Judge jobs keep the base environment.
+    /// Without a book `env` is left as it is.
+    pub(crate) fn strip_model_env(
         &self,
         env: &mut std::collections::BTreeMap<OsString, OsString>,
         job: &Job,
     ) {
-        let Some(book) = &self.credentials else {
-            return;
-        };
-        if job.kind() == fleet_proto::v1::JobKind::Judge {
+        if self.credentials.is_none() || job.kind() == fleet_proto::v1::JobKind::Judge {
             return;
         }
         for name in [crate::agent::API_KEY_ENV, crate::agent::OAUTH_TOKEN_ENV] {
             env.remove(std::ffi::OsStr::new(name));
-        }
-        let Some(held) = book.get(&job.job_id) else {
-            return;
-        };
-        if let Some((name, secret)) = crate::agent::model_env(&held)
-            && let Ok(value) = std::str::from_utf8(secret.expose())
-        {
-            env.insert(name.into(), value.into());
         }
     }
 
@@ -332,7 +318,6 @@ mod tests {
     use crate::workspace::RepoPolicy;
 
     const HOLDER: &str = "holder-pat-0123456789abcdef";
-    const AGENT: &str = "agent-key-0123456789abcdef";
     const BOX_PAT: &str = "box-pat-0123456789abcdef";
     const BOX_ENT: &str = "box-ent-0123456789abcdef";
     const BOX_OAUTH: &str = "box-oauth-0123456789abcdef";
@@ -375,7 +360,6 @@ mod tests {
     }
 
     struct Stub(
-        &'static str,
         bool,
         std::sync::atomic::AtomicUsize,
         Option<Status>,
@@ -430,13 +414,13 @@ mod tests {
                 expires_at_ms: None,
                 git_identity: None,
             };
-            let call = self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let call = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call > 0
-                && let Some(refusal) = &self.3
+                && let Some(refusal) = &self.2
             {
                 return Err(refusal.clone());
             }
-            let github = if self.1 {
+            let github = if self.0 {
                 JobCredential {
                     expires_at_ms: Some(EXPIRES_MS),
                     git_identity: Some(fleet_proto::v1::GitIdentity {
@@ -451,7 +435,7 @@ mod tests {
             } else {
                 wire("github_pat", HOLDER)
             };
-            let hosts = match self.4 {
+            let hosts = match self.3 {
                 None => Vec::new(),
                 Some((host, kind)) => {
                     let pat = if kind == "forgejo" {
@@ -468,9 +452,9 @@ mod tests {
                     }]
                 }
             };
-            let credentials = match self.4 {
-                Some((_, "forgejo")) => vec![wire(self.0, AGENT)],
-                _ => vec![github, wire(self.0, AGENT)],
+            let credentials = match self.3 {
+                Some((_, "forgejo")) => Vec::new(),
+                _ => vec![github],
             };
             Ok(Response::new(GetJobCredentialsReply { credentials, hosts }))
         }
@@ -500,35 +484,23 @@ mod tests {
     type Fixture = (AgentRunner<Quiet>, Arc<CredentialBook>, tempfile::TempDir);
 
     async fn fixture(attach: bool) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_kind(attach, "anthropic_api_key").await
-    }
-
-    async fn fixture_kind(
-        attach: bool,
-        kind: &'static str,
-    ) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_with(attach, kind, false).await
+        fixture_with(attach, false).await
     }
 
     async fn fixture_app() -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_with(true, "anthropic_api_key", true).await
+        fixture_with(true, true).await
     }
 
-    async fn fixture_with(
-        attach: bool,
-        kind: &'static str,
-        app: bool,
-    ) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_clocked(attach, kind, app, Arc::new(crate::cred::SystemClock)).await
+    async fn fixture_with(attach: bool, app: bool) -> Result<Fixture, Box<dyn std::error::Error>> {
+        fixture_clocked(attach, app, Arc::new(crate::cred::SystemClock)).await
     }
 
     async fn fixture_clocked(
         attach: bool,
-        kind: &'static str,
         app: bool,
         clock: Arc<dyn crate::cred::Clock>,
     ) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_full(attach, kind, app, clock, None, None).await
+        fixture_full(attach, app, clock, None, None).await
     }
 
     async fn fixture_hosted(
@@ -537,7 +509,6 @@ mod tests {
     ) -> Result<Fixture, Box<dyn std::error::Error>> {
         fixture_built(
             true,
-            "anthropic_api_key",
             false,
             Arc::new(crate::cred::SystemClock),
             (None, None, Some(entry)),
@@ -548,13 +519,12 @@ mod tests {
 
     async fn fixture_full(
         attach: bool,
-        kind: &'static str,
         app: bool,
         clock: Arc<dyn crate::cred::Clock>,
         refusal: Option<Status>,
         revoker: Option<Arc<crate::revoke::Revoker>>,
     ) -> Result<Fixture, Box<dyn std::error::Error>> {
-        fixture_built(attach, kind, app, clock, (refusal, revoker, None), None).await
+        fixture_built(attach, app, clock, (refusal, revoker, None), None).await
     }
 
     type Extras = (
@@ -565,7 +535,6 @@ mod tests {
 
     async fn fixture_built(
         attach: bool,
-        kind: &'static str,
         app: bool,
         clock: Arc<dyn crate::cred::Clock>,
         extras: Extras,
@@ -576,13 +545,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr()?);
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(FleetWorkerServer::new(Stub(
-                    kind,
-                    app,
-                    0.into(),
-                    refusal,
-                    entry,
-                )))
+                .add_service(FleetWorkerServer::new(Stub(app, 0.into(), refusal, entry)))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         let mut book =
@@ -681,8 +644,7 @@ mod tests {
         for gh in [false, true] {
             let now = EXPIRES_MS - 10 * 60 * 1000 + 1000;
             let clock = Arc::new(Clock(now.into()));
-            let (runner, book, dir) =
-                fixture_clocked(true, "anthropic_api_key", true, clock).await?;
+            let (runner, book, dir) = fixture_clocked(true, true, clock).await?;
             let held = book.get("job1").ok_or("held")?;
             runner.adopt_credentials("job1", &held);
             let scope = if gh {
@@ -746,7 +708,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let now = EXPIRES_MS - 10 * 60 * 1000 + 1000;
         let clock = Arc::new(Clock(now.into()));
-        let (runner, book, _dir) = fixture_clocked(true, "anthropic_api_key", true, clock).await?;
+        let (runner, book, _dir) = fixture_clocked(true, true, clock).await?;
         let held = book.get("job1").ok_or("held")?;
         runner.adopt_credentials("job1", &held);
         runner.forget_job_redactor("job1");
@@ -766,7 +728,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let now = EXPIRES_MS - 10 * 60 * 1000 + 1000;
         let clock = Arc::new(Clock(now.into()));
-        let (runner, book, _dir) = fixture_clocked(true, "anthropic_api_key", true, clock).await?;
+        let (runner, book, _dir) = fixture_clocked(true, true, clock).await?;
         let held = book.get("job1").ok_or("held")?;
         runner.adopt_credentials("job1", &held);
         let masked_when_readable = std::sync::Mutex::new(None);
@@ -797,7 +759,7 @@ mod tests {
     async fn a_token_with_time_left_is_not_refreshed_by_a_child()
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = Arc::new(Clock((EXPIRES_MS - 10 * 60 * 1000).into()));
-        let (runner, _book, dir) = fixture_clocked(true, "anthropic_api_key", true, clock).await?;
+        let (runner, _book, dir) = fixture_clocked(true, true, clock).await?;
         let env = env_of(&runner, dir.path(), Scope::Push("job1")).await?;
         assert_eq!(value(&env, "GH_TOKEN"), Some(APP_TOKEN));
         Ok(())
@@ -858,8 +820,6 @@ mod tests {
         for (agent, kind, want) in [
             ("claude", JobKind::Agent, true),
             ("", JobKind::Agent, true),
-            ("codex", JobKind::Agent, false),
-            ("kimi", JobKind::Agent, false),
             ("claude", JobKind::Judge, false),
             ("", JobKind::Judge, false),
         ] {
@@ -874,24 +834,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_agent_env_takes_the_holder_api_key_and_never_the_box_values()
+    async fn the_agent_env_carries_no_model_secret_and_never_the_box_values()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, _dir) = fixture_kind(true, "anthropic_api_key").await?;
+        let (runner, _book, _dir) = fixture(true).await?;
         let env = spec_env(&runner, "job1", JobKind::Agent);
-        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some(AGENT));
+        assert!(value(&env, "ANTHROPIC_API_KEY").is_none());
         assert!(value(&env, "CLAUDE_CODE_OAUTH_TOKEN").is_none());
         assert!(value(&env, "GH_TOKEN").is_none());
-        no_box_model_secret(&env);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_agent_env_takes_the_holder_oauth_token_and_never_the_box_values()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, _dir) = fixture_kind(true, "claude_subscription_token").await?;
-        let env = spec_env(&runner, "job1", JobKind::Agent);
-        assert_eq!(value(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some(AGENT));
-        assert!(value(&env, "ANTHROPIC_API_KEY").is_none());
         no_box_model_secret(&env);
         Ok(())
     }
@@ -914,306 +863,6 @@ mod tests {
         let env = spec_env(&runner, "job1", JobKind::Agent);
         assert_eq!(value(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some(BOX_OAUTH));
         assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some(BOX_KEY));
-        Ok(())
-    }
-
-    fn codex_job(job_id: &str) -> Job {
-        Job {
-            job_id: job_id.into(),
-            agent: "codex".into(),
-            prompt: "do it".into(),
-            ..Job::default()
-        }
-    }
-
-    fn codex_spec(
-        runner: &AgentRunner<Quiet>,
-        dir: &Path,
-        job_id: &str,
-    ) -> crate::runner::AgentSpec {
-        runner.agent_spec(&codex_job(job_id), &dir.join("work"), &dir.join("home"))
-    }
-
-    fn spec_pairs(spec: &crate::runner::AgentSpec) -> Vec<(String, String)> {
-        spec.env
-            .iter()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn the_codex_env_holds_the_holder_key_and_no_other_secret()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runner, _book, dir) = fixture_kind(true, "codex_api_key").await?;
-        runner.config.codex_bin = "codex-fake".into();
-        runner
-            .config
-            .base_env
-            .push(("CODEX_API_KEY".into(), BOX_KEY.into()));
-        let spec = codex_spec(&runner, dir.path(), "job1");
-        let env = spec_pairs(&spec);
-        let expected: BTreeSet<&str> = [
-            "PATH",
-            "FLEET_JOB_ID",
-            "SWARM_BOX",
-            "HOME",
-            "CODEX_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "GIT_TERMINAL_PROMPT",
-            "GIT_AUTHOR_NAME",
-            "GIT_AUTHOR_EMAIL",
-            "GIT_COMMITTER_NAME",
-            "GIT_COMMITTER_EMAIL",
-            "CODEX_API_KEY",
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(keys(&env), expected);
-        assert_eq!(value(&env, "CODEX_API_KEY"), Some(AGENT));
-        assert!(env.iter().all(|(_, v)| v != BOX_PAT
-            && v != BOX_ENT
-            && v != BOX_OAUTH
-            && v != BOX_KEY
-            && v != HOLDER));
-        assert_eq!(spec.argv.first(), Some(&"codex-fake".into()));
-        assert_eq!(spec.argv.get(1), Some(&"exec".into()));
-        assert_eq!(spec.argv.last(), Some(&"do it".into()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_codex_home_exists_for_the_job_and_end_job_removes_it()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (runner, _book, dir) = fixture_kind(true, "codex_api_key").await?;
-        let spec = codex_spec(&runner, dir.path(), "job1");
-        let home = std::path::PathBuf::from(
-            spec.env
-                .get(std::ffi::OsStr::new("CODEX_HOME"))
-                .ok_or("CODEX_HOME")?,
-        );
-        assert_eq!(home, dir.path().join(".codex").join("job1.0"));
-        assert!(home.join("config.toml").is_file());
-        assert_eq!(codex_spec(&runner, dir.path(), "job1"), spec);
-        runner.end_job(&codex_job("job1"));
-        assert!(!home.exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_codex_job_with_no_held_key_gets_no_key_and_no_box_fallback()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runner, _book, dir) = fixture_kind(true, "codex_api_key").await?;
-        runner
-            .config
-            .base_env
-            .push(("CODEX_API_KEY".into(), BOX_KEY.into()));
-        let env = spec_pairs(&codex_spec(&runner, dir.path(), "job2"));
-        assert!(value(&env, "CODEX_API_KEY").is_none());
-        assert!(env.iter().all(|(_, v)| v != BOX_KEY && v != AGENT));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_codex_job_needs_a_held_codex_key() -> Result<(), Box<dyn std::error::Error>> {
-        for (kind, agent, expected) in [
-            ("codex_api_key", "codex", true),
-            ("anthropic_api_key", "codex", false),
-            ("codex_api_key", "claude", false),
-            ("codex_api_key", "", false),
-            ("anthropic_api_key", "claude", true),
-        ] {
-            let (_runner, book, _dir) = fixture_kind(true, kind).await?;
-            let held = book.get("job1").ok_or("held")?;
-            assert_eq!(
-                crate::agent::holds_model_credential(agent, &held),
-                expected,
-                "{kind} for {agent}"
-            );
-        }
-        Ok(())
-    }
-
-    fn kimi_spec(
-        runner: &AgentRunner<Quiet>,
-        dir: &Path,
-        job_id: &str,
-    ) -> crate::runner::AgentSpec {
-        let job = Job {
-            job_id: job_id.into(),
-            agent: "kimi".into(),
-            prompt: "do it".into(),
-            ..Job::default()
-        };
-        runner.agent_spec(&job, &dir.join("work"), &dir.join("home"))
-    }
-
-    fn kimi_job() -> Job {
-        Job {
-            job_id: "job1".into(),
-            agent: "kimi".into(),
-            ..Job::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn the_kimi_home_is_shared_with_the_job_group_like_the_claude_home()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (mut runner, _book, dir) = fixture_kind(true, "kimi_membership_key").await?;
-        let gid = std::fs::metadata(dir.path())?.gid();
-        runner.config.job_gid = Some(gid);
-        let home = runner.kimi_home(&kimi_job(), &dir.path().join("work"))?;
-        for path in [home.parent().ok_or("parent")?, home.as_path()] {
-            let meta = std::fs::metadata(path)?;
-            assert_eq!(
-                (meta.mode() & 0o7777, meta.gid()),
-                (0o2770, gid),
-                "{}",
-                path.display()
-            );
-        }
-        std::fs::write(home.join("config.toml"), b"")?;
-        assert_eq!(
-            std::fs::metadata(&home)?.permissions().mode() & 0o070,
-            0o070
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_kimi_home_stays_private_without_a_job_group()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-        let (runner, _book, dir) = fixture_kind(true, "kimi_membership_key").await?;
-        let home = runner.kimi_home(&kimi_job(), &dir.path().join("work"))?;
-        assert_eq!(
-            std::fs::metadata(&home)?.permissions().mode() & 0o777,
-            0o700
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_kimi_env_holds_the_holder_key_and_no_other_secret()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for kind in ["kimi_membership_key", "kimi_platform_key"] {
-            let (mut runner, _book, dir) = fixture_kind(true, kind).await?;
-            runner
-                .config
-                .base_env
-                .push(("KIMI_API_KEY".into(), BOX_KEY.into()));
-            runner
-                .config
-                .base_env
-                .push(("CODEX_API_KEY".into(), BOX_KEY.into()));
-            let spec = kimi_spec(&runner, dir.path(), "job1");
-            let env = spec_pairs(&spec);
-            let expected: BTreeSet<&str> = [
-                "PATH",
-                "FLEET_JOB_ID",
-                "SWARM_BOX",
-                "HOME",
-                "KIMI_CODE_HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CACHE_HOME",
-                "GIT_TERMINAL_PROMPT",
-                "GIT_AUTHOR_NAME",
-                "GIT_AUTHOR_EMAIL",
-                "GIT_COMMITTER_NAME",
-                "GIT_COMMITTER_EMAIL",
-                "KIMI_MODEL_API_KEY",
-                "KIMI_MODEL_NAME",
-                "KIMI_MODEL_PROVIDER_TYPE",
-                "KIMI_MODEL_BASE_URL",
-                "KIMI_DISABLE_TELEMETRY",
-                "KIMI_CODE_NO_AUTO_UPDATE",
-            ]
-            .into_iter()
-            .collect();
-            assert_eq!(keys(&env), expected, "{kind}");
-            assert_eq!(value(&env, "KIMI_MODEL_API_KEY"), Some(AGENT), "{kind}");
-            assert_eq!(value(&env, "KIMI_MODEL_NAME"), Some("kimi-for-coding"));
-            let argv = spec
-                .argv
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            assert!(argv.iter().all(|a| !a.contains(AGENT)), "{kind}");
-            assert!(env.iter().all(|(_, v)| v != BOX_PAT
-                && v != BOX_ENT
-                && v != BOX_OAUTH
-                && v != BOX_KEY
-                && v != HOLDER));
-            assert_eq!(spec.argv.first(), Some(&"kimi".into()));
-            assert_eq!(
-                argv,
-                ["kimi", "-p", "do it", "--output-format", "stream-json"]
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn the_kimi_home_exists_for_the_job_and_end_job_removes_it()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-        let (runner, _book, dir) = fixture_kind(true, "kimi_platform_key").await?;
-        let spec = kimi_spec(&runner, dir.path(), "job1");
-        let home = std::path::PathBuf::from(
-            spec.env
-                .get(std::ffi::OsStr::new("KIMI_CODE_HOME"))
-                .ok_or("KIMI_CODE_HOME")?,
-        );
-        assert_eq!(home, dir.path().join(".kimi").join("job1.0"));
-        assert_eq!(
-            std::fs::metadata(&home)?.permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(kimi_spec(&runner, dir.path(), "job1"), spec);
-        let job = Job {
-            job_id: "job1".into(),
-            agent: "kimi".into(),
-            ..Job::default()
-        };
-        runner.end_job(&job);
-        assert!(!home.exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_with_no_held_key_gets_no_key_and_no_box_fallback()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runner, _book, dir) = fixture_kind(true, "kimi_platform_key").await?;
-        runner
-            .config
-            .base_env
-            .push(("KIMI_API_KEY".into(), BOX_KEY.into()));
-        let env = spec_pairs(&kimi_spec(&runner, dir.path(), "job2"));
-        assert!(value(&env, "KIMI_API_KEY").is_none());
-        assert!(value(&env, "KIMI_MODEL_API_KEY").is_none());
-        assert!(env.iter().all(|(_, v)| v != BOX_KEY && v != AGENT));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_needs_a_held_kimi_key() -> Result<(), Box<dyn std::error::Error>> {
-        for (kind, agent, expected) in [
-            ("kimi_membership_key", "kimi", true),
-            ("kimi_platform_key", "kimi", true),
-            ("codex_api_key", "kimi", false),
-            ("anthropic_api_key", "kimi", false),
-            ("kimi_platform_key", "claude", false),
-            ("kimi_platform_key", "codex", false),
-        ] {
-            let (_runner, book, _dir) = fixture_kind(true, kind).await?;
-            let held = book.get("job1").ok_or("held")?;
-            assert_eq!(
-                crate::agent::holds_model_credential(agent, &held),
-                expected,
-                "{kind} for {agent}"
-            );
-        }
         Ok(())
     }
 
@@ -1240,7 +889,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (runner, book, _dir) = fixture(true).await?;
         let held = book.get("job1").ok_or("held")?;
-        let text = format!("a {BOX_PAT} b {HOLDER} c {AGENT}");
+        let text = format!("a {BOX_PAT} b {HOLDER}");
         assert!(
             runner
                 .job_redactor("job1")
@@ -1250,7 +899,7 @@ mod tests {
         runner.adopt_credentials("job1", &held);
         let merged = runner.job_redactor("job1");
         let clean = merged.redact_str(&text);
-        for secret in [BOX_PAT, HOLDER, AGENT] {
+        for secret in [BOX_PAT, HOLDER] {
             assert!(!clean.contains(secret), "{secret}");
         }
         let other = runner.job_redactor("job2");
@@ -1413,15 +1062,8 @@ mod tests {
         let (endpoint_addr, hits) = counting_revoke_endpoint().await?;
         let clock = Arc::new(Clock((EXPIRES_MS - 20 * 60 * 1000).into()));
         let revoker = Arc::new(crate::revoke::Revoker::plain(endpoint_addr));
-        let (runner, book, dir) = fixture_full(
-            true,
-            "anthropic_api_key",
-            true,
-            clock.clone(),
-            None,
-            Some(revoker),
-        )
-        .await?;
+        let (runner, book, dir) =
+            fixture_full(true, true, clock.clone(), None, Some(revoker)).await?;
         let child = runner.helper(
             Path::new("/bin/sleep"),
             dir.path(),
@@ -1471,15 +1113,8 @@ mod tests {
         let (endpoint_addr, hits) = counting_revoke_endpoint().await?;
         let clock = Arc::new(Clock((EXPIRES_MS - 20 * 60 * 1000).into()));
         let revoker = Arc::new(crate::revoke::Revoker::plain(endpoint_addr));
-        let (runner, book, dir) = fixture_full(
-            true,
-            "anthropic_api_key",
-            true,
-            clock.clone(),
-            None,
-            Some(revoker),
-        )
-        .await?;
+        let (runner, book, dir) =
+            fixture_full(true, true, clock.clone(), None, Some(revoker)).await?;
         Ok((Arc::new(runner), book, clock, hits, dir))
     }
 
@@ -1610,7 +1245,6 @@ mod tests {
     async fn fixture_built_legacy(host: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
         fixture_built(
             true,
-            "anthropic_api_key",
             false,
             Arc::new(crate::cred::SystemClock),
             (None, None, None),

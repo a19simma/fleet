@@ -14,7 +14,7 @@ A user may want Jobs to run on their own hardware. A Static Box is shared and a 
 - **Enrolment.** ADR-0106.
 - **Routing.** The claim filter widens from `sbx-` to `sbx-` or `own-`, owner bound (amends ADR-0095). Any owner box may claim a plain Job, first come. A Login Job goes to the box that reports the login (ADR-0094). A Static Box still never takes a Login Job.
 - **Logins.** `FLEETD_LOGINS_DIR` is set on an own box. The user signs in to unmodified `claude` there. fleetd never uploads `.credentials.json`. Route B holds (ADR-0087).
-- **Credentials.** An own box gets only credentials its owner owns, never a shared pool credential.
+- **Credentials.** An own box gets only credentials its owner owns, never a shared credential. ADR-0118 removed the agent pool.
 - **Shell.** Off in alpha. The egress floor (ADR-0092) cannot be enforced on user hardware, so `fleet exec` and the shell do not extend to own boxes (ADR-0090).
 - **Lifecycle.** The owner may remove their own box: the token is revoked and the row ends. Managed delete stays admin-only.
 - **Liveness.** The heartbeat feeds `last_seen_at`. A Job with only an offline eligible box stays `QUEUED`.
@@ -36,7 +36,7 @@ A user may want Jobs to run on their own hardware. A Static Box is shared and a 
 ## Verified in Wave 1
 
 - Login reporting (ADR-0094) was gated on the Managed Box owner row. `cred/logins.rs` now accepts an enrolled own box of the same user as a second reporter.
-- An ADR-0086 pool belongs to one `user_id`. `GetJobCredentials` releases only for a lease whose job owner is the box token owner, so an own box never reaches another user's credentials. The static client token cannot claim as an `own-` name.
+- `GetJobCredentials` releases the forge credential only for a lease whose job owner is the box token owner, so an own box never reaches another user's credentials. The static client token cannot claim as an `own-` name.
 
 ## Decided in Wave 1
 

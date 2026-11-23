@@ -2124,18 +2124,11 @@ impl FleetWorker for MintStub {
             return Err(Status::failed_precondition(PRECONDITION_APP_MINT_CAP));
         }
         Ok(tonic::Response::new(GetJobCredentialsReply {
-            credentials: vec![
-                stub_credential(
-                    "github_installation_token",
-                    APP_TOKEN,
-                    Some(START_MS + 30 * MINUTE_MS),
-                ),
-                stub_credential(
-                    "anthropic_api_key",
-                    "agent-key-value-0123456789abcdef",
-                    None,
-                ),
-            ],
+            credentials: vec![stub_credential(
+                "github_installation_token",
+                APP_TOKEN,
+                Some(START_MS + 30 * MINUTE_MS),
+            )],
             hosts: Vec::new(),
         }))
     }
@@ -2255,11 +2248,7 @@ impl FleetWorker for HostStub {
         _: tonic::Request<GetJobCredentialsRequest>,
     ) -> Result<tonic::Response<GetJobCredentialsReply>, Status> {
         Ok(tonic::Response::new(GetJobCredentialsReply {
-            credentials: vec![stub_credential(
-                "anthropic_api_key",
-                "agent-key-value-0123456789abcdef",
-                None,
-            )],
+            credentials: Vec::new(),
             hosts: vec![self.0.clone()],
         }))
     }

@@ -1,4 +1,4 @@
-//! `FleetWorker.ReportJob` limit ingest (ADR-0086) over a real tonic server on a loopback port.
+//! `FleetWorker.ReportJob` limit ingest (ADR-0116, ADR-0118) over a real tonic server on a loopback port.
 //! The tests need a Postgres superuser URL in `DATABASE_URL`. They live in their own binary
 //! because each one binds a socket.
 
@@ -9,20 +9,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
-use fleet_core::pool::{CredentialLabel, MAX_LIMIT_OBSERVATIONS};
+use fleet_core::credential::Secret;
+use fleet_core::limit::MAX_LIMIT_OBSERVATIONS;
 use fleet_proto::v1::fleet_worker_client::FleetWorkerClient;
 use fleet_proto::v1::{
-    ClaimJobRequest, CredentialLimitObservation, GetJobCredentialsRequest, Job, LimitReason,
-    LimitSource, LimitStatus, LimitWindow, ReportJobRequest, SubmitJobRequest,
+    ClaimJobRequest, CredentialLimitObservation, Job, LimitReason, LimitSource, LimitStatus,
+    LimitWindow, ReportJobRequest, SubmitJobRequest,
 };
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
 use fleet_server::cred::github::{GithubApi, GithubError, GithubUser};
 use fleet_server::cred::limit::{
-    REASON_KIND, REASON_LIMIT, REASON_MANUAL_FROM_BOX, REASON_OBSERVED_AT, REASON_REASON,
-    REASON_REMAINING, REASON_RESET_AT, REASON_SOURCE, REASON_STATUS, REASON_TOO_MANY,
-    REASON_UTILIZATION, REASON_WINDOW,
+    REASON_LIMIT, REASON_MANUAL_FROM_BOX, REASON_OBSERVED_AT, REASON_REASON, REASON_REMAINING,
+    REASON_RESET_AT, REASON_SOURCE, REASON_STATUS, REASON_TOO_MANY, REASON_UTILIZATION,
+    REASON_WINDOW,
 };
 use fleet_server::cred::store::CredentialStore;
 use fleet_server::cred::{CredentialService, FileSealer};
@@ -38,12 +38,6 @@ use tonic::{Code, Request, Status};
 const BOX: &str = "box-token-0123456789abcdef0123456789";
 const CLIENT: &str = "client-token-0123456789abcdef012345";
 const REPO: &str = "https://github.com/org/repo.git";
-const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
-const OAT_A: &str = "sk-ant-oat01-abcdefghijklmnopqrstuv";
-const OAT_B: &str = "sk-ant-oat01-zyxwvutsrqponmlkjihgfe";
-const SUB: CredentialKind = CredentialKind::ClaudeSubscriptionToken;
-const API: CredentialKind = CredentialKind::AnthropicApiKey;
 const DAY_MS: u64 = 86_400_000;
 
 static KEY_FILES: AtomicUsize = AtomicUsize::new(0);
@@ -104,28 +98,6 @@ async fn world(pool: PgPool) -> World {
     let sealer = FileSealer::load(&path);
     std::fs::remove_file(&path).unwrap();
     let creds = CredentialStore::new(pool.clone(), Arc::new(sealer.unwrap()));
-    let static_secret = CredentialShape::StaticSecret;
-    for (kind, value, label) in [
-        (CredentialKind::GithubPat, PAT, None),
-        (SUB, OAT_A, None),
-        (SUB, OAT_B, Some("second")),
-        (API, ANT, None),
-    ] {
-        let label = label.map(|l| CredentialLabel::new(l).unwrap());
-        creds
-            .put_labelled(
-                alice,
-                "github.com",
-                kind,
-                label.as_ref(),
-                static_secret,
-                Secret::new(value.into()),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-    }
     let service = CredentialService::new(creds, Arc::new(NoGithub));
     let auth = BearerAuth::new(
         &Token::new(BOX.to_owned()).unwrap(),
@@ -167,20 +139,11 @@ async fn world(pool: PgPool) -> World {
         .into_inner()
         .job
         .unwrap();
-    worker
-        .get_job_credentials(GetJobCredentialsRequest {
-            job_id: job.job_id.clone(),
-            attempt: job.attempt,
-            r#box: box_a(),
-        })
-        .await
-        .unwrap();
     World { pool, worker, job }
 }
 
-fn observation(kind: CredentialKind) -> CredentialLimitObservation {
+fn observation() -> CredentialLimitObservation {
     CredentialLimitObservation {
-        kind: kind.wire_name().to_owned(),
         window: LimitWindow::FiveHour.into(),
         status: LimitStatus::Warning.into(),
         remaining: Some(5),
@@ -212,28 +175,11 @@ impl World {
             .map(|_| ())
     }
 
-    async fn picked(&self) -> (i64, String) {
-        sqlx::query_as("SELECT credential_id, kind FROM job_credential_pick WHERE job_id = $1")
-            .bind(&self.job.job_id)
+    async fn limited(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM credentials WHERE limited_until IS NOT NULL")
             .fetch_one(&self.pool)
             .await
             .unwrap()
-    }
-
-    async fn limit_rows(&self) -> Vec<i64> {
-        sqlx::query_scalar("SELECT credential_id FROM credential_limits ORDER BY credential_id")
-            .fetch_all(&self.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn event_rows(&self) -> Vec<i64> {
-        sqlx::query_scalar(
-            "SELECT credential_id FROM credential_limit_events ORDER BY credential_id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap()
     }
 
     async fn phase(&self) -> String {
@@ -244,108 +190,45 @@ impl World {
             .unwrap()
     }
 
-    async fn credential(&self, kind: CredentialKind, value_label: &str) -> i64 {
-        sqlx::query_scalar("SELECT id FROM credentials WHERE kind = $1 AND label = $2")
-            .bind(kind.wire_name())
-            .bind(value_label)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
-    }
-
     async fn assert_refused_and_nothing_written(&self, err: &Status, reason: &str) {
         assert_eq!(err.code(), Code::InvalidArgument);
         assert_eq!(err.message(), reason);
-        assert_eq!(self.limit_rows().await, Vec::<i64>::new());
-        assert_eq!(self.event_rows().await, Vec::<i64>::new());
+        assert_eq!(self.limited().await, 0);
         assert_ne!(self.phase().await, "marked");
     }
 }
 
 #[sqlx::test]
-async fn only_the_picked_credentials_state_changes(pool: PgPool) {
+async fn a_warning_observation_is_accepted_and_limits_nothing(pool: PgPool) {
     let mut w = world(pool).await;
-    let (picked, kind) = w.picked().await;
-    assert_eq!(kind, SUB.wire_name());
-    w.report(w.job.attempt, vec![observation(SUB)])
-        .await
-        .unwrap();
-    assert_eq!(w.limit_rows().await, vec![picked]);
-    assert_eq!(w.event_rows().await, vec![picked]);
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM credential_limits WHERE credential_id = $1")
-            .bind(picked)
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
-    assert_eq!(status, "warning");
-}
-
-#[sqlx::test]
-async fn an_observation_for_an_unpicked_kind_is_dropped(pool: PgPool) {
-    let mut w = world(pool).await;
-    let api = w.credential(API, "default").await;
-    w.report(w.job.attempt, vec![observation(API)])
-        .await
-        .unwrap();
-    assert_eq!(w.limit_rows().await, Vec::<i64>::new());
-    assert_eq!(w.event_rows().await, Vec::<i64>::new());
-    let touched: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM credential_limits WHERE credential_id = $1")
-            .bind(api)
-            .fetch_one(&w.pool)
-            .await
-            .unwrap();
-    assert_eq!(touched, 0);
+    w.report(w.job.attempt, vec![observation()]).await.unwrap();
     assert_eq!(w.phase().await, "marked");
+    assert_eq!(w.limited().await, 0);
 }
 
 #[sqlx::test]
-async fn a_mixed_report_records_the_picked_kind_and_drops_the_rest(pool: PgPool) {
+async fn a_stale_attempt_is_refused(pool: PgPool) {
     let mut w = world(pool).await;
-    let (picked, _) = w.picked().await;
-    w.report(w.job.attempt, vec![observation(API), observation(SUB)])
+    let err = w
+        .report(w.job.attempt + 1, vec![observation()])
         .await
-        .unwrap();
-    assert_eq!(w.limit_rows().await, vec![picked]);
-    assert_eq!(w.event_rows().await, vec![picked]);
-}
-
-#[sqlx::test]
-async fn a_stale_attempt_never_touches_a_credential(pool: PgPool) {
-    let mut w = world(pool).await;
-    let other = w.credential(SUB, "second").await;
-    let stale = w.job.attempt + 1;
-    sqlx::query(
-        "INSERT INTO job_credential_pick (job_id, attempt, kind, credential_id, picked_at) \
-         VALUES ($1, $2, $3, $4, now())",
-    )
-    .bind(&w.job.job_id)
-    .bind(i32::try_from(stale).unwrap())
-    .bind(SUB.wire_name())
-    .bind(other)
-    .execute(&w.pool)
-    .await
-    .unwrap();
-    let err = w.report(stale, vec![observation(SUB)]).await.unwrap_err();
+        .unwrap_err();
     assert_ne!(err.code(), Code::Ok);
-    assert_eq!(w.limit_rows().await, Vec::<i64>::new());
-    assert_eq!(w.event_rows().await, Vec::<i64>::new());
+    assert_eq!(w.limited().await, 0);
 }
 
 #[sqlx::test]
 async fn a_report_at_the_cap_is_accepted(pool: PgPool) {
     let mut w = world(pool).await;
-    let (picked, _) = w.picked().await;
-    let limits = vec![observation(SUB); MAX_LIMIT_OBSERVATIONS];
+    let limits = vec![observation(); MAX_LIMIT_OBSERVATIONS];
     w.report(w.job.attempt, limits).await.unwrap();
-    assert_eq!(w.limit_rows().await, vec![picked]);
+    assert_eq!(w.phase().await, "marked");
 }
 
 #[sqlx::test]
 async fn a_report_over_the_cap_is_refused_and_writes_nothing(pool: PgPool) {
     let mut w = world(pool).await;
-    let limits = vec![observation(SUB); MAX_LIMIT_OBSERVATIONS + 1];
+    let limits = vec![observation(); MAX_LIMIT_OBSERVATIONS + 1];
     let err = w.report(w.job.attempt, limits).await.unwrap_err();
     w.assert_refused_and_nothing_written(&err, REASON_TOO_MANY)
         .await;
@@ -354,74 +237,42 @@ async fn a_report_over_the_cap_is_refused_and_writes_nothing(pool: PgPool) {
 #[sqlx::test]
 async fn manual_source_from_a_box_is_refused_and_writes_nothing(pool: PgPool) {
     let mut w = world(pool).await;
-    let mut manual = observation(SUB);
+    let mut manual = observation();
     manual.source = LimitSource::Manual.into();
     let err = w
-        .report(w.job.attempt, vec![observation(SUB), manual])
+        .report(w.job.attempt, vec![observation(), manual])
         .await
         .unwrap_err();
     w.assert_refused_and_nothing_written(&err, REASON_MANUAL_FROM_BOX)
         .await;
 }
 
-fn hostile_kinds() -> Vec<(&'static str, CredentialLimitObservation, &'static str)> {
-    let base = observation(SUB);
-    let kind = |k: String| CredentialLimitObservation {
-        kind: k,
-        ..base.clone()
-    };
-    let sub = SUB.wire_name();
-    vec![
-        ("kind cr lf", kind(format!("{sub}\r\nx")), REASON_KIND),
-        ("kind nel", kind(format!("{sub}\u{85}")), REASON_KIND),
-        (
-            "kind line separator",
-            kind(format!("{sub}\u{2028}")),
-            REASON_KIND,
-        ),
-        ("kind over long", kind(sub.repeat(200)), REASON_KIND),
-        (
-            "kind non ascii",
-            kind("cl\u{e4}ude_subscription_token".to_owned()),
-            REASON_KIND,
-        ),
-        ("kind upper case", kind(sub.to_uppercase()), REASON_KIND),
-        ("kind empty", kind(String::new()), REASON_KIND),
-    ]
-}
-
 fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static str)> {
-    let base = observation(SUB);
+    let base = observation();
     vec![
         (
             "window unknown",
             CredentialLimitObservation {
                 window: 9999,
-                ..base.clone()
+                ..base
             },
             REASON_WINDOW,
         ),
         (
             "window unspecified",
-            CredentialLimitObservation {
-                window: 0,
-                ..base.clone()
-            },
+            CredentialLimitObservation { window: 0, ..base },
             REASON_WINDOW,
         ),
         (
             "status unknown",
-            CredentialLimitObservation {
-                status: -1,
-                ..base.clone()
-            },
+            CredentialLimitObservation { status: -1, ..base },
             REASON_STATUS,
         ),
         (
             "source unknown",
             CredentialLimitObservation {
                 source: 9999,
-                ..base.clone()
+                ..base
             },
             REASON_SOURCE,
         ),
@@ -429,7 +280,7 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
             "reason unknown",
             CredentialLimitObservation {
                 reason: 9999,
-                ..base.clone()
+                ..base
             },
             REASON_REASON,
         ),
@@ -437,7 +288,7 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
             "remaining beyond i64",
             CredentialLimitObservation {
                 remaining: Some(u64::MAX),
-                ..base.clone()
+                ..base
             },
             REASON_REMAINING,
         ),
@@ -445,7 +296,7 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
             "limit beyond i64",
             CredentialLimitObservation {
                 limit: Some(u64::MAX),
-                ..base.clone()
+                ..base
             },
             REASON_LIMIT,
         ),
@@ -453,7 +304,7 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
             "utilization over 10000",
             CredentialLimitObservation {
                 utilization_bp: Some(10_001),
-                ..base.clone()
+                ..base
             },
             REASON_UTILIZATION,
         ),
@@ -461,7 +312,7 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
             "reset at beyond 35 days",
             CredentialLimitObservation {
                 reset_at_ms: Some(now_ms() + 36 * DAY_MS),
-                ..base.clone()
+                ..base
             },
             REASON_RESET_AT,
         ),
@@ -479,9 +330,9 @@ fn hostile_values() -> Vec<(&'static str, CredentialLimitObservation, &'static s
 #[sqlx::test]
 async fn every_hostile_field_is_refused_without_echo_and_writes_nothing(pool: PgPool) {
     let mut w = world(pool).await;
-    for (case, hostile, reason) in hostile_kinds().into_iter().chain(hostile_values()) {
+    for (case, hostile, reason) in hostile_values() {
         let err = w
-            .report(w.job.attempt, vec![observation(SUB), hostile.clone()])
+            .report(w.job.attempt, vec![observation(), hostile])
             .await
             .unwrap_err();
         assert_eq!(err.message(), reason, "{case}");

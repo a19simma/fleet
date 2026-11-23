@@ -77,7 +77,6 @@ pub mod toolhook;
 pub mod tools;
 pub mod transport;
 pub mod update;
-pub mod wire_timing;
 pub mod workspace;
 
 pub use app::{AppState, hook_router, hook_socket_router, socket_router};

@@ -3,8 +3,8 @@
 //! because it spawns children and binds sockets.
 
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +32,7 @@ const PR_URL: &str = "https://example.invalid/pr/9";
 
 const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
+case "$PWD" in */jobs/*) ;; *) exit 0 ;; esac
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"adding the file"}]}}'
 echo fake-agent-output > hello.txt
 git add hello.txt
@@ -40,6 +41,7 @@ git -c user.name=t -c user.email=t@example.invalid commit -q -m "add hello.txt"
 
 const ARGV_AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
+case "$PWD" in */jobs/*) ;; *) exit 0 ;; esac
 printf '%s\n' "$@" > hello.txt
 git add hello.txt
 git -c user.name=t -c user.email=t@example.invalid commit -q -m "add hello.txt"
@@ -47,6 +49,7 @@ git -c user.name=t -c user.email=t@example.invalid commit -q -m "add hello.txt"
 
 const BLOCKING_AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
+case "$PWD" in */jobs/*) ;; *) exit 0 ;; esac
 mkdir ../.finish-job1
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
 exec tail -f /dev/null
@@ -210,13 +213,10 @@ fn credential(kind: &str, value: &str) -> fleet_proto::v1::JobCredential {
 }
 
 fn pat_credentials() -> Vec<fleet_proto::v1::JobCredential> {
-    vec![
-        credential("github_pat", "holder-pat-0123456789abcdef"),
-        credential("anthropic_api_key", "agent-key-0123456789abcdef"),
-    ]
+    vec![credential("github_pat", "holder-pat-0123456789abcdef")]
 }
 
-fn script(dir: &Path, name: &str, body: &str) -> Result<std::path::PathBuf, std::io::Error> {
+fn script(dir: &Path, name: &str, body: &str) -> Result<PathBuf, std::io::Error> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
@@ -242,7 +242,7 @@ struct Launched {
     stop: oneshot::Sender<()>,
     daemon: tokio::task::JoinHandle<Result<(), fleetd::Error>>,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    origin: std::path::PathBuf,
+    origin: PathBuf,
     box_name: String,
     worker: Arc<Worker>,
 }
@@ -289,19 +289,8 @@ struct Forge<'a> {
     token_host: bool,
 }
 
-async fn launch_all(
-    dir: &TempDir,
-    agent: &str,
-    forge: Forge<'_>,
-    repo: Option<String>,
-    extra: &str,
-    profile: Option<Served>,
-) -> Result<Launched, Box<dyn std::error::Error>> {
-    let Forge {
-        gh: gh_script,
-        credentials,
-        token_host,
-    } = forge;
+/// Creates a bare `origin.git` holding one commit on `main` and an empty `bin` directory.
+fn seed_origin(dir: &TempDir) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let origin = dir.path().join("origin.git");
     let seed = dir.path().join("seed");
     std::fs::create_dir(&origin)?;
@@ -317,6 +306,23 @@ async fn launch_all(
     )?;
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin)?;
+    Ok((origin, bin))
+}
+
+async fn launch_all(
+    dir: &TempDir,
+    agent: &str,
+    forge: Forge<'_>,
+    repo: Option<String>,
+    extra: &str,
+    profile: Option<Served>,
+) -> Result<Launched, Box<dyn std::error::Error>> {
+    let Forge {
+        gh: gh_script,
+        credentials,
+        token_host,
+    } = forge;
+    let (origin, bin) = seed_origin(dir)?;
     let claude = script(&bin, "claude", agent)?;
     let gh = script(&bin, "gh", gh_script)?;
 
@@ -331,6 +337,7 @@ async fn launch_all(
             base_ref: "main".into(),
             open_pr: true,
             attempt: 1,
+            claude_login: "work".into(),
             profile: profile.as_ref().map(|served| served.reference.clone()),
             profile_tools_granted: profile.as_ref().is_some_and(|served| served.tools_granted),
             ..Job::default()
@@ -365,7 +372,17 @@ async fn launch_all(
         dir.path().join("secrets.env").to_string_lossy(),
     );
     std::fs::write(dir.path().join("secrets.env"), "")?;
+    let logins = dir.path().join("logins");
+    let work = logins.join("work");
+    std::fs::create_dir_all(&work)?;
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o770))?;
+    let owner = std::fs::metadata(&work)?;
+    let logins_env = logins.to_string_lossy().into_owned();
     let mut config = Config::resolve(Some(&file), &|_| None)?;
+    config.login.access = Some(fleetd::login::LoginAccess {
+        uid: owner.uid(),
+        gid: owner.gid(),
+    });
     config.allow_file_repos = true;
     config.repo_hosts.clear();
     if token_host {
@@ -374,6 +391,7 @@ async fn launch_all(
     let env = move |name: &str| match name {
         "FLEET_SERVER_URL" => Some(url.clone()),
         "FLEET_TOKEN" => Some(TOKEN.to_owned()),
+        "FLEETD_LOGINS_DIR" => Some(logins_env.clone()),
         _ => None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
@@ -856,6 +874,7 @@ const BOT_EMAIL: &str = "123456+fleet-bot[bot]@users.noreply.github.com";
 
 const FORGE_AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
+case "$PWD" in */jobs/*) ;; *) exit 0 ;; esac
 env > @ENV@
 printf '%s\n' "$@" > @ARGV@
 echo fake-agent-output > hello.txt
@@ -1029,11 +1048,7 @@ async fn an_app_job_commits_as_the_bot_and_the_token_reaches_only_the_forge_call
             name: BOT_NAME.into(),
             email: BOT_EMAIL.into(),
         });
-        let run = forge_run(vec![
-            app,
-            credential("anthropic_api_key", "agent-key-0123456789abcdef"),
-        ])
-        .await?;
+        let run = forge_run(vec![app]).await?;
         let bot = format!("{BOT_NAME}|{BOT_EMAIL}");
         assert_eq!(run.authors, bot);
         assert_eq!(run.committers, bot);

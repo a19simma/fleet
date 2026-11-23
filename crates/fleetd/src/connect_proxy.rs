@@ -311,7 +311,7 @@ impl<R: Resolver, D: Dialer> ConnectProxy<R, D> {
 
     /// Narrows a Job to the hosts its runner declares, keeping only those inside the Box
     /// `egress_allow` ceiling. The narrowing is strict: [`MODEL_API_HOST`] is kept only when
-    /// the runner declares it, so a codex or kimi Job never reaches the Anthropic host. A
+    /// the runner declares it, so a Job whose runner declares no model host never reaches the Anthropic host. A
     /// declared host outside the ceiling, or one that is not an exact host name, is dropped and
     /// never widens the narrowing. A second call for the same Job replaces the first. Returns
     /// how many declared hosts were admitted.

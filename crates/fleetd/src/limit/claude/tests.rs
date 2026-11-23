@@ -4,7 +4,7 @@
 //! schemas inside the Claude Code 2.1.289 binary, the version `deploy/template/box/mise.toml`
 //! pins. Values are made up.
 
-use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, MAX_UTILIZATION_BP, Window};
+use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, MAX_UTILIZATION_BP, Window};
 
 use super::{MODELED_VERSION, parse_line};
 use crate::limit::{MAX_JSON_LINE_BYTES, Signal};

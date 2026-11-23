@@ -6,8 +6,8 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -240,10 +240,7 @@ impl FleetWorker for Shared {
             git_identity: None,
         };
         Ok(Response::new(fleet_proto::v1::GetJobCredentialsReply {
-            credentials: vec![
-                credential("github_pat", "holder-pat-0123456789abcdef"),
-                credential("anthropic_api_key", "agent-key-0123456789abcdef"),
-            ],
+            credentials: vec![credential("github_pat", "holder-pat-0123456789abcdef")],
             hosts: Vec::new(),
         }))
     }
@@ -540,6 +537,7 @@ async fn a_renewal_saves_the_new_token_for_a_restart() {
 
 const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
+case "$PWD" in */jobs/*) ;; *) exit 0 ;; esac
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"adding the file"}]}}'
 echo fake-agent-output > hello.txt
 git add hello.txt
@@ -555,7 +553,7 @@ echo created
 echo https://example.invalid/pr/9
 "#;
 
-fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -576,7 +574,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(out.status.success());
 }
 
-fn seed_origin(root: &Path) -> std::io::Result<std::path::PathBuf> {
+fn seed_origin(root: &Path) -> std::io::Result<PathBuf> {
     let origin = root.join("origin.git");
     let seed = root.join("seed");
     std::fs::create_dir(&origin)?;
@@ -605,6 +603,30 @@ fn config_file(root: &Path, claude: &Path, gh: &Path, secrets: &Path) -> String 
     )
 }
 
+/// Creates the own-box directory under `dir` holding the enrolment code file.
+fn own_dir_with_code(dir: &Path) -> std::io::Result<PathBuf> {
+    let own_dir = dir.join("own");
+    std::fs::create_dir(&own_dir)?;
+    std::fs::write(own_dir.join(CODE_FILE), CODE)?;
+    Ok(own_dir)
+}
+
+/// Creates the `work` login directory under `dir` and returns the logins root and its access.
+fn work_login(
+    dir: &Path,
+) -> Result<(String, fleetd::login::LoginAccess), Box<dyn std::error::Error>> {
+    let logins = dir.join("logins");
+    let work = logins.join("work");
+    std::fs::create_dir_all(&work)?;
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o770))?;
+    let owner = std::fs::metadata(&work)?;
+    let access = fleetd::login::LoginAccess {
+        uid: owner.uid(),
+        gid: owner.gid(),
+    };
+    Ok((logins.to_string_lossy().into_owned(), access))
+}
+
 #[tokio::test]
 async fn journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_revoked() -> TestResult
 {
@@ -615,9 +637,7 @@ async fn journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_re
         std::fs::create_dir(&bin)?;
         let claude = script(&bin, "claude", AGENT);
         let gh = script(&bin, "gh", GH);
-        let own_dir = dir.path().join("own");
-        std::fs::create_dir(&own_dir)?;
-        std::fs::write(own_dir.join(CODE_FILE), CODE)?;
+        let own_dir = own_dir_with_code(dir.path())?;
 
         let (reports, mut inbox) = mpsc::unbounded_channel();
         let worker = Arc::new(Worker {
@@ -628,6 +648,7 @@ async fn journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_re
                 base_ref: "main".into(),
                 open_pr: true,
                 attempt: 1,
+                claude_login: "work".into(),
                 ..Job::default()
             })),
             claims: Mutex::new(Vec::new()),
@@ -644,15 +665,18 @@ async fn journey_the_own_box_enrols_claims_an_owner_job_renews_and_stops_when_re
         std::fs::write(&secrets, "")?;
         let file = config_file(dir.path(), &claude, &gh, &secrets);
         let own_dir_text = own_dir.to_string_lossy().into_owned();
+        let (logins_text, access) = work_login(dir.path())?;
         let env = {
             let url = url.clone();
             move |name: &str| match name {
                 "FLEET_SERVER_URL" => Some(url.clone()),
                 "FLEETD_OWN_BOX_DIR" => Some(own_dir_text.clone()),
+                "FLEETD_LOGINS_DIR" => Some(logins_text.clone()),
                 _ => None,
             }
         };
         let mut config = Config::resolve(Some(&file), &env)?;
+        config.login.access = Some(access);
         config.allow_file_repos = true;
         config.repo_hosts.clear();
         config.own_box.as_mut().ok_or("own box config")?.timing = fast();

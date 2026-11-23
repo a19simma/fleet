@@ -1,17 +1,12 @@
 //! Caps, hostile-input tables and collector rules of the limit primitives.
 
-use std::time::Duration;
-
-use fleet_core::credential::CredentialKind;
-use fleet_core::pool::{
+use fleet_core::limit::{
     LimitReason, LimitSource, LimitStatus, MAX_LIMIT_OBSERVATIONS, MAX_RESET_AHEAD, Window,
 };
 use fleet_proto::v1::{LimitStatus as WireStatus, LimitWindow as WireWindow};
 
 use super::{
-    Collector, HeaderDrop, JsonLine, MAX_HEADER_VALUE_BYTES, MAX_JSON_LINE_BYTES, Signal,
-    check_header_value, parse_go_duration, parse_rfc3339_ms, parse_u64, read_header_value,
-    read_json_line, status_signal,
+    Collector, JsonLine, MAX_JSON_LINE_BYTES, Signal, parse_u64, read_json_line, status_signal,
 };
 
 const NOW_MS: u64 = 1_800_000_000_000;
@@ -58,159 +53,6 @@ fn parse_u64_drops_every_hostile_input() {
     ]);
     for (label, input) in table {
         assert_eq!(parse_u64(&input), None, "{label}");
-    }
-}
-
-#[test]
-fn parse_rfc3339_reads_utc_offsets_and_fractions() {
-    let base = 1_763_555_696_000;
-    assert_eq!(parse_rfc3339_ms("2025-11-19T12:34:56Z"), Some(base));
-    assert_eq!(parse_rfc3339_ms("2025-11-19t12:34:56z"), Some(base));
-    assert_eq!(
-        parse_rfc3339_ms("2025-11-19T12:34:56.789Z"),
-        Some(base + 789)
-    );
-    assert_eq!(parse_rfc3339_ms("2025-11-19T12:34:56.7Z"), Some(base + 700));
-    assert_eq!(
-        parse_rfc3339_ms("2025-11-19T12:34:56.123456789+00:00"),
-        Some(base + 123)
-    );
-    assert_eq!(parse_rfc3339_ms("2025-11-19T14:34:56+02:00"), Some(base));
-    assert_eq!(parse_rfc3339_ms("2025-11-19T10:04:56-02:30"), Some(base));
-    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(
-        parse_rfc3339_ms("2024-02-29T00:00:00Z"),
-        Some(1_709_164_800_000)
-    );
-}
-
-#[test]
-fn parse_rfc3339_drops_every_hostile_input() {
-    let mut table = hostile("2025-11-19T12:34:56Z");
-    table.extend([
-        ("fullwidth digit", "\u{ff12}025-11-19T12:34:56Z".to_owned()),
-        (
-            "arabic-indic digit",
-            "2025-11-19T12:34:5\u{666}Z".to_owned(),
-        ),
-        ("exponent", "2025-11-19T12:34:5e1Z".to_owned()),
-        ("month overflow", "2025-13-19T12:34:56Z".to_owned()),
-        ("day overflow", "2025-02-29T12:34:56Z".to_owned()),
-        ("hour overflow", "2025-11-19T24:00:00Z".to_owned()),
-        ("leap second", "2025-12-31T23:59:60Z".to_owned()),
-        ("offset overflow", "2025-11-19T12:34:56+24:00".to_owned()),
-        ("five digit year", "12025-11-19T12:34:56Z".to_owned()),
-        ("before epoch", "1969-12-31T23:59:59Z".to_owned()),
-        ("space separator", "2025-11-19 12:34:56Z".to_owned()),
-        ("no offset", "2025-11-19T12:34:56".to_owned()),
-        ("empty fraction", "2025-11-19T12:34:56.Z".to_owned()),
-        (
-            "ten digit fraction",
-            "2025-11-19T12:34:56.1234567890Z".to_owned(),
-        ),
-        (
-            "over-long",
-            format!("2025-11-19T12:34:56.123456789+00:00{}", "0"),
-        ),
-    ]);
-    for (label, input) in table {
-        assert_eq!(parse_rfc3339_ms(&input), None, "{label}");
-    }
-}
-
-#[test]
-fn parse_go_duration_reads_openai_reset_shapes() {
-    assert_eq!(parse_go_duration("6m0s"), Some(Duration::from_secs(360)));
-    assert_eq!(parse_go_duration("1h30m"), Some(Duration::from_mins(90)));
-    assert_eq!(parse_go_duration("250ms"), Some(Duration::from_millis(250)));
-    assert_eq!(
-        parse_go_duration("1.5s"),
-        Some(Duration::from_millis(1_500))
-    );
-    assert_eq!(parse_go_duration(".5s"), Some(Duration::from_millis(500)));
-    assert_eq!(parse_go_duration("20us"), Some(Duration::from_micros(20)));
-    assert_eq!(parse_go_duration("7ns"), Some(Duration::from_nanos(7)));
-    assert_eq!(parse_go_duration("0"), Some(Duration::ZERO));
-    assert_eq!(
-        parse_go_duration("2562047h47m16.854775807s"),
-        Some(Duration::from_nanos(i64::MAX.unsigned_abs()))
-    );
-}
-
-#[test]
-fn parse_go_duration_drops_every_hostile_input() {
-    let mut table = hostile("6m0s");
-    table.extend([
-        ("arabic-indic digit", "\u{666}s".to_owned()),
-        ("fullwidth digit", "\u{ff16}s".to_owned()),
-        ("micro sign unit", "6\u{b5}s".to_owned()),
-        ("exponent", "6e2s".to_owned()),
-        ("overflow", "2562047h47m16.854775808s".to_owned()),
-        ("huge integer", "99999999999999999999999h".to_owned()),
-        ("over-long", "1s".repeat(33)),
-        ("no unit", "6".to_owned()),
-        ("bare unit", "s".to_owned()),
-        ("bare dot", ".s".to_owned()),
-        ("unknown unit", "6d".to_owned()),
-        ("upper unit", "6S".to_owned()),
-        ("repeated unit", "1s1s".to_owned()),
-        ("repeated minute", "1m0s1m".to_owned()),
-        ("units out of order", "1s1m".to_owned()),
-        ("unit-less tail", "1m5".to_owned()),
-        ("negative", "-1s".to_owned()),
-        ("bare number", "5".to_owned()),
-    ]);
-    for (label, input) in table {
-        assert_eq!(parse_go_duration(&input), None, "{label}");
-    }
-}
-
-#[test]
-fn header_value_at_cap_is_kept_and_one_byte_over_is_dropped() {
-    let at_cap = "a".repeat(8);
-    assert_eq!(check_header_value(at_cap.as_bytes(), 8), Ok(at_cap));
-    let over = "a".repeat(9);
-    assert_eq!(
-        check_header_value(over.as_bytes(), 8),
-        Err(HeaderDrop::TooLong)
-    );
-    let chars_under_bytes_over = "\u{e9}".repeat(5);
-    assert!(chars_under_bytes_over.chars().count() <= 8);
-    assert_eq!(
-        check_header_value(chars_under_bytes_over.as_bytes(), 8),
-        Err(HeaderDrop::TooLong)
-    );
-}
-
-#[test]
-fn header_value_default_cap_is_256_bytes() {
-    let at_cap = "1".repeat(MAX_HEADER_VALUE_BYTES);
-    assert_eq!(read_header_value(at_cap.as_bytes()), Some(at_cap));
-    let over = "1".repeat(MAX_HEADER_VALUE_BYTES + 1);
-    assert_eq!(read_header_value(over.as_bytes()), None);
-}
-
-#[test]
-fn header_value_trims_ows_and_drops_control_and_non_ascii_bytes() {
-    assert_eq!(
-        check_header_value(&b" \t42 \t"[..], 16),
-        Ok("42".to_owned())
-    );
-    for (label, input) in [
-        ("cr", "4\r2"),
-        ("lf", "4\n2"),
-        ("crlf", "42\r\n"),
-        ("nul", "4\u{0}2"),
-        ("del", "4\u{7f}2"),
-        ("nel", "4\u{85}2"),
-        ("u2028", "4\u{2028}2"),
-        ("non-ascii digit", "\u{664}\u{662}"),
-    ] {
-        assert_eq!(
-            check_header_value(input.as_bytes(), 16),
-            Err(HeaderDrop::Hostile),
-            "{label}"
-        );
     }
 }
 
@@ -302,7 +144,7 @@ fn signal(window: Window, status: LimitStatus, observed_at_ms: u64) -> Signal {
 
 fn bound(cap: usize) -> Collector {
     let mut collector = Collector::with_cap(cap);
-    collector.bind(CredentialKind::AnthropicApiKey);
+    collector.bind();
     collector
 }
 
@@ -475,15 +317,14 @@ fn only_exhausted_or_disabled_before_exit_blocks() {
 }
 
 #[test]
-fn drained_observations_carry_the_bound_kind_and_wire_enums() {
+fn drained_observations_carry_the_wire_enums() {
     let mut collector = bound(4);
     assert!(collector.observe(
         signal(Window::FiveHour, LimitStatus::Exhausted, NOW_MS),
         NOW_MS
     ));
     let drained = collector.drain();
-    let wire = drained.limits.first().cloned().unwrap_or_default();
-    assert_eq!(wire.kind, "anthropic_api_key");
+    let wire = drained.limits.first().copied().unwrap_or_default();
     assert_eq!(wire.window, i32::from(WireWindow::FiveHour));
     assert_eq!(wire.status, i32::from(WireStatus::Exhausted));
     assert_eq!(wire.source, i32::from(fleet_proto::v1::LimitSource::Header));

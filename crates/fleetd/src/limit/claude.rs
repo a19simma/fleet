@@ -1,4 +1,4 @@
-//! Claude Code subscription limit signals on the agent's stream-json stdout (ADR-0086).
+//! Claude Code subscription limit signals on the agent's stream-json stdout (ADR-0086, kept by ADR-0118).
 //!
 //! Field names and enums are read from the `rate_limit_event` and `result` schemas inside the
 //! Claude Code binary of [`MODELED_VERSION`], the version `deploy/template/box/mise.toml` pins:
@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
-use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, MAX_UTILIZATION_BP, Window};
+use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, MAX_UTILIZATION_BP, Window};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 

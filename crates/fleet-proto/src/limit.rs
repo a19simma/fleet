@@ -1,18 +1,18 @@
-//! Maps the ADR-0086 wire enums to and from [`fleet_core::pool`].
+//! Maps the limit wire enums to and from [`fleet_core::limit`].
 //!
 //! `UNSPECIFIED` and any number the generated enum does not know map to a
-//! [`PoolConvertError`], never to a default variant.
+//! [`LimitConvertError`], never to a default variant.
 
 use std::fmt;
 
-use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
+use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, Window};
 
 use crate::v1;
 
 /// A wire enum value with no fleet-core counterpart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PoolConvertError {
+pub enum LimitConvertError {
     /// `LimitWindow` is unspecified or unknown.
     UnknownWindow,
     /// `LimitStatus` is unspecified or unknown.
@@ -25,7 +25,7 @@ pub enum PoolConvertError {
     UnknownErrorClass,
 }
 
-impl fmt::Display for PoolConvertError {
+impl fmt::Display for LimitConvertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UnknownWindow => "unknown limit window",
@@ -37,12 +37,12 @@ impl fmt::Display for PoolConvertError {
     }
 }
 
-impl std::error::Error for PoolConvertError {}
+impl std::error::Error for LimitConvertError {}
 
 /// Why a failed Job failed, when fleetd knows a class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorClass {
-    /// The agent stopped on a Credential limit; the server may requeue on another member.
+    /// The agent stopped on a Claude limit; the server backs the login off and may requeue the Job.
     CredentialLimit,
 }
 
@@ -60,7 +60,7 @@ macro_rules! enum_map {
         /// # Errors
         ///
         /// Refuses `UNSPECIFIED` and values the wire enum does not define.
-        pub fn $from(raw: i32) -> Result<$core, PoolConvertError> {
+        pub fn $from(raw: i32) -> Result<$core, LimitConvertError> {
             match <$wire>::try_from(raw) {
                 $(Ok(<$wire>::$w) => Ok(<$core>::$c),)+
                 Ok(<$wire>::Unspecified) | Err(_) => Err($err),
@@ -69,7 +69,7 @@ macro_rules! enum_map {
     };
 }
 
-enum_map!(wire_window, core_window, Window, v1::LimitWindow, PoolConvertError::UnknownWindow, {
+enum_map!(wire_window, core_window, Window, v1::LimitWindow, LimitConvertError::UnknownWindow, {
     FiveHour => FiveHour,
     SevenDay => SevenDay,
     SevenDayOpus => SevenDayOpus,
@@ -84,14 +84,14 @@ enum_map!(wire_window, core_window, Window, v1::LimitWindow, PoolConvertError::U
     Unknown => Unknown,
 });
 
-enum_map!(wire_status, core_status, LimitStatus, v1::LimitStatus, PoolConvertError::UnknownStatus, {
+enum_map!(wire_status, core_status, LimitStatus, v1::LimitStatus, LimitConvertError::UnknownStatus, {
     Ok => Ok,
     Warning => Warning,
     Exhausted => Exhausted,
     Disabled => Disabled,
 });
 
-enum_map!(wire_source, core_source, LimitSource, v1::LimitSource, PoolConvertError::UnknownSource, {
+enum_map!(wire_source, core_source, LimitSource, v1::LimitSource, LimitConvertError::UnknownSource, {
     Header => Header,
     CliEvent => CliEvent,
     ErrorBody => ErrorBody,
@@ -99,7 +99,7 @@ enum_map!(wire_source, core_source, LimitSource, v1::LimitSource, PoolConvertErr
     Manual => Manual,
 });
 
-enum_map!(wire_reason, core_reason, LimitReason, v1::LimitReason, PoolConvertError::UnknownReason, {
+enum_map!(wire_reason, core_reason, LimitReason, v1::LimitReason, LimitConvertError::UnknownReason, {
     RateLimited => RateLimited,
     UsageLimit => UsageLimit,
     SpendLimit => SpendLimit,
@@ -109,6 +109,6 @@ enum_map!(wire_reason, core_reason, LimitReason, v1::LimitReason, PoolConvertErr
     None => None,
 });
 
-enum_map!(wire_error_class, core_error_class, ErrorClass, v1::JobErrorClass, PoolConvertError::UnknownErrorClass, {
+enum_map!(wire_error_class, core_error_class, ErrorClass, v1::JobErrorClass, LimitConvertError::UnknownErrorClass, {
     CredentialLimit => CredentialLimit,
 });

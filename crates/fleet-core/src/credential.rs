@@ -34,67 +34,30 @@ const FINGERPRINT_LABEL: &[u8] = b"fleet.credential.fingerprint.v1\0";
 /// What a credential authenticates against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CredentialKind {
-    /// Anthropic API key.
-    AnthropicApiKey,
-    /// Claude subscription OAuth token.
-    ClaudeSubscriptionToken,
     /// GitHub fine-grained personal access token.
     GithubPat,
     /// GitHub App installation, minted into short-lived installation tokens.
     GithubApp,
     /// Forgejo or Gitea personal access token: 40 lowercase hex characters, opaque (ADR-0068).
     ForgejoPat,
-    /// Kimi membership key.
-    KimiMembershipKey,
-    /// Kimi platform key.
-    KimiPlatformKey,
-    /// Codex API key.
-    CodexApiKey,
 }
 
 impl CredentialKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 8] = [
-        Self::AnthropicApiKey,
-        Self::ClaudeSubscriptionToken,
-        Self::GithubPat,
-        Self::GithubApp,
-        Self::ForgejoPat,
-        Self::KimiMembershipKey,
-        Self::KimiPlatformKey,
-        Self::CodexApiKey,
-    ];
+    pub const ALL: [Self; 3] = [Self::GithubPat, Self::GithubApp, Self::ForgejoPat];
 
     /// Stable wire name.
     pub const fn wire_name(self) -> &'static str {
         match self {
-            Self::AnthropicApiKey => "anthropic_api_key",
-            Self::ClaudeSubscriptionToken => "claude_subscription_token",
             Self::GithubPat => "github_pat",
             Self::GithubApp => "github_app",
             Self::ForgejoPat => "forgejo_pat",
-            Self::KimiMembershipKey => "kimi_membership_key",
-            Self::KimiPlatformKey => "kimi_platform_key",
-            Self::CodexApiKey => "codex_api_key",
         }
     }
 
     /// True for kinds that authenticate against GitHub. `forgejo_pat` is not one of them.
     pub const fn is_forge(self) -> bool {
         matches!(self, Self::GithubPat | Self::GithubApp)
-    }
-
-    /// True for agent kinds, which get a Credential pool (ADR-0086). Forge kinds keep one
-    /// Credential per host.
-    pub const fn is_agent(self) -> bool {
-        match self {
-            Self::AnthropicApiKey
-            | Self::ClaudeSubscriptionToken
-            | Self::KimiMembershipKey
-            | Self::KimiPlatformKey
-            | Self::CodexApiKey => true,
-            Self::GithubPat | Self::GithubApp | Self::ForgejoPat => false,
-        }
     }
 
     /// The kind of host a credential of this kind is stored for: Forgejo for `forgejo_pat`,
@@ -115,18 +78,6 @@ impl CredentialKind {
     /// Parses a wire name.
     pub fn from_wire_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.wire_name() == name)
-    }
-
-    const fn expected_prefix(self) -> Option<&'static str> {
-        match self {
-            Self::AnthropicApiKey | Self::ClaudeSubscriptionToken => Some("sk-ant-"),
-            Self::KimiMembershipKey => Some("sk-kimi-"),
-            Self::GithubPat
-            | Self::GithubApp
-            | Self::ForgejoPat
-            | Self::KimiPlatformKey
-            | Self::CodexApiKey => None,
-        }
     }
 }
 
@@ -390,17 +341,7 @@ impl fmt::Display for CredentialError {
 
 impl std::error::Error for CredentialError {}
 
-/// A credential that passed validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Validated {
-    /// True when the value lacks the expected, still unverified, provider prefix.
-    pub unknown_prefix: bool,
-}
-
 /// Checks `value` against the rules of `kind` and `shape`.
-///
-/// Prefix checks for Anthropic and Kimi keys are lenient because the exact prefixes are
-/// unverified: a mismatch sets [`Validated::unknown_prefix`] and still succeeds.
 ///
 /// A `github_app` value must satisfy [`parse_installation_id`]. It skips the length bounds,
 /// which suit tokens and not ids. Whether a user may store the kind is a capability check
@@ -418,7 +359,7 @@ pub fn validate(
     kind: CredentialKind,
     shape: CredentialShape,
     value: &str,
-) -> Result<Validated, CredentialError> {
+) -> Result<(), CredentialError> {
     if shape == CredentialShape::RefreshingFile {
         return Err(CredentialError::UnsupportedShape);
     }
@@ -430,9 +371,7 @@ pub fn validate(
     }
     if kind == CredentialKind::GithubApp {
         return parse_installation_id(value)
-            .map(|_| Validated {
-                unknown_prefix: false,
-            })
+            .map(|_| ())
             .map_err(|_| CredentialError::GithubAppInstallationId);
     }
     if kind == CredentialKind::ForgejoPat {
@@ -441,9 +380,7 @@ pub fn validate(
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            Ok(Validated {
-                unknown_prefix: false,
-            })
+            Ok(())
         } else {
             Err(CredentialError::ForgejoPatShape)
         };
@@ -454,19 +391,11 @@ pub fn validate(
     if value.len() > MAX_CREDENTIAL_LEN {
         return Err(CredentialError::TooLong);
     }
-    if kind == CredentialKind::GithubPat {
-        return if value.starts_with("github_pat_") {
-            Ok(Validated {
-                unknown_prefix: false,
-            })
-        } else {
-            Err(CredentialError::GithubNotFineGrained)
-        };
+    if value.starts_with("github_pat_") {
+        Ok(())
+    } else {
+        Err(CredentialError::GithubNotFineGrained)
     }
-    let unknown_prefix = kind
-        .expected_prefix()
-        .is_some_and(|prefix| !value.starts_with(prefix));
-    Ok(Validated { unknown_prefix })
 }
 
 /// A short, stable identifier of a secret that reveals no part of it.
@@ -496,7 +425,6 @@ mod tests {
     use super::*;
 
     const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
-    const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
     const STATIC: CredentialShape = CredentialShape::StaticSecret;
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
@@ -716,12 +644,7 @@ mod tests {
     #[test]
     fn github_accepts_only_fine_grained() {
         let ok = validate(CredentialKind::GithubPat, STATIC, PAT);
-        assert_eq!(
-            ok,
-            Ok(Validated {
-                unknown_prefix: false
-            })
-        );
+        assert_eq!(ok, Ok(()));
         for bad in [
             "ghp_abcdefghijklmnopqrstuvwxyz0123",
             "gho_abcdefghijklmnopqrstuvwxyz0123",
@@ -771,56 +694,6 @@ mod tests {
             assert_eq!(
                 validate(kind, CredentialShape::RefreshingFile, PAT),
                 Err(CredentialError::UnsupportedShape)
-            );
-        }
-    }
-
-    #[test]
-    fn anthropic_prefix_is_lenient() {
-        for kind in [
-            CredentialKind::AnthropicApiKey,
-            CredentialKind::ClaudeSubscriptionToken,
-        ] {
-            assert_eq!(
-                validate(kind, STATIC, ANT),
-                Ok(Validated {
-                    unknown_prefix: false
-                })
-            );
-            assert_eq!(
-                validate(kind, STATIC, "zz-unknown-abcdefghijklmnopqrstuv"),
-                Ok(Validated {
-                    unknown_prefix: true
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn kimi_membership_expects_its_prefix_leniently() {
-        let kind = CredentialKind::KimiMembershipKey;
-        assert_eq!(
-            validate(kind, STATIC, "sk-kimi-abcdefghijklmnopqrstuv"),
-            Ok(Validated {
-                unknown_prefix: false
-            })
-        );
-        assert_eq!(
-            validate(kind, STATIC, "other-abcdefghijklmnopqrstuvwx"),
-            Ok(Validated {
-                unknown_prefix: true
-            })
-        );
-    }
-
-    #[test]
-    fn kimi_platform_and_codex_accept_any_prefix() {
-        for kind in [CredentialKind::KimiPlatformKey, CredentialKind::CodexApiKey] {
-            assert_eq!(
-                validate(kind, STATIC, "anything-abcdefghijklmnopqrstuvw"),
-                Ok(Validated {
-                    unknown_prefix: false
-                })
             );
         }
     }
@@ -883,21 +756,15 @@ mod tests {
         assert_eq!(FORGEJO.len(), 40);
         assert_eq!(
             validate(CredentialKind::ForgejoPat, STATIC, FORGEJO),
-            Ok(Validated {
-                unknown_prefix: false
-            })
+            Ok(())
         );
         assert_eq!(
             validate(CredentialKind::ForgejoPat, STATIC, &"0".repeat(40)),
-            Ok(Validated {
-                unknown_prefix: false
-            })
+            Ok(())
         );
         assert_eq!(
             validate(CredentialKind::ForgejoPat, STATIC, &"f".repeat(40)),
-            Ok(Validated {
-                unknown_prefix: false
-            })
+            Ok(())
         );
     }
 
@@ -943,13 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_shape_is_not_required_of_other_kinds() {
-        assert_eq!(
-            validate(CredentialKind::CodexApiKey, STATIC, FORGEJO),
-            Ok(Validated {
-                unknown_prefix: false
-            })
-        );
+    fn forgejo_shape_is_not_enough_for_a_github_pat() {
         assert_eq!(
             validate(CredentialKind::GithubPat, STATIC, FORGEJO),
             Err(CredentialError::GithubNotFineGrained)

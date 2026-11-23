@@ -19,10 +19,10 @@ pub mod host;
 mod id;
 pub mod image_meta;
 pub mod layer;
+pub mod limit;
 pub mod login;
 pub mod model_allowlist;
 mod normalize;
-pub mod pool;
 /// Profile content, its hash, and the local-write path guard in [`profile::local_path`].
 pub mod profile;
 mod redact;
@@ -46,17 +46,16 @@ pub use layer::{
     BoxLayer, BoxLayerMode, Composed, LayerError, LayerHash, MAX_INSTRUCTION_BYTES,
     MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
 };
+pub use limit::{
+    LimitReason, LimitSource, LimitStatus, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT,
+    MAX_LIMIT_OBSERVATIONS, MAX_RESET_AHEAD, MAX_UTILIZATION_BP, Window,
+};
 pub use login::{
     DEFAULT_OAUTH_LOGIN_JOBS, DEFAULT_TOKEN_LOGIN_JOBS, FanoutMode, LOGIN_TOKEN_READY, LoginName,
     LoginNameError, MAX_LOGIN_JOBS, MAX_LOGIN_NAME_BYTES, MAX_LOGIN_SYNC_NAMES,
     MAX_LOGINS_PER_USER,
 };
 pub use normalize::{HookAllowlist, normalize_hook};
-pub use pool::{
-    COOLDOWN_BASE, COOLDOWN_CAP, CredentialLabel, LabelError, LimitReason, LimitSource,
-    LimitStatus, MAX_CREDENTIAL_REQUEUES, MAX_EXHAUSTED_WAIT, MAX_LABEL_BYTES,
-    MAX_LIMIT_OBSERVATIONS, MAX_POOL_SIZE, MAX_RESET_AHEAD, MAX_UTILIZATION_BP, Window,
-};
 pub use profile::{
     Attribution, ContextFile, EnvFlag, ItemId, MAX_PROMPT_TEXT_BYTES, MAX_SELECTION, OwnerId,
     OwnerIdError, PROFILE_HASH_DOMAIN, PROFILE_HASH_DOMAIN_V2, PROFILE_HASH_DOMAIN_V3,
