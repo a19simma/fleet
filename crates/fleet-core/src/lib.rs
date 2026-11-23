@@ -45,7 +45,8 @@ pub use layer::{
     MAX_LAYER_TEXT_BYTES, PlatformLayerText, compose,
 };
 pub use login::{
-    LOGIN_TOKEN_READY, LoginName, LoginNameError, MAX_LOGIN_NAME_BYTES, MAX_LOGIN_SYNC_NAMES,
+    DEFAULT_OAUTH_LOGIN_JOBS, DEFAULT_TOKEN_LOGIN_JOBS, LOGIN_TOKEN_READY, LoginName,
+    LoginNameError, MAX_LOGIN_JOBS, MAX_LOGIN_NAME_BYTES, MAX_LOGIN_SYNC_NAMES,
     MAX_LOGINS_PER_USER,
 };
 pub use normalize::{HookAllowlist, normalize_hook};

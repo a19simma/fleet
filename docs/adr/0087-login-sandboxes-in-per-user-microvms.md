@@ -116,7 +116,7 @@ Amended 2026-11-20. Superseded by the one-box-per-User decision. All Jobs of a U
 
 What remains:
 
-- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Many Jobs per login are allowed from Phase 2 with no one-per-login gate (ADR-0095). The concurrent-refresh spike runs on the pinned version in parallel and blocks no task. Revisit only if heavy use shows refresh clashes, then record a per-login lock in fleetd in ADR-0095.
+- Concurrent Jobs on one login share `~/.claude-logins/<name>/` inside the box. Whether Claude Code coordinates refresh across processes on one host is unverified. A maintainer comment reports a cross-process lock around refresh (v2.1.136, worded for MCP) and races are still reported. Many Jobs per login are allowed from Phase 2 (ADR-0095), capped per login by the server (ADR-0116). The concurrent-refresh spike runs on the pinned version in parallel and blocks no task. Revisit only if heavy use shows refresh clashes, then record a per-login lock in fleetd in ADR-0095.
 - Stale token detection stays: the box runs `claude auth status` on the login, exit 1 or a `loginExpiresAt` in the past marks the resident credential `auth_failed` and starts a relogin in the Box shell. A transient network error leaves the login as it is. The CLI's own error strings are recorded by the Phase 2 login task and used as the classifier.
 - A dead refresh token has no automatic repair. Recovery is a relogin in the shell.
 
@@ -138,7 +138,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 
 - New kind `claude_login` with shape `resident`: a row with label, priority, pool membership and login state, and no ciphertext. The `ciphertext` column becomes nullable under a CHECK that ties it to the shape (amends ADR-0040).
 - It is a member of the Claude pool of ADR-0086. Selection treats a resident member like any other: order, limit state, the authority row lock. `GetJobCredentials` returns a marker instead of a value (amends ADR-0033).
-- The Claude runner (ADR-0044) sets no token variable for this kind (ADR-0115 adds a shell wrapper that exports one from a box-local token file). Amended by ADR-0095: it sets `CLAUDE_CONFIG_DIR` to the login directory and links nothing, with no lock. The earlier text: in the one-pod design it linked the login file from the persistent volume into the per-job config directory under a lock around refresh. Inferred, not part of the design: the lock is needed if refresh tokens are single use, which is unverified. In shared mode a reader runs on the derived copy and only the lease holder uses the shared file (Shared login).
+- The Claude runner (ADR-0044) sets no token variable for this kind (ADR-0115 adds a shell wrapper that exports one from a box-local token file). Amended by ADR-0095: it sets `CLAUDE_CONFIG_DIR` to the login directory and links nothing, with no lock in fleetd (ADR-0116 caps parallel Jobs per login in the server). The earlier text: in the one-pod design it linked the login file from the persistent volume into the per-job config directory under a lock around refresh. Inferred, not part of the design: the lock is needed if refresh tokens are single use, which is unverified. In shared mode a reader runs on the derived copy and only the lease holder uses the shared file (Shared login).
 
 ### How Jobs run
 

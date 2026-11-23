@@ -814,7 +814,7 @@ impl ShellRelay {
             TargetKind::BoxHome | TargetKind::LoginToken(_) => ("box", None),
             TargetKind::Job(id) => ("job", Some(id.as_str())),
         };
-        sqlx::query_scalar(START)
+        let session = sqlx::query_scalar(START)
             .bind(plan.user_id)
             .bind(plan.box_id)
             .bind(kind)
@@ -823,7 +823,13 @@ impl ShellRelay {
             .bind(plan.admin_override)
             .fetch_one(&mut **tx)
             .await
-            .map_err(store_failed)
+            .map_err(store_failed)?;
+        if let TargetKind::LoginToken(login) = &plan.open.target {
+            crate::cred::logins::Logins::mark_token(tx, plan.user_id, login)
+                .await
+                .map_err(|_| Status::internal(SHELL_STORE_FAILED))?;
+        }
+        Ok(session)
     }
 
     async fn record_end(&self, session: i64, reason: EndReason, counts: &Counts) {

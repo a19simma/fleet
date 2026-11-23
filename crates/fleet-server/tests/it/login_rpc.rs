@@ -49,6 +49,7 @@ fn report(
         name: name.to_owned(),
         state: state.into(),
         expires_at_ms: Some(4_102_444_800_000),
+        ..ReportLoginRequest::default()
     });
     request.extensions_mut().insert(BoxCaller {
         token_id: 1,

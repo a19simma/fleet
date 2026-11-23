@@ -2390,6 +2390,17 @@ service FleetLogins {
   rpc SyncLogins(SyncLoginsRequest) returns (SyncLoginsReply);
   // Per-user token. Removes the caller's own login row (ADR-0112).
   rpc RemoveLogin(RemoveLoginRequest) returns (RemoveLoginReply);
+  // Per-user token. Sets the caller's own login cap of parallel Jobs (ADR-0116).
+  rpc SetLoginCap(SetLoginCapRequest) returns (ClaudeLoginInfo);
+}
+
+// How a login signs in (ADR-0116). UNSPECIFIED on a ReportLogin request keeps the stored value.
+enum LoginAuth {
+  LOGIN_AUTH_UNSPECIFIED = 0;
+  // A setup token in the box (ADR-0115). Default cap 3.
+  LOGIN_AUTH_TOKEN = 1;
+  // An interactive sign-in. Default cap 1.
+  LOGIN_AUTH_OAUTH = 2;
 }
 
 enum LoginState {
@@ -2405,6 +2416,9 @@ message ReportLoginRequest {
   string name = 1;
   LoginState state = 2;
   optional uint64 expires_at_ms = 3;
+  // Set by fleetd when the login directory holds a setup token. UNSPECIFIED creates the row as
+  // OAUTH and leaves an existing row unchanged (ADR-0116).
+  LoginAuth login_auth = 4;
 }
 
 message ClaudeLoginInfo {
@@ -2422,6 +2436,21 @@ message ClaudeLoginInfo {
   uint64 tokens_24h = 8;
   // Sum of `cost_est_usd` of those Jobs' summaries. An estimate, not a bill.
   double cost_24h_usd = 9;
+  // Jobs the login may run at once (ADR-0116): the owner's cap, else 3 for TOKEN and 1 for OAUTH.
+  uint32 max_jobs = 10;
+  // Jobs on the login that are RUNNING now, the count the cap compares. ListLogins only.
+  uint32 running_jobs = 11;
+  LoginAuth login_auth = 12;
+  // Set while the login backs off after a limit hit: no Job of it is claimed before this time.
+  optional uint64 limited_until_ms = 13;
+}
+
+// `max_jobs` is 1 to MAX_LOGIN_JOBS (8). A value above 1 on an OAUTH login is refused with
+// FAILED_PRECONDITION unless `force` is set (ADR-0116).
+message SetLoginCapRequest {
+  string name = 1;
+  uint32 max_jobs = 2;
+  bool force = 3;
 }
 
 // `names` lists every login directory fleetd found under the logins root. A ready or auth_failed
@@ -2444,8 +2473,8 @@ message ListLoginsRequest {}
 
 message ListLoginsReply {
   repeated ClaudeLoginInfo logins = 1;
-  // The ready login a Job with no named login takes (ADR-0100): fewest queued and running Jobs,
-  // then least recently used. Empty when no login is ready.
+  // The ready login a Job with no named login takes (ADR-0100, ADR-0116): lowest queued and
+  // running Jobs per cap, a login in backoff last, then least recently used. Empty when no login is ready.
   string default_login = 2;
 }
 
