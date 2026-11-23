@@ -1,4 +1,4 @@
-//! `fleet credential`: list, put, delete and verify stored credentials of every kind.
+//! `fleet credential`: list, put, delete and verify stored git credentials.
 //!
 //! The secret is read from stdin and never from an argument. Every server refusal is a fixed
 //! [`CredentialNotice`]: a server message is never printed, so nothing the server echoes
@@ -44,7 +44,7 @@ pub enum CredentialAction {
     },
     /// Store a credential. The secret is read from stdin.
     Put {
-        /// Credential kind, such as `anthropic_api_key` or `github_pat`.
+        /// Credential kind, `github_pat`, `github_app` or `forgejo_pat`.
         #[arg(allow_hyphen_values = true)]
         kind: String,
         /// Host the credential is stored for. Required for `forgejo_pat`; every other kind
@@ -68,7 +68,7 @@ pub enum CredentialAction {
         #[arg(hide = true, allow_hyphen_values = true, num_args = 0.., trailing_var_arg = true)]
         rest: Vec<String>,
     },
-    /// Check a stored credential with GitHub. Kinds without a verifier are refused.
+    /// Check a stored credential with its forge.
     Verify {
         /// Credential id from `fleet credential list`.
         #[arg(allow_hyphen_values = true)]
@@ -77,9 +77,6 @@ pub enum CredentialAction {
         #[arg(hide = true, allow_hyphen_values = true, num_args = 0.., trailing_var_arg = true)]
         rest: Vec<String>,
     },
-    /// Agent credential pool actions.
-    #[command(flatten)]
-    Pool(super::pool::PoolAction),
 }
 
 impl CredentialAction {
@@ -90,7 +87,6 @@ impl CredentialAction {
             | Self::Put { rest, .. }
             | Self::Delete { rest, .. }
             | Self::Verify { rest, .. } => rest,
-            Self::Pool(_) => &[],
         }
     }
 }
@@ -261,8 +257,6 @@ pub(crate) async fn put(
             value: std::mem::take(&mut *value),
             expires_at_ms: None,
             host: host.as_str().to_owned(),
-            label: None,
-            priority: None,
         })
         .await
         .map_err(|s| notice(&s))?

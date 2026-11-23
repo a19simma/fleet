@@ -15,7 +15,7 @@ mod envelope_convert;
 mod host_contract;
 mod job_state;
 mod lease_contract;
-mod pool_convert;
+mod limit_convert;
 mod profile_contract;
 mod profile_convert;
 mod profile_read_contract;

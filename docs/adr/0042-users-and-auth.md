@@ -120,7 +120,7 @@ A User issues per-Box tokens, and `reset-passkeys` revokes them with the User's 
 
 `FleetBoxTokens` joins the Client scope and stays out of the Box scope. `IssueBoxToken`, `ListBoxTokens` and `RevokeBoxToken` accept a per-user API token or a browser session (ADR-0072): the auth layer refuses the static Client token with a fixed reason. All three are owner scoped, and a foreign or unknown token id gives the same `NOT_FOUND`.
 
-`FleetCredentialPools` (ADR-0086) joins the Client scope and stays out of the Box scope. `ListCredentialPools` and `EnableCredential` are owner scoped. Inferred, not part of the design: a foreign credential id gives the same `NOT_FOUND` as an unknown one.
+`FleetCredentialPools` (ADR-0086) joined the Client scope and was removed by ADR-0118. Inferred, not part of the design: a foreign credential id gives the same `NOT_FOUND` as an unknown one.
 
 A per-Box token reaches only the Box scope. Every Box-scope RPC refuses a request that names a Box other than the bound one with `PERMISSION_DENIED`. `ClaimJob` claims only the token user's jobs, and `GetJobCredentials` and `GetJobEnvironment` release only for a job that user owns.
 

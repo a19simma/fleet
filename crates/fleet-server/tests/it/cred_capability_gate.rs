@@ -1,7 +1,6 @@
 //! A credential kind that needs a capability is refused at put and at release without the grant,
 //! and a revoke refuses a release that follows. The tests inject the gate because the
-//! API refuses `github_app` at put before the store runs: they gate `github_pat` (and in one
-//! test `anthropic_api_key`) on `forge:github_app` instead. They need a Postgres superuser URL
+//! API refuses `github_app` at put before the store runs: they gate `github_pat` on `forge:github_app` instead. They need a Postgres superuser URL
 //! in `DATABASE_URL`.
 
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
@@ -11,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fleet_core::capability::Capability;
 use fleet_core::credential::{CredentialKind, CredentialShape, Secret};
-use fleet_proto::v1::PutCredentialRequest;
 use fleet_server::cred::CredentialService;
 use fleet_server::cred::FileSealer;
 use fleet_server::cred::capability::Capabilities;
@@ -22,7 +20,6 @@ use sqlx::PgPool;
 use tonic::Code;
 
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
 const STATIC: CredentialShape = CredentialShape::StaticSecret;
 const CAP: &str = "forge:github_app";
 
@@ -107,8 +104,8 @@ impl World {
         let job = "01JJOBGATE0000000000000000";
         sqlx::query(
             "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, state, attempt, box, \
-             lease_expires_at, user_id, agent) \
-             VALUES ($1, 'k', 'p', 'o/r', 'main', 'b', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude')",
+             lease_expires_at, user_id, agent, claude_login) \
+             VALUES ($1, 'k', 'p', 'o/r', 'main', 'b', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude', 'work')",
         )
         .bind(job)
         .bind(self.alice)
@@ -144,18 +141,10 @@ async fn put_with_the_grant_succeeds(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn an_ungated_kind_needs_no_grant(pool: PgPool) {
-    let w = world(pool, "ungated").await;
-    w.put(CredentialKind::AnthropicApiKey, ANT).await.unwrap();
-    assert_eq!(w.count("credentials").await, 1);
-}
-
-#[sqlx::test]
 async fn release_without_the_grant_is_refused_and_writes_no_use_row(pool: PgPool) {
     let w = world(pool, "rel").await;
     w.caps.grant(w.admin, w.alice, CAP).await.unwrap();
     w.put(CredentialKind::GithubPat, PAT).await.unwrap();
-    w.put(CredentialKind::AnthropicApiKey, ANT).await.unwrap();
     w.caps.revoke(w.admin, w.alice, CAP).await.unwrap();
     let (job, attempt) = w.running_job().await;
     let err = w
@@ -172,7 +161,6 @@ async fn release_with_the_grant_succeeds_and_revoke_then_refuses(pool: PgPool) {
     let w = world(pool, "rel-ok").await;
     w.caps.grant(w.admin, w.alice, CAP).await.unwrap();
     w.put(CredentialKind::GithubPat, PAT).await.unwrap();
-    w.put(CredentialKind::AnthropicApiKey, ANT).await.unwrap();
     let (job, attempt) = w.running_job().await;
     let released = w
         .creds
@@ -180,8 +168,8 @@ async fn release_with_the_grant_succeeds_and_revoke_then_refuses(pool: PgPool) {
         .await
         .unwrap()
         .credentials;
-    assert_eq!(released.len(), 2);
-    assert_eq!(w.count("credential_use").await, 2);
+    assert_eq!(released.len(), 1);
+    assert_eq!(w.count("credential_use").await, 1);
     w.caps.revoke(w.admin, w.alice, CAP).await.unwrap();
     let err = w
         .creds
@@ -189,40 +177,14 @@ async fn release_with_the_grant_succeeds_and_revoke_then_refuses(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::CapabilityDenied), "{err:?}");
-    assert_eq!(w.count("credential_use").await, 2);
-}
-
-fn gate_anthropic(kind: CredentialKind) -> Option<Capability> {
-    (kind == CredentialKind::AnthropicApiKey).then_some(Capability::ForgeGithubApp)
+    assert_eq!(w.count("credential_use").await, 1);
 }
 
 #[sqlx::test]
-async fn the_service_maps_a_denied_put_and_release_to_permission_denied(pool: PgPool) {
+async fn the_service_maps_a_denied_release_to_permission_denied(pool: PgPool) {
     let w = world(pool, "svc").await;
-    let put_service = CredentialService::new(
-        w.creds.clone().with_capability_gate(gate_anthropic),
-        Arc::new(NoGithub),
-    );
-    let err = put_service
-        .put(
-            w.alice,
-            PutCredentialRequest {
-                kind: CredentialKind::AnthropicApiKey.wire_name().to_owned(),
-                shape: STATIC.wire_name().to_owned(),
-                value: ANT.to_owned(),
-                expires_at_ms: None,
-                host: String::new(),
-                label: None,
-                priority: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::PermissionDenied);
-    assert_eq!(w.count("credentials").await, 0);
     w.caps.grant(w.admin, w.alice, CAP).await.unwrap();
     w.put(CredentialKind::GithubPat, PAT).await.unwrap();
-    w.put(CredentialKind::AnthropicApiKey, ANT).await.unwrap();
     w.caps.revoke(w.admin, w.alice, CAP).await.unwrap();
     let service = CredentialService::new(w.creds.clone(), Arc::new(NoGithub));
     let (job, attempt) = w.running_job().await;

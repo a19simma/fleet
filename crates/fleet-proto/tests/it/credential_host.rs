@@ -84,8 +84,6 @@ fn the_host_fields_round_trip() {
         value: "v".to_owned(),
         expires_at_ms: None,
         host: "git.example.org".to_owned(),
-        label: None,
-        priority: None,
     });
     round_trip(&CredentialInfo {
         id: 1,
@@ -95,8 +93,6 @@ fn the_host_fields_round_trip() {
         login: None,
         expires_at_ms: None,
         host: "git.example.org".to_owned(),
-        label: None,
-        priority: None,
     });
     round_trip(&DeleteCredentialRequest {
         id: 2,

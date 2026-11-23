@@ -1,6 +1,6 @@
 # Login sandboxes in per-user microVMs
 
-Status: Proposed 2026-11-20, amended by ADR-0115 (box-local setup token), revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Built and wired: the `fleet box setup` wizard as a CLI command (`crates/fleet-cli/src/setup.rs`), self-service box add (ADR-0093) and Job login routing (ADR-0095). Built, gated off: the box shell the wizard needs for the Claude sign-in (ADR-0090). `FLEET_BOX_SHELL` defaults to off and the egress floor probe (`deploy/boxes/probe-egress.sh`) has not run, so the wizard's login step cannot run on a deployed server. Built, not wired: the login registry and fleetd login reporter (ADR-0094), because no image sets `FLEETD_LOGINS_DIR`. Not built: `fleet auth login` (ADR-0097), the box storage and network floor (ADR-0091, ADR-0092), the Kata box image per User, and the stored-token deprecation (SBX-11, SBX-14). A journey test drives the whole path against fakes (`crates/fleetd/tests/spawn/journey_box_setup.rs`). Amended 2026-11-20 by the owner's route B decision: Claude logins are built now without waiting for Anthropic (see Route B). Amended 2026-11-20 after the user's decisions: the login is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amended 2026-11-20 by the Phase 2 decisions: the owner's route B decision replaces Gate L (see Route B), login mode is built in Phase 2 and no longer waits for a later phase, the web terminal and the `/sandbox` page (SBX-6c) leave the plan because the `fleet box setup` wizard is the login path, and the term "login sandbox" is retired in favour of "Claude login". The title and filename keep the old term. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`. Amended by ADR-0105.
+Status: Proposed 2026-11-20, amended by ADR-0118 (the pool and the token kinds are removed), amended by ADR-0115 (box-local setup token), revised 2026-11-20 after the legal texts and the Kata spike results were read. The spike evidence is `spikes/kata/RESULTS.md` on the unmerged branch `ralph/kata-spike`. Built and wired: the `fleet box setup` wizard as a CLI command (`crates/fleet-cli/src/setup.rs`), self-service box add (ADR-0093) and Job login routing (ADR-0095). Built, gated off: the box shell the wizard needs for the Claude sign-in (ADR-0090). `FLEET_BOX_SHELL` defaults to off and the egress floor probe (`deploy/boxes/probe-egress.sh`) has not run, so the wizard's login step cannot run on a deployed server. Built, not wired: the login registry and fleetd login reporter (ADR-0094), because no image sets `FLEETD_LOGINS_DIR`. Not built: `fleet auth login` (ADR-0097), the box storage and network floor (ADR-0091, ADR-0092), the Kata box image per User, and the stored-token deprecation (SBX-11, SBX-14). A journey test drives the whole path against fakes (`crates/fleetd/tests/spawn/journey_box_setup.rs`). Amended 2026-11-20 by the owner's route B decision: Claude logins are built now without waiting for Anthropic (see Route B). Amended 2026-11-20 after the user's decisions: the login is no longer a pod of its own. A login lives in a per-login config directory inside the User's one Managed Box (ADR-0088), enrolment is ADR-0089, and the KEDA scaler is replaced by the fleet-server reconciler (ADR-0088). The Sandbox, Storage, Shared login, KEDA scaling and How Jobs run sections below carry the amendments. Amended 2026-11-20 by the Phase 2 decisions: the owner's route B decision replaces Gate L (see Route B), login mode is built in Phase 2 and no longer waits for a later phase, the web terminal and the `/sandbox` page (SBX-6c) leave the plan because the `fleet box setup` wizard is the login path, and the term "login sandbox" is retired in favour of "Claude login". The title and filename keep the old term. Amends ADR-0011, ADR-0020, ADR-0031, ADR-0033, ADR-0040, ADR-0043, ADR-0044, ADR-0069 and ADR-0086. Builds on ADR-0016, ADR-0021, ADR-0037 and ADR-0082. Research and requirements: `docs/research/claude-tos-login/requirements.md`. Tasks: `docs/research/claude-tos-login/plan.md`. Amended by ADR-0105.
 
 ## Context
 
@@ -137,7 +137,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 ### Resident credential
 
 - New kind `claude_login` with shape `resident`: a row with label, priority, pool membership and login state, and no ciphertext. The `ciphertext` column becomes nullable under a CHECK that ties it to the shape (amends ADR-0040).
-- It is a member of the Claude pool of ADR-0086. Selection treats a resident member like any other: order, limit state, the authority row lock. `GetJobCredentials` returns a marker instead of a value (amends ADR-0033).
+- ADR-0118 removed the pool of ADR-0086, so the login is no pool member. `GetJobCredentials` returns no agent value for it (amends ADR-0033).
 - The Claude runner (ADR-0044) sets no token variable for this kind (ADR-0115 adds a shell wrapper that exports one from a box-local token file). Amended by ADR-0095: it sets `CLAUDE_CONFIG_DIR` to the login directory and links nothing, with no lock in fleetd (ADR-0116 caps parallel Jobs per login in the server). The earlier text: in the one-pod design it linked the login file from the persistent volume into the per-job config directory under a lock around refresh. Inferred, not part of the design: the lock is needed if refresh tokens are single use, which is unverified. In shared mode a reader runs on the derived copy and only the lease holder uses the shared file (Shared login).
 
 ### How Jobs run
@@ -159,19 +159,16 @@ Amended 2026-11-20. KEDA is dropped. The fleet-server reconciler of ADR-0088 cre
 
 ### Usage limits
 
-- ADR-0086 limit state keeps working. fleetd's Claude stdout parser reports `rate_limit_event`, result 429 and CLI text observations through `ReportJob`, and the server resolves the credential from `job_credential_pick`. None of it needs the token.
+- ADR-0086 limit state keeps working. fleetd's Claude stdout parser reports `rate_limit_event`, result 429 and CLI text observations through `ReportJob`, and the server resolves the login from the Job row (ADR-0116, ADR-0118). None of it needs the token.
 - Extra signals, in later tasks: a hook that scrapes interactive terminal usage, and a probe from inside the guest that reports numbers only. The probe is unverified against Anthropic's endpoints.
 - Page copy states that a login shared with the User's other devices burns the same quota, so limit state is a hint.
 - `auth_failed` marks a resident login disabled and offers a new login.
 
 ### Migration
 
-- Both credential kinds coexist while the login path is unproven. `claude_subscription_token` and `claude_login` are both offered.
-- The stored path is deprecated in three steps, not kept as a permanent flag:
-  1. Notice. The web page and the `PutCredential` reply mark `claude_subscription_token` deprecated and state the removal condition.
-  2. Switch. A temporary server flag, `FLEET_STORED_CLAUDE_TOKEN`, gates the stored path and defaults on. A deploy turns it off once the login path is proven: SBX-9 passes and the maintainer approves. With the flag off, `PutCredential` refuses the kind and the UI hides it. `fleet-server admin purge-claude-tokens` deletes stored tokens and records a notice for each owner.
-  3. Removal. Task SBX-14 deletes the kind, the flag, the purge command and the notice code after one release with the flag off, with the maintainer's approval. A self-hosted deploy then moves to the login path or an API key. Existing stored tokens stop working at this step.
-- `anthropic_api_key` stays. A User-supplied API key is inside the own-key carve-out.
+- ADR-0118 removed `claude_subscription_token`. Only `claude_login` is offered.
+- ADR-0118 removed the stored token path with no deprecation steps, because Fleet is closed pre-alpha. The flag `FLEET_STORED_CLAUDE_TOKEN` and the purge command were never needed.
+- ADR-0118 removed `anthropic_api_key`.
 
 ### Alternatives rejected
 
@@ -252,7 +249,7 @@ Boxes are provisioned per User, dynamically, on the sandbox node. That controlle
 ## Consequences
 
 - The commercial deploy needs a KVM node pool. A deploy without one cannot offer Claude logins. Claude logins are built without written approval from Anthropic (Route B). The owner requests approval once fleet reaches real commercial use. The paths the legal text clearly allows for commercial use stay API keys and cloud-provider credentials.
-- The stored-token path ends. It is deprecated now and removed by SBX-14.
+- The stored-token path ended. ADR-0118 removed it.
 - Container memory limits inside a box are not enforced and `kubectl exec` is unavailable, until the spike's open items are closed on amd64.
 - Fleet runs a second operator-facing runtime (Kata) and a reconciler in fleet-server. Kata releases carry VMM security fixes, so patch cadence becomes an operational duty.
 - Each User's persistent home costs storage while the User has a box, even at zero pods.

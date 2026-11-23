@@ -9,11 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fleet_core::credential::{CredentialKind, Secret};
-use fleet_proto::v1::fleet_credential_pools_client::FleetCredentialPoolsClient;
 use fleet_proto::v1::fleet_credentials_client::FleetCredentialsClient;
 use fleet_proto::v1::{
-    DeleteCredentialRequest, EnableCredentialRequest, ListCredentialPoolsRequest,
-    ListCredentialsRequest, PutCredentialRequest, VerifyCredentialRequest,
+    DeleteCredentialRequest, ListCredentialsRequest, PutCredentialRequest, VerifyCredentialRequest,
 };
 use fleet_server::auth::BearerAuth;
 use fleet_server::config::Token;
@@ -31,7 +29,6 @@ use tonic::{Code, Request};
 
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
 const CLASSIC: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
 static KEY_FILES: AtomicUsize = AtomicUsize::new(0);
 const CLIENT: &str = "client-token-0123456789abcdef012345";
 const STATIC: &str = "static_secret";
@@ -80,7 +77,6 @@ impl GithubApi for FakeGithub {
 
 struct Harness {
     client: FleetCredentialsClient<Channel>,
-    pools: FleetCredentialPoolsClient<Channel>,
     github: FakeGithub,
     alice: String,
     bob: String,
@@ -142,8 +138,7 @@ async fn build(pool: PgPool, github: FakeGithub, configured: bool, with_users: b
         .unwrap()
         .connect_lazy();
     Harness {
-        client: FleetCredentialsClient::new(channel.clone()),
-        pools: FleetCredentialPoolsClient::new(channel),
+        client: FleetCredentialsClient::new(channel),
         github,
         alice: String::from_utf8(alice.token.expose().to_vec()).unwrap(),
         bob: String::from_utf8(bob.token.expose().to_vec()).unwrap(),
@@ -168,8 +163,6 @@ fn put(kind: &str, value: &str) -> PutCredentialRequest {
         value: value.to_owned(),
         expires_at_ms: None,
         host: String::new(),
-        label: None,
-        priority: None,
     }
 }
 
@@ -217,7 +210,13 @@ async fn put_rejects_unknown_kind_and_refreshing_file(pool: PgPool) {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
-    let mut file = put("anthropic_api_key", ANT);
+    let err = h
+        .client
+        .put_credential(as_user(&h.alice, put("anthropic_api_key", PAT)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let mut file = put("github_pat", PAT);
     file.shape = "refreshing_file".to_owned();
     let err = h
         .client
@@ -399,22 +398,6 @@ async fn put_github_app_accepts_the_u64_edges(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn other_kinds_store_without_a_network_call(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let mut request = put("anthropic_api_key", ANT);
-    request.expires_at_ms = Some(EXPIRY_MS.unsigned_abs());
-    let info = h
-        .client
-        .put_credential(as_user(&h.alice, request))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(info.login, None);
-    assert_eq!(info.expires_at_ms, Some(EXPIRY_MS.unsigned_abs()));
-    assert_eq!(h.github.calls(), 0);
-}
-
-#[sqlx::test]
 async fn credentials_belong_to_the_caller_only(pool: PgPool) {
     let mut h = harness(pool, FakeGithub::ok()).await;
     let info = h
@@ -498,23 +481,6 @@ async fn verify_reports_validity_login_and_expiry(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn verify_of_a_kind_without_a_verifier_is_a_failed_precondition(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let info = h
-        .client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    let err = h
-        .client
-        .verify_credential(as_user(&h.alice, VerifyCredentialRequest { id: info.id }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-}
-
-#[sqlx::test]
 async fn oversize_value_is_rejected(pool: PgPool) {
     let mut h = harness(pool, FakeGithub::ok()).await;
     let long = format!("github_pat_{}", "a".repeat(600));
@@ -533,7 +499,7 @@ async fn message_over_the_decode_limit_is_refused(pool: PgPool) {
     let huge = "a".repeat(MAX_CREDENTIAL_MESSAGE_BYTES + 1);
     let err = h
         .client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", &huge)))
+        .put_credential(as_user(&h.alice, put("github_pat", &huge)))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::OutOfRange);
@@ -564,7 +530,6 @@ async fn out_of_range_expiry_is_invalid_argument_for_every_kind(pool: PgPool) {
             CredentialKind::GithubPat => PAT,
             CredentialKind::GithubApp => "12345678",
             CredentialKind::ForgejoPat => FGJ,
-            _ => ANT,
         };
         let host = if kind == CredentialKind::ForgejoPat {
             FGJ_HOST
@@ -856,7 +821,7 @@ async fn the_cap_counts_each_host_and_lets_an_existing_pair_be_replaced(pool: Pg
             .unwrap();
     }
     h.client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", ANT)))
+        .put_credential(as_user(&h.alice, put("github_pat", PAT)))
         .await
         .unwrap();
     let extra = format!("h{}.example.com", cap + 1);
@@ -875,143 +840,9 @@ async fn the_cap_counts_each_host_and_lets_an_existing_pair_be_replaced(pool: Pg
         .await
         .unwrap();
     assert_eq!(stored(&h.pool).await, i64::try_from(cap).unwrap());
-    let github = h
-        .client
+    h.client
         .put_credential(as_user(&h.alice, put("github_pat", PAT)))
         .await
-        .unwrap_err();
-    assert_eq!(github.code(), Code::ResourceExhausted);
-    assert_eq!(h.github.calls(), 0);
-}
-
-const BOX_TOKEN: &str = "box-token-0123456789abcdef0123456789";
-
-async fn disable(pool: &PgPool, id: u64) {
-    sqlx::query(
-        "INSERT INTO credential_limits (credential_id, \"window\", status, observed_at, source, \
-         reason) VALUES ($1, 'five_hour', 'disabled', now(), 'header', 'auth_failed')",
-    )
-    .bind(i64::try_from(id).unwrap())
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn window_status(pool: &PgPool, id: u64) -> String {
-    sqlx::query_scalar("SELECT status::text FROM credential_limits WHERE credential_id = $1")
-        .bind(i64::try_from(id).unwrap())
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-fn member_ids(reply: &fleet_proto::v1::ListCredentialPoolsReply) -> Vec<u64> {
-    reply
-        .pools
-        .iter()
-        .flat_map(|pool| &pool.members)
-        .filter_map(|member| member.credential.as_ref().map(|info| info.id))
-        .collect()
-}
-
-#[sqlx::test]
-async fn list_credential_pools_over_the_wire_shows_only_the_callers_members(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let mine = h
-        .client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    let theirs = h
-        .client
-        .put_credential(as_user(&h.bob, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    let reply = h
-        .pools
-        .list_credential_pools(as_user(&h.alice, ListCredentialPoolsRequest {}))
-        .await
-        .unwrap()
-        .into_inner();
-    let ids = member_ids(&reply);
-    assert_eq!(ids, vec![mine.id]);
-    assert!(!ids.contains(&theirs.id));
-    assert_eq!(reply.pools.len(), 1);
-    assert_eq!(reply.pools[0].kind, "anthropic_api_key");
-}
-
-#[sqlx::test]
-async fn enable_credential_over_the_wire_clears_the_callers_disabled_member(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let mine = h
-        .client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    disable(&h.pool, mine.id).await;
-    let reply = h
-        .pools
-        .enable_credential(as_user(&h.alice, EnableCredentialRequest { id: mine.id }))
-        .await
-        .unwrap()
-        .into_inner();
-    let member = reply.member.unwrap();
-    assert_eq!(member.credential.unwrap().id, mine.id);
-    assert_ne!(window_status(&h.pool, mine.id).await, "disabled");
-}
-
-#[sqlx::test]
-async fn enable_credential_over_the_wire_refuses_another_users_member(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let theirs = h
-        .client
-        .put_credential(as_user(&h.bob, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    disable(&h.pool, theirs.id).await;
-    let err = h
-        .pools
-        .enable_credential(as_user(&h.alice, EnableCredentialRequest { id: theirs.id }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::NotFound);
-    assert_eq!(err.message(), "credential not found");
-    assert_eq!(window_status(&h.pool, theirs.id).await, "disabled");
-}
-
-#[sqlx::test]
-async fn credential_pool_rpcs_refuse_the_box_token_like_list_credentials(pool: PgPool) {
-    let mut h = harness(pool, FakeGithub::ok()).await;
-    let mine = h
-        .client
-        .put_credential(as_user(&h.alice, put("anthropic_api_key", ANT)))
-        .await
-        .unwrap()
-        .into_inner();
-    disable(&h.pool, mine.id).await;
-    let baseline = h
-        .client
-        .list_credentials(as_user(BOX_TOKEN, ListCredentialsRequest {}))
-        .await
-        .unwrap_err();
-    let list = h
-        .pools
-        .list_credential_pools(as_user(BOX_TOKEN, ListCredentialPoolsRequest {}))
-        .await
-        .unwrap_err();
-    let enable = h
-        .pools
-        .enable_credential(as_user(BOX_TOKEN, EnableCredentialRequest { id: mine.id }))
-        .await
-        .unwrap_err();
-    for err in [&list, &enable] {
-        assert_eq!(err.code(), Code::PermissionDenied);
-        assert_eq!(err.code(), baseline.code());
-        assert_eq!(err.message(), baseline.message());
-    }
-    assert_eq!(window_status(&h.pool, mine.id).await, "disabled");
+        .unwrap();
+    assert_eq!(stored(&h.pool).await, i64::try_from(cap).unwrap());
 }

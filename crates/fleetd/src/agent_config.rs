@@ -163,8 +163,8 @@ impl Bundle {
 
     /// The `AGENTS.md` bytes of the bundle, the Composed text with the context files inline.
     ///
-    /// fleetd copies them into the per-attempt `CODEX_HOME` or `KIMI_CODE_HOME`, where Codex
-    /// and Kimi Code read them; neither runner expands an `@` import line.
+    /// No runner reads them from a per-attempt home since ADR-0118 removed the Codex and Kimi
+    /// runners. The bytes stay for the layered bundle stamp.
     #[must_use]
     pub fn agents_md(&self) -> Option<&[u8]> {
         self.files.get(Path::new(AGENTS_MD)).map(Vec::as_slice)

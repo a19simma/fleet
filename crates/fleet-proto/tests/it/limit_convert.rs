@@ -1,8 +1,8 @@
-//! Conversions between the ADR-0086 wire enums and the fleet-core pool enums.
+//! Conversions between the ADR-0116 wire enums and the fleet-core limit enums.
 
-use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
-use fleet_proto::pool::{
-    ErrorClass, PoolConvertError, core_error_class, core_reason, core_source, core_status,
+use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, Window};
+use fleet_proto::limit::{
+    ErrorClass, LimitConvertError, core_error_class, core_reason, core_source, core_status,
     core_window, wire_error_class, wire_reason, wire_source, wire_status, wire_window,
 };
 use fleet_proto::v1;
@@ -36,9 +36,9 @@ fn window_maps_every_variant_both_ways() {
 fn window_refuses_unspecified_and_unknown() {
     assert_eq!(
         core_window(v1::LimitWindow::Unspecified as i32),
-        Err(PoolConvertError::UnknownWindow)
+        Err(LimitConvertError::UnknownWindow)
     );
-    assert_eq!(core_window(UNKNOWN), Err(PoolConvertError::UnknownWindow));
+    assert_eq!(core_window(UNKNOWN), Err(LimitConvertError::UnknownWindow));
 }
 
 #[test]
@@ -60,9 +60,9 @@ fn status_maps_every_variant_both_ways() {
 fn status_refuses_unspecified_and_unknown() {
     assert_eq!(
         core_status(v1::LimitStatus::Unspecified as i32),
-        Err(PoolConvertError::UnknownStatus)
+        Err(LimitConvertError::UnknownStatus)
     );
-    assert_eq!(core_status(UNKNOWN), Err(PoolConvertError::UnknownStatus));
+    assert_eq!(core_status(UNKNOWN), Err(LimitConvertError::UnknownStatus));
 }
 
 #[test]
@@ -85,9 +85,9 @@ fn source_maps_every_variant_both_ways() {
 fn source_refuses_unspecified_and_unknown() {
     assert_eq!(
         core_source(v1::LimitSource::Unspecified as i32),
-        Err(PoolConvertError::UnknownSource)
+        Err(LimitConvertError::UnknownSource)
     );
-    assert_eq!(core_source(UNKNOWN), Err(PoolConvertError::UnknownSource));
+    assert_eq!(core_source(UNKNOWN), Err(LimitConvertError::UnknownSource));
 }
 
 #[test]
@@ -115,9 +115,9 @@ fn reason_maps_every_variant_both_ways() {
 fn reason_refuses_unspecified_and_unknown() {
     assert_eq!(
         core_reason(v1::LimitReason::Unspecified as i32),
-        Err(PoolConvertError::UnknownReason)
+        Err(LimitConvertError::UnknownReason)
     );
-    assert_eq!(core_reason(UNKNOWN), Err(PoolConvertError::UnknownReason));
+    assert_eq!(core_reason(UNKNOWN), Err(LimitConvertError::UnknownReason));
 }
 
 #[test]
@@ -136,10 +136,10 @@ fn error_class_maps_credential_limit_both_ways() {
 fn error_class_refuses_unspecified_and_unknown() {
     assert_eq!(
         core_error_class(v1::JobErrorClass::Unspecified as i32),
-        Err(PoolConvertError::UnknownErrorClass)
+        Err(LimitConvertError::UnknownErrorClass)
     );
     assert_eq!(
         core_error_class(UNKNOWN),
-        Err(PoolConvertError::UnknownErrorClass)
+        Err(LimitConvertError::UnknownErrorClass)
     );
 }

@@ -16,7 +16,6 @@ use sqlx::PgPool;
 
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
 const PAT2: &str = "github_pat_22ZYXWVUT9zyxwvutsrqponmlk";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
 const STATIC: CredentialShape = CredentialShape::StaticSecret;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -173,17 +172,6 @@ async fn put_validates_a_github_app_installation_id(pool: PgPool) {
 async fn a_tombstoned_credential_is_not_listed_or_opened(pool: PgPool) {
     let store = store(&pool, "tomb").unwrap();
     let alice = user(&pool, "alice").await.unwrap();
-    let kept = store
-        .put(
-            alice,
-            CredentialKind::AnthropicApiKey,
-            STATIC,
-            Secret::new(ANT.into()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
     let gone = store
         .put(
             alice,
@@ -200,7 +188,7 @@ async fn a_tombstoned_credential_is_not_listed_or_opened(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(store.list(alice).await.unwrap(), vec![kept]);
+    assert_eq!(store.list(alice).await.unwrap().len(), 0);
     let err = store
         .open_for_use(alice, gone.id, "job-1")
         .await
@@ -218,9 +206,9 @@ async fn put_rejects_an_expiry_outside_the_range(pool: PgPool) {
         let err = store
             .put(
                 alice,
-                CredentialKind::AnthropicApiKey,
+                CredentialKind::GithubPat,
                 STATIC,
-                Secret::new(ANT.into()),
+                Secret::new(PAT.into()),
                 None,
                 Some(ms),
             )
@@ -233,9 +221,9 @@ async fn put_rejects_an_expiry_outside_the_range(pool: PgPool) {
         store
             .put(
                 alice,
-                CredentialKind::AnthropicApiKey,
+                CredentialKind::GithubPat,
                 STATIC,
-                Secret::new(ANT.into()),
+                Secret::new(PAT.into()),
                 None,
                 Some(ms),
             )
@@ -251,16 +239,16 @@ async fn open_for_use_writes_one_credential_use_row(pool: PgPool) {
     let put = store
         .put(
             alice,
-            CredentialKind::AnthropicApiKey,
+            CredentialKind::GithubPat,
             STATIC,
-            Secret::new(ANT.into()),
+            Secret::new(PAT.into()),
             None,
             None,
         )
         .await
         .unwrap();
     let opened = store.open_for_use(alice, put.id, "job-7").await.unwrap();
-    assert_eq!(opened.expose(), ANT.as_bytes());
+    assert_eq!(opened.expose(), PAT.as_bytes());
     let rows: Vec<(i64, String)> =
         sqlx::query_as("SELECT credential_id, job_id FROM credential_use")
             .fetch_all(&pool)
@@ -574,18 +562,6 @@ async fn a_github_kind_keeps_github_com_by_default_and_explicitly(pool: PgPool) 
         .unwrap();
     assert_eq!(explicit.host, "github.com");
     assert_eq!(explicit.id, bare.id);
-    let agent = store
-        .put(
-            alice,
-            CredentialKind::AnthropicApiKey,
-            STATIC,
-            Secret::new(ANT.into()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(agent.host, "github.com");
 }
 
 #[sqlx::test]
@@ -625,19 +601,6 @@ async fn kind_and_host_kind_must_agree(pool: PgPool) {
             CredentialKind::GithubPat,
             STATIC,
             Secret::new(PAT.into()),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, StoreError::HostKindMismatch));
-    let err = store
-        .put_for_host(
-            alice,
-            HOST_A,
-            CredentialKind::AnthropicApiKey,
-            STATIC,
-            Secret::new(ANT.into()),
             None,
             None,
         )

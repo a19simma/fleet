@@ -1687,7 +1687,7 @@ impl Store {
     /// becomes `RUNNING` with the box, the attempt incremented, `claimed_at` set and the
     /// lease expiry one store lease after the claim. Cancelled and other non-queued jobs
     /// are skipped, and so is a queued job whose `not_before` is after the store clock's now
-    /// (ADR-0086 requeue). A Login Job whose login runs its cap of `RUNNING` Jobs, or is in
+    /// (ADR-0116 backoff). A Login Job whose login runs its cap of `RUNNING` Jobs, or is in
     /// backoff after a limit hit, is skipped and the next eligible job is taken (ADR-0116). An
     /// empty queue returns `None`. The claim clears any Box layer pin of
     /// an earlier attempt, and a static claim pins no Box layer.

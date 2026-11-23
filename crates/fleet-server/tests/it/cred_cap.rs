@@ -12,22 +12,18 @@ use fleet_server::cred::store::{CredentialStore, StoreError};
 use fleet_server::store::Store;
 use sqlx::PgPool;
 
-const KEYS: [(CredentialKind, &str); 4] = [
-    (
-        CredentialKind::AnthropicApiKey,
-        "sk-ant-api03-abcdefghijklmnopqrstuv",
-    ),
-    (
-        CredentialKind::ClaudeSubscriptionToken,
-        "sk-ant-oat01-abcdefghijklmnopqrstuv",
-    ),
+const FORGEJO_HOST: &str = "git.example";
+
+const SLOTS: [(CredentialKind, &str, &str); 2] = [
     (
         CredentialKind::GithubPat,
+        "",
         "github_pat_11ABCDEFG0abcdefghijklmnop",
     ),
     (
-        CredentialKind::CodexApiKey,
-        "sk-abcdefghijklmnopqrstuvwxyz0123",
+        CredentialKind::ForgejoPat,
+        FORGEJO_HOST,
+        "0123456789abcdef0123456789abcdef01234567",
     ),
 ];
 
@@ -35,6 +31,11 @@ static KEY_FILES: AtomicUsize = AtomicUsize::new(0);
 
 async fn store(pool: &PgPool, cap: usize) -> CredentialStore {
     Store::new(pool.clone()).migrate().await.unwrap();
+    sqlx::query("INSERT INTO git_hosts (host, kind) VALUES ($1, 'forgejo')")
+        .bind(FORGEJO_HOST)
+        .execute(pool)
+        .await
+        .unwrap();
     let path = std::env::temp_dir().join(format!(
         "fleet-cred-cap-{}-{}.keys",
         std::process::id(),
@@ -55,15 +56,16 @@ async fn user(pool: &PgPool) -> i64 {
 
 #[sqlx::test]
 async fn concurrent_puts_never_pass_the_cap(pool: PgPool) {
-    let store = store(&pool, 2).await;
+    let store = store(&pool, 1).await;
     let uid = user(&pool).await;
     let mut tasks = Vec::new();
-    for (kind, value) in KEYS {
+    for (kind, host, value) in SLOTS {
         let store = store.clone();
         tasks.push(tokio::spawn(async move {
             store
-                .put(
+                .put_for_host(
                     uid,
+                    host,
                     kind,
                     CredentialShape::StaticSecret,
                     Secret::new(value.to_owned()),
@@ -83,19 +85,20 @@ async fn concurrent_puts_never_pass_the_cap(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(stored, 2);
-    assert_eq!(refused, 2);
+    assert_eq!(stored, 1);
+    assert_eq!(refused, 1);
 }
 
 #[sqlx::test]
 async fn replacing_a_kind_at_the_cap_is_allowed(pool: PgPool) {
     let store = store(&pool, 1).await;
     let uid = user(&pool).await;
-    let (kind, value) = KEYS[0];
+    let (kind, host, value) = SLOTS[0];
     for _ in 0..2 {
         store
-            .put(
+            .put_for_host(
                 uid,
+                host,
                 kind,
                 CredentialShape::StaticSecret,
                 Secret::new(value.to_owned()),
@@ -105,10 +108,11 @@ async fn replacing_a_kind_at_the_cap_is_allowed(pool: PgPool) {
             .await
             .unwrap();
     }
-    let (other, other_value) = KEYS[1];
+    let (other, other_host, other_value) = SLOTS[1];
     let err = store
-        .put(
+        .put_for_host(
             uid,
+            other_host,
             other,
             CredentialShape::StaticSecret,
             Secret::new(other_value.to_owned()),
@@ -133,10 +137,11 @@ async fn a_login_row_neither_counts_toward_the_cap_nor_deletes_as_a_credential(p
     .fetch_one(&pool)
     .await
     .unwrap();
-    let (kind, value) = KEYS[0];
+    let (kind, host, value) = SLOTS[0];
     store
-        .put(
+        .put_for_host(
             uid,
+            host,
             kind,
             CredentialShape::StaticSecret,
             Secret::new(value.to_owned()),

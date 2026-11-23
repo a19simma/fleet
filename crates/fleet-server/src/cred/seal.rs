@@ -430,7 +430,7 @@ mod tests {
         for other in [
             Aad::new("u2", "c1", CredentialKind::GithubPat),
             Aad::new("u1", "c2", CredentialKind::GithubPat),
-            Aad::new("u1", "c1", CredentialKind::CodexApiKey),
+            Aad::new("u1", "c1", CredentialKind::ForgejoPat),
         ] {
             assert_eq!(
                 s.open(&other, "k1", &sealed.ciphertext).unwrap_err(),

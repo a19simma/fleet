@@ -975,6 +975,49 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** B. A stored column goes stale when the credential is deleted or expires. `github.com` stays runnable because the App mints its token.
 **By:** agent. **Record:** ADR-0068 Runnable.
 
+## 2026-11-23: CLI after the credential pool removal
+
+**Question:** what does `fleet job submit` do once `--no-login` and the pool are gone, and what happens to the `fleet:agent:claude-subscription` task?
+**Options:** (A) keep `--no-login` as a no-op; (B) delete it; for the task, (A) keep it pointing at a refused kind; (B) delete it with its fnox entry.
+**Answer:** B for both. A user with no ready login now gets the fixed refusal from `fleet box setup`, and no stored credential can replace a login. The task and `CLAUDE_SUBSCRIPTION_TOKEN` stored a kind the server no longer accepts.
+**By:** agent. **Record:** ADR-0118.
+
+## 2026-11-23: CLI parity tests move to forge kinds
+
+**Question:** how do `parity_credentials.rs` rows that used `anthropic_api_key` and the agent kinds survive?
+**Options:** (A) delete every such row; (B) keep each boundary row on `github_pat`.
+**Answer:** B. Value-shape, newline, cap, argv and host boundaries are properties of `credential put`, not of the agent kinds. Rows that tested only an agent kind (`put/claude_subscription_token`, the kimi and codex puts, `verify/anthropic_api_key`) and the labeled pool listing tests are deleted.
+**By:** agent. **Record:** ADR-0118.
+
+## 2026-11-23: ADR number and module name for the pool removal
+
+**Question:** which ADR number records the removal, and what happens to the `pool` module of fleet-core and fleet-proto that still holds the login backoff bounds?
+**Options:** ADR: (A) 0118, the next free number; (B) a number above the reserved 0121. Module: (A) keep `pool`; (B) rename to `limit`.
+**Answer:** 0118 and `limit`. 0117 and 0121 are reserved and 0118 is free. The module no longer holds anything about a pool, and ADR-0116 still needs its limit enums.
+**By:** agent. **Record:** ADR-0118.
+
+## 2026-11-23: Codex and Kimi jobs after the pool removal
+
+**Question:** what runs a Job whose agent is `codex` or `kimi`, now that the server releases no agent key?
+**Options:** (A) keep the runners and read a key from the box; (B) delete the runners and refuse the Job with the fixed no-login text.
+**Answer:** B. The runners had no other credential source, and a box-local path for them is a separate design. A Job for either agent is refused by fleetd. A `codex` or `kimi` Job that carries a Claude login used to skip the agent check and now takes the refusal too.
+**By:** agent. **Record:** ADR-0118.
+
+## 2026-11-23: Checked-in ui gen stays unregenerated
+
+**Question:** regenerate `ui/src/lib/gen` after the proto change?
+**Options:** (A) regenerate; (B) leave it.
+**Answer:** B. `npm run gen` on this branch also rewrites `fleet_pb.ts` by about 2,700 lines and adds `ask_pb.ts`, `enrol_pb.ts` and `own_box_pb.ts`, because the checked-in gen was already stale. The coordinator regenerates after the merge so the lane diff stays small.
+**By:** agent. **Record:** ADR-0118.
+
+## 2026-11-23: The fleetd end-to-end job test is deleted
+
+**Question:** what happens to `fleetd/tests/it/e2e_jobs.rs`, which ran a loginless Job from the CLI through the real server and fleetd to a pushed branch?
+**Options:** (A) keep it on a login; (B) delete it.
+**Answer:** B. A loginless Job is now refused at release. A login Job is claimed only by a managed or own box owned by the submitter, and the static box token cannot claim it, so a rebuilt test needs an own-box enrolment. The own-box journey (`own_box.rs`) and `journey_box_setup` cover the claim and run with a login. The CLI, server and fleetd halves each keep their own tests.
+**By:** agent. **Record:** ADR-0118.
+
+
 ## 2026-11-23: fan-out fleetd scripts (L2)
 
 **Question:** how do the derive and install scripts parse JSON, frame the credential and read the expiry?

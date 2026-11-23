@@ -63,15 +63,7 @@ async fn duplicate_username_differing_in_case_is_rejected(pool: PgPool) {
 
 #[sqlx::test]
 async fn every_known_kind_and_shape_is_accepted(pool: PgPool) {
-    let kinds = [
-        "anthropic_api_key",
-        "claude_subscription_token",
-        "github_pat",
-        "github_app",
-        "kimi_membership_key",
-        "kimi_platform_key",
-        "codex_api_key",
-    ];
+    let kinds = ["github_pat", "github_app"];
     let id = user(&pool, "alice").await.unwrap();
     for (index, kind) in kinds.iter().enumerate() {
         let shape = if index % 2 == 0 {

@@ -1,4 +1,4 @@
-//! The validated Credential limit observation (ADR-0086).
+//! The validated Credential limit observation (ADR-0116, ADR-0118).
 //!
 //! Every field of a wire [`CredentialLimitObservation`] is checked once here, at the boundary.
 //! Refusal messages are fixed and never carry the input.
@@ -6,12 +6,11 @@
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use fleet_core::credential::CredentialKind;
-use fleet_core::pool::{
+use fleet_core::limit::{
     LimitReason, LimitSource, LimitStatus, MAX_LIMIT_OBSERVATIONS, MAX_RESET_AHEAD,
     MAX_UTILIZATION_BP, Window,
 };
-use fleet_proto::pool::{core_reason, core_source, core_status, core_window};
+use fleet_proto::limit::{core_reason, core_source, core_status, core_window};
 use fleet_proto::v1::CredentialLimitObservation;
 
 use super::clock::unix_ms;
@@ -20,8 +19,6 @@ use super::clock::unix_ms;
 /// `observed_at` is clamped up to this floor.
 pub const MAX_OBSERVED_AGE: Duration = Duration::from_hours(24);
 
-/// Refusal for an unknown Credential kind.
-pub const REASON_KIND: &str = "unknown credential kind in limit observation";
 /// Refusal for an unspecified or unknown window.
 pub const REASON_WINDOW: &str = "unknown limit window";
 /// Refusal for an unspecified or unknown status.
@@ -49,8 +46,6 @@ pub const REASON_TOO_MANY: &str = "too many limit observations";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LimitError {
-    /// `kind` names no Credential kind.
-    Kind,
     /// `window` is unspecified or unknown.
     Window,
     /// `status` is unspecified or unknown.
@@ -79,7 +74,6 @@ impl LimitError {
     /// The fixed refusal message.
     pub const fn reason(self) -> &'static str {
         match self {
-            Self::Kind => REASON_KIND,
             Self::Window => REASON_WINDOW,
             Self::Status => REASON_STATUS,
             Self::Source => REASON_SOURCE,
@@ -106,7 +100,6 @@ impl std::error::Error for LimitError {}
 /// One validated limit observation. Times are Unix milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitObservation {
-    kind: CredentialKind,
     window: Window,
     status: LimitStatus,
     remaining: Option<i64>,
@@ -134,7 +127,6 @@ impl LimitObservation {
         received_at: SystemTime,
     ) -> Result<Self, LimitError> {
         let received_ms = unix_ms(received_at);
-        let kind = CredentialKind::from_wire_name(&wire.kind).ok_or(LimitError::Kind)?;
         let window = core_window(wire.window).map_err(|_| LimitError::Window)?;
         let status = core_status(wire.status).map_err(|_| LimitError::Status)?;
         let source = core_source(wire.source).map_err(|_| LimitError::Source)?;
@@ -173,7 +165,6 @@ impl LimitObservation {
             .map_err(|_| LimitError::ObservedAt)?
             .clamp(floor_ms, received_ms);
         Ok(Self {
-            kind,
             window,
             status,
             remaining,
@@ -184,11 +175,6 @@ impl LimitObservation {
             source,
             reason,
         })
-    }
-
-    /// Credential kind the observation is for.
-    pub const fn kind(&self) -> CredentialKind {
-        self.kind
     }
 
     /// Limit window.
@@ -219,24 +205,6 @@ impl LimitObservation {
     /// When the window resets, at most [`MAX_RESET_AHEAD`] after receive time.
     pub const fn reset_at_ms(&self) -> Option<i64> {
         self.reset_at_ms
-    }
-
-    /// The server-made `exhausted` observation with no reset that a Credential limit failure
-    /// writes for a picked Credential no blocking observation covers: window `unknown`,
-    /// source `cli_event`, reason `cooldown`, observed at `now_ms`.
-    pub(crate) const fn cooldown(kind: CredentialKind, now_ms: i64) -> Self {
-        Self {
-            kind,
-            window: Window::Unknown,
-            status: LimitStatus::Exhausted,
-            remaining: None,
-            limit: None,
-            utilization_bp: None,
-            reset_at_ms: None,
-            observed_at_ms: now_ms,
-            source: LimitSource::CliEvent,
-            reason: LimitReason::Cooldown,
-        }
     }
 
     /// When fleetd saw the signal, never after receive time and never more than

@@ -38,9 +38,6 @@ fn box_b() -> String {
 const CLIENT: &str = "client-token-0123456789abcdef012345";
 const REPO: &str = "https://github.com/org/repo.git";
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
-const OAT: &str = "sk-ant-oat01-abcdefghijklmnopqrstuv";
-const CODEX: &str = "sk-abcdefghijklmnopqrstuvwxyz0123";
 const BOB_PAT: &str = "github_pat_22ZYXWVUT9zyxwvutsrqponmlk";
 const DENIED: &str = fleet_proto::ERR_LEASE_MISMATCH;
 const STATIC: CredentialShape = CredentialShape::StaticSecret;
@@ -175,13 +172,20 @@ impl World {
             .execute(&self.pool)
             .await
             .unwrap();
-        self.worker
+        let job = self
+            .worker
             .claim_job(ClaimJobRequest { r#box: box_a() })
             .await
             .unwrap()
             .into_inner()
             .job
-            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE jobs SET claude_login = 'work' WHERE job_id = $1")
+            .bind(&job.job_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        job
     }
 
     async fn fetch(
@@ -227,26 +231,14 @@ fn entry(kind: &str, value: &str) -> (String, String, String) {
 }
 
 #[sqlx::test]
-async fn the_lease_holder_gets_the_owner_agent_and_github_credentials(pool: PgPool) {
+async fn the_lease_holder_gets_the_owner_github_credential_only(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::ClaudeSubscriptionToken, OAT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    w.put(w.alice, CredentialKind::CodexApiKey, CODEX, None)
-        .await;
     w.put(w.bob, CredentialKind::GithubPat, BOB_PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![
-            entry("claude_subscription_token", OAT),
-            entry("github_pat", PAT),
-        ]
-    );
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
+    assert_eq!(w.uses().await, 1);
     let used: Vec<String> = sqlx::query_scalar("SELECT DISTINCT job_id FROM credential_use")
         .fetch_all(&w.pool)
         .await
@@ -264,88 +256,35 @@ async fn set_login(w: &World, job: &Job, login: Option<&str>) {
 }
 
 #[sqlx::test]
-async fn a_login_job_gets_no_pool_credential(pool: PgPool) {
+async fn a_job_without_a_claude_login_is_refused_before_any_release(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::ClaudeSubscriptionToken, OAT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
-
-    set_login(&w, &job, Some("work")).await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
-    let picks: i64 = sqlx::query_scalar("SELECT count(*) FROM job_credential_pick")
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
-    assert_eq!(picks, 0);
-
     set_login(&w, &job, None).await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![
-            entry("claude_subscription_token", OAT),
-            entry("github_pat", PAT),
-        ]
-    );
-}
-
-async fn tombstone_then_fetch(pool: PgPool, kind: &str) -> (Status, i64) {
-    let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    sqlx::query("UPDATE credentials SET tombstoned_at = now() WHERE kind = $1")
-        .bind(kind)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    (err, w.uses().await)
+    let status = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(status.message(), fleet_proto::PRECONDITION_NO_AGENT);
+    assert_eq!(w.uses().await, 0);
 }
 
 #[sqlx::test]
 async fn a_tombstoned_github_credential_is_not_released(pool: PgPool) {
-    let (err, uses) = tombstone_then_fetch(pool, "github_pat").await;
+    let mut w = world(pool).await;
+    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
+    let job = w.running(w.alice, "claude", "k1").await;
+    sqlx::query("UPDATE credentials SET tombstoned_at = now() WHERE kind = 'github_pat'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(err.message(), fleet_proto::PRECONDITION_NO_GITHUB);
-    assert_eq!(uses, 0);
-}
-
-#[sqlx::test]
-async fn a_tombstoned_agent_credential_is_not_released(pool: PgPool) {
-    let (err, uses) = tombstone_then_fetch(pool, "anthropic_api_key").await;
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert_eq!(err.message(), fleet_proto::PRECONDITION_NO_AGENT);
-    assert_eq!(uses, 0);
-}
-
-#[sqlx::test]
-async fn a_codex_job_gets_only_codex_and_github(pool: PgPool) {
-    let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::CodexApiKey, CODEX, None)
-        .await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "codex", "k1").await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("codex_api_key", CODEX), entry("github_pat", PAT)]
-    );
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 0);
 }
 
 #[sqlx::test]
 async fn every_lease_mismatch_gets_the_same_denial(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     let attempt = job.attempt;
@@ -392,8 +331,6 @@ async fn every_lease_mismatch_gets_the_same_denial(pool: PgPool) {
 #[sqlx::test]
 async fn a_queued_job_has_no_lease(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     sqlx::query("UPDATE jobs SET state = 'QUEUED'")
@@ -409,8 +346,6 @@ async fn a_queued_job_has_no_lease(pool: PgPool) {
 #[sqlx::test]
 async fn an_owner_without_github_fails_with_a_fixed_error(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.bob, CredentialKind::GithubPat, BOB_PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     let status = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
@@ -420,23 +355,8 @@ async fn an_owner_without_github_fails_with_a_fixed_error(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn an_owner_without_an_agent_credential_fails_with_a_fixed_error(pool: PgPool) {
-    let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    w.put(w.alice, CredentialKind::CodexApiKey, CODEX, None)
-        .await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let status = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(status.message(), fleet_proto::PRECONDITION_NO_AGENT);
-    assert_eq!(w.uses().await, 0);
-}
-
-#[sqlx::test]
 async fn an_expired_credential_is_refused_with_a_fixed_error(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(
         w.alice,
         CredentialKind::GithubPat,
@@ -470,8 +390,6 @@ async fn a_server_without_credentials_configured_refuses(pool: PgPool) {
 #[sqlx::test]
 async fn released_credentials_never_print_their_value(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     let released = w
@@ -480,118 +398,21 @@ async fn released_credentials_never_print_their_value(pool: PgPool) {
         .await
         .unwrap()
         .credentials;
-    assert_eq!(released.len(), 2);
+    assert_eq!(released.len(), 1);
     for text in [format!("{released:?}"), format!("{released:#?}")] {
-        assert!(!text.contains(ANT) && !text.contains(PAT), "{text}");
+        assert!(!text.contains(PAT), "{text}");
         assert!(text.contains("ReleasedCredential"), "{text}");
     }
-}
-
-const KIMI_M: &str = "sk-kimi-membership-abcdefghijklmnop";
-const KIMI_P: &str = "sk-kimi-platform-abcdefghijklmnopqr";
-
-async fn expire(w: &World, kind: &str) {
-    sqlx::query("UPDATE credentials SET expires_at = now() - interval '1 second' WHERE kind = $1")
-        .bind(kind)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-}
-
-async fn with_future_expiry(w: &World, kind: CredentialKind, value: &str) {
-    w.put(w.alice, kind, value, Some(1_900_000_000_000)).await;
-}
-
-#[sqlx::test]
-async fn only_an_expired_agent_credential_is_refused(pool: PgPool) {
-    let mut w = world(pool).await;
-    with_future_expiry(&w, CredentialKind::AnthropicApiKey, ANT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    expire(&w, "anthropic_api_key").await;
-    let status = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(status.message(), fleet_proto::PRECONDITION_EXPIRED);
-    assert_eq!(w.uses().await, 0);
-}
-
-#[sqlx::test]
-async fn an_expired_unneeded_claude_credential_is_skipped(pool: PgPool) {
-    let mut w = world(pool).await;
-    with_future_expiry(&w, CredentialKind::AnthropicApiKey, ANT).await;
-    w.put(w.alice, CredentialKind::ClaudeSubscriptionToken, OAT, None)
-        .await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    expire(&w, "anthropic_api_key").await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![
-            entry("claude_subscription_token", OAT),
-            entry("github_pat", PAT)
-        ]
-    );
-    assert_eq!(w.uses().await, 2);
-    let expired_used: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM credential_use u JOIN credentials c ON c.id = u.credential_id \
-         WHERE c.kind = 'anthropic_api_key'",
-    )
-    .fetch_one(&w.pool)
-    .await
-    .unwrap();
-    assert_eq!(expired_used, 0);
-}
-
-#[sqlx::test]
-async fn a_kimi_job_gets_the_preferred_membership_key_only(pool: PgPool) {
-    let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::KimiMembershipKey, KIMI_M, None)
-        .await;
-    w.put(w.alice, CredentialKind::KimiPlatformKey, KIMI_P, None)
-        .await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "kimi", "k1").await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![
-            entry("github_pat", PAT),
-            entry("kimi_membership_key", KIMI_M),
-        ]
-    );
-    assert_eq!(w.uses().await, 2);
-}
-
-#[sqlx::test]
-async fn an_unknown_agent_has_no_agent_credential(pool: PgPool) {
-    let mut w = world(pool).await;
-    sqlx::query("ALTER TABLE jobs DROP CONSTRAINT jobs_agent_check")
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "mystery", "k1").await;
-    let status = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(status.message(), fleet_proto::PRECONDITION_NO_AGENT);
-    assert_eq!(w.uses().await, 0);
 }
 
 #[sqlx::test]
 async fn job_writers_wait_while_a_release_is_open(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
 
     let mut hold = w.pool.begin().await.unwrap();
-    sqlx::query("SELECT id FROM credentials WHERE kind = 'anthropic_api_key' FOR UPDATE")
+    sqlx::query("SELECT id FROM credentials WHERE kind = 'github_pat' FOR UPDATE")
         .fetch_all(&mut *hold)
         .await
         .unwrap();
@@ -622,7 +443,7 @@ async fn job_writers_wait_while_a_release_is_open(pool: PgPool) {
         .unwrap()
         .unwrap()
         .credentials;
-    assert_eq!(released.len(), 2);
+    assert_eq!(released.len(), 1);
 }
 
 const FGJ: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -640,8 +461,6 @@ async fn forgejo_host(pool: &PgPool) {
 async fn a_forgejo_pat_is_never_released_to_a_github_job(pool: PgPool) {
     let mut w = world(pool).await;
     forgejo_host(&w.pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     w.creds
         .put_for_host(
@@ -657,10 +476,7 @@ async fn a_forgejo_pat_is_never_released_to_a_github_job(pool: PgPool) {
         .unwrap();
     let job = w.running(w.alice, "claude", "k1").await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
     assert!(reply.credentials.iter().all(|c| c.value != FGJ));
 }
 
@@ -668,8 +484,6 @@ async fn a_forgejo_pat_is_never_released_to_a_github_job(pool: PgPool) {
 async fn a_github_credential_stored_for_another_host_is_not_released(pool: PgPool) {
     let mut w = world(pool).await;
     forgejo_host(&w.pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     sqlx::query("UPDATE credentials SET host = $1 WHERE kind = 'github_pat'")
         .bind(FGJ_HOST)
@@ -732,8 +546,6 @@ impl World {
 
     async fn forgejo_job(&mut self, repo: &str) -> Job {
         forgejo_host(&self.pool).await;
-        self.put(self.alice, CredentialKind::AnthropicApiKey, ANT, None)
-            .await;
         self.running_at(self.alice, "claude", "k1", repo).await
     }
 }
@@ -759,8 +571,6 @@ fn assert_refused(err: &Status, message: &str) {
 #[sqlx::test]
 async fn a_github_job_reply_names_the_github_host(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
@@ -774,17 +584,12 @@ async fn a_github_job_reply_names_the_github_host(pool: PgPool) {
         (credential.kind.as_str(), credential.value.as_str()),
         ("github_pat", PAT)
     );
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
 }
 
 #[sqlx::test]
 async fn a_bare_owner_name_job_is_a_github_job(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     sqlx::query("UPDATE jobs SET repo = 'org/repo'")
@@ -803,7 +608,7 @@ async fn a_forgejo_job_gets_its_pat_in_the_host_entry_only(pool: PgPool) {
     w.put_forgejo(w.alice, FGJ_HOST, FGJ, None).await;
     w.grant(FGJ_HOST, &["192.168.3.1", "10.0.0.7"]).await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(pairs(&reply), vec![entry("anthropic_api_key", ANT)]);
+    assert_eq!(pairs(&reply), Vec::new());
     let host = host_entry(&reply);
     assert_eq!(host.host, FGJ_HOST);
     assert_eq!(host.host_kind, "forgejo");
@@ -814,7 +619,7 @@ async fn a_forgejo_job_gets_its_pat_in_the_host_entry_only(pool: PgPool) {
         (credential.kind.as_str(), credential.value.as_str()),
         ("forgejo_pat", FGJ)
     );
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 1);
 }
 
 #[sqlx::test]
@@ -888,12 +693,9 @@ async fn a_forgejo_job_with_no_agent_credential_is_refused(pool: PgPool) {
     let mut w = world(pool).await;
     let job = w.forgejo_job(FGJ_REPO).await;
     w.put_forgejo(w.alice, FGJ_HOST, FGJ, None).await;
-    sqlx::query("DELETE FROM credentials WHERE kind = 'anthropic_api_key'")
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    set_login(&w, &job, None).await;
     let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_refused(&err, "no agent credential");
+    assert_refused(&err, fleet_proto::PRECONDITION_NO_AGENT);
 }
 
 #[sqlx::test]
@@ -934,8 +736,6 @@ async fn a_forgejo_pat_tombstoned_while_the_release_waits_is_never_released(pool
 #[sqlx::test]
 async fn a_github_row_on_another_host_releases_no_github_token(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     sqlx::query("INSERT INTO git_hosts (host, kind) VALUES ('ghe.example.com', 'github')")
         .execute(&w.pool)
@@ -957,8 +757,6 @@ async fn a_github_row_on_another_host_releases_no_github_token(pool: PgPool) {
 #[sqlx::test]
 async fn an_unreadable_job_repository_releases_nothing(pool: PgPool) {
     let mut w = world(pool).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     sqlx::query("UPDATE jobs SET repo = 'not a repository'")
@@ -1026,8 +824,6 @@ async fn a_stale_repository_on_a_granted_host_still_gets_its_token(pool: PgPool)
 
 async fn file_repo_world(file_repos: bool, pool: PgPool, repo: &str) -> (World, Job) {
     let mut w = world_opts(pool, true, file_repos).await;
-    w.put(w.alice, CredentialKind::AnthropicApiKey, ANT, None)
-        .await;
     w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
     let job = w.running(w.alice, "claude", "k1").await;
     sqlx::query("UPDATE jobs SET repo = $1")
@@ -1042,16 +838,13 @@ async fn file_repo_world(file_repos: bool, pool: PgPool, repo: &str) -> (World, 
 async fn a_file_url_job_releases_the_github_credential_when_file_repos_are_on(pool: PgPool) {
     let (mut w, job) = file_repo_world(true, pool, "file:///srv/origin.git").await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
     let host = host_entry(&reply);
     assert_eq!(host.host, "");
     assert_eq!(host.host_kind, "github");
     assert!(!host.allow_private);
     assert_eq!(host.approved_ips, Vec::<String>::new());
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 1);
 }
 
 #[sqlx::test]
@@ -1059,7 +852,7 @@ async fn an_absolute_path_job_releases_the_github_credential_when_file_repos_are
     let (mut w, job) = file_repo_world(true, pool, "/srv/origin.git").await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
     assert_eq!(host_entry(&reply).host, "");
-    assert_eq!(pairs(&reply).len(), 2);
+    assert_eq!(pairs(&reply).len(), 1);
 }
 
 async fn assert_repo_refused(file_repos: bool, pool: PgPool, repo: &str) {
@@ -1097,16 +890,13 @@ async fn file_repos_on_do_not_relax_a_relative_path(pool: PgPool) {
 async fn assert_hostless_release(pool: PgPool, repo: &str) {
     let (mut w, job) = file_repo_world(true, pool, repo).await;
     let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
+    assert_eq!(pairs(&reply), vec![entry("github_pat", PAT)]);
     let host = host_entry(&reply);
     assert_eq!(host.host, "");
     assert_eq!(host.host_kind, "github");
     assert!(!host.allow_private);
     assert_eq!(host.approved_ips, Vec::<String>::new());
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 1);
 }
 
 #[sqlx::test]
@@ -1177,534 +967,4 @@ async fn file_repos_on_refuse_a_leading_space_path(pool: PgPool) {
 #[sqlx::test]
 async fn file_repos_on_refuse_a_leading_space_file_url(pool: PgPool) {
     assert_repo_refused(true, pool, " file:///srv/origin.git").await;
-}
-
-async fn put_label(w: &World, kind: CredentialKind, label: &str, value: &str) -> i64 {
-    let label = fleet_core::pool::CredentialLabel::new(label).unwrap();
-    w.creds
-        .put_labelled(
-            w.alice,
-            "github.com",
-            kind,
-            Some(&label),
-            STATIC,
-            Secret::new(value.into()),
-            None,
-            None,
-        )
-        .await
-        .unwrap()
-        .id
-}
-
-async fn db_now_ms(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-async fn exhaust(pool: &PgPool, id: i64, reset_ms: i64) {
-    sqlx::query(
-        "INSERT INTO credential_limits (credential_id, \"window\", status, reset_at, observed_at, \
-         source, reason) VALUES ($1, 'five_hour', 'exhausted', \
-         to_timestamp($2::bigint / 1000.0), now(), 'header', 'usage_limit')",
-    )
-    .bind(id)
-    .bind(reset_ms)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn picks(pool: &PgPool) -> Vec<(i32, String, i64)> {
-    sqlx::query_as(
-        "SELECT attempt, kind, credential_id FROM job_credential_pick ORDER BY attempt, kind",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
-
-fn agent_values(reply: &GetJobCredentialsReply, kind: &str) -> Vec<String> {
-    reply
-        .credentials
-        .iter()
-        .filter(|c| c.kind == kind)
-        .map(|c| c.value.clone())
-        .collect()
-}
-
-const ANT_B: &str = "sk-ant-api03-bbbbbbbbbbbbbbbbbbbbbb";
-const OAT_B: &str = "sk-ant-oat01-bbbbbbbbbbbbbbbbbbbbbb";
-
-#[sqlx::test]
-async fn both_usable_releases_the_preferred_subscription_only(pool: PgPool) {
-    let mut w = world(pool).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "b", ANT_B).await;
-    put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    put_label(&w, CredentialKind::ClaudeSubscriptionToken, "b", OAT_B).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(agent_values(&reply, "claude_subscription_token").len(), 1);
-    assert_eq!(
-        agent_values(&reply, "anthropic_api_key"),
-        Vec::<String>::new()
-    );
-    assert_eq!(agent_values(&reply, "github_pat"), vec![PAT.to_owned()]);
-    assert_eq!(reply.credentials.len(), 2);
-    assert_eq!(w.uses().await, 2);
-    let attempt = i32::try_from(job.attempt).unwrap();
-    let kinds: Vec<(i32, String)> = picks(&w.pool)
-        .await
-        .into_iter()
-        .map(|(a, k, _)| (a, k))
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![(attempt, "claude_subscription_token".to_owned())]
-    );
-}
-
-#[sqlx::test]
-async fn subscription_exhausted_and_api_key_usable_releases_the_api_key_only(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    exhaust(&w.pool, o, db_now_ms(&w.pool).await + 3_600_000).await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
-    assert_eq!(w.uses().await, 2);
-    let attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![(attempt, "anthropic_api_key".to_owned(), a)]
-    );
-}
-
-#[sqlx::test]
-async fn kimi_membership_exhausted_releases_the_platform_key_only(pool: PgPool) {
-    let mut w = world(pool).await;
-    let m = put_label(&w, CredentialKind::KimiMembershipKey, "a", KIMI_M).await;
-    let p = put_label(&w, CredentialKind::KimiPlatformKey, "a", KIMI_P).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "kimi", "k1").await;
-    exhaust(&w.pool, m, db_now_ms(&w.pool).await + 3_600_000).await;
-    let reply = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&reply),
-        vec![entry("github_pat", PAT), entry("kimi_platform_key", KIMI_P)]
-    );
-    let attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![(attempt, "kimi_platform_key".to_owned(), p)]
-    );
-}
-
-#[sqlx::test]
-async fn repeat_fetches_in_one_attempt_return_the_same_credential(pool: PgPool) {
-    let mut w = world(pool).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "b", ANT_B).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let first = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    let second = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    let third = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    let picked = agent_values(&first, "anthropic_api_key");
-    assert_eq!(picked.len(), 1);
-    assert_eq!(agent_values(&second, "anthropic_api_key"), picked);
-    assert_eq!(agent_values(&third, "anthropic_api_key"), picked);
-    assert_eq!(picks(&w.pool).await.len(), 1);
-}
-
-async fn free(pool: &PgPool, id: i64) {
-    sqlx::query(
-        "UPDATE credential_limits SET reset_at = clock_timestamp() - interval '1 minute' \
-         WHERE credential_id = $1",
-    )
-    .bind(id)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-#[sqlx::test]
-async fn a_fallback_pick_stays_sticky_after_the_preferred_kind_resets(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    exhaust(&w.pool, o, db_now_ms(&w.pool).await + 3_600_000).await;
-    let first = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&first),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
-    free(&w.pool, o).await;
-    let second = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&second),
-        vec![entry("anthropic_api_key", ANT), entry("github_pat", PAT)]
-    );
-    let attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![(attempt, "anthropic_api_key".to_owned(), a)]
-    );
-}
-
-#[sqlx::test]
-async fn a_fallback_pick_that_becomes_unusable_repicks_within_the_group(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let now = db_now_ms(&w.pool).await;
-    exhaust(&w.pool, o, now + 3_600_000).await;
-    let first = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        agent_values(&first, "anthropic_api_key"),
-        vec![ANT.to_owned()]
-    );
-    free(&w.pool, o).await;
-    exhaust(&w.pool, a, now + 3_600_000).await;
-    let second = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        pairs(&second),
-        vec![
-            entry("claude_subscription_token", OAT),
-            entry("github_pat", PAT)
-        ]
-    );
-    let attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![(attempt, "claude_subscription_token".to_owned(), o)]
-    );
-}
-
-#[sqlx::test]
-async fn a_new_attempt_repicks_when_the_old_pick_is_unusable(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let b = put_label(&w, CredentialKind::AnthropicApiKey, "b", ANT_B).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let first = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(
-        agent_values(&first, "anthropic_api_key"),
-        vec![ANT.to_owned()]
-    );
-    let reset = db_now_ms(&w.pool).await + 3_600_000;
-    exhaust(&w.pool, a, reset).await;
-    sqlx::query("UPDATE jobs SET attempt = attempt + 1 WHERE job_id = $1")
-        .bind(&job.job_id)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    let next = job.attempt + 1;
-    let second = w.fetch(&job, next, &box_a()).await.unwrap();
-    assert_eq!(
-        agent_values(&second, "anthropic_api_key"),
-        vec![ANT_B.to_owned()]
-    );
-    let first_attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![
-            (first_attempt, "anthropic_api_key".to_owned(), a),
-            (first_attempt + 1, "anthropic_api_key".to_owned(), b),
-        ]
-    );
-}
-
-#[sqlx::test]
-async fn no_usable_credential_fails_with_the_typed_earliest_reset(pool: PgPool) {
-    use tonic_prost::prost::Message as _;
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let b = put_label(&w, CredentialKind::AnthropicApiKey, "b", ANT_B).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let now = db_now_ms(&w.pool).await;
-    exhaust(&w.pool, a, now + 7_200_000).await;
-    exhaust(&w.pool, b, now + 3_600_000).await;
-    let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert_eq!(err.message(), "no usable credential");
-    let detail = fleet_proto::v1::NoUsableCredential::decode(err.details()).unwrap();
-    assert_eq!(detail.kind, "anthropic_api_key");
-    assert_eq!(
-        detail.earliest_reset_at_ms,
-        Some(u64::try_from(now + 3_600_000).unwrap())
-    );
-    assert_eq!(w.uses().await, 0);
-    assert_eq!(picks(&w.pool).await.len(), 0);
-}
-
-#[sqlx::test]
-async fn the_whole_group_unusable_fails_closed_without_a_secret(pool: PgPool) {
-    use tonic_prost::prost::Message as _;
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let reset = db_now_ms(&w.pool).await + 3_600_000;
-    exhaust(&w.pool, a, reset).await;
-    exhaust(&w.pool, o, reset + 60_000).await;
-    let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert_eq!(err.message(), "no usable credential");
-    let detail = fleet_proto::v1::NoUsableCredential::decode(err.details()).unwrap();
-    assert_eq!(detail.kind, "anthropic_api_key");
-    assert_eq!(
-        detail.earliest_reset_at_ms,
-        Some(u64::try_from(reset).unwrap())
-    );
-    assert_eq!(picks(&w.pool).await.len(), 0);
-    assert_eq!(w.uses().await, 0);
-    let shown = format!("{err:?}");
-    for secret in [ANT, OAT, PAT] {
-        assert!(!shown.contains(secret));
-        assert!(
-            !err.details()
-                .windows(secret.len())
-                .any(|w| w == secret.as_bytes())
-        );
-    }
-}
-
-async fn lock_waiters_reach(pool: &PgPool, wanted: i64) -> i64 {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let seen: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-             AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if seen >= wanted || tokio::time::Instant::now() >= deadline {
-            return seen;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
-fn spawn_add(
-    w: &World,
-    label: &str,
-    value: &'static str,
-) -> tokio::task::JoinHandle<Result<i64, fleet_server::cred::store::StoreError>> {
-    let creds = w.creds.clone();
-    let alice = w.alice;
-    let label = fleet_core::pool::CredentialLabel::new(label).unwrap();
-    tokio::spawn(async move {
-        creds
-            .put_labelled(
-                alice,
-                "github.com",
-                CredentialKind::AnthropicApiKey,
-                Some(&label),
-                STATIC,
-                Secret::new(value.into()),
-                None,
-                None,
-            )
-            .await
-            .map(|summary| summary.id)
-    })
-}
-
-fn spawn_fetch(
-    w: &World,
-    job: &Job,
-) -> tokio::task::JoinHandle<Result<GetJobCredentialsReply, Status>> {
-    let mut worker = w.worker.clone();
-    let request = GetJobCredentialsRequest {
-        job_id: job.job_id.clone(),
-        attempt: job.attempt,
-        r#box: box_a(),
-    };
-    tokio::spawn(async move {
-        worker
-            .get_job_credentials(request)
-            .await
-            .map(tonic::Response::into_inner)
-    })
-}
-
-#[sqlx::test]
-async fn an_add_and_a_fetch_for_one_kind_overlap_and_both_complete(pool: PgPool) {
-    let mut w = world(pool).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let mut holder = w.pool.begin().await.unwrap();
-    sqlx::query("SELECT host FROM git_hosts WHERE host = 'github.com' FOR UPDATE")
-        .fetch_one(&mut *holder)
-        .await
-        .unwrap();
-    let fetch = spawn_fetch(&w, &job);
-    assert_eq!(lock_waiters_reach(&w.pool, 1).await, 1);
-    let add = spawn_add(&w, "b", ANT_B);
-    assert_eq!(lock_waiters_reach(&w.pool, 2).await, 2);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(!fetch.is_finished());
-    assert!(!add.is_finished());
-    holder.rollback().await.unwrap();
-    let (fetched, added) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        (fetch.await.unwrap(), add.await.unwrap())
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        agent_values(&fetched.unwrap(), "anthropic_api_key"),
-        vec![ANT.to_owned()]
-    );
-    assert!(added.is_ok());
-}
-
-#[sqlx::test]
-async fn a_member_committed_while_the_fetch_waits_on_the_pool_is_released(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let job = w.running(w.alice, "claude", "k1").await;
-    exhaust(&w.pool, a, db_now_ms(&w.pool).await + 3_600_000).await;
-    let mut holder = w.pool.begin().await.unwrap();
-    sqlx::query(
-        "SELECT user_id FROM credential_pools WHERE user_id = $1 \
-         AND kind = 'anthropic_api_key' FOR UPDATE",
-    )
-    .bind(w.alice)
-    .fetch_one(&mut *holder)
-    .await
-    .unwrap();
-    let add = spawn_add(&w, "b", ANT_B);
-    assert_eq!(lock_waiters_reach(&w.pool, 1).await, 1);
-    let fetch = spawn_fetch(&w, &job);
-    assert_eq!(lock_waiters_reach(&w.pool, 2).await, 2);
-    holder.rollback().await.unwrap();
-    let (fetched, added) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        (fetch.await.unwrap(), add.await.unwrap())
-    })
-    .await
-    .unwrap();
-    let b = added.unwrap();
-    let reply = fetched.unwrap();
-    assert_eq!(
-        agent_values(&reply, "anthropic_api_key"),
-        vec![ANT_B.to_owned()]
-    );
-    let attempt = i32::try_from(job.attempt).unwrap();
-    assert_eq!(
-        picks(&w.pool).await,
-        vec![(attempt, "anthropic_api_key".to_owned(), b)]
-    );
-}
-
-async fn no_usable_detail(w: &mut World) -> fleet_proto::v1::NoUsableCredential {
-    use tonic_prost::prost::Message as _;
-    let job = w.running(w.alice, "claude", "k1").await;
-    let err = w.fetch(&job, job.attempt, &box_a()).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert_eq!(err.message(), "no usable credential");
-    assert_eq!(w.uses().await, 0);
-    assert_eq!(picks(&w.pool).await.len(), 0);
-    fleet_proto::v1::NoUsableCredential::decode(err.details()).unwrap()
-}
-
-async fn both_exhausted_detail(pool: PgPool, api_offset: i64, sub_offset: i64) -> (String, i64) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let now = db_now_ms(&w.pool).await;
-    exhaust(&w.pool, a, now + api_offset).await;
-    exhaust(&w.pool, o, now + sub_offset).await;
-    let detail = no_usable_detail(&mut w).await;
-    let reset = i64::try_from(detail.earliest_reset_at_ms.unwrap()).unwrap();
-    (detail.kind, reset - now)
-}
-
-#[sqlx::test]
-async fn both_group_kinds_exhausted_fail_with_the_earlier_reset(pool: PgPool) {
-    let (kind, offset) = both_exhausted_detail(pool, 7_200_000, 3_600_000).await;
-    assert_eq!(kind, "claude_subscription_token");
-    assert_eq!(offset, 3_600_000);
-}
-
-#[sqlx::test]
-async fn both_group_kinds_exhausted_fail_with_the_earlier_reset_on_the_api_key(pool: PgPool) {
-    let (kind, offset) = both_exhausted_detail(pool, 3_600_000, 7_200_000).await;
-    assert_eq!(kind, "anthropic_api_key");
-    assert_eq!(offset, 3_600_000);
-}
-
-#[sqlx::test]
-async fn a_known_reset_wins_over_a_kind_that_never_frees(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    let o = put_label(&w, CredentialKind::ClaudeSubscriptionToken, "a", OAT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    let now = db_now_ms(&w.pool).await;
-    sqlx::query(
-        "INSERT INTO credential_limits (credential_id, \"window\", status, observed_at, source, \
-         reason) VALUES ($1, 'five_hour', 'disabled', now(), 'header', 'auth_failed')",
-    )
-    .bind(a)
-    .execute(&w.pool)
-    .await
-    .unwrap();
-    exhaust(&w.pool, o, now + 3_600_000).await;
-    let detail = no_usable_detail(&mut w).await;
-    assert_eq!(detail.kind, "claude_subscription_token");
-    assert_eq!(
-        detail.earliest_reset_at_ms,
-        Some(u64::try_from(now + 3_600_000).unwrap())
-    );
-}
-
-#[sqlx::test]
-async fn a_pool_that_never_frees_has_no_reset_in_the_detail(pool: PgPool) {
-    let mut w = world(pool).await;
-    let a = put_label(&w, CredentialKind::AnthropicApiKey, "a", ANT).await;
-    w.put(w.alice, CredentialKind::GithubPat, PAT, None).await;
-    sqlx::query(
-        "INSERT INTO credential_limits (credential_id, \"window\", status, observed_at, source, \
-         reason) VALUES ($1, 'five_hour', 'disabled', now(), 'header', 'auth_failed')",
-    )
-    .bind(a)
-    .execute(&w.pool)
-    .await
-    .unwrap();
-    let detail = no_usable_detail(&mut w).await;
-    assert_eq!(detail.kind, "anthropic_api_key");
-    assert_eq!(detail.earliest_reset_at_ms, None);
-}
-
-#[sqlx::test]
-async fn a_forgejo_job_gets_one_sticky_agent_credential(pool: PgPool) {
-    let mut w = world(pool).await;
-    let job = w.forgejo_job(FGJ_REPO).await;
-    put_label(&w, CredentialKind::AnthropicApiKey, "b", ANT_B).await;
-    w.put_forgejo(w.alice, FGJ_HOST, FGJ, None).await;
-    let first = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    let second = w.fetch(&job, job.attempt, &box_a()).await.unwrap();
-    assert_eq!(pairs(&first), vec![entry("anthropic_api_key", ANT)]);
-    assert_eq!(pairs(&second), vec![entry("anthropic_api_key", ANT)]);
-    assert_eq!(picks(&w.pool).await.len(), 1);
 }

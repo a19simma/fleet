@@ -235,8 +235,13 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         let Some(book) = &self.credentials else {
             return Ok(Vec::new());
         };
-        let login_job = matches!(self.agent.login_dir(job), Ok(Some(_)));
-        let work = book.fetch_for(&job.job_id, job.attempt, &self.box_name, login_job);
+        let has_login = matches!(self.agent.login_dir(job), Ok(Some(_)));
+        if job.kind() != JobKind::Judge && !has_login {
+            tracing::warn!(reason = ERR_NO_AGENT, "job credentials refused");
+            self.agent.fail_job(job, ERR_NO_AGENT).await;
+            return Err(RunError);
+        }
+        let work = book.fetch(&job.job_id, job.attempt, &self.box_name);
         let guarded = tokio::select! {
             guarded = self.agent.keep_alive(job, work) => guarded,
             () = shutdown.requested() => {
@@ -246,11 +251,6 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
         };
         match guarded {
             Ok(Ok(held)) => {
-                if !login_job && !crate::agent::holds_model_credential(&job.agent, &held) {
-                    tracing::warn!(reason = ERR_NO_AGENT, "job credentials refused");
-                    self.agent.fail_job(job, ERR_NO_AGENT).await;
-                    return Err(RunError);
-                }
                 let repo_host = repo_ref(&job.repo).map(|repo| repo.host().as_str().to_owned());
                 if !held.hosts().is_empty()
                     && let Err(failure) = held.check_job_host(repo_host.as_deref())
@@ -697,6 +697,11 @@ impl<R: Reporter + Send + Sync + 'static> DaemonRunner<R> {
 impl<R: Reporter + Send + Sync + 'static> JobRunner for DaemonRunner<R> {
     async fn run(&self, job: Job, shutdown: Shutdown) -> Result<(), RunError> {
         let _ended = self.agent.end_guard(&job);
+        if crate::agent::is_removed(&job.agent) {
+            tracing::warn!(reason = ERR_NO_AGENT, "job names a removed agent");
+            self.agent.fail_job(&job, ERR_NO_AGENT).await;
+            return Err(RunError);
+        }
         if crate::agent::resolve(&job.agent).is_none() {
             tracing::warn!("job names an unsupported agent");
             self.agent
@@ -761,7 +766,6 @@ impl<R: Reporter + Send + Sync + 'static> JobRunner for DaemonRunner<R> {
 fn agent_binaries(config: &Config) -> RunConfig {
     let mut run = RunConfig::new(&config.claude_bin, config.disposable);
     run.gh_bin.clone_from(&config.gh_bin);
-    run.kimi_bin.clone_from(&config.kimi_bin);
     run.model_allowlist.clone_from(&config.model_allowlist);
     run
 }
@@ -1466,12 +1470,11 @@ mod tests {
     #[test]
     fn the_configured_binaries_reach_the_run_config() -> TestResult {
         let config = Config::resolve(
-            Some("claude_bin = \"/opt/claude\"\nkimi_bin = \"/opt/kimi\"\ngh_bin = \"/opt/gh\"\n"),
+            Some("claude_bin = \"/opt/claude\"\ngh_bin = \"/opt/gh\"\n"),
             &|_| None,
         )?;
         let run = agent_binaries(&config);
         assert_eq!(run.claude_bin, PathBuf::from("/opt/claude"));
-        assert_eq!(run.kimi_bin, PathBuf::from("/opt/kimi"));
         assert_eq!(run.gh_bin, PathBuf::from("/opt/gh"));
         Ok(())
     }
@@ -3743,7 +3746,7 @@ mod tests {
 #[cfg(test)]
 mod token_wiring_tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -3866,9 +3869,8 @@ mod token_wiring_tests {
                     if call == 0 { OLD } else { NEW },
                 )
             };
-            let agent = wire("anthropic_api_key", "agent-key-0123456789abcdef");
             let (credentials, hosts) = match self.1 {
-                None => (vec![github, agent], Vec::new()),
+                None => (vec![github], Vec::new()),
                 Some((host, kind)) => {
                     let credential = if kind == "forgejo" {
                         wire("forgejo_pat", FORGEJO_PAT)
@@ -3883,9 +3885,9 @@ mod token_wiring_tests {
                         credential: Some(credential),
                     };
                     let credentials = if kind == "forgejo" {
-                        vec![agent]
+                        Vec::new()
                     } else {
-                        vec![github, agent]
+                        vec![github]
                     };
                     (credentials, vec![entry])
                 }
@@ -3942,17 +3944,24 @@ mod token_wiring_tests {
         let workspace = Workspace::new(dir.join("jobs"))
             .with_policy(RepoPolicy::new(["github.com"]))
             .with_git(git, Duration::from_secs(30));
-        let agent = AgentRunner::new(RunConfig::new("claude", false), Quiet, Redactor::default());
+        let agent = AgentRunner::new(login_config(), Quiet, Redactor::default());
         Ok((
             DaemonRunner::new(workspace, agent, "box").with_credentials(book),
             clock,
         ))
     }
 
+    fn login_config() -> RunConfig {
+        let mut config = RunConfig::new("claude", false);
+        config.logins_dir = Some(PathBuf::from("/logins"));
+        config
+    }
+
     fn job() -> Job {
         Job {
             job_id: "job1".into(),
             attempt: 1,
+            claude_login: "work".into(),
             repo: "https://github.com/o/r.git".into(),
             ..Job::default()
         }
@@ -3989,12 +3998,8 @@ mod token_wiring_tests {
             channel(&url)?,
             "tok-0123456789",
         )?));
-        let agent = AgentRunner::new(
-            RunConfig::new("claude", false),
-            capture,
-            Redactor::default(),
-        )
-        .with_job_end(JobEnd::new().on_end(book.end_hook()));
+        let agent = AgentRunner::new(login_config(), capture, Redactor::default())
+            .with_job_end(JobEnd::new().on_end(book.end_hook()));
         let dir = tempfile::TempDir::new()?;
         let mut workspace = Workspace::new(dir.path().join("jobs"));
         if let Some(policy) = policy {
@@ -4029,6 +4034,7 @@ mod token_wiring_tests {
         )
         .await?;
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             ..job()
         };
@@ -4058,6 +4064,7 @@ mod token_wiring_tests {
         )
         .await?;
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             ..job()
         };
@@ -4096,6 +4103,7 @@ mod token_wiring_tests {
             )
             .await?;
             let job = Job {
+                claude_login: "work".into(),
                 repo: repo.into(),
                 ..job()
             };
@@ -4170,6 +4178,7 @@ mod token_wiring_tests {
         )
         .await?;
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             has_environment: true,
             ..job()
@@ -4202,6 +4211,7 @@ mod token_wiring_tests {
         )
         .await?;
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             has_environment: false,
             ..job()
@@ -4265,6 +4275,7 @@ mod token_wiring_tests {
         )
         .await?;
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             ..job()
         };
@@ -4354,6 +4365,7 @@ mod token_wiring_tests {
             ..runner
         };
         let job = Job {
+            claude_login: "work".into(),
             repo: FORGEJO_REPO.into(),
             ..job()
         };
@@ -4377,7 +4389,7 @@ mod token_wiring_tests {
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         let dir = tempfile::TempDir::new()?;
-        let agent = AgentRunner::new(RunConfig::new("claude", false), Quiet, Redactor::default());
+        let agent = AgentRunner::new(login_config(), Quiet, Redactor::default());
         let client = EnvironmentClient::new(channel(&url)?, "tok-0123456789")?;
         let runner = DaemonRunner::new(Workspace::new(dir.path().join("jobs")), agent, "box")
             .with_environment(Arc::new(client));
@@ -4441,7 +4453,7 @@ mod token_wiring_tests {
         let dir = tempfile::TempDir::new()?;
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let agent = AgentRunner::new(
-            RunConfig::new("claude", false),
+            login_config(),
             Capturing(Arc::clone(&seen)),
             Redactor::default(),
         );
@@ -4463,7 +4475,7 @@ mod token_wiring_tests {
     #[tokio::test]
     async fn no_scripts_need_no_setup_runner() -> TestResult {
         let dir = tempfile::TempDir::new()?;
-        let agent = AgentRunner::new(RunConfig::new("claude", false), Quiet, Redactor::default());
+        let agent = AgentRunner::new(login_config(), Quiet, Redactor::default());
         let runner = DaemonRunner::new(Workspace::new(dir.path().join("jobs")), agent, "box");
         let empty =
             ReleasedEnvironment::from_reply(fleet_proto::v1::GetJobEnvironmentReply::default());

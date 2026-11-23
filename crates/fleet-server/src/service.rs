@@ -14,9 +14,6 @@ use fleet_proto::v1::fleet_box_tokens_server::{FleetBoxTokens, FleetBoxTokensSer
 use fleet_proto::v1::fleet_capability_admin_server::{
     FleetCapabilityAdmin, FleetCapabilityAdminServer,
 };
-use fleet_proto::v1::fleet_credential_pools_server::{
-    FleetCredentialPools, FleetCredentialPoolsServer,
-};
 use fleet_proto::v1::fleet_credentials_server::{FleetCredentials, FleetCredentialsServer};
 use fleet_proto::v1::fleet_edit_server::{FleetEdit, FleetEditServer};
 use fleet_proto::v1::fleet_environments_server::{FleetEnvironments, FleetEnvironmentsServer};
@@ -948,7 +945,7 @@ impl FleetWorker for FleetService {
             .map_err(|err| Status::invalid_argument(err.reason()))?;
         let class = request
             .error_class
-            .map(fleet_proto::pool::core_error_class)
+            .map(fleet_proto::limit::core_error_class)
             .transpose()
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let hook = self
@@ -1048,27 +1045,6 @@ impl FleetCredentials for FleetService {
         let (service, user_id) = self.credential_owner(&request)?;
         Ok(Response::new(
             service.verify(user_id, request.get_ref()).await?,
-        ))
-    }
-}
-
-#[tonic::async_trait]
-impl FleetCredentialPools for FleetService {
-    async fn list_credential_pools(
-        &self,
-        request: Request<fleet_proto::v1::ListCredentialPoolsRequest>,
-    ) -> Result<Response<fleet_proto::v1::ListCredentialPoolsReply>, Status> {
-        let (service, user_id) = self.credential_owner(&request)?;
-        Ok(Response::new(service.pools(user_id).await?))
-    }
-
-    async fn enable_credential(
-        &self,
-        request: Request<fleet_proto::v1::EnableCredentialRequest>,
-    ) -> Result<Response<fleet_proto::v1::EnableCredentialReply>, Status> {
-        let (service, user_id) = self.credential_owner(&request)?;
-        Ok(Response::new(
-            service.enable(user_id, request.get_ref()).await?,
         ))
     }
 }
@@ -2730,7 +2706,6 @@ fn build_routes(
         FleetBatchesServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let credentials = FleetCredentialsServer::new(service.clone())
         .max_decoding_message_size(MAX_CREDENTIAL_MESSAGE_BYTES);
-    let credential_pools = FleetCredentialPoolsServer::new(service.clone());
     let repos = FleetReposServer::new(service.clone());
     let work = FleetWorkServer::new(service.clone());
     let retro = FleetRetroServer::new(service.clone());
@@ -2758,7 +2733,6 @@ fn build_routes(
         .add_service(profiles)
         .add_service(batches)
         .add_service(credentials)
-        .add_service(credential_pools)
         .add_service(repos)
         .add_service(work)
         .add_service(retro)

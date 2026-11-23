@@ -62,17 +62,9 @@ const BOT_NAME: &str = "fleet-bot[bot]";
 const BOT_EMAIL: &str = "12345+fleet-bot[bot]@users.noreply.github.com";
 const EXPIRY_MS: i64 = 1_900_000_000_000;
 
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
-const ANT_NEW: &str = "sk-ant-api03-zyxwvutsrqponmlkjihgfe";
-const CLAUDE: &str = "sk-ant-oat01-abcdefghijklmnopqrstuv";
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
+const PAT_NEW: &str = "github_pat_11ZYXWVUT0zyxwvutsrqponmlk";
 const APP: &str = "1234567890123";
-const KIMI_MEMBER: &str = "sk-kimi-abcdefghijklmnopqrstuv";
-const KIMI_PLATFORM: &str = "sk-abcdefghijklmnopqrstuvwxyz0";
-const CODEX: &str = "sk-proj-abcdefghijklmnopqrstuv";
-const CODEX_ALT: &str = "sk-proj-zyxwvutsrqponmlkjihgfe";
-const CLAUDE_WORK: &str = "sk-ant-oat01-mnopqrstuvwxyzabcdefghij";
-const CLAUDE_SPARE: &str = "sk-ant-oat01-uvwxyzabcdefghijklmnopqr";
 const FORGEJO_HOST: &str = "git.example.com";
 const OTHER_HOST: &str = "code.example.org";
 const UNREGISTERED_HOST: &str = "nowhere.example.net";
@@ -80,22 +72,15 @@ const HOSTILE_HOST: &str = "git.example.com/path";
 const FORGEJO: &str = "0123456789abcdef0123456789abcdef01234567";
 const CLASSIC: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 const SHORT: &str = "short";
-const INNER_SPACE: &str = "sk-ant-api03-abcdefgh ijklmnopqrstuv";
-const INNER_NEWLINE: &str = "sk-ant-api03-abcdefgh\nijklmnopqrstuv";
+const INNER_SPACE: &str = "github_pat_11ABCDEFG0abcdef ghijklmnop";
+const INNER_NEWLINE: &str = "github_pat_11ABCDEFG0abcdef\nghijklmnop";
 const LEADING_ZERO: &str = "01234567890123";
 const NON_NUMERIC: &str = "12345abc";
 
 const SECRETS: &[&str] = &[
-    ANT,
-    CLAUDE_WORK,
-    CLAUDE_SPARE,
-    ANT_NEW,
-    CLAUDE,
     PAT,
+    PAT_NEW,
     APP,
-    KIMI_MEMBER,
-    KIMI_PLATFORM,
-    CODEX,
     CLASSIC,
     INNER_SPACE,
     LEADING_ZERO,
@@ -217,13 +202,8 @@ const ROWS: &[Row] = &[
         "listed",
         "absent",
     ),
-    same("put/anthropic_api_key", "put"),
-    same("put/claude_subscription_token", "put"),
     same("put/github_pat", "put"),
     same("put/github_app", "put"),
-    same("put/kimi_membership_key", "put"),
-    same("put/kimi_platform_key", "put"),
-    same("put/codex_api_key", "put"),
     same("put/forgejo_pat", "put"),
     same("put/forgejo_pat-host-case-folded", "put"),
     same("put/forgejo_pat-unregistered-host", "put"),
@@ -307,7 +287,6 @@ const ROWS: &[Row] = &[
     same("verify/other-users-credential", "verify"),
     same("verify/unknown-id", "verify"),
     same("verify/non-numeric-id", "verify"),
-    same("verify/anthropic_api_key", "verify"),
     same("verify/github_app-no-job", "verify"),
     same("verify/github_app-no-capability", "verify"),
     same("verify/github_app-no-lane", "verify"),
@@ -593,10 +572,6 @@ impl Rig {
     }
 
     async fn seed(&self, user: i64, kind: &str, value: &str) {
-        self.seed_labeled(user, kind, None, value).await;
-    }
-
-    async fn seed_labeled(&self, user: i64, kind: &str, label: Option<&str>, value: &str) {
         self.github.set(Gh::Accepts);
         self.service
             .put(
@@ -611,8 +586,6 @@ impl Rig {
                     } else {
                         String::new()
                     },
-                    label: label.map(ToOwned::to_owned),
-                    priority: None,
                 },
             )
             .await
@@ -713,8 +686,6 @@ struct Case {
     saved: Option<(&'static str, &'static str)>,
     web_absent: bool,
     forgejo_host: bool,
-    members: &'static [(&'static str, &'static str, &'static str)],
-    web_view: fn(&str) -> String,
 }
 
 const fn case(act: Act) -> Case {
@@ -728,61 +699,29 @@ const fn case(act: Act) -> Case {
         saved: None,
         web_absent: false,
         forgejo_host: false,
-        members: &[],
-        web_view: str::to_owned,
     }
 }
 
 fn value_of(kind: &str) -> &'static str {
     match kind {
-        "anthropic_api_key" => ANT,
-        "claude_subscription_token" => CLAUDE,
-        "github_pat" => PAT,
         "github_app" => APP,
-        "kimi_membership_key" => KIMI_MEMBER,
-        "kimi_platform_key" => KIMI_PLATFORM,
-        "codex_api_key" => CODEX,
         "forgejo_pat" => FORGEJO,
-        _ => CODEX_ALT,
+        _ => PAT,
     }
 }
 
-fn kinds_in_cli_list(out: &str, pools: Option<&str>) -> Vec<String> {
+fn kinds_in_cli_list(out: &str) -> Vec<String> {
     let mut kinds: Vec<String> = out
         .lines()
         .filter_map(|line| {
             let mut cells = line.split('\t');
             let kind = cells.nth(1)?;
             let host = cells.nth(3)?;
-            let pooled = CredentialKind::from_wire_name(kind).is_some_and(CredentialKind::is_agent);
-            match (pooled, pools) {
-                (true, Some(_)) => None,
-                (true, None) => Some(format!("{kind}@")),
-                (false, _) => Some(format!("{kind}@{host}")),
-            }
+            Some(format!("{kind}@{host}"))
         })
-        .chain(pools.into_iter().flat_map(cli_pool_members))
         .collect();
     kinds.sort();
     kinds
-}
-
-fn cli_pool_members(out: &str) -> Vec<String> {
-    let mut kind = "";
-    let mut members = Vec::new();
-    for line in out.lines() {
-        if let Some(member) = line.strip_prefix('\t') {
-            if !member.starts_with('\t') {
-                let mut cells = member.split('\t');
-                let label = cells.next().unwrap_or_default();
-                let print = cells.nth(2).unwrap_or_default();
-                members.push(format!("{kind}@{label}@{print}"));
-            }
-        } else {
-            kind = line.split('\t').next().unwrap_or_default();
-        }
-    }
-    members
 }
 
 fn prints_in_cli_list(out: &str) -> Vec<String> {
@@ -803,49 +742,16 @@ fn web_stored_kinds(page: &str) -> Vec<String> {
             let host = parts.nth(1)?;
             Some(format!("{kind}@{host}"))
         })
-        .chain(web_pool_members(page))
         .collect();
     kinds.sort();
     kinds
 }
 
-fn web_pool_members(page: &str) -> impl Iterator<Item = String> + '_ {
-    page.split("id=\"pool-").skip(1).flat_map(|chunk| {
-        let kind = chunk.split('"').next().unwrap_or_default();
-        let section = chunk.split("</section>").next().unwrap_or_default();
-        section
-            .split("<tr role=\"row\" data-state=")
-            .skip(1)
-            .map(move |row| {
-                let label = row
-                    .split("<span class=\"block\">")
-                    .nth(1)
-                    .and_then(|rest| rest.split("</span>").next())
-                    .unwrap_or_default();
-                let print = row
-                    .split("<span class=\"text-meta block break-all font-mono\">")
-                    .nth(1)
-                    .and_then(|rest| rest.split("</span>").next())
-                    .unwrap_or_default();
-                format!("{kind}@{}@{print}", unescape(label))
-            })
-            .collect::<Vec<_>>()
-    })
-}
-
-fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
-}
-
-fn cli_outcome(act: Act, result: &Result<(), CliError>, out: &str, pools: Option<&str>) -> Outcome {
+fn cli_outcome(act: Act, result: &Result<(), CliError>, out: &str) -> Outcome {
     match result {
         Ok(()) => match act {
             Act::ListOwn | Act::ListOther | Act::ListStatic => {
-                Outcome::Listed(kinds_in_cli_list(out, pools))
+                Outcome::Listed(kinds_in_cli_list(out))
             }
             Act::Put(..) | Act::PutHost(..) | Act::PutArgv(..) => {
                 Outcome::Notice("saved".to_owned())
@@ -933,9 +839,6 @@ async fn run_case(rig: &Rig, surface: Surface, case: Case) -> Outcome {
     for kind in case.foreign {
         rig.seed(other.id, kind, value_of(kind)).await;
     }
-    for (kind, label, value) in case.members {
-        rig.seed_labeled(owner.id, kind, Some(label), value).await;
-    }
     if matches!(case.cap, Cap::Revoked) {
         rig.caps
             .revoke(rig.admin, owner.id, CAPABILITY)
@@ -956,7 +859,6 @@ async fn run_case(rig: &Rig, surface: Surface, case: Case) -> Outcome {
     } else {
         case.seed.iter().map(|kind| (*kind).to_owned()).collect()
     };
-    expected.extend(case.members.iter().map(|(kind, ..)| (*kind).to_owned()));
     expected.sort();
     assert_eq!(rig.kinds(owner.id).await, expected, "{surface} {outcome:?}");
     let mut foreign: Vec<String> = case.foreign.iter().map(|k| (*k).to_owned()).collect();
@@ -1046,19 +948,13 @@ async fn cli_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Ou
     no_secret(Surface::Cli, &shown);
     no_hostile_host(Surface::Cli, case.act, &shown);
     assert!(!shown.contains(token), "cli printed its token");
-    let pools = if matches!(case.act, Act::ListOwn | Act::ListOther) && result.is_ok() {
+    if matches!(case.act, Act::ListOwn | Act::ListOther) && result.is_ok() {
         let page = rig.get_page(owner, other, case.act).await;
         for print in prints_in_cli_list(&out) {
             assert!(page.contains(&print), "web page lacks fingerprint {print}");
         }
-        let (listed, shown) = rig.cli(token, &["credential", "pools"], b"").await;
-        assert!(listed.is_ok(), "cli pool listing failed: {listed:?}");
-        no_secret(Surface::Cli, &shown);
-        Some(shown)
-    } else {
-        None
-    };
-    cli_outcome(case.act, &result, &out, pools.as_deref())
+    }
+    cli_outcome(case.act, &result, &out)
 }
 
 impl Rig {
@@ -1073,7 +969,7 @@ impl Rig {
 }
 
 async fn web_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Outcome {
-    let mut reply = match case.act {
+    let reply = match case.act {
         Act::ListOwn => rig.http("GET", "/credentials", owner, "").await,
         Act::ListOther => rig.http("GET", "/credentials", other, "").await,
         Act::Put(kind, value) => {
@@ -1129,7 +1025,6 @@ async fn web_step(rig: &Rig, owner: &Persona, other: &Persona, case: Case) -> Ou
     let shown = format!("{}{}", reply.head, reply.body);
     no_secret(Surface::Web, &shown);
     no_hostile_host(Surface::Web, case.act, &shown);
-    reply.body = (case.web_view)(&reply.body);
     web_outcome(case.act, &reply)
 }
 
@@ -1191,13 +1086,8 @@ const NOT_CONFIGURED: Mode = Mode {
 
 const fn one(kind: &str) -> &'static [&'static str] {
     match kind.as_bytes() {
-        b"anthropic_api_key" => &["anthropic_api_key"],
-        b"claude_subscription_token" => &["claude_subscription_token"],
         b"github_pat" => &["github_pat"],
         b"github_app" => &["github_app"],
-        b"kimi_membership_key" => &["kimi_membership_key"],
-        b"kimi_platform_key" => &["kimi_platform_key"],
-        b"codex_api_key" => &["codex_api_key"],
         b"forgejo_pat" => &["forgejo_pat"],
         _ => &[],
     }
@@ -1234,14 +1124,14 @@ const fn app_verify(cap: Cap) -> Case {
 
 const fn delete_raw(id: &'static str) -> Case {
     Case {
-        seed: &["anthropic_api_key"],
+        seed: &["github_pat"],
         ..case(Act::Delete(Target::Raw(id)))
     }
 }
 
 const fn verify_raw(id: &'static str) -> Case {
     Case {
-        seed: &["anthropic_api_key"],
+        seed: &["github_pat"],
         ..case(Act::Verify(Target::Raw(id)))
     }
 }
@@ -1259,19 +1149,14 @@ macro_rules! rows {
 }
 
 rows! {
-    list_owner: "list/owner", DEFAULT, Case { seed: &["anthropic_api_key", "github_pat"], foreign: &["codex_api_key"], ..case(Act::ListOwn) };
-    list_other: "list/other-user", DEFAULT, Case { seed: &["anthropic_api_key", "github_pat"], foreign: &["codex_api_key"], ..case(Act::ListOther) };
-    list_shows_host: "list/shows-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "github_pat"], foreign: &["codex_api_key"], ..case(Act::ListOwn) };
+    list_owner: "list/owner", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "github_pat"], foreign: &["github_pat"], ..case(Act::ListOwn) };
+    list_other: "list/other-user", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "github_pat"], foreign: &["github_pat"], ..case(Act::ListOther) };
+    list_shows_host: "list/shows-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "github_pat"], foreign: &["github_pat"], ..case(Act::ListOwn) };
     list_empty: "list/empty", DEFAULT, case(Act::ListOwn);
     list_not_configured: "list/not-configured", NOT_CONFIGURED, case(Act::ListOwn);
     list_static: "list/static-client-token", DEFAULT, Case { web_absent: true, ..case(Act::ListStatic) };
-    put_anthropic: "put/anthropic_api_key", DEFAULT, put_ok("anthropic_api_key", ANT, Cap::Never);
-    put_claude: "put/claude_subscription_token", DEFAULT, put_ok("claude_subscription_token", CLAUDE, Cap::Never);
     put_pat: "put/github_pat", DEFAULT, put_ok("github_pat", PAT, Cap::Never);
     put_app: "put/github_app", DEFAULT, put_ok("github_app", APP, Cap::Held);
-    put_kimi_member: "put/kimi_membership_key", DEFAULT, put_ok("kimi_membership_key", KIMI_MEMBER, Cap::Never);
-    put_kimi_platform: "put/kimi_platform_key", DEFAULT, put_ok("kimi_platform_key", KIMI_PLATFORM, Cap::Never);
-    put_codex: "put/codex_api_key", DEFAULT, put_ok("codex_api_key", CODEX, Cap::Never);
     put_forgejo: "put/forgejo_pat", DEFAULT, Case { forgejo_host: true, done: &["forgejo_pat"], saved: Some(("forgejo_pat", FORGEJO)), ..case(Act::PutHost("forgejo_pat", FORGEJO_HOST, FORGEJO.as_bytes())) };
     put_forgejo_folded: "put/forgejo_pat-host-case-folded", DEFAULT, Case { forgejo_host: true, done: &["forgejo_pat"], saved: Some(("forgejo_pat", FORGEJO)), ..case(Act::PutHost("forgejo_pat", "GIT.Example.com", FORGEJO.as_bytes())) };
     put_forgejo_unregistered: "put/forgejo_pat-unregistered-host", DEFAULT, Case { forgejo_host: true, ..case(Act::PutHost("forgejo_pat", UNREGISTERED_HOST, FORGEJO.as_bytes())) };
@@ -1279,30 +1164,30 @@ rows! {
     put_forgejo_no_host: "put/forgejo_pat-no-host", DEFAULT, Case { forgejo_host: true, ..put_refused("forgejo_pat", FORGEJO.as_bytes()) };
     put_pat_other_host: "put/github_pat-other-host", DEFAULT, Case { done: &["github_pat"], ..case(Act::PutHost("github_pat", FORGEJO_HOST, PAT.as_bytes())) };
     put_pat_explicit_host: "put/github_pat-explicit-host", DEFAULT, Case { done: &["github_pat"], saved: Some(("github_pat", PAT)), ..case(Act::PutHost("github_pat", "GitHub.com", PAT.as_bytes())) };
-    put_replace: "put/replace-existing", DEFAULT, Case { seed: &["anthropic_api_key"], done: &["anthropic_api_key"], saved: Some(("anthropic_api_key", ANT_NEW)), ..case(Act::Put("anthropic_api_key", ANT_NEW.as_bytes())) };
+    put_replace: "put/replace-existing", DEFAULT, Case { seed: &["github_pat"], done: &["github_pat"], saved: Some(("github_pat", PAT_NEW)), ..case(Act::Put("github_pat", PAT_NEW.as_bytes())) };
     put_classic: "put/github_pat-classic", DEFAULT, put_refused("github_pat", CLASSIC.as_bytes());
     put_gh_rejects: "put/github_pat-github-refuses", DEFAULT, Case { github: Gh::Rejects, ..put_refused("github_pat", PAT.as_bytes()) };
     put_gh_unavailable: "put/github_pat-github-unavailable", DEFAULT, Case { github: Gh::Unavailable, ..put_refused("github_pat", PAT.as_bytes()) };
     put_app_no_cap: "put/github_app-no-capability", DEFAULT, put_refused("github_app", APP.as_bytes());
     put_app_non_numeric: "put/github_app-non-numeric", DEFAULT, Case { cap: Cap::Held, ..put_refused("github_app", NON_NUMERIC.as_bytes()) };
     put_app_zero: "put/github_app-leading-zero", DEFAULT, Case { cap: Cap::Held, ..put_refused("github_app", LEADING_ZERO.as_bytes()) };
-    put_unknown_kind: "put/unknown-kind", DEFAULT, put_refused("gitlab_pat", ANT.as_bytes());
-    put_short: "put/too-short", DEFAULT, put_refused("anthropic_api_key", SHORT.as_bytes());
-    put_space: "put/inner-space", DEFAULT, put_refused("anthropic_api_key", INNER_SPACE.as_bytes());
-    put_newline: "put/inner-newline", DEFAULT, put_refused("anthropic_api_key", INNER_NEWLINE.as_bytes());
-    put_empty: "put/empty", DEFAULT, put_refused("anthropic_api_key", b"");
-    put_over_cap: "put/over-cap", DEFAULT, put_refused("anthropic_api_key", &[b'a'; 513]);
-    put_trailing_newline: "put/trailing-newline", DEFAULT, Case { done: &["anthropic_api_key"], saved: Some(("anthropic_api_key", ANT)), ..case(Act::Put("anthropic_api_key", b"sk-ant-api03-abcdefghijklmnopqrstuv\n")) };
-    put_trailing_crlf: "put/trailing-crlf", DEFAULT, Case { done: &["anthropic_api_key"], saved: Some(("anthropic_api_key", ANT)), ..case(Act::Put("anthropic_api_key", b"sk-ant-api03-abcdefghijklmnopqrstuv\r\n")) };
-    put_non_utf8: "put/non-utf8", DEFAULT, Case { web_absent: true, ..put_refused("anthropic_api_key", b"sk-ant-api03-abcdefghij\xff\xfeklmnopqrstuv") };
-    put_argv: "put/secret-in-argv", DEFAULT, Case { web_absent: true, ..case(Act::PutArgv("anthropic_api_key", ANT)) };
-    delete_own: "delete/own", DEFAULT, Case { seed: &["anthropic_api_key", "codex_api_key"], done: &["codex_api_key"], ..case(Act::Delete(Target::Own("anthropic_api_key"))) };
-    delete_foreign: "delete/other-users-credential", DEFAULT, Case { seed: &["anthropic_api_key"], foreign: &["codex_api_key"], ..case(Act::Delete(Target::Foreign("codex_api_key"))) };
+    put_unknown_kind: "put/unknown-kind", DEFAULT, put_refused("gitlab_pat", PAT.as_bytes());
+    put_short: "put/too-short", DEFAULT, put_refused("github_pat", SHORT.as_bytes());
+    put_space: "put/inner-space", DEFAULT, put_refused("github_pat", INNER_SPACE.as_bytes());
+    put_newline: "put/inner-newline", DEFAULT, put_refused("github_pat", INNER_NEWLINE.as_bytes());
+    put_empty: "put/empty", DEFAULT, put_refused("github_pat", b"");
+    put_over_cap: "put/over-cap", DEFAULT, put_refused("github_pat", &[b'a'; 513]);
+    put_trailing_newline: "put/trailing-newline", DEFAULT, Case { done: &["github_pat"], saved: Some(("github_pat", PAT)), ..case(Act::Put("github_pat", b"github_pat_11ABCDEFG0abcdefghijklmnop\n")) };
+    put_trailing_crlf: "put/trailing-crlf", DEFAULT, Case { done: &["github_pat"], saved: Some(("github_pat", PAT)), ..case(Act::Put("github_pat", b"github_pat_11ABCDEFG0abcdefghijklmnop\r\n")) };
+    put_non_utf8: "put/non-utf8", DEFAULT, Case { web_absent: true, ..put_refused("github_pat", b"github_pat_11ABCDEFG0abcd\xff\xfeefghijklmnop") };
+    put_argv: "put/secret-in-argv", DEFAULT, Case { web_absent: true, ..case(Act::PutArgv("github_pat", PAT)) };
+    delete_own: "delete/own", DEFAULT, Case { forgejo_host: true, seed: &["github_pat", "forgejo_pat"], done: &["forgejo_pat"], ..case(Act::Delete(Target::Own("github_pat"))) };
+    delete_foreign: "delete/other-users-credential", DEFAULT, Case { seed: &["github_pat"], foreign: &["github_pat"], ..case(Act::Delete(Target::Foreign("github_pat"))) };
     delete_unknown: "delete/unknown-id", DEFAULT, delete_raw("999999");
     delete_non_numeric: "delete/non-numeric-id", DEFAULT, delete_raw("abc");
     delete_negative: "delete/negative-id", DEFAULT, delete_raw("-1");
     delete_over_i64: "delete/id-over-i64", DEFAULT, delete_raw("18446744073709551615");
-    delete_forgejo_host: "delete/forgejo_pat-with-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "codex_api_key"], done: &["codex_api_key"], ..case(Act::DeleteHost(Target::Own("forgejo_pat"), FORGEJO_HOST)) };
+    delete_forgejo_host: "delete/forgejo_pat-with-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat", "github_pat"], done: &["github_pat"], ..case(Act::DeleteHost(Target::Own("forgejo_pat"), FORGEJO_HOST)) };
     delete_forgejo_wrong_host: "delete/forgejo_pat-wrong-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat"], ..case(Act::DeleteHost(Target::Own("forgejo_pat"), OTHER_HOST)) };
     delete_forgejo_no_host: "delete/forgejo_pat-no-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat"], ..case(Act::Delete(Target::Own("forgejo_pat"))) };
     delete_forgejo_hostile: "delete/forgejo_pat-hostile-host", DEFAULT, Case { forgejo_host: true, seed: &["forgejo_pat"], ..case(Act::DeleteHost(Target::Own("forgejo_pat"), HOSTILE_HOST)) };
@@ -1313,27 +1198,16 @@ rows! {
     verify_foreign: "verify/other-users-credential", DEFAULT, Case { foreign: &["github_pat"], ..case(Act::Verify(Target::Foreign("github_pat"))) };
     verify_unknown: "verify/unknown-id", DEFAULT, verify_raw("999999");
     verify_non_numeric: "verify/non-numeric-id", DEFAULT, verify_raw("abc");
-    verify_no_verifier: "verify/anthropic_api_key", DEFAULT, verify_seeded("anthropic_api_key", Gh::Accepts);
     verify_app_no_job: "verify/github_app-no-job", DEFAULT, app_verify(Cap::Held);
     verify_app_no_cap: "verify/github_app-no-capability", DEFAULT, app_verify(Cap::Revoked);
     verify_app_no_lane: "verify/github_app-no-lane", NO_LANE, app_verify(Cap::Held);
 }
 
-const CLI_LIST_FIXTURE: &str = "1\tclaude_subscription_token\tfp1\t-\t-\t-\n2\tclaude_subscription_token\tfp2\t-\t-\t-\n3\tforgejo_pat\tfp3\t-\t-\tgit.example.com\n";
+const CLI_LIST_FIXTURE: &str =
+    "1\tgithub_pat\tfp1\t-\t-\tgithub.com\n3\tforgejo_pat\tfp3\t-\t-\tgit.example.com\n";
 
-const CLI_POOLS_FIXTURE: &str = "claude_subscription_token\t2 of 8\n\twork\t1\tNo data\tfp1\tnever observed\n\t\t5h\tOk\t-\t-\t-\n\tR&D <x>\t2\tNo data\tfp2\tnever observed\n";
-
-fn web_page_fixture(first: &str) -> String {
-    let row = |label: &str, print: &str| {
-        format!(
-            "<tr role=\"row\" data-state=\"Ok\"><td role=\"cell\" data-label=\"Status\"><span class=\"status\">Ok</span></td><th class=\"pool-credential\" scope=\"row\"><div><span class=\"block\">{label}</span><span class=\"text-meta block break-all font-mono\">{print}</span></div></th></tr>"
-        )
-    };
-    format!(
-        "<tr data-kind=\"forgejo_pat\" data-host=\"git.example.com\"><span class=\"badge-success\"></span></tr><section id=\"pool-claude_subscription_token\" aria-labelledby=\"x\"><table>{}{}</table></section>",
-        row(first, "fp1"),
-        row("R&amp;D &lt;x&gt;", "fp2")
-    )
+fn web_page_fixture() -> String {
+    "<tr data-kind=\"github_pat\" data-host=\"github.com\"><span class=\"badge-success\"></span></tr><tr data-kind=\"forgejo_pat\" data-host=\"git.example.com\"><span class=\"badge-success\"></span></tr><tr data-kind=\"github_app\" data-host=\"github.com\"><span class=\"badge-muted\"></span></tr>".to_owned()
 }
 
 fn mismatched(cli: &[String], web: &[String]) -> Vec<String> {
@@ -1345,168 +1219,15 @@ fn mismatched(cli: &[String], web: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn both_surfaces_key_pool_members_by_kind_label_and_fingerprint() {
-    let cli = kinds_in_cli_list(CLI_LIST_FIXTURE, Some(CLI_POOLS_FIXTURE));
-    let web = web_stored_kinds(&web_page_fixture("work"));
+fn both_surfaces_key_credentials_by_kind_and_host() {
+    let cli = kinds_in_cli_list(CLI_LIST_FIXTURE);
+    let web = web_stored_kinds(&web_page_fixture());
     assert_eq!(
         cli,
-        vec![
-            "claude_subscription_token@R&D <x>@fp2",
-            "claude_subscription_token@work@fp1",
-            "forgejo_pat@git.example.com",
-        ]
+        vec!["forgejo_pat@git.example.com", "github_pat@github.com"]
     );
     assert_eq!(web, cli);
     assert_eq!(mismatched(&cli, &web).len(), 0);
-}
-
-const LABELED_POOL: &[(&str, &str, &str)] = &[
-    ("claude_subscription_token", "work", CLAUDE_WORK),
-    ("claude_subscription_token", "spare", CLAUDE_SPARE),
-];
-
-const LABELED_LIST: Case = Case {
-    seed: &["anthropic_api_key"],
-    members: LABELED_POOL,
-    ..case(Act::ListOwn)
-};
-
-fn swap_work_for_spare(page: &str) -> String {
-    page.replacen(
-        "<span class=\"block\">work</span>",
-        "<span class=\"block\">spare</span>",
-        1,
-    )
-}
-
-fn drop_work_label(page: &str) -> String {
-    page.replacen(
-        "<span class=\"block\">work</span>",
-        "<span class=\"block\"></span>",
-        1,
-    )
-}
-
-fn exchange_work_and_spare(page: &str) -> String {
-    page.replacen(
-        "<span class=\"block\">work</span>",
-        "<span class=\"block\">\u{0}</span>",
-        1,
-    )
-    .replacen(
-        "<span class=\"block\">spare</span>",
-        "<span class=\"block\">work</span>",
-        1,
-    )
-    .replacen(
-        "<span class=\"block\">\u{0}</span>",
-        "<span class=\"block\">spare</span>",
-        1,
-    )
-}
-
-async fn live_labeled_list(pool: PgPool, web_view: fn(&str) -> String) -> (Outcome, Outcome) {
-    let rig = Box::pin(Rig::start(pool, DEFAULT)).await;
-    let case = Case {
-        web_view,
-        ..LABELED_LIST
-    };
-    let cli = run_case(&rig, Surface::Cli, case).await;
-    let web = run_case(&rig, Surface::Web, case).await;
-    (cli, web)
-}
-
-fn pooled(kind: &str, label: &str, value: &str) -> String {
-    format!(
-        "{kind}@{label}@{}",
-        fingerprint(&Secret::new(value.to_owned()))
-    )
-}
-
-fn member(label: &str, value: &str) -> String {
-    pooled("claude_subscription_token", label, value)
-}
-
-fn seeded_api_key() -> String {
-    pooled(
-        "anthropic_api_key",
-        "default",
-        value_of("anthropic_api_key"),
-    )
-}
-
-fn listed(outcome: &Outcome) -> Vec<String> {
-    match outcome {
-        Outcome::Listed(keys) => keys.clone(),
-        other => vec![format!("not a listing: {other:?}")],
-    }
-}
-
-#[sqlx::test]
-async fn live_list_compares_two_labeled_members_of_one_pool(pool: PgPool) {
-    let (cli, web) = live_labeled_list(pool, str::to_owned).await;
-    let want = vec![
-        seeded_api_key(),
-        member("spare", CLAUDE_SPARE),
-        member("work", CLAUDE_WORK),
-    ];
-    assert_eq!(listed(&cli), want);
-    assert_eq!(listed(&web), want);
-    assert!(agree(&cli, &web), "cli {cli:?} web {web:?}");
-}
-
-#[sqlx::test]
-async fn live_list_goes_red_when_the_web_swaps_a_label(pool: PgPool) {
-    let (cli, web) = live_labeled_list(pool, swap_work_for_spare).await;
-    assert!(!agree(&cli, &web), "swap passed: cli {cli:?} web {web:?}");
-    assert_eq!(
-        listed(&web),
-        vec![
-            seeded_api_key(),
-            member("spare", CLAUDE_SPARE),
-            member("spare", CLAUDE_WORK),
-        ]
-    );
-}
-
-#[sqlx::test]
-async fn live_list_goes_red_when_the_web_drops_a_label(pool: PgPool) {
-    let (cli, web) = live_labeled_list(pool, drop_work_label).await;
-    assert!(!agree(&cli, &web), "drop passed: cli {cli:?} web {web:?}");
-    assert_eq!(
-        mismatched(&listed(&cli), &listed(&web)),
-        vec![member("", CLAUDE_WORK), member("work", CLAUDE_WORK),]
-    );
-}
-
-#[sqlx::test]
-async fn live_list_goes_red_when_the_web_exchanges_two_labels(pool: PgPool) {
-    let (cli, web) = live_labeled_list(pool, exchange_work_and_spare).await;
-    assert!(
-        !agree(&cli, &web),
-        "exchange passed: cli {cli:?} web {web:?}"
-    );
-    let mut want = vec![
-        member("spare", CLAUDE_SPARE),
-        member("spare", CLAUDE_WORK),
-        member("work", CLAUDE_SPARE),
-        member("work", CLAUDE_WORK),
-    ];
-    want.sort();
-    assert_eq!(mismatched(&listed(&cli), &listed(&web)), want);
-}
-
-#[test]
-fn a_label_the_surfaces_disagree_on_is_reported_as_a_mismatch() {
-    let cli = kinds_in_cli_list(CLI_LIST_FIXTURE, Some(CLI_POOLS_FIXTURE));
-    let web = web_stored_kinds(&web_page_fixture("home"));
-    assert_eq!(
-        mismatched(&cli, &web),
-        vec![
-            "claude_subscription_token@home@fp1".to_owned(),
-            "claude_subscription_token@work@fp1".to_owned(),
-        ]
-    );
 }
 
 #[test]
@@ -1582,15 +1303,15 @@ async fn the_web_page_renders_every_notice_text(pool: PgPool) {
 }
 
 const HOSTILE: &[&str] = &[
-    "sk-ant-api03-\rHOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\r\nHOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\u{85}HOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\u{2028}HOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\0HOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\u{1b}[31mHOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-\u{202e}HOSTILE-abcdefghijklmnop",
-    "sk-ant-api03-HOSTILE-\u{e9}\u{4e2d}-abcdefghijklmnop",
-    "sk-ant-api03-HOSTILE ABCDEFGHIJKLMNOP",
+    "github_pat_\rHOSTILE-abcdefghijklmnop",
+    "github_pat_\r\nHOSTILE-abcdefghijklmnop",
+    "github_pat_\u{85}HOSTILE-abcdefghijklmnop",
+    "github_pat_\u{2028}HOSTILE-abcdefghijklmnop",
+    "github_pat_\0HOSTILE-abcdefghijklmnop",
+    "github_pat_\u{1b}[31mHOSTILE-abcdefghijklmnop",
+    "github_pat_\u{202e}HOSTILE-abcdefghijklmnop",
+    "github_pat_HOSTILE-\u{e9}\u{4e2d}-abcdefghijklmnop",
+    "github_pat_HOSTILE ABCDEFGHIJKLMNOP",
     "ghp_HOSTILE_abcdefghijklmnopqrstuvwxyz0123456789",
     "github_pat_HOSTILE_abcdefghijklmnop",
 ];
@@ -1636,12 +1357,7 @@ fn shown_of(result: &(Result<(), CliError>, String)) -> String {
 async fn a_hostile_secret_on_stdin_never_reaches_output_through_the_real_server(pool: PgPool) {
     let rig = Rig::start(pool, DEFAULT).await;
     let who = rig.persona("olive-hostile", 'h').await;
-    for kind in [
-        "anthropic_api_key",
-        "github_pat",
-        "github_app",
-        "gitlab_pat",
-    ] {
+    for kind in ["github_pat", "github_app", "gitlab_pat"] {
         for secret in HOSTILE {
             for github in [Gh::Accepts, Gh::Rejects, Gh::Unavailable] {
                 rig.github.set(github);
@@ -1663,26 +1379,26 @@ async fn a_secret_given_as_an_argument_is_refused_without_an_echo(pool: PgPool) 
             vec![
                 "credential".into(),
                 "put".into(),
-                "anthropic_api_key".into(),
+                "github_pat".into(),
                 (*secret).into(),
             ],
             vec![
                 "credential".into(),
                 "put".into(),
-                "anthropic_api_key".into(),
+                "github_pat".into(),
                 format!("--value={secret}"),
             ],
             vec![
                 "credential".into(),
                 "put".into(),
-                "anthropic_api_key".into(),
+                "github_pat".into(),
                 "--value".into(),
                 (*secret).into(),
             ],
             vec![
                 "credential".into(),
                 "put".into(),
-                "anthropic_api_key".into(),
+                "github_pat".into(),
                 "-v".into(),
                 (*secret).into(),
             ],
@@ -1732,17 +1448,13 @@ async fn a_secret_given_as_an_argument_is_refused_without_an_echo(pool: PgPool) 
 async fn an_oversize_or_non_utf8_stdin_is_refused_without_an_echo(pool: PgPool) {
     let rig = Rig::start(pool, DEFAULT).await;
     let who = rig.persona("olive-size", 's').await;
-    let mut big = b"sk-ant-api03-HOSTILE-".to_vec();
+    let mut big = b"github_pat_HOSTILE-".to_vec();
     big.resize(100_000, b'a');
-    let mut bad = b"sk-ant-api03-HOSTILE-".to_vec();
+    let mut bad = b"github_pat_HOSTILE-".to_vec();
     bad.extend_from_slice(&[0xff, 0xfe]);
     for stdin in [big, bad] {
         let result = rig
-            .cli(
-                &who.token,
-                &["credential", "put", "anthropic_api_key"],
-                &stdin,
-            )
+            .cli(&who.token, &["credential", "put", "github_pat"], &stdin)
             .await;
         let shown = shown_of(&result);
         assert!(!shown.contains("HOSTILE"), "{shown}");
@@ -1758,7 +1470,7 @@ async fn a_refused_connection_does_not_print_the_secret() {
         let (result, out) = run_cli(
             "127.0.0.1:1".parse().unwrap(),
             CLIENT_TOKEN,
-            &["credential", "put", "anthropic_api_key"],
+            &["credential", "put", "github_pat"],
             secret.as_bytes(),
         )
         .await;
@@ -1840,8 +1552,6 @@ fn hostile_info(secret: &str) -> CredentialInfo {
         login: Some(format!("\u{202e}login\u{85}{secret}")),
         expires_at_ms: Some(EXPIRY_MS.unsigned_abs()),
         host: String::new(),
-        label: None,
-        priority: None,
     }
 }
 
@@ -1877,12 +1587,9 @@ const CODES: &[Code] = &[
 
 #[tokio::test]
 async fn a_server_message_that_echoes_the_secret_is_never_printed_on_any_rpc() {
-    let secret = "sk-ant-api03-ECHOED-abcdefghijklmnop";
+    let secret = "github_pat_ECHOED-abcdefghijklmnop";
     let calls: [(&[&str], &[u8]); 4] = [
-        (
-            &["credential", "put", "anthropic_api_key"],
-            secret.as_bytes(),
-        ),
+        (&["credential", "put", "github_pat"], secret.as_bytes()),
         (&["credential", "list"], b""),
         (&["credential", "delete", "7"], b""),
         (&["credential", "verify", "7"], b""),
@@ -1908,7 +1615,7 @@ async fn hostile_reply_fields_are_stripped_and_redacted_on_every_success_path() 
         secret: CLIENT_TOKEN.to_owned(),
     });
     let calls: [(&[&str], &[u8]); 4] = [
-        (&["credential", "put", "anthropic_api_key"], ANT.as_bytes()),
+        (&["credential", "put", "github_pat"], PAT.as_bytes()),
         (&["credential", "list"], b""),
         (&["credential", "delete", "7"], b""),
         (&["credential", "verify", "7"], b""),
@@ -1933,23 +1640,17 @@ async fn hostile_reply_fields_are_stripped_and_redacted_on_every_success_path() 
 async fn a_secret_of_exactly_the_cap_is_saved_and_one_byte_more_is_refused(pool: PgPool) {
     let rig = Rig::start(pool, DEFAULT).await;
     let who = rig.persona("olive-cap", 'd').await;
-    let exact = vec![b'a'; fleet_proto::MAX_CREDENTIAL_VALUE_BYTES];
+    let mut exact = b"github_pat_".to_vec();
+    exact.resize(fleet_proto::MAX_CREDENTIAL_VALUE_BYTES, b'a');
     let (result, _) = rig
-        .cli(
-            &who.token,
-            &["credential", "put", "anthropic_api_key"],
-            &exact,
-        )
+        .cli(&who.token, &["credential", "put", "github_pat"], &exact)
         .await;
     result.unwrap();
-    assert_eq!(
-        rig.kinds(who.id).await,
-        vec!["anthropic_api_key".to_owned()]
-    );
+    assert_eq!(rig.kinds(who.id).await, vec!["github_pat".to_owned()]);
     let mut over = exact.clone();
     over.push(b'a');
     let (result, _) = rig
-        .cli(&who.token, &["credential", "put", "codex_api_key"], &over)
+        .cli(&who.token, &["credential", "put", "github_pat"], &over)
         .await;
     assert!(matches!(
         result,

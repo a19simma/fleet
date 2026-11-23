@@ -595,8 +595,6 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetCredentials", "ListCredentials:scoped"),
     ("FleetCredentials", "DeleteCredential:scoped"),
     ("FleetCredentials", "VerifyCredential:scoped"),
-    ("FleetCredentialPools", "ListCredentialPools:scoped"),
-    ("FleetCredentialPools", "EnableCredential:scoped"),
     ("FleetRepos", "AddRepo:scoped"),
     ("FleetRepos", "ListRepos:scoped"),
     ("FleetRepos", "RemoveRepo:scoped"),

@@ -79,7 +79,6 @@ struct FileConfig {
     box_name: Option<String>,
     dedupe_window_secs: Option<u64>,
     claude_bin: Option<PathBuf>,
-    kimi_bin: Option<PathBuf>,
     gh_bin: Option<PathBuf>,
     disposable: Option<bool>,
     host_netns_attested: Option<bool>,
@@ -177,15 +176,12 @@ pub struct Config {
     /// must be absolute: a relative or unset value fails the load with
     /// [`CLAUDE_BIN_NOT_ABSOLUTE`], because the job unit cannot reach a per-user install.
     pub claude_bin: PathBuf,
-    /// Kimi Code binary that runs `kimi` jobs, `kimi` when unset. Use an absolute path when the
-    /// job user has no `kimi` in its `PATH`.
-    pub kimi_bin: PathBuf,
     /// GitHub CLI binary that opens pull requests. It is an absolute path: a relative value
     /// fails the load. When the key is unset, the first `gh` in `/usr/local/bin`, `/usr/bin`,
     /// `/opt/homebrew/bin` and `/bin` is used, else `/usr/bin/gh`. No job looks `gh` up in `PATH`.
     pub gh_bin: PathBuf,
     /// True when the box is disposable. Only then a Job without a Profile runs with permission
-    /// checks off, and only then a Kimi job runs.
+    /// checks off.
     pub disposable: bool,
     /// Operator attestation that fleetd runs in the host network namespace. Default `false`.
     ///
@@ -475,9 +471,6 @@ impl Config {
                 file.dedupe_window_secs.unwrap_or(DEFAULT_DEDUPE_SECS),
             ),
             claude_bin: resolve_claude_bin(file.claude_bin, agent_launcher)?,
-            kimi_bin: file
-                .kimi_bin
-                .unwrap_or_else(|| PathBuf::from(crate::agent::kimi::DEFAULT_PROGRAM)),
             gh_bin: resolve_gh_bin(file.gh_bin)?,
             disposable: file.disposable.unwrap_or(false),
             host_netns_attested: file.host_netns_attested.unwrap_or(false),
@@ -1425,10 +1418,8 @@ mod tests {
             cfg.require_host_netns(),
             Err(TelemetryRefused::HostNetnsUnattested)
         );
-        assert_eq!(cfg.kimi_bin, PathBuf::from("kimi"));
-        let file = "claude_bin = \"/opt/claude\"\nkimi_bin = \"/opt/kimi\"\ngh_bin = \"/opt/gh\"\ndisposable = true\n";
+        let file = "claude_bin = \"/opt/claude\"\ngh_bin = \"/opt/gh\"\ndisposable = true\n";
         let cfg = Config::resolve(Some(file), &env_of(&[])).unwrap();
-        assert_eq!(cfg.kimi_bin, PathBuf::from("/opt/kimi"));
         assert_eq!(cfg.claude_bin, PathBuf::from("/opt/claude"));
         assert_eq!(cfg.gh_bin, PathBuf::from("/opt/gh"));
         assert!(cfg.disposable);

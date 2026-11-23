@@ -1,4 +1,4 @@
-//! Wall clock for Credential limit state (ADR-0086).
+//! Wall clock for the login limit backoff (ADR-0116, ADR-0118).
 //!
 //! Production reads [`SystemTime`] through [`SystemClock`]; tests inject a [`ManualClock`].
 

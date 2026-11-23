@@ -3,8 +3,7 @@
 //! A [`Capture`] starts when the agent launches and ends when it exits. For a Claude job with a
 //! receiver it drains the OTLP bodies the receiver queued, stamps each with its arrival time on
 //! the job clock, parses it and maps the events to spans through a [`Collector`]. When a
-//! [`BgFactory`] is set it also watches pueue for background tasks. For a Kimi job it reads the
-//! session `wire.jsonl` under the job's `KIMI_CODE_HOME` after the agent exits. [`Gathered`]
+//! [`BgFactory`] is set it also watches pueue for background tasks. [`Gathered`]
 //! holds everything; [`Gathered::request`] runs the core aggregate and builds the
 //! `ReportTiming` request, which a [`TimingSink`] sends.
 //!
@@ -16,19 +15,12 @@
 //! of a tool by up to the exporter interval. The parser keeps no `run_in_background` flag
 //! either, so a background `Bash` call from `OTel` maps as foreground shell time.
 //!
-//! The Kimi `wire.jsonl` field names are unverified (see [`crate::wire_timing`]), and its
-//! timestamps are read as Unix milliseconds. A span that does not fall inside the job window
-//! after that shift is dropped.
-//!
 //! No flush handle reaches this module: the receiver lives in the launcher's process handle.
 //! The drain waits for a quiet period instead, and ends at a deadline.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
 use std::future::Future;
-use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -52,7 +44,6 @@ use crate::otel_parse::{ClaudeEvent, MAX_DECISIONS, MAX_DURATION_MS, Observed, S
 use crate::poller::{TimingOutcome, TimingReportError, TimingReporter, TimingTransport};
 use crate::runner::TelemetryCapture;
 use crate::shell_timing::{ShellInput, ShellRecord, ShellRecorder};
-use crate::wire_timing::parse_wire;
 
 /// Longest `Observed.id` the wiring passes to the mapper, in bytes. A longer id is dropped, so
 /// the mapper's id set never holds a long key and the event is not deduplicated.
@@ -68,23 +59,9 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most bodies one final drain takes after the stop signal.
 pub const MAX_FINAL_DRAIN: usize = 1024;
 
-/// Most bytes read from one Kimi `wire.jsonl`.
-pub const MAX_WIRE_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Most `wire.jsonl` files read for one job.
-pub const MAX_WIRE_FILES: usize = 8;
-
-/// Most directory entries the `wire.jsonl` search visits.
-pub const MAX_WIRE_SCAN_ENTRIES: usize = 512;
-
-/// Deepest directory the `wire.jsonl` search enters.
-pub const MAX_WIRE_SCAN_DEPTH: usize = 6;
-
-const WIRE_FILE_NAME: &str = "wire.jsonl";
 const API_NAME: &str = "api_request";
 const TOOL_FALLBACK_NAME: &str = "tool";
 const BG_SPAN_NAME: &str = "pueue task";
-const WIRE_SPAN_NAME: &str = "llm.request";
 
 /// A fixed-text reason capture lost or cut something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -104,8 +81,6 @@ pub enum Note {
     BgUnavailable,
     /// The pueue watch task failed.
     BgLost,
-    /// The Kimi wire log could not be read.
-    WireUnreadable,
     /// A record failed wire validation and was dropped.
     RecordRejected,
     /// The report was not stored: it failed, timed out or could not be attempted.
@@ -128,7 +103,6 @@ impl Note {
             }
             Self::BgUnavailable => "timing note: background task watch could not start",
             Self::BgLost => "timing note: background task watch failed",
-            Self::WireUnreadable => "timing note: agent wire log could not be read",
             Self::RecordRejected => {
                 "timing note: a timing record failed validation and was dropped"
             }
@@ -481,7 +455,6 @@ pub struct Capture {
     shared: Arc<Shared>,
     drain: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
     bg: Option<(oneshot::Sender<()>, JoinHandle<BgReport>)>,
-    redactor: Redactor,
     quiet: Duration,
     deadline: Duration,
 }
@@ -577,7 +550,6 @@ impl Capture {
             shared,
             drain,
             bg,
-            redactor: redactor.clone(),
             quiet: wiring.quiet,
             deadline: wiring.deadline.min(MAX_FLUSH_DEADLINE),
         }
@@ -603,8 +575,8 @@ impl Capture {
     /// Ends capture after the agent exits.
     ///
     /// Waits for the OTLP stream to go quiet or the deadline, stops the pueue watch with
-    /// [`EndedBy::JobExit`], and reads the Kimi wire log under `kimi_home` when given.
-    pub async fn stop(mut self, kimi_home: Option<&Path>) -> Gathered {
+    /// [`EndedBy::JobExit`].
+    pub async fn stop(mut self) -> Gathered {
         let agent_end_ms = ms_since(self.t0, Instant::now());
         let incomplete = self.drain.is_some() && self.quiesce().await;
         let drained = self.drain.take();
@@ -626,7 +598,6 @@ impl Capture {
                 Err(_) => bg_lost = true,
             }
         }
-        let wire = kimi_home.map(|home| read_wire(home, self.unix_start_ms, &self.redactor));
         let Self {
             shared,
             agent_start_ms,
@@ -644,7 +615,7 @@ impl Capture {
                     .unwrap_or_else(PoisonError::into_inner)
             },
         );
-        let (mut spans, shells, mut notes) = collector.finish();
+        let (spans, shells, mut notes) = collector.finish();
         if incomplete {
             notes.insert(Note::FlushIncomplete);
         }
@@ -653,21 +624,6 @@ impl Capture {
         }
         if bg_overflow {
             notes.insert(Note::ShellsCapped);
-        }
-        match wire {
-            Some(Ok(extra)) => {
-                for span in extra {
-                    if spans.len() >= MAX_SPANS {
-                        notes.insert(Note::SpansCapped);
-                        break;
-                    }
-                    spans.push(span);
-                }
-            }
-            Some(Err(())) => {
-                notes.insert(Note::WireUnreadable);
-            }
-            None => {}
         }
         let mut notes: Vec<Note> = notes.into_iter().collect();
         notes.sort();
@@ -682,59 +638,6 @@ impl Capture {
             notes,
         }
     }
-}
-
-fn find_wire_files(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0_usize)];
-    let mut visited = 0_usize;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_WIRE_SCAN_ENTRIES || found.len() >= MAX_WIRE_FILES {
-                return found;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() && depth < MAX_WIRE_SCAN_DEPTH {
-                stack.push((entry.path(), depth + 1));
-            } else if kind.is_file() && entry.file_name() == WIRE_FILE_NAME {
-                found.push(entry.path());
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-fn read_wire(home: &Path, unix_start_ms: u64, redactor: &Redactor) -> Result<Vec<NamedSpan>, ()> {
-    let mut out = Vec::new();
-    for path in find_wire_files(home) {
-        let file = File::open(&path).map_err(|_| ())?;
-        let parsed = parse_wire(BufReader::new(file.take(MAX_WIRE_FILE_BYTES))).map_err(|_| ())?;
-        for span in parsed.spans {
-            let start = span.interval.start_ms().saturating_sub(unix_start_ms);
-            let end = span.interval.end_ms().saturating_sub(unix_start_ms);
-            if span.interval.end_ms() <= unix_start_ms || end > MAX_DURATION_MS {
-                continue;
-            }
-            if let Ok(interval) = Interval::new(start, end) {
-                out.push(NamedSpan {
-                    span: Span {
-                        kind: span.kind,
-                        interval,
-                    },
-                    name: one_line(redactor, WIRE_SPAN_NAME, WIRE_SPAN_NAME),
-                    tool_use_id: None,
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Everything capture collected, ready to become a request.
@@ -1463,7 +1366,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         tx.send(body(&[api_record(5)])).await.expect("send");
         tx.send(b"not json".to_vec()).await.expect("send");
-        let gathered = capture.stop(None).await;
+        let gathered = capture.stop().await;
         assert_eq!(gathered.spans.len(), 1);
         assert!(gathered.notes.contains(&Note::BodyUnparsable));
         assert!(!gathered.notes.contains(&Note::FlushIncomplete));
@@ -1488,7 +1391,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         });
-        let gathered = capture.stop(None).await;
+        let gathered = capture.stop().await;
         pump.abort();
         assert!(gathered.notes.contains(&Note::FlushIncomplete));
     }
@@ -1497,28 +1400,8 @@ mod tests {
     async fn a_capture_with_no_receiver_still_stops_with_no_spans() {
         let wiring = wiring_for_test(10, 100);
         let capture = Capture::start(&wiring, Instant::now(), &Redactor::default(), None).await;
-        let gathered = capture.stop(None).await;
+        let gathered = capture.stop().await;
         assert_eq!(gathered.spans.len(), 0);
         assert_eq!(gathered.notes.len(), 0);
-    }
-
-    #[test]
-    fn the_wire_log_is_found_in_a_session_dir_and_shifted_to_the_job_clock() {
-        let dir = tempfile::tempdir().expect("dir");
-        let session = dir.path().join("sessions").join("s1");
-        std::fs::create_dir_all(&session).expect("mkdir");
-        std::fs::write(
-            session.join("wire.jsonl"),
-            include_str!("../../tests/it/fixtures/kimi-wire.synthetic.jsonl"),
-        )
-        .expect("write");
-        let spans = super::read_wire(dir.path(), 1000, &Redactor::default()).expect("read");
-        assert_ne!(spans.len(), 0);
-        assert!(spans.iter().all(|s| s.span.kind == SpanKind::ApiWait));
-        assert!(spans.iter().any(|s| s.span.interval.start_ms() == 100));
-        let none = super::read_wire(dir.path(), u64::MAX / 2, &Redactor::default()).expect("read");
-        assert_eq!(none.len(), 0);
-        let missing = super::read_wire(&dir.path().join("absent"), 0, &Redactor::default());
-        assert_eq!(missing.map(|v| v.len()), Ok(0));
     }
 }

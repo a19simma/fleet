@@ -24,7 +24,6 @@ use super::store::{
 use crate::store::Store;
 
 const PAT: &str = "github_pat_11ABCDEFG0abcdefghijklmnop";
-const ANT: &str = "sk-ant-api03-abcdefghijklmnopqrstuv";
 const TOKEN: &str = "ghs_testtoken0123456789";
 const CAP: &str = "forge:github_app";
 const INSTALLATION: u64 = 4242;
@@ -368,14 +367,13 @@ impl World {
         self.put(CredentialKind::GithubApp, &INSTALLATION.to_string())
             .await;
         self.put(CredentialKind::GithubPat, PAT).await;
-        self.put(CredentialKind::AnthropicApiKey, ANT).await;
         if !with_cap {
             self.caps.revoke(self.admin, self.alice, CAP).await.unwrap();
         }
         sqlx::query(
             "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, state, attempt, box, \
-             lease_expires_at, user_id, agent) \
-             VALUES ($1, 'k', 'p', 'o/widget', 'main', 'b', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude')",
+             lease_expires_at, user_id, agent, claude_login) \
+             VALUES ($1, 'k', 'p', 'o/widget', 'main', 'b', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude', 'work')",
         )
         .bind(JOB)
         .bind(self.alice)
@@ -409,7 +407,7 @@ async fn the_app_wins_over_the_pat_and_the_reply_carries_the_token(pool: PgPool)
         .credentials;
     let mut kinds: Vec<_> = released.iter().map(|c| c.kind.wire_name()).collect();
     kinds.sort_unstable();
-    assert_eq!(kinds, ["anthropic_api_key", "github_app"]);
+    assert_eq!(kinds, ["github_app"]);
     let app = released
         .iter()
         .find(|c| c.kind == CredentialKind::GithubApp)
@@ -425,7 +423,7 @@ async fn the_app_wins_over_the_pat_and_the_reply_carries_the_token(pool: PgPool)
         request.contains(r#""repositories":["widget"]"#),
         "{request}"
     );
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 1);
     let bearer = request
         .lines()
         .find_map(|l| {
@@ -447,7 +445,7 @@ async fn the_app_wins_over_the_pat_and_the_reply_carries_the_token(pool: PgPool)
     .fetch_all(&w.pool)
     .await
     .unwrap();
-    assert_eq!(used, ["anthropic_api_key", "github_app"]);
+    assert_eq!(used, ["github_app"]);
 }
 
 #[sqlx::test]
@@ -623,7 +621,7 @@ async fn a_user_without_the_app_credential_still_gets_the_pat(pool: PgPool) {
         .credentials;
     assert!(released.iter().any(|c| c.kind == CredentialKind::GithubPat));
     assert_eq!(fake.mints(), 0);
-    assert_eq!(w.uses().await, 2);
+    assert_eq!(w.uses().await, 1);
 }
 
 #[sqlx::test]
@@ -646,7 +644,7 @@ async fn the_service_sends_the_token_under_the_installation_token_kind(pool: PgP
     let reply = service.job_credentials(JOB, 1, "alpha").await.unwrap();
     let mut kinds: Vec<_> = reply.credentials.iter().map(|c| c.kind.as_str()).collect();
     kinds.sort_unstable();
-    assert_eq!(kinds, ["anthropic_api_key", "github_installation_token"]);
+    assert_eq!(kinds, ["github_installation_token"]);
     let token = reply
         .credentials
         .iter()
@@ -659,13 +657,6 @@ async fn the_service_sends_the_token_under_the_installation_token_kind(pool: PgP
     let identity = token.git_identity.as_ref().unwrap();
     assert_eq!(identity.name, BOT_NAME);
     assert_eq!(identity.email, BOT_EMAIL);
-    let agent = reply
-        .credentials
-        .iter()
-        .find(|c| c.kind == "anthropic_api_key")
-        .unwrap();
-    assert_eq!(agent.expires_at_ms, None);
-    assert_eq!(agent.git_identity, None);
 }
 
 #[sqlx::test]
@@ -679,7 +670,7 @@ async fn a_pat_release_carries_no_expiry_and_no_identity(pool: PgPool) {
         .unwrap();
     let service = super::CredentialService::new(w.creds.clone(), Arc::new(NoGithub));
     let reply = service.job_credentials(JOB, 1, "alpha").await.unwrap();
-    assert_eq!(reply.credentials.len(), 2);
+    assert_eq!(reply.credentials.len(), 1);
     for credential in &reply.credentials {
         assert_eq!(credential.expires_at_ms, None, "{}", credential.kind);
         assert_eq!(credential.git_identity, None, "{}", credential.kind);
@@ -991,8 +982,8 @@ impl World {
     async fn second_job(&self) {
         sqlx::query(
             "INSERT INTO jobs (job_id, idempotency_key, prompt, repo, base_ref, branch, open_pr, state, attempt, box, \
-             lease_expires_at, user_id, agent) \
-             VALUES ($1, 'k2', 'p', 'o/widget', 'main', 'b2', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude')",
+             lease_expires_at, user_id, agent, claude_login) \
+             VALUES ($1, 'k2', 'p', 'o/widget', 'main', 'b2', false, 'RUNNING', 1, 'alpha', now() + interval '1 hour', $2, 'claude', 'work')",
         )
         .bind(SECOND_JOB)
         .bind(self.alice)
@@ -1089,7 +1080,7 @@ async fn each_refresh_is_its_own_audited_mint_and_use(pool: PgPool) {
         w.creds.release_for_job(JOB, 1, "alpha").await.unwrap();
     }
     assert_eq!(fake.mints(), 3);
-    assert_eq!(w.uses().await, 6);
+    assert_eq!(w.uses().await, 3);
     assert_eq!(
         w.outcomes().await,
         [
@@ -1116,7 +1107,7 @@ async fn the_cap_allows_cap_mints_and_refuses_the_next_with_a_denied_row(pool: P
             .unwrap_or_else(|e| panic!("mint {n}: {e:?}"));
     }
     assert_eq!(fake.mints(), 3);
-    assert_eq!(w.uses().await, 6);
+    assert_eq!(w.uses().await, 3);
     for _ in 0..2 {
         let err = w.creds.release_for_job(JOB, 1, "alpha").await.unwrap_err();
         assert!(matches!(err, StoreError::MintCapReached), "{err:?}");
@@ -1127,7 +1118,7 @@ async fn the_cap_allows_cap_mints_and_refuses_the_next_with_a_denied_row(pool: P
         );
     }
     assert_eq!(fake.mints(), 3);
-    assert_eq!(w.uses().await, 6);
+    assert_eq!(w.uses().await, 3);
     let rows = w.rows().await;
     assert_eq!(rows.len(), 7);
     assert_eq!(
@@ -1903,10 +1894,9 @@ async fn a_user_with_no_job_gets_no_probe_row(pool: PgPool) {
 #[sqlx::test]
 async fn tombstoned_credentials_do_not_count_toward_the_per_user_limit(pool: PgPool) {
     let fake = fake("201 Created", None).await;
-    let w = world_limited(pool, Some(client(&fake)), open_policy(), Some(2)).await;
+    let w = world_limited(pool, Some(client(&fake)), open_policy(), Some(1)).await;
     w.caps.grant(w.admin, w.alice, CAP).await.unwrap();
     w.put(CredentialKind::GithubPat, PAT).await;
-    w.put(CredentialKind::AnthropicApiKey, ANT).await;
     sqlx::query("UPDATE credentials SET tombstoned_at = now() WHERE kind = 'github_pat'")
         .execute(&w.pool)
         .await
@@ -2075,8 +2065,6 @@ async fn the_service_maps_a_tombstoned_put_to_its_fixed_precondition(pool: PgPoo
         value: INSTALLATION.to_string(),
         expires_at_ms: None,
         host: String::new(),
-        label: None,
-        priority: None,
     };
     let status = service.put(w.alice, request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
@@ -2473,8 +2461,6 @@ async fn the_service_put_refuses_an_off_list_installation_with_the_fixed_message
         value: INSTALLATION.to_string(),
         expires_at_ms: None,
         host: String::new(),
-        label: None,
-        priority: None,
     };
     let status = service.put(w.alice, request).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);

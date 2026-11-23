@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use fleet_core::{LoginName, Redactor};
-use fleet_proto::pool::{ErrorClass, wire_error_class};
+use fleet_proto::limit::{ErrorClass, wire_error_class};
 use fleet_proto::v1 as pb;
 use fleet_proto::v1::{
     AckCheckpointReply, AckCheckpointRequest, GetJobLayersReply, GetJobLayersRequest,
@@ -101,8 +101,6 @@ use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceEr
 mod ci;
 #[cfg(test)]
 mod claude_limit_tests;
-mod codex;
-mod kimi;
 mod preflight;
 pub mod timing;
 mod token;
@@ -411,10 +409,6 @@ pub trait Reporter: Send + Sync {
 pub struct RunConfig {
     /// Agent binary, `claude` by default.
     pub claude_bin: PathBuf,
-    /// Codex binary, `codex` by default. Only a job whose `agent` is `codex` starts it.
-    pub codex_bin: PathBuf,
-    /// Kimi binary, `kimi` by default. Only a job whose `agent` is `kimi` starts it.
-    pub kimi_bin: PathBuf,
     /// GitHub CLI binary that opens the pull request, `gh` by default.
     pub gh_bin: PathBuf,
     /// The fleetd executable the push runs as `<path> askpass`, the current executable by
@@ -505,8 +499,6 @@ impl RunConfig {
     pub fn new(claude_bin: impl Into<PathBuf>, disposable: bool) -> Self {
         Self {
             claude_bin: claude_bin.into(),
-            codex_bin: PathBuf::from(crate::agent::codex::DEFAULT_PROGRAM),
-            kimi_bin: PathBuf::from(crate::agent::kimi::DEFAULT_PROGRAM),
             gh_bin: PathBuf::from("gh"),
             git_bin: PathBuf::from("git"),
             askpass_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fleetd")),
@@ -910,8 +902,6 @@ pub struct AgentRunner<R> {
     pub(crate) redactor: Redactor,
     pub(crate) credentials: Option<Arc<CredentialBook>>,
     pub(crate) job_redactors: Mutex<HashMap<String, Arc<Redactor>>>,
-    codex_homes: Mutex<HashMap<String, crate::agent::codex::CodexHome>>,
-    kimi_homes: Mutex<HashMap<String, crate::agent::kimi::KimiHome>>,
     carries: Mutex<HashMap<String, Carry>>,
     phases: Mutex<HashMap<String, Phases>>,
     profiles: Mutex<HashMap<String, Loaded>>,
@@ -997,8 +987,6 @@ impl<R: Reporter> AgentRunner<R> {
             redactor,
             credentials: None,
             job_redactors: Mutex::new(HashMap::new()),
-            codex_homes: Mutex::new(HashMap::new()),
-            kimi_homes: Mutex::new(HashMap::new()),
             carries: Mutex::new(HashMap::new()),
             phases: Mutex::new(HashMap::new()),
             asks: None,
@@ -1136,17 +1124,6 @@ impl<R: Reporter> AgentRunner<R> {
             );
     }
 
-    /// The runner kind whose instruction files `job` gets. A judge job runs under claude.
-    fn runner_kind(job: &Job) -> RunnerKind {
-        if Self::is_codex(job) {
-            RunnerKind::Codex
-        } else if Self::is_kimi(job) {
-            RunnerKind::Kimi
-        } else {
-            RunnerKind::Claude
-        }
-    }
-
     /// Calls `f` with the bundle `job` runs with: the bundle [`AgentRunner::load_profile`]
     /// kept, else the box bundle.
     fn with_bundle<T>(&self, job: &Job, f: impl FnOnce(&Bundle) -> T) -> T {
@@ -1174,7 +1151,7 @@ impl<R: Reporter> AgentRunner<R> {
         }
         Ok(Instructions {
             layers: layers::fetched(outcome, &pins)?,
-            runner: Self::runner_kind(job),
+            runner: RunnerKind::Claude,
         })
     }
 
@@ -1511,7 +1488,7 @@ impl<R: Reporter> AgentRunner<R> {
     /// carry, so the job is over only after both. This drops a carry that nothing resumed,
     /// the phases and publish state kept for the job, forgets the feed, and fires the
     /// [`JobEnd`] hooks (fetch and proxy counters, registry entries). The carry, phases,
-    /// notes and Codex or Kimi home are keyed by job id and attempt, so a late call for an
+    /// and notes are keyed by job id and attempt, so a late call for an
     /// old attempt leaves a retry's home in place; the rest is keyed by job id, and a retry
     /// attempt of the same id starts from nothing, because each attempt ends here. Safe to call twice and for an unknown job.
     pub fn end_job(&self, job: &Job) {
@@ -1534,8 +1511,6 @@ impl<R: Reporter> AgentRunner<R> {
             .remove(&job.job_id);
         self.forget_publish(&job.job_id);
         self.forget_job_redactor(&job.job_id);
-        self.forget_codex_home(job);
-        self.forget_kimi_home(job);
         if let Some(feeds) = &self.feeds {
             feeds.forget(&job.job_id);
         }
@@ -1548,18 +1523,9 @@ impl<R: Reporter> AgentRunner<R> {
             .map(|feeds| (feeds, Redactor::clone(&self.job_redactor(job_id))))
     }
 
-    fn bind_limits(&self, job: &Job, limits: &LimitSink) {
-        if job.kind() == JobKind::Judge {
-            return;
-        }
-        let held = self
-            .credentials
-            .as_ref()
-            .and_then(|book| book.get(&job.job_id));
-        if let Some(kind) =
-            held.and_then(|held| crate::agent::model_credential_kind(&job.agent, &held))
-        {
-            limits.bind(kind);
+    fn bind_limits(job: &Job, limits: &LimitSink) {
+        if job.kind() != JobKind::Judge {
+            limits.bind();
         }
     }
 
@@ -1752,12 +1718,8 @@ impl<R: Reporter> AgentRunner<R> {
                 return Ok(stream.fail(None, ERR_START).await);
             }
         };
-        if let Err(err) = self.agent_home(job, cwd) {
-            tracing::warn!(kind = ?err.kind(), "agent home could not be created");
-            return Ok(stream.fail(None, ERR_START).await);
-        }
         let mut spec = self.agent_spec(job, cwd, &job_dir.home());
-        self.stamp_claude_version(job, cwd, &job_dir.home(), &mut spec)
+        self.stamp_claude_version(cwd, &job_dir.home(), &mut spec)
             .await;
         stream.feed().set_stamp(spec.stamp.clone());
         if let Some(runner) = crate::agent::resolve(&job.agent) {
@@ -1768,7 +1730,7 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(stop) = self.run_setup(job, shutdown.clone(), stream).await {
             return stop;
         }
-        self.bind_limits(job, &stream.limits);
+        Self::bind_limits(job, &stream.limits);
         stream.limits.reopen();
         let Launched {
             stdout,
@@ -1826,11 +1788,8 @@ impl<R: Reporter> AgentRunner<R> {
         }
     }
 
-    async fn stamp_claude_version(&self, job: &Job, cwd: &Path, home: &Path, spec: &mut AgentSpec) {
-        if !Self::is_codex(job)
-            && !Self::is_kimi(job)
-            && let Some(version) = self.claude_version(cwd, home).await
-        {
+    async fn stamp_claude_version(&self, cwd: &Path, home: &Path, spec: &mut AgentSpec) {
+        if let Some(version) = self.claude_version(cwd, home).await {
             spec.stamp.claude_version = version;
         }
     }
@@ -2060,8 +2019,7 @@ impl<R: Reporter> AgentRunner<R> {
 
     async fn stop_capture(&self, job: &Job, capture: Option<Capture>) {
         let Some(capture) = capture else { return };
-        let kimi_home = self.kimi_home_path(job);
-        let gathered = capture.stop(kimi_home.as_deref()).await;
+        let gathered = capture.stop().await;
         self.gathered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2445,30 +2403,37 @@ impl<R: Reporter> AgentRunner<R> {
     /// The command line, environment and working directory for `job`'s agent.
     ///
     /// The environment is the allowlisted part of [`RunConfig::base_env`] plus the per-job
-    /// values, with `home` as `HOME` and `home/.claude` as `CLAUDE_CONFIG_DIR`. A job whose
-    /// `agent` is `codex` gets the Codex argv and environment instead, with the one secret
-    /// `CODEX_API_KEY` from its held `codex_api_key`. A job whose `agent` is `kimi` gets the
-    /// Kimi argv and environment, with the one secret `KIMI_MODEL_API_KEY` from its held Kimi key.
+    /// values, with `home` as `HOME` and `home/.claude` as `CLAUDE_CONFIG_DIR`. The server holds
+    /// no agent credential (ADR-0118), so no model key enters the environment.
     pub fn agent_spec(&self, job: &Job, cwd: &Path, home: &Path) -> AgentSpec {
-        let mut spec = if Self::is_codex(job) {
-            self.codex_spec(job, cwd, home)
-        } else if Self::is_kimi(job) {
-            self.kimi_spec(job, cwd, home)
-        } else {
-            self.claude_spec(job, cwd, home)
-        };
+        let mut spec = self.claude_spec(job, cwd, home);
         if let Some(path) = self.tool_path_for(job) {
             preflight::apply_agent_path_env(&mut spec.env, &path);
         }
         spec
     }
 
+    /// The fixed failure text for a job no runner may start, or `None` when it may start.
+    ///
+    /// An agent ADR-0118 removed is refused with [`crate::cred::ERR_NO_AGENT`], an agent no
+    /// runner claims with [`crate::agent::ERR_UNKNOWN_AGENT`], and a login the runner cannot
+    /// place with [`ERR_LOGIN`].
+    pub(crate) fn agent_refusal(&self, job: &Job) -> Option<&'static str> {
+        if crate::agent::is_removed(&job.agent) {
+            return Some(crate::cred::ERR_NO_AGENT);
+        }
+        if crate::agent::resolve(&job.agent).is_none() {
+            return Some(crate::agent::ERR_UNKNOWN_AGENT);
+        }
+        self.login_dir(job).is_err().then_some(ERR_LOGIN)
+    }
+
     /// The login directory of a Login Job under the Claude runner.
     ///
-    /// `Ok(None)` for a Job with no login and for a Codex or Kimi Job. The name goes through
+    /// `Ok(None)` for a Job with no login. The name goes through
     /// [`LoginName`] because it becomes a path segment.
     pub(crate) fn login_dir(&self, job: &Job) -> Result<Option<PathBuf>, LoginUnavailable> {
-        if job.claude_login.is_empty() || Self::is_codex(job) || Self::is_kimi(job) {
+        if job.claude_login.is_empty() {
             return Ok(None);
         }
         let name = LoginName::new(&job.claude_login).map_err(|_| LoginUnavailable)?;
@@ -2639,7 +2604,7 @@ impl<R: Reporter> AgentRunner<R> {
         ];
         env.extend(fixed.map(|(name, value)| (OsString::from(name), value)));
         env.extend(self.git_env(&job.job_id));
-        self.apply_model_env(&mut env, job);
+        self.strip_model_env(&mut env, job);
         if let Ok(Some(dir)) = self.login_dir(job) {
             for name in [
                 crate::agent::API_KEY_ENV,
@@ -3534,9 +3499,9 @@ fn with_pickup(mut argv: Vec<OsString>) -> Vec<OsString> {
 mod tests {
     use super::{
         AgentOutcome, AgentProc, AgentRunner, AgentSpec, DENIED_TOOLS, DirectLauncher, ERR_EXIT,
-        ERR_FINISH_TIMEOUT, ERR_SIGNAL, ERR_START, ERR_TIMEOUT, Ending, Job, JobState, Launched,
-        Launcher, LineReader, Reporter, RunConfig, STRIPPED_ENV, UNKNOWN_STAMP, VERSION_CHARS,
-        VersionStamp, ending, parse_version, spawn_direct,
+        ERR_FINISH_TIMEOUT, ERR_SIGNAL, ERR_TIMEOUT, Ending, Job, JobState, Launched, Launcher,
+        LineReader, Reporter, RunConfig, STRIPPED_ENV, UNKNOWN_STAMP, VERSION_CHARS, VersionStamp,
+        ending, parse_version, spawn_direct,
     };
     use crate::agent_config::protocol_for;
     use crate::fetch_service::{FeedBook, FetchRecorder};
@@ -4213,100 +4178,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_codex_job_launches_the_codex_argv_and_drops_its_home_when_the_job_ends() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let mut config = test_config(dir.path());
-        config.codex_bin = PathBuf::from("codex-fake");
-        let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default())
-            .with_launcher(launcher.clone());
-        let (_trigger, shutdown) = Shutdown::channel();
-        let job = Job {
-            agent: "codex".into(),
-            ..test_job()
-        };
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(outcome.ok(), Some(AgentOutcome::Succeeded));
-        let spec = launcher
-            .specs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)[0]
-            .clone();
-        assert_eq!(spec.argv.first(), Some(&OsString::from("codex-fake")));
-        assert_eq!(spec.argv.get(1), Some(&OsString::from("exec")));
-        let home = dir.path().join(".codex").join("job1.0");
-        assert!(home.is_dir());
-        runner.end_job(&job);
-        assert!(!home.exists());
-    }
-
-    #[tokio::test]
-    async fn a_codex_job_whose_home_cannot_be_built_fails_with_the_start_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join(".codex"), b"x").expect("write");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let runner = AgentRunner::new(
-            test_config(dir.path()),
-            Replies { cancel: false },
-            Redactor::default(),
-        )
-        .with_launcher(launcher.clone());
-        let (_trigger, shutdown) = Shutdown::channel();
-        let job = Job {
-            agent: "codex".into(),
-            ..test_job()
-        };
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(
-            outcome.ok(),
-            Some(AgentOutcome::Failed {
-                exit_code: None,
-                error: ERR_START,
-            })
-        );
-        assert!(
-            launcher
-                .specs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_on_a_disposable_box_launches_the_kimi_argv_and_drops_its_home() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let mut config = test_config(dir.path());
-        config.disposable = true;
-        config.kimi_bin = PathBuf::from("kimi-fake");
-        let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default())
-            .with_launcher(launcher.clone());
-        let (_trigger, shutdown) = Shutdown::channel();
-        let job = Job {
-            agent: "kimi".into(),
-            ..test_job()
-        };
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(outcome.ok(), Some(AgentOutcome::Succeeded));
-        let spec = launcher
-            .specs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)[0]
-            .clone();
-        let argv: Vec<_> = spec.argv.iter().map(|a| a.to_string_lossy()).collect();
-        assert_eq!(
-            argv,
-            ["kimi-fake", "-p", "do it", "--output-format", "stream-json"]
-        );
-        assert_eq!(spec.cwd, dir.path());
-        let home = dir.path().join(".kimi").join("job1.0");
-        assert!(home.is_dir());
-        runner.end_job(&job);
-        assert!(!home.exists());
-    }
-
     struct Recording {
         blob: GetProfileBlobReply,
         events: Arc<Mutex<Vec<fleet_proto::v1::JobEvent>>>,
@@ -4390,27 +4261,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_kimi_profile_load_queues_one_note_per_dropped_subagent_in_the_event_stream() {
-        let events = notes_reported("kimi", 3).await;
-        let details: Vec<_> = events
-            .iter()
-            .map(|event| event.detail.clone().unwrap_or_default())
-            .collect();
-        assert_eq!(
-            details,
-            [
-                "kimi has no subagents: dropped agent-0",
-                "kimi has no subagents: dropped agent-1",
-                "kimi has no subagents: dropped agent-2",
-            ]
-        );
-        for (index, event) in events.iter().enumerate() {
-            assert_eq!(event.seq, u32::try_from(index).expect("small"));
-            assert_eq!(event.kind, i32::from(fleet_proto::v1::JobEventKind::Phase));
-        }
-    }
-
-    #[tokio::test]
     async fn a_claude_profile_load_queues_no_note() {
         assert_eq!(notes_reported("claude", 3).await.len(), 0);
     }
@@ -4449,165 +4299,6 @@ mod tests {
         assert!(runner.has_notes(&job));
         runner.clear_profile(&job);
         assert!(!runner.has_notes(&job));
-    }
-
-    fn applied_with_model(model: &str) -> crate::profile_apply::Applied {
-        crate::profile_apply::Applied {
-            bundle: crate::agent_config::Bundle::default(),
-            argv: vec!["--model".into(), model.into()],
-            prompt: "do it".into(),
-            dropped_allows: Vec::new(),
-            permission_mode: "default",
-            tools: Vec::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_kimi_profile_model_reaches_the_flag_and_the_model_variable_only() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let mut config = test_config(dir.path());
-        config.disposable = true;
-        let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default())
-            .with_launcher(launcher.clone());
-        let job = Job {
-            agent: "kimi".into(),
-            ..test_job()
-        };
-        runner.keep_loaded(&job, applied_with_model("kimi-k2.5"), true);
-        let (_trigger, shutdown) = Shutdown::channel();
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(outcome.ok(), Some(AgentOutcome::Succeeded));
-        let spec = launcher
-            .specs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)[0]
-            .clone();
-        assert_eq!(spec.argv.last(), Some(&OsString::from("kimi-k2.5")));
-        assert_eq!(
-            spec.env.get(&OsString::from("KIMI_MODEL_NAME")),
-            Some(&OsString::from("kimi-k2.5"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_with_a_hostile_model_fails_and_never_launches() {
-        for model in ["a\nb", "a b", "a=b", "a\0b", "-m", &"a".repeat(65)] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-            let mut config = test_config(dir.path());
-            config.disposable = true;
-            let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default())
-                .with_launcher(launcher.clone());
-            let job = Job {
-                agent: "kimi".into(),
-                ..test_job()
-            };
-            runner.keep_loaded(&job, applied_with_model(model), true);
-            let (_trigger, shutdown) = Shutdown::channel();
-            let outcome = runner.run(&job, dir.path(), shutdown).await;
-            assert_eq!(
-                outcome.ok(),
-                Some(AgentOutcome::Failed {
-                    exit_code: None,
-                    error: crate::agent::kimi::ERR_BAD_MODEL,
-                }),
-                "{model:?}"
-            );
-            assert!(
-                launcher
-                    .specs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_empty()
-            );
-            assert!(!dir.path().join(".kimi").exists());
-        }
-    }
-
-    #[test]
-    fn a_kimi_spec_built_over_a_hostile_model_falls_back_to_the_default() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runner = AgentRunner::new(
-            test_config(dir.path()),
-            Replies { cancel: false },
-            Redactor::default(),
-        );
-        let job = Job {
-            agent: "kimi".into(),
-            ..test_job()
-        };
-        runner.keep_loaded(&job, applied_with_model("a\nb=c"), true);
-        let spec = runner.agent_spec(&job, dir.path(), &dir.path().join("home"));
-        assert!(!spec.argv.iter().any(|arg| arg == "-m"));
-        assert_eq!(
-            spec.env.get(&OsString::from("KIMI_MODEL_NAME")),
-            Some(&OsString::from("kimi-for-coding"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_on_a_box_that_is_not_disposable_fails_and_never_launches() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let runner = AgentRunner::new(
-            test_config(dir.path()),
-            Replies { cancel: false },
-            Redactor::default(),
-        )
-        .with_launcher(launcher.clone());
-        let (_trigger, shutdown) = Shutdown::channel();
-        let job = Job {
-            agent: "kimi".into(),
-            ..test_job()
-        };
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(
-            outcome.ok(),
-            Some(AgentOutcome::Failed {
-                exit_code: None,
-                error: crate::agent::kimi::ERR_NOT_DISPOSABLE,
-            })
-        );
-        assert!(
-            launcher
-                .specs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
-        assert!(!dir.path().join(".kimi").exists());
-    }
-
-    #[tokio::test]
-    async fn a_kimi_job_whose_home_cannot_be_built_fails_with_the_start_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join(".kimi"), b"x").expect("write");
-        let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
-        let mut config = test_config(dir.path());
-        config.disposable = true;
-        let runner = AgentRunner::new(config, Replies { cancel: false }, Redactor::default())
-            .with_launcher(launcher.clone());
-        let (_trigger, shutdown) = Shutdown::channel();
-        let job = Job {
-            agent: "kimi".into(),
-            ..test_job()
-        };
-        let outcome = runner.run(&job, dir.path(), shutdown).await;
-        assert_eq!(
-            outcome.ok(),
-            Some(AgentOutcome::Failed {
-                exit_code: None,
-                error: ERR_START,
-            })
-        );
-        assert!(
-            launcher
-                .specs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
     }
 
     #[tokio::test]
@@ -5047,12 +4738,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_runner_narrows_its_job_to_its_model_hosts_before_the_agent_starts() {
-        let cases: [(&str, &[&str]); 4] = [
+    async fn the_claude_runner_narrows_its_job_to_its_model_host_before_the_agent_starts() {
+        let cases: [(&str, &[&str]); 2] = [
             ("", &["api.anthropic.com"]),
             ("claude", &["api.anthropic.com"]),
-            ("codex", &["api.openai.com"]),
-            ("kimi", &["api.kimi.ai"]),
         ];
         for (agent, hosts) in cases {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -5088,6 +4777,40 @@ mod tests {
                 [("job1".to_owned(), want, 0)],
                 "{agent}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_agent_fails_with_the_no_agent_text_and_never_launches() {
+        for agent in ["codex", "kimi"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let launcher = Arc::new(FakeLauncher::new(ExitStatus::from_raw(0), false));
+            let runner = AgentRunner::new(
+                test_config(dir.path()),
+                Replies { cancel: false },
+                Redactor::default(),
+            )
+            .with_launcher(launcher.clone());
+            let (_trigger, shutdown) = Shutdown::channel();
+            let job = Job {
+                agent: agent.into(),
+                ..test_job()
+            };
+            let outcome = runner.run(&job, dir.path(), shutdown).await;
+            assert_eq!(
+                outcome.ok(),
+                Some(AgentOutcome::Failed {
+                    exit_code: None,
+                    error: crate::cred::ERR_NO_AGENT,
+                }),
+                "{agent}"
+            );
+            let count = launcher
+                .specs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            assert_eq!(count, 0, "{agent}");
         }
     }
 
@@ -5143,125 +4866,6 @@ mod tests {
             *seen.lock().unwrap_or_else(PoisonError::into_inner),
             ["job1", "job1"]
         );
-    }
-
-    fn bundle_with_agents_md(
-        text: &str,
-    ) -> Result<crate::agent_config::Bundle, Box<dyn std::error::Error>> {
-        let mut files = crate::agent_config::Bundle::default().files().clone();
-        files.insert(
-            PathBuf::from(crate::agent_config::AGENTS_MD),
-            text.as_bytes().to_vec(),
-        );
-        Ok(crate::agent_config::Bundle::from_files(files)?)
-    }
-
-    fn attempt_of(agent: &str, attempt: u32) -> Job {
-        Job {
-            agent: agent.into(),
-            attempt,
-            ..test_job()
-        }
-    }
-
-    fn home_of(runner: &AgentRunner<Replies>, job: &Job, cwd: &Path) -> io::Result<PathBuf> {
-        if job.agent == "codex" {
-            runner.codex_home(job, cwd)
-        } else {
-            runner.kimi_home(job, cwd)
-        }
-    }
-
-    #[test]
-    fn a_retry_attempt_gets_a_fresh_home_with_its_own_agents_md()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for agent in ["codex", "kimi"] {
-            let dir = tempfile::tempdir()?;
-            let cwd = dir.path().join("work");
-            let mut runner = AgentRunner::new(
-                test_config(dir.path()),
-                Replies { cancel: false },
-                Redactor::default(),
-            );
-            runner.config.bundle = bundle_with_agents_md("first attempt\n")?;
-            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
-            runner.config.bundle = bundle_with_agents_md("second attempt\n")?;
-            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
-            assert_ne!(first, second, "{agent}");
-            assert_eq!(
-                std::fs::read_to_string(second.join("AGENTS.md"))?,
-                "second attempt\n",
-                "{agent}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(first.join("AGENTS.md"))?,
-                "first attempt\n",
-                "{agent}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_late_end_job_for_an_old_attempt_leaves_the_retry_home()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for agent in ["codex", "kimi"] {
-            let dir = tempfile::tempdir()?;
-            let cwd = dir.path().join("work");
-            let mut runner = AgentRunner::new(
-                test_config(dir.path()),
-                Replies { cancel: false },
-                Redactor::default(),
-            );
-            runner.config.bundle = bundle_with_agents_md("rules\n")?;
-            let first = home_of(&runner, &attempt_of(agent, 1), &cwd)?;
-            let second = home_of(&runner, &attempt_of(agent, 2), &cwd)?;
-            runner.end_job(&attempt_of(agent, 1));
-            assert!(!first.exists(), "{agent}");
-            assert!(second.join("AGENTS.md").is_file(), "{agent}");
-            assert_eq!(home_of(&runner, &attempt_of(agent, 2), &cwd)?, second);
-            runner.end_job(&attempt_of(agent, 2));
-            assert!(!second.exists(), "{agent}");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn codex_and_kimi_agents_md_inline_the_context_with_no_import_line()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let profile = Profile {
-            claude_md: Some("rules\n".to_owned()),
-            context_files: vec![fleet_core::ContextFile {
-                path: "notes/a.md".to_owned(),
-                text: "alpha context".to_owned(),
-            }],
-            ..Profile::default()
-        };
-        for agent in ["codex", "kimi"] {
-            let dir = tempfile::tempdir()?;
-            let cwd = dir.path().join("work");
-            let (base, reply) = profile_job(&profile);
-            let job = Job {
-                agent: agent.into(),
-                ..base
-            };
-            let runner =
-                AgentRunner::new(test_config(dir.path()), Served(reply), Redactor::default());
-            runner.load_profile(&job, "b").await?;
-            let home = if agent == "codex" {
-                runner.codex_home(&job, &cwd)?
-            } else {
-                runner.kimi_home(&job, &cwd)?
-            };
-            let text = std::fs::read_to_string(home.join("AGENTS.md"))?;
-            assert!(text.contains("alpha context"), "{agent}: {text:?}");
-            assert!(
-                text.lines().all(|line| !line.starts_with('@')),
-                "{agent}: {text:?}"
-            );
-            runner.end_job(&job);
-        }
-        Ok(())
     }
 
     #[derive(Clone, Default)]
@@ -5489,8 +5093,7 @@ mod limit_tests {
         Stream, Terminal,
     };
     use crate::limit::{Signal, unix_ms};
-    use fleet_core::credential::CredentialKind;
-    use fleet_core::pool::{LimitReason, LimitSource, LimitStatus, Window};
+    use fleet_core::limit::{LimitReason, LimitSource, LimitStatus, Window};
     use fleet_proto::v1::{
         GetJobLayersReply, GetJobLayersRequest, GetProfileBlobReply, GetProfileBlobRequest,
         JobErrorClass, ReportJobReply, ReportJobRequest,
@@ -5584,7 +5187,7 @@ mod limit_tests {
             let seen = Seen::default();
             let job = job();
             let mut stream = stream(&seen, &job);
-            stream.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+            stream.limits.bind();
             assert!(stream.limits.observe(signal(status)));
             stream.limits.mark_exit();
             let outcome = stream.exited(code, false).await;
@@ -5606,10 +5209,6 @@ mod limit_tests {
             );
             let limits = report.map(|r| r.limits).unwrap_or_default();
             assert_eq!(limits.len(), 1);
-            assert_eq!(
-                limits.first().map(|l| l.kind.as_str()),
-                Some("claude_subscription_token")
-            );
         }
     }
 
@@ -5618,7 +5217,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut first = stream(&seen, &job);
-        first.limits.bind(CredentialKind::ClaudeSubscriptionToken);
+        first.limits.bind();
         assert!(first.limits.observe(signal(LimitStatus::Exhausted)));
         first.limits.mark_exit();
         assert_eq!(first.exited(Some(0), false).await, AgentOutcome::Succeeded);
@@ -5646,7 +5245,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut stream = stream(&seen, &job);
-        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        stream.limits.bind();
         assert!(stream.limits.observe(signal(LimitStatus::Exhausted)));
         stream.limits.mark_exit();
         assert_eq!(
@@ -5666,7 +5265,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut stream = stream(&seen, &job);
-        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        stream.limits.bind();
         assert!(stream.limits.observe(signal(LimitStatus::Warning)));
         let _ = stream.fail_limit(Some(1)).await;
         let report = seen.terminal();
@@ -5679,7 +5278,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut stream = stream(&seen, &job);
-        stream.limits.bind(CredentialKind::AnthropicApiKey);
+        stream.limits.bind();
         stream.limits.mark_exit();
         assert!(stream.limits.observe(signal(LimitStatus::Exhausted)));
         let outcome = stream.exited(Some(3), false).await;
@@ -5700,7 +5299,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut stream = stream(&seen, &job);
-        stream.limits.bind(CredentialKind::CodexApiKey);
+        stream.limits.bind();
         assert!(stream.limits.observe(signal(LimitStatus::Warning)));
         stream.limits.mark_exit();
         assert_eq!(stream.exited(Some(0), false).await, AgentOutcome::Succeeded);
@@ -5712,7 +5311,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut stream = stream(&seen, &job);
-        stream.limits.bind(CredentialKind::KimiPlatformKey);
+        stream.limits.bind();
         stream.limits.mark_exit();
         let _ = stream.exited(Some(1), false).await;
         let report = seen.terminal();
@@ -5738,7 +5337,7 @@ mod limit_tests {
         let seen = Seen::default();
         let job = job();
         let mut first = stream(&seen, &job);
-        first.limits.bind(CredentialKind::AnthropicApiKey);
+        first.limits.bind();
         assert!(first.limits.observe(signal(LimitStatus::Warning)));
         let carry = first.carry();
         drop(first);

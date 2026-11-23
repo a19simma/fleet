@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fleet_core::{
     BoxName, DEFAULT_OAUTH_LOGIN_JOBS, DEFAULT_TOKEN_LOGIN_JOBS, LoginName, MAX_LOGIN_JOBS,
 };
-use fleet_proto::pool::ErrorClass;
+use fleet_proto::limit::ErrorClass;
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
     CredentialLimitObservation, JobState, LimitReason, LimitSource, LimitStatus, LimitWindow,
@@ -383,7 +383,6 @@ impl Backoff {
     fn exhausted(&self, reset_in_ms: Option<i64>) -> LimitObservation {
         let now = self.clock.now_ms();
         let wire = CredentialLimitObservation {
-            kind: "claude_subscription_token".to_owned(),
             window: LimitWindow::FiveHour.into(),
             status: LimitStatus::Exhausted.into(),
             remaining: Some(0),

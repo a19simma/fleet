@@ -84,11 +84,7 @@ async fn existing_credentials_survive_with_host_github_com(pool: PgPool) {
     migrate_before(&pool).await;
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
-    for (u, kind) in [
-        (alice, "github_pat"),
-        (alice, "anthropic_api_key"),
-        (bob, "github_pat"),
-    ] {
+    for (u, kind) in [(alice, "github_pat"), (bob, "github_pat")] {
         sqlx::query(
             "INSERT INTO credentials (user_id, kind, shape, ciphertext, key_id, fingerprint) \
              VALUES ($1, $2, 'static_secret', '\\x01', 'k', 'f')",
@@ -104,7 +100,7 @@ async fn existing_credentials_survive_with_host_github_com(pool: PgPool) {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(hosts, ["github.com"; 3]);
+    assert_eq!(hosts, ["github.com"; 2]);
     let seeded: (String, bool, i64) = sqlx::query_as(
         "SELECT kind, allow_private, cardinality(approved_ips)::bigint FROM git_hosts WHERE host = 'github.com'",
     )

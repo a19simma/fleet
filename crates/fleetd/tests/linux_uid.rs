@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use fleet_core::Redactor;
 use fleet_proto::v1::{Job, ReportJobReply, ReportJobRequest};
-use fleetd::agent::kimi::KimiHome;
 use fleetd::jobenv::share_tree;
 use fleetd::poller::Shutdown;
 use fleetd::runner::{AgentOutcome, AgentRunner, Reporter, RunConfig};
@@ -40,7 +39,6 @@ const SKIP_NO_IMAGE: &str = "SKIP: not inside the fleet-it container, run mise r
 const MARKER: &str = "/etc/fleet-it";
 const JOB_UID: u32 = 985;
 const WORK_GID: u32 = 987;
-const FLEETD_UID: u32 = 986;
 const AGENT: &str = "/opt/fleet-it/agent";
 const SYSTEMCTL: &str = "/opt/fleet-it/systemctl";
 const JOBS: &str = "/jobs";
@@ -301,7 +299,6 @@ async fn run_job(agent: &str, id: &str) -> Result<Ran, Box<dyn Error>> {
     fs::create_dir(&cwd)?;
     share_tree(&cwd, WORK_GID)?;
     let mut config = RunConfig::new(AGENT, true);
-    config.kimi_bin = PathBuf::from(AGENT);
     config.jobs_dir = Some(PathBuf::from(JOBS));
     config.job_gid = Some(WORK_GID);
     config.base_env = vec![(OsString::from("PATH"), OsString::from(AGENT_PATH))];
@@ -371,21 +368,11 @@ async fn claude_job_writes_home_config_cache_and_workdir() -> TestResult {
 }
 
 #[tokio::test]
-async fn kimi_job_writes_home_config_cache_and_workdir() -> TestResult {
-    if outside_container() {
-        return Ok(());
-    }
-    let ran = run_job("kimi", "kimi_files").await?;
-    assert_clean(&ran, "/.kimi/kimi_files");
-    Ok(())
-}
-
-#[tokio::test]
 async fn agent_runs_as_985_gid_987() -> TestResult {
     if outside_container() {
         return Ok(());
     }
-    let ran = run_job("kimi", "kimi_who").await?;
+    let ran = run_job("claude", "claude_who").await?;
     assert_eq!(
         ran.field("who").map(str::to_owned),
         Some(format!("{JOB_UID}:{WORK_GID}")),
@@ -402,52 +389,11 @@ async fn agent_runs_as_985_gid_987() -> TestResult {
 }
 
 #[tokio::test]
-async fn kimi_home_modes_2770_group_987() -> TestResult {
-    if outside_container() {
-        return Ok(());
-    }
-    let ran = run_job("kimi", "kimi_modes").await?;
-    let wanted = format!("2770:{FLEETD_UID}:{WORK_GID}");
-    assert_eq!(
-        ran.field("config_mode"),
-        Some(wanted.as_str()),
-        "{}",
-        ran.text
-    );
-    assert_eq!(
-        ran.field("config_parent_mode"),
-        Some(wanted.as_str()),
-        "{}",
-        ran.text
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn agent_cannot_read_run_env_file() -> TestResult {
     if outside_container() {
         return Ok(());
     }
     let ran = run_job("claude", "claude_env").await?;
     assert_eq!(ran.field("env_file"), Some("denied"), "{}", ran.text);
-    Ok(())
-}
-
-#[test]
-fn control_old_0700_kimi_home_is_eacces() -> TestResult {
-    if outside_container() {
-        return Ok(());
-    }
-    let home = KimiHome::create(Path::new(JOBS), "kimi_control", 0, None, None)?;
-    let out = Command::new("sudo")
-        .args(["-n", "setpriv"])
-        .arg(format!("--reuid={JOB_UID}"))
-        .arg(format!("--regid={WORK_GID}"))
-        .args(["--clear-groups", "sh", "-c", ": > \"$1/config.toml\"", "sh"])
-        .arg(home.path())
-        .output()?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "write succeeded as {JOB_UID}");
-    assert!(stderr.contains("Permission denied"), "{stderr}");
     Ok(())
 }

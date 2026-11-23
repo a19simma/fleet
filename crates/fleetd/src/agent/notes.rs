@@ -14,13 +14,16 @@ use fleet_core::{Redactor, Selection};
 use fleet_proto::v1 as pb;
 use fleet_proto::{MAX_EVENT_DETAIL_BYTES, MAX_EVENTS_PER_JOB};
 
-use super::{CLAUDE, codex, kimi};
+use super::CLAUDE;
+
+const CODEX: &str = "codex";
+const KIMI: &str = "kimi";
 
 fn runner_kind(agent: &str) -> Option<RunnerKind> {
     match agent {
         "" | CLAUDE => Some(RunnerKind::Claude),
-        codex::NAME => Some(RunnerKind::Codex),
-        kimi::NAME => Some(RunnerKind::Kimi),
+        CODEX => Some(RunnerKind::Codex),
+        KIMI => Some(RunnerKind::Kimi),
         _ => None,
     }
 }
@@ -113,7 +116,7 @@ mod tests {
         catalog: &[CatalogEntry],
     ) -> Result<Vec<pb::JobEvent>, ResolveError> {
         dropped_subagent_events(
-            kimi::NAME,
+            KIMI,
             selection,
             catalog,
             &Redactor::new(Vec::<String>::new()),

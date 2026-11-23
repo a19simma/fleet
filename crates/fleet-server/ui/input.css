@@ -168,12 +168,6 @@ main td a.link { min-inline-size: 24px; }
 .status-done::before { content: "\2713" / ""; }
 .status-inactive { color: var(--color-muted); }
 .status-inactive::before { content: "\2013" / ""; }
-.status-pool-disabled { color: var(--color-warning); }
-.status-pool-disabled::before { content: "\25B2" / ""; }
-.status-pool-exhausted { color: var(--color-muted); }
-.status-pool-exhausted::before { content: "\25CC" / ""; color: var(--color-neutral); }
-.status-pool-near { color: var(--color-info); }
-.status-pool-near::before { content: "\25D1" / ""; }
 .pool-table :where(th, td) { block-size: 48px; padding-block: 4px; }
 .pool-table tbody th { font-size: var(--type-body); font-weight: 400; color: var(--color-base-content); }
 @media (max-width: 767px) {

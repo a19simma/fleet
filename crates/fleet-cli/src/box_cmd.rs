@@ -166,10 +166,8 @@ pub(crate) fn refuse_logins(status: &Status) -> CliError {
     })
 }
 
-const NO_READY_LOGIN: &str =
-    "none of your Claude logins is ready, sign in with: fleet box setup, or pass --no-login";
-const LOGIN_LIST_FAILED: &str =
-    "could not read your Claude logins, try again or pass --no-login to submit without one";
+const NO_READY_LOGIN: &str = "none of your Claude logins is ready, sign in with: fleet box setup";
+const LOGIN_LIST_FAILED: &str = "could not read your Claude logins, try again";
 const BAD_LOGIN_NAME: &str = "login name is invalid";
 const LOGIN_NEEDS_CLAUDE: &str = "--login needs the claude agent";
 const LOGIN_DROPPED: &str =
@@ -187,7 +185,7 @@ pub(crate) enum LoginChoice {
 }
 
 impl LoginChoice {
-    /// Reads the `--login` and `--no-login` flags of a submit.
+    /// Reads the `--login` flag of a submit.
     ///
     /// A Job for an agent other than Claude never gets a login.
     ///
@@ -195,11 +193,7 @@ impl LoginChoice {
     ///
     /// Returns [`CliError::Usage`] with fixed text when the name breaks the [`LoginName`] rule,
     /// checked first, or when a login is named for an agent other than Claude.
-    pub(crate) fn from_flags(
-        login: Option<&str>,
-        no_login: bool,
-        agent: Option<&str>,
-    ) -> Result<Self, CliError> {
+    pub(crate) fn from_flags(login: Option<&str>, agent: Option<&str>) -> Result<Self, CliError> {
         let named = login
             .map(|raw| LoginName::new(raw).map_err(|_| CliError::Usage(BAD_LOGIN_NAME.into())))
             .transpose()?;
@@ -207,7 +201,7 @@ impl LoginChoice {
         if named.is_some() && other_agent {
             return Err(CliError::Usage(LOGIN_NEEDS_CLAUDE.into()));
         }
-        if no_login || other_agent {
+        if other_agent {
             return Ok(Self::Skip);
         }
         Ok(named.map_or(Self::Default, Self::Named))
@@ -259,7 +253,7 @@ pub(crate) fn check_job_login(
 ///
 /// Only a server that does not know logins (`UNIMPLEMENTED` from an older server) leaves the Job
 /// with no login: the submit is the one made before logins existed. Any other failure to list
-/// refuses until the User passes `--no-login`.
+/// refuses.
 ///
 /// # Errors
 ///
@@ -595,7 +589,6 @@ mod login_choice_tests {
             default_login(&reply("", vec![info("work", LoginState::Pending)])),
             Err(CliError::Refused(NO_READY_LOGIN))
         ));
-        assert!(NO_READY_LOGIN.contains("--no-login"));
     }
 
     #[test]
@@ -616,7 +609,7 @@ mod login_choice_tests {
             assert!(
                 matches!(
                     login_list_failed(&Status::new(code, "x")),
-                    Err(CliError::Refused(text)) if text.contains("--no-login")
+                    Err(CliError::Refused(text)) if text == LOGIN_LIST_FAILED
                 ),
                 "{code:?} must refuse"
             );
@@ -626,19 +619,19 @@ mod login_choice_tests {
     #[test]
     fn a_named_login_is_checked_before_the_agent() {
         assert!(matches!(
-            LoginChoice::from_flags(Some("bad name"), false, Some("codex")),
+            LoginChoice::from_flags(Some("bad name"), Some("codex")),
             Err(CliError::Usage(text)) if text == BAD_LOGIN_NAME
         ));
         assert!(matches!(
-            LoginChoice::from_flags(Some("work"), false, Some("codex")),
+            LoginChoice::from_flags(Some("work"), Some("codex")),
             Err(CliError::Usage(text)) if text == LOGIN_NEEDS_CLAUDE
         ));
         assert_eq!(
-            LoginChoice::from_flags(None, false, Some("codex")).ok(),
+            LoginChoice::from_flags(None, Some("codex")).ok(),
             Some(LoginChoice::Skip)
         );
         assert!(matches!(
-            LoginChoice::from_flags(Some("work"), false, Some("claude")),
+            LoginChoice::from_flags(Some("work"), Some("claude")),
             Ok(LoginChoice::Named(_))
         ));
     }

@@ -12,7 +12,6 @@ mod box_setup_token;
 mod box_token;
 mod catalog;
 mod catalog_fake;
-mod credential_pool;
 mod edit;
 mod env;
 mod exit_codes;

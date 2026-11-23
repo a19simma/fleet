@@ -1,4 +1,4 @@
-//! The credential kind table: wire names, agent and forge classes, and the host each kind needs.
+//! The credential kind table: wire names, forge classes, and the host each kind needs.
 
 use fleet_core::credential::{CredentialKind as K, CredentialShape, GITHUB_HOST};
 use fleet_core::host::HostKind;
@@ -6,17 +6,15 @@ use fleet_core::host::HostKind;
 struct Row {
     kind: K,
     wire: &'static str,
-    agent: bool,
     forge: bool,
     host: HostKind,
     needs_host: bool,
 }
 
-const fn row(kind: K, wire: &'static str, agent: bool, forge: bool, forgejo: bool) -> Row {
+const fn row(kind: K, wire: &'static str, forge: bool, forgejo: bool) -> Row {
     Row {
         kind,
         wire,
-        agent,
         forge,
         host: if forgejo {
             HostKind::Forgejo
@@ -27,27 +25,10 @@ const fn row(kind: K, wire: &'static str, agent: bool, forge: bool, forgejo: boo
     }
 }
 
-const TABLE: [Row; 8] = [
-    row(K::AnthropicApiKey, "anthropic_api_key", true, false, false),
-    row(
-        K::ClaudeSubscriptionToken,
-        "claude_subscription_token",
-        true,
-        false,
-        false,
-    ),
-    row(K::GithubPat, "github_pat", false, true, false),
-    row(K::GithubApp, "github_app", false, true, false),
-    row(K::ForgejoPat, "forgejo_pat", false, false, true),
-    row(
-        K::KimiMembershipKey,
-        "kimi_membership_key",
-        true,
-        false,
-        false,
-    ),
-    row(K::KimiPlatformKey, "kimi_platform_key", true, false, false),
-    row(K::CodexApiKey, "codex_api_key", true, false, false),
+const TABLE: [Row; 3] = [
+    row(K::GithubPat, "github_pat", true, false),
+    row(K::GithubApp, "github_app", true, false),
+    row(K::ForgejoPat, "forgejo_pat", false, true),
 ];
 
 #[test]
@@ -57,7 +38,6 @@ fn every_kind_has_one_row_in_declaration_order() {
         assert_eq!(kind, row.kind);
         assert_eq!(kind.wire_name(), row.wire, "{}", row.wire);
         assert_eq!(K::from_wire_name(row.wire), Some(kind), "{}", row.wire);
-        assert_eq!(kind.is_agent(), row.agent, "{}", row.wire);
         assert_eq!(kind.is_forge(), row.forge, "{}", row.wire);
         assert_eq!(kind.host_kind(), row.host, "{}", row.wire);
         assert_eq!(kind.needs_host(), row.needs_host, "{}", row.wire);
@@ -66,8 +46,18 @@ fn every_kind_has_one_row_in_declaration_order() {
 }
 
 #[test]
-fn unknown_wire_names_do_not_parse() {
-    for name in ["", "nope", "github_installation_token", "GITHUB_PAT"] {
+fn removed_agent_kinds_and_unknown_names_do_not_parse() {
+    for name in [
+        "",
+        "nope",
+        "github_installation_token",
+        "GITHUB_PAT",
+        "anthropic_api_key",
+        "claude_subscription_token",
+        "kimi_membership_key",
+        "kimi_platform_key",
+        "codex_api_key",
+    ] {
         assert_eq!(K::from_wire_name(name), None, "{name:?}");
     }
     assert_eq!(

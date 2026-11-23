@@ -2,14 +2,12 @@
 
 mod agent_config;
 mod agent_path;
-mod agent_probe;
 mod ask;
 mod bg_command;
 #[path = "common/bounded.rs"]
 mod bounded;
 mod cred;
 mod daemon_jobs;
-mod e2e_jobs;
 mod enrol;
 mod env_delivery;
 mod env_launcher;
@@ -22,7 +20,6 @@ mod heartbeat;
 mod hook;
 mod ingest;
 mod judge;
-mod kimi;
 mod layers;
 #[path = "common/logs.rs"]
 mod logs;
@@ -58,7 +55,6 @@ mod update_restart;
 mod update_stage;
 mod update_swap;
 mod update_trust;
-mod wire_timing;
 mod wired_services;
 mod workspace;
 mod workspace_guards;

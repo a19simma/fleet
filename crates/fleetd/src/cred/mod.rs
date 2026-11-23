@@ -107,8 +107,8 @@ pub const ERR_LEASE: &str = "credentials refused: lease does not match";
 /// Job failure reason: the owner stored no GitHub credential.
 pub const ERR_NO_GITHUB: &str = "no github credential";
 
-/// Job failure reason: the owner stored no credential for the job's agent.
-pub const ERR_NO_AGENT: &str = "no agent credential";
+/// Job failure reason: the job has no Claude login and the server holds no agent credential.
+pub const ERR_NO_AGENT: &str = fleet_proto::PRECONDITION_NO_AGENT;
 
 /// Job failure reason: a credential the job needs has expired.
 pub const ERR_EXPIRED: &str = "credential expired";
@@ -352,17 +352,7 @@ pub struct JobCredentials {
 
 impl JobCredentials {
     /// Builds a holder from a fake reply in unit tests outside this module.
-    #[cfg(test)]
-    pub(crate) fn from_test_reply(
-        reply: GetJobCredentialsReply,
-    ) -> Result<Self, CredentialFailure> {
-        Self::from_reply(reply, false)
-    }
-
-    fn from_reply(
-        reply: GetJobCredentialsReply,
-        login_job: bool,
-    ) -> Result<Self, CredentialFailure> {
+    fn from_reply(reply: GetJobCredentialsReply) -> Result<Self, CredentialFailure> {
         let mut seen = HashSet::new();
         let mut items = Vec::with_capacity(reply.credentials.len());
         let mut identity = None;
@@ -422,9 +412,6 @@ impl JobCredentials {
             .transpose()?;
         if forgejo == 0 && forge.is_none() {
             return Err(CredentialFailure::NoGithub);
-        }
-        if !login_job && items.iter().all(|c| c.kind.is_forge()) {
-            return Err(CredentialFailure::NoAgent);
         }
         Ok(Self {
             items,
@@ -790,7 +777,6 @@ impl CredentialClient {
         job_id: &str,
         attempt: u32,
         box_name: &str,
-        login_job: bool,
     ) -> Result<JobCredentials, Rejected> {
         let request = GetJobCredentialsRequest {
             job_id: job_id.to_owned(),
@@ -804,7 +790,7 @@ impl CredentialClient {
             .map_err(|status| Rejected::from(CredentialFailure::from_status(&status)))?
             .into_inner();
         let tokens = app_tokens(&reply);
-        JobCredentials::from_reply(reply, login_job).map_err(|failure| Rejected { failure, tokens })
+        JobCredentials::from_reply(reply).map_err(|failure| Rejected { failure, tokens })
     }
 }
 
@@ -1025,12 +1011,8 @@ mod tests {
     }
 
     #[test]
-    fn a_login_job_needs_no_model_credential_and_any_other_job_does() {
-        assert!(super::JobCredentials::from_reply(pat_only_reply(), true).is_ok());
-        assert_eq!(
-            super::JobCredentials::from_reply(pat_only_reply(), false).err(),
-            Some(CredentialFailure::NoAgent)
-        );
+    fn a_forge_only_reply_is_accepted_because_the_server_holds_no_agent_credential() {
+        assert!(super::JobCredentials::from_reply(pat_only_reply()).is_ok());
     }
 
     #[test]

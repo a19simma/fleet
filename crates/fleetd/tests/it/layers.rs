@@ -648,7 +648,7 @@ async fn each_fetch_error_fails_the_job_and_keeps_no_bundle() -> TestResult {
     ];
     for (code, want) in rows {
         let agent = runner(Served::new(Err(code)));
-        let job = job("codex", JobKind::Agent);
+        let job = job("claude", JobKind::Agent);
         assert_eq!(
             agent.load_profile(&job, "boxa").await,
             Err(LoadError::Layers(want))
@@ -668,7 +668,7 @@ async fn a_pin_mismatch_fails_the_job_and_keeps_no_bundle() -> TestResult {
         layer.text.push('!');
     }
     let agent = runner(Served::new(Ok(reply)));
-    let job = job("kimi", JobKind::Agent);
+    let job = job("claude", JobKind::Agent);
     assert_eq!(
         agent.load_profile(&job, "boxa").await,
         Err(LoadError::Layers(LayerRefusal::PinMismatch))
@@ -693,7 +693,7 @@ impl Reporter for Bare {
 async fn the_default_reporter_fails_a_pinned_job_closed() -> TestResult {
     let dir = TempDir::new()?;
     let agent = AgentRunner::new(RunConfig::new("claude", true), Bare, Redactor::default());
-    let job = job("codex", JobKind::Agent);
+    let job = job("claude", JobKind::Agent);
     let got = agent.load_profile(&job, "boxa").await;
     assert_eq!(got, Err(LoadError::Layers(LayerRefusal::Missing)));
     assert_eq!(
@@ -708,9 +708,9 @@ async fn the_default_reporter_fails_a_pinned_job_closed() -> TestResult {
 #[tokio::test]
 async fn the_default_reporter_loads_an_unpinned_job_with_no_layers() -> TestResult {
     let agent = AgentRunner::new(RunConfig::new("claude", true), Bare, Redactor::default());
-    let job = unpinned_job("codex", JobKind::Agent);
+    let job = unpinned_job("claude", JobKind::Agent);
     agent.load_profile(&job, "boxa").await?;
-    let want = layered(&GetJobLayersReply::default(), RunnerKind::Codex)?;
+    let want = layered(&GetJobLayersReply::default(), RunnerKind::Claude)?;
     assert_eq!(file(&want, "CLAUDE.md"), Some(default_md()));
     let dir = TempDir::new()?;
     let spec = agent.agent_spec(&job, dir.path(), dir.path());
@@ -778,33 +778,6 @@ async fn a_judge_job_with_a_profile_is_refused_before_any_fetch() -> TestResult 
 }
 
 #[tokio::test]
-async fn codex_and_kimi_stamps_read_the_layered_bundle() -> TestResult {
-    let dir = TempDir::new()?;
-    for (agent_name, kind) in [("codex", RunnerKind::Codex), ("kimi", RunnerKind::Kimi)] {
-        let served = Served::new(Ok(both(BoxLayerMode::Append)?));
-        let agent = runner(served.clone());
-        let job = job(agent_name, JobKind::Agent);
-        agent.load_profile(&job, "boxa").await?;
-        let want = layered(&both(BoxLayerMode::Append)?, kind)?;
-        let spec = agent.agent_spec(&job, dir.path(), dir.path());
-        assert_eq!(spec.stamp.bundle_sha, want.sha256());
-        assert_ne!(spec.stamp.bundle_sha, Bundle::default().sha256());
-        agent.clear_profile(&job);
-        let spec = agent.agent_spec(&job, dir.path(), dir.path());
-        assert_eq!(spec.stamp.bundle_sha, Bundle::default().sha256());
-        let asked = served.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(asked.len(), 1);
-        assert_eq!(
-            asked
-                .first()
-                .map(|r| (r.job_id.as_str(), r.attempt, r.r#box.as_str())),
-            Some(("job1", 2, "boxa"))
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_judge_job_fetches_its_layers_and_runs_under_claude() -> TestResult {
     let dir = TempDir::new()?;
     let served = Served::new(Ok(both(BoxLayerMode::Append)?));
@@ -832,40 +805,6 @@ fn env_dir(spec: &fleetd::runner::AgentSpec, name: &str) -> Result<std::path::Pa
         .ok_or_else(|| format!("{name} is not set"))
 }
 
-fn composed_for(runner: RunnerKind) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let bundle = layered(&both(BoxLayerMode::Append)?, runner)?;
-    Ok(bundle.agents_md().ok_or("no AGENTS.md")?.to_vec())
-}
-
-#[tokio::test]
-async fn codex_reads_agents_md_from_the_codex_home_it_is_started_with() -> TestResult {
-    let dir = TempDir::new()?;
-    let cwd = dir.path().join("work");
-    let home = dir.path().join("home");
-    let agent = runner(Served::new(Ok(both(BoxLayerMode::Append)?)));
-    let job = job("codex", JobKind::Agent);
-    agent.load_profile(&job, "boxa").await?;
-    let spec = agent.agent_spec(&job, &cwd, &home);
-    let codex_home = env_dir(&spec, "CODEX_HOME")?;
-    let text = std::fs::read(codex_home.join("AGENTS.md"))?;
-    assert!(text.starts_with(PLATFORM_TEXT.as_bytes()));
-    assert_eq!(text, composed_for(RunnerKind::Codex)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_codex_job_on_the_default_bundle_writes_no_agents_md_in_its_codex_home() -> TestResult {
-    let dir = TempDir::new()?;
-    let cwd = dir.path().join("work");
-    let agent = runner(Served::new(Ok(GetJobLayersReply::default())));
-    let job = job("codex", JobKind::Agent);
-    let spec = agent.agent_spec(&job, &cwd, &dir.path().join("home"));
-    let codex_home = env_dir(&spec, "CODEX_HOME")?;
-    assert!(codex_home.join("config.toml").is_file());
-    assert!(!codex_home.join("AGENTS.md").exists());
-    Ok(())
-}
-
 #[tokio::test]
 async fn claude_reads_claude_md_from_the_config_dir_it_is_started_with() -> TestResult {
     let dir = TempDir::new()?;
@@ -881,48 +820,6 @@ async fn claude_reads_claude_md_from_the_config_dir_it_is_started_with() -> Test
     assert!(text.starts_with(PLATFORM_TEXT));
     assert!(text.ends_with(BOX_TEXT));
     assert_eq!(Some(text), file(&bundle, "CLAUDE.md"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn kimi_reads_agents_md_from_the_kimi_code_home_it_is_started_with() -> TestResult {
-    let dir = TempDir::new()?;
-    let cwd = dir.path().join("work");
-    let agent = runner(Served::new(Ok(both(BoxLayerMode::Append)?)));
-    let job = job("kimi", JobKind::Agent);
-    agent.load_profile(&job, "boxa").await?;
-    let spec = agent.agent_spec(&job, &cwd, &dir.path().join("home"));
-    let kimi_home = env_dir(&spec, "KIMI_CODE_HOME")?;
-    let text = std::fs::read(kimi_home.join("AGENTS.md"))?;
-    assert!(text.starts_with(PLATFORM_TEXT.as_bytes()));
-    assert_eq!(text, composed_for(RunnerKind::Kimi)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_kimi_job_on_the_default_bundle_keeps_an_empty_kimi_code_home() -> TestResult {
-    let dir = TempDir::new()?;
-    let agent = runner(Served::new(Ok(GetJobLayersReply::default())));
-    let job = job("kimi", JobKind::Agent);
-    let spec = agent.agent_spec(&job, &dir.path().join("work"), &dir.path().join("home"));
-    let kimi_home = env_dir(&spec, "KIMI_CODE_HOME")?;
-    assert_eq!(std::fs::read_dir(&kimi_home)?.count(), 0);
-    Ok(())
-}
-
-#[test]
-fn a_kimi_home_that_fails_after_writing_agents_md_leaves_nothing() -> TestResult {
-    let root = TempDir::new()?;
-    let built = fleetd::agent::kimi::KimiHome::create(
-        root.path(),
-        "job1",
-        1,
-        Some(u32::MAX - 1),
-        Some(b"rules"),
-    );
-    assert!(built.is_err());
-    assert!(root.path().join(".kimi").is_dir());
-    assert!(!root.path().join(".kimi").join("job1.1").exists());
     Ok(())
 }
 
