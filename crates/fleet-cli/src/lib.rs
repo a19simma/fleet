@@ -1463,9 +1463,14 @@ async fn run_box_admin(
                 }
             }
         }
-        box_cmd::BoxAction::Logins => {
+        box_cmd::BoxAction::Logins { action } => {
             let mut session = session(env, timeouts).await?;
-            box_cmd::logins(&mut session.logins, &session.scrub, out).await
+            match action {
+                None => box_cmd::logins(&mut session.logins, &session.scrub, out).await,
+                Some(box_cmd::LoginsAction::Remove { name }) => {
+                    box_cmd::remove_login(&mut session.logins, &session.scrub, &name, out).await
+                }
+            }
         }
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;

@@ -21,9 +21,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use fleet_core::LoginName;
+use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
-use fleet_proto::v1::{LoginState, ReportLoginRequest};
+use fleet_proto::v1::{LoginState, ReportLoginRequest, SyncLoginsRequest};
 use rustix::fs::{Mode, OFlags};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -276,10 +276,8 @@ pub(crate) fn verify(
         .ok_or(LoginRefused)
 }
 
-fn login_names(root: &Path) -> Vec<LoginName> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
+fn scan_names(root: &Path) -> Option<Vec<LoginName>> {
+    let entries = std::fs::read_dir(root).ok()?;
     let mut names: Vec<LoginName> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
@@ -289,10 +287,22 @@ fn login_names(root: &Path) -> Vec<LoginName> {
                 .to_str()
                 .and_then(|n| LoginName::new(n).ok())
         })
-        .take(MAX_SWEEP_ENTRIES)
         .collect();
     names.sort();
+    Some(names)
+}
+
+fn login_names(root: &Path) -> Vec<LoginName> {
+    let mut names = scan_names(root).unwrap_or_default();
+    names.truncate(MAX_SWEEP_ENTRIES);
     names
+}
+
+/// The names to send in a `SyncLogins`: every login directory under `root`, or `None` when the
+/// root cannot be read or holds more than [`MAX_LOGIN_SYNC_NAMES`] of them, so a failed or cut
+/// listing never removes a login.
+fn sync_names(root: &Path) -> Option<Vec<LoginName>> {
+    scan_names(root).filter(|names| names.len() <= MAX_LOGIN_SYNC_NAMES)
 }
 
 /// Why a reporter could not be built.
@@ -532,6 +542,9 @@ impl LoginReporter {
     async fn sweep_watched(&self, watch: &mut Watch, everything: bool) {
         let mut client = FleetLoginsClient::new(self.channel.clone());
         let all = login_names(&self.root);
+        if everything {
+            self.sync(&mut client).await;
+        }
         let pending = watch.pending(&all, Instant::now());
         let names = if everything { all } else { pending };
         for name in names {
@@ -557,6 +570,28 @@ impl LoginReporter {
             };
             watch.settle(&name, state == LoginState::Ready);
             self.send(&mut client, &name, state, expires_at_ms).await;
+        }
+    }
+
+    async fn sync(&self, client: &mut FleetLoginsClient<Channel>) {
+        let Some(names) = sync_names(&self.root) else {
+            tracing::warn!("login sync skipped: the logins root is not listable or too large");
+            return;
+        };
+        let Ok(authorization) = self.token.header() else {
+            tracing::warn!("login sync failed: token is not usable");
+            return;
+        };
+        let mut request = Request::new(SyncLoginsRequest {
+            names: names.iter().map(|name| name.as_str().to_owned()).collect(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", authorization);
+        match tokio::time::timeout(REQUEST_TIMEOUT, client.sync_logins(request)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(status)) => tracing::warn!(code = ?status.code(), "login sync failed"),
+            Err(_) => tracing::warn!("login sync failed: timed out"),
         }
     }
 
@@ -877,6 +912,101 @@ mod tests {
         drop(guard);
         let ran = probe.ran.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(*ran, vec![name("a")]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_sync_lists_every_login_directory_and_never_a_cut_or_failed_listing() -> TestResult {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("file"), b"")?;
+        std::fs::create_dir(root.path().join("work"))?;
+        std::fs::create_dir(root.path().join("Bad Name"))?;
+        assert_eq!(sync_names(root.path()), Some(vec![name("work")]));
+        assert_eq!(sync_names(&root.path().join("missing")), None);
+        for n in 0..=MAX_LOGIN_SYNC_NAMES {
+            std::fs::create_dir(root.path().join(format!("login{n}")))?;
+        }
+        assert_eq!(sync_names(root.path()), None);
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Vec<String>>>>);
+
+    #[tonic::async_trait]
+    impl fleet_proto::v1::fleet_logins_server::FleetLogins for Recorder {
+        async fn report_login(
+            &self,
+            _: Request<ReportLoginRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::ClaudeLoginInfo>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn list_logins(
+            &self,
+            _: Request<fleet_proto::v1::ListLoginsRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::ListLoginsReply>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn sync_logins(
+            &self,
+            request: Request<SyncLoginsRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::SyncLoginsReply>, tonic::Status> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.into_inner().names);
+            Ok(tonic::Response::new(
+                fleet_proto::v1::SyncLoginsReply::default(),
+            ))
+        }
+        async fn remove_login(
+            &self,
+            _: Request<fleet_proto::v1::RemoveLoginRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::RemoveLoginReply>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_sweep_sends_the_login_names_found_on_disk_and_a_fast_one_does_not() -> TestResult
+    {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("work"))?;
+        std::fs::create_dir(root.path().join("home"))?;
+        let recorder = Recorder::default();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    fleet_proto::v1::fleet_logins_server::FleetLoginsServer::new(recorder.clone()),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let reporter = LoginReporter::new(
+            &url,
+            &Token::new("t"),
+            PathBuf::from("claude"),
+            root.path().to_path_buf(),
+        )?;
+        reporter
+            .sweep_watched(&mut Watch::new(Duration::from_mins(30)), false)
+            .await;
+        assert_eq!(
+            recorder
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            0
+        );
+        reporter.sweep().await;
+        let sent = recorder
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(sent, vec![vec!["home".to_owned(), "work".to_owned()]]);
         Ok(())
     }
 }

@@ -114,7 +114,7 @@ pub const READ_RPCS: [&str; 53] = [
 
 /// Every RPC a session reaches that changes state. It needs a CSRF token on the session arm.
 /// The list exists so the classification test can tell a new RPC from a classified one.
-pub const WRITE_RPCS: [&str; 71] = [
+pub const WRITE_RPCS: [&str; 72] = [
     "/fleet.v1.FleetJobs/SubmitJob",
     "/fleet.v1.FleetJobs/CancelJob",
     "/fleet.v1.FleetProfiles/CreateProfile",
@@ -175,6 +175,7 @@ pub const WRITE_RPCS: [&str; 71] = [
     "/fleet.v1.FleetEnvironments/SetEnvironmentDefault",
     "/fleet.v1.FleetEnvironments/ClearEnvironmentDefault",
     "/fleet.v1.FleetMyBox/AddMyBox",
+    "/fleet.v1.FleetLogins/RemoveLogin",
     "/fleet.v1.FleetBoxShell/OpenShell",
     "/fleet.v1.FleetCliLogin/StartCliLogin",
     "/fleet.v1.FleetCliLogin/PollCliLogin",

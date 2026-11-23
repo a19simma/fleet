@@ -54,6 +54,27 @@ RETURNING label, login_state, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM login_checked_at) * 1000)::bigint, \
 (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint";
 
+const REMOVE: &str = "\
+DELETE FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
+AND label = $2";
+
+const SYNC: &str = "\
+DELETE FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
+AND tombstoned_at IS NULL AND login_state IN ('ready', 'auth_failed') AND label <> ALL($2) \
+AND (login_box = $3 OR (login_box NOT LIKE 'own-%' AND $3 NOT LIKE 'own-%'))";
+
+const USAGE: &str = "\
+SELECT j.claude_login, \
+count(*) FILTER (WHERE j.state IN ('QUEUED', 'RUNNING')), \
+count(*) FILTER (WHERE j.created_at > now() - interval '24 hours'), \
+COALESCE(sum(COALESCE(s.tokens_in, 0) + COALESCE(s.tokens_out, 0)) \
+FILTER (WHERE j.created_at > now() - interval '24 hours'), 0)::bigint, \
+COALESCE(sum(s.cost_est_usd) FILTER (WHERE j.created_at > now() - interval '24 hours'), 0)::float8 \
+FROM jobs j LEFT JOIN job_summary s ON s.job_id = j.job_id \
+WHERE j.user_id = $1 AND j.claude_login IS NOT NULL \
+AND (j.state IN ('QUEUED', 'RUNNING') OR j.created_at > now() - interval '24 hours') \
+GROUP BY j.claude_login";
+
 const DEFAULT_LOGIN: &str = "\
 SELECT c.label FROM credentials c \
 LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE j.state IN ('QUEUED', 'RUNNING')) AS active, \
@@ -115,6 +136,21 @@ pub struct LoginRow {
     pub expires_at_ms: Option<u64>,
 }
 
+/// What the Jobs of one login used (ADR-0112).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginUsage {
+    /// The login name.
+    pub name: String,
+    /// Jobs that are `QUEUED` or `RUNNING` now.
+    pub active_jobs: u32,
+    /// Jobs created in the last 24 hours.
+    pub jobs_24h: u32,
+    /// `tokens_in` plus `tokens_out` of the summaries of those Jobs, cache tokens excluded.
+    pub tokens_24h: u64,
+    /// Sum of `cost_est_usd` of those summaries.
+    pub cost_24h_usd: f64,
+}
+
 /// Why a report or a list failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -125,6 +161,8 @@ pub enum LoginError {
     CapReached,
     /// A pending report named a login that exists, or another box already holds the login.
     NameTaken,
+    /// The user has no login of this name.
+    NotFound,
     /// The store failed.
     Storage,
 }
@@ -181,30 +219,83 @@ impl Logins {
             .transpose()
             .map_err(|_| LoginError::Storage)?;
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        sqlx::query_scalar::<_, i64>(LOCK_USER)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?
-            .ok_or(LoginError::NotOwner)?;
-        let managed = sqlx::query_scalar::<_, i64>(OWNED_BOX)
-            .bind(box_name)
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?;
-        if managed.is_none() {
-            sqlx::query_scalar::<_, i64>(OWNED_OWN_BOX)
-                .bind(box_name)
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage)?
-                .ok_or(LoginError::NotOwner)?;
-        }
+        check_owner(&mut tx, user_id, box_name).await?;
         let fields = write(&mut tx, user_id, box_name, name, state, expires).await?;
         tx.commit().await.map_err(storage)?;
         row_of(fields)
+    }
+
+    /// Removes the login rows of `user_id` bound to the box `box_name` whose directory fleetd did
+    /// not find: every `ready` or `auth_failed` row whose name is not in `present`. A `pending`
+    /// row, a row bound to another box and a row of another user stay. Returns how many rows went.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoginError::NotOwner`] when `box_name` is neither a live Managed Box nor an
+    /// enrolled Own Box of `user_id`, and [`LoginError::Storage`].
+    pub async fn sync(
+        &self,
+        user_id: i64,
+        box_name: &str,
+        present: &[LoginName],
+    ) -> Result<u64, LoginError> {
+        let names: Vec<&str> = present.iter().map(LoginName::as_str).collect();
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        check_owner(&mut tx, user_id, box_name).await?;
+        let removed = sqlx::query(SYNC)
+            .bind(user_id)
+            .bind(&names)
+            .bind(box_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?
+            .rows_affected();
+        tx.commit().await.map_err(storage)?;
+        Ok(removed)
+    }
+
+    /// Removes the login `name` of `user_id`. The row only: the directory in the box stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoginError::NotFound`] when `user_id` holds no login of this name, and
+    /// [`LoginError::Storage`].
+    pub async fn remove(&self, user_id: i64, name: &LoginName) -> Result<(), LoginError> {
+        let removed = sqlx::query(REMOVE)
+            .bind(user_id)
+            .bind(name.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?
+            .rows_affected();
+        if removed == 0 {
+            return Err(LoginError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// What the Jobs of each login of `user_id` used: the active ones and the last 24 hours.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoginError::Storage`] when the read fails.
+    pub async fn usage(&self, user_id: i64) -> Result<Vec<LoginUsage>, LoginError> {
+        sqlx::query_as::<_, (String, i64, i64, i64, f64)>(USAGE)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|(name, active, jobs, tokens, cost)| {
+                Ok(LoginUsage {
+                    name,
+                    active_jobs: u32::try_from(active).map_err(|_| LoginError::Storage)?,
+                    jobs_24h: u32::try_from(jobs).map_err(|_| LoginError::Storage)?,
+                    tokens_24h: u64::try_from(tokens).map_err(|_| LoginError::Storage)?,
+                    cost_24h_usd: cost,
+                })
+            })
+            .collect()
     }
 
     /// The login a Job of `user_id` takes when it names none (ADR-0100), or `None`.
@@ -239,6 +330,35 @@ impl Logins {
             .map(row_of)
             .collect()
     }
+}
+
+async fn check_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: i64,
+    box_name: &str,
+) -> Result<(), LoginError> {
+    sqlx::query_scalar::<_, i64>(LOCK_USER)
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)?
+        .ok_or(LoginError::NotOwner)?;
+    let managed = sqlx::query_scalar::<_, i64>(OWNED_BOX)
+        .bind(box_name)
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)?;
+    if managed.is_none() {
+        sqlx::query_scalar::<_, i64>(OWNED_OWN_BOX)
+            .bind(box_name)
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage)?
+            .ok_or(LoginError::NotOwner)?;
+    }
+    Ok(())
 }
 
 async fn write(

@@ -47,6 +47,10 @@ const LOGIN_RECORD: &str = "the server listed a login this client cannot use";
 const NEEDS_TERMINAL: &str = "Claude sign-in needs a terminal on standard input";
 const NO_LOGIN_NAME: &str = "name a Claude login with --login <name>";
 const ANSWER_TOO_LONG: &str = "the answer is too long";
+const LOGIN_EXPIRED: &str =
+    "the Claude login token expired, re-run: fleet box setup --login <name>";
+const RESIGN_PROMPT: &str = "sign in to this login again? [y/N]: ";
+const EXPIRED_TOKEN: &str = "OAuth access token has expired";
 const SMOKE_LATE: &str = "smoke job is still running, follow it with: fleet watch <id>";
 const REQUEST_FAILED: &str = "the setup request failed";
 const UNAVAILABLE: &str = "the server is unavailable";
@@ -123,6 +127,16 @@ pub(crate) struct JobView {
     pub(crate) phase: JobPhase,
     pub(crate) box_name: String,
     pub(crate) progress: String,
+    pub(crate) error: String,
+}
+
+/// How the smoke Job ended when it did not fail outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Smoke {
+    /// The Job succeeded or the step was skipped.
+    Done,
+    /// The Job failed because the login's OAuth access token had expired.
+    TokenExpired,
 }
 
 /// Reads and creates the caller's box.
@@ -394,6 +408,13 @@ async fn sign_in<L: LoginApi, S: ShellApi>(
     }
 }
 
+async fn resign_in<S: ShellApi>(shell: &mut S, name: &LoginName) -> Result<(), CliError> {
+    match shell.sign_in(name).await {
+        Ok(()) | Err(CliError::ShellExit(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     parts: (&mut L, &mut S, &mut P),
     options: &Options,
@@ -417,6 +438,12 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
         Decision::SignIn(name) => {
             if !options.interactive {
                 return Err(CliError::Refused(NEEDS_TERMINAL));
+            }
+            if listed
+                .iter()
+                .any(|login| login.name == name.as_str() && login.phase == LoginPhase::AuthFailed)
+            {
+                writeln!(out, "login {name} failed its status check")?;
             }
             writeln!(out, "starting Claude sign-in in your box")?;
             let count = sign_in(api, shell, &name, limits).await?;
@@ -450,14 +477,14 @@ async fn smoke_step<J: JobApi>(
     limits: Limits,
     scrub: &Scrub,
     out: &mut impl Write,
-) -> Result<(), CliError> {
+) -> Result<Smoke, CliError> {
     if !options.smoke {
         writeln!(out, "smoke job skipped (--no-smoke)")?;
-        return Ok(());
+        return Ok(Smoke::Done);
     }
     let Some(login) = login else {
         writeln!(out, "smoke job skipped: no ready login")?;
-        return Ok(());
+        return Ok(Smoke::Done);
     };
     let repo = match &options.repo {
         Some(repo) => Some(repo.clone()),
@@ -468,7 +495,7 @@ async fn smoke_step<J: JobApi>(
             out,
             "smoke job skipped: no repository, add one with: fleet repo add <url>, then re-run"
         )?;
-        return Ok(());
+        return Ok(Smoke::Done);
     };
     let id = api.submit(&repo, &options.base, login).await?;
     let shown = scrub.ident(&id);
@@ -502,9 +529,18 @@ async fn smoke_step<J: JobApi>(
                     if !last.is_empty() {
                         writeln!(out, "{last}")?;
                     }
-                    return Ok(());
+                    return Ok(Smoke::Done);
                 }
-                JobPhase::Ended(state) => return Err(CliError::JobEnded(state)),
+                JobPhase::Ended(state) => {
+                    let expired = [&job.error, &job.progress]
+                        .iter()
+                        .any(|text| text.contains(EXPIRED_TOKEN));
+                    return if expired {
+                        Ok(Smoke::TokenExpired)
+                    } else {
+                        Err(CliError::JobEnded(state))
+                    };
+                }
             }
             sleep(limits.poll).await;
         }
@@ -550,7 +586,22 @@ where
     box_step(boxes, limits, scrub, out).await?;
     let login = login_step((logins, shell, prompt), options, limits, out).await?;
     git_and_secrets_step(out)?;
-    smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+    let mut smoke = smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+    if let (Smoke::TokenExpired, Some(name)) = (smoke, login.as_ref()) {
+        writeln!(
+            out,
+            "the smoke job failed: the OAuth token of login {name} has expired"
+        )?;
+        if !options.interactive || !is_yes(prompt.ask(RESIGN_PROMPT)?.as_deref()) {
+            return Err(CliError::Refused(LOGIN_EXPIRED));
+        }
+        writeln!(out, "starting Claude sign-in in your box")?;
+        resign_in(shell, name).await?;
+        smoke = smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+        if smoke == Smoke::TokenExpired {
+            return Err(CliError::Refused(LOGIN_EXPIRED));
+        }
+    }
     writeln!(out, "setup complete")?;
     Ok(())
 }
@@ -731,6 +782,7 @@ impl JobApi for RealJobs {
             phase,
             box_name: job.r#box,
             progress: job.progress,
+            error: job.error.unwrap_or_default(),
         })
     }
 }
@@ -932,6 +984,7 @@ mod tests {
         fail: Vec<usize>,
         calls: usize,
         used: Arc<Mutex<Vec<String>>>,
+        error: String,
     }
 
     impl JobApi for FakeJobs {
@@ -971,6 +1024,7 @@ mod tests {
                 phase,
                 box_name: "sbx-1".to_owned(),
                 progress: "ok".to_owned(),
+                error: self.error.clone(),
             }))
         }
     }
@@ -1034,6 +1088,7 @@ mod tests {
                 fail: Vec::new(),
                 calls: 0,
                 used: Arc::default(),
+                error: String::new(),
             },
             prompt: FakePrompt {
                 answers: answers
@@ -1411,6 +1466,50 @@ mod tests {
         result?;
         assert_eq!(seen(&log), ["shell", "shell dropped", "submit"]);
         assert_eq!(used(&deps), ["work"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_smoke_job_that_fails_on_an_expired_token_offers_a_new_sign_in_and_retries()
+    -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("work", LoginPhase::Ready)]],
+            vec![Some("y")],
+        );
+        deps.jobs.script = VecDeque::from([JobPhase::Ended("failed"), JobPhase::Succeeded]);
+        deps.jobs.error = "API Error: 401 OAuth access token has expired".to_owned();
+        deps.shell.ends = true;
+        let (result, text) = run_wizard(&mut deps, &options(true, Some("work"))?).await;
+        result?;
+        assert!(
+            text.contains("OAuth token of login work has expired"),
+            "{text}"
+        );
+        assert_eq!(seen(&log), ["submit", "shell", "shell dropped", "submit"]);
+        assert_eq!(used(&deps), ["work", "work"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_token_without_a_yes_ends_with_fixed_text_and_no_second_job() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![vec![login("work", LoginPhase::Ready)]],
+            vec![None],
+        );
+        deps.jobs.script = VecDeque::from([JobPhase::Ended("failed")]);
+        deps.jobs.error = "API Error: 401 OAuth access token has expired".to_owned();
+        let (result, _) = run_wizard(&mut deps, &options(true, Some("work"))?).await;
+        assert!(
+            matches!(result, Err(CliError::Refused(LOGIN_EXPIRED))),
+            "{result:?}"
+        );
+        assert_eq!(seen(&log), ["submit"]);
         Ok(())
     }
 

@@ -6,16 +6,19 @@
 //! user does not own. The request carries no user and no box. Every refusal carries a fixed
 //! message: no client value reaches a status.
 
-use fleet_core::LoginName;
+use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
-    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginState, ReportLoginRequest,
+    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginState, RemoveLoginReply,
+    RemoveLoginRequest, ReportLoginRequest, SyncLoginsReply, SyncLoginsRequest,
 };
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
 use crate::auth::{BoxCaller, Caller, Credential};
-use crate::cred::logins::{LoginError, LoginRow, LoginStateKind, Logins, MAX_EXPIRES_MS};
+use crate::cred::logins::{
+    LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
+};
 
 /// `PERMISSION_DENIED` text when the request has no per-Box token or the box is not the token
 /// user's.
@@ -39,6 +42,9 @@ pub const LOGIN_STATE_INVALID: &str = "login state is not valid";
 /// `INVALID_ARGUMENT` text for an expiry past [`MAX_EXPIRES_MS`].
 pub const LOGIN_EXPIRY_INVALID: &str = "login expiry is not valid";
 
+/// `NOT_FOUND` text when the user has no login of the removed name.
+pub const LOGIN_NOT_FOUND: &str = "login not found";
+
 /// `INTERNAL` text when the login store fails.
 pub const LOGIN_STORE_FAILED: &str = "login store error";
 
@@ -47,6 +53,7 @@ fn status_of(err: LoginError) -> Status {
         LoginError::NotOwner => Status::permission_denied(LOGIN_BOX_NOT_OWNED),
         LoginError::CapReached => Status::resource_exhausted(LOGIN_CAP_REACHED),
         LoginError::NameTaken => Status::already_exists(LOGIN_NAME_TAKEN),
+        LoginError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
         _ => Status::internal(LOGIN_STORE_FAILED),
     }
 }
@@ -69,7 +76,15 @@ const fn wire_state(state: LoginStateKind) -> LoginState {
 }
 
 fn info_of(row: LoginRow) -> ClaudeLoginInfo {
+    with_usage(row, None)
+}
+
+fn with_usage(row: LoginRow, usage: Option<&LoginUsage>) -> ClaudeLoginInfo {
     ClaudeLoginInfo {
+        active_jobs: usage.map_or(0, |u| u.active_jobs),
+        jobs_24h: usage.map_or(0, |u| u.jobs_24h),
+        tokens_24h: usage.map_or(0, |u| u.tokens_24h),
+        cost_24h_usd: usage.map_or(0.0, |u| u.cost_24h_usd),
         name: row.name,
         state: wire_state(row.state).into(),
         created_at_ms: row.created_at_ms,
@@ -127,14 +142,63 @@ impl FleetLogins for FleetService {
         let user = user_of(&request)?;
         let logins = Logins::new(self.store.pool().clone());
         let rows = logins.list(user).await.map_err(status_of)?;
+        let usage = logins.usage(user).await.map_err(status_of)?;
         let default_login = logins
             .default_login(user)
             .await
             .map_err(status_of)?
             .unwrap_or_default();
         Ok(Response::new(ListLoginsReply {
-            logins: rows.into_iter().map(info_of).collect(),
+            logins: rows
+                .into_iter()
+                .map(|row| {
+                    let figures = usage.iter().find(|u| u.name == row.name);
+                    with_usage(row, figures)
+                })
+                .collect(),
             default_login,
         }))
+    }
+
+    async fn sync_logins(
+        &self,
+        request: Request<SyncLoginsRequest>,
+    ) -> Result<Response<SyncLoginsReply>, Status> {
+        let bound = request
+            .extensions()
+            .get::<BoxCaller>()
+            .cloned()
+            .ok_or_else(|| Status::permission_denied(LOGIN_BOX_NOT_OWNED))?;
+        let present = request
+            .get_ref()
+            .names
+            .iter()
+            .map(|name| LoginName::new(name))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        if present.len() > MAX_LOGIN_SYNC_NAMES {
+            return Err(Status::invalid_argument(LOGIN_NAME_INVALID));
+        }
+        let removed = Logins::new(self.store.pool().clone())
+            .sync(bound.user_id, &bound.box_name, &present)
+            .await
+            .map_err(status_of)?;
+        Ok(Response::new(SyncLoginsReply {
+            removed: u32::try_from(removed).unwrap_or(u32::MAX),
+        }))
+    }
+
+    async fn remove_login(
+        &self,
+        request: Request<RemoveLoginRequest>,
+    ) -> Result<Response<RemoveLoginReply>, Status> {
+        let user = user_of(&request)?;
+        let name = LoginName::new(&request.get_ref().name)
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        Logins::new(self.store.pool().clone())
+            .remove(user, &name)
+            .await
+            .map_err(status_of)?;
+        Ok(Response::new(RemoveLoginReply {}))
     }
 }

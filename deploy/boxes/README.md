@@ -180,6 +180,8 @@ The `fleet-server` NetworkPolicy in `infra/networkpolicy.yaml` limits ingress on
 
 ## Job-target shell and the logins root
 
+fleetd lists the logins root only, read-only. After each full sweep it sends the directory names to `SyncLogins`, so a login directory deleted in the box loses its server row within 30 minutes, and `fleet box logins remove <name>` removes the row at once and prints the `rm -rf ~/.claude-logins/<name>` the User runs in the box shell (ADR-0112). fleetd cannot delete there and the box permissions stay as ADR-0095 sets them.
+
 `deploy/fleetd-systemd.service` sets `ProtectHome=tmpfs` and binds the logins root `/home/user/.claude-logins` read-only (ADR-0087, ADR-0095), so fleetd sees that root and nothing else under `/home`. `fleet-agent@.service` binds the same root writable. The directives passed `systemd-analyze verify` only. Inferred, not part of the design: they expose only the root and keep it writable under `ProtectSystem=strict`; neither ran on a live host.
 
 The polkit rule `deploy/polkit/40-fleet-shell.rules` is installed in the box image and runs before `50-fleet-agent.rules`, which answers NO for any other unit, so it falls through with NOT_HANDLED. It allows `fleetd` to create transient units (systemd 255 sends no unit name for that call, so polkit cannot restrict the name; the box is the boundary) and to start, stop, kill and reset `fleet-shell@<id>.service` only. Polkit cannot see the `User=` of a transient unit, so it cannot forbid `User=root` or `User=fleetd`: fleetd enforces that before it calls `systemd-run`.

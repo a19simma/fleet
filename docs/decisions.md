@@ -777,3 +777,45 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Why now:** managed boxes boot under Kata and never enrol, and `kubectl logs` is empty.
 **Answer:** `box-bootlog.service` appends `journalctl -b -f` to `/home/box/.fleet-boot.log` on the home volume. Each start keeps the last 1 MiB of the previous log. Only variable names and token file names and sizes are written.
 **By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`.
+
+## 2026-11-23: login sync, removal and usage (lane login-remove)
+
+**Question:** how does the server learn that a login directory is gone?
+**Why now:** a login row stayed `ready` after the directory was deleted by hand, because fleetd reports only directories it finds.
+**Options:** a `vanished` state on `ReportLogin`; a server-side stale-row sweep; a new `SyncLogins` RPC with the names on disk.
+**Answer:** `SyncLogins`, sent after each full sweep, per-Box token. fleetd does not hold a user token and cannot list the server's rows, so only a presence list works. A failed or oversize listing sends nothing, and `pending` rows stay.
+**By:** agent. **Record:** ADR-0112.
+
+**Question:** tombstone or delete the row on remove and sync?
+**Options:** tombstone (matches other credentials); hard delete.
+**Answer:** hard delete. A tombstoned name refuses every later report with `ALREADY_EXISTS`, and a login row has no `credential_use` rows. Pool memberships cascade.
+**By:** agent. **Record:** ADR-0112, `cred/logins.rs`.
+
+**Question:** does `fleet box logins remove` delete the directory through the box shell?
+**Options:** type `rm -rf` into the box shell; print the command.
+**Answer:** print the command. The shell path needs a terminal and a running box, and the fleetd mount stays read-only (ADR-0095).
+**By:** agent. **Record:** ADR-0112, `box_cmd.rs`.
+
+**Question:** which message does a remove of another user's login return?
+**Answer:** the same fixed `NOT_FOUND` as an unknown name, so a user cannot probe which names others hold.
+**By:** agent. **Record:** `service/logins.rs`.
+
+**Question:** which token count does the usage column show?
+**Options:** in plus out; all four counters.
+**Answer:** `tokens_in` plus `tokens_out`. Cache reads dominate the sum and say little about plan use.
+**By:** agent. **Record:** ADR-0112.
+
+**Question:** build Claude plan-limit usage (`/usage`)?
+**Answer:** no. The only documented source is the statusline input of a running session. The other routes are undocumented, rate limited or cost a model turn. Recorded as unverified in ADR-0112.
+**By:** agent. **Record:** ADR-0112.
+
+**Question:** was the architect agent consulted before the RPC design?
+**Answer:** no. The design is two RPCs and three fields on an existing service, and the handoff left the wire choice to the lane. ADR-0112 records the choice and the rejected options.
+**By:** agent. **Record:** ADR-0112.
+
+### 2026-11-23: Does SyncLogins bind to the exact reporting box, and may RemoveLogin clear a tombstone?
+- Why it arose: the security review flagged that a Managed Box can delete the user's rows bound to another Managed Box, and that `RemoveLogin` deletes tombstoned rows.
+- Options: exact `login_box = $3`; keep the `ReportLogin` rule that treats a user's Managed Boxes as one binding; filter tombstones out of `RemoveLogin`.
+- Answer: keep the shared Managed Box rule, since a replaced box keeps the home volume and exact binding would strand rows. Let a user clear a tombstone on their own login. Both are written in ADR-0112.
+- By: agent
+

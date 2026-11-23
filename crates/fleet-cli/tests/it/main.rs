@@ -6,6 +6,7 @@ mod auth_status;
 mod batch;
 mod box_add;
 mod box_admin;
+mod box_logins;
 mod box_token;
 mod catalog;
 mod catalog_fake;

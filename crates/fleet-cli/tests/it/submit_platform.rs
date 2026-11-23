@@ -124,6 +124,18 @@ impl FleetLogins for NoLogins {
             default_login: String::new(),
         }))
     }
+    async fn sync_logins(
+        &self,
+        _: Request<fleet_proto::v1::SyncLoginsRequest>,
+    ) -> Result<Response<fleet_proto::v1::SyncLoginsReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+    async fn remove_login(
+        &self,
+        _: Request<fleet_proto::v1::RemoveLoginRequest>,
+    ) -> Result<Response<fleet_proto::v1::RemoveLoginReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn serve() -> Result<(String, Recorder), Box<dyn std::error::Error>> {

@@ -2386,6 +2386,10 @@ message MyBoxInfo {
 service FleetLogins {
   rpc ReportLogin(ReportLoginRequest) returns (ClaudeLoginInfo);
   rpc ListLogins(ListLoginsRequest) returns (ListLoginsReply);
+  // Per-Box token. fleetd sends the login names it found on disk after a full sweep (ADR-0112).
+  rpc SyncLogins(SyncLoginsRequest) returns (SyncLoginsReply);
+  // Per-user token. Removes the caller's own login row (ADR-0112).
+  rpc RemoveLogin(RemoveLoginRequest) returns (RemoveLoginReply);
 }
 
 enum LoginState {
@@ -2409,7 +2413,32 @@ message ClaudeLoginInfo {
   uint64 created_at_ms = 3;
   optional uint64 last_checked_at_ms = 4;
   optional uint64 expires_at_ms = 5;
+  // Usage figures, filled by ListLogins only and zero in a ReportLogin reply (ADR-0112). Jobs on
+  // the login that are QUEUED or RUNNING now.
+  uint32 active_jobs = 6;
+  // Jobs on the login created in the last 24 hours.
+  uint32 jobs_24h = 7;
+  // `tokens_in` plus `tokens_out` of those Jobs' summaries, cache tokens excluded.
+  uint64 tokens_24h = 8;
+  // Sum of `cost_est_usd` of those Jobs' summaries. An estimate, not a bill.
+  double cost_24h_usd = 9;
 }
+
+// `names` lists every login directory fleetd found under the logins root. A ready or auth_failed
+// login of the box's owner that is bound to this box and absent from `names` is removed.
+message SyncLoginsRequest {
+  repeated string names = 1;
+}
+
+message SyncLoginsReply {
+  uint32 removed = 1;
+}
+
+message RemoveLoginRequest {
+  string name = 1;
+}
+
+message RemoveLoginReply {}
 
 message ListLoginsRequest {}
 
