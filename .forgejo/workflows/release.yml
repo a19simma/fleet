@@ -38,6 +38,11 @@ jobs:
           apt-get install -y -qq docker.io curl jq python3 >/dev/null
           docker info >/dev/null
           bash src/.github/scripts/install-minisign.sh
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
       - name: manifest base
         run: python3 src/.github/scripts/release_base_url.py "$RELEASES_HOST" "$RELEASES_REPO" "$TAG" >> "$GITHUB_ENV"
       - name: build
