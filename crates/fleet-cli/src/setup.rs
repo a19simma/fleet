@@ -23,7 +23,7 @@ use fleet_proto::v1::{
     AddMyBoxRequest, GetJobRequest, GetMyBoxRequest, JobState, ListLoginsRequest, ListReposRequest,
     LoginState, SubmitJobRequest,
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tonic::Code;
 
 use super::box_cmd::{LoginsClient, MyBoxClient, refuse_logins, refuse_own};
@@ -292,6 +292,44 @@ fn decide_unnamed(logins: &[LoginView]) -> Result<Decision, CliError> {
     })
 }
 
+/// Per-step stopwatch for the wizard. Each [`Timer::mark`] prints one line with the time since
+/// the previous mark and since the start. A line holds a fixed label and two durations.
+struct Timer {
+    start: Instant,
+    last: Instant,
+}
+
+impl Timer {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+        }
+    }
+
+    fn mark(&mut self, label: &str, out: &mut impl Write) -> std::io::Result<()> {
+        let now = Instant::now();
+        let step = now.duration_since(self.last);
+        let total = now.duration_since(self.start);
+        self.last = now;
+        writeln!(
+            out,
+            "timing: {label} {:.1}s (at {:.1}s)",
+            step.as_secs_f64(),
+            total.as_secs_f64()
+        )
+    }
+
+    fn finish(&self, out: &mut impl Write) -> std::io::Result<()> {
+        writeln!(
+            out,
+            "timing: total {:.1}s",
+            Instant::now().duration_since(self.start).as_secs_f64()
+        )
+    }
+}
+
 fn login_count(logins: &[LoginView]) -> String {
     format!("{} of {MAX_LOGINS_PER_USER}", logins.len())
 }
@@ -321,21 +359,27 @@ async fn box_step<B: BoxApi>(
     api: &mut B,
     limits: Limits,
     scrub: &Scrub,
-    out: &mut impl Write,
+    (timer, out): (&mut Timer, &mut impl Write),
 ) -> Result<(), CliError> {
     let view = if let Some(view) = api.get().await? {
         view
     } else {
         writeln!(out, "no box yet, adding one")?;
-        api.add().await?
+        let added = api.add().await?;
+        timer.mark("add box", out)?;
+        added
     };
     let name = scrub.ident(&view.name);
     match view.phase {
-        BoxPhase::Ready => writeln!(out, "box {name} ok")?,
+        BoxPhase::Ready => {
+            writeln!(out, "box {name} ok")?;
+            timer.mark("box ready", out)?;
+        }
         BoxPhase::Waiting => {
             writeln!(out, "box {name} starting")?;
             let ready = wait_for_box(api, limits).await?;
             writeln!(out, "box {} ready", scrub.ident(&ready.name))?;
+            timer.mark("box ready", out)?;
         }
         BoxPhase::FailedStart => return Err(CliError::Refused(BOX_FAILED)),
         BoxPhase::Lost => return Err(CliError::Refused(BOX_LOST)),
@@ -432,7 +476,7 @@ async fn token_login<L: LoginApi, S: ShellApi>(
     (name, token): (&LoginName, &SetupToken),
     exists: bool,
     limits: Limits,
-    out: &mut impl Write,
+    (timer, out): (&mut Timer, &mut impl Write),
 ) -> Result<LoginName, CliError> {
     if exists {
         writeln!(
@@ -442,10 +486,12 @@ async fn token_login<L: LoginApi, S: ShellApi>(
     }
     writeln!(out, "storing the setup token in your box")?;
     shell.store_token(name, token).await?;
+    timer.mark("token stored", out)?;
     let count = timeout(limits.login_wait, wait_for_login(api, name, limits.poll))
         .await
         .map_err(|_| CliError::Refused(LOGIN_NOT_READY))??;
     writeln!(out, "login {name} ready ({count} of {MAX_LOGINS_PER_USER})")?;
+    timer.mark("login ready", out)?;
     Ok(name.clone())
 }
 
@@ -453,7 +499,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
     parts: (&mut L, &mut S, &mut P),
     options: &Options,
     limits: Limits,
-    out: &mut impl Write,
+    (timer, out): (&mut Timer, &mut impl Write),
 ) -> Result<Option<LoginName>, CliError> {
     let (api, shell, prompt) = parts;
     let listed = api.list().await?;
@@ -472,7 +518,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
         Decision::SignIn(name) => {
             if let Some(token) = options.token.as_ref() {
                 let exists = listed.iter().any(|login| login.name == name.as_str());
-                return token_login((api, shell), (&name, token), exists, limits, out)
+                return token_login((api, shell), (&name, token), exists, limits, (timer, out))
                     .await
                     .map(Some);
             }
@@ -488,13 +534,14 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
             writeln!(out, "starting Claude sign-in in your box")?;
             let count = sign_in(api, shell, &name, limits).await?;
             writeln!(out, "login {name} ready ({count} of {MAX_LOGINS_PER_USER})")?;
+            timer.mark("login ready", out)?;
             Ok(Some(name))
         }
         Decision::Done | Decision::AskFirst | Decision::AskAnother => {
             if decision == Decision::Done
                 && let (Some(token), Some(name)) = (options.token.as_ref(), options.login.as_ref())
             {
-                return token_login((api, shell), (name, token), true, limits, out)
+                return token_login((api, shell), (name, token), true, limits, (timer, out))
                     .await
                     .map(Some);
             }
@@ -505,6 +552,7 @@ async fn login_step<L: LoginApi, S: ShellApi, P: Prompt>(
                 .or(typed)
                 .or_else(|| ready.and_then(|login| LoginName::new(&login.name).ok()));
             writeln!(out, "logins ok ({})", login_count(&listed))?;
+            timer.mark("logins checked", out)?;
             Ok(chosen)
         }
     }
@@ -523,7 +571,7 @@ async fn smoke_step<J: JobApi>(
     options: &Options,
     limits: Limits,
     scrub: &Scrub,
-    out: &mut impl Write,
+    (timer, out): (&mut Timer, &mut impl Write),
 ) -> Result<Smoke, CliError> {
     if !options.smoke {
         writeln!(out, "smoke job skipped (--no-smoke)")?;
@@ -547,6 +595,7 @@ async fn smoke_step<J: JobApi>(
     let id = api.submit(&repo, &options.base, login).await?;
     let shown = scrub.ident(&id);
     writeln!(out, "smoke job {shown} queued")?;
+    timer.mark("smoke job queued", out)?;
     let following = async {
         let mut announced = false;
         loop {
@@ -593,6 +642,7 @@ async fn smoke_step<J: JobApi>(
         }
     };
     if let Ok(result) = timeout(limits.job_wait, following).await {
+        timer.mark("smoke job done", out)?;
         result
     } else {
         writeln!(out, "smoke job {shown} did not end in time")?;
@@ -600,7 +650,8 @@ async fn smoke_step<J: JobApi>(
     }
 }
 
-/// Runs the wizard.
+/// Runs the wizard and prints the elapsed time of each step. A failed run still prints the total,
+/// so the step that timed out shows.
 ///
 /// # Errors
 ///
@@ -623,6 +674,30 @@ where
     J: JobApi,
     P: Prompt,
 {
+    let mut timer = Timer::new();
+    let result = run_steps(deps, options, limits, scrub, &mut timer, out).await;
+    if result.is_err() {
+        timer.finish(out)?;
+    }
+    result
+}
+
+/// The wizard steps; [`run`] owns the timer.
+async fn run_steps<B, L, S, J, P>(
+    deps: &mut Deps<B, L, S, J, P>,
+    options: &Options,
+    limits: Limits,
+    scrub: &Scrub,
+    timer: &mut Timer,
+    out: &mut impl Write,
+) -> Result<(), CliError>
+where
+    B: BoxApi,
+    L: LoginApi,
+    S: ShellApi,
+    J: JobApi,
+    P: Prompt,
+{
     let Deps {
         boxes,
         logins,
@@ -630,10 +705,24 @@ where
         jobs,
         prompt,
     } = deps;
-    box_step(boxes, limits, scrub, out).await?;
-    let login = login_step((logins, shell, prompt), options, limits, out).await?;
+    box_step(boxes, limits, scrub, (&mut *timer, &mut *out)).await?;
+    let login = login_step(
+        (logins, shell, prompt),
+        options,
+        limits,
+        (&mut *timer, &mut *out),
+    )
+    .await?;
     git_and_secrets_step(out)?;
-    let mut smoke = smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+    let mut smoke = smoke_step(
+        jobs,
+        login.as_ref(),
+        options,
+        limits,
+        scrub,
+        (&mut *timer, &mut *out),
+    )
+    .await?;
     if let (Smoke::TokenExpired, Some(name)) = (smoke, login.as_ref()) {
         writeln!(
             out,
@@ -647,12 +736,21 @@ where
         }
         writeln!(out, "starting Claude sign-in in your box")?;
         resign_in(shell, name).await?;
-        smoke = smoke_step(jobs, login.as_ref(), options, limits, scrub, out).await?;
+        smoke = smoke_step(
+            jobs,
+            login.as_ref(),
+            options,
+            limits,
+            scrub,
+            (&mut *timer, &mut *out),
+        )
+        .await?;
         if smoke == Smoke::TokenExpired {
             return Err(CliError::Refused(LOGIN_EXPIRED));
         }
     }
     writeln!(out, "setup complete")?;
+    timer.finish(out)?;
     Ok(())
 }
 
@@ -1610,6 +1708,34 @@ mod tests {
             .clone();
         assert_eq!(stored.len(), 1);
         assert!(!stored.join("").contains("canary_token"), "{stored:?}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_step_prints_one_timing_line_and_a_total_and_no_token() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![None, Some(view("starting")), Some(view("ready"))],
+            vec![vec![], vec![login("work", LoginPhase::Ready)]],
+            vec![],
+        );
+        let (result, text) = run_wizard(&mut deps, &token_options("work")?).await;
+        result?;
+        let labels = [
+            "timing: add box ",
+            "timing: box ready ",
+            "timing: token stored ",
+            "timing: login ready ",
+            "timing: smoke job queued ",
+            "timing: smoke job done ",
+            "timing: total ",
+        ];
+        assert!(in_order(&text, &labels), "{text}");
+        for label in labels {
+            assert_eq!(text.matches(label).count(), 1, "{label}: {text}");
+        }
+        assert!(!text.contains("canary_token"), "{text}");
         Ok(())
     }
 

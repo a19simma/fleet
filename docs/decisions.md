@@ -927,3 +927,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the standing rule asks for it before structural changes.
 - Answer: no. The handoff carries the accepted plan.
 - By: agent. Record: ADR-0109.
+
+### 2026-11-23: How do we find where `fleet box setup --login --token-env` spends 1m55s?
+- Why it arose: a measured run accounted for about 45 s of 115 s. Box ready took 31 s and the smoke job 12 s. Token store, the wait for the login to show `ready` and the gap before the smoke job were not visible. The box shell is unreachable from outside.
+- Options: add logs and measure again; change the waits now.
+- Answer: add logs only. `fleet box setup` prints one `timing:` line per step and a total. The server logs ReportLogin, login state changes, LoginToken session open and close (byte counts and duration, never bytes), and job queued, started and finished. fleetd logs the login token store, each login status check with its result and duration, each sweep and the enrol call. No wait changes.
+- By: user, 2026-11-23 (task); log placement by agent.
+
+### 2026-11-23: What happens to the `rejected request` WARN every 10 s?
+- Why it arose: fleet-server warned every 10 s about an unauthenticated request. The UI `/readyz` probe sends an anonymous `GetSession` on each kubelet readiness period (10 s), and the server answers `Unauthenticated` by design.
+- Options: leave the WARN; downgrade the known probe case; add the probe path to the anonymous list.
+- Answer: log an `Unauthenticated` `GetSession` that carries no credential at debug and keep the WARN for every other rejection. The anonymous list stays as it is, so the auth boundary does not change.
+- By: agent. Source of the second pod IP: unverified, no cluster access in this lane.

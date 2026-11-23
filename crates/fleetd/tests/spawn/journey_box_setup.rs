@@ -959,6 +959,16 @@ async fn journey(pool: PgPool) -> TestResult {
         "ok config_dir={}",
         rig.root.join("home/.claude-logins").join(LOGIN).display()
     );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|line| line.starts_with("timing: total ")),
+        "{lines:?}"
+    );
+    let lines: Vec<String> = lines
+        .into_iter()
+        .filter(|line| !line.starts_with("timing: "))
+        .collect();
     assert_eq!(
         lines,
         vec![
@@ -1126,8 +1136,13 @@ async fn journey(pool: PgPool) -> TestResult {
         again.clone(),
     )
     .await?;
+    let again_lines: Vec<String> = again
+        .lines()
+        .into_iter()
+        .filter(|line| !line.starts_with("timing: "))
+        .collect();
     assert_eq!(
-        again.lines(),
+        again_lines,
         vec![
             format!("box {box_name} ok"),
             format!("logins ok (1 of {MAX_LOGINS})"),

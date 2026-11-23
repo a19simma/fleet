@@ -122,7 +122,19 @@ impl FleetLogins for FleetService {
         if message.expires_at_ms.is_some_and(|ms| ms > MAX_EXPIRES_MS) {
             return Err(Status::invalid_argument(LOGIN_EXPIRY_INVALID));
         }
-        Logins::new(self.store.pool().clone())
+        let logins = Logins::new(self.store.pool().clone());
+        let before = logins.list(bound.user_id).await.ok().map(|rows| {
+            rows.into_iter()
+                .find(|row| row.name == name.as_str())
+                .map(|row| row.state.as_str())
+        });
+        tracing::info!(
+            login = name.as_str(),
+            state = state.as_str(),
+            box_name = bound.box_name.as_str(),
+            "login report received"
+        );
+        let row = logins
             .report(
                 bound.user_id,
                 &bound.box_name,
@@ -131,8 +143,16 @@ impl FleetLogins for FleetService {
                 message.expires_at_ms,
             )
             .await
-            .map(|row| Response::new(info_of(row)))
-            .map_err(status_of)
+            .map_err(status_of)?;
+        if let Some(before) = before.filter(|before| *before != Some(state.as_str())) {
+            tracing::info!(
+                login = name.as_str(),
+                from = before.unwrap_or("none"),
+                to = state.as_str(),
+                "login state changed"
+            );
+        }
+        Ok(Response::new(info_of(row)))
     }
 
     async fn list_logins(
@@ -183,6 +203,9 @@ impl FleetLogins for FleetService {
             .sync(bound.user_id, &bound.box_name, &present)
             .await
             .map_err(status_of)?;
+        if removed > 0 {
+            tracing::info!(removed, "logins gone from the box directory");
+        }
         Ok(Response::new(SyncLoginsReply {
             removed: u32::try_from(removed).unwrap_or(u32::MAX),
         }))
@@ -199,6 +222,7 @@ impl FleetLogins for FleetService {
             .remove(user, &name)
             .await
             .map_err(status_of)?;
+        tracing::info!(login = name.as_str(), "login removed");
         Ok(Response::new(RemoveLoginReply {}))
     }
 }
