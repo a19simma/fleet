@@ -246,12 +246,20 @@ async fn add_creates_the_callers_box_and_audits_it(pool: PgPool) {
     let svc = service(&rig, MyBoxLimits::default());
 
     let made = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(made.state, "starting");
-    assert!(made.name.starts_with("sbx-"), "{}", made.name);
+    let tail = made.name.strip_prefix("sbx-").unwrap();
+    assert!(
+        tail.len() == 6
+            && tail
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{}",
+        made.name
+    );
     assert_eq!(rig.fake.pod_names(), vec![made.name.clone()]);
 
     let owner: i64 = sqlx::query_scalar("SELECT owner_user_id FROM managed_box WHERE name = $1")
@@ -284,13 +292,13 @@ async fn a_user_with_a_live_box_is_refused_and_no_second_pod_starts(pool: PgPool
     let rig = rig(pool, 10, true).await;
     let alice = make_user(&rig, "alice").await;
     let svc = service(&rig, MyBoxLimits::default());
-    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap();
     let calls = rig.fake.calls().len();
 
     let err = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists);
@@ -308,13 +316,13 @@ async fn a_full_node_refuses_the_add_with_the_slot_text(pool: PgPool) {
     let alice = make_user(&rig, "alice").await;
     let bob = make_user(&rig, "bob").await;
     let svc = service(&rig, MyBoxLimits::default());
-    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap();
     let calls = rig.fake.calls().len();
 
     let err = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, bob))
+        .add_my_box(as_user(AddMyBoxRequest::default(), bob))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);
@@ -334,13 +342,13 @@ async fn an_owner_with_a_live_box_on_a_full_node_is_told_of_the_box(pool: PgPool
     let rig = rig(pool, 1, true).await;
     let alice = make_user(&rig, "alice").await;
     let svc = service(&rig, MyBoxLimits::default());
-    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap();
     let calls = rig.fake.calls().len();
 
     let err = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists);
@@ -361,7 +369,7 @@ async fn the_per_user_and_the_global_window_refuse_with_their_own_text(pool: PgP
     let bob = make_user(&rig, "bob").await;
     let carol = make_user(&rig, "carol").await;
     let svc = service(&rig, limits(1, 2));
-    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap();
     sqlx::query("UPDATE managed_box SET state = 'gone'")
@@ -371,7 +379,7 @@ async fn the_per_user_and_the_global_window_refuse_with_their_own_text(pool: PgP
     let calls = rig.fake.calls().len();
 
     let again = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap_err();
     assert_eq!(again.code(), Code::ResourceExhausted);
@@ -380,12 +388,12 @@ async fn the_per_user_and_the_global_window_refuse_with_their_own_text(pool: PgP
     assert_eq!(box_rows(&rig).await, 1);
     assert_eq!(rig.fake.calls().len(), calls);
 
-    svc.add_my_box(as_user(AddMyBoxRequest {}, bob))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), bob))
         .await
         .unwrap();
     let calls = rig.fake.calls().len();
     let over = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, carol))
+        .add_my_box(as_user(AddMyBoxRequest::default(), carol))
         .await
         .unwrap_err();
     assert_eq!(over.code(), Code::ResourceExhausted);
@@ -406,7 +414,7 @@ async fn boxes_off_refuses_the_add_and_touches_nothing(pool: PgPool) {
     let svc = service(&rig, MyBoxLimits::default());
 
     let add = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap_err();
     let get = svc
@@ -446,7 +454,7 @@ async fn only_a_per_user_token_adds_and_the_owner_is_the_token_user(pool: PgPool
             .connect_lazy(),
     );
     let bearer = |token: &str| {
-        let mut request = Request::new(AddMyBoxRequest {});
+        let mut request = Request::new(AddMyBoxRequest::default());
         request.metadata_mut().insert(
             "authorization",
             MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
@@ -463,10 +471,10 @@ async fn only_a_per_user_token_adds_and_the_owner_is_the_token_user(pool: PgPool
 
     let svc = service(&rig, MyBoxLimits::default());
     let anonymous = svc
-        .add_my_box(Request::new(AddMyBoxRequest {}))
+        .add_my_box(Request::new(AddMyBoxRequest::default()))
         .await
         .unwrap_err();
-    let mut forged = Request::new(AddMyBoxRequest {});
+    let mut forged = Request::new(AddMyBoxRequest::default());
     forged.extensions_mut().insert(Caller {
         user_id: bob,
         is_admin: true,
@@ -505,7 +513,10 @@ async fn two_concurrent_adds_by_one_user_end_with_one_box(pool: PgPool) {
     let attempts: Vec<_> = (0..2)
         .map(|_| {
             let svc = svc.clone();
-            tokio::spawn(async move { svc.add_my_box(as_user(AddMyBoxRequest {}, alice)).await })
+            tokio::spawn(async move {
+                svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
+                    .await
+            })
         })
         .collect();
     let mut codes = Vec::new();
@@ -536,7 +547,7 @@ async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(po
             ..MyBoxLimits::default()
         },
     );
-    svc.add_my_box(as_user(AddMyBoxRequest {}, alice))
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap();
     let calls = rig.fake.calls().len();
@@ -544,7 +555,7 @@ async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(po
     let mut codes = Vec::new();
     for _ in 0..5 {
         let err = svc
-            .add_my_box(as_user(AddMyBoxRequest {}, alice))
+            .add_my_box(as_user(AddMyBoxRequest::default(), alice))
             .await
             .unwrap_err();
         codes.push((err.code(), err.message().to_owned()));
@@ -588,7 +599,7 @@ async fn an_add_needs_at_most_two_pool_connections(pool: PgPool) {
     let svc = service(&rig, MyBoxLimits::default());
 
     let made = svc
-        .add_my_box(as_user(AddMyBoxRequest {}, alice))
+        .add_my_box(as_user(AddMyBoxRequest::default(), alice))
         .await
         .unwrap()
         .into_inner();
@@ -618,7 +629,10 @@ async fn a_dropped_add_still_writes_its_audit_row(pool: PgPool) {
     let svc = service(&rig, MyBoxLimits::default());
     let call = tokio::spawn({
         let svc = svc.clone();
-        async move { svc.add_my_box(as_user(AddMyBoxRequest {}, alice)).await }
+        async move {
+            svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
@@ -635,4 +649,81 @@ async fn a_dropped_add_still_writes_its_audit_row(pool: PgPool) {
     let rows = audit(&rig).await;
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].0, rows[0].1.as_str()), (alice, "added"));
+}
+
+fn named(name: &str) -> AddMyBoxRequest {
+    AddMyBoxRequest {
+        name: Some(name.to_owned()),
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_chosen_name_becomes_the_box_and_pod_name(pool: PgPool) {
+    let rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let svc = service(&rig, MyBoxLimits::default());
+
+    let made = svc
+        .add_my_box(as_user(named("scratch-dev"), alice))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(made.name, "scratch-dev");
+    assert_eq!(rig.fake.pod_names(), vec!["scratch-dev".to_owned()]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_invalid_chosen_name_is_refused_with_fixed_text_and_creates_nothing(pool: PgPool) {
+    let rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let svc = service(&rig, MyBoxLimits::default());
+    let long = "a".repeat(25);
+
+    for bad in [
+        "",
+        "Dev",
+        "dev_1",
+        "-dev",
+        "dev-",
+        concat!("box-", "1"),
+        "sbx-0a1b2c",
+        "own-1",
+        "dev\n",
+        "dev.pod",
+        &long,
+    ] {
+        let err = svc
+            .add_my_box(as_user(named(bad), alice))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "{bad:?}");
+        assert_eq!(err.message(), fleet_core::BAD_CUSTOM_NAME_TEXT, "{bad:?}");
+    }
+    assert_eq!(box_rows(&rig).await, 0);
+    assert_eq!(rig.fake.pod_names().len(), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_taken_chosen_name_is_refused_with_fixed_text_and_audited(pool: PgPool) {
+    let rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let bob = make_user(&rig, "bob").await;
+    let svc = service(&rig, MyBoxLimits::default());
+    svc.add_my_box(as_user(named("shared"), alice))
+        .await
+        .unwrap();
+
+    let err = svc
+        .add_my_box(as_user(named("shared"), bob))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists);
+    assert_eq!(err.message(), fleet_core::NAME_TAKEN_TEXT);
+    assert_eq!(box_rows(&rig).await, 1);
+    assert_eq!(rig.fake.pod_names(), vec!["shared".to_owned()]);
+    let rows = audit(&rig).await;
+    assert_eq!(
+        rows.last().map(|r| (r.0, r.1.as_str())),
+        Some((bob, "name_taken"))
+    );
 }

@@ -142,7 +142,7 @@ Amended 2026-11-20. The `fleet box setup` wizard is the login path. The web term
 
 ### How Jobs run
 
-- A Managed Box registers as a Box with name class `sbx-<n>` (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrolBox` on port 7073, the server validates the token locally as ADR-0082 does (JWKS, not TokenReview), matches the pod UID it recorded at create, and returns a 24 hour box token bound to the box's owner. The token lives in memory. No static secret is stored in the cluster. See ADR-0089.
+- A Managed Box registers as a Box with name class `sbx-` plus six hex digits, or a name its owner chose (amends ADR-0069). The pod holds a projected ServiceAccount token. fleetd calls `EnrolBox` on port 7073, the server validates the token locally as ADR-0082 does (JWKS, not TokenReview), matches the pod UID it recorded at create, and returns a 24 hour box token bound to the box's owner. The token lives in memory. No static secret is stored in the cluster. See ADR-0089.
 - The box claims only Jobs of its owner. A Job in login mode uses one of the owner's logins by directory. A Static Box skips a login Job. The Job carries `claude_login` from submit (ADR-0095).
 - Several Jobs run concurrently in the one box, within its 2 vCPU and 4 GB. Concurrent Jobs on one login burn the same quota, so limit state stays per login.
 - On SIGTERM, fleetd stops claiming, finishes or yields its Job inside the grace period, and calls `Retire`. A retired sandbox does not turn `lost` (amends ADR-0011). Whether SIGTERM reaches fleetd under systemd as PID 1 is untested (SBX-K1).

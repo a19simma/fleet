@@ -981,3 +981,35 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Options:** (A) `jq` on the box; (B) `python3`; (C) a fleetd-side parser that opens the file. For the frame: argv or `printf`, or a here-document. For the sidecar: override the status expiry, or report both.
 **Answer:** A, because the template build already installs `jq` and C breaks the rule that fleetd opens no credential file; `jq` added to the sandbox image. A here-document carries the frame, because systemd expands `%` and `${` in unit command lines and an argument would leak into the process list. Install turns off canonical mode, because a terminal line holds 4095 bytes. The sidecar replaces the status expiry, and an expired one reports `AuthFailed`, as `classify` does for `loginExpiresAt`. The install-ready marker `FLEET-LOGIN-INSTALL-READY` lives in fleetd for now; the server lane moves it to fleet-core if it needs it.
 **By:** agent. **Record:** ADR-0121.
+### 2026-11-23: How are managed boxes named?
+- Why it arose: the name was `sbx-<id>` from the row id, so each failed box used a number and the first healthy box was `sbx-11`.
+- Options: keep the id; a short random id; a name the user chooses.
+- Answer: default `sbx-` plus the last six hex digits of a UUIDv7 (the random tail), retried on a clash. `fleet box add --name` and `fleet box setup --name` set a name instead. The integer id stays the key.
+- By: user (handoff). Record: ADR-0093.
+
+### 2026-11-23: Must a chosen name be unique per user or across users?
+- Why it arose: the handoff says unique per user, but the name is also the pod name in the one `fleet-boxes` namespace, and every lookup by name (shell, token, login pin) reads `managed_box.name` alone.
+- Options: per-user names with a hidden pod name; names unique across all users.
+- Answer: unique across all users, which the existing `managed_box_name_key` already enforces. The refusal text is the same whoever holds the name, so it does not reveal other users' boxes, and a refused name spends the add attempt window.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: Which prefixes does a chosen name refuse?
+- Why it arose: the handoff names `sbx-` and `own-`. `box-<digits>` is the static box class, and a chosen name of that form would collide with a static box token.
+- Answer: `box-` is refused too. `BoxName` now has four disjoint classes, and `is_managed` is true for generated, older and chosen names.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: Does the generated name keep the old digit form?
+- Why it arose: existing boxes are `sbx-<digits>`, and a generated name is `sbx-<6 hex>`.
+- Answer: the `sbx-` class accepts one to 20 lowercase hex digits, a superset of both. Migration 0072 drops the generated-column expression, so existing names stay, and widens the name checks on `managed_box`, `box_tokens` and `credentials.login_box`.
+- By: agent. Record: ADR-0093.
+
+
+### 2026-11-23: Does a chosen name free up when its box ends?
+- Why it arose: `managed_box_name_key` is a full unique constraint, so a `gone`, `failed_start` or `lost` row keeps its name, and the same `--name` after a failed start answers "name taken".
+- Answer: the name stays held. Lookups, tokens and logins key on the name alone, and a second row with the same name would make them ambiguous. Reusing a name needs those keys to carry the box id first.
+- By: agent. Record: ADR-0093.
+
+### 2026-11-23: What happens to a foreign pod when a create clashes on the pod name?
+- Why it arose: a chosen name can equal a pod the server did not create. The failed create then ran `delete_pod` by name.
+- Answer: a create that fails with `AlreadyExists` skips the pod delete and only moves the row to `failed_start`.
+- By: agent. Record: ADR-0093.

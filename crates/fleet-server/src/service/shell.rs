@@ -1416,8 +1416,8 @@ mod tests {
         .await
         .unwrap();
         let box_name: String = sqlx::query_scalar(
-            "INSERT INTO managed_box (owner_user_id, state, ready_at) \
-             VALUES ($1, 'ready', now()) RETURNING name",
+            "INSERT INTO managed_box (owner_user_id, name, state, ready_at) \
+             VALUES ($1, 'sbx-' || substr(md5(random()::text), 1, 6), 'ready', now()) RETURNING name",
         )
         .bind(owner)
         .fetch_one(&pool)
@@ -1466,7 +1466,8 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO managed_box (owner_user_id, state, ready_at) VALUES ($1, 'ready', now())",
+            "INSERT INTO managed_box (owner_user_id, name, state, ready_at) \
+             VALUES ($1, 'sbx-' || substr(md5(random()::text), 1, 6), 'ready', now())",
         )
         .bind(owner)
         .execute(&pool)

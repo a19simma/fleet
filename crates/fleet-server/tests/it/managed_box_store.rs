@@ -7,6 +7,9 @@
     reason = "test code asserts by panicking"
 )]
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use fleet_core::BoxName;
 use fleet_core::box_token::ENROL_MAX_HOURS;
 use fleet_server::cred::admin::{AdminCommand, run};
@@ -15,9 +18,11 @@ use fleet_server::cred::users::{
     UserError, Users,
 };
 use fleet_server::managed_box::{
-    ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName, PodUid, RetireReason,
+    ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, NAME_ATTEMPTS, PodName, PodUid,
+    RetireReason, UuidSource,
 };
 use sqlx::PgPool;
+use uuid::Uuid;
 
 const UID_A: &str = "3f2b8c1e-9d4a-4e6f-8a1b-0c2d3e4f5a6b";
 const UID_B: &str = "7a1d2c3b-0e9f-4a8b-9c7d-6e5f4a3b2c1d";
@@ -42,7 +47,7 @@ fn uid(raw: &str) -> PodUid {
 }
 
 async fn starting(boxes: &ManagedBoxes, owner: i64, pod_name: &str, pod_uid: &str) -> ManagedBox {
-    let created = boxes.create(owner).await.unwrap();
+    let created = boxes.create(owner, None).await.unwrap();
     boxes
         .record_pod(created.id, &pod(pod_name), &uid(pod_uid))
         .await
@@ -80,22 +85,27 @@ async fn audit(pool: &PgPool) -> Vec<(String, Option<i64>, String)> {
 }
 
 #[sqlx::test]
-async fn create_names_the_row_from_its_id_and_allows_one_live_box_per_owner(pool: PgPool) {
+async fn create_names_the_row_with_a_short_id_and_allows_one_live_box_per_owner(pool: PgPool) {
     let boxes = ManagedBoxes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
-    let first = boxes.create(alice).await.unwrap();
-    assert_eq!(first.name.as_str(), format!("sbx-{}", first.id));
+    let first = boxes.create(alice, None).await.unwrap();
+    let tail = first.name.as_str().strip_prefix("sbx-").unwrap();
+    assert_eq!(tail.len(), 6);
+    assert!(
+        tail.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
     assert_eq!(first.state, ManagedBoxState::Requested);
     assert!(first.name.is_managed());
     assert!(matches!(
-        boxes.create(alice).await,
+        boxes.create(alice, None).await,
         Err(ManagedBoxError::OwnerHasLiveBox)
     ));
-    let other = boxes.create(bob).await.unwrap();
+    let other = boxes.create(bob, None).await.unwrap();
     assert_ne!(other.id, first.id);
     assert!(matches!(
-        boxes.create(i64::MAX).await,
+        boxes.create(i64::MAX, None).await,
         Err(ManagedBoxError::NoSuchOwner)
     ));
 }
@@ -105,7 +115,7 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
     let boxes = ManagedBoxes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     for terminal in ["gone", "failed_start", "lost"] {
-        let row = boxes.create(alice).await.unwrap();
+        let row = boxes.create(alice, None).await.unwrap();
         sqlx::query("UPDATE managed_box SET state = $2 WHERE id = $1")
             .bind(row.id)
             .bind(terminal)
@@ -122,7 +132,7 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
         "draining",
         "paused",
     ] {
-        let row = boxes.create(alice).await.unwrap();
+        let row = boxes.create(alice, None).await.unwrap();
         sqlx::query("UPDATE managed_box SET state = $2 WHERE id = $1")
             .bind(row.id)
             .bind(live)
@@ -130,7 +140,7 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
             .await
             .unwrap();
         assert!(matches!(
-            boxes.create(alice).await,
+            boxes.create(alice, None).await,
             Err(ManagedBoxError::OwnerHasLiveBox)
         ));
         assert_eq!(
@@ -151,7 +161,7 @@ async fn record_pod_moves_requested_and_creating_to_starting_once(pool: PgPool) 
     let boxes = ManagedBoxes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
-    let row = boxes.create(alice).await.unwrap();
+    let row = boxes.create(alice, None).await.unwrap();
     let recorded = boxes
         .record_pod(row.id, &pod("sbx-pod"), &uid(UID_A))
         .await
@@ -167,7 +177,7 @@ async fn record_pod_moves_requested_and_creating_to_starting_once(pool: PgPool) 
         boxes.record_pod(i64::MAX, &pod("p"), &uid(UID_B)).await,
         Err(ManagedBoxError::NoSuchBox)
     ));
-    let second = boxes.create(bob).await.unwrap();
+    let second = boxes.create(bob, None).await.unwrap();
     assert!(matches!(
         boxes
             .record_pod(second.id, &pod("other"), &uid(UID_A))
@@ -232,7 +242,9 @@ async fn the_name_and_pod_columns_reject_hostile_text(pool: PgPool) {
         ("pod_name", "a_b"),
         ("retire_reason", "Bad"),
     ] {
-        let sql = format!("INSERT INTO managed_box (owner_user_id, {column}) VALUES ($1, $2)");
+        let sql = format!(
+            "INSERT INTO managed_box (owner_user_id, name, {column}) VALUES ($1, 'sbx-aaaaaa', $2)"
+        );
         assert!(
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(alice)
@@ -243,13 +255,34 @@ async fn the_name_and_pod_columns_reject_hostile_text(pool: PgPool) {
             "{column} {value:?}"
         );
     }
-    assert!(
-        sqlx::query("INSERT INTO managed_box (owner_user_id, name) VALUES ($1, 'sbx-9')")
+    for name in [
+        "sbx-",
+        "sbx-xyz",
+        concat!("box-", "1"),
+        "own-1",
+        "Dev",
+        "dev-",
+        "a b",
+        "sbx-1\n",
+    ] {
+        assert!(
+            sqlx::query("INSERT INTO managed_box (owner_user_id, name) VALUES ($1, $2)")
+                .bind(alice)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .is_err(),
+            "{name:?}"
+        );
+    }
+    for name in ["sbx-9", "dev"] {
+        sqlx::query("INSERT INTO managed_box (owner_user_id, name, state) VALUES ($1, $2, 'gone')")
             .bind(alice)
+            .bind(name)
             .execute(&pool)
             .await
-            .is_err()
-    );
+            .unwrap();
+    }
 }
 
 #[sqlx::test]
@@ -623,5 +656,82 @@ fn the_enrolment_lifetime_is_typed_in_hours() {
     assert!(matches!(
         EnrolTtl::hours(ENROL_MAX_HOURS + 1),
         Err(UserError::InvalidTtl)
+    ));
+}
+
+fn sequence(ids: Vec<Uuid>) -> UuidSource {
+    let queue = Mutex::new(VecDeque::from(ids));
+    Arc::new(move || queue.lock().unwrap().pop_front().unwrap())
+}
+
+fn tailed(tail: u8) -> Uuid {
+    let mut bytes = [0x11; 16];
+    bytes[13..].fill(tail);
+    Uuid::from_bytes(bytes)
+}
+
+#[sqlx::test]
+async fn a_clashing_generated_name_is_replaced_and_the_insert_retried(pool: PgPool) {
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let boxes = ManagedBoxes::new(pool.clone()).with_uuid_source(sequence(vec![
+        tailed(0xa1),
+        tailed(0xa1),
+        tailed(0xb2),
+    ]));
+    let first = boxes.create(alice, None).await.unwrap();
+    assert_eq!(first.name.as_str(), "sbx-a1a1a1");
+    let second = boxes.create(bob, None).await.unwrap();
+    assert_eq!(second.name.as_str(), "sbx-b2b2b2");
+}
+
+#[sqlx::test]
+async fn generated_names_that_all_clash_give_up(pool: PgPool) {
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let same = vec![tailed(0xc3); NAME_ATTEMPTS + 1];
+    let boxes = ManagedBoxes::new(pool.clone()).with_uuid_source(sequence(same));
+    boxes.create(alice, None).await.unwrap();
+    assert!(matches!(
+        boxes.create(bob, None).await,
+        Err(ManagedBoxError::NameTaken)
+    ));
+}
+
+#[sqlx::test]
+async fn a_failed_box_does_not_change_the_next_name(pool: PgPool) {
+    let alice = user(&pool, "alice").await;
+    let boxes = ManagedBoxes::new(pool.clone())
+        .with_uuid_source(sequence(vec![tailed(0x01), tailed(0x02)]));
+    let failed = boxes.create(alice, None).await.unwrap();
+    boxes
+        .set_state(failed.id, ManagedBoxState::FailedStart, None)
+        .await
+        .unwrap();
+    let next = boxes.create(alice, None).await.unwrap();
+    assert_eq!(failed.name.as_str(), "sbx-010101");
+    assert_eq!(next.name.as_str(), "sbx-020202");
+    assert!(next.id > failed.id);
+}
+
+#[sqlx::test]
+async fn a_chosen_name_is_used_and_refused_when_taken(pool: PgPool) {
+    let boxes = ManagedBoxes::new(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let chosen = BoxName::custom("scratch-dev").unwrap();
+    let row = boxes.create(alice, Some(&chosen)).await.unwrap();
+    assert_eq!(row.name, chosen);
+    assert!(row.name.is_managed());
+    assert!(matches!(
+        boxes.create(bob, Some(&chosen)).await,
+        Err(ManagedBoxError::NameTaken)
+    ));
+    assert_eq!(boxes.live_for_owner(bob).await.unwrap(), None);
+    assert!(matches!(
+        boxes
+            .create(alice, Some(&BoxName::custom("other").unwrap()))
+            .await,
+        Err(ManagedBoxError::OwnerHasLiveBox)
     ));
 }

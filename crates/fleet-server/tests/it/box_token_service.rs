@@ -174,7 +174,7 @@ async fn hostile_input_is_refused_before_any_row(pool: PgPool) {
         ("box-".to_owned(), "", None),
         ("Box-1".to_owned(), "", None),
         (format!("{}a", name(1)), "", None),
-        ("worker".to_owned(), "", None),
+        ("Worker".to_owned(), "", None),
         ("box-\u{0661}".to_owned(), "", None),
         (name(1), "a\nb", None),
         (name(1), "a\r\nb", None),

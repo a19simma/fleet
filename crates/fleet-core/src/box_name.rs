@@ -10,38 +10,95 @@ const OWN_PREFIX: &str = "own-";
 /// Most digits after the prefix: the length of `u64::MAX`.
 const MAX_DIGITS: usize = 20;
 
-/// A validated box name: `box-` for a static box, `sbx-` for a Managed Box or `own-` for an Own
-/// Box, followed by one to 20 ASCII digits.
+/// Longest chosen Managed Box name, in bytes.
+pub const MAX_CUSTOM_NAME_BYTES: usize = 24;
+
+/// `INVALID_ARGUMENT` text when a chosen box name breaks the rule of [`BoxName::custom`].
+pub const BAD_CUSTOM_NAME_TEXT: &str = "box name must be 1 to 24 characters of a-z, 0-9 and hyphen, start and end with a letter or digit, and not start with box-, sbx- or own-";
+
+/// `ALREADY_EXISTS` text when a chosen box name is in use, whoever holds it.
+pub const NAME_TAKEN_TEXT: &str = "that box name is not available";
+
+/// A validated box name.
+///
+/// Four classes share the type: `box-<digits>` for a static box, `own-<digits>` for an Own Box,
+/// `sbx-<hex>` for a generated Managed Box name (one to 20 lowercase hex digits, which includes
+/// the older `sbx-<digits>` names), and a chosen Managed Box name (see [`BoxName::custom`]). The
+/// classes are disjoint, since a chosen name never starts with `box-`, `sbx-` or `own-`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BoxName(String);
 
+fn numeric_after(raw: &str, prefix: &str) -> bool {
+    raw.strip_prefix(prefix).is_some_and(|digits| {
+        (1..=MAX_DIGITS).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn generated(raw: &str) -> bool {
+    raw.strip_prefix(MANAGED_PREFIX).is_some_and(|hex| {
+        (1..=MAX_DIGITS).contains(&hex.len())
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn chosen(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let edge = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=MAX_CUSTOM_NAME_BYTES).contains(&bytes.len())
+        && bytes.iter().all(|b| edge(b) || *b == b'-')
+        && bytes.first().is_some_and(edge)
+        && bytes.last().is_some_and(edge)
+        && ![PREFIX, MANAGED_PREFIX, OWN_PREFIX]
+            .iter()
+            .any(|prefix| raw.starts_with(prefix))
+}
+
 impl BoxName {
-    /// Validates and wraps a box name.
+    /// Validates and wraps a box name of any class.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidBoxName`] when the name lacks the `box-`, `sbx-` or `own-`
-    /// prefix, has no digits after it, holds anything but ASCII digits after it, or has more than
-    /// 20 digits.
+    /// Returns [`Error::InvalidBoxName`] when the name fits none of the four classes.
     pub fn new(raw: &str) -> Result<Self, Error> {
-        let digits = raw
-            .strip_prefix(PREFIX)
-            .or_else(|| raw.strip_prefix(MANAGED_PREFIX))
-            .or_else(|| raw.strip_prefix(OWN_PREFIX));
-        match digits {
-            Some(digits)
-                if (1..=MAX_DIGITS).contains(&digits.len())
-                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                Ok(Self(raw.to_owned()))
-            }
-            _ => Err(Error::InvalidBoxName(raw.to_owned())),
+        if numeric_after(raw, PREFIX)
+            || numeric_after(raw, OWN_PREFIX)
+            || generated(raw)
+            || chosen(raw)
+        {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(Error::InvalidBoxName(raw.to_owned()))
         }
     }
 
-    /// Whether the name is a Managed Box name (`sbx-<digits>`), issued by the server.
+    /// Validates a Managed Box name a user chose: 1 to [`MAX_CUSTOM_NAME_BYTES`] bytes of `a-z`,
+    /// `0-9` and `-`, starting and ending with a letter or digit, and not starting with `box-`,
+    /// `sbx-` or `own-`. The grammar is a DNS label, because the name is also the pod name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidBoxName`] for anything else.
+    pub fn custom(raw: &str) -> Result<Self, Error> {
+        if chosen(raw) {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(Error::InvalidBoxName(raw.to_owned()))
+        }
+    }
+
+    /// Builds the generated Managed Box name `sbx-<tail>` from the last three bytes of a
+    /// 16-byte identifier, as six lowercase hex digits.
+    pub fn generated(id: [u8; 16]) -> Self {
+        let [.., a, b, c] = id;
+        Self(format!("{MANAGED_PREFIX}{a:02x}{b:02x}{c:02x}"))
+    }
+
+    /// Whether the name is a Managed Box name: generated, older `sbx-<digits>` or chosen. The
+    /// server issues generated names and checks chosen ones.
     pub fn is_managed(&self) -> bool {
-        self.0.starts_with(MANAGED_PREFIX)
+        !self.0.starts_with(PREFIX) && !self.0.starts_with(OWN_PREFIX)
     }
 
     /// Whether the name is an Own Box name (`own-<digits>`), issued by the server to the owner
@@ -80,32 +137,69 @@ impl FromStr for BoxName {
 mod tests {
     use super::*;
 
-    fn name(suffix: &str) -> String {
-        format!("{PREFIX}{suffix}")
+    const HOSTILE_SUFFIXES: [&str; 12] = [
+        " ", "\n", "\r\n", "\u{85}", "\u{2028}", "\0", "/..", "@host", "\\", "\u{0663}",
+        "\u{ff11}", "\u{202e}",
+    ];
+
+    #[test]
+    fn accepts_each_class() {
+        for raw in [
+            concat!("box-", "12"),
+            "own-7",
+            "sbx-42",
+            "sbx-0a1b2c",
+            "dev",
+            concat!("my-box", "-2"),
+            "a",
+        ] {
+            let parsed = BoxName::new(raw).unwrap();
+            assert_eq!(parsed.as_str(), raw);
+            assert_eq!(parsed.to_string(), raw);
+            assert_eq!(raw.parse::<BoxName>().unwrap(), parsed);
+        }
     }
 
     #[test]
-    fn accepts_prefix_and_digits() {
-        let raw = name("12");
-        let parsed = BoxName::new(&raw).unwrap();
-        assert_eq!(parsed.as_str(), raw);
-        assert_eq!(parsed.to_string(), raw);
-        assert_eq!(raw.parse::<BoxName>().unwrap(), parsed);
+    fn marks_the_class() {
+        for raw in ["sbx-42", "sbx-0a1b2c", "dev"] {
+            let name = BoxName::new(raw).unwrap();
+            assert!(name.is_managed() && !name.is_own(), "{raw}");
+        }
+        let own = BoxName::new("own-7").unwrap();
+        assert!(own.is_own() && !own.is_managed());
+        let static_box = BoxName::new(concat!("box-", "7")).unwrap();
+        assert!(!static_box.is_own() && !static_box.is_managed());
     }
 
     #[test]
-    fn rejects_other_shapes() {
+    fn refuses_each_malformed_name() {
+        let long_digits = "7".repeat(MAX_DIGITS + 1);
+        let long_custom = "a".repeat(MAX_CUSTOM_NAME_BYTES + 1);
         let cases = [
             String::new(),
-            name(""),
-            "box".to_owned(),
-            "alpha".to_owned(),
-            name("1a"),
-            name("-1"),
-            name("1 "),
-            format!(" {}", name("1")),
-            format!("x{}", name("1")),
-            format!("B{}", name("1").trim_start_matches('b')),
+            "box-".into(),
+            concat!("box-", "1a").into(),
+            "box--1".into(),
+            "own-".into(),
+            "own-1a".into(),
+            "sbx-".into(),
+            "sbx-xyz".into(),
+            "sbx-0A".into(),
+            "sbx--1".into(),
+            format!("box-{long_digits}"),
+            format!("own-{long_digits}"),
+            format!("sbx-{long_digits}"),
+            "-dev".into(),
+            "dev-".into(),
+            "Dev".into(),
+            "my_box".into(),
+            "my.box".into(),
+            "box-dev".into(),
+            "own-dev".into(),
+            "sbx-dev".into(),
+            "sbx-zz".into(),
+            long_custom,
         ];
         for raw in cases {
             assert_eq!(
@@ -117,101 +211,55 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_ascii_digits() {
-        for prefix in [PREFIX, MANAGED_PREFIX] {
-            assert!(BoxName::new(&format!("{prefix}\u{0663}")).is_err());
+    fn refuses_hostile_bytes_after_every_class() {
+        for base in [concat!("box-", "1"), "own-1", "sbx-1", "dev"] {
+            for suffix in HOSTILE_SUFFIXES {
+                let raw = format!("{base}{suffix}");
+                assert!(BoxName::new(&raw).is_err(), "{raw:?}");
+                let raw = format!("{suffix}{base}");
+                assert!(BoxName::new(&raw).is_err(), "{raw:?}");
+            }
         }
     }
 
     #[test]
-    fn accepts_the_managed_prefix_and_marks_it() {
-        let managed = BoxName::new(&format!("{MANAGED_PREFIX}42")).unwrap();
-        assert_eq!(managed.as_str(), "sbx-42");
-        assert!(managed.is_managed());
-        assert!(!BoxName::new(&name("42")).unwrap().is_managed());
-    }
-
-    #[test]
-    fn accepts_the_own_prefix_and_marks_it() {
-        let own = BoxName::new(&format!("{OWN_PREFIX}7")).unwrap();
-        assert_eq!(own.as_str(), "own-7");
-        assert!(own.is_own());
-        assert!(!own.is_managed());
-        assert!(!BoxName::new(&name("7")).unwrap().is_own());
-        assert!(!BoxName::new("sbx-7").unwrap().is_own());
-    }
-
-    #[test]
-    fn rejects_hostile_own_names() {
-        let cases = [
-            "own-",
-            "own",
-            "own-1a",
-            "own--1",
-            "own-1 ",
-            " own-1",
-            "own-1\n",
-            "own-1\u{85}",
-            "own-1\0",
-            "own-\u{0663}",
-            "OWN-1",
-            "Own-1",
-            "xown-1",
-            "own:1",
-            "own-1/..",
-            "own-\u{ff11}",
-            "own-123456789012345678901",
-        ];
-        for raw in cases {
-            assert!(BoxName::new(raw).is_err(), "{raw:?}");
+    fn longest_names_pass_and_one_more_fails() {
+        for prefix in [PREFIX, OWN_PREFIX] {
+            assert!(BoxName::new(&format!("{prefix}{}", "7".repeat(MAX_DIGITS))).is_ok());
         }
+        assert!(BoxName::new(&format!("sbx-{}", "f".repeat(MAX_DIGITS))).is_ok());
+        assert!(BoxName::new(&"a".repeat(MAX_CUSTOM_NAME_BYTES)).is_ok());
     }
 
     #[test]
-    fn rejects_hostile_managed_names() {
-        let cases = [
-            "sbx-",
-            "sbx",
-            "sbx-1a",
-            "sbx--1",
-            "sbx-1 ",
-            " sbx-1",
-            "sbx-1\n",
-            "sbx-1\r\n",
-            "sbx-1\u{85}",
-            "sbx-1\u{2028}",
-            "sbx-1\0",
-            "sbx-\u{0663}",
-            "SBX-1",
-            "Sbx-1",
-            "xsbx-1",
-            "sbx:1",
-            "sbx-1/..",
-            "sbx-1@host",
-            "sbx-[::1]",
-            "sbx-1\\",
-            "sbx-\u{ff11}",
-        ];
-        for raw in cases {
-            assert!(BoxName::new(raw).is_err(), "{raw:?}");
-        }
-        for stacked in [
-            format!("{MANAGED_PREFIX}{PREFIX}1"),
-            format!("{PREFIX}{MANAGED_PREFIX}1"),
-            format!("sbx{PREFIX}1"),
+    fn custom_takes_only_the_chosen_class() {
+        assert!(BoxName::custom("dev-2").is_ok());
+        for raw in [
+            concat!("box-", "1"),
+            "own-1",
+            "sbx-1",
+            "sbx-0a1b2c",
+            "Dev",
+            "-a",
+            "a-",
+            "",
         ] {
-            assert!(BoxName::new(&stacked).is_err(), "{stacked:?}");
+            assert_eq!(
+                BoxName::custom(raw),
+                Err(Error::InvalidBoxName(raw.to_owned())),
+                "{raw:?}"
+            );
         }
-        let long = format!("{MANAGED_PREFIX}{}", "1".repeat(80));
-        assert!(BoxName::new(&long).is_err());
     }
 
     #[test]
-    fn rejects_an_over_long_digit_run_in_either_class() {
-        for prefix in [PREFIX, MANAGED_PREFIX] {
-            let longest = format!("{prefix}{}", "7".repeat(MAX_DIGITS));
-            assert!(BoxName::new(&longest).is_ok());
-            assert!(BoxName::new(&format!("{longest}7")).is_err());
-        }
+    fn generated_uses_the_last_three_bytes() {
+        let id = [
+            0x01, 0x93, 0x4f, 0x00, 0x11, 0x22, 0x70, 0x00, 0x80, 0x00, 0xaa, 0xbb, 0xcc, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let name = BoxName::generated(id);
+        assert_eq!(name.as_str(), "sbx-0d0e0f");
+        assert_eq!(BoxName::new(name.as_str()).unwrap(), name);
     }
 }

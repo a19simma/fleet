@@ -55,12 +55,20 @@ pub enum LoginsAction {
 #[derive(Debug, Subcommand)]
 pub enum BoxAction {
     /// Add your own box. Prints its name and state. Needs a per-user API token.
-    Add,
+    Add {
+        /// Name the box. Without it the box is named `sbx-` and six hex digits.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
+    },
     /// Show your own box: its name and state. Needs a per-user API token.
     Status,
     /// Guided setup of your box: add it, sign in to Claude in its shell and run a smoke Job.
     /// Safe to re-run: it does only what is missing. Needs a per-user API token.
     Setup {
+        /// Name the box when setup has to add it. Without it the box is named `sbx-` and six
+        /// hex digits.
+        #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
+        name: Option<String>,
         /// Skip the smoke Job at the end.
         #[arg(long)]
         no_smoke: bool,
@@ -130,6 +138,7 @@ pub(crate) fn refuse_own(status: &Status) -> CliError {
         Code::PermissionDenied => "a per-user API token is required to manage your box",
         Code::FailedPrecondition => "managed boxes are off on this server",
         Code::NotFound => "you have no box, run: fleet box add",
+        Code::InvalidArgument => fleet_core::BAD_CUSTOM_NAME_TEXT,
         Code::ResourceExhausted => "no free box slot, or too many adds, try again later",
         Code::Aborted => "another box operation is running, retry",
         Code::Unauthenticated => "the server refused the token",
@@ -394,6 +403,18 @@ fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
     format!("{}\t{}", scrub.ident(&info.name), scrub.ident(&info.state))
 }
 
+/// The caller's live box after an add came back `ALREADY_EXISTS`. With no live box the refusal
+/// was the chosen name, so it is reported as taken.
+pub(crate) async fn existing_box(client: &mut MyBoxClient) -> Result<MyBoxInfo, CliError> {
+    match client.get_my_box(GetMyBoxRequest {}).await {
+        Ok(reply) => Ok(reply.into_inner()),
+        Err(status) if status.code() == Code::NotFound => {
+            Err(CliError::Refused(fleet_core::NAME_TAKEN_TEXT))
+        }
+        Err(status) => Err(refuse_own(&status)),
+    }
+}
+
 /// Adds the caller's box and prints its name and state. When the caller already has a box it
 /// prints that box and succeeds, so a re-run is harmless.
 ///
@@ -404,16 +425,13 @@ fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
 pub(crate) async fn add(
     client: &mut MyBoxClient,
     scrub: &Scrub,
+    name: Option<String>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    match client.add_my_box(AddMyBoxRequest {}).await {
+    match client.add_my_box(AddMyBoxRequest { name }).await {
         Ok(reply) => writeln!(out, "{}", own_row(scrub, &reply.into_inner()))?,
         Err(status) if status.code() == Code::AlreadyExists => {
-            let info = client
-                .get_my_box(GetMyBoxRequest {})
-                .await
-                .map_err(|s| refuse_own(&s))?
-                .into_inner();
+            let info = existing_box(client).await?;
             writeln!(
                 out,
                 "you already have box {} ({})",

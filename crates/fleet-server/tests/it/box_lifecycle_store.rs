@@ -35,7 +35,7 @@ async fn user(pool: &PgPool, name: &str) -> i64 {
 
 async fn ready(pool: &PgPool, owner: i64) -> ManagedBox {
     let boxes = ManagedBoxes::new(pool.clone());
-    let created = boxes.create(owner).await.unwrap();
+    let created = boxes.create(owner, None).await.unwrap();
     let pod = PodName::new(&format!("pod-{}", created.id)).unwrap();
     let uid = PodUid::new(&format!("{}-{}", &UID_A[..30], created.id)).unwrap();
     boxes.record_pod(created.id, &pod, &uid).await.unwrap();
@@ -172,7 +172,7 @@ async fn a_paused_box_holds_no_slot_but_blocks_a_second_live_box(pool: PgPool) {
         row.id
     );
     assert!(matches!(
-        boxes.create(alice).await,
+        boxes.create(alice, None).await,
         Err(ManagedBoxError::OwnerHasLiveBox)
     ));
     assert_eq!(boxes.live_with_age().await.unwrap().len(), 2);
@@ -207,7 +207,7 @@ async fn owner_clocks_expire_only_when_due_and_a_resume_wins_the_race(pool: PgPo
     let gone = boxes.get(row.id).await.unwrap().unwrap();
     assert_eq!(gone.state, ManagedBoxState::Gone);
     assert_eq!(gone.retire_reason.as_deref(), Some("home_expired"));
-    assert!(boxes.create(alice).await.is_ok());
+    assert!(boxes.create(alice, None).await.is_ok());
 
     let bob = user(&pool, "bob").await;
     let row = paused(&pool, bob, EXPIRED).await;

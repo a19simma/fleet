@@ -342,7 +342,7 @@ async fn a_hostile_box_name_is_refused_before_any_request() -> TestResult {
     let table = [
         String::new(),
         "box-".to_owned(),
-        "box".to_owned(),
+        "Box".to_owned(),
         "box-x".to_owned(),
         ok.to_uppercase(),
         format!(" {ok}"),
@@ -360,7 +360,7 @@ async fn a_hostile_box_name_is_refused_before_any_request() -> TestResult {
         "box-[::1]".to_owned(),
         "box--5".to_owned(),
         "box-+5".to_owned(),
-        format!("{MARKER}{ok}"),
+        format!("{MARKER}_{ok}"),
         format!("{ok}{MARKER}"),
     ];
     let stub = Stub::default();

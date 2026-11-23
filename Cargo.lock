@@ -1570,6 +1570,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "webpki-roots",

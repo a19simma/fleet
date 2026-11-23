@@ -200,7 +200,7 @@ impl Users {
     /// The row is found by `pod_uid` and its recorded pod name must equal `pod_name`. A
     /// `starting` row enrols and moves to `ready`. A `ready` row renews only when
     /// `presented` is the current valid token bound to the box name and its owner; any other
-    /// state is refused. The token is bound to the owner and to `sbx-<id>`, issued by the
+    /// state is refused. The token is bound to the owner and to the box name, issued by the
     /// system and exempt from the cap on user-issued tokens, and every other active token of the
     /// name is closed in the same transaction. A refusal writes an audit row and changes
     /// nothing else.
