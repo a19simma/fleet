@@ -1182,6 +1182,23 @@ fn token_target(login: &str) -> Target {
 }
 
 #[test]
+fn fanout_targets_are_refused_until_the_fanout_lanes_land() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let passwd = dir.path().join("passwd");
+    fs::write(&passwd, "user:x:1001:1001:g:/home/user:/bin/bash\n")?;
+    let sites = BoxSites::new(dir.path().join("jobs")).with_passwd(&passwd);
+    let valid = Target::LoginDerive(fleet_proto::v1::ShellLoginDerive {
+        login: "work".to_owned(),
+    });
+    let install = Target::LoginInstall(fleet_proto::v1::ShellLoginInstall {
+        login: "work".to_owned(),
+    });
+    assert!(sites.resolve(&valid).is_none());
+    assert!(sites.resolve(&install).is_none());
+    Ok(())
+}
+
+#[test]
 fn a_login_token_target_resolves_for_a_valid_name_and_is_refused_for_any_other() -> TestResult {
     let dir = tempfile::tempdir()?;
     let passwd = dir.path().join("passwd");

@@ -1396,7 +1396,13 @@ pub(crate) fn build(
         TrackedRunner::new(runner, update.tracker.clone()),
         PollRandom::system(),
     )
-    .map(|poller| Some(poller.with_gate(update.gate.clone())))
+    .map(|poller| Some(gated(poller, update, config)))
+}
+
+fn gated<R: JobRunner>(poller: Poller<R>, update: &UpdateWiring, config: &Config) -> Poller<R> {
+    poller
+        .with_gate(update.gate.clone())
+        .with_max_jobs(config.max_jobs)
 }
 
 #[cfg(test)]

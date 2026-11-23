@@ -425,9 +425,16 @@ impl<E: Enroller, G: Random> Enrolment<E, G> {
                 .as_ref()
                 .filter(|_| refused < 2)
                 .map(|token| token.as_str());
+            tracing::info!(renewing = current.is_some(), "enrol started");
+            let attempted = Instant::now();
             match attempt(&enroller, &token_file, current, timing.attempt).await {
                 Ok((reply, started)) => {
-                    tracing::info!(box_name = %reply.box_name, "box enrolled");
+                    tracing::info!(
+                        box_name = %reply.box_name,
+                        duration_ms = u64::try_from(attempted.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        "enrol finished"
+                    );
                     save(store.as_ref(), reply.token.as_str(), reply.valid_for);
                     backoff.reset();
                     return Ok(Self {

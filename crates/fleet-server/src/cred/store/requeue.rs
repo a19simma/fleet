@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use fleet_core::credential::CredentialKind;
+use fleet_core::pool::LimitStatus;
 use fleet_proto::pool::ErrorClass;
 use sqlx::{Postgres, Row, Transaction};
 
@@ -29,7 +30,15 @@ pub const MAX_EXHAUSTED_WAIT: Duration = Duration::from_hours(24);
 /// The fixed `error` of a Job that hit a Credential limit after its last allowed requeue.
 pub const ERR_LIMITS_EXHAUSTED: &str = "credential limits exhausted";
 
-const LOCK_JOB: &str = "SELECT user_id, agent, credential_requeues, cancel_requested FROM jobs WHERE job_id = $1 FOR UPDATE";
+/// First wait of a login backoff with no reset time. It doubles per requeue of the Job.
+pub const LOGIN_BACKOFF_BASE: Duration = Duration::from_mins(5);
+
+const LOCK_JOB: &str = "SELECT user_id, agent, credential_requeues, cancel_requested, claude_login FROM jobs WHERE job_id = $1 FOR UPDATE";
+
+const LIMIT_LOGIN: &str = "UPDATE credentials SET \
+limited_until = GREATEST(COALESCE(limited_until, to_timestamp(0)), to_timestamp($3::bigint / 1000.0)) \
+WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' AND label = $2 \
+AND tombstoned_at IS NULL";
 
 const LIVE_MEMBER: &str = "SELECT 1 FROM credentials WHERE id = $1 AND user_id = $2 AND kind = $3 \
 AND tombstoned_at IS NULL FOR SHARE";
@@ -95,6 +104,14 @@ impl CredentialStore {
     ///   summary, timing and shell logs. Credential use rows, limit events and pick rows stay
     ///   as history.
     ///
+    /// A Login Job (ADR-0116) takes another path. When it reports `FAILED` with class
+    /// [`ErrorClass::CredentialLimit`], an `exhausted` observation of any kind and no cancel, the hook sets `limited_until` on
+    /// its login to the latest future reset time, else to [`LOGIN_BACKOFF_BASE`] doubled per
+    /// requeue of the Job, never more than [`MAX_EXHAUSTED_WAIT`] after now, and never earlier
+    /// than a limit already stored. It then requeues the Job with `not_before` at that time, or
+    /// leaves it `FAILED` with [`ERR_LIMITS_EXHAUSTED`] past [`MAX_CREDENTIAL_REQUEUES`]
+    /// requeues. The pool steps above do not run for it.
+    ///
     /// Now is the store [`Clock`](crate::cred::clock::Clock).
     #[must_use]
     pub fn report_hook(
@@ -127,6 +144,22 @@ impl CredentialStore {
         let agent: String = row.try_get("agent")?;
         let requeues: i16 = row.try_get("credential_requeues")?;
         let cancel_requested: bool = row.try_get("cancel_requested")?;
+        let login: Option<String> = row.try_get("claude_login")?;
+        if let Some(login) = login {
+            let exhausted: Vec<&LimitObservation> = observations
+                .iter()
+                .filter(|o| o.status() == LimitStatus::Exhausted)
+                .collect();
+            if job.failed
+                && !cancel_requested
+                && class == Some(ErrorClass::CredentialLimit)
+                && !exhausted.is_empty()
+            {
+                return self
+                    .limit_login(tx, user_id, &login, job, &exhausted, requeues)
+                    .await;
+            }
+        }
         let requeue = job.failed && class == Some(ErrorClass::CredentialLimit) && !cancel_requested;
         let mut group = agent_kinds(&agent).to_vec();
         group.sort_by_key(|kind| kind.wire_name());
@@ -167,6 +200,51 @@ impl CredentialStore {
             (false, Some(at)) if at.saturating_sub(now_ms) <= max_wait_ms => at,
             (false, _) => return set_error(tx, job.job_id, ERR_NO_USABLE).await,
         };
+        sqlx::query(REQUEUE)
+            .bind(job.job_id)
+            .bind(at)
+            .execute(&mut **tx)
+            .await?;
+        for clear in CLEAR_ATTEMPT {
+            sqlx::query(clear)
+                .bind(job.job_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn limit_login(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        user_id: i64,
+        login: &str,
+        job: ReportedJob<'_>,
+        exhausted: &[&LimitObservation],
+        requeues: i16,
+    ) -> Result<(), StoreError> {
+        let now_ms = self.clock.now_ms();
+        let max_wait_ms = i64::try_from(self.max_wait.as_millis()).unwrap_or(i64::MAX);
+        let backoff_ms = i64::try_from(LOGIN_BACKOFF_BASE.as_millis()).unwrap_or(i64::MAX);
+        let reset = exhausted
+            .iter()
+            .filter_map(|o| o.reset_at_ms())
+            .filter(|at| *at > now_ms)
+            .max();
+        let wait_ms = reset.map_or_else(
+            || backoff_ms.saturating_mul(1_i64 << requeues.clamp(0, 20)),
+            |at| at.saturating_sub(now_ms),
+        );
+        let at = now_ms.saturating_add(wait_ms.min(max_wait_ms));
+        sqlx::query(LIMIT_LOGIN)
+            .bind(user_id)
+            .bind(login)
+            .bind(at)
+            .execute(&mut **tx)
+            .await?;
+        if requeues >= self.max_requeues {
+            return set_error(tx, job.job_id, ERR_LIMITS_EXHAUSTED).await;
+        }
         sqlx::query(REQUEUE)
             .bind(job.job_id)
             .bind(at)

@@ -72,6 +72,7 @@ mod kube_platform;
 mod layer_pins;
 mod layer_schema;
 mod layers_rpc;
+mod login_cap;
 mod login_jobs;
 mod login_rpc;
 mod managed_box_manager;

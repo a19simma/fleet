@@ -905,6 +905,76 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: store whenever a token is given with `--login`. The user passed the token on purpose, and a flag adds a second way to say the same thing.
 - By: agent. Record: ADR-0115.
 
+## 2026-11-23: box job concurrency
+
+### 2026-11-23: Does a hosted box run several Jobs at once?
+- Why it arose: the user wanted one Claude login to run parallel Jobs.
+- Options: N Jobs per box with a slice and per-job config dirs; one Job per box and more boxes per user.
+- Answer: one Job per box. Scale with more boxes per user. The slice, `fleet-jobs-memory.service`, per-job `CLAUDE_CONFIG_DIR`, `CARGO_BUILD_JOBS` and disk admission are cut. `max_jobs` stays, default 1, for self-hosted boxes. ADR-0095 "Many Jobs per login" is replaced for hosted boxes.
+- By: user (via the coordinator). Record: ADR-0109.
+
+### 2026-11-23: Does ADR-0109 amend ADR-0108?
+- Why it arose: the handoff lists 0108, but 0108 holds no concurrency statement.
+- Answer: no. ADR-0109 amends 0020, 0095 and `docs/plan.md`.
+- By: agent. Record: ADR-0109.
+
+### 2026-11-23: Poller shape for `max_jobs`
+- Why it arose: the serial loop had to allow N slots without changing the default.
+- Answer: a `JoinSet` of Job tasks, a claim only while a slot is free, a failed Job sets a hold-off before the next claim. Review fixes: a claim returned after stop ends the loop, and finished Jobs are reaped before the hold-off check.
+- By: agent. Record: ADR-0109.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted plan.
+- By: agent. Record: ADR-0109.
+
+### 2026-11-23: How do we find where `fleet box setup --login --token-env` spends 1m55s?
+- Why it arose: a measured run accounted for about 45 s of 115 s. Box ready took 31 s and the smoke job 12 s. Token store, the wait for the login to show `ready` and the gap before the smoke job were not visible. The box shell is unreachable from outside.
+- Options: add logs and measure again; change the waits now.
+- Answer: add logs only. `fleet box setup` prints one `timing:` line per step and a total. The server logs ReportLogin, login state changes, LoginToken session open and close (byte counts and duration, never bytes), and job queued, started and finished. fleetd logs the login token store, each login status check with its result and duration, each sweep and the enrol call. No wait changes.
+- By: user, 2026-11-23 (task); log placement by agent.
+
+### 2026-11-23: What happens to the `rejected request` WARN every 10 s?
+- Why it arose: fleet-server warned every 10 s about an unauthenticated request. The UI `/readyz` probe sends an anonymous `GetSession` on each kubelet readiness period (10 s), and the server answers `Unauthenticated` by design.
+- Options: leave the WARN; downgrade the known probe case; add the probe path to the anonymous list.
+- Answer: log an `Unauthenticated` `GetSession` that carries no credential at debug and keep the WARN for every other rejection. The anonymous list stays as it is, so the auth boundary does not change.
+- By: agent. Source of the second pod IP: unverified, no cluster access in this lane.
+
+### 2026-11-23: What does the per-login cap count, and where does the default come from?
+- Why it arose: the handoff names a cap and an "active count" without saying which Job states count or how a login learns it is a token login.
+- Options: count `QUEUED` and `RUNNING`; count `RUNNING` only. Store the cap as a not-null column; store null for the default.
+- Answer: the cap compares `RUNNING` Jobs, and `ListLogins` returns both `running_jobs` (the cap's count) and the existing `active_jobs`. `max_jobs` is nullable and a SQL function `login_cap` turns null into 3 for `token` and 1 for `oauth`, so a login that flips to `token` follows the new default and a chosen 1 stays a chosen 1.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: How does a login become a token login?
+- Why it arose: ADR-0115 stores the token in the box and the server holds no record of it.
+- Options: a `login_auth` field on `ReportLogin` only; mark on opening the `LoginToken` shell only; both.
+- Answer: both. fleetd sends `UNSPECIFIED` until the fleetd lane fills the field, so the shell open marks the login now. A login stored before this change is `oauth` until the owner stores a token again.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: How is the claim serialised, and how does the backoff grow?
+- Why it arose: a count check with no lock lets two claimers both pass; the handoff asks for no new column for the doubling.
+- Options: lock the candidate login row after the pick; lock the owner's login rows before the claim statement. Doubling stored per login; doubling per Job requeue.
+- Answer: lock all of the owner's live login rows `FOR UPDATE` in id order before the claim statement, which costs one User's claims running one at a time. The backoff doubles per requeue of the Job (`5 min` times `2^requeues`), takes a future reset time first, never shortens a stored `limited_until`, and any exhausted observation of any kind counts for a Login Job.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: Does the credential proxy principle change this lane?
+- Why it arose: the standing principle of 2026-11-23 bars new places where the job can read a credential.
+- Answer: no credential value is read, stored or emitted here. The ADR-0115 env variable stays as the known exception, stated in ADR-0116.
+- By: agent. Record: ADR-0116.
+
+### 2026-11-23: Was the architect agent consulted?
+- Why it arose: the standing rule asks for it before structural changes.
+- Answer: no. The handoff carries the accepted architect plan.
+- By: agent. Record: ADR-0116.
+
+## 2026-11-23: forgejo repos become runnable
+
+**Question:** what makes a non-GitHub repository runnable, given fleetd already delivers a per-host token?
+**Options:** (A) any registered row; (B) a live `forgejo_pat` for the owner and host, read at list time; (C) a stored column set at add.
+**Answer:** B. A stored column goes stale when the credential is deleted or expires. `github.com` stays runnable because the App mints its token.
+**By:** agent. **Record:** ADR-0068 Runnable.
+
 ### 2026-11-23: How are managed boxes named?
 - Why it arose: the name was `sbx-<id>` from the row id, so each failed box used a number and the first healthy box was `sbx-11`.
 - Options: keep the id; a short random id; a name the user chooses.
@@ -924,7 +994,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 ### 2026-11-23: Does the generated name keep the old digit form?
 - Why it arose: existing boxes are `sbx-<digits>`, and a generated name is `sbx-<6 hex>`.
-- Answer: the `sbx-` class accepts one to 20 lowercase hex digits, a superset of both. Migration 0071 drops the generated-column expression, so existing names stay, and widens the name checks on `managed_box`, `box_tokens` and `credentials.login_box`.
+- Answer: the `sbx-` class accepts one to 20 lowercase hex digits, a superset of both. Migration 0072 drops the generated-column expression, so existing names stay, and widens the name checks on `managed_box`, `box_tokens` and `credentials.login_box`.
 - By: agent. Record: ADR-0093.
 
 

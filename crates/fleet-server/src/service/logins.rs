@@ -9,15 +9,15 @@
 use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
-    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SyncLoginsReply, SyncLoginsRequest,
+    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginAuth, LoginState, RemoveLoginReply,
+    RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SyncLoginsReply, SyncLoginsRequest,
 };
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
 use crate::auth::{BoxCaller, Caller, Credential};
 use crate::cred::logins::{
-    LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
+    LoginAuthKind, LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
 };
 
 /// `PERMISSION_DENIED` text when the request has no per-Box token or the box is not the token
@@ -45,6 +45,13 @@ pub const LOGIN_EXPIRY_INVALID: &str = "login expiry is not valid";
 /// `NOT_FOUND` text when the user has no login of the removed name.
 pub const LOGIN_NOT_FOUND: &str = "login not found";
 
+/// `INVALID_ARGUMENT` text for a cap outside 1 to `MAX_LOGIN_JOBS`.
+pub const LOGIN_CAP_INVALID: &str = "login job cap must be 1 to 8";
+
+/// `FAILED_PRECONDITION` text for a cap above 1 on an interactive login without `force`.
+pub const LOGIN_OAUTH_CAP: &str =
+    "an interactive login runs one job at a time unless the cap is forced";
+
 /// `INTERNAL` text when the login store fails.
 pub const LOGIN_STORE_FAILED: &str = "login store error";
 
@@ -54,6 +61,8 @@ fn status_of(err: LoginError) -> Status {
         LoginError::CapReached => Status::resource_exhausted(LOGIN_CAP_REACHED),
         LoginError::NameTaken => Status::already_exists(LOGIN_NAME_TAKEN),
         LoginError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
+        LoginError::CapInvalid => Status::invalid_argument(LOGIN_CAP_INVALID),
+        LoginError::OauthCap => Status::failed_precondition(LOGIN_OAUTH_CAP),
         _ => Status::internal(LOGIN_STORE_FAILED),
     }
 }
@@ -75,6 +84,21 @@ const fn wire_state(state: LoginStateKind) -> LoginState {
     }
 }
 
+fn auth_of(auth: i32) -> Option<LoginAuthKind> {
+    match LoginAuth::try_from(auth) {
+        Ok(LoginAuth::Token) => Some(LoginAuthKind::Token),
+        Ok(LoginAuth::Oauth) => Some(LoginAuthKind::Oauth),
+        _ => None,
+    }
+}
+
+const fn wire_auth(auth: LoginAuthKind) -> LoginAuth {
+    match auth {
+        LoginAuthKind::Token => LoginAuth::Token,
+        LoginAuthKind::Oauth => LoginAuth::Oauth,
+    }
+}
+
 fn info_of(row: LoginRow) -> ClaudeLoginInfo {
     with_usage(row, None)
 }
@@ -82,6 +106,10 @@ fn info_of(row: LoginRow) -> ClaudeLoginInfo {
 fn with_usage(row: LoginRow, usage: Option<&LoginUsage>) -> ClaudeLoginInfo {
     ClaudeLoginInfo {
         active_jobs: usage.map_or(0, |u| u.active_jobs),
+        running_jobs: usage.map_or(0, |u| u.running_jobs),
+        max_jobs: row.max_jobs,
+        login_auth: wire_auth(row.auth).into(),
+        limited_until_ms: row.limited_until_ms,
         jobs_24h: usage.map_or(0, |u| u.jobs_24h),
         tokens_24h: usage.map_or(0, |u| u.tokens_24h),
         cost_24h_usd: usage.map_or(0.0, |u| u.cost_24h_usd),
@@ -122,17 +150,38 @@ impl FleetLogins for FleetService {
         if message.expires_at_ms.is_some_and(|ms| ms > MAX_EXPIRES_MS) {
             return Err(Status::invalid_argument(LOGIN_EXPIRY_INVALID));
         }
-        Logins::new(self.store.pool().clone())
-            .report(
+        let logins = Logins::new(self.store.pool().clone());
+        let before = logins.list(bound.user_id).await.ok().map(|rows| {
+            rows.into_iter()
+                .find(|row| row.name == name.as_str())
+                .map(|row| row.state.as_str())
+        });
+        tracing::info!(
+            login = name.as_str(),
+            state = state.as_str(),
+            box_name = bound.box_name.as_str(),
+            "login report received"
+        );
+        let row = logins
+            .report_authed(
                 bound.user_id,
                 &bound.box_name,
                 &name,
                 state,
                 message.expires_at_ms,
+                auth_of(message.login_auth),
             )
             .await
-            .map(|row| Response::new(info_of(row)))
-            .map_err(status_of)
+            .map_err(status_of)?;
+        if let Some(before) = before.filter(|before| *before != Some(state.as_str())) {
+            tracing::info!(
+                login = name.as_str(),
+                from = before.unwrap_or("none"),
+                to = state.as_str(),
+                "login state changed"
+            );
+        }
+        Ok(Response::new(info_of(row)))
     }
 
     async fn list_logins(
@@ -183,6 +232,9 @@ impl FleetLogins for FleetService {
             .sync(bound.user_id, &bound.box_name, &present)
             .await
             .map_err(status_of)?;
+        if removed > 0 {
+            tracing::info!(removed, "logins gone from the box directory");
+        }
         Ok(Response::new(SyncLoginsReply {
             removed: u32::try_from(removed).unwrap_or(u32::MAX),
         }))
@@ -199,6 +251,22 @@ impl FleetLogins for FleetService {
             .remove(user, &name)
             .await
             .map_err(status_of)?;
+        tracing::info!(login = name.as_str(), "login removed");
         Ok(Response::new(RemoveLoginReply {}))
+    }
+
+    async fn set_login_cap(
+        &self,
+        request: Request<SetLoginCapRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        let user = user_of(&request)?;
+        let message = request.get_ref();
+        let name = LoginName::new(&message.name)
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        Logins::new(self.store.pool().clone())
+            .set_cap(user, &name, message.max_jobs, message.force)
+            .await
+            .map(|row| Response::new(info_of(row)))
+            .map_err(status_of)
     }
 }

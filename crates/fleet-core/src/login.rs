@@ -6,9 +6,29 @@ use std::str::FromStr;
 /// Most Claude logins one User may register (ADR-0087, ADR-0094).
 pub const MAX_LOGINS_PER_USER: usize = 5;
 
+/// Most Jobs one login may run at once (ADR-0116). Shared by server and CLI.
+pub const MAX_LOGIN_JOBS: u32 = 8;
+
+/// Jobs a token login runs at once until its owner sets another cap (ADR-0116).
+pub const DEFAULT_TOKEN_LOGIN_JOBS: u32 = 3;
+
+/// Jobs an interactive (`oauth`) login runs at once. Raising it needs a force flag (ADR-0116).
+pub const DEFAULT_OAUTH_LOGIN_JOBS: u32 = 1;
+
 /// Most names one `SyncLogins` request carries (ADR-0112). fleetd skips the sync when the logins
 /// root holds more directories than this, and the server refuses a longer list.
 pub const MAX_LOGIN_SYNC_NAMES: usize = 64;
+
+/// How a login's credential reaches the owner's other boxes (ADR-0121).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FanoutMode {
+    /// The owner stores a long-lived setup token on each box (ADR-0115).
+    #[default]
+    SetupToken,
+    /// The login box derives an access-token-only credential and the server relays it.
+    InteractiveFanout,
+}
 
 /// Longest login name, in bytes.
 pub const MAX_LOGIN_NAME_BYTES: usize = 32;

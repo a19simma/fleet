@@ -780,6 +780,13 @@ async fn a_login_token_session_relays_the_token_and_keeps_none_of_it(pool: PgPoo
     assert_eq!(rows[0].5, i64::try_from(TOKEN_CANARY.len()).unwrap());
     assert!(!leaks(&every_table(&rig.pool).await));
     let lines = captured.0.lock().unwrap().join("\n");
+    assert!(lines.contains("login token session open"), "{lines}");
+    assert!(lines.contains("login token session closed"), "{lines}");
+    assert!(lines.contains("login=\"work\""), "{lines}");
+    assert!(
+        lines.contains(&format!("bytes_to_box={}", TOKEN_CANARY.len())),
+        "{lines}"
+    );
     assert!(!leaks(&lines));
 }
 

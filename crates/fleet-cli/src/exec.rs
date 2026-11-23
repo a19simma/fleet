@@ -122,7 +122,9 @@ impl Entry {
         let job_id = match info.target?.target? {
             Target::BoxHome(_) => None,
             Target::Job(job) => Some(job.job_id),
-            Target::LoginToken(_) => return None,
+            Target::LoginToken(_) | Target::LoginDerive(_) | Target::LoginInstall(_) => {
+                return None;
+            }
         };
         Some(Self {
             box_name: info.box_name,

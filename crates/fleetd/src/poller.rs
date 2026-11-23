@@ -1,12 +1,13 @@
-//! Job poller: claims one job at a time from the Fleet server and hands it to a runner.
+//! Job poller: claims jobs from the Fleet server, up to `max_jobs` at once, and hands each to a runner.
 //!
 //! While no job runs, the poller calls `ClaimJob` about every five seconds. It honours
 //! `next_in_s` from the reply up to [`MAX_IDLE_WAIT`] and backs off with full jitter on
 //! a claim error or a failed run, including a job whose workspace could not be prepared.
 //! A claim already in flight when shutdown starts gets [`CLAIM_GRACE`] to return, and a job
 //! it returns goes to the runner with shutdown already signalled, so the runner reports it.
-//! Concurrency is one:
-//! the next claim is not issued until the runner returns.
+//! Concurrency is [`Poller::with_max_jobs`], one by default: a claim is issued only while fewer
+//! than that many runners are running, so with one the next claim waits for the runner to
+//! return. Each job runs in its own task.
 //!
 //! The server URL must use `http` or `https`. An `https` URL gets TLS with the webpki roots,
 //! the same provider and roots as the laptop CLI, and the bearer token travels inside it.
@@ -33,6 +34,8 @@ use fleet_proto::v1::{
     ReportTimingRequest,
 };
 use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tonic::codegen::http::Uri;
 use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
@@ -83,6 +86,9 @@ const _: () = assert!(
         > crate::runner::DEFAULT_TERMINAL_REPORT_TIMEOUT.as_secs()
             + crate::runner::STDOUT_DRAIN.as_secs()
 );
+
+/// Largest `max_jobs` a poller accepts.
+pub const MAX_JOBS_LIMIT: usize = 8;
 
 /// A clone-able signal that the poller is shutting down.
 #[derive(Debug, Clone)]
@@ -189,10 +195,11 @@ impl std::error::Error for RunError {}
 
 /// Executes a claimed job.
 ///
-/// The poller runs [`JobRunner::run`] in its own task and awaits it before it claims again,
-/// so an implementation owns the job until it returns. When the poller stops, it triggers
-/// the [`Shutdown`] passed to `run` and waits up to [`SHUTDOWN_GRACE`] before it drops the
-/// task.
+/// The poller runs [`JobRunner::run`] in its own task, so an implementation owns the job
+/// until it returns. Up to [`Poller::with_max_jobs`] calls run at once and share the runner,
+/// so an implementation keeps no per-job state outside its own arguments. When the poller
+/// stops, it triggers the [`Shutdown`] passed to every running call and waits up to
+/// [`SHUTDOWN_GRACE`] in all before it drops the tasks that remain.
 ///
 /// If `run` returns `Err` or panics, the poller logs a fixed message, backs off and keeps
 /// polling. The job is left to its lease, so the server marks it `LOST` when the lease
@@ -382,7 +389,7 @@ pub trait RetryClock: Send + Sync {
 /// The real clock: monotonic time and `tokio::time::sleep`.
 #[derive(Debug)]
 pub struct TokioClock {
-    origin: tokio::time::Instant,
+    origin: Instant,
 }
 
 impl TokioClock {
@@ -390,7 +397,7 @@ impl TokioClock {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            origin: tokio::time::Instant::now(),
+            origin: Instant::now(),
         }
     }
 }
@@ -635,7 +642,7 @@ impl PollRandom {
     }
 }
 
-/// Claims jobs from the server and runs them one at a time.
+/// Claims jobs from the server and runs up to [`Poller::with_max_jobs`] of them at once.
 pub struct Poller<R, G = SystemRandom> {
     client: Client,
     box_name: String,
@@ -643,6 +650,8 @@ pub struct Poller<R, G = SystemRandom> {
     backoff: Backoff<G>,
     jitter: G,
     gate: ClaimGate,
+    max_jobs: usize,
+    hold_off: Option<Instant>,
 }
 
 impl<R: JobRunner> Poller<R> {
@@ -720,6 +729,8 @@ impl<R: JobRunner, G: Random> Poller<R, G> {
             backoff: Backoff::standard(random.backoff),
             jitter: random.jitter,
             gate: ClaimGate::new(),
+            max_jobs: 1,
+            hold_off: None,
         })
     }
 
@@ -732,6 +743,13 @@ impl<R: JobRunner, G: Random> Poller<R, G> {
     #[must_use]
     pub fn with_gate(mut self, gate: ClaimGate) -> Self {
         self.gate = gate;
+        self
+    }
+
+    /// Runs up to `max_jobs` jobs at once, clamped to 1 through [`MAX_JOBS_LIMIT`].
+    #[must_use]
+    pub fn with_max_jobs(mut self, max_jobs: usize) -> Self {
+        self.max_jobs = max_jobs.clamp(1, MAX_JOBS_LIMIT);
         self
     }
 
@@ -768,11 +786,15 @@ impl<R: JobRunner, G: Random> Poller<R, G> {
     ///
     /// An idle reply waits `next_in_s`, capped at [`MAX_IDLE_WAIT`], or the jittered
     /// interval when it is zero. A claim error is logged with its status code only and
-    /// delays the next claim by the backoff schedule. A claimed job runs in its own task to
-    /// completion before the next claim. When `stop` completes mid-job, the runner is
-    /// signalled and given [`SHUTDOWN_GRACE`] to return. A runner `Ok` resets the schedule. A
-    /// runner error or panic is logged with a fixed message and grows it, so a crash-looping
-    /// runner cannot claim faster than the schedule allows.
+    /// delays the next claim by the backoff schedule. Each claimed job runs in its own task,
+    /// and the next claim is issued at once while a slot is free, so a poller with `max_jobs`
+    /// slots never has more than that many runners. At capacity it claims nothing until one
+    /// returns. When
+    /// `stop` completes, every runner is signalled and the poller waits [`SHUTDOWN_GRACE`] in
+    /// all for them to return, then drops the rest. A runner `Ok` resets the backoff
+    /// schedule. A runner error or panic is logged with a fixed message and grows it, and the
+    /// next claim waits for it, so a crash-looping runner cannot claim faster than the
+    /// schedule allows.
     pub async fn run(mut self, stop: impl Future<Output = ()> + Send) {
         tokio::pin!(stop);
         let mut stop = Stop {
@@ -780,65 +802,100 @@ impl<R: JobRunner, G: Random> Poller<R, G> {
             fired: false,
         };
         let (trigger, signal) = watch::channel(false);
+        let mut jobs: JoinSet<Result<(), RunError>> = JoinSet::new();
+        while self
+            .claim_round(&mut jobs, &signal, &trigger, &mut stop)
+            .await
+            .is_some()
+        {}
+        let _ = trigger.send(true);
+        let drained = async { while jobs.join_next().await.is_some() {} };
+        if tokio::time::timeout(SHUTDOWN_GRACE, drained).await.is_err() {
+            jobs.abort_all();
+        }
+    }
+
+    async fn claim_round<F: Future<Output = ()>>(
+        &mut self,
+        jobs: &mut JoinSet<Result<(), RunError>>,
+        signal: &watch::Receiver<bool>,
+        trigger: &watch::Sender<bool>,
+        stop: &mut Stop<'_, F>,
+    ) -> Option<()> {
+        if jobs.len() >= self.max_jobs {
+            tokio::select! {
+                () = stop.fired() => return None,
+                Some(joined) = jobs.join_next() => self.settle(&joined),
+            }
+            return Some(());
+        }
+        let gate = self.gate.clone();
+        if self.until(jobs, stop, gate.opened()).await {
+            return None;
+        }
+        while let Some(joined) = jobs.try_join_next() {
+            self.settle(&joined);
+        }
+        while let Some(at) = self.hold_off.filter(|at| *at > Instant::now()) {
+            if self.until(jobs, stop, tokio::time::sleep_until(at)).await {
+                return None;
+            }
+        }
+        let busy = self.gate.hold();
+        let wait = match self.claim_or_stop(stop).await? {
+            Ok(Claimed::Job(job)) => {
+                if stop.fired {
+                    let _ = trigger.send(true);
+                }
+                let runner = Arc::clone(&self.runner);
+                let shutdown = Shutdown(signal.clone());
+                jobs.spawn(async move {
+                    let _busy = busy;
+                    runner.run(*job, shutdown).await
+                });
+                return (!stop.fired).then_some(());
+            }
+            Ok(Claimed::Idle(wait)) => {
+                self.backoff.reset();
+                wait
+            }
+            Err(err) => {
+                let wait = self.backoff.next_delay();
+                tracing::warn!(code = ?err.code(), retry_in = ?wait, "job claim failed");
+                wait
+            }
+        };
+        drop(busy);
+        (!self.until(jobs, stop, tokio::time::sleep(wait)).await).then_some(())
+    }
+
+    async fn until<F: Future<Output = ()>>(
+        &mut self,
+        jobs: &mut JoinSet<Result<(), RunError>>,
+        stop: &mut Stop<'_, F>,
+        until: impl Future<Output = ()>,
+    ) -> bool {
+        tokio::pin!(until);
         loop {
             tokio::select! {
-                () = stop.fired() => return,
-                () = self.gate.opened() => {}
-            }
-            let busy = self.gate.hold();
-            let wait = match self.claim_or_stop(&mut stop).await {
-                None => return,
-                Some(Ok(Claimed::Job(job))) => {
-                    match self.run_job(*job, &signal, &trigger, &mut stop).await {
-                        Some(wait) => wait,
-                        None => return,
-                    }
-                }
-                Some(Ok(Claimed::Idle(wait))) => {
-                    self.backoff.reset();
-                    wait
-                }
-                Some(Err(err)) => {
-                    let wait = self.backoff.next_delay();
-                    tracing::warn!(code = ?err.code(), retry_in = ?wait, "job claim failed");
-                    wait
-                }
-            };
-            drop(busy);
-            tokio::select! {
-                () = stop.fired() => return,
-                () = tokio::time::sleep(wait) => {}
+                biased;
+                () = stop.fired() => return true,
+                () = &mut until => return false,
+                Some(joined) = jobs.join_next(), if !jobs.is_empty() => self.settle(&joined),
             }
         }
     }
 
-    async fn run_job<F: Future<Output = ()>>(
-        &mut self,
-        job: Job,
-        signal: &watch::Receiver<bool>,
-        trigger: &watch::Sender<bool>,
-        stop: &mut Stop<'_, F>,
-    ) -> Option<Duration> {
-        let runner = Arc::clone(&self.runner);
-        let shutdown = Shutdown(signal.clone());
-        let mut handle = tokio::spawn(async move { runner.run(job, shutdown).await });
-        tokio::select! {
-            joined = &mut handle => Some(match joined {
-                Ok(Ok(())) => {
-                    self.backoff.reset();
-                    Duration::ZERO
-                }
-                Ok(Err(_)) => self.runner_failed("job runner failed"),
-                Err(_) => self.runner_failed("job runner panicked"),
-            }),
-            () = stop.fired() => {
-                let _ = trigger.send(true);
-                if tokio::time::timeout(SHUTDOWN_GRACE, &mut handle).await.is_err() {
-                    handle.abort();
-                }
-                None
+    fn settle(&mut self, joined: &Result<Result<(), RunError>, tokio::task::JoinError>) {
+        let wait = match joined {
+            Ok(Ok(())) => {
+                self.backoff.reset();
+                return;
             }
-        }
+            Ok(Err(_)) => self.runner_failed("job runner failed"),
+            Err(_) => self.runner_failed("job runner panicked"),
+        };
+        self.hold_off = Some(Instant::now() + wait);
     }
 
     fn runner_failed(&mut self, message: &'static str) -> Duration {
