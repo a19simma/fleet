@@ -99,7 +99,7 @@ macro_rules! job_columns {
 progress, phase, branch, pr_url, error, exit_code, cancel_requested, batch_id, \
 kind, user_id, agent, profile_tools_granted, (environment_id IS NOT NULL) AS has_environment, target_job_id, parent_job_id, ci_retry_attempt, ci_retry, ci_state, ci_url, profile_name, profile_version, encode(profile_hash, 'hex') AS profile_hash, \
 platform_layer_version, platform_layer_hash, platform_off, box_layer_version, box_layer_hash, \
-claude_login, \
+claude_login, queue_reason, \
 (EXTRACT(EPOCH FROM lease_expires_at) * 1000)::bigint AS lease_ms, \
 (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_ms, \
 (EXTRACT(EPOCH FROM claimed_at) * 1000)::bigint AS claimed_ms, \
@@ -301,7 +301,8 @@ WHERE job_id = $1 AND seq > $2 ORDER BY seq LIMIT $3";
 const CLAIM_JOB: &str = concat!(
     "UPDATE jobs SET state = 'RUNNING', box = $1, attempt = attempt + 1, \
 claimed_at = now(), lease_expires_at = now() + make_interval(secs => $2), \
-box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false \
+box_layer_version = NULL, box_layer_hash = NULL, box_layer_mismatch = false, \
+queue_reason = NULL \
 WHERE job_id = ( \
 SELECT job_id FROM jobs WHERE state = 'QUEUED' AND ($3::bigint IS NULL OR user_id = $3) \
 AND (claude_login IS NULL OR ($3::bigint IS NOT NULL AND ((EXISTS ( \
@@ -322,7 +323,9 @@ AND (l.limited_until > to_timestamp($4::bigint / 1000.0) OR ( \
 SELECT count(*) FROM jobs r WHERE r.user_id = l.user_id AND r.claude_login = l.label \
 AND r.state = 'RUNNING') >= login_cap(l.login_auth, l.max_jobs))) \
 AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \
-ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+AND ",
+    crate::fanout::fanout_margin_sql!("$1", "$5"),
+    " ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED) \
 RETURNING ",
     job_columns!()
 );
@@ -907,6 +910,9 @@ fn job_from_row(row: &PgRow) -> Result<Job, StoreError> {
             .try_get::<Option<String>, _>("claude_login")?
             .unwrap_or_default(),
         resume: None,
+        queue_reason: row
+            .try_get::<Option<String>, _>("queue_reason")?
+            .unwrap_or_default(),
         ci_retry_attempt: u32::try_from(row.try_get::<i32, _>("ci_retry_attempt")?)
             .map_err(|_| StoreError::OutOfRange("ci retry attempt"))?,
         ci_retry: row
@@ -1727,6 +1733,22 @@ impl Store {
         box_name: &BoxName,
         owner: Option<i64>,
     ) -> Result<Option<Job>, StoreError> {
+        self.claim_job_gated(box_name, owner, None).await
+    }
+
+    /// Claims like [`Store::claim_job_for`], and with `margin` set skips a Login Job whose login
+    /// is in `interactive_fanout` mode unless `box_name` holds an installed token with at least
+    /// `margin` left (ADR-0121). `None` applies no gate.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Store::claim_job_for`].
+    pub async fn claim_job_gated(
+        &self,
+        box_name: &BoxName,
+        owner: Option<i64>,
+        margin: Option<Duration>,
+    ) -> Result<Option<Job>, StoreError> {
         let mut tx = self.pool.begin().await?;
         if let Some(owner) = owner {
             sqlx::query(LOCK_OWNER_LOGINS)
@@ -1739,6 +1761,7 @@ impl Store {
             .bind(self.lease.as_secs_f64())
             .bind(owner)
             .bind(self.clock.0.now_ms())
+            .bind(margin.map(|margin| margin.as_secs_f64()))
             .fetch_optional(&mut *tx)
             .await?;
         let Some(row) = row else {

@@ -1122,3 +1122,38 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the standing rule asks for it before structural changes.
 - Answer: no. The handoff carries the accepted architect plan.
 - By: agent. Record: ADR-0121.
+
+## 2026-11-24: login fan-out claim gate and CLI
+
+### Where does the claim gate live, and does a claim wait for the push?
+- Why it arose: the claim is one `UPDATE` and a push takes up to two 30 s sessions.
+- Options: wait for the push inside the claim RPC; gate in SQL and push in a background task.
+- Answer: the gate is a SQL predicate shared with the gated-Job listing. A box that finds no Job triggers the push in a background task, deduplicated per login and box, and the Job stays queued.
+- By: agent. Record: ADR-0121.
+
+### What does "hard refuse" mean when the login box is down?
+- Why it arose: the handoff says refuse with a fixed reason, and a failed Job loses the owner's work.
+- Options: fail the Job; return an error to the claiming box; leave it `QUEUED` with a fixed reason.
+- Answer: leave it `QUEUED` with its own fixed reason. No data is lost and the login box coming back or a push to another box releases it.
+- By: agent. Record: ADR-0121.
+
+### How does `fleet status` show the queue reason?
+- Why it arose: the `Job` message had no field for it.
+- Answer: new `Job.queue_reason` (field 39) backed by `jobs.queue_reason` (migration 0076). The claim clears it.
+- By: agent. Record: ADR-0121.
+
+### Which CLI shape sets the login mode?
+- Why it arose: no command set a login mode, and the handoff names a `--mode` flag.
+- Options: a flag on `fleet box logins`; a subcommand.
+- Answer: `fleet box logins set-mode <name> --mode <mode>`, because a flag on the list command would change what a bare list does. Status is `fleet box logins fanout status`.
+- By: agent. Record: ADR-0121.
+
+### Which RPCs does the owner need?
+- Why it arose: `ReportLogin` takes a box token and only the box can report a mode.
+- Answer: `SetLoginMode` and `ListLoginFanout` on `FleetLogins`, both per-user token. `SetLoginMode` checks that the login is the caller's before the flag or the box.
+- By: agent. Record: ADR-0121.
+
+### Does the claim gate run on every poll?
+- Why it arose: a gate query per poll costs a read.
+- Answer: only on a poll that claimed nothing for an owner with the fan-out on. The scheduler keeps tokens above the gate on other polls.
+- By: agent. Record: ADR-0121.

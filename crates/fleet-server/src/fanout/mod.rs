@@ -12,11 +12,34 @@ use std::time::Duration;
 
 use fleet_core::{DerivedCredential, LoginName};
 
+/// The claim gate as a SQL predicate over the `jobs` table: true when the Job has no login, its
+/// login is not in `interactive_fanout` mode, or the box named by the `$box` parameter holds a
+/// token with at least `$margin` seconds left. Shared by the claim and the gated-Job listing so
+/// the two cannot drift.
+macro_rules! fanout_margin_sql {
+    ($box:literal, $margin:literal) => {
+        concat!(
+            "(",
+            $margin,
+            "::float8 IS NULL OR jobs.claude_login IS NULL OR NOT EXISTS ( \
+SELECT 1 FROM login_fanout mf WHERE mf.owner_id = jobs.user_id AND mf.login_name = jobs.claude_login \
+AND mf.mode = 'interactive_fanout') OR EXISTS ( \
+SELECT 1 FROM login_fanout_target t JOIN managed_box xb ON xb.id = t.box_id \
+WHERE t.owner_id = jobs.user_id AND t.login_name = jobs.claude_login AND xb.name = ",
+            $box,
+            " AND t.expires_at >= now() + make_interval(secs => ",
+            $margin,
+            ")))"
+        )
+    };
+}
+pub(crate) use fanout_margin_sql;
+
 mod broker;
 mod store;
 
 pub use broker::{Broker, PassReport, PushRefused};
-pub use store::{FanoutRow, FanoutStore};
+pub use store::{FanoutRow, FanoutStore, FanoutTargetStatus, LoginFanoutStatus};
 
 /// `FAILED_PRECONDITION` text for a login report that asks for `interactive-fanout` while
 /// `FLEET_LOGIN_FANOUT` is off.
@@ -30,6 +53,23 @@ pub const AUTH_FAILED_HINT: &str = "login credential could not be derived, sign 
 
 /// Remaining credential life under which the scheduler pushes a fresh credential.
 pub const PUSH_BEFORE: Duration = Duration::from_hours(3);
+
+/// Remaining credential life a box needs to claim a Login Job of a login in fan-out mode: the
+/// 2 h Job cap plus 15 min.
+pub const CLAIM_MARGIN: Duration = Duration::from_mins(135);
+
+/// Queue reason of a Job held until a fresh credential reaches the claiming box.
+pub const QUEUE_PUSH_PENDING: &str = "waiting for a fresh login token to reach this box";
+
+/// Queue reason of a Job whose claiming box has no token margin while the login box is down.
+pub const QUEUE_LOGIN_BOX_DOWN: &str =
+    "the login box is down and this box's login token is too old";
+
+/// Queue reason of a Job offered to the login box of a login in fan-out mode.
+pub const QUEUE_LOGIN_BOX_ONLY: &str = "the login box takes no jobs of a login in fan-out mode";
+
+/// `INVALID_ARGUMENT` text for a login mode other than `setup-token` or `interactive-fanout`.
+pub const LOGIN_MODE_INVALID: &str = "login mode is not valid";
 
 /// Hard limit of one derive or install session.
 pub const SESSION_LIMIT: Duration = Duration::from_secs(30);

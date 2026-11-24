@@ -59,6 +59,73 @@ UPDATE credentials SET login_state = 'auth_failed', login_checked_at = now() \
 WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' AND label = $2 \
 AND tombstoned_at IS NULL AND login_state IS DISTINCT FROM 'auth_failed'";
 
+const LOGIN_BOX_OF: &str = "\
+SELECT login_box FROM credentials WHERE user_id = $1 AND kind = 'claude_login' \
+AND host = 'claude' AND label = $2 AND tombstoned_at IS NULL";
+
+const STATUS_LOGINS: &str = "\
+SELECT c.label, f.mode, mb.name, (EXTRACT(EPOCH FROM f.expires_at) * 1000)::bigint, \
+f.derive_failures FROM credentials c \
+LEFT JOIN login_fanout f ON f.owner_id = c.user_id AND f.login_name = c.label \
+LEFT JOIN managed_box mb ON mb.id = f.login_box_id \
+WHERE c.user_id = $1 AND c.kind = 'claude_login' AND c.host = 'claude' \
+AND c.tombstoned_at IS NULL ORDER BY c.label";
+
+const STATUS_TARGETS: &str = "\
+SELECT t.login_name, b.name, (EXTRACT(EPOCH FROM t.expires_at) * 1000)::bigint, \
+(EXTRACT(EPOCH FROM t.pushed_at) * 1000)::bigint FROM login_fanout_target t \
+JOIN managed_box b ON b.id = t.box_id WHERE t.owner_id = $1 ORDER BY t.login_name, b.name";
+
+const GATED: &str = concat!(
+    "SELECT jobs.job_id, jobs.claude_login, f.login_box_id, lb.state, tb.id \
+FROM jobs JOIN login_fanout f ON f.owner_id = jobs.user_id AND f.login_name = jobs.claude_login \
+AND f.mode = 'interactive_fanout' JOIN managed_box lb ON lb.id = f.login_box_id \
+JOIN managed_box tb ON tb.name = $1 AND tb.owner_user_id = jobs.user_id \
+WHERE jobs.state = 'QUEUED' AND jobs.user_id = $2 AND NOT ",
+    super::fanout_margin_sql!("$1", "$3"),
+    " ORDER BY jobs.created_at, jobs.job_id"
+);
+
+const SET_QUEUE_REASON: &str = "\
+UPDATE jobs SET queue_reason = $2 WHERE job_id = ANY($1) AND state = 'QUEUED'";
+
+/// A queued Job the claim gate held back for one box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GatedJob {
+    pub(super) job_id: String,
+    pub(super) row: FanoutRow,
+    pub(super) login_box_state: String,
+    pub(super) target_box_id: i64,
+}
+
+/// One box a login's credential reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanoutTargetStatus {
+    /// The box name.
+    pub box_name: String,
+    /// Expiry of the installed credential, in milliseconds.
+    pub expires_at_ms: i64,
+    /// When the credential was last installed, in milliseconds.
+    pub pushed_at_ms: i64,
+}
+
+/// The fan-out state of one login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginFanoutStatus {
+    /// The login name.
+    pub name: String,
+    /// Whether the login is in `interactive_fanout` mode.
+    pub interactive: bool,
+    /// The managed box the login signs in on, in fan-out mode.
+    pub login_box: Option<String>,
+    /// Expiry of the last derived credential, in milliseconds.
+    pub expires_at_ms: Option<i64>,
+    /// Derives that failed in a row.
+    pub derive_failures: i16,
+    /// The boxes the credential reached.
+    pub targets: Vec<FanoutTargetStatus>,
+}
+
 /// One login in fan-out mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FanoutRow {
@@ -124,6 +191,115 @@ impl FanoutStore {
         sqlx::query(SET_SETUP_TOKEN)
             .bind(owner_id)
             .bind(login.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The box a login of `owner_id` signs in on: `None` when the owner has no such login, and
+    /// `Some(None)` when the login has no box.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn login_box_of(
+        &self,
+        owner_id: i64,
+        login: &LoginName,
+    ) -> Result<Option<Option<String>>, sqlx::Error> {
+        sqlx::query_scalar(LOGIN_BOX_OF)
+            .bind(owner_id)
+            .bind(login.as_str())
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// The fan-out state of every login of `owner_id`, with its targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn status(&self, owner_id: i64) -> Result<Vec<LoginFanoutStatus>, sqlx::Error> {
+        type LoginRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i16>,
+        );
+        let logins: Vec<LoginRow> = sqlx::query_as(STATUS_LOGINS)
+            .bind(owner_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let targets: Vec<(String, String, i64, i64)> = sqlx::query_as(STATUS_TARGETS)
+            .bind(owner_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(logins
+            .into_iter()
+            .map(|(name, mode, login_box, expires_at_ms, failures)| {
+                let interactive = mode.as_deref() == Some("interactive_fanout");
+                LoginFanoutStatus {
+                    targets: targets
+                        .iter()
+                        .filter(|(login, ..)| *login == name)
+                        .map(
+                            |(_, box_name, expires_at_ms, pushed_at_ms)| FanoutTargetStatus {
+                                box_name: box_name.clone(),
+                                expires_at_ms: *expires_at_ms,
+                                pushed_at_ms: *pushed_at_ms,
+                            },
+                        )
+                        .collect(),
+                    name,
+                    interactive,
+                    login_box: login_box.filter(|_| interactive),
+                    expires_at_ms: expires_at_ms.filter(|_| interactive),
+                    derive_failures: failures.unwrap_or(0),
+                }
+            })
+            .collect())
+    }
+
+    pub(super) async fn gated(
+        &self,
+        box_name: &str,
+        owner_id: i64,
+        margin: std::time::Duration,
+    ) -> Result<Vec<GatedJob>, sqlx::Error> {
+        let rows: Vec<(String, String, i64, String, i64)> = sqlx::query_as(GATED)
+            .bind(box_name)
+            .bind(owner_id)
+            .bind(margin.as_secs_f64())
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(job_id, login, login_box_id, login_box_state, target_box_id)| {
+                    Some(GatedJob {
+                        job_id,
+                        row: FanoutRow {
+                            owner_id,
+                            login_name: LoginName::new(&login).ok()?,
+                            login_box_id,
+                        },
+                        login_box_state,
+                        target_box_id,
+                    })
+                },
+            )
+            .collect())
+    }
+
+    pub(super) async fn set_queue_reason(
+        &self,
+        job_ids: &[String],
+        reason: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(SET_QUEUE_REASON)
+            .bind(job_ids)
+            .bind(reason)
             .execute(&self.pool)
             .await?;
         Ok(())

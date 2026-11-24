@@ -223,11 +223,14 @@ impl Sessions for HubSessions {
     unreachable_pub,
     reason = "re-exported to the service through a private module"
 )]
-pub struct Scheduler(JoinHandle<()>);
+pub struct Scheduler {
+    task: JoinHandle<()>,
+    broker: std::sync::Arc<Broker<HubSessions>>,
+}
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -242,12 +245,30 @@ impl FleetService {
                 let sessions = HubSessions {
                     relay: relay.clone(),
                 };
-                let broker = Broker::new(self.store.pool().clone(), sessions, limits);
-                Some(std::sync::Arc::new(Scheduler(tokio::spawn(broker.run()))))
+                let broker =
+                    std::sync::Arc::new(Broker::new(self.store.pool().clone(), sessions, limits));
+                let task = tokio::spawn(std::sync::Arc::clone(&broker).run());
+                Some(std::sync::Arc::new(Scheduler { task, broker }))
             }
             _ => None,
         };
         self
+    }
+
+    /// Holds back queued Login Jobs a box cannot start for want of token margin and starts the
+    /// push (ADR-0121). Does nothing while the fan-out is off. A database failure is logged and
+    /// leaves the Jobs without a reason.
+    pub(crate) async fn gate_fanout(&self, box_name: &str, owner_id: i64) {
+        let Some(scheduler) = &self.fanout else {
+            return;
+        };
+        if let Err(error) = scheduler
+            .broker
+            .gate(box_name, owner_id, crate::fanout::CLAIM_MARGIN)
+            .await
+        {
+            tracing::error!(%error, "login fan-out claim gate failed");
+        }
     }
 
     /// Whether the login fan-out scheduler runs.
