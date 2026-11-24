@@ -1314,3 +1314,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Edit migration 0076, add 0076 to the partial list like 0031, 0042, 0051 and 0065.
 - Answer: Add 0076 to the partial list as `QUEUE_REASON_VERSION`. The column is nullable and plain, so the test still shows the snapshot columns arrive empty.
 - By: agent. Record: none.
+
+### Which name stands in for an unknown tool?
+- Why it arose: `rust` joined the closed registry (ADR-0124), so the proto test no longer saw `UnknownTool`.
+- Options: Another registry-adjacent name such as `node`, a name that cannot join the registry.
+- Answer: `cobol`. The grep over `crates/`, `docs/` and `deploy/` found no other test, fixture or doc that uses `rust` or `cargo-nextest` as a refused tool.
+- By: agent. Record: ADR-0124.

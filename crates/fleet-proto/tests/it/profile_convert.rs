@@ -263,7 +263,7 @@ fn catalog_entry_refuses_bad_kind_body_and_tool() {
     let tool = v1::CatalogItem {
         id: "t".into(),
         kind: WireKind::Tool as i32,
-        name: "rust".into(),
+        name: "cobol".into(),
         content: "1.0.0".into(),
         digest: Vec::new(),
         admin_enabled: false,
