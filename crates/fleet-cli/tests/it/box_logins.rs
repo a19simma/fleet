@@ -1,4 +1,4 @@
-//! Runs `fleet box logins` and `fleet box logins remove` against an in-process `FleetLogins`
+//! Runs `fleet box logins`, `remove`, `set-mode` and `fanout status` against an in-process `FleetLogins`
 //! stub: the usage columns follow the four old ones, a removal prints how to delete the files,
 //! and a refused or invalid name ends with fixed text.
 
@@ -11,8 +11,10 @@ use clap::Parser;
 use fleet_cli::{Cli, CliError, run_with};
 use fleet_proto::v1::fleet_logins_server::{FleetLogins, FleetLoginsServer};
 use fleet_proto::v1::{
-    ClaudeLoginInfo, ListLoginsReply, ListLoginsRequest, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SyncLoginsReply, SyncLoginsRequest,
+    ClaudeLoginInfo, FanoutMode, FanoutTargetInfo, ListLoginFanoutReply, ListLoginFanoutRequest,
+    ListLoginsReply, ListLoginsRequest, LoginFanoutInfo, LoginState, RemoveLoginReply,
+    RemoveLoginRequest, ReportLoginRequest, SetLoginModeRequest, SyncLoginsReply,
+    SyncLoginsRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -23,6 +25,7 @@ const API_TOKEN: &str = "user-api-token-0123456789";
 #[derive(Clone, Default)]
 struct Stub {
     removed: Arc<Mutex<Vec<String>>>,
+    modes: Arc<Mutex<Vec<(String, i32)>>>,
     refuse: Option<tonic::Code>,
 }
 
@@ -80,6 +83,51 @@ impl FleetLogins for Stub {
         _: Request<fleet_proto::v1::SetLoginCapRequest>,
     ) -> Result<Response<ClaudeLoginInfo>, Status> {
         Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_login_mode(
+        &self,
+        request: Request<SetLoginModeRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        if let Some(code) = self.refuse {
+            return Err(Status::new(
+                code,
+                "client-visible text that must not be echoed",
+            ));
+        }
+        let request = request.into_inner();
+        self.modes
+            .lock()
+            .unwrap()
+            .push((request.name, request.mode));
+        Ok(Response::new(ClaudeLoginInfo::default()))
+    }
+
+    async fn list_login_fanout(
+        &self,
+        _: Request<ListLoginFanoutRequest>,
+    ) -> Result<Response<ListLoginFanoutReply>, Status> {
+        Ok(Response::new(ListLoginFanoutReply {
+            logins: vec![
+                LoginFanoutInfo {
+                    name: "work".to_owned(),
+                    mode: FanoutMode::InteractiveFanout.into(),
+                    login_box: "sbx-aaaaaa".to_owned(),
+                    expires_at_ms: Some(1_700_000_000_000),
+                    derive_failures: 1,
+                    targets: vec![FanoutTargetInfo {
+                        r#box: "sbx-bbbbbb".to_owned(),
+                        expires_at_ms: 1_700_000_000_000,
+                        pushed_at_ms: 1_699_990_000_000,
+                    }],
+                },
+                LoginFanoutInfo {
+                    name: "plain".to_owned(),
+                    mode: FanoutMode::SetupToken.into(),
+                    ..LoginFanoutInfo::default()
+                },
+            ],
+        }))
     }
 }
 
@@ -159,5 +207,58 @@ async fn remove_refuses_a_name_that_is_not_a_login_name_before_any_request()
     let (result, _) = run_box(stub.clone(), &["remove", "Bad/Name"]).await?;
     assert!(matches!(result, Err(CliError::Usage(_))));
     assert_eq!(stub.removed.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_mode_sends_the_name_and_the_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub::default();
+    let (result, out) = run_box(
+        stub.clone(),
+        &["set-mode", "work", "--mode", "interactive-fanout"],
+    )
+    .await?;
+    result.unwrap();
+    assert_eq!(
+        *stub.modes.lock().unwrap(),
+        vec![("work".to_owned(), i32::from(FanoutMode::InteractiveFanout))]
+    );
+    assert!(
+        out.contains("login work is in interactive-fanout mode"),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_mode_refusal_ends_with_fixed_text() -> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        refuse: Some(tonic::Code::FailedPrecondition),
+        ..Stub::default()
+    };
+    let (result, out) =
+        run_box(stub, &["set-mode", "work", "--mode", "interactive-fanout"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("interactive fan-out is off"), "{text}");
+    assert!(!text.contains("client-visible"), "{text}");
+    assert_eq!(out.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fanout_status_prints_mode_expiry_last_push_and_failures_per_login()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (result, out) = run_box(Stub::default(), &["fanout", "status"]).await?;
+    result.unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "login\tmode\tlogin_box\texpires\tfailures");
+    assert!(
+        lines[1].starts_with("work\tinteractive-fanout\tsbx-aaaaaa\t2023-11-14"),
+        "{out}"
+    );
+    assert!(lines[1].ends_with("\t1"), "{out}");
+    assert_eq!(lines[2], "  box\texpires\tlast_push");
+    assert!(lines[3].starts_with("  sbx-bbbbbb\t2023-11-14"), "{out}");
+    assert_eq!(lines[4], "plain\tsetup-token\t-\t-\t0");
     Ok(())
 }

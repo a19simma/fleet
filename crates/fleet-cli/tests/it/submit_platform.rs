@@ -143,6 +143,20 @@ impl FleetLogins for NoLogins {
     ) -> Result<Response<ClaudeLoginInfo>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn set_login_mode(
+        &self,
+        _: Request<fleet_proto::v1::SetLoginModeRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn list_login_fanout(
+        &self,
+        _: Request<fleet_proto::v1::ListLoginFanoutRequest>,
+    ) -> Result<Response<fleet_proto::v1::ListLoginFanoutReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn serve() -> Result<(String, Recorder), Box<dyn std::error::Error>> {

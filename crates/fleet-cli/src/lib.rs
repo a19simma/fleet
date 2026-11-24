@@ -17,6 +17,7 @@ pub mod inline_review;
 pub mod layer;
 pub mod list;
 pub mod login;
+pub mod login_fanout;
 pub mod logs;
 pub mod own_box;
 pub mod patch;
@@ -981,6 +982,9 @@ fn write_status(out: &mut impl Write, scrub: &Scrub, job: &Job) -> std::io::Resu
             Some(&job.claude_login).filter(|name| !name.is_empty())
         )
     )?;
+    if !job.queue_reason.is_empty() {
+        writeln!(out, "queued: {}", scrub.free(&job.queue_reason))?;
+    }
     writeln!(out, "branch: {}", ident_or_dash(scrub, job.branch.as_ref()))?;
     writeln!(out, "pr_url: {}", ident_or_dash(scrub, job.pr_url.as_ref()))?;
     writeln!(out, "exit_code: {}", or_dash(job.exit_code.as_ref()))?;
@@ -1414,6 +1418,13 @@ async fn run_box_admin(
                 Some(box_cmd::LoginsAction::Remove { name }) => {
                     box_cmd::remove_login(&mut session.logins, &session.scrub, &name, out).await
                 }
+                Some(box_cmd::LoginsAction::SetMode { name, mode }) => {
+                    login_fanout::set_mode(&mut session.logins, &session.scrub, &name, mode, out)
+                        .await
+                }
+                Some(box_cmd::LoginsAction::Fanout {
+                    action: login_fanout::FanoutAction::Status,
+                }) => login_fanout::status(&mut session.logins, &session.scrub, out).await,
             }
         }
         box_cmd::BoxAction::Facts { name, json } => {
