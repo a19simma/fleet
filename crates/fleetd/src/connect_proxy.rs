@@ -807,7 +807,13 @@ mod tests {
     const PRESET: &str = include_str!("../../../deploy/box/config.toml");
     const PRESET_PATH: &str = "../../deploy/box/config.toml";
 
-    const CARGO_HOSTS: &[&str] = &["index.crates.io", "static.crates.io", "crates.io"];
+    const CARGO_HOSTS: &[&str] = &[
+        "index.crates.io",
+        "static.crates.io",
+        "crates.io",
+        "static.rust-lang.org",
+        "sh.rustup.rs",
+    ];
     const NPM_HOSTS: &[&str] = &["registry.npmjs.org"];
     const PIP_HOSTS: &[&str] = &["pypi.org", "files.pythonhosted.org"];
     const GITHUB_HOSTS: &[&str] = &[

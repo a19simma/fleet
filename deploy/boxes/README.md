@@ -6,7 +6,7 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 |---|---|---|
 | `serviceaccount.yaml` | ServiceAccount | `fleet-box` in `fleet-boxes`. No RBAC, token automount off. |
 | `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. The box Role needs no new PVC verbs for scratch. |
-| `resourcequota.yaml` | ResourceQuota | 11 pods, 24 PVCs, 88Gi scratch (ADR-0111). |
+| `resourcequota.yaml` | ResourceQuota | 11 pods, 24 PVCs, 165Gi scratch (ADR-0111). |
 | `pv-reclaim.yaml` | ClusterRole, ClusterRoleBinding, ValidatingAdmissionPolicy, binding | Lets fleet-server get and patch PVs, and lets it change only `persistentVolumeReclaimPolicy` to `Delete` on the PV of a `scratch-<id>` claim in `fleet-boxes` of class `lvm-local-nvme` (ADR-0111). |
 | `storageclass.yaml` | StorageClass x2 (superseded) | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
 | `loop-pvs.sh` | node script (superseded) | Creates 10 home and 10 scratch loop devices on the sandbox node. |
@@ -18,7 +18,7 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 
 ## Persistent scratch (ADR-0111)
 
-With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the owner's claim `scratch-<id>` (`Block`, at most 8Gi, `ReadWriteOncePod`, label `fleet.simonmalm.com/owner`) as `/dev/docker-data`. Without the flag the pod keeps the ephemeral volume, so apply `admission-policy.yaml` and `pv-reclaim.yaml` before the flag goes on and keep the ephemeral rule until every box runs the new pod.
+With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the owner's claim `scratch-<id>` (`Block`, at most 15Gi, `ReadWriteOncePod`, label `fleet.simonmalm.com/owner`) as `/dev/docker-data`. Without the flag the pod keeps the ephemeral volume, so apply `admission-policy.yaml` and `pv-reclaim.yaml` before the flag goes on and keep the ephemeral rule until every box runs the new pod.
 
 Deletion: the lvm class stays `Retain` because other workloads use it. fleet-server patches the bound PV to `Delete`, then deletes the claim. `pv-reclaim.yaml` is the whole of that authority.
 
@@ -149,7 +149,7 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_TOKEN_PATH` | `/run/box-enrol/token` | `token_path` |
 | `FLEET_BOXES_HOME_MOUNT_PATH` | `/home/box` | `home_mount_path` |
 | `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
-| `FLEET_BOXES_SCRATCH_SIZE` | `8Gi` | `scratch_size` |
+| `FLEET_BOXES_SCRATCH_SIZE` | `15Gi` | `scratch_size` |
 | `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `lvm-local-nvme` | `home_storage_class` |
 | `FLEET_BOXES_SCRATCH_ACCESS_MODE` | `rwop`; `rwo` is the fallback (see Persistent scratch) | `scratch_access_mode` |
 | `FLEET_BOXES_SCRATCH_STORAGE_CLASS` | `fleet-box-scratch`; `infra/deployment.yaml` sets `lvm-local-nvme` | `scratch_storage_class` |

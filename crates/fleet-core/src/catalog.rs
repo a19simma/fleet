@@ -430,7 +430,7 @@ mod tests {
     fn tool_items_must_be_in_the_registry() {
         let ok = CatalogItem::new(CatalogKind::Tool, "node", "node", "22.1.0");
         assert!(ok.is_ok());
-        for name in ["nodejs", "rust"] {
+        for name in ["nodejs", "rustc"] {
             assert_eq!(
                 CatalogItem::new(CatalogKind::Tool, "t", name, "1.0.0"),
                 Err(CatalogError::UnknownTool),

@@ -1217,3 +1217,40 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Spawn it, use the handoff's architect pass.
 - Answer: Not spawned. The handoff carries the architect pass.
 - By: agent. Record: ADR-0119.
+
+## 2026-11-24: rust toolchain slice 1
+
+### How does the agent find `cargo` when mise symlinks the install?
+- Why it arose: `installs/rust/<version>` is a symlink to the rustup proxy dir, and the tool cache refuses symlinked entries.
+- Options: Relax the cache symlink rule, resolve `rust` to the real toolchain dir, give the agent rustup proxies and `RUSTUP_HOME`.
+- Answer: `ToolCache::lookup` resolves `rust` to `rustup/toolchains/<version>-<triple>` with the same owner and mode checks. The agent `PATH` names its `bin`. Deviation from the handoff's plain `<name>/<version>/bin`.
+- By: agent. Record: ADR-0124.
+
+### Where do `CARGO_HOME` and `CARGO_TARGET_DIR` live in slice 1?
+- Why it arose: The handoff says per job, no persistence.
+- Options: Under the job home on scratch, under the repo checkout.
+- Answer: `<home>/cargo-home` and `<home>/cargo-target`. Home sits under `jobs_dir`, which is scratch.
+- By: agent. Record: ADR-0124.
+
+### Which Bash timeouts for a cold build?
+- Why it arose: Claude Code defaults are 2 and 10 minutes.
+- Options: Leave, raise through `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`.
+- Answer: 30 and 60 minutes, set only for jobs with `rust`. Names from the Claude Code env reference. Cold build time is unmeasured.
+- By: agent. Record: ADR-0124.
+
+### Scratch quota and admission policy at 15 GiB
+- Why it arose: The cap in `config.rs` is useless while the claim policy refuses above 8Gi.
+- Options: Change only the server constant, change the draft cluster objects too.
+- Answer: Claim policy 15Gi, ResourceQuota 11 x 15 = 165Gi, ADR-0091, 0108, 0111 wording and the golden pod test follow. Homelab applies the cluster objects. `spec.rs` and `box_pod_spec.rs` quote the default, so two literals changed outside `config.rs`.
+- By: agent. Record: ADR-0124.
+
+### Registry install shape for `rust` and `cargo-nextest`
+- Why it arose: The handoff left cargo-binstall versus release binary open.
+- Options: cargo-binstall, mise core `rust` plus the aqua release-binary `cargo-nextest`.
+- Answer: mise core `rust` with `profile = "minimal"` and the registry short name `cargo-nextest` (aqua, GitHub release asset on every OS and arch).
+- By: agent. Record: ADR-0124.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Answer: Not spawned. The handoff carries the architect plan.
+- By: agent. Record: ADR-0124.

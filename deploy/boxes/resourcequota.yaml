@@ -10,4 +10,4 @@ spec:
     fleet-box-home.storageclass.storage.k8s.io/persistentvolumeclaims: "11"
     fleet-box-scratch.storageclass.storage.k8s.io/persistentvolumeclaims: "11"
     fleet-box-home.storageclass.storage.k8s.io/requests.storage: 22Gi
-    fleet-box-scratch.storageclass.storage.k8s.io/requests.storage: 88Gi
+    fleet-box-scratch.storageclass.storage.k8s.io/requests.storage: 165Gi

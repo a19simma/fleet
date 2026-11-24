@@ -350,3 +350,83 @@ async fn an_env_passthrough_of_path_in_any_case_fails_the_preflight() {
         Err(TOOL_PREFLIGHT_FAILED)
     );
 }
+
+const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+fn rust_profile() -> Profile {
+    Profile {
+        model: Some("opus".into()),
+        tools: vec![
+            ToolSpec::new("rust", "1.91.0").unwrap(),
+            ToolSpec::new("cargo-nextest", "0.9.100").unwrap(),
+        ],
+        ..Profile::default()
+    }
+}
+
+fn seed_rust(cache: &Path) -> (PathBuf, PathBuf) {
+    let rust_bin = cache
+        .join("rustup/toolchains")
+        .join(format!("1.91.0-{TRIPLE}"))
+        .join("bin");
+    let nextest_bin = cache.join("cargo-nextest/0.9.100/bin");
+    for dir in [&rust_bin, &nextest_bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut every: Vec<PathBuf> = [&rust_bin, &nextest_bin]
+        .into_iter()
+        .flat_map(|dir| dir.ancestors().map(Path::to_path_buf))
+        .filter(|dir| dir.starts_with(cache) && dir != cache)
+        .collect();
+    every.sort();
+    every.dedup();
+    for dir in every {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (rust_bin, nextest_bin)
+}
+
+#[tokio::test]
+async fn a_rust_profile_gives_the_agent_the_toolchain_path_and_cargo_dirs() {
+    let rig = rig(rust_profile(), false, true);
+    let (rust_bin, nextest_bin) = seed_rust(&rig.cache);
+    let job = job(&rig.server.profile);
+    rig.runner.load_profile(&job, "boxa").await.unwrap();
+    rig.runner.preflight_tools(&job).await.unwrap();
+    assert_eq!(rig.mise.calls.load(Ordering::SeqCst), 0);
+    let home = rig.dir.path().join("home");
+    let spec = rig.runner.agent_spec(&job, rig.dir.path(), &home);
+    let env = |name: &str| spec.env.get(&OsString::from(name)).cloned();
+    assert_eq!(
+        env("PATH").unwrap().to_str().unwrap(),
+        format!(
+            "{}:{}:/usr/local/bin:/usr/bin:/bin",
+            rust_bin.display(),
+            nextest_bin.display()
+        )
+    );
+    assert_eq!(
+        PathBuf::from(env("CARGO_HOME").unwrap()),
+        home.join("cargo-home")
+    );
+    assert_eq!(
+        PathBuf::from(env("CARGO_TARGET_DIR").unwrap()),
+        home.join("cargo-target")
+    );
+    assert!(env("RUSTUP_HOME").is_none());
+}
+
+#[tokio::test]
+async fn a_profile_without_rust_sets_no_cargo_dirs() {
+    let rig = rig(tool_profile(), false, true);
+    seed_hit(&rig.cache);
+    let job = job(&rig.server.profile);
+    rig.runner.load_profile(&job, "boxa").await.unwrap();
+    rig.runner.preflight_tools(&job).await.unwrap();
+    let spec = rig
+        .runner
+        .agent_spec(&job, rig.dir.path(), &rig.dir.path().join("home"));
+    for name in ["CARGO_HOME", "CARGO_TARGET_DIR"] {
+        assert!(!spec.env.contains_key(&OsString::from(name)), "{name}");
+    }
+}

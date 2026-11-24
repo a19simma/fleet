@@ -53,11 +53,15 @@ pub enum ToolName {
     Just,
     /// uv.
     Uv,
+    /// The Rust toolchain, installed with rustup's minimal profile.
+    Rust,
+    /// cargo-nextest.
+    CargoNextest,
 }
 
 impl ToolName {
     /// Every registered tool, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Node,
         Self::Python,
         Self::Go,
@@ -65,6 +69,8 @@ impl ToolName {
         Self::Jq,
         Self::Just,
         Self::Uv,
+        Self::Rust,
+        Self::CargoNextest,
     ];
 
     /// The wire name.
@@ -77,6 +83,8 @@ impl ToolName {
             Self::Jq => "jq",
             Self::Just => "just",
             Self::Uv => "uv",
+            Self::Rust => "rust",
+            Self::CargoNextest => "cargo-nextest",
         }
     }
 
@@ -326,7 +334,20 @@ mod tests {
     #[test]
     fn registry_covers_the_operator_list() {
         let names: Vec<_> = ToolName::ALL.iter().map(|n| n.as_str()).collect();
-        assert_eq!(names, ["node", "python", "go", "java", "jq", "just", "uv"]);
+        assert_eq!(
+            names,
+            [
+                "node",
+                "python",
+                "go",
+                "java",
+                "jq",
+                "just",
+                "uv",
+                "rust",
+                "cargo-nextest"
+            ]
+        );
     }
 
     #[test]
@@ -338,7 +359,9 @@ mod tests {
             "node ",
             " node",
             "node\n",
-            "rust",
+            "rustc",
+            "cargo",
+            "nextest",
             "cargo:foo",
             "npm:left-pad",
             "github:a/b",
@@ -347,6 +370,20 @@ mod tests {
             "latest",
         ] {
             assert_eq!(ToolName::new(raw), Err(ToolError::UnknownTool), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn toolchain_tools_take_exact_pins_and_refuse_ranges() {
+        for (name, pin) in [("rust", "1.91.0"), ("cargo-nextest", "0.9.100")] {
+            assert_eq!(ToolSpec::new(name, pin).unwrap().version().as_str(), pin);
+            for range in ["latest", "stable", "^1.91", "1.91.*", ">=1.91", "nightly"] {
+                assert_eq!(
+                    ToolSpec::new(name, range),
+                    Err(ToolError::InvalidVersion),
+                    "{name} {range}"
+                );
+            }
         }
     }
 
@@ -395,7 +432,7 @@ mod tests {
             r#"{"name":"node","version":"^20"}"#,
             r#"{"name":"node","version":"latest"}"#,
             r#"{"name":"node","version":""}"#,
-            r#"{"name":"rust","version":"1.0"}"#,
+            r#"{"name":"rustc","version":"1.0"}"#,
             r#"{"name":"node"}"#,
             r#"{"version":"1.0"}"#,
             r#"{"name":"node","version":20}"#,

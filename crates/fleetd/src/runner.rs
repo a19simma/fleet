@@ -2409,6 +2409,17 @@ impl<R: Reporter> AgentRunner<R> {
         let mut spec = self.claude_spec(job, cwd, home);
         if let Some(path) = self.tool_path_for(job) {
             preflight::apply_agent_path_env(&mut spec.env, &path);
+            let rust = self.profile_for(job).is_some_and(|applied| {
+                applied
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name() == fleet_core::tools::ToolName::Rust)
+            });
+            if rust {
+                spec.env.extend(
+                    crate::tools::rust_env(home).map(|(name, value)| (OsString::from(name), value)),
+                );
+            }
         }
         spec
     }

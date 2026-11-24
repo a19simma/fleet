@@ -15,7 +15,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use fleet_core::tools::ToolName;
+use fleet_core::tools::{ToolName, ToolSpec};
 use fleet_proto::MAX_SIGNATURE_BYTES;
 use fleetd::tools::{
     CacheLimits, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MisePins, MisePinsConfig, TOOL_ENV_FILE,
@@ -1150,4 +1150,72 @@ fn lease_with_hook_still_leases_an_untouched_entry() {
     let cache = ToolCache::new(root, cache_owner(root));
     put_entry(root, "jq", "1.0.0", 5);
     assert!(cache.lease_with_hook("jq", "1.0.0", || {}).is_ok());
+}
+
+#[test]
+fn rust_hosts_cover_the_installer_and_the_crate_registry() {
+    let hosts = tool_hosts(&[ToolName::Rust]);
+    for need in [
+        "static.rust-lang.org",
+        "sh.rustup.rs",
+        "index.crates.io",
+        "static.crates.io",
+        "crates.io",
+    ] {
+        assert!(hosts.contains(&need), "{need}");
+    }
+}
+
+#[test]
+fn a_rust_lookup_finds_the_toolchain_dir_not_the_mise_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
+    let installs = tmp.path().join("rust");
+    fs::create_dir(&installs).unwrap();
+    symlink(tmp.path().join("cargo/bin"), installs.join("1.91.0")).unwrap();
+    assert!(cache.lookup("rust", "1.91.0").unwrap().is_none());
+    let toolchain = tmp
+        .path()
+        .join("rustup/toolchains/1.91.0-x86_64-unknown-linux-gnu");
+    fs::create_dir_all(toolchain.join("bin")).unwrap();
+    for dir in [
+        tmp.path().join("rustup"),
+        tmp.path().join("rustup/toolchains"),
+        toolchain.clone(),
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hit = cache.lookup("rust", "1.91.0").unwrap().unwrap();
+    assert_eq!(hit.path(), toolchain.as_path());
+    assert!(cache.lookup("rust", "1.91.1").unwrap().is_none());
+}
+
+#[test]
+fn a_rust_lookup_refuses_a_writable_toolchain_dir() {
+    let tmp = TempDir::new().unwrap();
+    let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
+    let toolchain = tmp
+        .path()
+        .join("rustup/toolchains/1.91.0-x86_64-unknown-linux-gnu");
+    fs::create_dir_all(&toolchain).unwrap();
+    for dir in [
+        tmp.path().join("rustup"),
+        tmp.path().join("rustup/toolchains"),
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::set_permissions(&toolchain, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(cache.lookup("rust", "1.91.0").unwrap().is_none());
+}
+
+#[test]
+fn rust_installs_with_the_minimal_profile() {
+    let tools = [
+        ToolSpec::new("rust", "1.91.0").unwrap(),
+        ToolSpec::new("cargo-nextest", "0.9.100").unwrap(),
+    ];
+    assert_eq!(
+        fleetd::tools::render_mise_toml(&tools),
+        "[tools]\nrust = { version = \"1.91.0\", profile = \"minimal\" }\ncargo-nextest = \"0.9.100\"\n"
+    );
 }
