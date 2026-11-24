@@ -660,6 +660,8 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetLogins", "ListLogins:scoped"),
     ("FleetLogins", "RemoveLogin:scoped"),
     ("FleetLogins", "SetLoginCap:scoped"),
+    ("FleetLogins", "SetLoginMode:scoped"),
+    ("FleetLogins", "ListLoginFanout:scoped"),
     ("FleetLogins", "ReportLogin:box-only"),
     ("FleetLogins", "SyncLogins:box-only"),
     ("FleetBoxFacts", "ReportBoxFacts:box-only"),
