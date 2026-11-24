@@ -1006,7 +1006,8 @@ async fn journey(pool: PgPool) -> TestResult {
     submitted?;
     let job_id = out.trim().to_owned();
     assert_ne!(job_id, "");
-    let live = rig.root.join("gate").join(format!("live-{job_id}"));
+    let stored_id = job_id.to_ascii_uppercase();
+    let live = rig.root.join("gate").join(format!("live-{stored_id}"));
     let deadline = Instant::now() + STEP;
     while !live.exists() {
         assert!(Instant::now() < deadline, "the held job never started");
@@ -1027,7 +1028,7 @@ async fn journey(pool: PgPool) -> TestResult {
         console.wait_for("journey$ ").await?;
         console.send(b"pwd\n")?;
         console
-            .wait_for(&format!("{}/jobs/{job_id}", rig.root.display()))
+            .wait_for(&format!("{}/jobs/{stored_id}", rig.root.display()))
             .await?;
         console.send(b"echo journey-$((6*7))\n")?;
         console.wait_for("journey-42").await?;

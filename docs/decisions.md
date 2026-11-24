@@ -1368,3 +1368,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Redirect stderr, `find -maxdepth 1 -user $(id -u)`.
 - Answer: `find "$d" -maxdepth 1 -user "$(id -u)" -exec chmod g+rwX {} +`. It covers the directory and its top-level entries the box user owns, so `.credentials.json` stays group-readable. ADR-0087 and ADR-0095 text updated.
 - By: agent. Record: ADR-0095.
+
+### Fix the journey test or the CLI for the lowercase job id?
+- Why it arose: `fleet submit` prints the job id in lowercase since eca3e1b9, but the job directory and the held job's gate file use the stored uppercase id, so the journey waited on `live-<lowercase>` for 120 s.
+- Options: Uppercase the id in the test where it names a filesystem path, or print the stored case from the CLI.
+- Answer: The test. Lowercase display is the intended CLI contract; only the filesystem names keep the stored case. No other test or doc names a job path from CLI output.
+- By: agent. Record: none.
