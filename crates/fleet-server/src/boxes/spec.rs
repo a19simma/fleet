@@ -478,7 +478,7 @@ pub fn home_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     }
 }
 
-/// The box's persistent scratch PVC: `scratch-<box id>`, `Block`, at most 8Gi, labelled with the
+/// The box's persistent scratch PVC: `scratch-<box id>`, `Block`, at most 15Gi, labelled with the
 /// box id. The access mode is the config's, `ReadWriteOncePod` by default.
 pub fn scratch_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     PersistentVolumeClaim {
@@ -658,7 +658,7 @@ mod tests {
             Some(vec!["ReadWriteOncePod".to_owned()])
         );
         let requests = some(some(claim.resources).requests);
-        assert_eq!(requests.get("storage").map(|q| q.0.as_str()), Some("8Gi"));
+        assert_eq!(requests.get("storage").map(|q| q.0.as_str()), Some("15Gi"));
     }
 
     #[test]

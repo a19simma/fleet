@@ -1218,6 +1218,102 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: Not spawned. The handoff carries the architect pass.
 - By: agent. Record: ADR-0119.
 
+## 2026-11-24: rust toolchain slice 1
+
+### How does the agent find `cargo` when mise symlinks the install?
+- Why it arose: `installs/rust/<version>` is a symlink to the rustup proxy dir, and the tool cache refuses symlinked entries.
+- Options: Relax the cache symlink rule, resolve `rust` to the real toolchain dir, give the agent rustup proxies and `RUSTUP_HOME`.
+- Answer: `ToolCache::lookup` resolves `rust` to `rustup/toolchains/<version>-<triple>` with the same owner and mode checks. The agent `PATH` names its `bin`. Deviation from the handoff's plain `<name>/<version>/bin`.
+- By: agent. Record: ADR-0124.
+
+### Where do `CARGO_HOME` and `CARGO_TARGET_DIR` live in slice 1?
+- Why it arose: The handoff says per job, no persistence.
+- Options: Under the job home on scratch, under the repo checkout.
+- Answer: `<home>/cargo-home` and `<home>/cargo-target`. Home sits under `jobs_dir`, which is scratch.
+- By: agent. Record: ADR-0124.
+
+### Which Bash timeouts for a cold build?
+- Why it arose: Claude Code defaults are 2 and 10 minutes.
+- Options: Leave, raise through `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`.
+- Answer: 30 and 60 minutes, set only for jobs with `rust`. Names from the Claude Code env reference. Cold build time is unmeasured.
+- By: agent. Record: ADR-0124.
+
+### Scratch quota and admission policy at 15 GiB
+- Why it arose: The cap in `config.rs` is useless while the claim policy refuses above 8Gi.
+- Options: Change only the server constant, change the draft cluster objects too.
+- Answer: Claim policy 15Gi, ResourceQuota 11 x 15 = 165Gi, ADR-0091, 0108, 0111 wording and the golden pod test follow. Homelab applies the cluster objects. `spec.rs` and `box_pod_spec.rs` quote the default, so two literals changed outside `config.rs`.
+- By: agent. Record: ADR-0124.
+
+### Registry install shape for `rust` and `cargo-nextest`
+- Why it arose: The handoff left cargo-binstall versus release binary open.
+- Options: cargo-binstall, mise core `rust` plus the aqua release-binary `cargo-nextest`.
+- Answer: mise core `rust` with `profile = "minimal"` and the registry short name `cargo-nextest` (aqua, GitHub release asset on every OS and arch).
+- By: agent. Record: ADR-0124.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Answer: Not spawned. The handoff carries the architect plan.
+- By: agent. Record: ADR-0124.
+### Where does a 401 act, mid-stream or at run end?
+- Why it arose: The handoff names run end; the CLI process has already exited on a `result` 401.
+- Options: Kill on sight, act after exit.
+- Answer: Act after exit, and only on a failed exit with an `Unauthorized` line.
+- By: agent. Record: ADR-0123.
+
+### What keeps the lease alive during the refresh?
+- Why it arose: The drive loop is over while the refresher runs.
+- Options: New heartbeat loop, `keep_alive`.
+- Answer: `keep_alive`, raced with shutdown as the setup steps are.
+- By: agent. Record: ADR-0123.
+
+### How are caps carried across the resume?
+- Why it arose: Whether a resumed run counts cumulatively is unverified.
+- Options: Pass the original caps, subtract the spend.
+- Answer: Subtract, with `RESUME_COUNTERS_CUMULATIVE` as the one-line switch.
+- By: agent. Record: ADR-0123.
+
+### Where does the "later than before" expiry baseline live?
+- Why it arose: `claude auth status` is the refresh action, so no earlier status exists.
+- Options: Extra status call before, per-process map of accepted expiries.
+- Answer: Per-process map in `StatusRefresh`. The first refresh after a restart checks the 10 minute floor only.
+- By: agent. Record: ADR-0123.
+
+### How does a dead login reach `auth_failed`?
+- Why it arose: Slice 1 is fleetd only.
+- Options: New RPC, the existing limit observation on the terminal report.
+- Answer: The 401 line already yields an `auth_failed` observation that rides on the terminal report. A refreshed login drops it.
+- By: agent. Record: ADR-0123.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Options: Spawn it, use the handoff's architect plan.
+- Answer: Not spawned. The handoff carries the plan.
+- By: agent. Record: ADR-0123.
+## 2026-11-24: verify fixes for the box set and queue reason
+
+### What does a paused box mean for the old one-box test?
+- Why it arose: `a_paused_box_holds_no_slot_but_blocks_a_second_box_for_its_owner` expected `OwnerHasLiveBox` on a second box, and the cap is now three.
+- Options: Delete the assertion, move it to a cap test.
+- Answer: ADR-0119 says a paused row counts toward the cap. The slot test drops the assertion. A new test `a_paused_box_counts_toward_the_cap` fills the set with a paused box and two more, then expects a refusal on the fourth.
+- By: agent. Record: ADR-0119.
+
+### How does the RPC refusal test reach the cap under a slot limit?
+- Why it arose: `refusals_are_fixed_text_that_never_echo_the_request` ran with two slots, so three boxes for one owner hit the slot limit first.
+- Options: Raise the slot limit, lower the cap in the test.
+- Answer: Slot limit 4. Alice adds three boxes and the fourth answers `ALREADY_EXISTS`, then bob takes the last slot and carol gets `RESOURCE_EXHAUSTED`. The message check also asserts the owner id is absent.
+- By: agent. Record: ADR-0119.
+
+### Which RPCs were unclassified?
+- Why it arose: The handoff named `ListMyBoxes`, which `CLASSIFIED` already held.
+- Options: Classify only the named RPC, compare the proto against the list.
+- Answer: The proto diff showed `SetLoginMode` and `ListLoginFanout` (ADR-0121) missing from `CLASSIFIED` and the ADR-0042 table. Both are per-user client RPCs, so both are `scoped`. `READ_RPCS` and the write list already held them.
+- By: agent. Record: ADR-0042, ADR-0121.
+
+### How does the previous-release schema get `queue_reason`?
+- Why it arose: The store selects `queue_reason` on every job read, and the test migrates a partial schema.
+- Options: Edit migration 0076, add 0076 to the partial list like 0031, 0042, 0051 and 0065.
+- Answer: Add 0076 to the partial list as `QUEUE_REASON_VERSION`. The column is nullable and plain, so the test still shows the snapshot columns arrive empty.
+- By: agent. Record: none.
 ### Which id names a box's volumes?
 - Why it arose: The admission policy allows only `^(home|scratch)-[0-9]+$`, and ADR-0119 left the volume names per owner, which a second pod cannot mount.
 - Options: The `managed_box.id` row id, an owner id plus slot number (needs a policy change), keep the owner id and share the claims.

@@ -120,7 +120,7 @@ fn volumes_golden() -> Value {
                       ],
                       "resources": {
                         "requests": {
-                          "storage": "8Gi"
+                          "storage": "15Gi"
                         }
                       },
                       "storageClassName": "fleet-box-scratch",

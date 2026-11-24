@@ -30,7 +30,7 @@ pub const MAX_TERMINATION_GRACE_SECONDS: i64 = 3600;
 pub const ALLOWED_RUNTIME_CLASSES: [&str; 1] = ["kata-qemu"];
 
 /// Largest scratch request in MiB, the cap of the claim policy (ADR-0111).
-pub const MAX_SCRATCH_MIB: u64 = 8 * 1024;
+pub const MAX_SCRATCH_MIB: u64 = 15 * 1024;
 
 /// Pause delay after a checkpoint ack on an open Ask, in seconds (ADR-0111).
 pub const DEFAULT_PAUSE_AFTER_ASK_SECS: i64 = 10 * 60;
@@ -216,7 +216,7 @@ pub struct BoxesSettings {
     pub home_mount_path: String,
     /// Request size of the home PVC, for example `2Gi`.
     pub home_size: String,
-    /// Request size of the scratch block volume, for example `8Gi`.
+    /// Request size of the scratch block volume, for example `15Gi`.
     pub scratch_size: String,
     /// Storage class of the home PVC.
     pub home_storage_class: String,
@@ -251,7 +251,7 @@ impl BoxesSettings {
             token_path: "/run/box-enrol/token".to_owned(),
             home_mount_path: "/home/box".to_owned(),
             home_size: "2Gi".to_owned(),
-            scratch_size: "8Gi".to_owned(),
+            scratch_size: "15Gi".to_owned(),
             home_storage_class: "fleet-box-home".to_owned(),
             scratch_storage_class: "fleet-box-scratch".to_owned(),
             scratch_access_mode: ScratchAccessMode::ReadWriteOncePod,
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(config.token_dir(), "/run/box-enrol");
         assert_eq!(config.token_file(), "token");
         assert_eq!(config.home_size(), "2Gi");
-        assert_eq!(config.scratch_size(), "8Gi");
+        assert_eq!(config.scratch_size(), "15Gi");
         Ok(())
     }
 
@@ -872,10 +872,10 @@ mod tests {
     #[test]
     fn scratch_is_capped_at_the_claim_policy_size() {
         for (size, ok) in [
-            ("8Gi", true),
-            ("8192Mi", true),
-            ("9Gi", false),
-            ("8193Mi", false),
+            ("15Gi", true),
+            ("15360Mi", true),
+            ("16Gi", false),
+            ("15361Mi", false),
         ] {
             let mut s = settings();
             s.scratch_size = size.into();

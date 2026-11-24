@@ -2,6 +2,8 @@ egress_allow = [
   "index.crates.io",
   "static.crates.io",
   "crates.io",
+  "static.rust-lang.org",
+  "sh.rustup.rs",
   "registry.npmjs.org",
   "pypi.org",
   "files.pythonhosted.org",

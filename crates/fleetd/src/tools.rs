@@ -344,7 +344,18 @@ const fn source_hosts(tool: ToolName) -> &'static [&'static str] {
         ToolName::Node => &["nodejs.org"],
         ToolName::Go => &["dl.google.com", "go.dev"],
         ToolName::Java => &["api.adoptium.net", "github.com"],
-        ToolName::Python | ToolName::Jq | ToolName::Just | ToolName::Uv => &[],
+        ToolName::Rust => &[
+            "crates.io",
+            "index.crates.io",
+            "sh.rustup.rs",
+            "static.crates.io",
+            "static.rust-lang.org",
+        ],
+        ToolName::Python
+        | ToolName::Jq
+        | ToolName::Just
+        | ToolName::Uv
+        | ToolName::CargoNextest => &[],
     }
 }
 
@@ -352,7 +363,8 @@ const fn source_hosts(tool: ToolName) -> &'static [&'static str] {
 ///
 /// The set is the common mise and GitHub hosts plus the release hosts of each tool in the
 /// closed registry. It is empty for no tools. No entry is a wildcard. The per-tool hosts are
-/// unverified until a live install captures real traffic.
+/// unverified until a live install captures real traffic. The Rust hosts serve the rustup install
+/// and the agent's own cargo builds, so one Box allowlist covers both.
 #[must_use]
 pub fn tool_hosts(tools: &[ToolName]) -> Vec<&'static str> {
     if tools.is_empty() {
@@ -477,7 +489,8 @@ pub const MISE_TOML_FILE: &str = "mise.toml";
 /// Absolute path of the tool cache the install unit writes and the agent unit reads.
 pub const TOOL_CACHE_ROOT: &str = "/var/lib/fleet/tools";
 
-/// The `mise.toml` text that pins exactly `tools`: a `[tools]` table of `name = "version"`.
+/// The `mise.toml` text that pins exactly `tools`: a `[tools]` table of `name = "version"`, with
+/// rustup's minimal profile for `rust`.
 ///
 /// Names come from the closed registry and versions are exact pins, so neither holds a quote,
 /// a backslash or a line break.
@@ -485,12 +498,15 @@ pub const TOOL_CACHE_ROOT: &str = "/var/lib/fleet/tools";
 pub fn render_mise_toml(tools: &[ToolSpec]) -> String {
     let mut out = String::from("[tools]\n");
     for tool in tools {
-        let _ = writeln!(
-            out,
-            "{} = \"{}\"",
-            tool.name().as_str(),
-            tool.version().as_str()
-        );
+        let (name, version) = (tool.name().as_str(), tool.version().as_str());
+        let _ = if tool.name() == ToolName::Rust {
+            writeln!(
+                out,
+                "{name} = {{ version = \"{version}\", profile = \"minimal\" }}"
+            )
+        } else {
+            writeln!(out, "{name} = \"{version}\"")
+        };
     }
     out
 }
@@ -694,6 +710,9 @@ impl ToolCache {
     /// is not an exact pin.
     pub fn lookup(&self, name: &str, version: &str) -> Result<Option<CacheHit>, ToolsError> {
         let (name, version) = parse_key(name, version)?;
+        if name == ToolName::Rust {
+            return Ok(self.rust_toolchain(&version).map(|path| CacheHit { path }));
+        }
         if self.usable_entry(name, &version) {
             Ok(Some(CacheHit {
                 path: self.entry_path(name, &version),
@@ -701,6 +720,24 @@ impl ToolCache {
         } else {
             Ok(None)
         }
+    }
+
+    fn rust_toolchain(&self, version: &Version) -> Option<PathBuf> {
+        let home = self.root.join(RUSTUP_SUBDIR);
+        let toolchains = home.join(RUSTUP_TOOLCHAINS);
+        if !self.usable_dir(&home) || !self.usable_dir(&toolchains) {
+            return None;
+        }
+        let prefix = format!("{version}-");
+        let mut found: Vec<PathBuf> = fs::read_dir(&toolchains)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        let path = found.into_iter().next()?;
+        self.usable_dir(&path).then_some(path)
     }
 
     fn open_entry(&self, name: ToolName, version: &Version) -> Result<OwnedFd, ToolsError> {
@@ -932,6 +969,38 @@ impl ToolCache {
             remaining_bytes: total,
         })
     }
+}
+
+/// Directory under the tool cache root where the install unit puts `RUSTUP_HOME`.
+pub const RUSTUP_SUBDIR: &str = "rustup";
+
+const RUSTUP_TOOLCHAINS: &str = "toolchains";
+
+/// Name of the per-job `CARGO_TARGET_DIR` inside the agent home.
+pub const CARGO_TARGET_DIR: &str = "cargo-target";
+
+/// Longest foreground command the agent may request while it builds Rust, in milliseconds.
+const BASH_MAX_TIMEOUT_MS: &str = "3600000";
+
+/// Default foreground command timeout while the agent builds Rust, in milliseconds.
+const BASH_DEFAULT_TIMEOUT_MS: &str = "1800000";
+
+/// The environment a Rust job's agent gets beside its tool `PATH`.
+///
+/// `CARGO_HOME` and `CARGO_TARGET_DIR` sit inside `home`, so the agent names no outside path and
+/// the cache of the tool unit stays read-only. The two timeout variables raise the Claude Bash
+/// tool limits, since a cold build exceeds the 2 minute default. Pure: it only formats.
+#[must_use]
+pub fn rust_env(home: &Path) -> [(&'static str, std::ffi::OsString); 4] {
+    [
+        ("CARGO_HOME", home.join(CARGO_HOME_DIR).into_os_string()),
+        (
+            "CARGO_TARGET_DIR",
+            home.join(CARGO_TARGET_DIR).into_os_string(),
+        ),
+        ("BASH_DEFAULT_TIMEOUT_MS", BASH_DEFAULT_TIMEOUT_MS.into()),
+        ("BASH_MAX_TIMEOUT_MS", BASH_MAX_TIMEOUT_MS.into()),
+    ]
 }
 
 /// Directory under the seed root that holds the `CARGO_HOME` seed (registry and git checkouts).

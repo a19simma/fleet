@@ -13,8 +13,9 @@ use fleet_server::box_volume::BoxVolumes;
 use fleet_server::boxes::lifecycle::HOME_EXPIRED_REASON;
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
-    BoxId, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod, FakePlatform,
-    ManagedBoxName, OwnerId, PlatformError, PodList, PodPhase, PvcState, VolumeKind,
+    BoxId, BoxManager, BoxManagerError, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings,
+    CreatedPod, FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList, PodPhase, PvcState,
+    VolumeKind,
 };
 use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::{EnrolTtl, Users};
@@ -481,15 +482,12 @@ async fn with_the_flag_off_an_idle_box_stays_and_no_scratch_call_is_made(pool: P
 }
 
 #[sqlx::test]
-async fn a_paused_box_holds_no_slot_and_keeps_its_place_in_the_owners_set(pool: PgPool) {
+async fn a_paused_box_holds_no_slot_and_waits_for_one(pool: PgPool) {
     let rig = rig_with(pool, true, 1);
     let alice = user(&rig, "alice").await;
     let bob = user(&rig, "bob").await;
     let row = paused_waiting(&rig, alice).await;
 
-    let second = rig.manager.create_for_user(alice, None).await.unwrap();
-    assert_eq!(second.state, ManagedBoxState::Starting);
-    rig.manager.delete_box(second.id).await.unwrap();
     let other = rig.manager.create_for_user(bob, None).await.unwrap();
     assert_eq!(other.state, ManagedBoxState::Starting);
 
@@ -508,6 +506,20 @@ async fn a_paused_box_holds_no_slot_and_keeps_its_place_in_the_owners_set(pool: 
     assert_eq!(report.resumed, 1);
     assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
     assert_eq!(job_state(&rig, "job-1").await, "QUEUED");
+}
+
+#[sqlx::test]
+async fn a_paused_box_counts_toward_the_cap(pool: PgPool) {
+    let rig = rig_with(pool, true, 10);
+    let alice = user(&rig, "alice").await;
+    paused_waiting(&rig, alice).await;
+
+    rig.manager.create_for_user(alice, None).await.unwrap();
+    rig.manager.create_for_user(alice, None).await.unwrap();
+    assert!(matches!(
+        rig.manager.create_for_user(alice, None).await,
+        Err(BoxManagerError::OwnerHasLiveBox)
+    ));
 }
 
 #[sqlx::test]
