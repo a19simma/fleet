@@ -16,8 +16,8 @@ use fleet_proto::v1::{GetMyBoxRequest, ListMyBoxesRequest};
 use fleet_server::auth::{BearerAuth, Caller, Credential, MY_BOX_NEEDS_USER_TOKEN, OUT_OF_SCOPE};
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
-    BoxControl, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
-    FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList, PvcState, VolumeKind,
+    BoxControl, BoxId, BoxManager, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod,
+    FakePlatform, ManagedBoxName, PlatformError, PodList, PvcState, VolumeKind,
 };
 use fleet_server::config::Token;
 use fleet_server::cred::admin::{AdminCommand, run};
@@ -64,9 +64,9 @@ impl BoxPlatform for Shared {
 
     fn delete_home_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.0.delete_home_pvc(owner)
+        self.0.delete_home_pvc(box_id)
     }
 
     fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
@@ -82,17 +82,17 @@ impl BoxPlatform for Shared {
 
     fn delete_scratch_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.0.delete_scratch_pvc(owner)
+        self.0.delete_scratch_pvc(box_id)
     }
 
     fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
-        self.0.get_pvc_state(owner, kind)
+        self.0.get_pvc_state(box_id, kind)
     }
 }
 
@@ -174,9 +174,9 @@ impl BoxPlatform for Gated {
 
     fn delete_home_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.inner.delete_home_pvc(owner)
+        self.inner.delete_home_pvc(box_id)
     }
 
     fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
@@ -192,17 +192,17 @@ impl BoxPlatform for Gated {
 
     fn delete_scratch_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.inner.delete_scratch_pvc(owner)
+        self.inner.delete_scratch_pvc(box_id)
     }
 
     fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
-        self.inner.get_pvc_state(owner, kind)
+        self.inner.get_pvc_state(box_id, kind)
     }
 }
 

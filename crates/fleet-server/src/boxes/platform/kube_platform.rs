@@ -23,7 +23,7 @@ use super::{
     VolumeKind,
 };
 use crate::boxes::config::BoxesConfig;
-use crate::boxes::spec::{self, BoxSpec, LABEL_MANAGED_BOX, ManagedBoxName, OwnerId};
+use crate::boxes::spec::{self, BoxId, BoxSpec, LABEL_MANAGED_BOX, ManagedBoxName};
 
 /// Field manager sent with every create.
 pub const FIELD_MANAGER: &str = "fleet-server";
@@ -195,11 +195,11 @@ impl BoxPlatform for KubePlatform {
         )
     }
 
-    async fn delete_home_pvc(&self, owner: OwnerId) -> Result<(), PlatformError> {
+    async fn delete_home_pvc(&self, box_id: BoxId) -> Result<(), PlatformError> {
         gone_is_ok(
             self.call(
                 self.pvcs()
-                    .delete(&owner.home_pvc_name(), &DeleteParams::default()),
+                    .delete(&box_id.home_pvc_name(), &DeleteParams::default()),
             )
             .await,
         )
@@ -217,8 +217,8 @@ impl BoxPlatform for KubePlatform {
         }
     }
 
-    async fn delete_scratch_pvc(&self, owner: OwnerId) -> Result<(), PlatformError> {
-        let name = owner.scratch_pvc_name();
+    async fn delete_scratch_pvc(&self, box_id: BoxId) -> Result<(), PlatformError> {
+        let name = box_id.scratch_pvc_name();
         let pvc = match self.call(self.pvcs().get(&name)).await {
             Ok(pvc) => pvc,
             Err(failure) if failure.status() == Some(404) => return Ok(()),
@@ -246,12 +246,12 @@ impl BoxPlatform for KubePlatform {
 
     async fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> Result<PvcState, PlatformError> {
         let name = match kind {
-            VolumeKind::Home => owner.home_pvc_name(),
-            VolumeKind::Scratch => owner.scratch_pvc_name(),
+            VolumeKind::Home => box_id.home_pvc_name(),
+            VolumeKind::Scratch => box_id.scratch_pvc_name(),
         };
         match self.call(self.pvcs().get(&name)).await {
             Ok(pvc) => Ok(pvc_state(&pvc)),

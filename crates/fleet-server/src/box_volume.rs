@@ -1,10 +1,10 @@
-//! Per-owner volume clocks (ADR-0111): the `owner_volume` table.
+//! Per-box volume clocks (ADR-0111): the `box_volume` table.
 //!
-//! An owner's scratch claim and home volume outlive the pod. When the pod goes away
-//! [`OwnerVolumes::pod_gone`] starts a scratch clock and a home clock on the database clock;
-//! when a pod is created again [`OwnerVolumes::pod_created`] clears both. An expiry pass lists
-//! the owners that are due and clears one clock with [`OwnerVolumes::expire_scratch`] or
-//! [`OwnerVolumes::expire_home`]. Each of those rechecks `expires < now()` in the statement
+//! A box's scratch claim and home volume outlive its pod. When the pod goes away
+//! [`BoxVolumes::pod_gone`] starts a scratch clock and a home clock on the database clock;
+//! when a pod is created again [`BoxVolumes::pod_created`] clears both. An expiry pass lists
+//! the boxes that are due and clears one clock with [`BoxVolumes::expire_scratch`] or
+//! [`BoxVolumes::expire_home`]. Each of those rechecks `expires < now()` in the statement
 //! that clears the clock, so an expiry that races a resume deletes nothing: the resume clears
 //! the clock first and the expiry matches no row. The pass holds the create advisory lock.
 
@@ -18,32 +18,32 @@ pub const DEFAULT_SCRATCH_TTL_SECS: i64 = 24 * 60 * 60;
 /// Home volume lifetime after the pod goes away: 30 days.
 pub const DEFAULT_HOME_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// Most owners an expiry list returns.
-pub const MAX_DUE_OWNERS: i64 = 1000;
+/// Most boxes an expiry list returns.
+pub const MAX_DUE_BOXES: i64 = 1000;
 
 const START_CLOCKS: &str = "\
-INSERT INTO owner_volume (owner_user_id, scratch_expires_at, home_expires_at, paused_at) \
+INSERT INTO box_volume (box_id, scratch_expires_at, home_expires_at, paused_at) \
 VALUES ($1, now() + $2 * interval '1 second', now() + $3 * interval '1 second', \
 CASE WHEN $4 THEN now() END) \
-ON CONFLICT (owner_user_id) DO UPDATE SET \
+ON CONFLICT (box_id) DO UPDATE SET \
 scratch_expires_at = excluded.scratch_expires_at, home_expires_at = excluded.home_expires_at, \
 paused_at = excluded.paused_at";
 
 const CLEAR_CLOCKS: &str = "\
-UPDATE owner_volume SET scratch_expires_at = NULL, home_expires_at = NULL, paused_at = NULL \
-WHERE owner_user_id = $1";
+UPDATE box_volume SET scratch_expires_at = NULL, home_expires_at = NULL, paused_at = NULL \
+WHERE box_id = $1";
 
 const EXPIRE_SCRATCH: &str = "\
-UPDATE owner_volume SET scratch_expires_at = NULL \
-WHERE owner_user_id = $1 AND scratch_expires_at < now()";
+UPDATE box_volume SET scratch_expires_at = NULL \
+WHERE box_id = $1 AND scratch_expires_at < now()";
 
 const EXPIRE_HOME: &str = "\
-UPDATE owner_volume SET home_expires_at = NULL, paused_at = NULL \
-WHERE owner_user_id = $1 AND home_expires_at < now()";
+UPDATE box_volume SET home_expires_at = NULL, paused_at = NULL \
+WHERE box_id = $1 AND home_expires_at < now()";
 
 const GONE_PAUSED_BOX: &str = "\
 UPDATE managed_box SET state = 'gone', retire_reason = 'home_expired' \
-WHERE owner_user_id = $1 AND state = 'paused'";
+WHERE id = $1 AND state = 'paused'";
 
 /// How long the scratch claim and the home volume live after the pod goes away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,16 +63,16 @@ impl Default for VolumeTtls {
     }
 }
 
-/// One `owner_volume` row. Times are as Postgres renders them.
+/// One `box_volume` row. Times are as Postgres renders them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerVolume {
-    /// The owner.
-    pub owner_user_id: i64,
+pub struct BoxVolume {
+    /// The box.
+    pub box_id: i64,
     /// When the scratch claim expires, while its clock runs.
     pub scratch_expires_at: Option<String>,
     /// When the home volume expires, while its clock runs.
     pub home_expires_at: Option<String>,
-    /// When the owner's box paused, while it is paused.
+    /// When the box paused, while it is paused.
     pub paused_at: Option<String>,
 }
 
@@ -80,12 +80,12 @@ type VolumeRow = (i64, Option<String>, Option<String>, Option<String>);
 
 pub(crate) async fn start_clocks(
     tx: &mut Transaction<'_, Postgres>,
-    owner_user_id: i64,
+    box_id: i64,
     ttls: VolumeTtls,
     paused: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(START_CLOCKS)
-        .bind(owner_user_id)
+        .bind(box_id)
         .bind(ttls.scratch_secs)
         .bind(ttls.home_secs)
         .bind(paused)
@@ -96,45 +96,41 @@ pub(crate) async fn start_clocks(
 
 pub(crate) async fn clear_clocks(
     tx: &mut Transaction<'_, Postgres>,
-    owner_user_id: i64,
+    box_id: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(CLEAR_CLOCKS)
-        .bind(owner_user_id)
+        .bind(box_id)
         .execute(&mut **tx)
         .await?;
     Ok(())
 }
 
-/// Reads and writes `owner_volume` rows.
+/// Reads and writes `box_volume` rows.
 #[derive(Clone)]
-pub struct OwnerVolumes {
+pub struct BoxVolumes {
     pool: PgPool,
 }
 
-impl OwnerVolumes {
+impl BoxVolumes {
     /// A store over `pool`.
     pub const fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
-    /// Starts the scratch and home clocks of an owner whose pod went away without a pause
-    /// (a lost or retired box), replacing clocks already running.
+    /// Starts the scratch and home clocks of a box whose pod went away without a pause
+    /// (a lost, failed or retired box), replacing clocks already running.
     ///
     /// # Errors
     ///
-    /// Returns [`ManagedBoxError::Db`], and [`ManagedBoxError::NoSuchOwner`] for an unknown
-    /// owner.
-    pub async fn pod_gone(
-        &self,
-        owner_user_id: i64,
-        ttls: VolumeTtls,
-    ) -> Result<(), ManagedBoxError> {
+    /// Returns [`ManagedBoxError::Db`], and [`ManagedBoxError::NoSuchBox`] for an unknown
+    /// box.
+    pub async fn pod_gone(&self, box_id: i64, ttls: VolumeTtls) -> Result<(), ManagedBoxError> {
         let mut tx = self.pool.begin().await?;
-        start_clocks(&mut tx, owner_user_id, ttls, false)
+        start_clocks(&mut tx, box_id, ttls, false)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
-                    ManagedBoxError::NoSuchOwner
+                    ManagedBoxError::NoSuchBox
                 }
                 _ => ManagedBoxError::Db(e),
             })?;
@@ -147,64 +143,62 @@ impl OwnerVolumes {
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn pod_created(&self, owner_user_id: i64) -> Result<(), ManagedBoxError> {
+    pub async fn pod_created(&self, box_id: i64) -> Result<(), ManagedBoxError> {
         let mut tx = self.pool.begin().await?;
-        clear_clocks(&mut tx, owner_user_id).await?;
+        clear_clocks(&mut tx, box_id).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// The row of `owner_user_id`, or `None`.
+    /// The row of `box_id`, or `None`.
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn get(&self, owner_user_id: i64) -> Result<Option<OwnerVolume>, ManagedBoxError> {
+    pub async fn get(&self, box_id: i64) -> Result<Option<BoxVolume>, ManagedBoxError> {
         let found: Option<VolumeRow> = sqlx::query_as(
-            "SELECT owner_user_id, scratch_expires_at::text, home_expires_at::text, \
-             paused_at::text FROM owner_volume WHERE owner_user_id = $1",
+            "SELECT box_id, scratch_expires_at::text, home_expires_at::text, \
+             paused_at::text FROM box_volume WHERE box_id = $1",
         )
-        .bind(owner_user_id)
+        .bind(box_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(
-            found.map(|(owner_user_id, scratch, home, paused)| OwnerVolume {
-                owner_user_id,
-                scratch_expires_at: scratch,
-                home_expires_at: home,
-                paused_at: paused,
-            }),
-        )
+        Ok(found.map(|(box_id, scratch, home, paused)| BoxVolume {
+            box_id,
+            scratch_expires_at: scratch,
+            home_expires_at: home,
+            paused_at: paused,
+        }))
     }
 
-    /// The owners whose scratch clock has run out on the database clock, at most
-    /// [`MAX_DUE_OWNERS`].
+    /// The boxes whose scratch clock has run out on the database clock, at most
+    /// [`MAX_DUE_BOXES`].
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
     pub async fn scratch_due(&self) -> Result<Vec<i64>, ManagedBoxError> {
         Ok(sqlx::query_scalar(
-            "SELECT owner_user_id FROM owner_volume WHERE scratch_expires_at < now() \
+            "SELECT box_id FROM box_volume WHERE scratch_expires_at < now() \
              ORDER BY scratch_expires_at LIMIT $1",
         )
-        .bind(MAX_DUE_OWNERS)
+        .bind(MAX_DUE_BOXES)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    /// The owners whose home clock has run out on the database clock, at most
-    /// [`MAX_DUE_OWNERS`].
+    /// The boxes whose home clock has run out on the database clock, at most
+    /// [`MAX_DUE_BOXES`].
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
     pub async fn home_due(&self) -> Result<Vec<i64>, ManagedBoxError> {
         Ok(sqlx::query_scalar(
-            "SELECT owner_user_id FROM owner_volume WHERE home_expires_at < now() \
+            "SELECT box_id FROM box_volume WHERE home_expires_at < now() \
              ORDER BY home_expires_at LIMIT $1",
         )
-        .bind(MAX_DUE_OWNERS)
+        .bind(MAX_DUE_BOXES)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -215,15 +209,15 @@ impl OwnerVolumes {
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn expire_scratch(&self, owner_user_id: i64) -> Result<bool, ManagedBoxError> {
+    pub async fn expire_scratch(&self, box_id: i64) -> Result<bool, ManagedBoxError> {
         let done = sqlx::query(EXPIRE_SCRATCH)
-            .bind(owner_user_id)
+            .bind(box_id)
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
     }
 
-    /// Clears the home clock when it has run out, moves the owner's `paused` box to `gone`
+    /// Clears the home clock when it has run out, moves the `paused` box to `gone`
     /// with the retire reason `home_expired` in the same transaction, and returns whether the
     /// clock expired. Delete the home volume only on `true`. A box that is not `paused` is
     /// left as it is.
@@ -231,17 +225,17 @@ impl OwnerVolumes {
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn expire_home(&self, owner_user_id: i64) -> Result<bool, ManagedBoxError> {
+    pub async fn expire_home(&self, box_id: i64) -> Result<bool, ManagedBoxError> {
         let mut tx = self.pool.begin().await?;
         let cleared = sqlx::query(EXPIRE_HOME)
-            .bind(owner_user_id)
+            .bind(box_id)
             .execute(&mut *tx)
             .await?;
         if cleared.rows_affected() != 1 {
             return Ok(false);
         }
         sqlx::query(GONE_PAUSED_BOX)
-            .bind(owner_user_id)
+            .bind(box_id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

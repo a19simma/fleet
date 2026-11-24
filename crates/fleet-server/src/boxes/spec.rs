@@ -1,4 +1,4 @@
-//! Pure builders from a [`BoxSpec`] and a [`BoxesConfig`] to the box [`Pod`] and the per-owner
+//! Pure builders from a [`BoxSpec`] and a [`BoxesConfig`] to the box [`Pod`] and the per-box
 //! home [`PersistentVolumeClaim`] (ADR-0088, ADR-0091, ADR-0092).
 //!
 //! Nothing here touches the cluster. The pod holds no Secret volume and no `host*` field. The
@@ -10,11 +10,11 @@
 //! - `box-enrol`: the projected token, read-only.
 //! - `docker-data`, lifecycle flag off: a generic ephemeral volume with `volumeMode: Block`, so
 //!   its PVC is created with the pod and deleted with it.
-//! - `docker-data`, lifecycle flag on: the owner's persistent `scratch-<id>` claim, `Block`,
+//! - `docker-data`, lifecycle flag on: the box's persistent `scratch-<box id>` claim, `Block`,
 //!   created by [`scratch_pvc`] and deleted by the server at its expiry. The claim name comes
-//!   from the server-side [`OwnerId`] only. Either way the guest sees the device at
+//!   from the server-side [`BoxId`] only. Either way the guest sees the device at
 //!   `/dev/docker-data`, where `docker-data.sh` in the box image expects it.
-//! - `home`: the owner's persistent PVC, mounted at the config's home path.
+//! - `home`: the box's persistent `home-<box id>` PVC, mounted at the config's home path.
 //!
 //! Unverified: whether the lvm driver supports `ReadWriteOncePod` for the `Block` scratch claim.
 //! `FLEET_BOXES_SCRATCH_ACCESS_MODE=rwo` falls back to `ReadWriteOnce`.
@@ -45,8 +45,8 @@ use super::config::BoxesConfig;
 /// Label on every box pod and its owner-scoped objects; the value is the box name.
 pub const LABEL_MANAGED_BOX: &str = "fleet.dev/managed-box";
 
-/// Label on a scratch claim; the value is the raw owner id, which the claim name carries too.
-/// The claim policy compares it with the claim name (ADR-0111).
+/// Label on a scratch claim; the value is the raw box id, which the claim name carries too. The
+/// key keeps the name `owner` because the claim policy reads it (ADR-0111, ADR-0126).
 pub const LABEL_SCRATCH_OWNER: &str = "fleet.simonmalm.com/owner";
 
 /// Label that carries the owner digest, never an email or a raw user id.
@@ -105,6 +105,8 @@ pub enum SpecError {
     InvalidBoxName,
     /// The owner id is not positive.
     InvalidOwner,
+    /// The box id is not positive.
+    InvalidBoxId,
 }
 
 impl SpecError {
@@ -113,6 +115,7 @@ impl SpecError {
         match self {
             Self::InvalidBoxName => "box name invalid",
             Self::InvalidOwner => "box owner invalid",
+            Self::InvalidBoxId => "box id invalid",
         }
     }
 }
@@ -178,16 +181,6 @@ impl OwnerId {
         self.0
     }
 
-    /// Name of the owner's home PVC: `home-<id>`.
-    pub fn home_pvc_name(self) -> String {
-        format!("home-{}", self.0)
-    }
-
-    /// Name of the owner's scratch PVC: `scratch-<id>`.
-    pub fn scratch_pvc_name(self) -> String {
-        format!("scratch-{}", self.0)
-    }
-
     /// Value of [`LABEL_OWNER`]: hex of the first [`OWNER_DIGEST_BYTES`] bytes of the SHA-256 of
     /// the big-endian id.
     pub fn label_value(self) -> String {
@@ -202,22 +195,59 @@ impl OwnerId {
     }
 }
 
-/// What the builders need to know about one box: its name and its owner.
+/// A validated Managed Box row id: a positive `managed_box.id`. It names the box's volumes, so
+/// two boxes of one owner never share a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BoxId(i64);
+
+impl BoxId {
+    /// Validates and wraps a box id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpecError::InvalidBoxId`] for zero and negative ids.
+    pub const fn new(id: i64) -> Result<Self, SpecError> {
+        if id > 0 {
+            Ok(Self(id))
+        } else {
+            Err(SpecError::InvalidBoxId)
+        }
+    }
+
+    /// The raw id.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Name of the box's home PVC: `home-<box id>`.
+    pub fn home_pvc_name(self) -> String {
+        format!("home-{}", self.0)
+    }
+
+    /// Name of the box's scratch PVC: `scratch-<box id>`.
+    pub fn scratch_pvc_name(self) -> String {
+        format!("scratch-{}", self.0)
+    }
+}
+
+/// What the builders need to know about one box: its name, its id and its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxSpec {
     box_name: ManagedBoxName,
+    box_id: BoxId,
     owner: OwnerId,
 }
 
 impl BoxSpec {
-    /// Validates a box name and an owner id.
+    /// Validates a box name, the box row id and the owner id.
     ///
     /// # Errors
     ///
-    /// Returns a [`SpecError`] for a name outside the Managed Box classes or an owner id below 1.
-    pub fn new(box_name: &str, owner_id: i64) -> Result<Self, SpecError> {
+    /// Returns a [`SpecError`] for a name outside the Managed Box classes or an id below 1.
+    pub fn new(box_name: &str, box_id: i64, owner_id: i64) -> Result<Self, SpecError> {
         Ok(Self {
             box_name: ManagedBoxName::new(box_name)?,
+            box_id: BoxId::new(box_id)?,
             owner: OwnerId::new(owner_id)?,
         })
     }
@@ -225,6 +255,11 @@ impl BoxSpec {
     /// The box name, also the pod name.
     pub const fn box_name(&self) -> &ManagedBoxName {
         &self.box_name
+    }
+
+    /// The box row id, which names the box's volumes.
+    pub const fn box_id(&self) -> BoxId {
+        self.box_id
     }
 
     /// The owner.
@@ -337,7 +372,7 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
         Volume {
             name: VOLUME_SCRATCH.to_owned(),
             persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-                claim_name: spec.owner().scratch_pvc_name(),
+                claim_name: spec.box_id().scratch_pvc_name(),
                 read_only: None,
             }),
             ..Volume::default()
@@ -348,7 +383,7 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
     let home = Volume {
         name: VOLUME_HOME.to_owned(),
         persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-            claim_name: spec.owner().home_pvc_name(),
+            claim_name: spec.box_id().home_pvc_name(),
             read_only: None,
         }),
         ..Volume::default()
@@ -420,11 +455,11 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
     }
 }
 
-/// The owner's persistent home PVC: `home-<id>`, `ReadWriteOncePod`, `Filesystem`.
+/// The box's persistent home PVC: `home-<box id>`, labelled with the owner digest, `ReadWriteOncePod`, `Filesystem`.
 pub fn home_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     PersistentVolumeClaim {
         metadata: ObjectMeta {
-            name: Some(spec.owner().home_pvc_name()),
+            name: Some(spec.box_id().home_pvc_name()),
             namespace: Some(config.namespace().to_owned()),
             labels: Some(BTreeMap::from([(
                 LABEL_OWNER.to_owned(),
@@ -443,16 +478,16 @@ pub fn home_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     }
 }
 
-/// The owner's persistent scratch PVC: `scratch-<id>`, `Block`, at most 8Gi, labelled with the
-/// owner id. The access mode is the config's, `ReadWriteOncePod` by default.
+/// The box's persistent scratch PVC: `scratch-<box id>`, `Block`, at most 8Gi, labelled with the
+/// box id. The access mode is the config's, `ReadWriteOncePod` by default.
 pub fn scratch_pvc(spec: &BoxSpec, config: &BoxesConfig) -> PersistentVolumeClaim {
     PersistentVolumeClaim {
         metadata: ObjectMeta {
-            name: Some(spec.owner().scratch_pvc_name()),
+            name: Some(spec.box_id().scratch_pvc_name()),
             namespace: Some(config.namespace().to_owned()),
             labels: Some(BTreeMap::from([(
                 LABEL_SCRATCH_OWNER.to_owned(),
-                spec.owner().get().to_string(),
+                spec.box_id().get().to_string(),
             )])),
             ..ObjectMeta::default()
         },
@@ -482,7 +517,7 @@ mod tests {
     }
 
     fn box_spec() -> BoxSpec {
-        match BoxSpec::new("sbx-7", 42) {
+        match BoxSpec::new("sbx-7", 7, 42) {
             Ok(spec) => spec,
             Err(err) => unreachable!("fixture is valid: {err}"),
         }
@@ -536,11 +571,15 @@ mod tests {
         assert_eq!(OwnerId::new(i64::MIN).err(), Some(SpecError::InvalidOwner));
         assert_eq!(OwnerId::new(1).map(OwnerId::get), Ok(1));
         assert_eq!(
-            BoxSpec::new("sbx-1", 0).err(),
+            BoxSpec::new("sbx-1", 1, 0).err(),
             Some(SpecError::InvalidOwner)
         );
         assert_eq!(
-            BoxSpec::new("own-1", 1).err(),
+            BoxSpec::new("sbx-1", 0, 1).err(),
+            Some(SpecError::InvalidBoxId)
+        );
+        assert_eq!(
+            BoxSpec::new("own-1", 1, 1).err(),
             Some(SpecError::InvalidBoxName)
         );
     }
@@ -581,9 +620,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pod_names_only_its_owners_scratch_claim() {
+    fn two_boxes_of_one_owner_name_distinct_scratch_claims() {
         let a = box_spec();
-        let b = match BoxSpec::new("sbx-8", 43) {
+        let b = match BoxSpec::new("sbx-8", 8, 42) {
             Ok(spec) => spec,
             Err(err) => unreachable!("fixture is valid: {err}"),
         };
@@ -592,8 +631,8 @@ mod tests {
             assert!(volume.ephemeral.is_none());
             some(volume.persistent_volume_claim).claim_name
         };
-        assert_eq!(claim(&a), "scratch-42");
-        assert_eq!(claim(&b), "scratch-43");
+        assert_eq!(claim(&a), "scratch-7");
+        assert_eq!(claim(&b), "scratch-8");
     }
 
     #[test]
@@ -607,10 +646,10 @@ mod tests {
     fn the_scratch_claim_is_block_capped_labelled_and_rwop() {
         let pvc = scratch_pvc(&box_spec(), &config(true));
         let labels = some(pvc.metadata.labels.clone());
-        assert_eq!(pvc.metadata.name.as_deref(), Some("scratch-42"));
+        assert_eq!(pvc.metadata.name.as_deref(), Some("scratch-7"));
         assert_eq!(
             labels.get(LABEL_SCRATCH_OWNER).map(String::as_str),
-            Some("42")
+            Some("7")
         );
         let claim = some(pvc.spec);
         assert_eq!(claim.volume_mode.as_deref(), Some("Block"));

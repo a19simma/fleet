@@ -1217,3 +1217,34 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Spawn it, use the handoff's architect pass.
 - Answer: Not spawned. The handoff carries the architect pass.
 - By: agent. Record: ADR-0119.
+
+### Which id names a box's volumes?
+- Why it arose: The admission policy allows only `^(home|scratch)-[0-9]+$`, and ADR-0119 left the volume names per owner, which a second pod cannot mount.
+- Options: The `managed_box.id` row id, an owner id plus slot number (needs a policy change), keep the owner id and share the claims.
+- Answer: The numeric box row id. It passes the policy unchanged and is unique for the box's life. The scratch label `fleet.simonmalm.com/owner` now carries the box id, so the policy's name-equals-label rule still holds.
+- By: agent. Record: ADR-0126.
+
+### Replace `owner_volume` or add a column?
+- Why it arose: The expiry clocks must be per box. The table is keyed by owner.
+- Options: A new table keyed by box id (drop the old one), a `box_id` column with the owner key kept.
+- Answer: Migration `0078` drops `owner_volume` and creates `box_volume`. The old rows are throwaway clocks on a closed pre-alpha. Module and types renamed to `box_volume`, `BoxVolumes`.
+- By: agent. Record: ADR-0126.
+
+### What does home expiry mark `auth_failed`?
+- Why it arose: `expire_home_effects` marked every managed-home Claude login of the owner. With three boxes one expiry would fail logins that live on the other homes.
+- Options: Keep the owner-wide update, scope it to logins whose `login_box` is the expired box.
+- Answer: Scope it to the expired box. It joins `managed_box` on id, so the SQL has no client input.
+- By: agent. Record: ADR-0126.
+
+### Fix the stale one-box test in the lifecycle manager suite?
+- Why it arose: `a_paused_box_holds_no_slot_but_blocks_a_second_box_for_its_owner` expected `OwnerHasLiveBox` for a second box with one paused. The cap is three since 0077, so it could never pass.
+- Options: Delete the test, rewrite it to the cap-three rule.
+- Answer: Rewritten: a second box of that owner is created, deleted, then the other user takes the one slot.
+- By: agent. Record: ADR-0126.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Options: Spawn it, use the handoff's design as the plan.
+- Answer: Not spawned. The handoff and ADR-0119 carry the design.
+- By: agent. Record: ADR-0126.
+

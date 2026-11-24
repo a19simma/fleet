@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 use crate::managed_box::ManagedBoxError;
 
-/// The reason a Job fails when its owner's home volume expires.
+/// The reason a Job fails when its box's home volume expires.
 pub const HOME_EXPIRED_REASON: &str = "home volume expired";
 
 macro_rules! open_ask {
@@ -67,20 +67,18 @@ WHERE j.user_id = $1 AND j.box = $2 AND j.state = 'RUNNING' AND NOT ",
 );
 
 const FAIL_PARKED: &str = "\
-UPDATE jobs SET state = 'FAILED', error = $3, finished_at = now(), lease_expires_at = NULL \
-WHERE user_id = $1 AND box = $2 AND state = 'RUNNING'";
+UPDATE jobs j SET state = 'FAILED', error = $2, finished_at = now(), lease_expires_at = NULL \
+FROM managed_box b WHERE b.id = $1 AND b.state = 'paused' AND j.user_id = b.owner_user_id \
+AND j.box = b.name AND j.state = 'RUNNING'";
 
 const FAIL_LOGINS: &str = "\
-UPDATE credentials SET login_state = 'auth_failed', login_checked_at = now() \
-WHERE user_id = $1 AND kind = 'claude_login' AND tombstoned_at IS NULL AND login_state IS DISTINCT FROM 'auth_failed' \
-AND (login_box IS NULL OR login_box NOT LIKE 'own-%')";
+UPDATE credentials c SET login_state = 'auth_failed', login_checked_at = now() \
+FROM managed_box b WHERE b.id = $1 AND c.user_id = b.owner_user_id AND c.login_box = b.name \
+AND c.kind = 'claude_login' AND c.tombstoned_at IS NULL AND c.login_state IS DISTINCT FROM 'auth_failed'";
 
 const ACTIVE_POD: &str = "\
-SELECT EXISTS (SELECT 1 FROM managed_box WHERE owner_user_id = $1 \
+SELECT EXISTS (SELECT 1 FROM managed_box WHERE id = $1 \
 AND state IN ('requested', 'creating', 'starting', 'ready', 'draining'))";
-
-const PAUSED_NAME: &str = "\
-SELECT name FROM managed_box WHERE owner_user_id = $1 AND state = 'paused'";
 
 /// Whether a ready box may pause now, from its Jobs, shells and timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,53 +180,34 @@ impl Lifecycle {
             .rows_affected())
     }
 
-    /// Fails the parked Jobs of a box with [`HOME_EXPIRED_REASON`] and marks the owner's Claude
-    /// logins on managed homes `auth_failed`.
+    /// Fails the parked Jobs of a `paused` box with [`HOME_EXPIRED_REASON`] and marks the Claude
+    /// logins made on that box's home `auth_failed`. Other boxes of the owner are left alone.
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn expire_home_effects(
-        &self,
-        owner: i64,
-        box_name: Option<&str>,
-    ) -> Result<(), ManagedBoxError> {
-        if let Some(name) = box_name {
-            sqlx::query(FAIL_PARKED)
-                .bind(owner)
-                .bind(name)
-                .bind(HOME_EXPIRED_REASON)
-                .execute(&self.pool)
-                .await?;
-        }
+    pub async fn expire_home_effects(&self, box_id: i64) -> Result<(), ManagedBoxError> {
+        sqlx::query(FAIL_PARKED)
+            .bind(box_id)
+            .bind(HOME_EXPIRED_REASON)
+            .execute(&self.pool)
+            .await?;
         sqlx::query(FAIL_LOGINS)
-            .bind(owner)
+            .bind(box_id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    /// Whether the owner has a box row that holds or is making a pod.
+    /// Whether the box row holds or is making a pod.
     ///
     /// # Errors
     ///
     /// Returns [`ManagedBoxError::Db`].
-    pub async fn has_active_pod(&self, owner: i64) -> Result<bool, ManagedBoxError> {
+    pub async fn has_active_pod(&self, box_id: i64) -> Result<bool, ManagedBoxError> {
         Ok(sqlx::query_scalar(ACTIVE_POD)
-            .bind(owner)
+            .bind(box_id)
             .fetch_one(&self.pool)
-            .await?)
-    }
-
-    /// The name of the owner's `paused` box, if any.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ManagedBoxError::Db`].
-    pub async fn paused_name(&self, owner: i64) -> Result<Option<String>, ManagedBoxError> {
-        Ok(sqlx::query_scalar(PAUSED_NAME)
-            .bind(owner)
-            .fetch_optional(&self.pool)
             .await?)
     }
 }

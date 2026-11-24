@@ -8,8 +8,8 @@ use std::time::Duration;
 use axum::http::{Request, Response};
 use fleet_server::boxes::spec::LABEL_MANAGED_BOX;
 use fleet_server::boxes::{
-    BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod, KubePlatform, MAX_LISTED_PODS,
-    ManagedBoxName, OwnerId, PlatformError, PodPhase,
+    BoxId, BoxPlatform, BoxSpec, BoxesConfig, BoxesSettings, CreatedPod, KubePlatform,
+    MAX_LISTED_PODS, ManagedBoxName, PlatformError, PodPhase,
 };
 use kube::Client;
 use kube::client::Body;
@@ -85,7 +85,7 @@ fn fixture() -> (KubePlatform, Handle) {
 }
 
 fn box_spec() -> BoxSpec {
-    match BoxSpec::new("sbx-7", 42) {
+    match BoxSpec::new("sbx-7", 7, 42) {
         Ok(spec) => spec,
         Err(err) => unreachable!("fixture is valid: {err}"),
     }
@@ -98,9 +98,9 @@ fn name() -> ManagedBoxName {
     }
 }
 
-fn owner() -> OwnerId {
-    match OwnerId::new(42) {
-        Ok(owner) => owner,
+fn box_id() -> BoxId {
+    match BoxId::new(7) {
+        Ok(id) => id,
         Err(err) => unreachable!("fixture is valid: {err}"),
     }
 }
@@ -303,7 +303,7 @@ async fn a_silent_server_times_out() {
 #[tokio::test]
 async fn ensure_home_pvc_posts_the_owner_pvc() {
     let (platform, handle) = fixture();
-    let reply = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "home-42"}});
+    let reply = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "home-7"}});
     let server = serve(handle, vec![respond(201, reply.to_string().as_bytes())]);
     assert_eq!(platform.ensure_home_pvc(&box_spec()).await, Ok(()));
     let seen = server.await.unwrap_or_default();
@@ -316,7 +316,7 @@ async fn ensure_home_pvc_posts_the_owner_pvc() {
         seen[0].uri
     );
     let body = seen[0].json();
-    assert_eq!(body["metadata"]["name"], "home-42");
+    assert_eq!(body["metadata"]["name"], "home-7");
     assert_eq!(body["spec"]["accessModes"][0], "ReadWriteOncePod");
     assert_eq!(body["spec"]["volumeMode"], "Filesystem");
     assert_eq!(body["spec"]["resources"]["requests"]["storage"], "2Gi");
@@ -380,20 +380,20 @@ async fn delete_home_pvc_targets_the_owner_pvc_and_treats_404_as_success() {
     let (platform, handle) = fixture();
     let status = json!({"apiVersion": "v1", "kind": "Status", "status": "Success"}).to_string();
     let server = serve(handle, vec![respond(200, status.as_bytes())]);
-    assert_eq!(platform.delete_home_pvc(owner()).await, Ok(()));
+    assert_eq!(platform.delete_home_pvc(box_id()).await, Ok(()));
     let seen = server.await.unwrap_or_default();
     assert_eq!(seen[0].method, "DELETE");
     assert_eq!(
         seen[0].uri.trim_end_matches('?'),
-        "/api/v1/namespaces/fleet-boxes/persistentvolumeclaims/home-42"
+        "/api/v1/namespaces/fleet-boxes/persistentvolumeclaims/home-7"
     );
     let (platform, handle) = fixture();
     let _server = serve(handle, vec![respond(404, &status_body(404, "NotFound"))]);
-    assert_eq!(platform.delete_home_pvc(owner()).await, Ok(()));
+    assert_eq!(platform.delete_home_pvc(box_id()).await, Ok(()));
     let (platform, handle) = fixture();
     let _server = serve(handle, vec![respond(500, &status_body(500, "x"))]);
     assert_eq!(
-        platform.delete_home_pvc(owner()).await,
+        platform.delete_home_pvc(box_id()).await,
         Err(PlatformError::Unavailable)
     );
 }

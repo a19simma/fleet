@@ -6,13 +6,13 @@
 //!
 //! Scratch claims model the `Retain` class: a claim binds a volume, deleting a claim whose volume
 //! still says `Retain` leaves the volume `Released`, and one patched to `Delete` goes with it.
-//! A pod whose owner's `ReadWriteOncePod` scratch claim another live pod holds stays `Pending`.
+//! A pod whose box's `ReadWriteOncePod` scratch claim another live pod holds stays `Pending`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
-    BoxPlatform, BoxSpec, CreatedPod, MAX_LISTED_PODS, ManagedBoxName, OwnerId, PlatformError,
+    BoxId, BoxPlatform, BoxSpec, CreatedPod, MAX_LISTED_PODS, ManagedBoxName, PlatformError,
     PodInfo, PodList, PodPhase, PvcState, VolumeKind,
 };
 
@@ -72,7 +72,7 @@ struct FakePod {
     box_name: ManagedBoxName,
     uid: String,
     phase: PodPhase,
-    owner: OwnerId,
+    box_id: BoxId,
 }
 
 #[derive(Debug, Default)]
@@ -108,27 +108,27 @@ impl FakePlatform {
         self.lock().scratch_rwop = false;
     }
 
-    /// Marks the owner's scratch claim `Terminating`. Returns false when it does not exist.
-    pub fn set_scratch_terminating(&self, owner: OwnerId) -> bool {
+    /// Marks the box's scratch claim `Terminating`. Returns false when it does not exist.
+    pub fn set_scratch_terminating(&self, box_id: BoxId) -> bool {
         self.lock()
             .scratch
-            .get_mut(&owner.scratch_pvc_name())
+            .get_mut(&box_id.scratch_pvc_name())
             .map(|pvc| pvc.terminating = true)
             .is_some()
     }
 
-    /// Reclaim policy and whether it is `Released` for the volume bound to the owner's scratch
+    /// Reclaim policy and whether it is `Released` for the volume bound to the box's scratch
     /// claim, or left behind by it. `None` when no such volume exists.
-    pub fn scratch_volume(&self, owner: OwnerId) -> Option<(Reclaim, bool)> {
+    pub fn scratch_volume(&self, box_id: BoxId) -> Option<(Reclaim, bool)> {
         self.lock()
             .volumes
-            .get(&pv_name(owner))
+            .get(&pv_name(box_id))
             .map(|pv| (pv.reclaim, pv.released))
     }
 
-    /// Whether the owner's scratch claim exists, `Terminating` or not.
-    pub fn has_scratch_pvc(&self, owner: OwnerId) -> bool {
-        self.lock().scratch.contains_key(&owner.scratch_pvc_name())
+    /// Whether the box's scratch claim exists, `Terminating` or not.
+    pub fn has_scratch_pvc(&self, box_id: BoxId) -> bool {
+        self.lock().scratch.contains_key(&box_id.scratch_pvc_name())
     }
 
     /// The scratch deletion steps taken so far, in order.
@@ -161,18 +161,18 @@ impl FakePlatform {
     }
 
     /// Sets the phase of an existing pod. Returns false when the pod does not exist, or when the
-    /// phase is `Running` and another live pod holds the same owner's `ReadWriteOncePod`
+    /// phase is `Running` and another live pod holds the same box's `ReadWriteOncePod`
     /// scratch claim: that pod stays `Pending`.
     pub fn set_phase(&self, name: &str, phase: PodPhase) -> bool {
         let mut state = self.lock();
-        let Some(owner) = state.pods.get(name).map(|pod| pod.owner) else {
+        let Some(box_id) = state.pods.get(name).map(|pod| pod.box_id) else {
             return false;
         };
         let held = state.scratch_rwop
-            && state.scratch.contains_key(&owner.scratch_pvc_name())
+            && state.scratch.contains_key(&box_id.scratch_pvc_name())
             && state.pods.iter().any(|(other, pod)| {
                 other != name
-                    && pod.owner == owner
+                    && pod.box_id == box_id
                     && !pod.phase.is_over()
                     && pod.phase != PodPhase::Pending
             });
@@ -191,9 +191,9 @@ impl FakePlatform {
         self.lock().pods.keys().cloned().collect()
     }
 
-    /// Whether the owner's home PVC exists.
-    pub fn has_home_pvc(&self, owner: OwnerId) -> bool {
-        self.lock().pvcs.contains(&owner.home_pvc_name())
+    /// Whether the box's home PVC exists.
+    pub fn has_home_pvc(&self, box_id: BoxId) -> bool {
+        self.lock().pvcs.contains(&box_id.home_pvc_name())
     }
 
     /// Every operation called so far, in order, including ones that failed by injection.
@@ -202,8 +202,8 @@ impl FakePlatform {
     }
 }
 
-fn pv_name(owner: OwnerId) -> String {
-    format!("pv-scratch-{}", owner.get())
+fn pv_name(box_id: BoxId) -> String {
+    format!("pv-scratch-{}", box_id.get())
 }
 
 impl BoxPlatform for FakePlatform {
@@ -212,7 +212,7 @@ impl BoxPlatform for FakePlatform {
         spec: &BoxSpec,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let result = self.enter(Op::EnsureHomePvc).map(|mut state| {
-            state.pvcs.insert(spec.owner().home_pvc_name());
+            state.pvcs.insert(spec.box_id().home_pvc_name());
         });
         std::future::ready(result)
     }
@@ -234,7 +234,7 @@ impl BoxPlatform for FakePlatform {
                     box_name: spec.box_name().clone(),
                     uid: uid.clone(),
                     phase: PodPhase::Pending,
-                    owner: spec.owner(),
+                    box_id: spec.box_id(),
                 },
             );
             Ok(CreatedPod { name, uid })
@@ -254,10 +254,10 @@ impl BoxPlatform for FakePlatform {
 
     fn delete_home_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let result = self.enter(Op::DeleteHomePvc).map(|mut state| {
-            state.pvcs.remove(&owner.home_pvc_name());
+            state.pvcs.remove(&box_id.home_pvc_name());
         });
         std::future::ready(result)
     }
@@ -267,11 +267,11 @@ impl BoxPlatform for FakePlatform {
         spec: &BoxSpec,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let result = self.enter(Op::EnsureScratchPvc).map(|mut state| {
-            let owner = spec.owner();
-            let volume = pv_name(owner);
+            let box_id = spec.box_id();
+            let volume = pv_name(box_id);
             state
                 .scratch
-                .entry(owner.scratch_pvc_name())
+                .entry(box_id.scratch_pvc_name())
                 .or_insert_with(|| FakePvc {
                     volume: Some(volume.clone()),
                     terminating: false,
@@ -286,10 +286,10 @@ impl BoxPlatform for FakePlatform {
 
     fn delete_scratch_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let result = self.enter(Op::DeleteScratchPvc).map(|mut state| {
-            let name = owner.scratch_pvc_name();
+            let name = box_id.scratch_pvc_name();
             let Some(pvc) = state.scratch.get(&name) else {
                 return;
             };
@@ -327,18 +327,18 @@ impl BoxPlatform for FakePlatform {
 
     fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
         let result = self.enter(Op::GetPvcState).map(|state| match kind {
             VolumeKind::Home => {
-                if state.pvcs.contains(&owner.home_pvc_name()) {
+                if state.pvcs.contains(&box_id.home_pvc_name()) {
                     PvcState::Bound
                 } else {
                     PvcState::Absent
                 }
             }
-            VolumeKind::Scratch => match state.scratch.get(&owner.scratch_pvc_name()) {
+            VolumeKind::Scratch => match state.scratch.get(&box_id.scratch_pvc_name()) {
                 Some(pvc) if !pvc.terminating => PvcState::Bound,
                 _ => PvcState::Absent,
             },
@@ -373,20 +373,21 @@ impl BoxPlatform for FakePlatform {
 mod tests {
     use super::*;
 
-    fn spec(name: &str, owner: i64) -> BoxSpec {
-        BoxSpec::new(name, owner).unwrap_or_else(|err| unreachable!("fixture is valid: {err}"))
+    fn spec(name: &str, box_id: i64, owner: i64) -> BoxSpec {
+        BoxSpec::new(name, box_id, owner)
+            .unwrap_or_else(|err| unreachable!("fixture is valid: {err}"))
     }
 
     #[tokio::test]
     async fn expiry_patches_the_volume_to_delete_before_the_claim_goes() {
         let fake = FakePlatform::new();
-        let a = spec("sbx-1", 7);
+        let a = spec("sbx-1", 7, 3);
         assert!(fake.ensure_scratch_pvc(&a).await.is_ok());
         assert_eq!(
-            fake.scratch_volume(a.owner()),
+            fake.scratch_volume(a.box_id()),
             Some((Reclaim::Retain, false))
         );
-        assert!(fake.delete_scratch_pvc(a.owner()).await.is_ok());
+        assert!(fake.delete_scratch_pvc(a.box_id()).await.is_ok());
         assert_eq!(
             fake.scratch_steps(),
             [
@@ -394,38 +395,41 @@ mod tests {
                 ScratchStep::ClaimDeleted("scratch-7".to_owned()),
             ]
         );
-        assert_eq!(fake.scratch_volume(a.owner()), None);
-        assert!(!fake.has_scratch_pvc(a.owner()));
+        assert_eq!(fake.scratch_volume(a.box_id()), None);
+        assert!(!fake.has_scratch_pvc(a.box_id()));
     }
 
     #[tokio::test]
     async fn a_terminating_claim_reads_absent() {
         let fake = FakePlatform::new();
-        let a = spec("sbx-1", 7);
+        let a = spec("sbx-1", 7, 3);
         assert!(fake.ensure_scratch_pvc(&a).await.is_ok());
-        let owner = a.owner();
+        let box_id = a.box_id();
         assert_eq!(
-            fake.get_pvc_state(owner, VolumeKind::Scratch).await,
+            fake.get_pvc_state(box_id, VolumeKind::Scratch).await,
             Ok(PvcState::Bound)
         );
-        assert!(fake.set_scratch_terminating(owner));
+        assert!(fake.set_scratch_terminating(box_id));
         assert_eq!(
-            fake.get_pvc_state(owner, VolumeKind::Scratch).await,
+            fake.get_pvc_state(box_id, VolumeKind::Scratch).await,
             Ok(PvcState::Absent)
         );
     }
 
     #[tokio::test]
-    async fn a_second_pod_on_the_rwop_claim_stays_pending() {
+    async fn two_boxes_of_one_owner_run_side_by_side_on_their_own_claims() {
         let fake = FakePlatform::new();
-        let (first, second) = (spec("sbx-1", 7), spec("sbx-2", 7));
-        assert!(fake.ensure_scratch_pvc(&first).await.is_ok());
+        let (first, second) = (spec("sbx-1", 1, 7), spec("sbx-2", 2, 7));
         for pod in [&first, &second] {
+            assert!(fake.ensure_home_pvc(pod).await.is_ok());
+            assert!(fake.ensure_scratch_pvc(pod).await.is_ok());
             assert!(fake.create_pod(pod).await.is_ok());
         }
+        assert!(fake.has_scratch_pvc(first.box_id()));
+        assert!(fake.has_scratch_pvc(second.box_id()));
+        assert!(fake.has_home_pvc(first.box_id()));
+        assert!(fake.has_home_pvc(second.box_id()));
         assert!(fake.set_phase("sbx-1", PodPhase::Running));
-        assert!(!fake.set_phase("sbx-2", PodPhase::Running));
-        assert!(fake.delete_pod(first.box_name()).await.is_ok());
         assert!(fake.set_phase("sbx-2", PodPhase::Running));
     }
 }

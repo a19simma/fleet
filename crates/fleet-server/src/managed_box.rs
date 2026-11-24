@@ -12,7 +12,7 @@
 //! A `paused` row (ADR-0111) has no pod. It stays live for the cap, so it keeps one of its
 //! owner's places, and it holds no slot: [`ManagedBoxes::count_live`] skips it.
 //! [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own the two moves that change the
-//! owner's volume clocks, and [`ManagedBoxes::set_state`] refuses both.
+//! box's volume clocks, and [`ManagedBoxes::set_state`] refuses both.
 
 use std::fmt;
 use std::sync::Arc;
@@ -297,7 +297,7 @@ impl ManagedBoxState {
     ///
     /// [`ManagedBoxes::set_state`] allows every edge except two: `ready` to `paused` and
     /// `paused` to `creating`, which [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own
-    /// because they change the owner's volume clocks. `ready` and `requested` are never
+    /// because they change the box's volume clocks. `ready` and `requested` are never
     /// `set_state` targets: enrolment owns the first and creation the second.
     pub const fn can_move_to(self, to: Self) -> bool {
         use ManagedBoxState::{
@@ -697,7 +697,7 @@ impl ManagedBoxes {
     }
 
     /// Moves a `ready` row whose pause deadline has passed to `paused`, clears the deadline,
-    /// closes the box's tokens and starts the owner's volume clocks in one transaction. The conditional update takes the
+    /// closes the box's tokens and starts the box's volume clocks in one transaction. The conditional update takes the
     /// row lock, so a retire that commits first leaves nothing to pause.
     ///
     /// # Errors
@@ -707,7 +707,7 @@ impl ManagedBoxes {
     pub async fn pause(
         &self,
         id: i64,
-        clocks: crate::owner_volume::VolumeTtls,
+        clocks: crate::box_volume::VolumeTtls,
     ) -> Result<ManagedBox, ManagedBoxError> {
         let mut tx = self.pool.begin().await?;
         let updated: Option<Row> = sqlx::query_as(PAUSE)
@@ -720,12 +720,12 @@ impl ManagedBoxes {
         };
         let paused = row(updated)?;
         close_tokens(&mut tx, &paused.name).await?;
-        crate::owner_volume::start_clocks(&mut tx, paused.owner_user_id, clocks, true).await?;
+        crate::box_volume::start_clocks(&mut tx, paused.id, clocks, true).await?;
         tx.commit().await?;
         Ok(paused)
     }
 
-    /// Moves a `paused` row to `creating` and clears the owner's volume clocks in one
+    /// Moves a `paused` row to `creating` and clears the box's volume clocks in one
     /// transaction, so an expiry that starts later finds nothing to delete. The caller holds
     /// the create advisory lock and has checked a slot is free.
     ///
@@ -744,7 +744,7 @@ impl ManagedBoxes {
             return Err(self.missing_or_stuck(id).await);
         };
         let resumed = row(updated)?;
-        crate::owner_volume::clear_clocks(&mut tx, resumed.owner_user_id).await?;
+        crate::box_volume::clear_clocks(&mut tx, resumed.id).await?;
         tx.commit().await?;
         Ok(resumed)
     }

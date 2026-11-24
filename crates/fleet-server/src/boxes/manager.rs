@@ -14,8 +14,8 @@
 //! every [`RECONCILE_INTERVAL`].
 //!
 //! With the box lifecycle on (ADR-0111, `BoxesConfig::scratch_persistent`) the same pass also
-//! pauses idle boxes, resumes paused ones and expires the owner's scratch and home volumes, all
-//! under the same lock. A pause deletes the pod, keeps the row `paused` and starts the owner's
+//! pauses idle boxes, resumes paused ones and expires each box's scratch and home volumes, all
+//! under the same lock. A pause deletes the pod, keeps the row `paused` and starts that box's
 //! volume clocks. A resume moves the row to `creating` and clears the clocks in one transaction
 //! before it ensures the scratch claim, so an expiry racing a resume deletes nothing. A resume
 //! with no free slot leaves the row `paused` and retries with a backoff.
@@ -37,12 +37,12 @@ use tokio::time::{MissedTickBehavior, interval};
 use super::config::BoxesConfig;
 use super::lifecycle::Lifecycle;
 use super::platform::{BoxPlatform, CreatedPod, PlatformError, PodInfo};
-use super::spec::{BoxSpec, ManagedBoxName, OwnerId};
+use super::spec::{BoxId, BoxSpec, ManagedBoxName, OwnerId};
+use crate::box_volume::BoxVolumes;
 use crate::managed_box::{
     MAX_BOXES_PER_USER, ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName,
     PodUid, RetireReason,
 };
-use crate::owner_volume::OwnerVolumes;
 
 /// Box slots: the most live Managed Boxes at once. The `ResourceQuota` `pods: 10` in
 /// `deploy/boxes/` matches it (ADR-0088, ADR-0091).
@@ -240,7 +240,7 @@ pub struct BoxManager<P> {
     slots: usize,
     start_bound_secs: i64,
     lifecycle: Lifecycle,
-    volumes: OwnerVolumes,
+    volumes: BoxVolumes,
     resume_waits: Mutex<HashMap<i64, ResumeWait>>,
     resume_backoff: (Duration, Duration),
 }
@@ -257,7 +257,7 @@ impl<P: BoxPlatform> BoxManager<P> {
         Self {
             store: ManagedBoxes::new(pool.clone()),
             lifecycle: Lifecycle::new(pool.clone()),
-            volumes: OwnerVolumes::new(pool.clone()),
+            volumes: BoxVolumes::new(pool.clone()),
             resume_waits: Mutex::new(HashMap::new()),
             resume_backoff: (RESUME_BACKOFF_START, RESUME_BACKOFF_MAX),
             pool,
@@ -347,7 +347,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             return Err(BoxManagerError::AtCapacity);
         }
         let row = self.store.create(owner.get(), name).await?;
-        let Ok(spec) = BoxSpec::new(row.name.as_str(), owner.get()) else {
+        let Ok(spec) = BoxSpec::new(row.name.as_str(), row.id, owner.get()) else {
             self.abandon(&row, None, Why::CreateFailed).await;
             return Err(BoxManagerError::Store(ManagedBoxError::BadTransition));
         };
@@ -399,14 +399,14 @@ impl<P: BoxPlatform> BoxManager<P> {
             return Ok(());
         }
         self.platform.ensure_scratch_pvc(spec).await?;
-        self.volumes.pod_created(spec.owner().get()).await?;
+        self.volumes.pod_created(spec.box_id().get()).await?;
         Ok(())
     }
 
-    async fn pod_gone(&self, owner_user_id: i64) -> Result<(), BoxManagerError> {
+    async fn pod_gone(&self, box_id: i64) -> Result<(), BoxManagerError> {
         if self.lifecycle_on() {
             self.volumes
-                .pod_gone(owner_user_id, self.config.lifecycle().volume_ttls())
+                .pod_gone(box_id, self.config.lifecycle().volume_ttls())
                 .await?;
         }
         Ok(())
@@ -432,8 +432,8 @@ impl<P: BoxPlatform> BoxManager<P> {
         {
             tracing::warn!(box_id = row.id, "box row not moved to failed_start");
         }
-        if self.pod_gone(row.owner_user_id).await.is_err() {
-            tracing::warn!(box_id = row.id, "owner volume clocks not started");
+        if self.pod_gone(row.id).await.is_err() {
+            tracing::warn!(box_id = row.id, "box volume clocks not started");
         }
         if let Some(name) = pod
             && self.platform.delete_pod(name).await.is_err()
@@ -485,7 +485,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             )
             .await?;
         if row.state != ManagedBoxState::Paused {
-            self.pod_gone(row.owner_user_id).await?;
+            self.pod_gone(row.id).await?;
         }
         Ok(gone)
     }
@@ -731,7 +731,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             report.resume_waiting += 1;
             return Ok(());
         }
-        let spec = BoxSpec::new(row.name.as_str(), row.owner_user_id)
+        let spec = BoxSpec::new(row.name.as_str(), row.id, row.owner_user_id)
             .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
         match self.store.resume(row.id).await {
             Ok(_) => {}
@@ -763,15 +763,15 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     async fn expire_scratch(&self, report: &mut ReconcileReport) -> Result<(), BoxManagerError> {
-        for owner in self.volumes.scratch_due().await? {
-            if self.lifecycle.has_active_pod(owner).await? {
+        for box_id in self.volumes.scratch_due().await? {
+            if self.lifecycle.has_active_pod(box_id).await? {
                 continue;
             }
-            let Ok(id) = OwnerId::new(owner) else {
+            let Ok(id) = BoxId::new(box_id) else {
                 continue;
             };
             self.platform.delete_scratch_pvc(id).await?;
-            if self.volumes.expire_scratch(owner).await? {
+            if self.volumes.expire_scratch(box_id).await? {
                 report.scratch_deleted += 1;
             }
         }
@@ -779,20 +779,17 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     async fn expire_home(&self, report: &mut ReconcileReport) -> Result<(), BoxManagerError> {
-        for owner in self.volumes.home_due().await? {
-            if self.lifecycle.has_active_pod(owner).await? {
+        for box_id in self.volumes.home_due().await? {
+            if self.lifecycle.has_active_pod(box_id).await? {
                 continue;
             }
-            let Ok(id) = OwnerId::new(owner) else {
+            let Ok(id) = BoxId::new(box_id) else {
                 continue;
             };
             self.platform.delete_scratch_pvc(id).await?;
             self.platform.delete_home_pvc(id).await?;
-            let paused = self.lifecycle.paused_name(owner).await?;
-            self.lifecycle
-                .expire_home_effects(owner, paused.as_deref())
-                .await?;
-            if self.volumes.expire_home(owner).await? {
+            self.lifecycle.expire_home_effects(box_id).await?;
+            if self.volumes.expire_home(box_id).await? {
                 report.home_expired += 1;
             }
         }
@@ -842,7 +839,7 @@ impl<P: BoxPlatform> BoxManager<P> {
                 {
                     Ok(_) => {
                         report.gone += 1;
-                        self.pod_gone(row.owner_user_id).await?;
+                        self.pod_gone(row.id).await?;
                     }
                     Err(ManagedBoxError::BadTransition) => {}
                     Err(e) => return Err(e.into()),
@@ -873,7 +870,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             Err(e) => return Err(e.into()),
         }
         report.lost += 1;
-        self.pod_gone(row.owner_user_id).await?;
+        self.pod_gone(row.id).await?;
         if let Some(pod) = pod {
             self.platform.delete_pod(&pod.box_name).await?;
         }
@@ -897,7 +894,7 @@ impl<P: BoxPlatform> BoxManager<P> {
             Err(e) => return Err(e.into()),
         }
         report.failed_start += 1;
-        self.pod_gone(row.owner_user_id).await?;
+        self.pod_gone(row.id).await?;
         if let Some(pod) = pod {
             self.platform.delete_pod(&pod.box_name).await?;
         }
