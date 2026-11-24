@@ -267,7 +267,7 @@ pub(crate) fn check_job_login(
     if requested.is_empty() || job.claude_login == requested {
         return Ok(());
     }
-    let id = scrub.ident(&job.job_id);
+    let id = scrub.job_id(&job.job_id);
     writeln!(warn, "{LOGIN_DROPPED}")?;
     writeln!(warn, "job: {id}")?;
     writeln!(warn, "cancel it with: fleet cancel {id}")?;

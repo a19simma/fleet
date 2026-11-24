@@ -88,7 +88,7 @@ const UNSUPPORTED: &str = "fleet exec is not supported on this platform";
 pub struct ExecArgs {
     /// Open the shell in the running Job with this id. Without it, pick from your box and its
     /// running Jobs.
-    #[arg(value_name = "JOB_ID")]
+    #[arg(value_name = "JOB_ID", value_parser = crate::job_id::parse)]
     pub job_id: Option<String>,
     /// Pick only among this box and its running Jobs. Without it, every box you own is listed.
     #[arg(long = "box", value_name = "NAME", allow_hyphen_values = true)]
@@ -151,7 +151,7 @@ impl Entry {
                 };
                 format!(
                     "job {}  box {box_name}  repo {}  login {login}  age {age}",
-                    scrub.ident(id),
+                    scrub.job_id(id),
                     scrub.free(&self.repo),
                 )
             },

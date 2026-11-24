@@ -14,6 +14,7 @@ pub mod env;
 pub mod exec;
 pub mod host;
 pub mod inline_review;
+pub mod job_id;
 pub mod layer;
 pub mod list;
 pub mod login;
@@ -173,7 +174,8 @@ pub enum Command {
     },
     /// Show one job.
     Status {
-        /// Job id.
+        /// Job id, in either case.
+        #[arg(value_parser = job_id::parse)]
         id: String,
         /// Also list the job's tool calls.
         #[arg(long)]
@@ -181,12 +183,14 @@ pub enum Command {
     },
     /// Follow a job until it ends; exits 0 only on success.
     Watch {
-        /// Job id.
+        /// Job id, in either case.
+        #[arg(value_parser = job_id::parse)]
         id: String,
     },
     /// Print a job transcript.
     Logs {
-        /// Job id.
+        /// Job id, in either case.
+        #[arg(value_parser = job_id::parse)]
         id: String,
         /// Keep polling until the job ends; exit nonzero unless it succeeded.
         #[arg(short, long)]
@@ -205,7 +209,8 @@ pub enum Command {
     },
     /// Request cancellation of a job.
     Cancel {
-        /// Job id.
+        /// Job id, in either case.
+        #[arg(value_parser = job_id::parse)]
         id: String,
     },
     /// Show job outcome and telemetry statistics.
@@ -225,7 +230,8 @@ pub enum Command {
     },
     /// Show where the time of one job went.
     Timing {
-        /// Job id.
+        /// Job id, in either case.
+        #[arg(value_parser = job_id::parse)]
         job: String,
         /// Also list the job's shell commands with their durations.
         #[arg(long)]
@@ -658,6 +664,12 @@ impl Scrub {
         sanitize(&self.text(text))
     }
 
+    /// Scrubs a stored job id for display in lowercase.
+    #[must_use]
+    pub fn job_id(&self, id: &str) -> String {
+        self.ident(&job_id::display(id))
+    }
+
     /// Scrubs free-form `text` and cuts it to 200 characters.
     #[must_use]
     pub fn free(&self, text: &str) -> String {
@@ -966,7 +978,7 @@ fn require_success(job: &Job) -> Result<(), CliError> {
 }
 
 fn write_status(out: &mut impl Write, scrub: &Scrub, job: &Job) -> std::io::Result<()> {
-    writeln!(out, "id: {}", scrub.ident(&job.job_id))?;
+    writeln!(out, "id: {}", scrub.job_id(&job.job_id))?;
     writeln!(out, "state: {}", state_name(job))?;
     writeln!(out, "phase: {}", scrub.ident(&job.phase))?;
     writeln!(
@@ -1123,7 +1135,7 @@ async fn cancel(
         .cancel_job(CancelJobRequest { job_id: id })
         .await?
         .into_inner();
-    writeln!(out, "{}\t{}", scrub.ident(&job.job_id), state_name(&job))?;
+    writeln!(out, "{}\t{}", scrub.job_id(&job.job_id), state_name(&job))?;
     Ok(())
 }
 
@@ -1145,7 +1157,7 @@ async fn list_jobs(
         writeln!(
             out,
             "{}\t{}\t{}\t{}",
-            scrub.ident(&job.job_id),
+            scrub.job_id(&job.job_id),
             state_name(job),
             scrub.ident(&job.repo),
             scrub.ident(&job.phase)
@@ -2126,7 +2138,7 @@ async fn dispatch(
             if no_platform_layer {
                 let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");
             }
-            writeln!(out, "{}", scrub.ident(&job.job_id))?;
+            writeln!(out, "{}", scrub.job_id(&job.job_id))?;
             box_cmd::check_job_login(&requested_login, &job, &scrub, &mut std::io::stderr())?;
             own_box::warn_if_offline(
                 &mut own_boxes,
@@ -2516,6 +2528,30 @@ mod tests {
     #[test]
     fn status_job_id_is_scrubbed_of_the_token() {
         assert!(status_of(&laden_job()).contains("id: id-[REDACTED]\n"));
+    }
+
+    #[test]
+    fn status_prints_the_job_id_in_lowercase() {
+        let job = Job {
+            job_id: "01M87MW1X95M926MZH88JX80P0".into(),
+            ..Job::default()
+        };
+        assert!(status_of(&job).contains("id: 01m87mw1x95m926mzh88jx80p0\n"));
+    }
+
+    #[test]
+    fn job_commands_take_the_id_in_either_case() {
+        for (verb, shown) in [
+            ("status", "01m87mw1x95m926mzh88jx80p0"),
+            ("cancel", "01M87mw1x95M926MZH88jx80P0"),
+        ] {
+            let cli = Cli::try_parse_from(["fleet", verb, shown]).expect("parses");
+            let id = match cli.command {
+                Command::Status { id, .. } | Command::Cancel { id } => id,
+                other => panic!("unexpected command {other:?}"),
+            };
+            assert_eq!(id, "01M87MW1X95M926MZH88JX80P0");
+        }
     }
 
     #[test]

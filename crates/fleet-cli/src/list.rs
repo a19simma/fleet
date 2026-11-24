@@ -56,7 +56,7 @@ fn write_list(
         writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}",
-            scrub.ident(&job.job_id),
+            scrub.job_id(&job.job_id),
             state_name(job),
             text_or_dash(scrub, &job.r#box),
             opt_or_dash(scrub, job.branch.as_ref()),
