@@ -1217,3 +1217,39 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Spawn it, use the handoff's architect pass.
 - Answer: Not spawned. The handoff carries the architect pass.
 - By: agent. Record: ADR-0119.
+
+### Where does a 401 act, mid-stream or at run end?
+- Why it arose: The handoff names run end; the CLI process has already exited on a `result` 401.
+- Options: Kill on sight, act after exit.
+- Answer: Act after exit, and only on a failed exit with an `Unauthorized` line.
+- By: agent. Record: ADR-0123.
+
+### What keeps the lease alive during the refresh?
+- Why it arose: The drive loop is over while the refresher runs.
+- Options: New heartbeat loop, `keep_alive`.
+- Answer: `keep_alive`, raced with shutdown as the setup steps are.
+- By: agent. Record: ADR-0123.
+
+### How are caps carried across the resume?
+- Why it arose: Whether a resumed run counts cumulatively is unverified.
+- Options: Pass the original caps, subtract the spend.
+- Answer: Subtract, with `RESUME_COUNTERS_CUMULATIVE` as the one-line switch.
+- By: agent. Record: ADR-0123.
+
+### Where does the "later than before" expiry baseline live?
+- Why it arose: `claude auth status` is the refresh action, so no earlier status exists.
+- Options: Extra status call before, per-process map of accepted expiries.
+- Answer: Per-process map in `StatusRefresh`. The first refresh after a restart checks the 10 minute floor only.
+- By: agent. Record: ADR-0123.
+
+### How does a dead login reach `auth_failed`?
+- Why it arose: Slice 1 is fleetd only.
+- Options: New RPC, the existing limit observation on the terminal report.
+- Answer: The 401 line already yields an `auth_failed` observation that rides on the terminal report. A refreshed login drops it.
+- By: agent. Record: ADR-0123.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Options: Spawn it, use the handoff's architect plan.
+- Answer: Not spawned. The handoff carries the plan.
+- By: agent. Record: ADR-0123.
