@@ -15,6 +15,8 @@ Environment=HOME=/var/lib/fleet/tools
 Environment=MISE_DATA_DIR=/var/lib/fleet/tools
 Environment=MISE_CACHE_DIR=/var/lib/fleet/tools/cache
 Environment=MISE_STATE_DIR=/var/lib/fleet/tools/state
+Environment=MISE_RUSTUP_HOME=/var/lib/fleet/tools/rustup
+Environment=MISE_CARGO_HOME=/var/lib/fleet/tools/cargo
 Environment=MISE_CONFIG_FILE=/run/fleet/%i/mise.toml
 EnvironmentFile=-/run/fleet/%i/tool-env
 ExecStart=/usr/local/bin/fleetd tool-install-exec %i

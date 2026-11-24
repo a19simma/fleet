@@ -1,6 +1,6 @@
 # Job docker and build-chain egress
 
-Status: Proposed 2026-11-01. Amended by ADR-0092 (Proposed): a Cilium egress floor sits under the per-Job proxy for Managed Boxes. Spike pending: the per-job rootless daemon ships only after a live spike on the box passes. Amends ADR-0031 and ADR-0038.
+Status: Proposed 2026-11-01. Amended by ADR-0092 (Proposed): a Cilium egress floor sits under the per-Job proxy for Managed Boxes. Spike pending: the per-job rootless daemon ships only after a live spike on the box passes. Amends ADR-0031 and ADR-0038. Amended by ADR-0124 (the Rust toolchain adds exact hosts to the tool set).
 
 Integration tests in a Job often need docker. Build chains (cargo, npm, pip) need package hosts. Both collide with the isolation of ADR-0031 and the egress ceiling of ADR-0038. This ADR fixes what a Job may never reach, names the candidate for docker, and states how build egress stays under the ceiling.
 

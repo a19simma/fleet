@@ -37,7 +37,7 @@ Stand-in: in-process fleet-server on real Postgres, `FakePlatform` in place of K
 | Item | Answer |
 |---|---|
 | Failure modes | No free slot; box stuck `starting` past bound (Kata vsock tail); `failed_start`; enrolment refused; login fails or `auth status` exits 1; login expired later (`auth_failed`, found by the idle sweep, never while a Job runs on it); Job never claimed; shell pairing expiry; egress floor blocks Anthropic hosts; node disk loss loses homes |
-| Capacity | 10 slots, one per User, idle pause designed in ADR-0111 and not wired; 2 GB home each; 8 GB scratch each; probe user takes one slot |
+| Capacity | 10 slots, one per User, idle pause designed in ADR-0111 and not wired; 2 GB home each; 15 GB scratch each; probe user takes one slot |
 | Rollback | `FLEET_BOX_SHELL=off` disables shell and `fleet exec`; disabling self-service add leaves admin create; migrations are additive; Static Boxes keep serving non-login Jobs |
 | Signals | Probe success and latency; `managed_box` rows by state and age in `starting`; `box_enrol_audit` refusals; `shell_session` end reasons; Jobs queued with `claude_login` older than N min; `claude_login` rows in `auth_failed` |
 | Probe | None while the feature is alpha. From beta: synthetic User, own box and login, every 30 min: box ready, smoke Job succeeds, `fleet exec` echo round trip |

@@ -304,6 +304,13 @@ mod tests {
     }
 
     #[test]
+    fn the_toolchain_allows_survive_the_floor() {
+        for entry in ["Bash(cargo *)", "Bash(cargo nextest *)", "Bash(mold *)"] {
+            assert!(!dropped(entry), "{entry}");
+        }
+    }
+
+    #[test]
     fn webfetch_allow_is_dropped_with_or_without_arguments() {
         assert!(dropped("WebFetch"));
         assert!(dropped("WebFetch(domain:example.com)"));
