@@ -1217,3 +1217,29 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Spawn it, use the handoff's architect pass.
 - Answer: Not spawned. The handoff carries the architect pass.
 - By: agent. Record: ADR-0119.
+
+## 2026-11-24: verify fixes for the box set and queue reason
+
+### What does a paused box mean for the old one-box test?
+- Why it arose: `a_paused_box_holds_no_slot_but_blocks_a_second_box_for_its_owner` expected `OwnerHasLiveBox` on a second box, and the cap is now three.
+- Options: Delete the assertion, move it to a cap test.
+- Answer: ADR-0119 says a paused row counts toward the cap. The slot test drops the assertion. A new test `a_paused_box_counts_toward_the_cap` fills the set with a paused box and two more, then expects a refusal on the fourth.
+- By: agent. Record: ADR-0119.
+
+### How does the RPC refusal test reach the cap under a slot limit?
+- Why it arose: `refusals_are_fixed_text_that_never_echo_the_request` ran with two slots, so three boxes for one owner hit the slot limit first.
+- Options: Raise the slot limit, lower the cap in the test.
+- Answer: Slot limit 4. Alice adds three boxes and the fourth answers `ALREADY_EXISTS`, then bob takes the last slot and carol gets `RESOURCE_EXHAUSTED`. The message check also asserts the owner id is absent.
+- By: agent. Record: ADR-0119.
+
+### Which RPCs were unclassified?
+- Why it arose: The handoff named `ListMyBoxes`, which `CLASSIFIED` already held.
+- Options: Classify only the named RPC, compare the proto against the list.
+- Answer: The proto diff showed `SetLoginMode` and `ListLoginFanout` (ADR-0121) missing from `CLASSIFIED` and the ADR-0042 table. Both are per-user client RPCs, so both are `scoped`. `READ_RPCS` and the write list already held them.
+- By: agent. Record: ADR-0042, ADR-0121.
+
+### How does the previous-release schema get `queue_reason`?
+- Why it arose: The store selects `queue_reason` on every job read, and the test migrates a partial schema.
+- Options: Edit migration 0076, add 0076 to the partial list like 0031, 0042, 0051 and 0065.
+- Answer: Add 0076 to the partial list as `QUEUE_REASON_VERSION`. The column is nullable and plain, so the test still shows the snapshot columns arrive empty.
+- By: agent. Record: none.
