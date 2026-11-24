@@ -26,7 +26,7 @@ use fleet_proto::v1::{
 use tokio::time::{Instant, sleep, timeout};
 use tonic::Code;
 
-use super::box_cmd::{LoginsClient, MyBoxClient, existing_box, refuse_logins, refuse_own};
+use super::box_cmd::{LoginsClient, MyBoxClient, name_required, refuse_logins, refuse_own};
 use super::exec::bounded;
 use super::setup_token::{self, SetupToken};
 use super::{CliError, Client, Scrub, Session, batch, exec, repo, state_name};
@@ -39,6 +39,7 @@ const LOGIN_PROMPT: &str = "name for your Claude login [personal]: ";
 const ANOTHER_PROMPT: &str = "add another Claude login? [y/N]: ";
 
 const BOX_STARTING_LATE: &str = "box is still starting, re-run: fleet box setup";
+const NO_SUCH_BOX: &str = "you have no box of that name";
 const BOX_FAILED: &str = "your box failed to start, re-run: fleet box setup to add a new one";
 const BOX_LOST: &str = "your box was lost, re-run: fleet box setup to add a new one";
 const BOX_GONE: &str = "your box is being removed, re-run: fleet box setup to add a new one";
@@ -211,6 +212,7 @@ pub(crate) struct Deps<B, L, S, J, P> {
 #[derive(Debug, Clone)]
 pub(crate) struct Options {
     pub(crate) name: Option<String>,
+    pub(crate) box_name: Option<String>,
     pub(crate) smoke: bool,
     pub(crate) login: Option<LoginName>,
     pub(crate) repo: Option<String>,
@@ -774,14 +776,24 @@ fn box_view(info: &fleet_proto::v1::MyBoxInfo) -> BoxView {
 struct RealBoxes {
     client: MyBoxClient,
     deadline: Option<Duration>,
+    scrub: Scrub,
+    box_name: Option<String>,
 }
 
 impl BoxApi for RealBoxes {
     async fn get(&mut self) -> Result<Option<BoxView>, CliError> {
-        match bounded(self.deadline, self.client.get_my_box(GetMyBoxRequest {})).await? {
+        let request = GetMyBoxRequest {
+            name: self.box_name.clone(),
+        };
+        match bounded(self.deadline, self.client.get_my_box(request)).await? {
             Ok(reply) => Ok(Some(box_view(&reply.into_inner()))),
+            Err(status) if status.code() == Code::NotFound && self.box_name.is_some() => {
+                Err(CliError::Refused(NO_SUCH_BOX))
+            }
             Err(status) if status.code() == Code::NotFound => Ok(None),
-            Err(status) => Err(refuse_own(&status)),
+            Err(status) => {
+                Err(name_required(&status, &self.scrub).unwrap_or_else(|| refuse_own(&status)))
+            }
         }
     }
 
@@ -791,10 +803,6 @@ impl BoxApi for RealBoxes {
         };
         match bounded(self.deadline, self.client.add_my_box(request)).await? {
             Ok(reply) => Ok(box_view(&reply.into_inner())),
-            Err(status) if status.code() == Code::AlreadyExists => {
-                let info = bounded(self.deadline, existing_box(&mut self.client)).await??;
-                Ok(box_view(&info))
-            }
             Err(status) => Err(refuse_own(&status)),
         }
     }
@@ -850,6 +858,7 @@ fn is_transient(err: &CliError) -> bool {
 }
 
 struct RealShell {
+    box_name: String,
     client: exec::ShellClient,
     tty: bool,
     deadline: Option<Duration>,
@@ -861,13 +870,20 @@ impl ShellApi for RealShell {
         exec::open_home(
             &mut self.client,
             (self.tty, self.deadline),
+            &self.box_name,
             command.into_bytes(),
         )
         .await
     }
 
     async fn store_token(&mut self, name: &LoginName, token: &SetupToken) -> Result<(), CliError> {
-        setup_token::store(&mut self.client, self.deadline, name, token).await
+        setup_token::store(
+            &mut self.client,
+            self.deadline,
+            (&self.box_name, name),
+            token,
+        )
+        .await
     }
 }
 
@@ -1014,12 +1030,15 @@ pub(crate) async fn command(
         boxes: RealBoxes {
             client: my_box,
             deadline,
+            scrub: scrub.clone(),
+            box_name: options.box_name.clone(),
         },
         logins: RealLogins {
             client: logins,
             deadline,
         },
         shell: RealShell {
+            box_name: options.box_name.clone().unwrap_or_default(),
             client: shell,
             tty,
             deadline,
@@ -1230,6 +1249,7 @@ mod tests {
     fn options(smoke: bool, login: Option<&str>) -> Result<Options, CliError> {
         Ok(Options {
             name: None,
+            box_name: None,
             smoke,
             login: login
                 .map(LoginName::new)

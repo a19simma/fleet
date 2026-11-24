@@ -90,6 +90,9 @@ pub struct ExecArgs {
     /// running Jobs.
     #[arg(value_name = "JOB_ID")]
     pub job_id: Option<String>,
+    /// Pick only among this box and its running Jobs. Without it, every box you own is listed.
+    #[arg(long = "box", value_name = "NAME", allow_hyphen_values = true)]
+    pub box_name: Option<String>,
     /// Use the admin override: list and open any box. The audit row records it.
     #[arg(long)]
     pub as_admin: bool,
@@ -856,7 +859,10 @@ where
     O: AsyncWrite + Unpin,
 {
     let ExecArgs {
-        job_id, as_admin, ..
+        job_id,
+        as_admin,
+        box_name,
+        ..
     } = args;
     let chosen = match job_id {
         Some(job_id) if !as_admin => Chosen {
@@ -873,7 +879,10 @@ where
             })
             .ok_or(CliError::Refused(NO_JOB))?,
         None => {
-            let entries = list(client, as_admin, settings.deadline).await?;
+            let mut entries = list(client, as_admin, settings.deadline).await?;
+            if let Some(wanted) = &box_name {
+                entries.retain(|entry| &entry.box_name == wanted);
+            }
             let entry = select(entries, scrub, settings.interactive, picker)?;
             Chosen {
                 box_name: entry.box_name,
@@ -885,7 +894,8 @@ where
 }
 
 /// Opens the caller's own box home, sends `typed_ahead` as the first input and runs the shell
-/// until it ends, with output filtered. Nothing is listed or picked.
+/// until it ends, with output filtered. Nothing is listed or picked. An empty `box_name` means
+/// the caller's only box; the server refuses it when the caller has several.
 ///
 /// The standard input reader thread that [`system`] starts has no way to stop. After this call
 /// returns it swallows the next chunk the User types, so the caller reads no more standard input.
@@ -897,6 +907,7 @@ where
 pub(crate) async fn open_home(
     client: &mut ShellClient,
     (tty, deadline): (bool, Option<Duration>),
+    box_name: &str,
     typed_ahead: Vec<u8>,
 ) -> Result<(), CliError> {
     let console = Console {
@@ -905,7 +916,7 @@ pub(crate) async fn open_home(
         output: tokio::io::stdout(),
     };
     let chosen = Chosen {
-        box_name: String::new(),
+        box_name: box_name.to_owned(),
         job_id: None,
     };
     let settings = Settings {
@@ -925,9 +936,10 @@ pub(crate) async fn open_home(
 pub(crate) async fn open_home(
     client: &mut ShellClient,
     (tty, deadline): (bool, Option<Duration>),
+    box_name: &str,
     typed_ahead: Vec<u8>,
 ) -> Result<(), CliError> {
-    let _ = (client, tty, deadline, typed_ahead);
+    let _ = (client, tty, deadline, box_name, typed_ahead);
     Err(CliError::Refused(UNSUPPORTED))
 }
 
@@ -1463,6 +1475,7 @@ mod tests {
         };
         let args = ExecArgs {
             job_id: None,
+            box_name: None,
             as_admin: false,
             raw_output: false,
         };

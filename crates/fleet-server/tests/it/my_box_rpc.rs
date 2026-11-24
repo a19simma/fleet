@@ -10,9 +10,9 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
 use fleet_proto::v1::AddMyBoxRequest;
-use fleet_proto::v1::GetMyBoxRequest;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
+use fleet_proto::v1::{GetMyBoxRequest, ListMyBoxesRequest};
 use fleet_server::auth::{BearerAuth, Caller, Credential, MY_BOX_NEEDS_USER_TOKEN, OUT_OF_SCOPE};
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
@@ -24,7 +24,7 @@ use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::Users;
 use fleet_server::service::{
     ADD_RATE_LIMITED, BOXES_OFF, DEFAULT_ATTEMPTS_PER_USER, FleetService, MyBoxLimits,
-    NO_FREE_SLOT, OWNER_HAS_BOX, router_with_boxes,
+    NO_FREE_SLOT, NO_SUCH_MY_BOX, OWNER_HAS_BOX, router_with_boxes,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -225,6 +225,14 @@ async fn make_user(rig: &Rig, name: &str) -> i64 {
         .user_id
 }
 
+async fn add_n(svc: &FleetService, user: i64, count: usize) {
+    for _ in 0..count {
+        svc.add_my_box(as_user(AddMyBoxRequest::default(), user))
+            .await
+            .unwrap();
+    }
+}
+
 async fn box_rows(rig: &Rig) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM managed_box")
         .fetch_one(&rig.pool)
@@ -270,7 +278,7 @@ async fn add_creates_the_callers_box_and_audits_it(pool: PgPool) {
     assert_eq!(owner, alice);
 
     let got = svc
-        .get_my_box(as_user(GetMyBoxRequest {}, alice))
+        .get_my_box(as_user(GetMyBoxRequest::default(), alice))
         .await
         .unwrap()
         .into_inner();
@@ -288,13 +296,11 @@ async fn add_creates_the_callers_box_and_audits_it(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn a_user_with_a_live_box_is_refused_and_no_second_pod_starts(pool: PgPool) {
+async fn a_user_adds_boxes_up_to_the_cap_and_the_next_is_refused_with_fixed_text(pool: PgPool) {
     let rig = rig(pool, 10, true).await;
     let alice = make_user(&rig, "alice").await;
     let svc = service(&rig, MyBoxLimits::default());
-    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
-        .await
-        .unwrap();
+    add_n(&svc, alice, 3).await;
     let calls = rig.fake.calls().len();
 
     let err = svc
@@ -303,11 +309,71 @@ async fn a_user_with_a_live_box_is_refused_and_no_second_pod_starts(pool: PgPool
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists);
     assert_eq!(err.message(), OWNER_HAS_BOX);
-    assert_eq!(box_rows(&rig).await, 1);
-    assert_eq!(rig.fake.pod_names().len(), 1);
+    assert_eq!(box_rows(&rig).await, 3);
+    assert_eq!(rig.fake.pod_names().len(), 3);
     assert_eq!(rig.fake.calls().len(), calls);
     let outcomes: Vec<String> = audit(&rig).await.into_iter().map(|row| row.1).collect();
-    assert_eq!(outcomes, ["added", "already_has_box"]);
+    assert_eq!(outcomes, ["added", "added", "added", "already_has_box"]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn several_boxes_need_a_name_to_read_one_and_list_returns_all_of_them(pool: PgPool) {
+    let rig = rig(pool, 10, true).await;
+    let alice = make_user(&rig, "alice").await;
+    let bob = make_user(&rig, "bob").await;
+    let svc = service(&rig, MyBoxLimits::default());
+    add_n(&svc, alice, 2).await;
+    svc.add_my_box(as_user(AddMyBoxRequest::default(), bob))
+        .await
+        .unwrap();
+
+    let listed = svc
+        .list_my_boxes(as_user(ListMyBoxesRequest::default(), alice))
+        .await
+        .unwrap()
+        .into_inner()
+        .boxes;
+    assert_eq!(listed.len(), 2);
+
+    let ambiguous = svc
+        .get_my_box(as_user(GetMyBoxRequest::default(), alice))
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous.code(), Code::InvalidArgument);
+    assert_eq!(
+        ambiguous.message(),
+        fleet_core::box_name_required_text(listed.iter().map(|info| info.name.as_str()))
+    );
+
+    let named = svc
+        .get_my_box(as_user(
+            GetMyBoxRequest {
+                name: Some(listed[1].name.clone()),
+            },
+            alice,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(named, listed[1]);
+
+    let bobs = svc
+        .list_my_boxes(as_user(ListMyBoxesRequest::default(), bob))
+        .await
+        .unwrap()
+        .into_inner()
+        .boxes;
+    let foreign = svc
+        .get_my_box(as_user(
+            GetMyBoxRequest {
+                name: Some(bobs[0].name.clone()),
+            },
+            alice,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::NotFound);
+    assert_eq!(foreign.message(), NO_SUCH_MY_BOX);
 }
 
 #[sqlx::test(migrations = false)]
@@ -338,13 +404,11 @@ async fn a_full_node_refuses_the_add_with_the_slot_text(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn an_owner_with_a_live_box_on_a_full_node_is_told_of_the_box(pool: PgPool) {
-    let rig = rig(pool, 1, true).await;
+async fn an_owner_at_the_cap_on_a_full_node_is_told_of_the_cap(pool: PgPool) {
+    let rig = rig(pool, 3, true).await;
     let alice = make_user(&rig, "alice").await;
     let svc = service(&rig, MyBoxLimits::default());
-    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
-        .await
-        .unwrap();
+    add_n(&svc, alice, 3).await;
     let calls = rig.fake.calls().len();
 
     let err = svc
@@ -353,7 +417,7 @@ async fn an_owner_with_a_live_box_on_a_full_node_is_told_of_the_box(pool: PgPool
         .unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists);
     assert_eq!(err.message(), OWNER_HAS_BOX);
-    assert_eq!(box_rows(&rig).await, 1);
+    assert_eq!(box_rows(&rig).await, 3);
     assert_eq!(rig.fake.calls().len(), calls);
     let last = audit(&rig).await.pop().unwrap();
     assert_eq!(
@@ -418,7 +482,7 @@ async fn boxes_off_refuses_the_add_and_touches_nothing(pool: PgPool) {
         .await
         .unwrap_err();
     let get = svc
-        .get_my_box(as_user(GetMyBoxRequest {}, alice))
+        .get_my_box(as_user(GetMyBoxRequest::default(), alice))
         .await
         .unwrap_err();
     for err in [add, get] {
@@ -506,50 +570,17 @@ async fn only_a_per_user_token_adds_and_the_owner_is_the_token_user(pool: PgPool
 }
 
 #[sqlx::test(migrations = false)]
-async fn two_concurrent_adds_by_one_user_end_with_one_box(pool: PgPool) {
-    let rig = rig(pool, 10, true).await;
-    let alice = make_user(&rig, "alice").await;
-    let svc = service(&rig, MyBoxLimits::default());
-    let attempts: Vec<_> = (0..2)
-        .map(|_| {
-            let svc = svc.clone();
-            tokio::spawn(async move {
-                svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
-                    .await
-            })
-        })
-        .collect();
-    let mut codes = Vec::new();
-    for attempt in attempts {
-        codes.push(attempt.await.unwrap().map_err(|err| err.code()));
-    }
-    let won = codes.iter().filter(|code| code.is_ok()).count();
-    assert_eq!(won, 1, "{codes:?}");
-    assert!(
-        codes
-            .iter()
-            .filter_map(|code| code.as_ref().err())
-            .all(|code| matches!(code, Code::AlreadyExists | Code::Aborted)),
-        "{codes:?}"
-    );
-    assert_eq!(box_rows(&rig).await, 1);
-    assert_eq!(rig.fake.pod_names().len(), 1);
-}
-
-#[sqlx::test(migrations = false)]
 async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(pool: PgPool) {
     let rig = rig(pool, 10, true).await;
     let alice = make_user(&rig, "alice").await;
     let svc = service(
         &rig,
         MyBoxLimits {
-            attempts_per_user: 3,
+            attempts_per_user: 5,
             ..MyBoxLimits::default()
         },
     );
-    svc.add_my_box(as_user(AddMyBoxRequest::default(), alice))
-        .await
-        .unwrap();
+    add_n(&svc, alice, 3).await;
     let calls = rig.fake.calls().len();
 
     let mut codes = Vec::new();
@@ -577,6 +608,8 @@ async fn refused_adds_spend_the_attempt_window_and_audit_one_rate_limited_row(po
     assert_eq!(
         outcomes,
         [
+            "added",
+            "added",
             "added",
             "already_has_box",
             "already_has_box",

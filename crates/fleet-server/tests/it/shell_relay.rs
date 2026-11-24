@@ -537,6 +537,28 @@ async fn only_the_owner_or_an_admin_with_the_flag_opens(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn an_unnamed_open_with_several_boxes_is_refused_with_their_names(pool: PgPool) {
+    let rig = start(pool, Some(shrunk())).await;
+    let second: String = sqlx::query_scalar(
+        "INSERT INTO managed_box (owner_user_id, name, state, ready_at) \
+         VALUES ($1, 'second', 'ready', now()) RETURNING name",
+    )
+    .bind(rig.alice)
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    let refused = Session::open(&rig, (rig.alice, false), open_frame("", false))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert_eq!(
+        refused.message(),
+        fleet_core::box_name_required_text([rig.box_name.as_str(), second.as_str()])
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_second_session_in_one_box_is_refused(pool: PgPool) {
     let rig = start(pool, Some(shrunk())).await;
     let _first = Session::open(&rig, (rig.alice, false), open_frame("", false))

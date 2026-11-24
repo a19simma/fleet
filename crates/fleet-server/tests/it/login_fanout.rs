@@ -157,19 +157,9 @@ fn credential(token: &str, expires_in_ms: i64) -> Vec<u8> {
 
 const TEN_HOURS_MS: i64 = 10 * 60 * 60 * 1000;
 
-/// The schema allows one live managed box per owner (migration 0060), so a fan-out target set
-/// needs the index gone; this is the open design question recorded in ADR-0121.
-async fn drop_one_box_per_owner(pool: &PgPool) {
-    sqlx::query("DROP INDEX managed_box_one_live_per_owner")
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
 async fn rig(pool: PgPool, fanout_on: bool) -> (Rig, FleetService) {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
-    drop_one_box_per_owner(&pool).await;
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
     let (login_box, login_box_name) = managed_box(&pool, alice, "ready").await;

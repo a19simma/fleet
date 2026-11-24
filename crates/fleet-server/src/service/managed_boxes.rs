@@ -35,8 +35,8 @@ pub const NO_FREE_SLOT: &str = "no free managed box slot";
 /// `ABORTED` text when another create, delete or reconcile holds the box lock.
 pub const BOXES_BUSY: &str = "another managed box operation is running, retry";
 
-/// `ALREADY_EXISTS` text when the user already has a live box.
-pub const OWNER_HAS_BOX: &str = "the user already has a managed box";
+/// `ALREADY_EXISTS` text when the user already has the most live boxes allowed (ADR-0119).
+pub const OWNER_HAS_BOX: &str = fleet_core::BOX_CAP_TEXT;
 
 /// `NOT_FOUND` text for an unknown user.
 pub const NO_SUCH_USER: &str = "no such user";

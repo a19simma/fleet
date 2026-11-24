@@ -119,7 +119,7 @@ const END_BACKOFF: Duration = Duration::from_millis(200);
 const FIND_CALLER: &str = "SELECT is_admin FROM users WHERE id = $1 FOR SHARE";
 const IS_ADMIN: &str = "SELECT is_admin FROM users WHERE id = $1";
 const FIND_OWN_BOX: &str = "SELECT id, name, owner_user_id, state FROM managed_box \
-WHERE owner_user_id = $1 AND state NOT IN ('gone', 'failed_start', 'lost') FOR SHARE";
+WHERE owner_user_id = $1 AND state NOT IN ('gone', 'failed_start', 'lost') ORDER BY id FOR SHARE";
 const FIND_BOX: &str =
     "SELECT id, name, owner_user_id, state FROM managed_box WHERE name = $1 FOR SHARE";
 const FIND_SERVING_BOX: &str = "SELECT id FROM managed_box \
@@ -727,30 +727,38 @@ impl ShellRelay {
         caller: Caller,
         open: &Open,
     ) -> Result<BoxRow, Status> {
-        let row: Option<(i64, String, i64, String)> = match &open.box_name {
+        type Found = (i64, String, i64, String);
+        let found = |(id, name, owner, state): Found| BoxRow {
+            id,
+            name,
+            owner,
+            state,
+        };
+        match &open.box_name {
             None => {
-                sqlx::query_as(FIND_OWN_BOX)
+                let mut rows: Vec<Found> = sqlx::query_as(FIND_OWN_BOX)
                     .bind(caller.user_id)
-                    .fetch_optional(conn)
+                    .fetch_all(conn)
                     .await
+                    .map_err(store_failed)?;
+                match rows.len() {
+                    0 => Err(Status::not_found(SHELL_NO_BOX)),
+                    1 => rows
+                        .pop()
+                        .map(found)
+                        .ok_or_else(|| Status::not_found(SHELL_NO_BOX)),
+                    _ => Err(Status::invalid_argument(
+                        fleet_core::box_name_required_text(rows.iter().map(|row| row.1.as_str())),
+                    )),
+                }
             }
-            Some(name) => {
-                sqlx::query_as(FIND_BOX)
-                    .bind(name)
-                    .fetch_optional(conn)
-                    .await
-            }
-        }
-        .map_err(store_failed)?;
-        match (row, &open.box_name) {
-            (Some((id, name, owner, state)), _) => Ok(BoxRow {
-                id,
-                name,
-                owner,
-                state,
-            }),
-            (None, None) => Err(Status::not_found(SHELL_NO_BOX)),
-            (None, Some(_)) => Err(Status::permission_denied(SHELL_NOT_PERMITTED)),
+            Some(name) => sqlx::query_as(FIND_BOX)
+                .bind(name)
+                .fetch_optional(conn)
+                .await
+                .map_err(store_failed)?
+                .map(found)
+                .ok_or_else(|| Status::permission_denied(SHELL_NOT_PERMITTED)),
         }
     }
 

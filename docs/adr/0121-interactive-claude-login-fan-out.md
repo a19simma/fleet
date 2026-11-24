@@ -20,7 +20,7 @@ The owner opted in on 2026-11-23 to an interactive login fan-out behind `FLEET_L
 - Checks before a session opens: the fan-out row, the login box and the target share one owner, both boxes are `ready`, the target is not the login box. The session open repeats the owner and `ready` check under a row lock.
 - Failure: two derive failures in a row mark the login `auth_failed` with the hint "login credential could not be derived, sign in again". A login box that is offline, paused or busy gives no push and no failure. A target that is offline or fails is skipped and retried on the next pass.
 
-Open question: migration 0060 allows one live managed box per owner, and the shell relay serves managed boxes only. Until an owner can have a second shell-capable box, the broker finds no target and does nothing. The broker tests drop that index to exercise the target set.
+Migration 0076 (ADR-0119) allows up to three live managed boxes per owner, and the shell relay serves managed boxes only. The broker tests use the target set the cap allows.
 
 Inferred, not part of the design: the frame is the Claude credentials JSON, and the broker reads only `claudeAiOauth.expiresAt` from it to record the expiry. Built, not wired: `Broker::ensure_fresh` for the claim-time push; the claim filter and the 2 h 15 min refusal belong to lane L4.
 

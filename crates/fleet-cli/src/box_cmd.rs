@@ -15,8 +15,8 @@ use fleet_proto::v1::fleet_logins_client::FleetLoginsClient;
 use fleet_proto::v1::fleet_managed_boxes_client::FleetManagedBoxesClient;
 use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
-    AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest,
-    GetMyBoxRequest, Job, ListLoginsReply, ListLoginsRequest, ListManagedBoxesRequest, LoginState,
+    AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest, Job,
+    ListLoginsReply, ListLoginsRequest, ListManagedBoxesRequest, ListMyBoxesRequest, LoginState,
     ManagedBoxInfo, MyBoxInfo, RemoveLoginRequest,
 };
 use tonic::service::interceptor::InterceptedService;
@@ -54,13 +54,13 @@ pub enum LoginsAction {
 /// A `fleet box` action.
 #[derive(Debug, Subcommand)]
 pub enum BoxAction {
-    /// Add your own box. Prints its name and state. Needs a per-user API token.
+    /// Add one of your boxes, up to three. Prints its name and state. Needs a per-user API token.
     Add {
         /// Name the box. Without it the box is named `sbx-` and six hex digits.
         #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
         name: Option<String>,
     },
-    /// Show your own box: its name and state. Needs a per-user API token.
+    /// Show your boxes, one line each: name and state. Needs a per-user API token.
     Status,
     /// Guided setup of your box: add it, sign in to Claude in its shell and run a smoke Job.
     /// Safe to re-run: it does only what is missing. Needs a per-user API token.
@@ -69,6 +69,9 @@ pub enum BoxAction {
         /// hex digits.
         #[arg(long, value_name = "NAME", allow_hyphen_values = true)]
         name: Option<String>,
+        /// Set up this existing box. Needed when you have more than one box.
+        #[arg(long = "box", value_name = "NAME", allow_hyphen_values = true)]
+        box_name: Option<String>,
         /// Skip the smoke Job at the end.
         #[arg(long)]
         no_smoke: bool,
@@ -118,7 +121,7 @@ pub enum BoxAction {
         action: Option<LoginsAction>,
     },
     /// Show the latest facts of a box: image, resources and installed tools. Needs a per-user API
-    /// token. Without a name, your only box. An admin may name any box.
+    /// token. Without a name, your only box; with several, name one. An admin may name any box.
     Facts {
         /// Box name, as listed.
         #[arg(allow_hyphen_values = true)]
@@ -143,11 +146,17 @@ pub enum BoxAction {
     List,
 }
 
+const NO_BOX: &str = "you have no box, run: fleet box add";
+
 pub(crate) fn refuse_own(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
+        Code::AlreadyExists if status.message() == fleet_core::BOX_CAP_TEXT => {
+            "you already have the most boxes allowed (3)"
+        }
+        Code::AlreadyExists => fleet_core::NAME_TAKEN_TEXT,
         Code::PermissionDenied => "a per-user API token is required to manage your box",
         Code::FailedPrecondition => "managed boxes are off on this server",
-        Code::NotFound => "you have no box, run: fleet box add",
+        Code::NotFound => NO_BOX,
         Code::InvalidArgument => fleet_core::BAD_CUSTOM_NAME_TEXT,
         Code::ResourceExhausted => "no free box slot, or too many adds, try again later",
         Code::Aborted => "another box operation is running, retry",
@@ -407,20 +416,17 @@ fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
     format!("{}\t{}", scrub.ident(&info.name), scrub.ident(&info.state))
 }
 
-/// The caller's live box after an add came back `ALREADY_EXISTS`. With no live box the refusal
-/// was the chosen name, so it is reported as taken.
-pub(crate) async fn existing_box(client: &mut MyBoxClient) -> Result<MyBoxInfo, CliError> {
-    match client.get_my_box(GetMyBoxRequest {}).await {
-        Ok(reply) => Ok(reply.into_inner()),
-        Err(status) if status.code() == Code::NotFound => {
-            Err(CliError::Refused(fleet_core::NAME_TAKEN_TEXT))
-        }
-        Err(status) => Err(refuse_own(&status)),
-    }
+/// The refusal for a request that named no box while the caller has several: the server's own
+/// text, with the box names it lists scrubbed. `None` for any other status.
+pub(crate) fn name_required(status: &Status, scrub: &Scrub) -> Option<CliError> {
+    (status.code() == Code::InvalidArgument
+        && status
+            .message()
+            .starts_with(fleet_core::BOX_NAME_REQUIRED_PREFIX))
+    .then(|| CliError::Usage(scrub.ident(status.message())))
 }
 
-/// Adds the caller's box and prints its name and state. When the caller already has a box it
-/// prints that box and succeeds, so a re-run is harmless.
+/// Adds one of the caller's boxes and prints its name and state.
 ///
 /// # Errors
 ///
@@ -432,23 +438,15 @@ pub(crate) async fn add(
     name: Option<String>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    match client.add_my_box(AddMyBoxRequest { name }).await {
-        Ok(reply) => writeln!(out, "{}", own_row(scrub, &reply.into_inner()))?,
-        Err(status) if status.code() == Code::AlreadyExists => {
-            let info = existing_box(client).await?;
-            writeln!(
-                out,
-                "you already have box {} ({})",
-                scrub.ident(&info.name),
-                scrub.ident(&info.state)
-            )?;
-        }
-        Err(status) => return Err(refuse_own(&status)),
-    }
+    let reply = client
+        .add_my_box(AddMyBoxRequest { name })
+        .await
+        .map_err(|status| refuse_own(&status))?;
+    writeln!(out, "{}", own_row(scrub, &reply.into_inner()))?;
     Ok(())
 }
 
-/// Prints the caller's box name and state.
+/// Prints one line per live box of the caller: name and state.
 ///
 /// # Errors
 ///
@@ -459,12 +457,17 @@ pub(crate) async fn status(
     scrub: &Scrub,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let info = client
-        .get_my_box(GetMyBoxRequest {})
+    let reply = client
+        .list_my_boxes(ListMyBoxesRequest {})
         .await
         .map_err(|s| refuse_own(&s))?
         .into_inner();
-    writeln!(out, "{}", own_row(scrub, &info))?;
+    if reply.boxes.is_empty() {
+        return Err(CliError::Refused(NO_BOX));
+    }
+    for info in &reply.boxes {
+        writeln!(out, "{}", own_row(scrub, info))?;
+    }
     Ok(())
 }
 

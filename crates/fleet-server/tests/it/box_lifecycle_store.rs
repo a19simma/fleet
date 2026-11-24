@@ -160,22 +160,22 @@ async fn pause_and_resume_move_the_box_and_the_owner_clocks_and_set_state_refuse
 }
 
 #[sqlx::test]
-async fn a_paused_box_holds_no_slot_but_blocks_a_second_live_box(pool: PgPool) {
+async fn a_paused_box_holds_no_slot_but_keeps_a_place_in_the_owners_set(pool: PgPool) {
     let boxes = ManagedBoxes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
     ready(&pool, bob).await;
     let row = paused(&pool, alice, FUTURE).await;
     assert_eq!(boxes.count_live().await.unwrap(), 1);
-    assert_eq!(
-        boxes.live_for_owner(alice).await.unwrap().unwrap().id,
-        row.id
-    );
+    let live = boxes.live_for_owner(alice).await.unwrap();
+    assert_eq!(live.iter().map(|b| b.id).collect::<Vec<_>>(), [row.id]);
+    boxes.create(alice, None).await.unwrap();
+    boxes.create(alice, None).await.unwrap();
     assert!(matches!(
         boxes.create(alice, None).await,
         Err(ManagedBoxError::OwnerHasLiveBox)
     ));
-    assert_eq!(boxes.live_with_age().await.unwrap().len(), 2);
+    assert_eq!(boxes.live_with_age().await.unwrap().len(), 4);
 }
 
 #[sqlx::test]

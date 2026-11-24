@@ -19,6 +19,22 @@ pub const BAD_CUSTOM_NAME_TEXT: &str = "box name must be 1 to 24 characters of a
 /// `ALREADY_EXISTS` text when a chosen box name is in use, whoever holds it.
 pub const NAME_TAKEN_TEXT: &str = "that box name is not available";
 
+/// Most live Managed Boxes one User owns (ADR-0119). Migration `0076` holds the same number.
+pub const MAX_BOXES_PER_USER: usize = 3;
+
+/// `ALREADY_EXISTS` text when the owner already has [`MAX_BOXES_PER_USER`] live boxes.
+pub const BOX_CAP_TEXT: &str = "the user has the most boxes allowed (3)";
+
+/// Start of the `INVALID_ARGUMENT` text that asks for a box name when the owner has several.
+pub const BOX_NAME_REQUIRED_PREFIX: &str = "you have more than one box, name one of:";
+
+/// The refusal text for an owner with several live boxes and no box named: the fixed prefix
+/// and the owner's own box names.
+pub fn box_name_required_text<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    format!("{BOX_NAME_REQUIRED_PREFIX} {}", names.join(", "))
+}
+
 /// A validated box name.
 ///
 /// Four classes share the type: `box-<digits>` for a static box, `own-<digits>` for an Own Box,

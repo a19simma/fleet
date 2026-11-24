@@ -1358,6 +1358,7 @@ async fn run_box_admin(
         }
         box_cmd::BoxAction::Setup {
             name,
+            box_name,
             no_smoke,
             login,
             repo,
@@ -1371,6 +1372,7 @@ async fn run_box_admin(
                 .map_err(|err| CliError::Usage(err.to_string()))?;
             let options = setup::Options {
                 name,
+                box_name,
                 smoke: !no_smoke,
                 login,
                 repo,

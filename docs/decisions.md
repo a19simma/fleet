@@ -1122,3 +1122,63 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the standing rule asks for it before structural changes.
 - Answer: no. The handoff carries the accepted architect plan.
 - By: agent. Record: ADR-0121.
+
+### How is the cap enforced under concurrent adds?
+- Why it arose: The old unique index cannot count. A plain count check races.
+- Options: A deferred constraint trigger, a users-row lock, a per-owner advisory lock in a BEFORE INSERT trigger.
+- Answer: The advisory lock trigger `managed_box_cap`: one statement path, no dependency on a second row, concurrent adds queue per owner.
+- By: agent. Record: ADR-0119.
+
+### Does a paused box count toward the cap?
+- Why it arose: A paused row keeps its name and volume and resumes without a count check.
+- Options: Count it, skip it.
+- Answer: Count it. It is live in the same sense as the old index.
+- By: agent. Record: ADR-0119.
+
+### Rename the `OwnerHasLiveBox` error and `already_has_box` audit outcome?
+- Why it arose: They now mean the owner is at the cap.
+- Options: Rename across store, manager, audit check constraint and tests, or keep the names and document them.
+- Answer: Keep the names, change the texts and docs. A rename edits an audit constraint and a client-visible code with no new behaviour.
+- By: agent. Record: ADR-0119.
+
+### How does the cap refusal reach the CLI?
+- Why it arose: `ALREADY_EXISTS` carries both a taken name and the cap.
+- Options: A new status code, a message compare against a fleet-core constant.
+- Answer: The CLI compares the message with `fleet_core::BOX_CAP_TEXT`. The old print-the-existing-box fallback is removed, since several boxes make it ambiguous.
+- By: agent. Record: ADR-0119.
+
+### Which code answers an unnamed read with several boxes?
+- Why it arose: `FAILED_PRECONDITION` already means boxes are off in the CLI refusal map.
+- Options: `FAILED_PRECONDITION`, `INVALID_ARGUMENT`.
+- Answer: `INVALID_ARGUMENT` with `BOX_NAME_REQUIRED_PREFIX` and the owner's own names, as `GetBoxFacts` does.
+- By: agent. Record: ADR-0119.
+
+### How does `fleet box status` read several boxes?
+- Why it arose: `GetMyBox` returns one.
+- Options: Loop `GetMyBox`, add `ListMyBoxes`.
+- Answer: New read RPC `ListMyBoxes`, added to `READ_RPCS`, the owner_reads table and the ADR-0042 table.
+- By: agent. Record: ADR-0119.
+
+### Which flag picks an existing box in `fleet box setup`?
+- Why it arose: `--name` already names a box to add.
+- Options: Reuse `--name` for both, a new `--box`.
+- Answer: New `--box`, existing boxes only. A typo never adds a box. `fleet exec` gets the same `--box` as a picker filter.
+- By: agent. Record: ADR-0119.
+
+### Is the box facts RPC changed?
+- Why it arose: It already takes a name and refuses an empty name over several boxes.
+- Options: Extend its refusal text with the names, leave it.
+- Answer: Leave it. It is correct and its text is pinned by tests.
+- By: agent. Record: ADR-0119.
+
+### Were the second box's volumes in scope?
+- Why it arose: `home-<owner id>` and `scratch-<owner id>` are `ReadWriteOncePod`, so a second pod of one owner cannot mount them.
+- Options: Add per-box volume names now, leave it to the pod and volume lane.
+- Answer: Left to the pod and volume lane per the handoff. ADR-0119 records it. Until then a second box fails to start.
+- By: agent. Record: ADR-0119.
+
+### Was the architect agent consulted?
+- Why it arose: The standing rule asks for it before structural changes.
+- Options: Spawn it, use the handoff's architect pass.
+- Answer: Not spawned. The handoff carries the architect pass.
+- By: agent. Record: ADR-0119.

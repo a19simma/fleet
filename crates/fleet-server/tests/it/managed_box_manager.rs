@@ -224,16 +224,18 @@ async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn a_user_with_a_live_box_gets_a_distinct_error_and_no_second_pod(pool: PgPool) {
+async fn a_user_at_the_cap_gets_a_distinct_error_and_no_extra_pod(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
-    rig.manager.create_for_user(alice, None).await.unwrap();
+    for _ in 0..3 {
+        rig.manager.create_for_user(alice, None).await.unwrap();
+    }
     let again = rig.manager.create_for_user(alice, None).await;
     assert!(
         matches!(again, Err(BoxManagerError::OwnerHasLiveBox)),
         "{again:?}"
     );
-    assert_eq!(rig.fake.pod_names().len(), 1);
+    assert_eq!(rig.fake.pod_names().len(), 3);
     assert_eq!(stuck_rows(&rig).await, 0);
 }
 
@@ -388,7 +390,10 @@ async fn delete_drains_deletes_the_pod_revokes_tokens_and_keeps_the_pvc(pool: Pg
         token_audit(&rig, row.name.as_str()).await,
         ["issue", "revoke"]
     );
-    assert_eq!(rig.store.live_for_owner(alice.get()).await.unwrap(), None);
+    assert_eq!(
+        rig.store.live_for_owner(alice.get()).await.unwrap(),
+        Vec::new()
+    );
 }
 
 #[sqlx::test]
