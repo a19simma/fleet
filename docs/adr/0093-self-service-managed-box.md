@@ -1,6 +1,6 @@
 # Self-service Managed Box creation
 
-Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089. Amended by ADR-0105, ADR-0111 and ADR-0119 (the partial unique index of migration 0060 is replaced by a cap of three in migration 0076; `ListMyBoxes` and a box name on `GetMyBox` are added).
+Status: Proposed 2026-11-20. Built and wired: `AddMyBox` and `GetMyBox` in `crates/fleet-server/src/service/my_box.rs`, migration `0062_box_self_service.sql` (`box_user_audit`), `fleet box add`, `fleet box status` and the `fleet box setup` wizard that calls them (`crates/fleet-cli/src/setup.rs`). The partial unique index is migration 0060. Inferred, not part of the design: a call with boxes off writes no audit row. Amends ADR-0088 (Phase 2 adds self-service create). Builds on ADR-0042, ADR-0069 and ADR-0089. Amended by ADR-0105, ADR-0111 and ADR-0119 (the partial unique index of migration 0060 is replaced by a cap of three in migration 0077; `ListMyBoxes` and a box name on `GetMyBox` are added).
 
 ## Context
 

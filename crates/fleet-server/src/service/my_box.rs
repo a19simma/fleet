@@ -12,7 +12,7 @@
 //! any transaction or platform call. The actor check, the create and the audit write each use
 //! their own short pool connection, and the whole attempt runs in a spawned task so a client
 //! that drops its request cannot lose the audit row of a box that was created. The cap is
-//! guarded by the trigger `managed_box_cap` of migration `0076` (ADR-0119). Every refusal
+//! guarded by the trigger `managed_box_cap` of migration `0077` (ADR-0119). Every refusal
 //! carries a fixed message: no client value reaches a status.
 
 use std::collections::{HashMap, VecDeque};

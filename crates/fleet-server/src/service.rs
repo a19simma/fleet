@@ -813,11 +813,17 @@ impl FleetWorker for FleetService {
         if owner.is_none() && name.is_own() {
             return Err(Status::permission_denied(OWN_BOX_NEEDS_BOX_TOKEN));
         }
+        let margin = self
+            .login_fanout_running()
+            .then_some(crate::fanout::CLAIM_MARGIN);
         let job = self
             .store
-            .claim_job_for(&name, owner)
+            .claim_job_gated(&name, owner, margin)
             .await
             .map_err(|err| worker_error(&err))?;
+        if let (None, Some(owner)) = (&job, owner.filter(|_| margin.is_some())) {
+            self.gate_fanout(name.as_str(), owner).await;
+        }
         if let Some(claimed) = &job {
             tracing::info!(
                 job_id = claimed.job_id.as_str(),

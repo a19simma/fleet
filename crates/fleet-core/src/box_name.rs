@@ -19,7 +19,7 @@ pub const BAD_CUSTOM_NAME_TEXT: &str = "box name must be 1 to 24 characters of a
 /// `ALREADY_EXISTS` text when a chosen box name is in use, whoever holds it.
 pub const NAME_TAKEN_TEXT: &str = "that box name is not available";
 
-/// Most live Managed Boxes one User owns (ADR-0119). Migration `0076` holds the same number.
+/// Most live Managed Boxes one User owns (ADR-0119). Migration `0077` holds the same number.
 pub const MAX_BOXES_PER_USER: usize = 3;
 
 /// `ALREADY_EXISTS` text when the owner already has [`MAX_BOXES_PER_USER`] live boxes.

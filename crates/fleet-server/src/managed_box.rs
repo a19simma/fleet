@@ -3,7 +3,7 @@
 //!
 //! [`ManagedBoxes`] creates a row for an owner, records the pod the server created, moves the
 //! state and reads rows. A user has at most [`MAX_BOXES_PER_USER`] live rows (ADR-0119): the
-//! trigger `managed_box_cap` of migration `0076` refuses another under a per-owner advisory
+//! trigger `managed_box_cap` of migration `0077` refuses another under a per-owner advisory
 //! lock, so concurrent inserts never pass the cap. The row name is `sbx-<six hex digits>`
 //! from [`mint_name`], or a name the owner chose, and `managed_box_name_key` keeps it unique.
 //! The integer id stays the key; nothing derives it from the name. The move to `ready` belongs

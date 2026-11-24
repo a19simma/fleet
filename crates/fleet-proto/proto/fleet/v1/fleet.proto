@@ -796,6 +796,9 @@ message Job {
   // Set by the server alone (ADR-0111). Unset for a Job with nothing to resume. The server
   // ignores it on input.
   optional ResumeInfo resume = 38;
+  // Set by the server alone (ADR-0121): the fixed reason a QUEUED Job was not claimed on the last
+  // box that asked, empty otherwise. The server ignores it on input.
+  string queue_reason = 39;
 }
 
 // The layer pins of one Job. `platform` is unset when the Job pins no Platform layer;
@@ -2359,6 +2362,11 @@ service FleetLogins {
   rpc RemoveLogin(RemoveLoginRequest) returns (RemoveLoginReply);
   // Per-user token. Sets the caller's own login cap of parallel Jobs (ADR-0116).
   rpc SetLoginCap(SetLoginCapRequest) returns (ClaudeLoginInfo);
+  // Per-user token. Sets how the caller's own login reaches the caller's other boxes (ADR-0121).
+  rpc SetLoginMode(SetLoginModeRequest) returns (ClaudeLoginInfo);
+  // Per-user token. Lists the mode, expiries, last pushes and failure count of the caller's own
+  // logins (ADR-0121). Never a credential.
+  rpc ListLoginFanout(ListLoginFanoutRequest) returns (ListLoginFanoutReply);
 }
 
 // How a login signs in (ADR-0116). UNSPECIFIED on a ReportLogin request keeps the stored value.
@@ -2427,6 +2435,39 @@ message SetLoginCapRequest {
   string name = 1;
   uint32 max_jobs = 2;
   bool force = 3;
+}
+
+// `mode` is SETUP_TOKEN or INTERACTIVE_FANOUT. INTERACTIVE_FANOUT needs the login bound to a
+// managed box and `FLEET_LOGIN_FANOUT` on (ADR-0121).
+message SetLoginModeRequest {
+  string name = 1;
+  FanoutMode mode = 2;
+}
+
+message ListLoginFanoutRequest {}
+
+message ListLoginFanoutReply {
+  repeated LoginFanoutInfo logins = 1;
+}
+
+// One login of the caller. `mode` is SETUP_TOKEN when the login has no fan-out row.
+message LoginFanoutInfo {
+  string name = 1;
+  FanoutMode mode = 2;
+  // The managed box the login signs in on. Empty in SETUP_TOKEN mode.
+  string login_box = 3;
+  // Expiry of the last derived credential.
+  optional uint64 expires_at_ms = 4;
+  // Derives that failed in a row.
+  uint32 derive_failures = 5;
+  repeated FanoutTargetInfo targets = 6;
+}
+
+// The credential installed on one box.
+message FanoutTargetInfo {
+  string box = 1;
+  uint64 expires_at_ms = 2;
+  uint64 pushed_at_ms = 3;
 }
 
 // `names` lists every login directory fleetd found under the logins root. A ready or auth_failed

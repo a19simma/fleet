@@ -49,6 +49,22 @@ pub enum LoginsAction {
         #[arg(allow_hyphen_values = true)]
         name: String,
     },
+    /// Set how one of your logins reaches your other boxes: `setup-token`, or
+    /// `interactive-fanout` for the interactive sign-in pushed from its box (ADR-0121).
+    SetMode {
+        /// Login name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: String,
+        /// The mode to set.
+        #[arg(long, value_enum)]
+        mode: crate::login_fanout::LoginMode,
+    },
+    /// Show or manage the interactive login fan-out.
+    Fanout {
+        /// What to do.
+        #[command(subcommand)]
+        action: crate::login_fanout::FanoutAction,
+    },
 }
 
 /// A `fleet box` action.

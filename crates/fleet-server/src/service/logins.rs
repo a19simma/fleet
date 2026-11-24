@@ -9,9 +9,10 @@
 use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
-    ClaudeLoginInfo, FanoutMode, ListLoginsReply, ListLoginsRequest, LoginAuth, LoginState,
-    RemoveLoginReply, RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SyncLoginsReply,
-    SyncLoginsRequest,
+    ClaudeLoginInfo, FanoutMode, FanoutTargetInfo, ListLoginFanoutReply, ListLoginFanoutRequest,
+    ListLoginsReply, ListLoginsRequest, LoginAuth, LoginFanoutInfo, LoginState, RemoveLoginReply,
+    RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SetLoginModeRequest,
+    SyncLoginsReply, SyncLoginsRequest,
 };
 use tonic::{Request, Response, Status};
 
@@ -290,5 +291,94 @@ impl FleetLogins for FleetService {
             .await
             .map(|row| Response::new(info_of(row)))
             .map_err(status_of)
+    }
+
+    async fn set_login_mode(
+        &self,
+        request: Request<SetLoginModeRequest>,
+    ) -> Result<Response<ClaudeLoginInfo>, Status> {
+        let user = user_of(&request)?;
+        let message = request.get_ref();
+        let name = LoginName::new(&message.name)
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        let Ok(mode @ (FanoutMode::SetupToken | FanoutMode::InteractiveFanout)) =
+            FanoutMode::try_from(message.mode)
+        else {
+            return Err(Status::invalid_argument(crate::fanout::LOGIN_MODE_INVALID));
+        };
+        let fanout = crate::fanout::FanoutStore::new(self.store.pool().clone());
+        let login_box = fanout
+            .login_box_of(user, &name)
+            .await
+            .map_err(|_| Status::internal(LOGIN_STORE_FAILED))?
+            .ok_or_else(|| Status::not_found(LOGIN_NOT_FOUND))?;
+        let stored = if mode == FanoutMode::InteractiveFanout {
+            if !self.login_fanout_running() {
+                return Err(Status::failed_precondition(crate::fanout::FANOUT_OFF));
+            }
+            let enabled = match login_box {
+                Some(box_name) if box_name.starts_with("sbx-") => {
+                    fanout.enable(user, &name, &box_name).await
+                }
+                _ => Ok(false),
+            };
+            match enabled {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    return Err(Status::failed_precondition(
+                        crate::fanout::FANOUT_NEEDS_MANAGED_BOX,
+                    ));
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            fanout.disable(user, &name).await
+        };
+        stored.map_err(|_| Status::internal(LOGIN_STORE_FAILED))?;
+        tracing::info!(login = name.as_str(), "login mode set");
+        let row = Logins::new(self.store.pool().clone())
+            .list(user)
+            .await
+            .map_err(status_of)?
+            .into_iter()
+            .find(|row| row.name == name.as_str())
+            .ok_or_else(|| Status::not_found(LOGIN_NOT_FOUND))?;
+        Ok(Response::new(info_of(row)))
+    }
+
+    async fn list_login_fanout(
+        &self,
+        request: Request<ListLoginFanoutRequest>,
+    ) -> Result<Response<ListLoginFanoutReply>, Status> {
+        let user = user_of(&request)?;
+        let ms = |value: i64| u64::try_from(value).unwrap_or(0);
+        let logins = crate::fanout::FanoutStore::new(self.store.pool().clone())
+            .status(user)
+            .await
+            .map_err(|_| Status::internal(LOGIN_STORE_FAILED))?
+            .into_iter()
+            .map(|login| LoginFanoutInfo {
+                name: login.name,
+                mode: if login.interactive {
+                    FanoutMode::InteractiveFanout
+                } else {
+                    FanoutMode::SetupToken
+                }
+                .into(),
+                login_box: login.login_box.unwrap_or_default(),
+                expires_at_ms: login.expires_at_ms.map(ms),
+                derive_failures: u32::try_from(login.derive_failures).unwrap_or(0),
+                targets: login
+                    .targets
+                    .into_iter()
+                    .map(|target| FanoutTargetInfo {
+                        r#box: target.box_name,
+                        expires_at_ms: ms(target.expires_at_ms),
+                        pushed_at_ms: ms(target.pushed_at_ms),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(Response::new(ListLoginFanoutReply { logins }))
     }
 }

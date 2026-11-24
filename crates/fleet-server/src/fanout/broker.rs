@@ -1,6 +1,8 @@
 //! The scheduler and the in-memory pipe between a derive and an install session.
 
-use std::time::Instant;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fleet_core::DerivedCredential;
 use sqlx::PgPool;
@@ -8,9 +10,24 @@ use tokio::time::{Instant as TokioInstant, interval_at};
 
 use super::store::{FanoutRow, FanoutStore, PushBoxes};
 use super::{
-    AUTH_FAILED_HINT, DERIVE_FAILURES_BEFORE_AUTH_FAILED, FanoutLimits, SessionError, Sessions,
-    expires_at_ms,
+    AUTH_FAILED_HINT, DERIVE_FAILURES_BEFORE_AUTH_FAILED, FanoutLimits, QUEUE_LOGIN_BOX_DOWN,
+    QUEUE_LOGIN_BOX_ONLY, QUEUE_PUSH_PENDING, SessionError, Sessions, expires_at_ms,
 };
+
+type PushKey = (i64, String, i64);
+
+struct InFlight {
+    set: Arc<Mutex<HashSet<PushKey>>>,
+    key: PushKey,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
 
 /// Why a push to one target was refused before any session opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +68,7 @@ pub struct Broker<S> {
     store: FanoutStore,
     sessions: S,
     limits: FanoutLimits,
+    in_flight: Arc<Mutex<HashSet<PushKey>>>,
 }
 
 fn millis(started: Instant) -> u64 {
@@ -59,16 +77,17 @@ fn millis(started: Instant) -> u64 {
 
 impl<S: Sessions> Broker<S> {
     /// Builds the broker over `pool`.
-    pub const fn new(pool: PgPool, sessions: S, limits: FanoutLimits) -> Self {
+    pub fn new(pool: PgPool, sessions: S, limits: FanoutLimits) -> Self {
         Self {
             store: FanoutStore::new(pool),
             sessions,
             limits,
+            in_flight: Arc::default(),
         }
     }
 
     /// Runs passes forever, one per [`FanoutLimits::interval`].
-    pub async fn run(self) {
+    pub async fn run(self: Arc<Self>) {
         let mut tick = interval_at(
             TokioInstant::now() + self.limits.interval,
             self.limits.interval,
@@ -140,6 +159,67 @@ impl<S: Sessions> Broker<S> {
         let mut report = PassReport::default();
         self.push(row, &[target_box_id], &mut report).await?;
         Ok(report)
+    }
+
+    /// Applies the claim gate for a box that found no Job: every queued Job of `owner_id` whose
+    /// login is in fan-out mode and whose token on `box_name` has less than `margin` left gets
+    /// a fixed queue reason. A login box that is `ready` starts a push to `box_name` in the
+    /// background, one at a time per login and box, so the claim never waits on a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn gate(
+        self: &Arc<Self>,
+        box_name: &str,
+        owner_id: i64,
+        margin: Duration,
+    ) -> Result<(), sqlx::Error> {
+        let gated = self.store.gated(box_name, owner_id, margin).await?;
+        let (mut pending, mut down, mut login_box_only) = (Vec::new(), Vec::new(), Vec::new());
+        for job in gated {
+            if job.target_box_id == job.row.login_box_id {
+                login_box_only.push(job.job_id);
+            } else if job.login_box_state != "ready" {
+                down.push(job.job_id);
+            } else {
+                self.push_in_background(&job.row, job.target_box_id);
+                pending.push(job.job_id);
+            }
+        }
+        for (reason, ids) in [
+            (QUEUE_PUSH_PENDING, pending),
+            (QUEUE_LOGIN_BOX_DOWN, down),
+            (QUEUE_LOGIN_BOX_ONLY, login_box_only),
+        ] {
+            if !ids.is_empty() {
+                self.store.set_queue_reason(&ids, reason).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_in_background(self: &Arc<Self>, row: &FanoutRow, target: i64) {
+        let key = (row.owner_id, row.login_name.as_str().to_owned(), target);
+        let inserted = self
+            .in_flight
+            .lock()
+            .is_ok_and(|mut set| set.insert(key.clone()));
+        if !inserted {
+            return;
+        }
+        let guard = InFlight {
+            set: Arc::clone(&self.in_flight),
+            key,
+        };
+        let broker = Arc::clone(self);
+        let row = row.clone();
+        tokio::spawn(async move {
+            if let Err(error) = broker.ensure_fresh(&row, target).await {
+                tracing::error!(%error, "login fan-out claim push failed");
+            }
+            drop(guard);
+        });
     }
 
     async fn derive(

@@ -1,6 +1,6 @@
 # Box set per user
 
-Status: Proposed 2026-11-24. Built in the server and CLI: migration `0076`, the cap in the store and manager, `ListMyBoxes`, the optional box name on `GetMyBox`, the shell home target and `fleet exec --box`. Not built: pod and volume builders for a second box, reconciler creation on demand, claim by any owned box, login seeding. Not run against a database in the sandbox. Amends 0087, 0088 and 0093. Builds on 0109.
+Status: Proposed 2026-11-24. Built in the server and CLI: migration `0077`, the cap in the store and manager, `ListMyBoxes`, the optional box name on `GetMyBox`, the shell home target and `fleet exec --box`. Not built: pod and volume builders for a second box, reconciler creation on demand, claim by any owned box, login seeding. Not run against a database in the sandbox. Amends 0087, 0088 and 0093. Builds on 0109.
 
 ## Context
 
@@ -9,7 +9,7 @@ A hosted box runs one Job at a time (ADR-0109), so a User who wants several Jobs
 ## Decision
 
 - **A box set.** A User owns up to `MAX_BOXES_PER_USER` (3) live Managed Boxes. A row is live in any state except `gone`, `failed_start` and `lost`. A `paused` row counts, so pausing a box does not free a place.
-- **One enforcement point.** Migration `0076` drops `managed_box_one_live_per_owner` and adds the trigger `managed_box_cap` on `INSERT`. The trigger takes `pg_advisory_xact_lock` on the owner, counts the owner's live rows and raises `unique_violation` on constraint `managed_box_live_cap` when the count is already at the cap. Concurrent adds of one owner queue on the lock, so the second sees the first one's row after it commits. The constant lives in the trigger and in `MAX_BOXES_PER_USER`, and a test adds up to the cap and one more.
+- **One enforcement point.** Migration `0077` drops `managed_box_one_live_per_owner` and adds the trigger `managed_box_cap` on `INSERT`. The trigger takes `pg_advisory_xact_lock` on the owner, counts the owner's live rows and raises `unique_violation` on constraint `managed_box_live_cap` when the count is already at the cap. Concurrent adds of one owner queue on the lock, so the second sees the first one's row after it commits. The constant lives in the trigger and in `MAX_BOXES_PER_USER`, and a test adds up to the cap and one more.
 - **Keys and names.** `managed_box.id` stays the key and `managed_box_name_key` keeps names unique across all owners. A box keeps its name for life.
 - **Refusal.** An add at the cap answers `ALREADY_EXISTS` with the fixed text `you already have the most boxes allowed (3)`. The audit outcome stays `already_has_box`. The error variant keeps the name `OwnerHasLiveBox`, which now reads "the owner is at the cap".
 - **Reads.** `ListMyBoxes` returns every live box of the caller. `GetMyBox` takes an optional box name. With no name and one live box it answers as before. With no name and several it answers `FAILED_PRECONDITION` with a fixed text that lists the caller's own box names, oldest first. A name that is not the caller's answers `NOT_FOUND`, the same as an unknown name.

@@ -9,12 +9,16 @@ use std::future::{Future, ready};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fleet_core::{DERIVED_CREDENTIAL_MAX, DerivedCredential, LoginName};
+use fleet_core::{BoxName, DERIVED_CREDENTIAL_MAX, DerivedCredential, LoginName};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
-use fleet_proto::v1::{FanoutMode, LoginState, ReportLoginRequest};
-use fleet_server::auth::BoxCaller;
+use fleet_proto::v1::{
+    FanoutMode, ListLoginFanoutRequest, LoginState, ReportLoginRequest, SetLoginModeRequest,
+    SubmitJobRequest,
+};
+use fleet_server::auth::{BoxCaller, Caller};
 use fleet_server::fanout::{
-    Broker, FANOUT_OFF, FanoutLimits, FanoutStore, PushRefused, SessionError, Sessions,
+    Broker, CLAIM_MARGIN, FANOUT_OFF, FanoutLimits, FanoutStore, LOGIN_MODE_INVALID, PushRefused,
+    QUEUE_LOGIN_BOX_DOWN, QUEUE_LOGIN_BOX_ONLY, QUEUE_PUSH_PENDING, SessionError, Sessions,
 };
 use fleet_server::service::{FleetService, ShellLimits};
 use fleet_server::store::Store;
@@ -489,4 +493,253 @@ async fn a_setup_token_report_drops_the_fanout_row(pool: PgPool) {
             .await
             .unwrap()
     );
+}
+
+fn submit(key: &str) -> SubmitJobRequest {
+    SubmitJobRequest {
+        idempotency_key: key.to_owned(),
+        prompt: "p".to_owned(),
+        repo: "https://example.com/o/r.git".to_owned(),
+        base_ref: "main".to_owned(),
+        claude_login: "work".to_owned(),
+        ..SubmitJobRequest::default()
+    }
+}
+
+async fn box_name(rig: &Rig, id: i64) -> BoxName {
+    let name: String = sqlx::query_scalar("SELECT name FROM managed_box WHERE id = $1")
+        .bind(id)
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    BoxName::new(&name).unwrap()
+}
+
+async fn queue_login_job(rig: &Rig, key: &str) -> String {
+    Store::new(rig.pool.clone())
+        .submit_job_for(Some(rig.alice), &submit(key))
+        .await
+        .unwrap()
+        .job_id
+}
+
+async fn claim(rig: &Rig, bx: &BoxName, margin: Option<Duration>) -> Option<String> {
+    Store::new(rig.pool.clone())
+        .claim_job_gated(bx, Some(rig.alice), margin)
+        .await
+        .unwrap()
+        .map(|job| job.job_id)
+}
+
+async fn queue_reason(rig: &Rig, job_id: &str) -> String {
+    Store::new(rig.pool.clone())
+        .get_job(job_id)
+        .await
+        .unwrap()
+        .queue_reason
+}
+
+async fn eventually(mut done: impl AsyncFnMut() -> bool) {
+    let mut met = false;
+    for _ in 0..200 {
+        met = done().await;
+        if met {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(met, "condition not met within 5 s");
+}
+
+fn caller(user_id: i64) -> Caller {
+    Caller {
+        user_id,
+        is_admin: false,
+    }
+}
+
+fn set_mode(user_id: i64, mode: i32) -> Request<SetLoginModeRequest> {
+    let mut request = Request::new(SetLoginModeRequest {
+        name: "work".to_owned(),
+        mode,
+    });
+    request.extensions_mut().insert(caller(user_id));
+    request
+}
+
+async fn fanout_rows(rig: &Rig) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM login_fanout WHERE owner_id = $1")
+        .bind(rig.alice)
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn a_box_with_a_fresh_token_claims_and_a_box_without_one_gets_a_push_first(pool: PgPool) {
+    let (rig, _service) = rig(pool, true).await;
+    let fake = Fake::default();
+    let broker = Arc::new(broker(&rig, &fake));
+    let target = box_name(&rig, rig.targets[0]).await;
+    let job = queue_login_job(&rig, "gate-happy").await;
+    assert_eq!(claim(&rig, &target, Some(CLAIM_MARGIN)).await, None);
+    fake.queue(Ok(credential("tok-gate", TEN_HOURS_MS)));
+    broker
+        .gate(target.as_str(), rig.alice, CLAIM_MARGIN)
+        .await
+        .unwrap();
+    assert_eq!(queue_reason(&rig, &job).await, QUEUE_PUSH_PENDING);
+    eventually(async || fake.installs().iter().any(|(id, _)| *id == rig.targets[0])).await;
+    eventually(async || claim(&rig, &target, Some(CLAIM_MARGIN)).await.is_some()).await;
+    assert_eq!(queue_reason(&rig, &job).await, "");
+}
+
+#[sqlx::test]
+async fn a_token_inside_the_margin_keeps_the_job_queued(pool: PgPool) {
+    let (rig, _service) = rig(pool, true).await;
+    let fake = Fake::default();
+    fake.queue(Ok(credential("tok-short", 60 * 60 * 1000)));
+    broker(&rig, &fake).pass().await.unwrap();
+    let target = box_name(&rig, rig.targets[0]).await;
+    queue_login_job(&rig, "gate-short").await;
+    assert_eq!(claim(&rig, &target, Some(CLAIM_MARGIN)).await, None);
+    assert!(
+        claim(&rig, &target, None).await.is_some(),
+        "positive control: no margin, no gate"
+    );
+}
+
+#[sqlx::test]
+async fn a_login_in_setup_token_mode_is_claimed_without_a_token_on_the_box(pool: PgPool) {
+    let (rig, service) = rig(pool, true).await;
+    service
+        .report_login(report(
+            rig.alice,
+            &rig.login_box_name,
+            FanoutMode::SetupToken,
+        ))
+        .await
+        .unwrap();
+    let target = box_name(&rig, rig.targets[0]).await;
+    queue_login_job(&rig, "gate-mode-off").await;
+    assert!(claim(&rig, &target, Some(CLAIM_MARGIN)).await.is_some());
+}
+
+#[sqlx::test]
+async fn with_the_flag_off_the_claim_applies_no_gate(pool: PgPool) {
+    let (rig, _service) = rig(pool, true).await;
+    let target = box_name(&rig, rig.targets[0]).await;
+    queue_login_job(&rig, "gate-flag-off").await;
+    assert_eq!(claim(&rig, &target, Some(CLAIM_MARGIN)).await, None);
+    let off = Store::new(rig.pool.clone());
+    let service = FleetService::new(off).with_login_fanout(None);
+    assert!(!service.login_fanout_running());
+    assert!(claim(&rig, &target, None).await.is_some());
+}
+
+#[sqlx::test]
+async fn a_down_login_box_with_no_margin_left_refuses_with_a_fixed_reason(pool: PgPool) {
+    let (rig, _service) = rig(pool, true).await;
+    let fake = Fake::default();
+    let broker = Arc::new(broker(&rig, &fake));
+    let target = box_name(&rig, rig.targets[0]).await;
+    let job = queue_login_job(&rig, "gate-down").await;
+    sqlx::query("UPDATE managed_box SET state = 'draining' WHERE id = $1")
+        .bind(rig.login_box)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    broker
+        .gate(target.as_str(), rig.alice, CLAIM_MARGIN)
+        .await
+        .unwrap();
+    assert_eq!(queue_reason(&rig, &job).await, QUEUE_LOGIN_BOX_DOWN);
+    assert_eq!(fake.derive_count(), 0);
+    assert_eq!(claim(&rig, &target, Some(CLAIM_MARGIN)).await, None);
+}
+
+#[sqlx::test]
+async fn the_login_box_takes_no_job_of_a_login_in_fanout_mode(pool: PgPool) {
+    let (rig, _service) = rig(pool, true).await;
+    let fake = Fake::default();
+    let broker = Arc::new(broker(&rig, &fake));
+    let login_box = BoxName::new(&rig.login_box_name).unwrap();
+    let job = queue_login_job(&rig, "gate-login-box").await;
+    assert_eq!(claim(&rig, &login_box, Some(CLAIM_MARGIN)).await, None);
+    broker
+        .gate(login_box.as_str(), rig.alice, CLAIM_MARGIN)
+        .await
+        .unwrap();
+    assert_eq!(queue_reason(&rig, &job).await, QUEUE_LOGIN_BOX_ONLY);
+    assert_eq!(fake.derive_count(), 0);
+}
+
+#[sqlx::test]
+async fn the_owner_sets_the_login_mode_and_a_foreign_user_cannot(pool: PgPool) {
+    let (rig, service) = rig(pool, true).await;
+    service
+        .set_login_mode(set_mode(rig.alice, FanoutMode::SetupToken.into()))
+        .await
+        .unwrap();
+    assert_eq!(fanout_rows(&rig).await, 0);
+    let foreign = service
+        .set_login_mode(set_mode(rig.bob, FanoutMode::InteractiveFanout.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code(), Code::NotFound);
+    assert_eq!(fanout_rows(&rig).await, 0, "the foreign call wrote nothing");
+    service
+        .set_login_mode(set_mode(rig.alice, FanoutMode::InteractiveFanout.into()))
+        .await
+        .unwrap();
+    assert_eq!(fanout_rows(&rig).await, 1);
+    let invalid = service
+        .set_login_mode(set_mode(rig.alice, FanoutMode::Unspecified.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.message(), LOGIN_MODE_INVALID);
+}
+
+#[sqlx::test]
+async fn set_login_mode_to_fanout_is_refused_while_the_flag_is_off(pool: PgPool) {
+    let (rig, service) = rig(pool, false).await;
+    let refused = service
+        .set_login_mode(set_mode(rig.alice, FanoutMode::InteractiveFanout.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.code(), refused.message()),
+        (Code::FailedPrecondition, FANOUT_OFF)
+    );
+    assert_eq!(fanout_rows(&rig).await, 0);
+}
+
+#[sqlx::test]
+async fn the_fanout_status_lists_mode_expiry_failures_and_each_box_reached(pool: PgPool) {
+    let (rig, service) = rig(pool, true).await;
+    let fake = Fake::default();
+    fake.queue(Ok(credential("tok-status", TEN_HOURS_MS)));
+    broker(&rig, &fake).pass().await.unwrap();
+    let mut request = Request::new(ListLoginFanoutRequest {});
+    request.extensions_mut().insert(caller(rig.alice));
+    let reply = service
+        .list_login_fanout(request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.logins.len(), 1);
+    let login = reply.logins.first().unwrap();
+    assert_eq!(login.mode, i32::from(FanoutMode::InteractiveFanout));
+    assert_eq!(login.login_box, rig.login_box_name);
+    assert_eq!(login.derive_failures, 0);
+    assert_eq!(login.targets.len(), 2);
+    assert!(login.expires_at_ms.is_some());
+    let mut foreign = Request::new(ListLoginFanoutRequest {});
+    foreign.extensions_mut().insert(caller(rig.bob));
+    let theirs = service
+        .list_login_fanout(foreign)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(theirs.logins.len(), 0);
 }
