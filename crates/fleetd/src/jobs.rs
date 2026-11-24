@@ -836,6 +836,21 @@ pub(crate) fn login_status_runner(
     }))
 }
 
+/// The mid-job login refresh of a box that runs Login Jobs (ADR-0123), `None` without a logins
+/// root or `login_access`.
+fn login_refresh(
+    config: &Config,
+    run: &RunConfig,
+) -> Result<Option<Arc<dyn crate::auth_signal::LoginRefresh>>, Error> {
+    let (Some(access), Some(root)) = (run.login_access, run.logins_dir.as_deref()) else {
+        return Ok(None);
+    };
+    let runner = login_status_runner(config, access, root)?;
+    Ok(Some(Arc::new(crate::auth_signal::StatusRefresh::new(
+        runner,
+    ))))
+}
+
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {
     if config.agent_launcher != AgentLauncher::Systemd {
         return Ok(None);
@@ -1363,9 +1378,11 @@ pub(crate) fn build(
     let end = wired.end.on_end(book.end_hook());
     let (end, setup) =
         production_setup(config, end, delivery.as_ref(), gid, &wired.services, hosts);
+    let refresher = login_refresh(config, &run)?;
     let mut agent = AgentRunner::new(run, reporter, redactor)
         .with_hook_hub(shared.hub)
-        .with_launcher(launcher);
+        .with_launcher(launcher)
+        .with_login_refresh_opt(refresher);
     if let Some(preflight) = preflight {
         agent = agent.with_tool_preflight(preflight);
     }

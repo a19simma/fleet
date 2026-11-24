@@ -77,6 +77,10 @@ use crate::ask::{
     ASK_PROTOCOL, AskGate, AskGates, MCP_ALLOWED_TOOLS, init_reports_failure, mcp_config,
 };
 use crate::askpass;
+use crate::auth_signal::{
+    AuthWatch, Capped, ERR_LOGIN_EXPIRED, ERR_NO_SESSION, ERR_REFRESH_LIMIT, ERR_TOKEN_EXPIRED,
+    LoginRefresh, MAX_LOGIN_REFRESHES, Refresh, is_token_login, resume_spec,
+};
 use crate::cred::{CredentialBook, JobCredentials};
 use crate::env_setup::{ERR_SETUP, EnvSetup, PHASE_SETUP};
 use crate::feed::Feed;
@@ -98,6 +102,8 @@ use fleet_core::catalog::RunnerKind;
 use fleet_core::host::HostKind;
 use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_core::profile::pull::{Fetched, ProfileSource, SnapshotPolicy, SourceError, pull};
+#[cfg(test)]
+mod auth_refresh_tests;
 mod ci;
 #[cfg(test)]
 mod claude_limit_tests;
@@ -250,6 +256,9 @@ const PHASE: &str = "agent";
 
 /// The phase a job reports while an Ask is open.
 pub const PHASE_AWAITING_INPUT: &str = "AWAITING_INPUT";
+
+/// The phase a job reports while its login is refreshed after a 401 (ADR-0123).
+pub const PHASE_AWAITING_REFRESH: &str = "AWAITING_REFRESH";
 
 const MCP_IDLE_ENV: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
 const ERR_START: &str = "agent could not start";
@@ -918,6 +927,7 @@ pub struct AgentRunner<R> {
     gathered: Mutex<HashMap<String, Gathered>>,
     pub(crate) publishing: Mutex<HashMap<String, Arc<JobPublish>>>,
     asks: Option<AskGates>,
+    refresher: Option<Arc<dyn LoginRefresh>>,
 }
 
 #[derive(Debug, Default)]
@@ -1003,7 +1013,16 @@ impl<R: Reporter> AgentRunner<R> {
             timing: None,
             gathered: Mutex::new(HashMap::new()),
             publishing: Mutex::new(HashMap::new()),
+            refresher: None,
         }
+    }
+
+    /// Refreshes the login of a job whose run ended on a 401 and relaunches the agent with
+    /// `--resume` (ADR-0123). Without it a 401 ends the job as any other failed run.
+    #[must_use]
+    pub fn with_login_refresh_opt(mut self, refresher: Option<Arc<dyn LoginRefresh>>) -> Self {
+        self.refresher = refresher;
+        self
     }
 
     /// Captures a timing breakdown of each job and reports it through `wiring` just before the
@@ -1661,8 +1680,14 @@ impl<R: Reporter> AgentRunner<R> {
         shutdown: Shutdown,
         wrap: impl FnOnce(Child) -> W + Send,
     ) -> Result<AgentOutcome, RunError> {
-        self.run_launched(job, cwd, shutdown, move |spec| spawn_direct(&spec, wrap))
-            .await
+        let mut wrap = Some(wrap);
+        self.run_launched(job, cwd, shutdown, move |spec| {
+            wrap.take().map_or_else(
+                || Err(io::Error::other("the child wrapper is single-use")),
+                |wrap| spawn_direct(&spec, wrap),
+            )
+        })
+        .await
     }
 
     async fn run_launched(
@@ -1670,7 +1695,7 @@ impl<R: Reporter> AgentRunner<R> {
         job: &Job,
         cwd: &Path,
         shutdown: Shutdown,
-        launch: impl FnOnce(AgentSpec) -> io::Result<Launched> + Send,
+        launch: impl FnMut(AgentSpec) -> io::Result<Launched> + Send,
     ) -> Result<AgentOutcome, RunError> {
         let mut stream = Stream::new(
             &self.reporter,
@@ -1697,7 +1722,7 @@ impl<R: Reporter> AgentRunner<R> {
         cwd: &Path,
         shutdown: Shutdown,
         stream: &mut Stream<'_, R>,
-        launch: impl FnOnce(AgentSpec) -> io::Result<Launched> + Send,
+        mut launch: impl FnMut(AgentSpec) -> io::Result<Launched> + Send,
     ) -> Result<AgentOutcome, RunError> {
         if let Some(refusal) = self.agent_refusal(job) {
             return Ok(stream.fail(None, refusal).await);
@@ -1730,24 +1755,6 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(stop) = self.run_setup(job, shutdown.clone(), stream).await {
             return stop;
         }
-        Self::bind_limits(job, &stream.limits);
-        stream.limits.reopen();
-        let Launched {
-            stdout,
-            mut proc,
-            telemetry,
-        } = match launch(spec) {
-            Ok(launched) => launched,
-            Err(err) => {
-                tracing::warn!(
-                    program = %Path::new(&program).display(),
-                    kind = ?err.kind(),
-                    "agent could not be spawned"
-                );
-                return Ok(stream.fail(None, ERR_START).await);
-            }
-        };
-        let capture = self.start_capture(job, t0, telemetry).await;
         let gate = self.ask_gate(job);
         let mut ctl = Ctl {
             cwd: cwd.to_path_buf(),
@@ -1757,7 +1764,73 @@ impl<R: Reporter> AgentRunner<R> {
                 .as_ref()
                 .map(|gate| (Arc::clone(gate), gate.subscribe())),
         };
-        let end = self.drive(proc.as_mut(), stdout, stream, &mut ctl).await;
+        let first = spec;
+        let mut spec = first.clone();
+        let mut refreshes = 0;
+        loop {
+            Self::bind_limits(job, &stream.limits);
+            stream.limits.reopen();
+            let Launched {
+                stdout,
+                mut proc,
+                telemetry,
+            } = match launch(spec) {
+                Ok(launched) => launched,
+                Err(err) => {
+                    tracing::warn!(
+                        program = %Path::new(&program).display(),
+                        kind = ?err.kind(),
+                        "agent could not be spawned"
+                    );
+                    return Ok(stream.fail(None, ERR_START).await);
+                }
+            };
+            let capture = self.start_capture(job, t0, telemetry).await;
+            let end = self.drive(proc.as_mut(), stdout, stream, &mut ctl).await;
+            self.reap(job, proc.as_mut(), &end, capture).await;
+            stream.limits.mark_exit();
+            let status = match end {
+                Ok(status) => status,
+                Err(End::Timeout) => return Ok(stream.fail(None, ERR_TIMEOUT).await),
+                Err(End::Cancel) => {
+                    stream.cancelled().await;
+                    return Ok(AgentOutcome::Cancelled);
+                }
+                Err(End::Lost) => return Ok(AgentOutcome::Lost),
+                Err(End::Shutdown) => {
+                    stream.fail(None, ERR_SHUTDOWN).await;
+                    return Err(RunError);
+                }
+                Err(End::Wait) => {
+                    stream.fail(None, ERR_WAIT).await;
+                    return Err(RunError);
+                }
+            };
+            match self
+                .after_auth(job, stream, &first, status, refreshes, &mut ctl.shutdown)
+                .await
+            {
+                AuthStep::Resume(next) => {
+                    refreshes += 1;
+                    spec = *next;
+                    stream.set_phase(PHASE);
+                }
+                AuthStep::Stop(error) => return Ok(stream.fail(status.code(), error).await),
+                AuthStep::End(outcome) => return outcome,
+                AuthStep::Ignore => {
+                    return Ok(stream.exited(status.code(), proc.timed_out()).await);
+                }
+            }
+        }
+    }
+
+    async fn reap(
+        &self,
+        job: &Job,
+        proc: &mut dyn AgentProc,
+        end: &Result<ExitStatus, End>,
+        capture: Option<Capture>,
+    ) {
         if end.is_err() {
             proc.cancel_services();
         }
@@ -1767,23 +1840,73 @@ impl<R: Reporter> AgentRunner<R> {
         }
         proc.kill();
         let _ = proc.wait().await;
-        stream.limits.mark_exit();
         self.stop_capture(job, capture).await;
-        match end {
-            Ok(status) => Ok(stream.exited(status.code(), proc.timed_out()).await),
-            Err(End::Timeout) => Ok(stream.fail(None, ERR_TIMEOUT).await),
-            Err(End::Cancel) => {
-                stream.cancelled().await;
-                Ok(AgentOutcome::Cancelled)
-            }
-            Err(End::Lost) => Ok(AgentOutcome::Lost),
-            Err(End::Shutdown) => {
+    }
+
+    /// Decides what a run that ended with `status` means for the login (ADR-0123).
+    ///
+    /// Only a failed run whose stdout carried a 401 result acts. A setup-token login and a job
+    /// past [`MAX_LOGIN_REFRESHES`] stop with a fixed error. Otherwise the phase becomes
+    /// [`PHASE_AWAITING_REFRESH`], the lease is kept alive while the refresher runs, and a
+    /// refreshed login gives the spec that resumes the latest session. Without a refresher or a
+    /// login directory the run ends as any failed run.
+    async fn after_auth(
+        &self,
+        job: &Job,
+        stream: &mut Stream<'_, R>,
+        first: &AgentSpec,
+        status: ExitStatus,
+        refreshes: u32,
+        shutdown: &mut Shutdown,
+    ) -> AuthStep {
+        if status.success() || !stream.auth.take_unauthorized() {
+            return AuthStep::Ignore;
+        }
+        let (Ok(Some(dir)), Ok(name)) = (self.login_dir(job), LoginName::new(&job.claude_login))
+        else {
+            return AuthStep::Ignore;
+        };
+        if is_token_login(&dir) {
+            return AuthStep::Stop(ERR_TOKEN_EXPIRED);
+        }
+        let Some(login_refresh) = self.refresher.as_ref() else {
+            return AuthStep::Ignore;
+        };
+        if refreshes >= MAX_LOGIN_REFRESHES {
+            return AuthStep::Stop(ERR_REFRESH_LIMIT);
+        }
+        stream.set_phase(PHASE_AWAITING_REFRESH);
+        stream.announce().await;
+        let work = self.keep_alive(job, login_refresh.refresh(&name, &dir));
+        let guarded = tokio::select! {
+            guarded = work => guarded,
+            () = shutdown.requested() => {
                 stream.fail(None, ERR_SHUTDOWN).await;
-                Err(RunError)
+                return AuthStep::End(Err(RunError));
             }
-            Err(End::Wait) => {
-                stream.fail(None, ERR_WAIT).await;
-                Err(RunError)
+        };
+        match guarded {
+            Err(Interrupt::Lost) => AuthStep::End(Ok(AgentOutcome::Lost)),
+            Err(Interrupt::Cancelled) => {
+                stream.cancelled().await;
+                AuthStep::End(Ok(AgentOutcome::Cancelled))
+            }
+            Ok(Refresh::Dead) => AuthStep::Stop(ERR_LOGIN_EXPIRED),
+            Ok(Refresh::Refreshed) => {
+                stream.limits.forget_auth_failed();
+                let session = stream
+                    .auth
+                    .session()
+                    .or(stream.session.as_deref())
+                    .map(str::to_owned);
+                let Some(session) = session else {
+                    return AuthStep::Stop(ERR_NO_SESSION);
+                };
+                match resume_spec(first, &session, stream.auth.spent()) {
+                    Ok(next) => AuthStep::Resume(Box::new(next)),
+                    Err(Capped::Turns) => AuthStep::Stop(ERR_MAX_TURNS),
+                    Err(Capped::Budget) => AuthStep::Stop(ERR_BUDGET),
+                }
             }
         }
     }
@@ -2276,6 +2399,7 @@ impl<R: Reporter> AgentRunner<R> {
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         stream.observe_agent_line(line);
                         stream.note_session(line);
+                        stream.observe_auth(line);
                         if ctl.asks.is_some() && init_reports_failure(line) {
                             tracing::warn!("the ask MCP server failed to start");
                         }
@@ -2881,6 +3005,14 @@ struct Reply {
     result: Result<ReportJobReply, Status>,
 }
 
+/// What [`AgentRunner::after_auth`] decided for a run that ended.
+enum AuthStep {
+    Resume(Box<AgentSpec>),
+    Stop(&'static str),
+    End(Result<AgentOutcome, RunError>),
+    Ignore,
+}
+
 struct Stream<'a, R> {
     reporter: &'a R,
     job: &'a Job,
@@ -2902,6 +3034,7 @@ struct Stream<'a, R> {
     model: Option<String>,
     limits: LimitSink,
     session: Option<String>,
+    auth: AuthWatch,
 }
 
 /// True when `job` runs under a runner whose output the telemetry parser reads: Claude, and every
@@ -2909,6 +3042,14 @@ struct Stream<'a, R> {
 fn has_output_parser(job: &Job) -> bool {
     job.kind() == JobKind::Judge
         || crate::agent::resolve(&job.agent)
+            .is_some_and(|runner| runner.name() == crate::agent::CLAUDE)
+}
+
+/// True for a non-judge job under the Claude runner, the only run whose stdout the auth watch and
+/// the limit parser read.
+fn claude_agent_job(job: &Job) -> bool {
+    job.kind() != JobKind::Judge
+        && crate::agent::resolve(&job.agent)
             .is_some_and(|runner| runner.name() == crate::agent::CLAUDE)
 }
 
@@ -2968,6 +3109,22 @@ impl<'a, R: Reporter> Stream<'a, R> {
             model: carry.model,
             limits: carry.limits.unwrap_or_default(),
             session: None,
+            auth: AuthWatch::default(),
+        }
+    }
+
+    async fn announce(&mut self) {
+        if !self.lost
+            && let Err(status) = self.reporter.report(self.request(Vec::new())).await
+            && status.code() == Code::FailedPrecondition
+        {
+            self.lost = true;
+        }
+    }
+
+    fn observe_auth(&mut self, line: &[u8]) {
+        if claude_agent_job(self.job) {
+            self.auth.observe(line);
         }
     }
 
@@ -3010,10 +3167,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
     /// Only agent stdout reaches this, never setup, finish or note lines, and judge jobs and
     /// other agents are skipped, so no other output can mark the Credential.
     fn observe_agent_line(&self, line: &[u8]) {
-        let claude = self.job.kind() != JobKind::Judge
-            && crate::agent::resolve(&self.job.agent)
-                .is_some_and(|runner| runner.name() == crate::agent::CLAUDE);
-        if !claude {
+        if !claude_agent_job(self.job) {
             return;
         }
         if let Some(signal) = crate::limit::claude::parse_line(

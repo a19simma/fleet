@@ -152,10 +152,11 @@ async fn run_after(agent: &str, stdout: Vec<u8>, code: i32, exited_before: bool)
         stream.limits.mark_exit();
     }
     let (_trigger, shutdown) = Shutdown::channel();
+    let mut stdout = Some(stdout);
     let outcome = runner
         .run_stream(&job, dir.path(), shutdown, &mut stream, move |_spec| {
             Ok(Launched {
-                stdout: Box::new(io::Cursor::new(stdout)),
+                stdout: Box::new(io::Cursor::new(stdout.take().unwrap_or_default())),
                 proc: Box::new(Exits(ExitStatus::from_raw(code << 8))),
                 telemetry: None,
             })

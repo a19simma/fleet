@@ -17,6 +17,7 @@ pub mod ask;
 pub mod ask_mcp;
 mod ask_text;
 pub mod askpass;
+pub mod auth_signal;
 pub mod backoff;
 pub mod bg_command;
 pub mod broker;

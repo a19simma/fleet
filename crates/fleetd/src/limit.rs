@@ -258,6 +258,11 @@ impl Collector {
         self.exited = false;
     }
 
+    pub(crate) fn forget_auth_failed(&mut self) {
+        self.held
+            .retain(|_, held| !matches!(held.signal.reason, LimitReason::AuthFailed));
+    }
+
     pub(crate) fn blocked(&self) -> bool {
         self.held
             .values()
@@ -347,10 +352,16 @@ impl LimitSink {
 
     /// Clears the exit mark before the agent process starts, so its observations can block.
     ///
-    /// The runner calls it once per Job attempt, after setup and before launch. The finish
-    /// step never relaunches the agent. Observations kept earlier keep their own mark.
+    /// The runner calls it before every launch, the relaunch after a login refresh included
+    /// (ADR-0123). The finish step never relaunches the agent. Observations kept earlier keep their own mark.
     pub fn reopen(&self) {
         self.lock().reopen();
+    }
+
+    /// Drops every kept `auth_failed` observation. The runner calls it after a mid-job login
+    /// refresh (ADR-0123), so the 401 that was repaired never marks the login.
+    pub fn forget_auth_failed(&self) {
+        self.lock().forget_auth_failed();
     }
 
     /// True when a kept blocking observation came before agent exit: `exhausted`, or `disabled`
