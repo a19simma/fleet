@@ -31,6 +31,7 @@ pub mod repo;
 pub mod retro;
 pub mod setup;
 pub mod setup_token;
+pub mod signin_link;
 pub mod stats;
 pub mod telemetry;
 pub mod timing;

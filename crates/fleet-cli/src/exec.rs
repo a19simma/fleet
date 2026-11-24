@@ -38,6 +38,8 @@ use fleet_proto::v1::{
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+use crate::signin_link::{self, LinkScanner};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -404,6 +406,7 @@ pub(crate) struct Settings {
     pub(crate) interactive: bool,
     pub(crate) deadline: Option<Duration>,
     pub(crate) filter_output: bool,
+    pub(crate) claude_link: bool,
 }
 
 const FRAME_TOO_LARGE: &str = "the shell sent an oversized frame";
@@ -535,9 +538,18 @@ impl OutputFilter {
 struct Display<O> {
     out: O,
     filter: Option<OutputFilter>,
+    link: Option<LinkScanner>,
 }
 
 impl<O: AsyncWrite + Unpin> Display<O> {
+    fn new(out: O, settings: Settings) -> Self {
+        Self {
+            out,
+            filter: settings.filter_output.then(OutputFilter::default),
+            link: (settings.claude_link && settings.interactive).then(LinkScanner::default),
+        }
+    }
+
     async fn data(&mut self, bytes: &[u8]) -> Result<(), CliError> {
         if bytes.len() > SHELL_FRAME_MAX {
             return Err(CliError::Refused(FRAME_TOO_LARGE));
@@ -546,6 +558,9 @@ impl<O: AsyncWrite + Unpin> Display<O> {
         let shown = filtered.as_deref().unwrap_or(bytes);
         if !shown.is_empty() {
             self.out.write_all(shown).await?;
+            if let Some(url) = self.link.as_mut().and_then(|scanner| scanner.feed(shown)) {
+                self.out.write_all(&signin_link::render(&url)).await?;
+            }
             self.out.flush().await?;
         }
         Ok(())
@@ -731,10 +746,7 @@ where
     .map_err(|status| refuse_open(&status, chosen.job_id.is_some()))?
     .into_inner();
     guard.term.watch()?;
-    let mut display = Display {
-        out: output,
-        filter: settings.filter_output.then(OutputFilter::default),
-    };
+    let mut display = Display::new(output, settings);
     let mut flow = Flow {
         opened: false,
         resize_pending: false,
@@ -923,6 +935,7 @@ pub(crate) async fn open_home(
         interactive: tty,
         deadline,
         filter_output: true,
+        claude_link: true,
     };
     session(client, (&chosen, false), settings, console, typed_ahead).await
 }
@@ -1079,6 +1092,7 @@ pub(crate) async fn command(
         interactive: tty,
         deadline,
         filter_output: args.filters_output(),
+        claude_link: false,
     };
     run(shell, scrub, args, &mut picker, settings, console).await
 }
@@ -1393,6 +1407,7 @@ mod tests {
             interactive: false,
             deadline: None,
             filter_output: false,
+            claude_link: false,
         };
         let chosen = Chosen {
             box_name: String::new(),
@@ -1472,6 +1487,7 @@ mod tests {
             interactive: true,
             deadline: None,
             filter_output: false,
+            claude_link: false,
         };
         let args = ExecArgs {
             job_id: None,
@@ -1613,6 +1629,7 @@ mod tests {
             interactive: false,
             deadline: None,
             filter_output,
+            claude_link: false,
         };
         let chosen = Chosen {
             box_name: String::new(),
@@ -1743,6 +1760,44 @@ mod tests {
         let mut expected = b"ok\x1b]0;evil".to_vec();
         expected.extend_from_slice(TERMINAL_RESET);
         assert_eq!(raw, expected);
+    }
+
+    const SIGN_IN: &str =
+        "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&state=s3cret";
+
+    async fn shown(interactive: bool) -> String {
+        let settings = Settings {
+            interactive,
+            deadline: None,
+            filter_output: true,
+            claude_link: true,
+        };
+        let mut display = Display::new(Vec::new(), settings);
+        let chunks: [&[u8]; 3] = [
+            b"Use the url below\r\n\r\nhttps://claude.com/cai/oauth/auth",
+            b"orize?code=true&client_id=abc\r\n&state=s3cret\r\n",
+            b"\r\nPaste code here > ",
+        ];
+        for chunk in chunks {
+            display.data(chunk).await.unwrap();
+        }
+        String::from_utf8(display.out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_sign_in_url_is_printed_again_as_one_hyperlink_on_a_terminal() {
+        let out = shown(true).await;
+        let link =
+            format!("\x1b]8;;{SIGN_IN}\x1b\\Open Claude sign-in\x1b]8;;\x1b\\\r\n{SIGN_IN}\r\n");
+        assert_eq!(out.matches(&link).count(), 1, "{out:?}");
+        assert_eq!(out.matches("\x1b]8;;").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_sign_in_link_is_printed_without_a_terminal() {
+        let out = shown(false).await;
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(!out.contains(SIGN_IN), "{out:?}");
     }
 
     fn filtered(frames: &[&[u8]]) -> Vec<u8> {
