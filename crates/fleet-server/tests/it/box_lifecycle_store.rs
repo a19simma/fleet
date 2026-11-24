@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use fleet_server::ask::JobLease;
+use fleet_server::box_volume::{BoxVolumes, VolumeTtls};
 use fleet_server::checkpoint::{
     CheckpointBranch, CheckpointError, Checkpoints, ClaudeSessionId, CommitSha,
 };
@@ -12,7 +13,6 @@ use fleet_server::cred::users::{EnrolTtl, Users};
 use fleet_server::managed_box::{
     ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName, PodUid,
 };
-use fleet_server::owner_volume::{OwnerVolumes, VolumeTtls};
 use sqlx::PgPool;
 
 const UID_A: &str = "3f2b8c1e-9d4a-4e6f-8a1b-0c2d3e4f5a6b";
@@ -101,11 +101,9 @@ fn the_state_machine_has_exactly_the_planned_paused_edges() {
 }
 
 #[sqlx::test]
-async fn pause_and_resume_move_the_box_and_the_owner_clocks_and_set_state_refuses_both(
-    pool: PgPool,
-) {
+async fn pause_and_resume_move_the_box_and_its_clocks_and_set_state_refuses_both(pool: PgPool) {
     let boxes = ManagedBoxes::new(pool.clone());
-    let volumes = OwnerVolumes::new(pool.clone());
+    let volumes = BoxVolumes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     let row = ready(&pool, alice).await;
     assert_eq!(active_tokens(&pool).await, 1);
@@ -130,7 +128,7 @@ async fn pause_and_resume_move_the_box_and_the_owner_clocks_and_set_state_refuse
     let paused = boxes.pause(row.id, FUTURE).await.unwrap();
     assert_eq!(paused.state, ManagedBoxState::Paused);
     assert_eq!(active_tokens(&pool).await, 0);
-    let clocks = volumes.get(alice).await.unwrap().unwrap();
+    let clocks = volumes.get(row.id).await.unwrap().unwrap();
     assert!(clocks.scratch_expires_at.is_some());
     assert!(clocks.home_expires_at.is_some());
     assert!(clocks.paused_at.is_some());
@@ -146,7 +144,7 @@ async fn pause_and_resume_move_the_box_and_the_owner_clocks_and_set_state_refuse
     assert_eq!(resumed.state, ManagedBoxState::Creating);
     assert_eq!(
         volumes
-            .get(alice)
+            .get(row.id)
             .await
             .unwrap()
             .unwrap()
@@ -179,31 +177,32 @@ async fn a_paused_box_holds_no_slot_but_keeps_a_place_in_the_owners_set(pool: Pg
 }
 
 #[sqlx::test]
-async fn owner_clocks_expire_only_when_due_and_a_resume_wins_the_race(pool: PgPool) {
+async fn box_clocks_expire_only_when_due_and_a_resume_wins_the_race(pool: PgPool) {
     let boxes = ManagedBoxes::new(pool.clone());
-    let volumes = OwnerVolumes::new(pool.clone());
+    let volumes = BoxVolumes::new(pool.clone());
     let alice = user(&pool, "alice").await;
+    let first = boxes.create(alice, None).await.unwrap().id;
 
-    volumes.pod_gone(alice, FUTURE).await.unwrap();
+    volumes.pod_gone(first, FUTURE).await.unwrap();
     assert_eq!(volumes.scratch_due().await.unwrap().len(), 0);
-    assert!(!volumes.expire_scratch(alice).await.unwrap());
-    assert!(!volumes.expire_home(alice).await.unwrap());
+    assert!(!volumes.expire_scratch(first).await.unwrap());
+    assert!(!volumes.expire_home(first).await.unwrap());
     assert!(matches!(
         volumes.pod_gone(i64::MAX, FUTURE).await,
-        Err(ManagedBoxError::NoSuchOwner)
+        Err(ManagedBoxError::NoSuchBox)
     ));
 
-    volumes.pod_gone(alice, EXPIRED).await.unwrap();
-    assert_eq!(volumes.scratch_due().await.unwrap(), [alice]);
-    assert_eq!(volumes.home_due().await.unwrap(), [alice]);
-    volumes.pod_created(alice).await.unwrap();
-    assert!(!volumes.expire_scratch(alice).await.unwrap());
-    assert!(!volumes.expire_home(alice).await.unwrap());
+    volumes.pod_gone(first, EXPIRED).await.unwrap();
+    assert_eq!(volumes.scratch_due().await.unwrap(), [first]);
+    assert_eq!(volumes.home_due().await.unwrap(), [first]);
+    volumes.pod_created(first).await.unwrap();
+    assert!(!volumes.expire_scratch(first).await.unwrap());
+    assert!(!volumes.expire_home(first).await.unwrap());
 
     let row = paused(&pool, alice, EXPIRED).await;
-    assert!(volumes.expire_scratch(alice).await.unwrap());
-    assert!(!volumes.expire_scratch(alice).await.unwrap());
-    assert!(volumes.expire_home(alice).await.unwrap());
+    assert!(volumes.expire_scratch(row.id).await.unwrap());
+    assert!(!volumes.expire_scratch(row.id).await.unwrap());
+    assert!(volumes.expire_home(row.id).await.unwrap());
     let gone = boxes.get(row.id).await.unwrap().unwrap();
     assert_eq!(gone.state, ManagedBoxState::Gone);
     assert_eq!(gone.retire_reason.as_deref(), Some("home_expired"));
@@ -212,10 +211,40 @@ async fn owner_clocks_expire_only_when_due_and_a_resume_wins_the_race(pool: PgPo
     let bob = user(&pool, "bob").await;
     let row = paused(&pool, bob, EXPIRED).await;
     boxes.resume(row.id).await.unwrap();
-    assert!(!volumes.expire_home(bob).await.unwrap());
+    assert!(!volumes.expire_home(row.id).await.unwrap());
     assert_eq!(
         boxes.get(row.id).await.unwrap().unwrap().state,
         ManagedBoxState::Creating
+    );
+}
+
+#[sqlx::test]
+async fn two_boxes_of_one_owner_keep_separate_clocks_and_pause_state(pool: PgPool) {
+    let boxes = ManagedBoxes::new(pool.clone());
+    let volumes = BoxVolumes::new(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let first = ready(&pool, alice).await;
+    let second = ready(&pool, alice).await;
+    assert_ne!(first.id, second.id);
+
+    boxes.set_pause_deadline(first.id, Some(0)).await.unwrap();
+    boxes.pause(first.id, EXPIRED).await.unwrap();
+    assert_eq!(
+        boxes.get(second.id).await.unwrap().unwrap().state,
+        ManagedBoxState::Ready
+    );
+    assert_eq!(volumes.get(second.id).await.unwrap(), None);
+    assert_eq!(active_tokens(&pool).await, 1);
+
+    assert_eq!(volumes.home_due().await.unwrap(), [first.id]);
+    assert!(volumes.expire_home(first.id).await.unwrap());
+    assert_eq!(
+        boxes.get(first.id).await.unwrap().unwrap().state,
+        ManagedBoxState::Gone
+    );
+    assert_eq!(
+        boxes.get(second.id).await.unwrap().unwrap().state,
+        ManagedBoxState::Ready
     );
 }
 

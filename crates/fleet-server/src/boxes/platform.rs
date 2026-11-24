@@ -9,7 +9,7 @@
 
 use std::future::Future;
 
-use super::spec::{BoxSpec, ManagedBoxName, OwnerId};
+use super::spec::{BoxId, BoxSpec, ManagedBoxName};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -141,16 +141,16 @@ impl std::ops::Deref for PodList {
     }
 }
 
-/// Which per-owner claim [`BoxPlatform::get_pvc_state`] asks about.
+/// Which per-box claim [`BoxPlatform::get_pvc_state`] asks about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeKind {
-    /// The persistent home, `home-<id>`.
+    /// The persistent home, `home-<box id>`.
     Home,
-    /// The persistent scratch, `scratch-<id>`.
+    /// The persistent scratch, `scratch-<box id>`.
     Scratch,
 }
 
-/// What a per-owner claim looks like to the reconciler.
+/// What a per-box claim looks like to the reconciler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PvcState {
     /// No claim, or one that is `Terminating`: it is going and must not be reused.
@@ -165,7 +165,7 @@ pub enum PvcState {
 
 /// What the reconciler needs from the cluster. Implemented by [`KubePlatform`] and `FakePlatform`.
 pub trait BoxPlatform: Send + Sync {
-    /// Creates the owner's home PVC. An existing PVC is success.
+    /// Creates the box's home PVC. An existing PVC is success.
     fn ensure_home_pvc(
         &self,
         spec: &BoxSpec,
@@ -183,30 +183,30 @@ pub trait BoxPlatform: Send + Sync {
         name: &ManagedBoxName,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
-    /// Deletes the owner's home PVC. A missing PVC is success.
+    /// Deletes the box's home PVC. A missing PVC is success.
     fn delete_home_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
-    /// Creates the owner's scratch PVC (`scratch-<id>`). An existing PVC is success.
+    /// Creates the box's scratch PVC (`scratch-<box id>`). An existing PVC is success.
     fn ensure_scratch_pvc(
         &self,
         spec: &BoxSpec,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
-    /// Deletes the owner's scratch PVC and its volume. The bound PV's reclaim policy is patched
+    /// Deletes the box's scratch PVC and its volume. The bound PV's reclaim policy is patched
     /// to `Delete` first, then the claim is deleted, so the volume goes with it and does not
     /// linger `Released`. A missing or `Terminating` PVC is success.
     fn delete_scratch_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
-    /// The state of one per-owner claim. A `Terminating` claim reads as [`PvcState::Absent`].
+    /// The state of one per-box claim. A `Terminating` claim reads as [`PvcState::Absent`].
     fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send;
 

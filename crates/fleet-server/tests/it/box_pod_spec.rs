@@ -14,8 +14,8 @@ fn config() -> BoxesConfig {
     BoxesConfig::new(BoxesSettings::defaults(IMAGE)).unwrap()
 }
 
-fn spec(name: &str, owner: i64) -> BoxSpec {
-    BoxSpec::new(name, owner).unwrap()
+fn spec(name: &str, box_id: i64, owner: i64) -> BoxSpec {
+    BoxSpec::new(name, box_id, owner).unwrap()
 }
 
 fn manifest(value: &impl serde::Serialize) -> Value {
@@ -133,7 +133,7 @@ fn volumes_golden() -> Value {
               {
                 "name": "home",
                 "persistentVolumeClaim": {
-                  "claimName": "home-42"
+                  "claimName": "home-7"
                 }
               }
             ]
@@ -179,11 +179,11 @@ fn the_default_pod_manifest_is_pinned() {
         "volumes": volumes_golden()
       }
     });
-    assert_eq!(manifest(&pod(&spec("sbx-7", 42), &config())), want);
+    assert_eq!(manifest(&pod(&spec("sbx-7", 7, 42), &config())), want);
 }
 
 #[test]
-fn the_home_pvc_manifest_is_pinned_and_shared_by_the_boxes_of_one_owner() {
+fn the_home_pvc_manifest_is_pinned_and_each_box_of_one_owner_gets_its_own() {
     let want = json!({
       "apiVersion": "v1",
       "kind": "PersistentVolumeClaim",
@@ -191,7 +191,7 @@ fn the_home_pvc_manifest_is_pinned_and_shared_by_the_boxes_of_one_owner() {
         "labels": {
           "fleet.dev/owner": "a6bb133cb1e3638ad7b8a3ff0539668e"
         },
-        "name": "home-42",
+        "name": "home-7",
         "namespace": "fleet-boxes"
       },
       "spec": {
@@ -207,11 +207,12 @@ fn the_home_pvc_manifest_is_pinned_and_shared_by_the_boxes_of_one_owner() {
         "volumeMode": "Filesystem"
       }
     });
-    assert_eq!(manifest(&home_pvc(&spec("sbx-7", 42), &config())), want);
-    assert_eq!(
-        manifest(&home_pvc(&spec("sbx-1", 5), &config())),
-        manifest(&home_pvc(&spec("sbx-2", 5), &config())),
-    );
+    assert_eq!(manifest(&home_pvc(&spec("sbx-7", 7, 42), &config())), want);
+    let first = manifest(&home_pvc(&spec("sbx-1", 1, 5), &config()));
+    let second = manifest(&home_pvc(&spec("sbx-2", 2, 5), &config()));
+    assert_eq!(first["metadata"]["name"], "home-1");
+    assert_eq!(second["metadata"]["name"], "home-2");
+    assert_eq!(first["metadata"]["labels"], second["metadata"]["labels"]);
 }
 
 #[test]
@@ -230,7 +231,7 @@ fn settings_flow_into_the_pod_and_the_pvc() {
     settings.image_pull_secret = "pull".into();
     settings.termination_grace_seconds = 90;
     let config = BoxesConfig::new(settings).unwrap();
-    let pod_json = manifest(&pod(&spec("sbx-7", 42), &config)).to_string();
+    let pod_json = manifest(&pod(&spec("sbx-7", 7, 42), &config)).to_string();
     for want in [
         "\"namespace\":\"other-ns\"",
         "\"serviceAccountName\":\"other-sa\"",
@@ -246,7 +247,7 @@ fn settings_flow_into_the_pod_and_the_pvc() {
     ] {
         assert!(pod_json.contains(want), "{want}");
     }
-    let pvc_json = manifest(&home_pvc(&spec("sbx-7", 42), &config)).to_string();
+    let pvc_json = manifest(&home_pvc(&spec("sbx-7", 7, 42), &config)).to_string();
     for want in [
         "\"namespace\":\"other-ns\"",
         "\"storage\":\"3Gi\"",
@@ -262,7 +263,7 @@ fn guest_urls_become_the_container_env() {
     settings.server_url = Some("https://fleet.example".into());
     settings.enrol_url = Some("https://fleet-enrol.example".into());
     let pod = manifest(&pod(
-        &spec("sbx-7", 42),
+        &spec("sbx-7", 7, 42),
         &BoxesConfig::new(settings).unwrap(),
     ));
     assert_eq!(
@@ -281,5 +282,5 @@ fn guest_urls_become_the_container_env() {
 }
 
 fn pod_default() -> k8s_openapi::api::core::v1::Pod {
-    pod(&spec("sbx-7", 42), &config())
+    pod(&spec("sbx-7", 7, 42), &config())
 }

@@ -309,16 +309,16 @@ impl Default for LifecycleConfig {
         Self {
             pause_after_ask_secs: DEFAULT_PAUSE_AFTER_ASK_SECS,
             pause_after_idle_secs: DEFAULT_PAUSE_AFTER_IDLE_SECS,
-            scratch_ttl_secs: crate::owner_volume::DEFAULT_SCRATCH_TTL_SECS,
-            home_ttl_secs: crate::owner_volume::DEFAULT_HOME_TTL_SECS,
+            scratch_ttl_secs: crate::box_volume::DEFAULT_SCRATCH_TTL_SECS,
+            home_ttl_secs: crate::box_volume::DEFAULT_HOME_TTL_SECS,
         }
     }
 }
 
 impl LifecycleConfig {
     /// The owner volume clocks that start when a pod goes away.
-    pub const fn volume_ttls(&self) -> crate::owner_volume::VolumeTtls {
-        crate::owner_volume::VolumeTtls {
+    pub const fn volume_ttls(&self) -> crate::box_volume::VolumeTtls {
+        crate::box_volume::VolumeTtls {
             scratch_secs: self.scratch_ttl_secs,
             home_secs: self.home_ttl_secs,
         }
@@ -591,7 +591,7 @@ impl BoxesConfig {
         self.scratch_access_mode
     }
 
-    /// Whether scratch is one persistent claim per owner instead of an ephemeral volume.
+    /// Whether scratch is one persistent claim per box instead of an ephemeral volume.
     pub const fn scratch_persistent(&self) -> bool {
         self.scratch_persistent
     }

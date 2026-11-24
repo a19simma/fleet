@@ -18,7 +18,7 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 
 ## Persistent scratch (ADR-0111)
 
-With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the owner's claim `scratch-<id>` (`Block`, at most 15Gi, `ReadWriteOncePod`, label `fleet.simonmalm.com/owner`) as `/dev/docker-data`. Without the flag the pod keeps the ephemeral volume, so apply `admission-policy.yaml` and `pv-reclaim.yaml` before the flag goes on and keep the ephemeral rule until every box runs the new pod.
+With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the box's claim `scratch-<box id>` (`Block`, at most 15Gi, `ReadWriteOncePod`, label `fleet.simonmalm.com/owner`) as `/dev/docker-data`. Without the flag the pod keeps the ephemeral volume, so apply `admission-policy.yaml` and `pv-reclaim.yaml` before the flag goes on and keep the ephemeral rule until every box runs the new pod.
 
 Deletion: the lvm class stays `Retain` because other workloads use it. fleet-server patches the bound PV to `Delete`, then deletes the claim. `pv-reclaim.yaml` is the whole of that authority.
 

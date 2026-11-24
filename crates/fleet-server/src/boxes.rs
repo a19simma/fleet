@@ -20,4 +20,4 @@ pub use platform::{
     BoxPlatform, CreatedPod, KubePlatform, MAX_LISTED_PODS, PlatformError, PodInfo, PodList,
     PodPhase, PvcState, VolumeKind,
 };
-pub use spec::{BoxSpec, ManagedBoxName, OwnerId, SpecError};
+pub use spec::{BoxId, BoxSpec, ManagedBoxName, OwnerId, SpecError};

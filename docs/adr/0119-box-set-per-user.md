@@ -1,6 +1,6 @@
 # Box set per user
 
-Status: Proposed 2026-11-24. Built in the server and CLI: migration `0077`, the cap in the store and manager, `ListMyBoxes`, the optional box name on `GetMyBox`, the shell home target and `fleet exec --box`. Not built: pod and volume builders for a second box, reconciler creation on demand, claim by any owned box, login seeding. Not run against a database in the sandbox. Amends 0087, 0088 and 0093. Builds on 0109.
+Status: Proposed 2026-11-24. Built in the server and CLI: migration `0077`, the cap in the store and manager, `ListMyBoxes`, the optional box name on `GetMyBox`, the shell home target and `fleet exec --box`. Built by ADR-0126: per-box volumes and clocks, so a second box starts. Not built: reconciler creation on demand, claim by any owned box, login seeding. Not run against a database in the sandbox. Amends 0087, 0088 and 0093. Builds on 0109.
 
 ## Context
 
@@ -28,6 +28,5 @@ A hosted box runs one Job at a time (ADR-0109), so a User who wants several Jobs
 
 - Two `AddMyBox` calls of one User race on the advisory lock and one of them gets the refusal text. Different Users never wait on each other.
 - The per-User add window of `DEFAULT_ADDS_PER_USER` (3) equals the cap. A User who fills the set uses the whole hourly window.
-- Inferred, not part of the design: the home and scratch volumes are `home-<owner id>` and `scratch-<owner id>`, `ReadWriteOncePod` (ADR-0111, the homelab admission policy allows only these two names). A second pod of one owner cannot mount them while the first runs, so a second box needs per-box volume names, which the pod and volume lane has to add together with the admission policy. Until then a second box starts and fails to start.
-- The lifecycle queries keyed by owner (`has_active_pod`, `paused_name`) and the owner volume clocks still treat the owner as one unit. The lane that builds per-box volumes revisits them.
+- The home and scratch volumes are per box, `home-<box id>` and `scratch-<box id>`, and the lifecycle clocks are per box (ADR-0126, which replaces the owner-keyed volumes and clocks this ADR first recorded as a gap).
 - Login fan-out (ADR-0121) no longer needs to drop the index in its tests.

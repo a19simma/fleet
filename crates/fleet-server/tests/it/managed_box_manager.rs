@@ -13,9 +13,9 @@ use tokio::time::{sleep, timeout};
 
 use fleet_server::boxes::platform::fake::Op;
 use fleet_server::boxes::{
-    BOX_SLOTS, BOXES_LOCK_KEY, BoxManager, BoxManagerError, BoxPlatform, BoxSpec, BoxesConfig,
-    BoxesSettings, CreatedPod, FakePlatform, ManagedBoxName, OwnerId, PlatformError, PodList,
-    PodPhase, PvcState, ReconcileReport, START_BOUND_SECS, VolumeKind, run_reconciler,
+    BOX_SLOTS, BOXES_LOCK_KEY, BoxId, BoxManager, BoxManagerError, BoxPlatform, BoxSpec,
+    BoxesConfig, BoxesSettings, CreatedPod, FakePlatform, ManagedBoxName, OwnerId, PlatformError,
+    PodList, PodPhase, PvcState, ReconcileReport, START_BOUND_SECS, VolumeKind, run_reconciler,
 };
 use fleet_server::cred::admin::{AdminCommand, run};
 use fleet_server::cred::users::{EnrolTtl, Users};
@@ -64,9 +64,9 @@ impl BoxPlatform for Probe {
 
     fn delete_home_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.inner.delete_home_pvc(owner)
+        self.inner.delete_home_pvc(box_id)
     }
 
     fn list_pods(&self) -> impl Future<Output = Result<PodList, PlatformError>> + Send {
@@ -82,17 +82,17 @@ impl BoxPlatform for Probe {
 
     fn delete_scratch_pvc(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        self.inner.delete_scratch_pvc(owner)
+        self.inner.delete_scratch_pvc(box_id)
     }
 
     fn get_pvc_state(
         &self,
-        owner: OwnerId,
+        box_id: BoxId,
         kind: VolumeKind,
     ) -> impl Future<Output = Result<PvcState, PlatformError>> + Send {
-        self.inner.get_pvc_state(owner, kind)
+        self.inner.get_pvc_state(box_id, kind)
     }
 }
 
@@ -201,8 +201,12 @@ fn pod_name(row: &ManagedBox) -> ManagedBoxName {
     ManagedBoxName::new(row.name.as_str()).unwrap()
 }
 
-fn spec_for(name: &str, owner: i64) -> BoxSpec {
-    BoxSpec::new(name, owner).unwrap()
+fn bid(row: &ManagedBox) -> BoxId {
+    BoxId::new(row.id).unwrap()
+}
+
+fn spec_for(name: &str, box_id: i64, owner: i64) -> BoxSpec {
+    BoxSpec::new(name, box_id, owner).unwrap()
 }
 
 #[sqlx::test]
@@ -215,7 +219,7 @@ async fn create_makes_the_pvc_the_pod_and_records_it(pool: PgPool) {
     assert_eq!(row.pod_name.as_deref(), Some(row.name.as_str()));
     assert!(row.pod_uid.as_deref().is_some_and(|uid| !uid.is_empty()));
     assert_eq!(rig.fake.pod_names(), [row.name.as_str().to_owned()]);
-    assert!(rig.fake.has_home_pvc(alice));
+    assert!(rig.fake.has_home_pvc(bid(&row)));
     assert_eq!(
         rig.fake.calls(),
         [Op::ListPods, Op::EnsureHomePvc, Op::CreatePod]
@@ -265,7 +269,6 @@ async fn the_slot_cap_refuses_before_any_row_or_platform_call(pool: PgPool) {
         "{refused:?}"
     );
     assert_eq!(rig.fake.calls().len(), calls + 1);
-    assert!(!rig.fake.has_home_pvc(bob));
     assert_eq!(rig.store.list_for_owner(bob.get()).await.unwrap(), []);
     rig.manager.delete_box(first.id).await.unwrap();
     rig.manager.create_for_user(bob, None).await.unwrap();
@@ -311,7 +314,7 @@ async fn a_failing_pod_create_after_the_pvc_cleans_up_and_keeps_the_pvc(pool: Pg
     let rows = rig.store.list_for_owner(alice.get()).await.unwrap();
     assert_eq!(rows[0].state, ManagedBoxState::FailedStart);
     assert_eq!(rows[0].retire_reason.as_deref(), Some("create_failed"));
-    assert!(rig.fake.has_home_pvc(alice));
+    assert!(rig.fake.has_home_pvc(bid(&rows[0])));
     assert_eq!(
         rig.fake.calls(),
         [
@@ -383,7 +386,7 @@ async fn delete_drains_deletes_the_pod_revokes_tokens_and_keeps_the_pvc(pool: Pg
     assert_eq!(gone.state, ManagedBoxState::Gone);
     assert_eq!(gone.retire_reason.as_deref(), Some("deleted"));
     assert_eq!(rig.fake.pod_names(), Vec::<String>::new());
-    assert!(rig.fake.has_home_pvc(alice));
+    assert!(rig.fake.has_home_pvc(bid(&row)));
     assert!(!rig.fake.calls().contains(&Op::DeleteHomePvc));
     assert_eq!(active_tokens(&rig, row.name.as_str()).await, 0);
     assert_eq!(
@@ -639,7 +642,7 @@ async fn reconcile_deletes_labelled_pods_with_no_live_row(pool: PgPool) {
     let rig = rig(pool);
     let alice = user(&rig, "alice").await;
     rig.fake
-        .create_pod(&spec_for("sbx-99999", 7))
+        .create_pod(&spec_for("sbx-99999", 99, 7))
         .await
         .unwrap();
     let retired = rig.manager.create_for_user(alice, None).await.unwrap();
@@ -661,7 +664,7 @@ async fn reconcile_deletes_labelled_pods_with_no_live_row(pool: PgPool) {
 }
 
 fn pod_spec(row: &ManagedBox, owner: OwnerId) -> BoxSpec {
-    spec_for(row.name.as_str(), owner.get())
+    spec_for(row.name.as_str(), row.id, owner.get())
 }
 
 #[sqlx::test]
@@ -810,7 +813,7 @@ async fn a_failed_state_move_leaves_the_tokens_of_a_lost_box_untouched(pool: PgP
 async fn pods_the_rows_do_not_cover_still_take_a_slot(pool: PgPool) {
     let rig = rig_with(pool, 1, None);
     rig.fake
-        .create_pod(&spec_for("sbx-99999", 7))
+        .create_pod(&spec_for("sbx-99999", 99, 7))
         .await
         .unwrap();
     let alice = user(&rig, "alice").await;
@@ -886,7 +889,7 @@ async fn a_failed_orphan_delete_does_not_stop_the_other_work(pool: PgPool) {
         .await
         .unwrap();
     rig.fake
-        .create_pod(&spec_for("sbx-99998", 3))
+        .create_pod(&spec_for("sbx-99998", 98, 3))
         .await
         .unwrap();
     rig.fake.delete_pod(&pod_name(&waiting)).await.unwrap();
@@ -902,7 +905,7 @@ async fn a_failed_orphan_delete_does_not_stop_the_other_work(pool: PgPool) {
 async fn the_reconciler_runs_passes_and_stops_on_the_shutdown_flag(pool: PgPool) {
     let rig = rig(pool);
     rig.fake
-        .create_pod(&spec_for("sbx-99997", 3))
+        .create_pod(&spec_for("sbx-99997", 97, 3))
         .await
         .unwrap();
     let (stop_tx, stop_rx) = watch::channel(false);
