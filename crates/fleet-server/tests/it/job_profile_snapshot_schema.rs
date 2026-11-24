@@ -30,6 +30,10 @@ const LAYERS_VERSION: i64 = 51;
 /// job, so the pre-snapshot schema keeps it.
 const JOB_LOGIN_VERSION: i64 = 65;
 
+/// Migration 0076 adds the nullable `jobs.queue_reason`, which the store reads on every job
+/// select, so the pre-snapshot schema keeps it.
+const QUEUE_REASON_VERSION: i64 = 76;
+
 async fn migrate_before(pool: &PgPool) {
     let all = sqlx::migrate!("./migrations");
     let older: Vec<_> = all
@@ -41,6 +45,7 @@ async fn migrate_before(pool: &PgPool) {
                 || m.version == ENVIRONMENTS_VERSION
                 || m.version == LAYERS_VERSION
                 || m.version == JOB_LOGIN_VERSION
+                || m.version == QUEUE_REASON_VERSION
         })
         .cloned()
         .collect();
