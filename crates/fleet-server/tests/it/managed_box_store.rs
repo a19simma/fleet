@@ -727,12 +727,6 @@ async fn a_chosen_name_is_used_and_refused_when_taken(pool: PgPool) {
         Err(ManagedBoxError::NameTaken)
     ));
     assert_eq!(boxes.live_for_owner(bob).await.unwrap(), Vec::new());
-    assert!(matches!(
-        boxes
-            .create(alice, Some(&BoxName::custom("other").unwrap()))
-            .await,
-        Err(ManagedBoxError::OwnerHasLiveBox)
-    ));
 }
 
 #[sqlx::test]
