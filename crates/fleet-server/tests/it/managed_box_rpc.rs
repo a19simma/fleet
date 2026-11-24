@@ -377,7 +377,7 @@ async fn boxes_off_answers_failed_precondition_after_the_admin_check(pool: PgPoo
 
 #[sqlx::test(migrations = false)]
 async fn refusals_are_fixed_text_that_never_echo_the_request(pool: PgPool) {
-    let rig = start(pool, 2, true).await;
+    let rig = start(pool, 4, true).await;
     let (_, token) = make_user(&rig, "root", true).await;
     let (alice, _) = make_user(&rig, "alice", false).await;
     let (bob, _) = make_user(&rig, "bob", false).await;
@@ -427,15 +427,18 @@ async fn refusals_are_fixed_text_that_never_echo_the_request(pool: PgPool) {
         assert!(!err.message().contains("18446744073709551615"));
     }
 
-    boxes
-        .create_managed_box(bearer(create(alice), &token))
-        .await
-        .unwrap();
+    for _ in 0..3 {
+        boxes
+            .create_managed_box(bearer(create(alice), &token))
+            .await
+            .unwrap();
+    }
     let again = boxes
         .create_managed_box(bearer(create(alice), &token))
         .await
         .unwrap_err();
     assert_eq!(again.code(), Code::AlreadyExists);
+    assert!(!again.message().contains(&alice.to_string()));
     boxes
         .create_managed_box(bearer(create(bob), &token))
         .await
@@ -445,7 +448,7 @@ async fn refusals_are_fixed_text_that_never_echo_the_request(pool: PgPool) {
         .await
         .unwrap_err();
     assert_eq!(full.code(), Code::ResourceExhausted);
-    assert_eq!(audit_rows(&rig).await.len(), 2);
+    assert_eq!(audit_rows(&rig).await.len(), 4);
 }
 
 #[sqlx::test(migrations = false)]
