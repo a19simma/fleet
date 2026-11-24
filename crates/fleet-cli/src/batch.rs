@@ -362,7 +362,7 @@ pub(crate) async fn submit(
     writeln!(out, "batch: {}", scrub.ident(&reply.batch_id))?;
     writeln!(out, "created: {}", if reply.created { "yes" } else { "no" })?;
     for (name, id) in names.iter().zip(&reply.job_ids) {
-        writeln!(out, "job: {}\t{}", scrub.ident(name), scrub.ident(id))?;
+        writeln!(out, "job: {}\t{}", scrub.ident(name), scrub.job_id(id))?;
     }
     Ok(())
 }

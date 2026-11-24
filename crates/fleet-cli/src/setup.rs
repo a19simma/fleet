@@ -836,13 +836,15 @@ impl LoginApi for RealLogins {
 }
 
 /// The one line typed into the box shell (ADR-0095). It makes the login directory with mode 2770,
-/// so it takes the group `fleet-login` from the setgid logins root, signs in, then opens the files
-/// Claude wrote to the group with `chmod -R g+rwX`, because Claude writes `.credentials.json` with
-/// mode 0600. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
+/// so it takes the group `fleet-login` from the setgid logins root, signs in, then opens the
+/// directory and its top-level entries that the box user owns to the group with `chmod g+rwX`,
+/// because Claude writes `.credentials.json` with mode 0600. The chmod is not recursive: after a
+/// login has run Jobs, the subdirectories hold files owned by the job user, which the box user
+/// cannot change. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
 /// metacharacter.
 fn sign_in_command(name: &LoginName) -> String {
     format!(
-        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; chmod -R g+rwX \"$d\"\n"
+        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +\n"
     )
 }
 
@@ -1820,9 +1822,13 @@ mod tests {
         names.push("a".repeat(fleet_core::MAX_LOGIN_NAME_BYTES));
         for name in names {
             let command = sign_in_command(&LoginName::new(&name)?);
+            let (head, tail) = command
+                .split_once("; ")
+                .ok_or("the name ends at the first separator")?;
+            assert_eq!(head, format!("d=~/.claude-logins/{name}"));
             assert_eq!(
-                command.replace(&name, "N"),
-                "d=~/.claude-logins/N; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; chmod -R g+rwX \"$d\"\n"
+                tail,
+                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +\n"
             );
         }
         Ok(())
