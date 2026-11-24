@@ -1289,3 +1289,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Spawn it, use the handoff's architect plan.
 - Answer: Not spawned. The handoff carries the plan.
 - By: agent. Record: ADR-0123.
+
+### Where does the job id case change live?
+- Why it arose: The server compares job ids as case-sensitive Postgres text and stores them uppercase.
+- Options: Change the server to compare case-insensitively, normalise in the CLI.
+- Answer: CLI only. A clap value parser (`job_id::parse`) uppercases ULID-shaped input before any RPC. `Scrub::job_id` lowercases on display. Text that is not ULID shaped passes through. Stored ids and the wire format are unchanged.
+- By: agent. Record: none.
+
+### Where does the sign-in link live?
+- Why it arose: The relay forwards bytes, and the PTY output reaches the terminal through `Display`.
+- Options: Scan in the relay loop, scan in `Display` after the output filter, scan in the setup command.
+- Answer: `Display`, on the filtered bytes, enabled by `Settings.claude_link` (set only for the box home shell) and only on a TTY. The scanner joins rows made only of URL text and fires once.
+- By: agent. Record: none.
+
+### What does the post-sign-in chmod touch?
+- Why it arose: A recursive chmod hits job-user files and prints dozens of errors.
+- Options: Redirect stderr, `find -maxdepth 1 -user $(id -u)`.
+- Answer: `find "$d" -maxdepth 1 -user "$(id -u)" -exec chmod g+rwX {} +`. It covers the directory and its top-level entries the box user owns, so `.credentials.json` stays group-readable. ADR-0087 and ADR-0095 text updated.
+- By: agent. Record: ADR-0095.
