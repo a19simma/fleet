@@ -329,7 +329,6 @@ impl LoginRefresh for StatusRefresh {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, reason = "tests assert on fixtures")]
 mod tests {
     use super::*;
 

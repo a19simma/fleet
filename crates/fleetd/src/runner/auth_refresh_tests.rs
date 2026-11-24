@@ -186,11 +186,11 @@ async fn run(
     })
 }
 
-fn failed(error: &'static str) -> Option<AgentOutcome> {
-    Some(AgentOutcome::Failed {
+fn failed(error: &'static str) -> AgentOutcome {
+    AgentOutcome::Failed {
         exit_code: Some(1),
         error,
-    })
+    }
 }
 
 fn expired() -> (Vec<u8>, i32) {
@@ -227,7 +227,7 @@ async fn a_refreshed_login_relaunches_once_with_resume_and_shrunk_caps()
 #[tokio::test]
 async fn a_setup_token_login_is_never_refreshed() -> Result<(), Box<dyn std::error::Error>> {
     let ran = run(vec![expired()], Refresh::Refreshed, true).await?;
-    assert_eq!(ran.outcome, failed(ERR_TOKEN_EXPIRED));
+    assert_eq!(ran.outcome, Some(failed(ERR_TOKEN_EXPIRED)));
     assert_eq!(ran.refreshes, 0);
     assert_eq!(ran.argvs.len(), 1);
     Ok(())
@@ -241,7 +241,7 @@ async fn a_third_expiry_is_refused_after_two_refreshes() -> Result<(), Box<dyn s
         false,
     )
     .await?;
-    assert_eq!(ran.outcome, failed(ERR_REFRESH_LIMIT));
+    assert_eq!(ran.outcome, Some(failed(ERR_REFRESH_LIMIT)));
     assert_eq!(ran.refreshes, 2);
     assert_eq!(ran.argvs.len(), 3);
     Ok(())
@@ -251,7 +251,7 @@ async fn a_third_expiry_is_refused_after_two_refreshes() -> Result<(), Box<dyn s
 async fn a_dead_login_fails_the_job_and_keeps_the_auth_failed_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     let ran = run(vec![expired()], Refresh::Dead, false).await?;
-    assert_eq!(ran.outcome, failed(ERR_LOGIN_EXPIRED));
+    assert_eq!(ran.outcome, Some(failed(ERR_LOGIN_EXPIRED)));
     assert_eq!(ran.argvs.len(), 1);
     let terminal = ran
         .reports
@@ -270,7 +270,7 @@ async fn a_refresh_that_leaves_no_budget_ends_on_the_budget_cap()
     let spent = r#"{"type":"result","is_error":true,"api_error_status":401,"total_cost_usd":2.5,"num_turns":1}"#;
     let attempts = vec![(run_lines(&[INIT_A, spent]), 1)];
     let ran = run(attempts, Refresh::Refreshed, false).await?;
-    assert_eq!(ran.outcome, failed(ERR_BUDGET));
+    assert_eq!(ran.outcome, Some(failed(ERR_BUDGET)));
     assert_eq!(ran.argvs.len(), 1);
     Ok(())
 }
