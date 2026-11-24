@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=harbor.simonmalm.com/fleet/fleet-box-base@sha256:6a744e2edf0feda9300775ce5d3bf0b2d27b6562d293af41015f3a891894c5a3
+ARG BASE_IMAGE=harbor.simonmalm.com/fleet/fleet-box-base@sha256:5c8f07e8b13f60e48fcd185240eec11902d248a913e23e7998f1d11211fa945e
 
 FROM ${BASE_IMAGE}
 
