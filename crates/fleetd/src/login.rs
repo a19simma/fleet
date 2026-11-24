@@ -1119,6 +1119,18 @@ mod tests {
         ) -> Result<tonic::Response<fleet_proto::v1::ClaudeLoginInfo>, tonic::Status> {
             Err(tonic::Status::unimplemented("test"))
         }
+        async fn set_login_mode(
+            &self,
+            _: Request<fleet_proto::v1::SetLoginModeRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::ClaudeLoginInfo>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
+        async fn list_login_fanout(
+            &self,
+            _: Request<fleet_proto::v1::ListLoginFanoutRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::ListLoginFanoutReply>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test"))
+        }
     }
 
     #[tokio::test]
