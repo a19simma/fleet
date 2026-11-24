@@ -2321,6 +2321,8 @@ message ManagedBoxInfo {
 service FleetMyBox {
   rpc AddMyBox(AddMyBoxRequest) returns (MyBoxInfo);
   rpc GetMyBox(GetMyBoxRequest) returns (MyBoxInfo);
+  // Every live box of the caller, oldest first (ADR-0119).
+  rpc ListMyBoxes(ListMyBoxesRequest) returns (ListMyBoxesReply);
 }
 
 // `name` is the box name the user chose: 1 to 24 bytes of a-z, 0-9 and hyphen, not starting
@@ -2329,7 +2331,17 @@ message AddMyBoxRequest {
   optional string name = 1;
 }
 
-message GetMyBoxRequest {}
+// `name` picks one of the caller's live boxes. Unset, the caller's only live box answers, and a
+// caller with several is refused with the list of their names (ADR-0119).
+message GetMyBoxRequest {
+  optional string name = 1;
+}
+
+message ListMyBoxesRequest {}
+
+message ListMyBoxesReply {
+  repeated MyBoxInfo boxes = 1;
+}
 
 // The caller's own live Managed Box. `state` is the ADR-0088 state name.
 message MyBoxInfo {

@@ -85,7 +85,9 @@ async fn audit(pool: &PgPool) -> Vec<(String, Option<i64>, String)> {
 }
 
 #[sqlx::test]
-async fn create_names_the_row_with_a_short_id_and_allows_one_live_box_per_owner(pool: PgPool) {
+async fn create_names_the_row_with_a_short_id_and_allows_boxes_up_to_the_cap_per_owner(
+    pool: PgPool,
+) {
     let boxes = ManagedBoxes::new(pool.clone());
     let alice = user(&pool, "alice").await;
     let bob = user(&pool, "bob").await;
@@ -98,6 +100,9 @@ async fn create_names_the_row_with_a_short_id_and_allows_one_live_box_per_owner(
     );
     assert_eq!(first.state, ManagedBoxState::Requested);
     assert!(first.name.is_managed());
+    boxes.create(alice, None).await.unwrap();
+    boxes.create(alice, None).await.unwrap();
+    assert_eq!(boxes.live_for_owner(alice).await.unwrap().len(), 3);
     assert!(matches!(
         boxes.create(alice, None).await,
         Err(ManagedBoxError::OwnerHasLiveBox)
@@ -122,7 +127,7 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
             .execute(&pool)
             .await
             .unwrap();
-        assert!(boxes.live_for_owner(alice).await.unwrap().is_none());
+        assert_eq!(boxes.live_for_owner(alice).await.unwrap().len(), 0);
     }
     for live in [
         "requested",
@@ -139,14 +144,8 @@ async fn a_terminal_box_frees_the_owners_slot_and_every_live_state_holds_it(pool
             .execute(&pool)
             .await
             .unwrap();
-        assert!(matches!(
-            boxes.create(alice, None).await,
-            Err(ManagedBoxError::OwnerHasLiveBox)
-        ));
-        assert_eq!(
-            boxes.live_for_owner(alice).await.unwrap().unwrap().id,
-            row.id
-        );
+        let live = boxes.live_for_owner(alice).await.unwrap();
+        assert_eq!(live.iter().map(|b| b.id).collect::<Vec<_>>(), [row.id]);
         sqlx::query("UPDATE managed_box SET state = 'gone' WHERE id = $1")
             .bind(row.id)
             .execute(&pool)
@@ -727,11 +726,33 @@ async fn a_chosen_name_is_used_and_refused_when_taken(pool: PgPool) {
         boxes.create(bob, Some(&chosen)).await,
         Err(ManagedBoxError::NameTaken)
     ));
-    assert_eq!(boxes.live_for_owner(bob).await.unwrap(), None);
+    assert_eq!(boxes.live_for_owner(bob).await.unwrap(), Vec::new());
     assert!(matches!(
         boxes
             .create(alice, Some(&BoxName::custom("other").unwrap()))
             .await,
         Err(ManagedBoxError::OwnerHasLiveBox)
     ));
+}
+
+#[sqlx::test]
+async fn concurrent_creates_of_one_owner_never_pass_the_cap(pool: PgPool) {
+    let alice = user(&pool, "alice").await;
+    let attempts: Vec<_> = (0..8)
+        .map(|_| {
+            let boxes = ManagedBoxes::new(pool.clone());
+            tokio::spawn(async move { boxes.create(alice, None).await })
+        })
+        .collect();
+    let mut won = 0;
+    for attempt in attempts {
+        match attempt.await.unwrap() {
+            Ok(_) => won += 1,
+            Err(ManagedBoxError::OwnerHasLiveBox) => {}
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(won, 3);
+    let boxes = ManagedBoxes::new(pool);
+    assert_eq!(boxes.live_for_owner(alice).await.unwrap().len(), 3);
 }

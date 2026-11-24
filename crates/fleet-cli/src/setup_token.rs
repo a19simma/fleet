@@ -148,10 +148,10 @@ impl ReadyScan {
     }
 }
 
-fn open_frame(login: &LoginName) -> ShellClientFrame {
+fn open_frame(login: &LoginName, box_name: &str) -> ShellClientFrame {
     ShellClientFrame {
         frame: Some(ClientFrame::Open(ShellOpen {
-            box_name: String::new(),
+            box_name: box_name.to_owned(),
             target: Some(ShellTarget {
                 target: Some(Target::LoginToken(ShellLoginToken {
                     login: login.as_str().to_owned(),
@@ -201,7 +201,8 @@ async fn pump(
     }
 }
 
-/// Stores `token` in the login directory `name` on the caller's own box.
+/// Stores `token` in the login directory `name` on the caller's own box `box_name`, which is
+/// empty for the caller's only box.
 ///
 /// Opens the login-token shell target, waits for the box's ready marker, sends the token as one
 /// data frame and waits for the prompt to exit. Every byte the box sends is dropped: nothing is
@@ -214,12 +215,12 @@ async fn pump(
 pub(crate) async fn store(
     client: &mut ShellClient,
     deadline: Option<Duration>,
-    name: &LoginName,
+    (box_name, name): (&str, &LoginName),
     token: &SetupToken,
 ) -> Result<(), CliError> {
     let (frames, queued) = mpsc::channel(CHANNEL_DEPTH);
     frames
-        .send(open_frame(name))
+        .send(open_frame(name, box_name))
         .await
         .map_err(|_| CliError::Refused(TOKEN_NOT_STORED))?;
     let mut inbound = bounded(deadline, client.open_shell(ReceiverStream::new(queued)))

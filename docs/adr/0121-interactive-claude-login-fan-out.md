@@ -18,7 +18,7 @@ The owner opted in on 2026-11-23 to an interactive login fan-out behind `FLEET_L
 - Checks before a session opens: the fan-out row, the login box and the target share one owner, both boxes are `ready`, the target is not the login box. The session open repeats the owner and `ready` check under a row lock.
 - Failure: two derive failures in a row mark the login `auth_failed` with the hint "login credential could not be derived, sign in again". A login box that is offline, paused or busy gives no push and no failure. A target that is offline or fails is skipped and retried on the next pass.
 
-Open question: migration 0060 allows one live managed box per owner, and the shell relay serves managed boxes only. Until an owner can have a second shell-capable box, the broker finds no target and does nothing. The broker tests drop that index to exercise the target set.
+Migration 0077 (ADR-0119) allows up to three live managed boxes per owner, and the shell relay serves managed boxes only. The broker tests use the target set the cap allows.
 
 Inferred, not part of the design: the frame is the Claude credentials JSON, and the broker reads only `claudeAiOauth.expiresAt` from it to record the expiry. `Broker::ensure_fresh` is the claim-time push: the claim gate starts it in a background task.
 
@@ -35,7 +35,7 @@ An interactive access token lives 8 h, so a pushed token starts well above both.
 
 With `FLEET_LOGIN_FANOUT` on, the claim SQL skips a queued Job when its login is in `interactive_fanout` mode and the claiming box has no `login_fanout_target` row with an expiry at least 2 h 15 min away. With the flag off, or the login in `setup_token` mode, the predicate is true and the claim is unchanged. The login box has no target row, so it never claims a Login Job of its own fan-out login.
 
-When a box asks for work and finds no Job, the server lists the owner's queued Jobs the gate held back for that box and writes one fixed reason into `jobs.queue_reason` (migration 0076, shown by `fleet status` as `queued:`; the claim clears it):
+When a box asks for work and finds no Job, the server lists the owner's queued Jobs the gate held back for that box and writes one fixed reason into `jobs.queue_reason` (migration 0077, shown by `fleet status` as `queued:`; the claim clears it):
 
 | Case | Reason | Action |
 |---|---|---|

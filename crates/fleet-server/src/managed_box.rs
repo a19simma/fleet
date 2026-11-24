@@ -2,14 +2,15 @@
 //! box enrols with (ADR-0089).
 //!
 //! [`ManagedBoxes`] creates a row for an owner, records the pod the server created, moves the
-//! state and reads rows. A user has at most one live row: the partial unique index
-//! `managed_box_one_live_per_owner` refuses a second. The row name is `sbx-<six hex digits>`
+//! state and reads rows. A user has at most [`MAX_BOXES_PER_USER`] live rows (ADR-0119): the
+//! trigger `managed_box_cap` of migration `0077` refuses another under a per-owner advisory
+//! lock, so concurrent inserts never pass the cap. The row name is `sbx-<six hex digits>`
 //! from [`mint_name`], or a name the owner chose, and `managed_box_name_key` keeps it unique.
 //! The integer id stays the key; nothing derives it from the name. The move to `ready` belongs
 //! to [`crate::cred::users::Users::enrol_box`] and [`ManagedBoxes::set_state`] refuses it.
 //!
-//! A `paused` row (ADR-0111) has no pod. It stays live for the unique index, so its owner
-//! cannot add a second box, and it holds no slot: [`ManagedBoxes::count_live`] skips it.
+//! A `paused` row (ADR-0111) has no pod. It stays live for the cap, so it keeps one of its
+//! owner's places, and it holds no slot: [`ManagedBoxes::count_live`] skips it.
 //! [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own the two moves that change the
 //! owner's volume clocks, and [`ManagedBoxes::set_state`] refuses both.
 
@@ -17,6 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use fleet_core::BoxName;
+pub use fleet_core::MAX_BOXES_PER_USER;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -76,7 +78,7 @@ const LIVE_FOR_OWNER: &str = concat!(
     "SELECT ",
     columns!(),
     " FROM managed_box WHERE owner_user_id = $1 \
-     AND state NOT IN ('gone', 'failed_start', 'lost')"
+     AND state NOT IN ('gone', 'failed_start', 'lost') ORDER BY id"
 );
 
 const COUNT_LIVE: &str = "SELECT count(*) FROM managed_box \
@@ -97,6 +99,19 @@ UPDATE box_tokens SET revoked_at = least(now(), expires_at) \
 WHERE box_name = $1 AND revoked_at IS NULL RETURNING id, user_id, expires_at <= now()";
 const AUDIT_TOKEN_CLOSE: &str =
     "INSERT INTO box_token_audit (token_id, user_id, box_name, action) VALUES ($1, $2, $3, $4)";
+
+/// The outcome of [`ManagedBoxes::pick_live`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LivePick {
+    /// The box the request means.
+    One(ManagedBox),
+    /// No name was given and the owner has no live box.
+    NoBox,
+    /// No name was given and the owner has several live boxes, listed oldest first.
+    Several(Vec<String>),
+    /// A name was given and the owner has no live box of that name.
+    Unknown,
+}
 
 /// Why a pod name, pod UID or retire reason was refused. It carries none of the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,8 +287,8 @@ impl ManagedBoxState {
         Self::ALL.into_iter().find(|s| s.as_str() == raw)
     }
 
-    /// Whether the box is over: `gone`, `failed_start` or `lost`. A terminal row frees its
-    /// owner's one live slot.
+    /// Whether the box is over: `gone`, `failed_start` or `lost`. A terminal row frees one of
+    /// its owner's places.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Gone | Self::FailedStart | Self::Lost)
     }
@@ -305,7 +320,7 @@ impl ManagedBoxState {
 pub enum ManagedBoxError {
     /// No user has the owner id.
     NoSuchOwner,
-    /// The owner already has a live Managed Box.
+    /// The owner already has [`MAX_BOXES_PER_USER`] live Managed Boxes.
     OwnerHasLiveBox,
     /// Another box already has the chosen name, or every generated name clashed.
     NameTaken,
@@ -323,7 +338,7 @@ impl fmt::Display for ManagedBoxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NoSuchOwner => "no such user",
-            Self::OwnerHasLiveBox => "the user already has a managed box",
+            Self::OwnerHasLiveBox => "the user has the most managed boxes allowed",
             Self::NameTaken => "the box name is taken",
             Self::NoSuchBox => "no such managed box",
             Self::BadTransition => "managed box state change refused",
@@ -498,7 +513,8 @@ impl ManagedBoxes {
     ///
     /// # Errors
     ///
-    /// Returns [`ManagedBoxError::OwnerHasLiveBox`] when the owner has a non-terminal row,
+    /// Returns [`ManagedBoxError::OwnerHasLiveBox`] when the owner has [`MAX_BOXES_PER_USER`]
+    /// non-terminal rows,
     /// [`ManagedBoxError::NameTaken`] when `chosen` is in use or every generated name clashed,
     /// [`ManagedBoxError::NoSuchOwner`] and [`ManagedBoxError::Db`].
     pub async fn create(
@@ -780,7 +796,7 @@ impl ManagedBoxes {
             .collect()
     }
 
-    /// The owner's non-terminal row, or `None`.
+    /// The owner's non-terminal rows, oldest first.
     ///
     /// # Errors
     ///
@@ -788,13 +804,39 @@ impl ManagedBoxes {
     pub async fn live_for_owner(
         &self,
         owner_user_id: i64,
-    ) -> Result<Option<ManagedBox>, ManagedBoxError> {
+    ) -> Result<Vec<ManagedBox>, ManagedBoxError> {
         sqlx::query_as(LIVE_FOR_OWNER)
             .bind(owner_user_id)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?
+            .into_iter()
             .map(row)
-            .transpose()
+            .collect()
+    }
+
+    /// The one live box a request means: the box called `name` when it is given, else the
+    /// owner's only live box. Another owner's box is [`LivePick::Unknown`], like a name no box has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn pick_live(
+        &self,
+        owner_user_id: i64,
+        name: Option<&str>,
+    ) -> Result<LivePick, ManagedBoxError> {
+        let mut live = self.live_for_owner(owner_user_id).await?;
+        Ok(match name {
+            Some(name) => live
+                .into_iter()
+                .find(|found| found.name.as_str() == name)
+                .map_or(LivePick::Unknown, LivePick::One),
+            None => match live.len() {
+                0 => LivePick::NoBox,
+                1 => live.pop().map_or(LivePick::NoBox, LivePick::One),
+                _ => LivePick::Several(live.iter().map(|b| b.name.as_str().to_owned()).collect()),
+            },
+        })
     }
 
     /// How many rows are neither terminal nor `paused`. This is the number of box slots in

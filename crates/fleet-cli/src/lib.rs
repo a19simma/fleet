@@ -1347,6 +1347,13 @@ async fn run_host(
     }
 }
 
+fn parse_login(login: Option<&str>) -> Result<Option<LoginName>, CliError> {
+    login
+        .map(LoginName::new)
+        .transpose()
+        .map_err(|err| CliError::Usage(err.to_string()))
+}
+
 async fn run_box_admin(
     action: box_cmd::BoxAction,
     env: &Resolution,
@@ -1362,21 +1369,18 @@ async fn run_box_admin(
         }
         box_cmd::BoxAction::Setup {
             name,
+            box_name,
             no_smoke,
             login,
             repo,
             base,
             ..
         } => {
-            let login = login
-                .as_deref()
-                .map(LoginName::new)
-                .transpose()
-                .map_err(|err| CliError::Usage(err.to_string()))?;
             let options = setup::Options {
                 name,
+                box_name,
                 smoke: !no_smoke,
-                login,
+                login: parse_login(login.as_deref())?,
                 repo,
                 base,
                 interactive: tty,

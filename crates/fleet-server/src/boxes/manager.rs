@@ -39,7 +39,8 @@ use super::lifecycle::Lifecycle;
 use super::platform::{BoxPlatform, CreatedPod, PlatformError, PodInfo};
 use super::spec::{BoxSpec, ManagedBoxName, OwnerId};
 use crate::managed_box::{
-    ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName, PodUid, RetireReason,
+    MAX_BOXES_PER_USER, ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName,
+    PodUid, RetireReason,
 };
 use crate::owner_volume::OwnerVolumes;
 
@@ -72,7 +73,7 @@ pub enum BoxManagerError {
     AtCapacity,
     /// No user has the owner id.
     NoSuchOwner,
-    /// The owner already has a live box.
+    /// The owner already has [`MAX_BOXES_PER_USER`] live boxes.
     OwnerHasLiveBox,
     /// The chosen box name is in use, or every generated name clashed.
     NameTaken,
@@ -90,7 +91,7 @@ impl fmt::Display for BoxManagerError {
             Self::Busy => "another box operation is running",
             Self::AtCapacity => "no free box slot",
             Self::NoSuchOwner => "no such user",
-            Self::OwnerHasLiveBox => "the user already has a managed box",
+            Self::OwnerHasLiveBox => "the user has the most managed boxes allowed",
             Self::NameTaken => "the box name is taken",
             Self::NoSuchBox => "no such managed box",
             Self::Platform(e) => e.reason(),
@@ -311,10 +312,11 @@ impl<P: BoxPlatform> BoxManager<P> {
         }
     }
 
-    /// Creates the owner's box: a `requested` row, the home PVC, the pod, then `starting`
-    /// with the pod name and UID recorded. The one-live-box rule is checked first, then the slot
-    /// cap, so an owner with a box on a full node learns of the box. The unique index
-    /// `managed_box_one_live_per_owner` stays the guard under a race. A failure after the row exists moves it to `failed_start`, deletes the pod when
+    /// Creates one of the owner's boxes: a `requested` row, the home PVC, the pod, then
+    /// `starting` with the pod name and UID recorded. The owner's cap of
+    /// [`MAX_BOXES_PER_USER`] live boxes is checked first, then the slot cap, so an owner at the
+    /// cap on a full node learns of the cap. The trigger `managed_box_cap` stays the guard under
+    /// a race. A failure after the row exists moves it to `failed_start`, deletes the pod when
     /// one may exist and returns the cause, so no row stays `requested` or `creating`.
     ///
     /// # Errors
@@ -338,7 +340,7 @@ impl<P: BoxPlatform> BoxManager<P> {
         owner: OwnerId,
         name: Option<&BoxName>,
     ) -> Result<ManagedBox, BoxManagerError> {
-        if self.store.live_for_owner(owner.get()).await?.is_some() {
+        if self.store.live_for_owner(owner.get()).await?.len() >= MAX_BOXES_PER_USER {
             return Err(BoxManagerError::OwnerHasLiveBox);
         }
         if !self.has_free_slot().await? {

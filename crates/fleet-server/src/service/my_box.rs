@@ -8,11 +8,11 @@
 //!
 //! Every add first spends one slot of the per-User attempt window, which no outcome refunds, so
 //! a flood of refused adds stops at [`DEFAULT_ATTEMPTS_PER_USER`] and writes at most one
-//! `rate_limited` audit row per User and window. A User who holds a live box is refused before
+//! `rate_limited` audit row per User and window. A User who holds [`MAX_BOXES_PER_USER`] live boxes is refused before
 //! any transaction or platform call. The actor check, the create and the audit write each use
 //! their own short pool connection, and the whole attempt runs in a spawned task so a client
-//! that drops its request cannot lose the audit row of a box that was created. One live box per
-//! User is guarded by the partial unique index `managed_box_one_live_per_owner`. Every refusal
+//! that drops its request cannot lose the audit row of a box that was created. The cap is
+//! guarded by the trigger `managed_box_cap` of migration `0077` (ADR-0119). Every refusal
 //! carries a fixed message: no client value reaches a status.
 
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use fleet_core::BoxName;
 use fleet_proto::v1::fleet_my_box_server::FleetMyBox;
-use fleet_proto::v1::{AddMyBoxRequest, GetMyBoxRequest, MyBoxInfo};
+use fleet_proto::v1::{
+    AddMyBoxRequest, GetMyBoxRequest, ListMyBoxesReply, ListMyBoxesRequest, MyBoxInfo,
+};
 use sqlx::PgPool;
 use tonic::{Request, Response, Status};
 
@@ -30,7 +32,7 @@ use super::FleetService;
 use super::managed_boxes::{BOXES_OFF, STORE_FAILED, status_of};
 use crate::auth::{Caller, Credential};
 use crate::boxes::{BoxControl, BoxManagerError, OwnerId};
-use crate::managed_box::{ManagedBox, ManagedBoxes};
+use crate::managed_box::{LivePick, MAX_BOXES_PER_USER, ManagedBox, ManagedBoxes};
 
 /// `PERMISSION_DENIED` text when the token names no User who may own a box.
 pub const NEEDS_USER_TOKEN: &str = crate::auth::MY_BOX_NEEDS_USER_TOKEN;
@@ -40,6 +42,12 @@ pub const ADD_RATE_LIMITED: &str = "too many box adds, try again later";
 
 /// `NOT_FOUND` text when the caller has no live box.
 pub const NO_BOX_YET: &str = "you have no managed box";
+
+/// `NOT_FOUND` text for a box name the caller has no live box of, whoever else holds it.
+pub const NO_SUCH_MY_BOX: &str = "you have no managed box of that name";
+
+/// `INVALID_ARGUMENT` text for a box name that is not a managed box name.
+pub const MY_BOX_NAME_INVALID: &str = "box name is not valid";
 
 /// Adds one User may make in one window, by default.
 pub const DEFAULT_ADDS_PER_USER: usize = 3;
@@ -314,7 +322,7 @@ impl MyBox {
             .live_for_owner(user)
             .await
             .map_err(|_| Status::internal(STORE_FAILED))?;
-        if live.is_some() {
+        if live.len() >= MAX_BOXES_PER_USER {
             let refusal = Refusal::Box(BoxManagerError::OwnerHasLiveBox);
             return Err(self.refuse(user, refusal).await);
         }
@@ -336,13 +344,27 @@ impl MyBox {
             .map_err(|_| Status::internal(STORE_FAILED))?
     }
 
-    async fn get(&self, user: i64) -> Result<MyBoxInfo, Status> {
-        ManagedBoxes::new(self.pool.clone())
+    async fn get(&self, user: i64, name: Option<&str>) -> Result<MyBoxInfo, Status> {
+        let picked = ManagedBoxes::new(self.pool.clone())
+            .pick_live(user, name)
+            .await
+            .map_err(|_| Status::internal(STORE_FAILED))?;
+        match picked {
+            LivePick::One(row) => Ok(info_of(&row)),
+            LivePick::NoBox => Err(Status::not_found(NO_BOX_YET)),
+            LivePick::Unknown => Err(Status::not_found(NO_SUCH_MY_BOX)),
+            LivePick::Several(names) => Err(Status::invalid_argument(
+                fleet_core::box_name_required_text(names.iter().map(String::as_str)),
+            )),
+        }
+    }
+
+    async fn list(&self, user: i64) -> Result<Vec<MyBoxInfo>, Status> {
+        let rows = ManagedBoxes::new(self.pool.clone())
             .live_for_owner(user)
             .await
-            .map_err(|_| Status::internal(STORE_FAILED))?
-            .map(|row| info_of(&row))
-            .ok_or_else(|| Status::not_found(NO_BOX_YET))
+            .map_err(|_| Status::internal(STORE_FAILED))?;
+        Ok(rows.iter().map(info_of).collect())
     }
 }
 
@@ -406,6 +428,29 @@ impl FleetMyBox for FleetService {
         request: Request<GetMyBoxRequest>,
     ) -> Result<Response<MyBoxInfo>, Status> {
         let user = user_of(&request)?;
-        self.my_box()?.get(user).await.map(Response::new)
+        let name = request
+            .get_ref()
+            .name
+            .as_deref()
+            .map(|raw| {
+                BoxName::new(raw)
+                    .ok()
+                    .filter(BoxName::is_managed)
+                    .ok_or_else(|| Status::invalid_argument(MY_BOX_NAME_INVALID))
+            })
+            .transpose()?;
+        self.my_box()?
+            .get(user, name.as_ref().map(BoxName::as_str))
+            .await
+            .map(Response::new)
+    }
+
+    async fn list_my_boxes(
+        &self,
+        request: Request<ListMyBoxesRequest>,
+    ) -> Result<Response<ListMyBoxesReply>, Status> {
+        let user = user_of(&request)?;
+        let boxes = self.my_box()?.list(user).await?;
+        Ok(Response::new(ListMyBoxesReply { boxes }))
     }
 }

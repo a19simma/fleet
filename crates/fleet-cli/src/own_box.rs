@@ -10,7 +10,7 @@ use clap::Subcommand;
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_own_box_client::FleetOwnBoxClient;
 use fleet_proto::v1::{
-    AddOwnBoxRequest, GetMyBoxRequest, ListOwnBoxesRequest, OwnBoxInfo, OwnBoxState,
+    AddOwnBoxRequest, ListMyBoxesRequest, ListOwnBoxesRequest, OwnBoxInfo, OwnBoxState,
     RemoveOwnBoxRequest,
 };
 use tonic::service::interceptor::InterceptedService;
@@ -218,10 +218,10 @@ pub(crate) async fn warn_if_offline(
     let Ok(reply) = own.list_own_boxes(ListOwnBoxesRequest {}).await else {
         return;
     };
-    let has_managed = match managed.get_my_box(GetMyBoxRequest {}).await {
-        Ok(_) => true,
-        Err(status) => status.code() != Code::NotFound,
-    };
+    let has_managed = managed
+        .list_my_boxes(ListMyBoxesRequest {})
+        .await
+        .map_or(true, |listed| !listed.into_inner().boxes.is_empty());
     if only_eligible_offline(
         &reply.into_inner().boxes,
         now_secs(),

@@ -188,6 +188,7 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 |---|---|---|---|
 | `FleetMyBox` | `AddMyBox` | Client | Per-user API token. The owner is the User behind the token; the request holds no user field. A Static Box token, a Per-Box token and the shared client token are refused (ADR-0093). |
 | `FleetMyBox` | `GetMyBox` | Client | Same rule as `AddMyBox`. It reads only the caller's own box (ADR-0093). |
+| `FleetMyBox` | `ListMyBoxes` | Client | Same rule as `AddMyBox`. It lists only the caller's own live boxes (ADR-0119). |
 | `FleetLogins` | `ListLogins` | Client | Per-user API token of the login owner. It lists only the caller's logins (ADR-0094). |
 | `FleetLogins` | `ReportLogin` | Box | Box token of the box's owner only. A token of another User's box is refused and the row stays unchanged (ADR-0094). |
 | `FleetLogins` | `RemoveLogin` | Client | Per-user API token of the login owner. It deletes only the caller's own row; another User's name answers like an unknown one (ADR-0112). |
