@@ -1386,3 +1386,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Pass the server text, rebuild fixed text with the names.
 - Answer: Rebuild `you have several boxes, pass --box <name>: <names>` from the server names, sanitised. Any other `INVALID_ARGUMENT` stays fixed text. `fleet box status` already lists every box in the source tree, so it needed no change.
 - By: agent. Record: none.
+
+### Which quota number do the docs and the draft quota carry?
+- Why it arose: ADR-0124 and the draft `resourcequota.yaml` held 165Gi (11 x 15), while homelab applied 190Gi.
+- Options: Keep 165Gi in the draft and note the gap, set the draft to the deployed 190Gi.
+- Answer: The draft and the docs say 190Gi. ADR-0124 keeps its 165Gi decision and gains a dated update note. ADR-0091, 0108 and 0111 give 165 GB for the 11 claims and 190Gi for the quota. The reason for the 25Gi headroom is unknown here.
+- By: agent. Record: ADR-0124.
+
+### Where does the fleet-boxes.md storage claim live?
+- Why it arose: the handoff cites `docs/fleet-boxes.md:24`, which fleet does not have.
+- Options: Create the file, repoint to ADR-0111.
+- Answer: No fleet file or pointer names it, so it lives only in the homelab repo. The budget in fleet is ADR-0111 and ADR-0091. Nothing to repoint.
+- By: agent. Record: none.

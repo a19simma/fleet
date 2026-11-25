@@ -50,4 +50,4 @@ Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no
 
 - A Profile with `rust` and `cargo-nextest` builds and tests fleet in a box once the new base image is pinned and the Box allowlist lists the hosts.
 - Every job repeats the crate download and the full build until slices 2 and 3.
-- Raising scratch to 15 GiB raises the cluster quota to 165 GiB.
+- Raising scratch to 15 GiB raises the cluster quota to 165 GiB. Update 2026-11-25: homelab applied 190Gi (homelab commit `6017cdb`), and `deploy/boxes/resourcequota.yaml` now holds 190Gi. The reason for the 25Gi of headroom over 11 x 15 is not recorded in this repo.

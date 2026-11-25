@@ -6,7 +6,7 @@ Drafts for the homelab repo. Nothing here is applied by fleet CI, and `infra/` s
 |---|---|---|
 | `serviceaccount.yaml` | ServiceAccount | `fleet-box` in `fleet-boxes`. No RBAC, token automount off. |
 | `rbac.yaml` | Role, RoleBinding | What fleet-server may do in `fleet-boxes`. The box Role needs no new PVC verbs for scratch. |
-| `resourcequota.yaml` | ResourceQuota | 11 pods, 24 PVCs, 165Gi scratch (ADR-0111). |
+| `resourcequota.yaml` | ResourceQuota | 11 pods, 24 PVCs, 190Gi scratch (ADR-0111, ADR-0124). |
 | `pv-reclaim.yaml` | ClusterRole, ClusterRoleBinding, ValidatingAdmissionPolicy, binding | Lets fleet-server get and patch PVs, and lets it change only `persistentVolumeReclaimPolicy` to `Delete` on the PV of a `scratch-<id>` claim in `fleet-boxes` of class `lvm-local-nvme` (ADR-0111). |
 | `storageclass.yaml` | StorageClass x2 (superseded) | `fleet-box-home` and `fleet-box-scratch`, no provisioner, bind on first consumer. |
 | `loop-pvs.sh` | node script (superseded) | Creates 10 home and 10 scratch loop devices on the sandbox node. |

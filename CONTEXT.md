@@ -275,7 +275,7 @@ A work-in-progress branch fleetd pushes to the forge when a Job starts waiting o
 Creating a fresh pod for a Paused box, cloning its Checkpoint branch and continuing the Claude session, or a fresh session with a continue prompt carrying the question and answer (ADR-0111).
 
 **Scratch claim**:
-The one persistent 8 GB volume per User that holds workdirs and Docker data, shared by that User's pods and Jobs, kept 24 hours after the pod goes and then deleted by the server (ADR-0111).
+The one persistent 15 GB volume per Box that holds workdirs and Docker data, shared by that Box's pods and Jobs, kept 24 hours after the pod goes and then deleted by the server (ADR-0111).
 
 **Box shell**:
 An interactive PTY session in a Managed Box, owner-only, relayed by the server over a stream fleetd opened (ADR-0090, Proposed).
