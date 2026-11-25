@@ -161,6 +161,9 @@ pub enum Command {
         /// fewest queued and running jobs, and a user with no login submits as before.
         #[arg(long, value_name = "NAME")]
         login: Option<String>,
+        /// Profile to run the job under, by name. Without it the job runs under no profile.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -2108,6 +2111,7 @@ async fn dispatch(
             no_env,
             no_platform_layer,
             login,
+            profile,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
@@ -2129,7 +2133,7 @@ async fn dispatch(
                     base_ref: base,
                     open_pr: !no_pr,
                     agent: agent.unwrap_or_default(),
-                    profile: String::new(),
+                    profile: profile.unwrap_or_default(),
                     environment,
                     platform_off: no_platform_layer,
                     claude_login,
