@@ -334,6 +334,27 @@ async fn a_sync_removes_the_logins_whose_directory_is_gone_and_keeps_pending_one
 }
 
 #[sqlx::test]
+async fn a_sync_removes_only_the_syncing_boxs_logins(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let first = managed_box(&pool, alice).await;
+    let second = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &first, "one", LoginState::Ready))
+        .await
+        .unwrap();
+    svc.report_login(report(alice, &second, "two", LoginState::Ready))
+        .await
+        .unwrap();
+    let reply = svc
+        .sync_logins(sync(alice, &second, &[]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.removed, 1);
+    assert_eq!(labels(&pool).await, vec!["one"]);
+}
+
+#[sqlx::test]
 async fn a_sync_from_another_users_box_token_removes_nothing(pool: PgPool) {
     let svc = service(&pool).await;
     let alice = user(&pool, "alice").await;
