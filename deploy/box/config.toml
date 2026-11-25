@@ -11,6 +11,8 @@ egress_allow = [
   "api.github.com",
   "codeload.github.com",
   "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "mise-versions.jdx.dev",
   "registry-1.docker.io",
   "auth.docker.io",
   "production.cloudflare.docker.com",
