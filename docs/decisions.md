@@ -1386,3 +1386,47 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Pass the server text, rebuild fixed text with the names.
 - Answer: Rebuild `you have several boxes, pass --box <name>: <names>` from the server names, sanitised. Any other `INVALID_ARGUMENT` stays fixed text. `fleet box status` already lists every box in the source tree, so it needed no change.
 - By: agent. Record: none.
+
+## 2026-11-25: rust probe prep
+
+### How does the CLI attach a Profile to one job?
+- Why it arose: `fleet submit` sent an empty `profile` field, so no single job could run under a Profile.
+- Options: Add `--profile <name>` to submit, use a batch, leave it.
+- Answer: `--profile <name>` on `fleet submit`, empty without the flag.
+- By: agent. Record: none.
+
+### How does the CLI save a Profile that sets `tools`?
+- Why it arose: `profile create` sent only JSON, and tools are accepted only from TOML.
+- Options: Detect TOML by file extension, add a `--toml` flag.
+- Answer: `--toml`. An explicit flag keeps the input format visible and the stored hash the same as for equal JSON.
+- By: agent. Record: none.
+
+### Does the box egress preset follow `check_tool_hosts`?
+- Why it arose: the preset lacked `release-assets.githubusercontent.com` and `mise-versions.jdx.dev`, which `check_tool_hosts` requires for `cargo-nextest`.
+- Options: Add the two hosts and a test, loosen the check.
+- Answer: Add the hosts and pin the preset against the rust tools in a test. The ceiling stays exact.
+- By: agent. Record: ADR-0124.
+
+### Where does the nextest entry go on the agent `PATH`?
+- Why it arose: mise installs the nextest binary at `installs/cargo-nextest/<version>/` with no `bin`, and `build_agent_path` required `bin`.
+- Options: Put the entry directory on the `PATH`, ask mise to create `bin`.
+- Answer: The entry directory, for `cargo-nextest` only. Corrects the slice 1 assumption about the `bin` layout.
+- By: agent. Record: ADR-0124.
+
+### Do Profiles for rust list `Bash(cargo *)` allows?
+- Why it arose: ADR-0124 said the Profile needs those allows, but any `allow` rule replaces the default and drops bare `Bash`.
+- Options: Keep the ADR text, rewrite it, add the allows in code.
+- Answer: Rewrite the ADR bullet. The runbook Profile sets no `allow`.
+- By: agent. Record: ADR-0124.
+
+### Is `jobs_dir` on scratch?
+- Why it arose: the slice 1 entry on `CARGO_HOME` says home sits under `jobs_dir`, which is scratch. The scratch claim mounts only at `/var/lib/docker`.
+- Options: Fix it in this lane, record it as a defect and a slice 2 lane.
+- Answer: Record it. The change touches the image, the pod spec and tmpfiles, and a live check decides the mount layout. ADR-0124 now says the job and tool trees are on the root filesystem. This entry corrects the slice 1 answer.
+- By: agent. Record: ADR-0124.
+
+### Where does the slice 2 lane list live?
+- Why it arose: the handoff asks for a draft list of lanes.
+- Options: ADR section, the report only.
+- Answer: An ADR-0124 section labelled Inferred, plus the report.
+- By: agent. Record: ADR-0124.
