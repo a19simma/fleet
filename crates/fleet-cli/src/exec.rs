@@ -629,6 +629,12 @@ fn refuse_list(status: &Status) -> CliError {
 }
 
 pub(crate) fn refuse_open(status: &Status, job: bool) -> CliError {
+    if let Some(names) = several_boxes(status) {
+        return CliError::Usage(format!(
+            "you have several boxes, pass --box <name>: {}",
+            crate::sanitize_free(names)
+        ));
+    }
     CliError::Refused(match status.code() {
         Code::NotFound if job => NO_JOB,
         Code::NotFound => NO_BOX,
@@ -639,6 +645,17 @@ pub(crate) fn refuse_open(status: &Status, job: bool) -> CliError {
         Code::Unavailable => UNAVAILABLE,
         _ => REQUEST_FAILED,
     })
+}
+
+fn several_boxes(status: &Status) -> Option<&str> {
+    (status.code() == Code::InvalidArgument)
+        .then(|| {
+            status
+                .message()
+                .strip_prefix(fleet_core::BOX_NAME_REQUIRED_PREFIX)
+        })
+        .flatten()
+        .map(str::trim)
 }
 
 pub(crate) fn refuse_stream(status: &Status) -> CliError {
@@ -1273,6 +1290,31 @@ mod tests {
     async fn no_box_refuses_with_the_fixed_text() {
         let refused = exec(stub(Vec::new(), Ok(Vec::new())), &[]).await;
         assert!(matches!(refused, CliError::Refused(NO_TARGETS)));
+    }
+
+    #[tokio::test]
+    async fn several_boxes_without_a_name_refuse_with_the_names() {
+        let text = fleet_core::box_name_required_text(["sbx-a", "dev"]);
+        let refused = exec(
+            stub(Vec::new(), Err(Status::invalid_argument(text))),
+            &["j1"],
+        )
+        .await;
+        assert!(matches!(refused, CliError::Usage(_)));
+        assert_eq!(
+            refused.to_string(),
+            "you have several boxes, pass --box <name>: sbx-a, dev"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_invalid_argument_stays_the_fixed_text() {
+        let refused = exec(
+            stub(Vec::new(), Err(Status::invalid_argument("bad name x9"))),
+            &["j1"],
+        )
+        .await;
+        assert!(matches!(refused, CliError::Refused(REQUEST_FAILED)));
     }
 
     #[tokio::test]

@@ -1374,3 +1374,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Uppercase the id in the test where it names a filesystem path, or print the stored case from the CLI.
 - Answer: The test. Lowercase display is the intended CLI contract; only the filesystem names keep the stored case. No other test or doc names a job path from CLI output.
 - By: agent. Record: none.
+
+### Which rows does a login sync delete?
+- Why it arose: with two live boxes, each box's sweep deleted the other's `ready` and `auth_failed` rows, because the sync clause treated all Managed Boxes of a user as one binding.
+- Options: Keep the shared binding, match `login_box` to the syncing box only.
+- Answer: Match the syncing box only. `ReportLogin` keeps its rebind rule, since one row per label cannot hold two boxes. ADR-0112 text updated.
+- By: agent. Record: ADR-0112.
+
+### How does `fleet box setup` and `fleet exec` refuse several boxes?
+- Why it arose: the shell open path mapped every `INVALID_ARGUMENT` to the generic "request failed", hiding the server's list of box names.
+- Options: Pass the server text, rebuild fixed text with the names.
+- Answer: Rebuild `you have several boxes, pass --box <name>: <names>` from the server names, sanitised. Any other `INVALID_ARGUMENT` stays fixed text. `fleet box status` already lists every box in the source tree, so it needed no change.
+- By: agent. Record: none.

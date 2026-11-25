@@ -90,7 +90,7 @@ AND label = $2";
 const SYNC: &str = "\
 DELETE FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
 AND tombstoned_at IS NULL AND login_state IN ('ready', 'auth_failed') AND label <> ALL($2) \
-AND (login_box = $3 OR (login_box NOT LIKE 'own-%' AND $3 NOT LIKE 'own-%'))";
+AND login_box = $3";
 
 const USAGE: &str = "\
 SELECT j.claude_login, \
