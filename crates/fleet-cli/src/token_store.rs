@@ -269,6 +269,7 @@ fn write_file(path: &Path, token: &str) -> Result<(), StoreError> {
     sync_dir(dir).map_err(|_| StoreError::Io)
 }
 
+#[cfg(target_os = "linux")]
 fn bus_missing(address: Option<&str>, runtime_bus_exists: bool) -> bool {
     address.is_none_or(|value| value.trim().is_empty()) && !runtime_bus_exists
 }
@@ -757,6 +758,7 @@ mod tests {
         assert!(shown.contains("[REDACTED]"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_headless_check_needs_neither_an_address_nor_a_runtime_bus() {
         assert!(bus_missing(None, false));

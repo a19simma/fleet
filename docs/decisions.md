@@ -1467,3 +1467,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: ADR section, the report only.
 - Answer: An ADR-0124 section labelled Inferred, plus the report.
 - By: agent. Record: ADR-0124.
+
+### Does the builder image or the script carry `jq`?
+- Why it arose: three fleetd shell tests failed in `mise run verify` because the derive and install scripts call `jq` and the builder image has none.
+- Options: Install `jq` in `deploy/builder/Dockerfile`, drop `jq` from the scripts.
+- Answer: Install it in the builder image. ADR-0121 makes `jq` a box dependency and the sandbox base image already installs it, so only the builder differed.
+- By: agent. Record: ADR-0121.
+
+### How does the host build handle Linux-only items?
+- Why it arose: host clippy on macOS failed on `bus_missing` dead code and `OpenptFlags::CLOEXEC`.
+- Options: cfg-gate the items, add `allow`s, drop the host build.
+- Answer: `#[cfg(target_os = "linux")]` on `bus_missing` and its test, and a Linux-only `CLOEXEC` flag in `open_pty`. Linux behaviour is unchanged.
+- By: agent. Record: none.

@@ -18,7 +18,7 @@ ARG NEXTEST_SHA256_ARM64=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62f
 
 RUN echo 'Acquire::Retries "5";' >/etc/apt/apt.conf.d/80-build-retries \
  && apt-get update \
- && apt-get install -y --no-install-recommends python3-pip \
+ && apt-get install -y --no-install-recommends jq python3-pip \
  && pip install --break-system-packages --no-cache-dir \
       "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}" "ziglang==${ZIGLANG_VERSION}" \
  && rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/80-build-retries
