@@ -176,19 +176,26 @@ fn write_version(
     writeln!(out, "hash: {}", scrub.ident(&reply.hash))
 }
 
-/// `fleet profile create`: sends the raw JSON and prints the stored version.
+/// `fleet profile create`: sends the raw JSON, or the raw TOML when `toml` is set, and prints
+/// the stored version.
 pub(crate) async fn create(
     client: &mut ProfilesClient,
     scrub: &Scrub,
     name: String,
-    content_json: String,
+    content: String,
+    toml: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let (content_json, content_toml) = if toml {
+        (String::new(), content)
+    } else {
+        (content, String::new())
+    };
     let reply = client
         .create_profile(CreateProfileRequest {
             name,
             content_json,
-            content_toml: String::new(),
+            content_toml,
             edit: false,
         })
         .await?
