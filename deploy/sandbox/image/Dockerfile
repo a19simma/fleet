@@ -2,19 +2,28 @@ ARG BASE_IMAGE=harbor.simonmalm.com/fleet/fleet-box-base@sha256:5c8f07e8b13f60e4
 
 FROM ${BASE_IMAGE}
 
+ARG TARGETARCH=amd64
 ARG DOCKER_VERSION=29.9.3
-ARG DOCKER_SHA256=3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973
+ARG DOCKER_SHA256_AMD64=3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973
+ARG DOCKER_SHA256_ARM64=
 ARG CLAUDE_VERSION=2.1.289
 
-RUN curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
- && echo "${DOCKER_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
+RUN case "${TARGETARCH}" in \
+      amd64) docker_arch=x86_64; docker_sha="${DOCKER_SHA256_AMD64}" ;; \
+      arm64) docker_arch=aarch64; docker_sha="${DOCKER_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && [ -n "$docker_sha" ] || { echo "no docker sha256 for ${TARGETARCH}" >&2; exit 1; } \
+ && curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_VERSION}.tgz" \
+ && echo "${docker_sha}  /tmp/docker.tgz" | sha256sum -c - \
  && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin \
  && rm /tmp/docker.tgz
 
-RUN base="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}" \
+RUN case "${TARGETARCH}" in amd64) platform=linux-x64 ;; arm64) platform=linux-arm64 ;; *) exit 1 ;; esac \
+ && base="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}" \
  && curl -fsSL -o /tmp/manifest.json "$base/manifest.json" \
- && curl -fsSL -o /tmp/claude "$base/linux-x64/claude" \
- && sum="$(tr -d ' \t\r\n' </tmp/manifest.json | sed -n 's/.*"linux-x64":{[^}]*"checksum":"\([0-9a-f]\{64\}\)".*/\1/p')" \
+ && curl -fsSL -o /tmp/claude "$base/$platform/claude" \
+ && sum="$(tr -d ' \t\r\n' </tmp/manifest.json | sed -n "s/.*\"$platform\":{[^}]*\"checksum\":\"\([0-9a-f]\{64\}\)\".*/\1/p")" \
  && [ -n "$sum" ] && echo "$sum  /tmp/claude" | sha256sum -c - \
  && install -d /opt/claude/${CLAUDE_VERSION} \
  && install -m 0755 /tmp/claude /opt/claude/${CLAUDE_VERSION}/claude \

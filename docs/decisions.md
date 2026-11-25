@@ -1467,3 +1467,22 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: ADR section, the report only.
 - Answer: An ADR-0124 section labelled Inferred, plus the report.
 - By: agent. Record: ADR-0124.
+
+### How does the box image take an arm64 build?
+- Why it arose: the simulation host is arm64 and the image is amd64-only in three files.
+- Options: `ARG TARGETARCH` with an amd64 default, a separate arm64 Dockerfile.
+- Answer: `ARG TARGETARCH=amd64` in `Dockerfile` and `Dockerfile.fleetd`, `BOX_ARCH` in `build-image.sh`. An arm64 build gets a `-arm64` tag and refuses `--push`, so no arm64 image reaches the release path. The amd64 URLs, checksums and targets are unchanged.
+- By: agent. Record: ADR-0127.
+
+### What checksum pins the arm64 Docker tarball?
+- Why it arose: the arm64 build needs the aarch64 Docker static tarball, and `download.docker.com` returned 403 from the lane host.
+- Options: invent a value, skip the check on arm64, leave it unset and fail the build.
+- Answer: `DOCKER_SHA256_ARM64` defaults to empty and the arm64 build fails with "no docker sha256 for arm64" until it is set. The value must come from the vendor download, not from this lane.
+- By: agent. Record: ADR-0127.
+
+### Where does the box simulation interface live in step 0?
+- Why it arose: lanes C, D and E code against the rig before it exists.
+- Options: traits in `fleet-sim/src/lib.rs`, structs with `todo!()` bodies.
+- Answer: traits and plain data types with no bodies, because the workspace denies `todo`. Lane C supplies the implementation.
+- By: agent. Record: ADR-0127.
+

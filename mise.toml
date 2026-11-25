@@ -29,6 +29,14 @@ fnox exec -- sh -c 'target/debug/fleet auth status; echo ---; FLEET_CLIENT_TOKEN
 description = "Run the fleetd uid and directory suite in a Linux container (needs docker or colima)"
 run = "cargo nextest run -p fleetd --test linux_uid --run-ignored only"
 
+[tasks."sim:build"]
+description = "Stub: build the box image and the fake-claude overlay for the box simulation (ADR-0127)"
+run = "echo 'sim:build is not built yet (ADR-0127)' >&2; exit 1"
+
+[tasks."it:sim"]
+description = "Stub: run the box simulation suite in docker (ADR-0127)"
+run = "echo 'it:sim is not built yet (ADR-0127)' >&2; exit 1"
+
 [tasks.css]
 description = "Build the web UI stylesheet"
 run = "tailwindcss -i crates/fleet-server/ui/input.css -o crates/fleet-server/assets/ui.css --minify"
