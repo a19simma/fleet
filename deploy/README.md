@@ -439,7 +439,7 @@ To verify on a box:
 
 ### Build-chain egress preset
 
-`deploy/box/config.toml` is an example Box config. It sets only `egress_allow`, with exact hosts for cargo, npm, pip, GitHub and Docker Hub (ADR-0049). It holds no wildcard. `config.rs` rejects a wildcard over a bare TLD such as `*.org` and accepts `*.example.org`. Copy the list into `/etc/fleetd/config.toml` to enable build chains on a box.
+`deploy/box/config.toml` is an example Box config. It sets only `egress_allow`, with exact hosts for cargo, npm, pip, GitHub and Docker Hub (ADR-0049), plus `release-assets.githubusercontent.com` and `mise-versions.jdx.dev`, which `check_tool_hosts` requires for any tool install. It holds no wildcard. `config.rs` rejects a wildcard over a bare TLD such as `*.org` and accepts `*.example.org`. Copy the list into `/etc/fleetd/config.toml` to enable build chains on a box.
 
 The host list is unverified until observe mode (`egress_observe`) captures real build traffic on a box. Expect to add or drop hosts then. Only the Box owner edits this list; a Job only narrows it.
 
@@ -584,7 +584,7 @@ This section collects the settings a self-hosted Box owner needs. Sources: `crat
 
 ### egress_allow
 
-`egress_allow` is the Box ceiling for outbound hosts. List exact hosts only: `config.rs` rejects a wildcard over a bare TLD and accepts `*.example.org`, and a Job can only narrow the list. `deploy/box/config.toml` is the preset for cargo, npm, pip, GitHub (`github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`) and Docker Hub. The host list is unverified. It stays unverified until observe mode (`egress_observe`) has captured real traffic on a box. That key is not yet in running boxes, so do not rely on it. Expect to add or drop hosts after the capture.
+`egress_allow` is the Box ceiling for outbound hosts. List exact hosts only: `config.rs` rejects a wildcard over a bare TLD and accepts `*.example.org`, and a Job can only narrow the list. `deploy/box/config.toml` is the preset for cargo, npm, pip, GitHub (`github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), the mise versions host (`mise-versions.jdx.dev`) and Docker Hub. The host list is unverified. It stays unverified until observe mode (`egress_observe`) has captured real traffic on a box. That key is not yet in running boxes, so do not rely on it. Expect to add or drop hosts after the capture.
 
 ### Credentials
 

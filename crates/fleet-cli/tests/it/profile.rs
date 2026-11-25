@@ -99,6 +99,24 @@ async fn create_prints_version_one_and_created(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn toml_input_stores_the_same_hash_as_the_equal_json(pool: PgPool) {
+    let addr = serve(pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.toml");
+    std::fs::write(&path, "claude_md = \"one\"\nmax_turns = 5\n").unwrap();
+    let path = path.to_str().unwrap();
+    let (result, toml_out) = cli(
+        addr,
+        &["profile", "create", "alpha", "--file", path, "--toml"],
+    )
+    .await;
+    result.unwrap();
+    let json_out = create(addr, "beta", ONE).await;
+    assert_eq!(field(&toml_out, "hash"), field(&json_out, "hash"));
+    assert_eq!(field(&toml_out, "created"), "yes");
+}
+
+#[sqlx::test]
 async fn the_same_file_again_is_version_one_and_not_created(pool: PgPool) {
     let addr = serve(pool).await;
     let first = create(addr, "alpha", ONE).await;

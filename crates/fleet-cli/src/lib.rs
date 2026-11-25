@@ -161,6 +161,9 @@ pub enum Command {
         /// fewest queued and running jobs, and a user with no login submits as before.
         #[arg(long, value_name = "NAME")]
         login: Option<String>,
+        /// Profile to run the job under, by name. Without it the job runs under no profile.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
         /// Task prompt, or `-` to read it from stdin.
         prompt: String,
     },
@@ -375,14 +378,18 @@ pub enum BatchAction {
 /// A `fleet profile` action.
 #[derive(Debug, Subcommand)]
 pub enum ProfileAction {
-    /// Store a profile from a JSON file or stdin; the same content keeps its version. The
-    /// input may hold at most `MAX_PROFILE_JSON_BYTES` bytes.
+    /// Store a profile from a JSON or TOML file or stdin; the same content keeps its version.
+    /// The input may hold at most `MAX_PROFILE_JSON_BYTES` bytes.
     Create {
         /// Profile name: 1 to 64 characters of letters, digits, `_` and `-`.
         name: String,
-        /// File holding the profile JSON, or `-` to read it from stdin.
+        /// File holding the profile JSON, or TOML with `--toml`, or `-` to read it from stdin.
         #[arg(long)]
         file: String,
+        /// Read the input as TOML. Only TOML may set `tools`, and saving them needs the
+        /// `profile:tools` capability.
+        #[arg(long)]
+        toml: bool,
     },
     /// List every profile with its latest version, hash, owner and visibility.
     List,
@@ -1721,11 +1728,11 @@ async fn run_profile(
         } => profile::local::recover(target.as_deref(), store.as_deref(), dry_run, local, out),
         ProfileAction::Push(args) => run_push(&args, env, local, timeouts, out).await,
         ProfileAction::Pull(args) => Box::pin(run_pull(&args, env, local, timeouts, out)).await,
-        ProfileAction::Create { name, file } => {
+        ProfileAction::Create { name, file, toml } => {
             let content = profile::read_source(&file, stdin)?;
             let session = session(env, timeouts).await?;
             let mut client = session.profiles;
-            profile::create(&mut client, &session.scrub, name, content, out).await
+            profile::create(&mut client, &session.scrub, name, content, toml, out).await
         }
         ProfileAction::List => {
             let session = session(env, timeouts).await?;
@@ -2108,6 +2115,7 @@ async fn dispatch(
             no_env,
             no_platform_layer,
             login,
+            profile,
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
@@ -2129,7 +2137,7 @@ async fn dispatch(
                     base_ref: base,
                     open_pr: !no_pr,
                     agent: agent.unwrap_or_default(),
-                    profile: String::new(),
+                    profile: profile.unwrap_or_default(),
                     environment,
                     platform_off: no_platform_layer,
                     claude_login,

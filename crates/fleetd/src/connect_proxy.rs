@@ -821,6 +821,8 @@ mod tests {
         "api.github.com",
         "codeload.github.com",
         "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "mise-versions.jdx.dev",
     ];
     const DOCKER_HOSTS: &[&str] = &[
         "registry-1.docker.io",
@@ -856,6 +858,24 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         Ok(())
+    }
+
+    #[test]
+    fn the_box_preset_covers_the_install_hosts_of_the_rust_tools() {
+        let ceiling: Vec<String> = PRESET
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        let covered = crate::tools::check_tool_hosts(
+            &ceiling,
+            &[
+                fleet_core::tools::ToolName::Rust,
+                fleet_core::tools::ToolName::CargoNextest,
+            ],
+        );
+        assert!(covered.is_ok(), "{covered:?}");
     }
 
     #[test]

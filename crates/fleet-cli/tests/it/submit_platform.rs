@@ -320,3 +320,17 @@ async fn a_hostile_short_repo_is_refused_before_any_submit() -> TestResult {
     assert_eq!(String::from_utf8(out.stdout)?, "");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_is_sent_by_name_and_empty_without_the_flag() -> TestResult {
+    let (url, recorder) = serve().await?;
+    let named = fleet(&url, &["--profile", "rust-tools"]).await?;
+    assert_eq!(named.status.code(), Some(0), "{named:?}");
+    let bare = fleet(&url, &[]).await?;
+    assert_eq!(bare.status.code(), Some(0), "{bare:?}");
+    let sent = sent(&recorder)?;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].profile, "rust-tools");
+    assert_eq!(sent[1].profile, "");
+    Ok(())
+}

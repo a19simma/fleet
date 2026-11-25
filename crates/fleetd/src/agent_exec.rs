@@ -737,9 +737,10 @@ impl std::error::Error for AgentPathError {}
 ///
 /// Layout: the entry is `root/<name>/<version>` and this function assumes the tool puts its
 /// executables in `bin` below it, the layout mise uses for `installs/<tool>/<version>/bin`.
-/// Unverified: that every registry tool installs into that `bin` (tools that unpack to a
-/// differently named directory, or that mise shims, are not mapped). No live run has confirmed
-/// it, and the install unit's layout (TOOL-8) may need a mapping here.
+/// `cargo-nextest` is the one mapped exception: its aqua recipe lists no files, so mise puts the
+/// binary directly in the entry and the entry itself goes on the `PATH`. Unverified: that every
+/// other registry tool installs into `bin` (tools that unpack to a differently named directory,
+/// or that mise shims, are not mapped). No live run has confirmed it.
 ///
 /// # Errors
 ///
@@ -765,7 +766,11 @@ pub fn build_agent_path(
             return Err(AgentPathError::DuplicateTool);
         }
         seen.push(name);
-        let bin = hit.path().join("bin");
+        let bin = if name == fleet_core::tools::ToolName::CargoNextest.as_str() {
+            hit.path().to_path_buf()
+        } else {
+            hit.path().join("bin")
+        };
         let usable =
             fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o022 == 0);
         if !usable {

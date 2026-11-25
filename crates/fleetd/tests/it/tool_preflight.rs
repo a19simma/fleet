@@ -369,7 +369,7 @@ fn seed_rust(cache: &Path) -> (PathBuf, PathBuf) {
         .join("rustup/toolchains")
         .join(format!("1.91.0-{TRIPLE}"))
         .join("bin");
-    let nextest_bin = cache.join("cargo-nextest/0.9.100/bin");
+    let nextest_bin = cache.join("cargo-nextest/0.9.100");
     for dir in [&rust_bin, &nextest_bin] {
         fs::create_dir_all(dir).unwrap();
     }

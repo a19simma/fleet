@@ -62,6 +62,19 @@ fn bin_dirs_come_in_list_order_before_the_tail() {
 }
 
 #[test]
+fn cargo_nextest_puts_its_entry_directory_on_the_path() {
+    let (dir, cache) = setup();
+    let entry = dir.path().join("cargo-nextest").join("0.9.150");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("cargo-nextest"), b"").unwrap();
+    for path in [dir.path().join("cargo-nextest"), entry.clone()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = build_agent_path(&cache, &[pair("cargo-nextest", "0.9.150")]).unwrap();
+    assert_eq!(path, format!("{}:{SYSTEM_PATH_TAIL}", entry.display()));
+}
+
+#[test]
 fn a_miss_is_an_error_not_a_skip() {
     let (dir, cache) = setup();
     entry(dir.path(), "node", "22.1.0");
