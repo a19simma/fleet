@@ -624,6 +624,18 @@ A one-time 128-bit code that enrols an **Own Box**. It is distinct from the **Si
 **AWAITING_INPUT**:
 The phase of a **Job** that waits on an open **Ask**. `JobState` is unchanged (ADR-0102).
 
+**Box simulation**:
+The local container run of the real box image under the real server and CLI, with a **Fake Claude** and a local git server (ADR-0127). Its known differences from the cluster sit in the **Non-parity register**.
+_Avoid_: e2e box, mock box
+
+**Fake Claude**:
+The std-only binary that replaces `claude` in the **Box simulation** image and replays a scenario chosen by a `[[fake:<name>]]` prompt marker (ADR-0127).
+_Avoid_: claude mock, stub claude
+
+**Non-parity register**:
+The list of known differences between the **Box simulation** and the cluster, kept in ADR-0127. The parity test prints it.
+_Avoid_: deviations list, allowlist
+
 ## Relationships
 
 - A **Job** has many **Job Events** and at most one **Job Summary**.

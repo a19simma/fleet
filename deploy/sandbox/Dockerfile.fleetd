@@ -1,11 +1,13 @@
 ARG BUILDER_IMAGE=harbor.simonmalm.com/fleet/fleet-builder@sha256:388cf5934d686a0e8addfe4882e2aaf6ba2c272f45998468d98588d6a5af553b
 FROM --platform=$BUILDPLATFORM ${BUILDER_IMAGE} AS builder
+ARG TARGETARCH=amd64
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN --mount=type=cache,target=/src/target,sharing=locked \
-    cargo zigbuild --release --locked -p fleetd --target x86_64-unknown-linux-musl \
-    && cp target/x86_64-unknown-linux-musl/release/fleetd /fleetd
+    case "${TARGETARCH}" in amd64) triple=x86_64-unknown-linux-musl ;; arm64) triple=aarch64-unknown-linux-musl ;; *) exit 1 ;; esac \
+    && cargo zigbuild --release --locked -p fleetd --target "$triple" \
+    && cp "target/$triple/release/fleetd" /fleetd
 
 FROM scratch
 COPY --from=builder /fleetd /fleetd

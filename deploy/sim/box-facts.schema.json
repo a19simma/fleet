@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "box-facts.schema.json",
+  "title": "Box facts",
+  "description": "Facts emitted by deploy/sim/box-facts.sh from inside a booted box simulation (ADR-0127).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "arch", "users", "groups", "paths", "units", "files", "packages", "claude", "overlay_files"],
+  "properties": {
+    "schema": { "const": 1 },
+    "arch": { "enum": ["amd64", "arm64"] },
+    "users": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "uid", "gid", "groups", "home", "shell"],
+        "properties": {
+          "name": { "type": "string" },
+          "uid": { "type": "integer", "minimum": 0 },
+          "gid": { "type": "integer", "minimum": 0 },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "home": { "type": "string" },
+          "shell": { "type": "string" }
+        }
+      }
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "gid", "members"],
+        "properties": {
+          "name": { "type": "string" },
+          "gid": { "type": "integer", "minimum": 0 },
+          "members": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "type", "mode", "owner", "group"],
+        "properties": {
+          "path": { "type": "string" },
+          "type": { "enum": ["file", "dir", "link", "missing"] },
+          "mode": { "type": "string", "pattern": "^[0-7]{3,4}$" },
+          "owner": { "type": "string" },
+          "group": { "type": "string" },
+          "link_target": { "type": "string" }
+        }
+      }
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "active_state", "enabled", "properties"],
+        "properties": {
+          "name": { "type": "string" },
+          "active_state": { "type": "string" },
+          "enabled": { "type": "string" },
+          "properties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version"],
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "string" }
+        }
+      }
+    },
+    "claude": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "binary", "symlinks"],
+      "properties": {
+        "version": { "type": "string" },
+        "binary": { "type": "string" },
+        "symlinks": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "overlay_files": { "type": "array", "items": { "type": "string" } }
+  }
+}
