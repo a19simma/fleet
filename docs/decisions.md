@@ -1398,3 +1398,29 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: Create the file, repoint to ADR-0111.
 - Answer: No fleet file or pointer names it, so it lives only in the homelab repo. The budget in fleet is ADR-0111 and ADR-0091. Nothing to repoint.
 - By: agent. Record: none.
+
+## 2026-11-25: asks phone readiness
+
+### Which gap does this lane fix?
+- Why it arose: the handoff allows one fix under about 100 changed lines.
+- Options: the gRPC ask source (over 100 lines, needs generated stubs), `fleet asks` and `fleet answer` (about 100 to 150 lines), the viewport and iOS meta tags in `ui/src/app.html`.
+- Answer: the viewport and iOS meta tags. They block the phone layout, change 3 lines and take a file test.
+- By: agent. Record: none.
+
+### Which status bar style does the installed app use?
+- Why it arose: `black-translucent` draws the page under the status bar, and only the review stack pads for the top inset.
+- Options: `black-translucent`, `default`.
+- Answer: `default`, so every page keeps its current top spacing.
+- By: agent. Record: none.
+
+### Do the gesture mismatches with ADR-0104 get fixed?
+- Why it arose: up opens details, left rejects or rerolls, down defers, while the ADR says up steers and left skips.
+- Options: change the code, change the ADR, leave both.
+- Answer: leave both and report it as a product decision. It needs a device test and a designer spec.
+- By: agent. Record: none.
+
+### Where does the readiness note live?
+- Why it arose: the handoff names `docs/asks-phone-readiness.md`, outside the ADR set.
+- Options: a new doc, an ADR update.
+- Answer: the new doc, and a corrected status line on ADR-0104 and its README row, which said nothing was built.
+- By: agent. Record: ADR-0104.
