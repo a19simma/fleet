@@ -1486,3 +1486,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: traits and plain data types with no bodies, because the workspace denies `todo`. Lane C supplies the implementation.
 - By: agent. Record: ADR-0127.
 
+
+### How does fake-claude get its test seams?
+- Why it arose: the handoff bans environment variables as test seams, and the contract test must drive the MCP peer in process.
+- Options: a hidden CLI flag for the scenario dir, a lib crate with an injected `Config`.
+- Answer: `fake-claude` is a lib plus a thin `main`. `run(&Config, args, stdin, stdout, stderr)` takes the scenario dir, hook program, config dir, cwd, login lifetime, poll and wait limits and an `McpSpawn` as fields. The shipped binary builds `Config::from_env()` from `CLAUDE_CONFIG_DIR`, `HOME` and `CLAUDE_CODE_OAUTH_TOKEN`, which claude reads itself.
+- By: agent. Record: ADR-0127.
+
+### What do `@gate` and the 401 and auth-status directives mean?
+- Why it arose: plan section 3 names the directives and gives no semantics.
+- Options: stateless directives, state files in `CLAUDE_CONFIG_DIR`.
+- Answer: `@wait-file <path>` waits for a path under the cwd. `@gate <name>` writes `<name>.reached` in the cwd and waits for `<name>.open`, so a test can sync both ways. `@auth-status exit=N` writes a sentinel that `auth status` honours until the next `auth login`. `@result-401` emits the retry hint and a 401 result, ends the run, and fires again until a login bumps a login counter, so a resumed run after re-login passes. A resume without a marker replays the scenario recorded for the session id.
+- By: agent. Record: ADR-0127.
+
+### Does fake-claude take a JSON dependency?
+- Why it arose: the plan says std-only, and the fake must read and patch stream-json lines and speak JSON-RPC.
+- Options: serde_json, a small in-crate parser and printer.
+- Answer: a 250-line `json.rs` that keeps key order and number text. serde_json stays a dev-dependency of the contract test only.
+- By: agent. Record: ADR-0127.
