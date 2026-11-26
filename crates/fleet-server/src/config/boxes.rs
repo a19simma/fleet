@@ -31,6 +31,13 @@ pub const BOXES_SCRATCH_STORAGE_CLASS_VAR: &str = "FLEET_BOXES_SCRATCH_STORAGE_C
 /// `ReadWriteOncePod` on `Block` volumes). Ignored while the lifecycle is off.
 pub(super) const BOXES_SCRATCH_ACCESS_MODE_VAR: &str = "FLEET_BOXES_SCRATCH_ACCESS_MODE";
 
+/// Variable that sets the box pod CPU request and limit in whole cores, 1 to 4 (default 4).
+pub const BOXES_CPU_VAR: &str = "FLEET_BOXES_CPU";
+
+/// Variable that sets the box pod memory request and limit as `<n>Mi` or `<n>Gi`, at most `8Gi`
+/// (default `8Gi`).
+pub const BOXES_MEMORY_VAR: &str = "FLEET_BOXES_MEMORY";
+
 /// Variable that turns the Box shell on (`on`) or off (`off`, the default). The shell needs
 /// Managed Boxes.
 pub const BOX_SHELL_VAR: &str = "FLEET_BOX_SHELL";
@@ -62,6 +69,8 @@ fn invalid(var: &'static str, err: BoxesError) -> ConfigError {
 fn var_of(err: BoxesError) -> &'static str {
     match err.field() {
         Some("namespace") => BOXES_NAMESPACE_VAR,
+        Some("cpu") => BOXES_CPU_VAR,
+        Some("memory") => BOXES_MEMORY_VAR,
         Some("home_storage_class") => BOXES_STORAGE_CLASS_VAR,
         Some("scratch_storage_class") => BOXES_SCRATCH_STORAGE_CLASS_VAR,
         Some("server_url") => BOXES_SERVER_URL_VAR,
@@ -106,6 +115,15 @@ pub(super) fn resolve(
     }
     if let Some(value) = scratch.1 {
         settings.scratch_storage_class = value;
+    }
+    if let Some(value) = present(lookup, BOXES_CPU_VAR) {
+        settings.cpu = value.parse().map_err(|_| ConfigError::Invalid {
+            var: BOXES_CPU_VAR,
+            reason: "must be a whole number of cores".to_owned(),
+        })?;
+    }
+    if let Some(value) = present(lookup, BOXES_MEMORY_VAR) {
+        settings.memory = value;
     }
     settings.server_url = server.1;
     settings.enrol_url = enrol.1;
@@ -221,6 +239,32 @@ mod tests {
             let (var, _) =
                 var_and_reason(resolve_lifecycle(&lookup(value), boxes_on).map(|_| None));
             assert_eq!(var, BOXES_LIFECYCLE_VAR);
+        }
+    }
+
+    #[test]
+    fn the_box_size_defaults_to_the_cap_and_refuses_more_with_a_fixed_message() {
+        let image = image();
+        let size = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![(BOXES_IMAGE_VAR, image.as_str())];
+            pairs.extend_from_slice(extra);
+            run(&pairs)
+        };
+        let config = size(&[]).unwrap().unwrap();
+        assert_eq!((config.cpu(), config.memory()), (4, "8Gi"));
+        let config = size(&[(BOXES_CPU_VAR, "2"), (BOXES_MEMORY_VAR, "4Gi")])
+            .unwrap()
+            .unwrap();
+        assert_eq!((config.cpu(), config.memory()), (2, "4Gi"));
+        for (var, value) in [
+            (BOXES_CPU_VAR, "5"),
+            (BOXES_CPU_VAR, "many"),
+            (BOXES_MEMORY_VAR, "9Gi"),
+            (BOXES_MEMORY_VAR, "8G"),
+        ] {
+            let (got, reason) = var_and_reason(size(&[(var, value)]));
+            assert_eq!(got, var, "{value}");
+            assert!(!reason.contains(value), "{value}");
         }
     }
 

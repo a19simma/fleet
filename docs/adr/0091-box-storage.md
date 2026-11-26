@@ -49,6 +49,8 @@ Each number carries a tag: measured (taken on a dev machine with `claude` 2.1.28
 
 ### What N concurrent jobs mean in the 4 GB box
 
+Note 2026-11-26: the box is now a 10 GB guest (pod 4 CPU and 8Gi, ADR-0088) and the agent unit has `MemoryMax=6G`. The figures below were worked out for the earlier 4 GB guest and stay as written.
+
 - Inferred, not part of the design: memory scales as N times 0.3 to 0.56 GB for the `claude` processes (cited range above), plus tool children and MCP servers, plus the guest's own load (guest kernel, systemd, `fleetd`, `dockerd`, the egress proxy, Docker builds in scratch), which is unmeasured. With 1 GB reserved for that load, 3 GB leaves room for 10 idle sessions at 0.3 GB and 5 at 0.56 GB, before any tool child. A job that runs `docker build` or a test suite adds its own children.
 - Inferred, not part of the design: 2 vCPU carries one busy job at full speed; two sessions hit by the idle-CPU bug of issue 19393 saturate both cores.
 - Inferred, not part of the design: a per-box cap on concurrent Jobs is implied, with a value in the low single digits, and the memory limit of the guest (ADR-0087, memory enforcement inside a guest) decides whether one runaway kills the others. This ADR sets neither.

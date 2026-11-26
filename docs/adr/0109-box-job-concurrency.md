@@ -15,7 +15,7 @@ ADR-0020 fixed concurrency at one Job per box. The owner asked for several Jobs 
 
 ## Not built
 
-- **Resource slice.** No `fleet-jobs.slice`, memory cap or `CARGO_BUILD_JOBS`. Jobs share the box memory and CPU, bounded only by the per-unit `MemoryMax=2300M` and `TasksMax=512`.
+- **Resource slice.** No `fleet-jobs.slice`, memory cap or `CARGO_BUILD_JOBS`. Jobs share the box memory and CPU, bounded only by the per-unit `MemoryMax=6G` and `TasksMax=512`.
 - **Per-job config directory for token logins.** Login Jobs keep `CLAUDE_CONFIG_DIR` at the login directory.
 - **Disk admission.** No free-space check before a claim.
 - **Slot users.** Not built.

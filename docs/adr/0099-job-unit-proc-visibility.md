@@ -12,7 +12,7 @@ The job unit drops `ProcSubset=pid` and keeps `ProtectProc=invisible`. Other use
 
 ## Consequences
 
-- `/proc/meminfo` shows the VM memory, not `MemoryMax=2300M`.
+- `/proc/meminfo` shows the VM memory, not `MemoryMax=6G`.
 - A job reads the guest kernel's other procfs files, such as `/proc/sys` and `/proc/cpuinfo`, read-only.
 - The job has an empty capability set and `NoNewPrivileges=yes`, so it cannot write them.
 - Pinned by `agent_unit_leaves_proc_meminfo_readable_and_other_pids_hidden`.

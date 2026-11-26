@@ -23,7 +23,7 @@ const MAX_TURNS_LIMIT: u32 = 1000;
 /// Largest `ci_deadline_secs`, two hours.
 const MAX_CI_DEADLINE_SECS: u64 = 7200;
 /// The `RuntimeMaxSec` of `deploy/fleet-agent@.service` in seconds, the unit's own backstop.
-const UNIT_RUNTIME_MAX_SECS: u64 = 2 * 60 * 60;
+const UNIT_RUNTIME_MAX_SECS: u64 = 4 * 60 * 60;
 /// Seconds the unit's `RuntimeMaxSec` must outlast `agent_timeout_secs`, so fleetd's own
 /// deadline fires first and the run reads as timed out, not as a unit kill.
 const RUNTIME_MAX_HEADROOM_SECS: u64 = 5 * 60;
@@ -1115,7 +1115,7 @@ mod tests {
             Duration::from_secs(1)
         );
         assert_eq!(
-            timeout("agent_timeout_secs = 6900").unwrap(),
+            timeout("agent_timeout_secs = 14100").unwrap(),
             Duration::from_secs(MAX_AGENT_TIMEOUT_SECS)
         );
     }
@@ -1157,8 +1157,8 @@ mod tests {
         for text in [
             "agent_timeout_secs = 0",
             "agent_timeout_secs = -1",
-            "agent_timeout_secs = 6901",
-            "agent_timeout_secs = 7200",
+            "agent_timeout_secs = 14101",
+            "agent_timeout_secs = 14400",
         ] {
             match Config::resolve(Some(text), &env_of(&[])) {
                 Err(Error::InvalidValue { name, .. }) => assert_eq!(name, "agent_timeout_secs"),
@@ -1170,8 +1170,9 @@ mod tests {
     #[test]
     fn the_unit_runtime_max_outlasts_the_largest_agent_timeout() {
         let unit = include_str!("../../../deploy/fleet-agent@.service");
-        assert!(unit.contains("\nRuntimeMaxSec=2h\n"));
-        assert_eq!(UNIT_RUNTIME_MAX_SECS, 2 * 60 * 60);
+        assert!(unit.contains("\nRuntimeMaxSec=4h\n"));
+        assert!(unit.contains("\nMemoryMax=6G\n"));
+        assert_eq!(UNIT_RUNTIME_MAX_SECS, 4 * 60 * 60);
         assert_eq!(
             MAX_AGENT_TIMEOUT_SECS + RUNTIME_MAX_HEADROOM_SECS,
             UNIT_RUNTIME_MAX_SECS

@@ -35,12 +35,12 @@ fn container_golden() -> Value {
             "name": "box",
             "resources": {
               "limits": {
-                "cpu": "1",
-                "memory": "2Gi"
+                "cpu": "4",
+                "memory": "8Gi"
               },
               "requests": {
-                "cpu": "1",
-                "memory": "2Gi"
+                "cpu": "4",
+                "memory": "8Gi"
               }
             },
             "securityContext": {

@@ -32,6 +32,13 @@ pub const ALLOWED_RUNTIME_CLASSES: [&str; 1] = ["kata-qemu"];
 /// Largest scratch request in MiB, the cap of the claim policy (ADR-0111).
 pub const MAX_SCRATCH_MIB: u64 = 15 * 1024;
 
+/// Largest box CPU request and limit, in cores. The node has 24 cores, and each box also costs
+/// the Kata guest base, so this cap and [`MAX_BOX_MEMORY_MIB`] fit four boxes (ADR-0088).
+pub const MAX_BOX_CPU: u32 = 4;
+
+/// Largest box memory request and limit in MiB, 8Gi.
+pub const MAX_BOX_MEMORY_MIB: u64 = 8 * 1024;
+
 /// Pause delay after a checkpoint ack on an open Ask, in seconds (ADR-0111).
 pub const DEFAULT_PAUSE_AFTER_ASK_SECS: i64 = 10 * 60;
 
@@ -214,6 +221,10 @@ pub struct BoxesSettings {
     pub token_path: String,
     /// Absolute path where the guest mounts the persistent home.
     pub home_mount_path: String,
+    /// CPU request and limit of the box pod in whole cores, 1 to [`MAX_BOX_CPU`].
+    pub cpu: u32,
+    /// Memory request and limit of the box pod, for example `8Gi`, at most [`MAX_BOX_MEMORY_MIB`].
+    pub memory: String,
     /// Request size of the home PVC, for example `2Gi`.
     pub home_size: String,
     /// Request size of the scratch block volume, for example `15Gi`.
@@ -250,6 +261,8 @@ impl BoxesSettings {
             token_expiration_seconds: MIN_TOKEN_EXPIRATION_SECONDS,
             token_path: "/run/box-enrol/token".to_owned(),
             home_mount_path: "/home/box".to_owned(),
+            cpu: MAX_BOX_CPU,
+            memory: "8Gi".to_owned(),
             home_size: "2Gi".to_owned(),
             scratch_size: "15Gi".to_owned(),
             home_storage_class: "fleet-box-home".to_owned(),
@@ -337,6 +350,8 @@ pub struct BoxesConfig {
     token_dir: String,
     token_file: String,
     home_mount_path: String,
+    cpu: u32,
+    memory: String,
     home_size: String,
     scratch_size: String,
     home_storage_class: String,
@@ -423,6 +438,8 @@ impl BoxesConfig {
             token_expiration_seconds,
             token_path,
             home_mount_path,
+            cpu,
+            memory,
             home_size,
             scratch_size,
             home_storage_class,
@@ -469,6 +486,12 @@ impl BoxesConfig {
         if absolute_path(&home_mount_path).is_none() {
             return Err(bad("home_mount_path"));
         }
+        if !(1..=MAX_BOX_CPU).contains(&cpu) {
+            return Err(bad("cpu"));
+        }
+        if !quantity(&memory) || mebibytes(&memory) > MAX_BOX_MEMORY_MIB {
+            return Err(bad("memory"));
+        }
         if !quantity(&home_size) {
             return Err(bad("home_size"));
         }
@@ -493,6 +516,8 @@ impl BoxesConfig {
             token_dir,
             token_file,
             home_mount_path,
+            cpu,
+            memory,
             home_size,
             scratch_size,
             home_storage_class,
@@ -564,6 +589,16 @@ impl BoxesConfig {
     /// Where the guest mounts the persistent home.
     pub fn home_mount_path(&self) -> &str {
         &self.home_mount_path
+    }
+
+    /// CPU request and limit of the box pod in whole cores.
+    pub const fn cpu(&self) -> u32 {
+        self.cpu
+    }
+
+    /// Memory request and limit of the box pod.
+    pub fn memory(&self) -> &str {
+        &self.memory
     }
 
     /// Request size of the home PVC.
@@ -880,6 +915,30 @@ mod tests {
             let mut s = settings();
             s.scratch_size = size.into();
             assert_eq!(BoxesConfig::new(s).is_ok(), ok, "{size}");
+        }
+    }
+
+    #[test]
+    fn box_size_is_capped_at_the_node_budget() {
+        for (cpu, memory, field) in [
+            (4, "8Gi", None),
+            (1, "1Gi", None),
+            (4, "8192Mi", None),
+            (5, "8Gi", Some("cpu")),
+            (0, "8Gi", Some("cpu")),
+            (4, "9Gi", Some("memory")),
+            (4, "8193Mi", Some("memory")),
+            (4, "8G", Some("memory")),
+            (4, "0Gi", Some("memory")),
+        ] {
+            let mut s = settings();
+            s.cpu = cpu;
+            s.memory = memory.into();
+            assert_eq!(
+                BoxesConfig::new(s).err().and_then(ConfigError::field),
+                field,
+                "{cpu} {memory}"
+            );
         }
     }
 
