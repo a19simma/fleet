@@ -96,6 +96,31 @@ else
   failures=$((failures + 1))
 fi
 
+d=$(fresh vapid-baseline)
+if "$here/check-kinds.sh" "$d" 2>&1 | grep -q '^check-kinds: ok'; then
+  echo "ok: Issuer and Certificate accepted"
+else
+  echo "FAIL: Issuer and Certificate rejected" >&2
+  failures=$((failures + 1))
+fi
+
+d=$(fresh clusterissuer)
+cat >"$d/extra.yaml" <<'YAML'
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: x
+  namespace: fleet-server
+spec:
+  selfSigned: {}
+YAML
+add_resource "$d"
+expect_fail "$d" "ClusterIssuer" "kind ClusterIssuer"
+
+d=$(fresh certificate-other-namespace)
+sed 's/namespace: fleet-server/namespace: other/' "$here/vapid-certificate.yaml" >"$d/vapid-certificate.yaml"
+expect_fail "$d" "Certificate in another namespace" "namespace other"
+
 d=$(fresh clusterrolebinding)
 cat >"$d/extra.yaml" <<'YAML'
 apiVersion: rbac.authorization.k8s.io/v1

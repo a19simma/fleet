@@ -20,7 +20,8 @@ ADR-0104 chose Web Push with an empty payload and left the server half open. The
 
 ## Consequences
 
-- The operator creates Secret `fleet-vapid` with key `private-key` (the PEM) and sets `FLEET_VAPID_SUBJECT`. `infra/deployment.yaml` reads both as optional.
+- cert-manager creates Secret `fleet-vapid` from `infra/vapid-certificate.yaml`: an ECDSA P-256 key, PKCS#8, `rotationPolicy: Never`, in key `tls.key`. `FLEET_VAPID_SUBJECT` is a plain env value in `infra/deployment.yaml`. The Deployment reads the key as optional. The server refuses a SEC1 PEM.
+- Deleting Secret `fleet-vapid` or changing the Certificate's key mints a new key and invalidates every subscription. Back the Secret up first.
 - The `FLEET_VAPID_PUBLIC_KEY` the UI uses is the public key the server logs. A mismatch makes the push service refuse the subscription.
 - The allowlist needs a code change to admit a new push vendor.
 - Inferred, not part of the design: Safari on iOS pushes through `web.push.apple.com`, which the `push.apple.com` suffix covers.

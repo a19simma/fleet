@@ -1,0 +1,7 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: fleet-vapid
+  namespace: fleet-server
+spec:
+  selfSigned: {}

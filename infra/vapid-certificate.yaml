@@ -1,0 +1,21 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fleet-vapid
+  namespace: fleet-server
+spec:
+  secretName: fleet-vapid
+  commonName: fleet-vapid
+  dnsNames:
+    - fleet-vapid.invalid
+  duration: 876000h
+  renewBefore: 1h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+    rotationPolicy: Never
+  issuerRef:
+    name: fleet-vapid
+    kind: Issuer
+    group: cert-manager.io

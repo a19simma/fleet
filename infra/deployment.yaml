@@ -126,14 +126,10 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: fleet-vapid
-                  key: private-key
+                  key: tls.key
                   optional: true
             - name: FLEET_VAPID_SUBJECT
-              valueFrom:
-                secretKeyRef:
-                  name: fleet-vapid
-                  key: subject
-                  optional: true
+              value: mailto:simon.studet@gmail.com
             - name: FLEET_TRUSTED_PROXY_HOPS
               value: "1"
             - name: FLEET_UPDATE_HOST

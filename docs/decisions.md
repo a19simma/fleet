@@ -1672,7 +1672,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### Where does the VAPID private key come from?
 - Why it arose: the handoff says to load it like other server secrets, and the credential master key is a file while the tokens are environment variables.
 - Options: a key file path, an environment variable holding the PEM.
-- Answer: `FLEET_VAPID_PRIVATE_KEY` holds a PKCS#8 PEM, with `FLEET_VAPID_SUBJECT` beside it. Both or neither, and a set pair needs `FLEET_MASTER_KEY_FILE`. A Secret `fleet-vapid` feeds both as optional env, so no file mount is needed.
+- Answer: `FLEET_VAPID_PRIVATE_KEY` holds a PKCS#8 PEM, with `FLEET_VAPID_SUBJECT` beside it. Both or neither, and a set pair needs `FLEET_MASTER_KEY_FILE`. A Secret `fleet-vapid` feeds both as optional env, so no file mount is needed. Replaced on 2026-11-26 by the entry below for the source of the key and the subject.
 - By: agent. Record: ADR-0129.
 
 ### Which push hosts may a subscription name?
@@ -1703,3 +1703,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: other lanes may add ADRs in parallel.
 - Answer: 0129, renumbered by the coordinator after a collision with ADR-0128.
 - By: agent. Record: ADR-0129.
+
+### Who generates the VAPID key, and where does the subject live?
+- Why it arose: the external-secrets Password generator cannot make a P-256 key, so the operator had to create `fleet-vapid` by hand. Homelab now allows cert-manager `Issuer` and `Certificate` in the `fleet` project.
+- Options: operator-made Secret, cert-manager Certificate.
+- Answer: a namespaced self-signed `Issuer` and a `Certificate` write Secret `fleet-vapid` with an ECDSA P-256 PKCS#8 key in `tls.key`, `rotationPolicy: Never`. `FLEET_VAPID_SUBJECT` is a plain env value in `infra/deployment.yaml`. The server takes PKCS#8 only and refuses SEC1. Replaces the Secret-source part of the 2026-11-26 entry "Where does the VAPID private key come from?".
+- By: user (cert-manager); agent (subject as plain env, 100-year duration, `renewBefore: 1h`, placeholder `.invalid` DNS name). Record: ADR-0129.

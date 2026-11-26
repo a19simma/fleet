@@ -11,6 +11,8 @@ resources:
   - master-key-externalsecret.yaml
   - bootstrap-password-generator.yaml
   - bootstrap-password-externalsecret.yaml
+  - vapid-issuer.yaml
+  - vapid-certificate.yaml
 images:
   - name: harbor.simonmalm.com/fleet/fleet-server
     newTag: 0.5.0
