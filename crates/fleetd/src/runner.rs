@@ -473,6 +473,9 @@ pub struct RunConfig {
     pub bundle: Bundle,
     /// Directory that holds `.agent/<job id>`, the parent of the worktree when absent.
     pub jobs_dir: Option<PathBuf>,
+    /// The toolchain directory baked into the box image, set when it exists. A job with no
+    /// tools then gets the Rust environment of [`crate::tools::rust_env`] (ADR-0124).
+    pub baked_rust: Option<PathBuf>,
     /// Group that owns the per-job agent directory, group-writable. Unset keeps the 0700 modes.
     pub job_gid: Option<u32>,
     /// Models a profile may name, from the box config. `None` trusts the server. A profile whose
@@ -530,6 +533,7 @@ impl RunConfig {
             env_passthrough: Vec::new(),
             bundle: Bundle::default(),
             jobs_dir: None,
+            baked_rust: None,
             job_gid: None,
             model_allowlist: None,
             logins_dir: None,
@@ -2531,19 +2535,23 @@ impl<R: Reporter> AgentRunner<R> {
     /// no agent credential (ADR-0118), so no model key enters the environment.
     pub fn agent_spec(&self, job: &Job, cwd: &Path, home: &Path) -> AgentSpec {
         let mut spec = self.claude_spec(job, cwd, home);
-        if let Some(path) = self.tool_path_for(job) {
-            preflight::apply_agent_path_env(&mut spec.env, &path);
-            let rust = self.profile_for(job).is_some_and(|applied| {
+        let tool_path = self.tool_path_for(job);
+        let rust = match &tool_path {
+            Some(_) => self.profile_for(job).is_some_and(|applied| {
                 applied
                     .tools
                     .iter()
                     .any(|tool| tool.name() == fleet_core::tools::ToolName::Rust)
-            });
-            if rust {
-                spec.env.extend(
-                    crate::tools::rust_env(home).map(|(name, value)| (OsString::from(name), value)),
-                );
-            }
+            }),
+            None => self.config.baked_rust.is_some(),
+        };
+        if let Some(path) = tool_path {
+            preflight::apply_agent_path_env(&mut spec.env, &path);
+        }
+        if rust {
+            spec.env.extend(
+                crate::tools::rust_env(home).map(|(name, value)| (OsString::from(name), value)),
+            );
         }
         spec
     }
@@ -3963,6 +3971,51 @@ mod tests {
             [&blank.bundle_sha, &blank.claude_version, &blank.model],
             ["unknown"; 3]
         );
+    }
+
+    #[test]
+    fn a_job_without_tools_gets_the_rust_env_only_when_the_toolchain_is_baked() {
+        let jobs = Path::new("/jobs");
+        let home = Path::new("/jobs/home");
+        let mut baked = test_config(jobs);
+        baked.baked_rust = Some(PathBuf::from("/opt/rust/toolchain"));
+        let runner = AgentRunner::new(baked, Replies { cancel: false }, Redactor::default());
+        let spec = runner.agent_spec(&test_job(), Path::new("/work"), home);
+        assert_eq!(
+            spec.env.get(&OsString::from("CARGO_HOME")),
+            Some(&home.join("cargo-home").into_os_string())
+        );
+        assert_eq!(
+            spec.env.get(&OsString::from("CARGO_TARGET_DIR")),
+            Some(&home.join("cargo-target").into_os_string())
+        );
+        assert_eq!(
+            spec.env.get(&OsString::from("BASH_MAX_TIMEOUT_MS")),
+            Some(&OsString::from("3600000"))
+        );
+        assert_eq!(
+            spec.env.get(&OsString::from("PATH")),
+            Some(&OsString::from("/bin"))
+        );
+    }
+
+    #[test]
+    fn a_job_without_tools_gets_no_rust_env_when_no_toolchain_is_baked() {
+        let jobs = Path::new("/jobs");
+        let runner = AgentRunner::new(
+            test_config(jobs),
+            Replies { cancel: false },
+            Redactor::default(),
+        );
+        let spec = runner.agent_spec(&test_job(), Path::new("/work"), Path::new("/jobs/home"));
+        for name in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "BASH_DEFAULT_TIMEOUT_MS",
+            "BASH_MAX_TIMEOUT_MS",
+        ] {
+            assert!(!spec.env.contains_key(&OsString::from(name)), "{name} set");
+        }
     }
 
     #[test]

@@ -7,6 +7,13 @@ ARG DOCKER_VERSION=29.9.3
 ARG DOCKER_SHA256_AMD64=3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973
 ARG DOCKER_SHA256_ARM64=
 ARG CLAUDE_VERSION=2.1.289
+ARG RUST_VERSION=1.99.0
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ARG NEXTEST_VERSION=0.9.152
+ARG NEXTEST_SHA256_AMD64=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+ARG NEXTEST_SHA256_ARM64=ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07
 
 RUN case "${TARGETARCH}" in \
       amd64) docker_arch=x86_64; docker_sha="${DOCKER_SHA256_AMD64}" ;; \
@@ -31,6 +38,27 @@ RUN case "${TARGETARCH}" in amd64) platform=linux-x64 ;; arm64) platform=linux-a
  && ln -sfn /opt/claude/${CLAUDE_VERSION}/claude /usr/local/bin/claude-real \
  && ln -sfn /opt/claude/${CLAUDE_VERSION}/claude /usr/local/bin/claude \
  && rm /tmp/manifest.json /tmp/claude
+
+RUN case "${TARGETARCH}" in \
+      amd64) arch=x86_64; rustup_sha="${RUSTUP_SHA256_AMD64}"; nextest_sha="${NEXTEST_SHA256_AMD64}" ;; \
+      arm64) arch=aarch64; rustup_sha="${RUSTUP_SHA256_ARM64}"; nextest_sha="${NEXTEST_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && triple="${arch}-unknown-linux-gnu" \
+ && curl -fsSL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${triple}/rustup-init" \
+ && echo "${rustup_sha}  /tmp/rustup-init" | sha256sum -c - \
+ && chmod 0755 /tmp/rustup-init \
+ && RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo /tmp/rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" -c clippy -c rustfmt \
+ && ln -sfn "/opt/rust/rustup/toolchains/${RUST_VERSION}-${triple}" /opt/rust/toolchain \
+ && for bin in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do ln -sfn "/opt/rust/toolchain/bin/$bin" "/usr/local/bin/$bin"; done \
+ && curl -fsSL -o /tmp/nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-${triple}.tar.gz" \
+ && echo "${nextest_sha}  /tmp/nextest.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/nextest.tgz -C /usr/local/bin cargo-nextest \
+ && chmod -R a+rX,go-w /opt/rust \
+ && rm /tmp/rustup-init /tmp/nextest.tgz \
+ && /usr/local/bin/cargo --version \
+ && /usr/local/bin/cargo-nextest --version
 
 COPY fleetd /usr/local/bin/fleetd
 COPY deploy/ /tmp/deploy/

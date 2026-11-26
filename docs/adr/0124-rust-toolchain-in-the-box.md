@@ -1,6 +1,6 @@
 # Rust toolchain in the box
 
-Status: Proposed 2026-11-24. Slice 1 built and wired, not run on a live box. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
+Status: Proposed 2026-11-24. Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
 
 Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no linker and 2 cores. The maintainer chose to add the toolchain first and to cache it per user, with `target/` cached per user and per repo.
 
@@ -32,6 +32,16 @@ Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no
 
 - Mirror the registry's downloads on the self-hosted Forgejo. The user deferred it. Facts from research: mise has no custom registry URL, because the registry is baked into the binary. Overrides that work: the `forgejo:` backend with `api_url`, the `http:` backend with a checksum, `url_replacements` (rewrites URLs and creates no mirror), `node.mirror_url`, `go.download_mirror` and `RUSTUP_DIST_SERVER`. Attestations are skipped on a custom `api_url`, so integrity then rests on `mise.lock` and checksum pins. Unverified: Forgejo as an `aqua.registries` source, and whether fleetd's installer runs mise at all.
 - Slice 1 keeps exact pins. fleetd writes no `mise.lock` and no checksum, and the registry type has no checksum field, so slice 1 records none. Inferred, not part of the design: the mirror work adds a checksum field to the pin and has fleetd write a lockfile.
+
+## Amendment 2026-11-26: bake route
+
+The maintainer's coordinator chose to bake the toolchain into the box image and to defer the mise route (the `[mise]` table, `tool_cache_uid`, the minisign key and the lockfile fix in the install unit). Baking needs one Dockerfile block and one fleetd change. The mise route needs two medium items before any job runs. Cost: a toolchain bump needs an image rebuild and a box recreate.
+
+- **Image.** `deploy/sandbox/image/Dockerfile` installs Rust 1.99.0 (the workspace `rust-version`, a test pins the two together) with `rustup-init` 1.29.3, minimal profile plus `clippy` and `rustfmt`, into `/opt/rust`. `rustup-init` and the `cargo-nextest` 0.9.152 tarball are checked against sha256 pins for amd64 and arm64. The pins were taken from the vendor downloads: the rustup values match the published `.sha256` files, the nextest arm64 value matches the GitHub release digest, and the nextest amd64 value was computed from the downloaded asset. `/opt/rust` is root-owned and world-readable, so `fleet-job` reads it through the read-only root filesystem. `/opt/rust/toolchain` links to the toolchain directory, and `cargo`, `rustc`, `rustdoc`, `rustfmt`, `cargo-fmt`, `cargo-clippy` and `clippy-driver` link into `/usr/local/bin`, so no rustup proxy and no `RUSTUP_HOME` reach the agent. `cargo-nextest` sits in `/usr/local/bin`.
+- **Writable state.** The agent's `CARGO_HOME` (registry cache) and `CARGO_TARGET_DIR` stay under the per-job home in `/var/lib/fleet/jobs`, from `rust_env`. They use the scratch claim once the slice 2 lane 1 bind mount lands.
+- **Trigger.** fleetd sets `RunConfig::baked_rust` at startup when `/opt/rust/toolchain` is a directory. A job with no tools then gets `rust_env` (`CARGO_HOME`, `CARGO_TARGET_DIR`, the 30 and 60 minute Bash timeouts). The tool preflight stays skipped for a job with no tools. A job whose Profile carries `rust` follows the old path. Chosen over a config key because the image is the only thing that bakes the toolchain.
+- **Egress.** `deploy/box/config.toml` is appended to the managed config at build time and lists `index.crates.io`, `static.crates.io` and `crates.io`. An empty `egress_allow` is deny-all except the model API host (`connect_proxy.rs`, `Config::egress_allow` default `Vec::new()`), so the list is required and already present. The repo clone and the branch push run in fleetd, not through the agent proxy, so the git host needs no entry. Unverified: that fleetd's clone path does not use the agent proxy on a live box.
+- **Status.** Built, not built on a live image: the sandbox host has no private registry access.
 
 ## Slice 2 lanes
 

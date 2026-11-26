@@ -1486,3 +1486,20 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: traits and plain data types with no bodies, because the workspace denies `todo`. Lane C supplies the implementation.
 - By: agent. Record: ADR-0127.
 
+### Bake the Rust toolchain or fix the mise route?
+- Why it arose: the box has no cargo, and the mise route needs a `[mise]` table, a cache uid and a lockfile fix first.
+- Options: bake into the image, fix mise.
+- Answer: Bake it (coordinator decision, user may overrule). Mise route deferred. Cost: a toolchain bump rebuilds the image.
+- By: agent. Record: ADR-0124.
+
+### What triggers the Rust env for a job with no tools?
+- Why it arose: `rust_env` ran only for a Profile with `rust`, behind the tool preflight.
+- Options: existence check of `/opt/rust/toolchain` at startup, a config key, a rust-only Profile.
+- Answer: `RunConfig::baked_rust`, set at startup from the directory. No new config key, no Profile needed, preflight untouched.
+- By: agent. Record: ADR-0124.
+
+### Does an empty `egress_allow` mean open?
+- Why it arose: the plan thought the managed config had none.
+- Options: add hosts, leave.
+- Answer: Empty is deny-all except the model API host. The build already appends `deploy/box/config.toml`, which lists the crates hosts, so no change. The git host needs no entry: fleetd clones and pushes.
+- By: agent. Record: ADR-0124.
