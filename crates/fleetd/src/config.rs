@@ -309,8 +309,8 @@ pub struct Config {
     /// refused. See [`OwnBoxConfig`].
     pub own_box: Option<OwnBoxConfig>,
     /// Whether this box serves the `ask` Job socket service (ADR-0102), `false` by default,
-    /// config file only. A Job also opts in on submit. Nothing reads it until the asks lane
-    /// lands.
+    /// config file only. A Job also opts in on submit. The service is wired only under
+    /// `agent_launcher = "systemd"`.
     pub ask_enabled: bool,
     /// Whether this box checkpoints a Job that waits on an Ask and resumes a Job that carries
     /// resume info (ADR-0111), `false` by default, config file only. The server flag

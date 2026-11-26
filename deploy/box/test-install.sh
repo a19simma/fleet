@@ -242,6 +242,7 @@ agent_env_passthrough = ["DISABLE_UPDATES"]'
 
 update_host_case ignored-fresh '' 'agent_launcher = "systemd"
 job_group = "fleet-work"
+ask_enabled = true
 claude_bin = "/usr/local/bin/claude-real"
 agent_env_passthrough = ["DISABLE_UPDATES"]' --update-host forge.example
 
@@ -302,6 +303,7 @@ fi
 
 passthrough_case fresh '' 'agent_launcher = "systemd"
 job_group = "fleet-work"
+ask_enabled = true
 claude_bin = "/usr/local/bin/claude-real"
 agent_env_passthrough = ["DISABLE_UPDATES"]'
 

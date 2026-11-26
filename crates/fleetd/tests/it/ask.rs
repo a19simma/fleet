@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use fleet_core::Redactor;
+use fleet_core::ask::AskKind;
 use fleet_proto::v1::fleet_ask_worker_server::{FleetAskWorker, FleetAskWorkerServer};
 use fleet_proto::v1::{
     PollAskReply, PollAskRequest, PutAskImageChunk, PutAskImageReply, SubmitAskReply,
@@ -19,6 +20,7 @@ use fleet_proto::v1::{
 };
 use fleetd::Config;
 use fleetd::ask::{AskGates, AskIdentity, AskService, AskTimings, GrpcAskBackend};
+use fleetd::ask_cli::{self, EXIT_FAILED, EXIT_PENDING, SpecSource};
 use fleetd::ask_mcp::{AskTransport, SocketTransport, serve};
 use fleetd::fetch::{Dialer, Resolver, tls_config_with_roots};
 use fleetd::fetch_service::FeedBook;
@@ -486,4 +488,101 @@ async fn an_unreadable_outcome_is_not_reported_as_already_answered() {
     let second = reply_of(&transport.call(wait).await.unwrap());
     assert_eq!(first["code"], "unavailable", "{first}");
     assert_eq!(second["code"], "unavailable", "{second}");
+}
+
+struct Shell {
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Shell {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            err: Vec::new(),
+        }
+    }
+
+    fn stdout(&self) -> Value {
+        serde_json::from_slice(&self.out).unwrap()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8(self.err.clone()).unwrap()
+    }
+}
+
+async fn shell_submit(socket: Option<PathBuf>, spec: &Value) -> (u8, Shell) {
+    let mut shell = Shell::new();
+    let mut stdin = io::Cursor::new(spec.to_string().into_bytes());
+    let code = ask_cli::submit(
+        socket,
+        AskKind::Decision,
+        &SpecSource::Stdin,
+        &mut stdin,
+        &mut shell.out,
+        &mut shell.err,
+    )
+    .await;
+    (code, shell)
+}
+
+async fn shell_wait(socket: Option<PathBuf>, ask_id: &str, timeout_s: u32) -> (u8, Shell) {
+    let mut shell = Shell::new();
+    let code = ask_cli::wait(socket, ask_id, timeout_s, &mut shell.out, &mut shell.err).await;
+    (code, shell)
+}
+
+#[tokio::test]
+async fn the_shell_submits_a_decision_then_waits_for_the_answer() {
+    let rig = rig(timings(5_000));
+    let (code, shell) = shell_submit(Some(rig.path.clone()), &decision()).await;
+    assert_eq!(code, 0, "{}", shell.stderr());
+    assert_eq!(shell.stdout()["ask_id"], "ask-1");
+    assert_eq!(submitted(&rig).len(), 1);
+    rig.upstream.answer.send_replace(Some(pick("lite")));
+    let (code, shell) = shell_wait(Some(rig.path.clone()), "ask-1", 25).await;
+    assert_eq!(code, 0, "{}", shell.stderr());
+    let reply = shell.stdout();
+    assert_eq!(reply["status"], "done");
+    assert_eq!(reply["outcome"], "pick");
+    assert!(reply["text"].as_str().unwrap().contains("SQLite"));
+}
+
+#[tokio::test]
+async fn the_shell_without_a_job_socket_gets_a_fixed_error() {
+    let (code, shell) = shell_submit(None, &decision()).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert_eq!(shell.out.len(), 0);
+    assert_eq!(shell.stderr(), "fleetd ask: no job socket\n");
+    let (code, shell) = shell_wait(None, "ask-1", 1).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert_eq!(shell.stderr(), "fleetd ask: no job socket\n");
+}
+
+#[tokio::test]
+async fn the_shell_refuses_an_invalid_spec_before_sending() {
+    let rig = rig(timings(500));
+    let mut one_option = decision();
+    one_option["options"] = json!([{"key": "pg", "label": "secret-label"}]);
+    let (code, shell) = shell_submit(Some(rig.path.clone()), &one_option).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert_eq!(shell.out.len(), 0);
+    assert!(
+        shell.stderr().contains("the spec was refused"),
+        "{}",
+        shell.stderr()
+    );
+    assert!(!shell.stderr().contains("secret-label"));
+    assert_eq!(submitted(&rig).len(), 0);
+}
+
+#[tokio::test]
+async fn the_shell_exits_75_while_the_ask_is_pending() {
+    let rig = rig(timings(150));
+    let (code, _) = shell_submit(Some(rig.path.clone()), &decision()).await;
+    assert_eq!(code, 0);
+    let (code, shell) = shell_wait(Some(rig.path.clone()), "ask-1", 1).await;
+    assert_eq!(code, EXIT_PENDING);
+    assert_eq!(shell.stdout()["status"], "pending");
 }
