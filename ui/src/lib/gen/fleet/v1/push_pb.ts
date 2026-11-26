@@ -152,7 +152,7 @@ export const ListMyDevicesReplySchema: GenMessage<ListMyDevicesReply> = /*@__PUR
   messageDesc(file_fleet_v1_push, 6);
 
 /**
- * Web Push subscriptions of the signed-in person (ADR-0104, ADR-0128). Client scope: a session
+ * Web Push subscriptions of the signed-in person (ADR-0104, ADR-0129). Client scope: a session
  * or a per-user API token. Every RPC acts on the caller's own subscriptions only. The server
  * sends an empty push when a Job raises an Ask; the notification text never leaves the server.
  *

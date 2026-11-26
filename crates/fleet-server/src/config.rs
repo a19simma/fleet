@@ -766,7 +766,7 @@ pub struct Config {
     /// entry; the empty string gives no hosts, which refuses every add. A set value that does not
     /// parse refuses start without echoing it.
     pub repo_hosts: RepoHosts,
-    /// The Web Push signing identity (ADR-0128), from `FLEET_VAPID_PRIVATE_KEY` (a PKCS#8 PEM
+    /// The Web Push signing identity (ADR-0129), from `FLEET_VAPID_PRIVATE_KEY` (a PKCS#8 PEM
     /// P-256 key) and `FLEET_VAPID_SUBJECT` (a `mailto:` or `https:` contact). Both are set or
     /// both unset: one without the other refuses start, and so does a set pair without
     /// `FLEET_MASTER_KEY_FILE`, which seals the stored subscriptions. `None` turns push off.

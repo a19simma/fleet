@@ -1,4 +1,4 @@
-//! Web Push for Asks (ADR-0128, ADR-0104).
+//! Web Push for Asks (ADR-0129, ADR-0104).
 //!
 //! A person subscribes a browser through `FleetPush`. The endpoint and keys are sealed with the
 //! credential key ring, bound to the user and to the endpoint hash. When a Job raises a top-level

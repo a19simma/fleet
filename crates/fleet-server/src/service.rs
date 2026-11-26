@@ -2610,7 +2610,7 @@ pub async fn serve_with_fanout(
     .await
 }
 
-/// Same as [`serve_with_fanout`] with Web Push (ADR-0128) on when `extras` holds a
+/// Same as [`serve_with_fanout`] with Web Push (ADR-0129) on when `extras` holds a
 /// [`crate::push::Push`].
 ///
 /// # Errors

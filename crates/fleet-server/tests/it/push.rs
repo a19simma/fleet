@@ -1,4 +1,4 @@
-//! Web Push end to end (ADR-0128): the sender, its refusals and the subscription store, with a
+//! Web Push end to end (ADR-0129): the sender, its refusals and the subscription store, with a
 //! fake transport in place of the network. The Postgres tests need a superuser URL in
 //! `DATABASE_URL`.
 

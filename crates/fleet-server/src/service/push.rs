@@ -1,4 +1,4 @@
-//! The `FleetPush` RPCs (ADR-0128, ADR-0104).
+//! The `FleetPush` RPCs (ADR-0129, ADR-0104).
 //!
 //! Every RPC acts for the signed-in person and touches only that person's subscriptions. The
 //! endpoint and keys are parsed once, in [`crate::push`], and every refusal is a fixed string:

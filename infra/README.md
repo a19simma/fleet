@@ -63,7 +63,7 @@ If the Secret `fleet-master-key` is deleted outside the generator flow, the Exte
 
 ## Web Push key
 
-ADR-0128 sends Web Push with a VAPID key. The key is a P-256 key, so the external-secrets Password generator cannot make it, and this repo ships no ExternalSecret for it. The operator creates Secret `fleet-vapid` in namespace `fleet-server` with two keys: `private-key`, a PKCS#8 PEM P-256 key, and `subject`, a `mailto:` or `https:` contact. The Deployment reads both as optional, so push stays off until the Secret exists. The server needs `FLEET_MASTER_KEY_FILE` as well, because it seals the stored subscriptions with it. The public key the UI needs as `FLEET_VAPID_PUBLIC_KEY` is in the server log line `web push is on`.
+ADR-0129 sends Web Push with a VAPID key. The key is a P-256 key, so the external-secrets Password generator cannot make it, and this repo ships no ExternalSecret for it. The operator creates Secret `fleet-vapid` in namespace `fleet-server` with two keys: `private-key`, a PKCS#8 PEM P-256 key, and `subject`, a `mailto:` or `https:` contact. The Deployment reads both as optional, so push stays off until the Secret exists. The server needs `FLEET_MASTER_KEY_FILE` as well, because it seals the stored subscriptions with it. The public key the UI needs as `FLEET_VAPID_PUBLIC_KEY` is in the server log line `web push is on`.
 
 ## Box image pin
 
