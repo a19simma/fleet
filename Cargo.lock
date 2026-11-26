@@ -1409,6 +1409,12 @@ dependencies = [
 [[package]]
 name = "fake-claude"
 version = "0.6.19"
+dependencies = [
+ "fleetd",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "fastrand"

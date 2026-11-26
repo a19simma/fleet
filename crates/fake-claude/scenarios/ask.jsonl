@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","cwd":"/work","session_id":"00000000-0000-4000-8000-000000000000","tools":["Bash","Read"],"mcp_servers":[],"model":"claude-sonnet-5-5","permissionMode":"dontAsk","apiKeySource":"none","claude_code_version":"2.1.289"}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Asking the user."}],"usage":{"input_tokens":1,"output_tokens":2}},"session_id":"00000000-0000-4000-8000-000000000000"}
+@ask ask_decision {"question":"Which way?","options":[{"key":"a","label":"Option A"},{"key":"b","label":"Option B"}]}
+{"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"Got the answer."}],"usage":{"input_tokens":1,"output_tokens":2}},"session_id":"00000000-0000-4000-8000-000000000000"}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":100,"duration_api_ms":80,"num_turns":1,"result":"done","stop_reason":"end_turn","session_id":"00000000-0000-4000-8000-000000000000","total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
