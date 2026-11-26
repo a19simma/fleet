@@ -2,10 +2,12 @@
 	import EmptyState from '#lib/components/EmptyState.svelte';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import PushToggle from '#lib/components/PushToggle.svelte';
+	import { pushClient } from '#lib/push.js';
 	import RowLink from '#lib/components/RowLink.svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+	const push = $derived(pushClient(data.csrf));
 	const count = $derived(data.inbox.pending.length);
 </script>
 
@@ -13,7 +15,7 @@
 
 <PageHeader title="Decisions" />
 
-{#if data.push !== undefined}<PushToggle vapidKey={data.push.vapidKey} register={() => Promise.resolve(false)} />{/if}
+{#if data.push !== undefined}<PushToggle vapidKey={data.push.vapidKey} register={push.register} unregister={push.unregister} />{/if}
 
 {#if count === 0}
 	<EmptyState title="All caught up" hint="Nothing is waiting for you." />

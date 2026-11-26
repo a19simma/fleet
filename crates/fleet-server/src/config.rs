@@ -766,6 +766,21 @@ pub struct Config {
     /// entry; the empty string gives no hosts, which refuses every add. A set value that does not
     /// parse refuses start without echoing it.
     pub repo_hosts: RepoHosts,
+    /// The Web Push signing identity (ADR-0129), from `FLEET_VAPID_PRIVATE_KEY` (a PKCS#8 PEM
+    /// P-256 key) and `FLEET_VAPID_SUBJECT` (a `mailto:` or `https:` contact). Both are set or
+    /// both unset: one without the other refuses start, and so does a set pair without
+    /// `FLEET_MASTER_KEY_FILE`, which seals the stored subscriptions. `None` turns push off.
+    pub vapid: Option<VapidConfig>,
+}
+
+/// The raw VAPID key and subject. `push::VapidKey::from_pem` and `push::VapidSubject::parse`
+/// check them at start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VapidConfig {
+    /// The PKCS#8 PEM private key. Its `Debug` output is redacted.
+    pub private_key_pem: Secret,
+    /// The contact for the VAPID `sub` claim.
+    pub subject: String,
 }
 
 /// The GitHub App id, the path of its private key, the bot identity and the allowlist policy
@@ -1010,6 +1025,8 @@ fn model_allowlist(
 }
 
 const MASTER_KEY_FILE_VAR: &str = "FLEET_MASTER_KEY_FILE";
+const VAPID_KEY_VAR: &str = "FLEET_VAPID_PRIVATE_KEY";
+const VAPID_SUBJECT_VAR: &str = "FLEET_VAPID_SUBJECT";
 const GITHUB_APP_ID_VAR: &str = "FLEET_GITHUB_APP_ID";
 const GITHUB_APP_KEY_FILE_VAR: &str = "FLEET_GITHUB_APP_KEY_FILE";
 const GITHUB_APP_BOT_NAME_VAR: &str = "FLEET_GITHUB_APP_BOT_NAME";
@@ -1032,6 +1049,40 @@ fn master_key_file(
         .filter(|v| !v.is_empty())
         .map(|v| absolute(PathBuf::from(v), MASTER_KEY_FILE_VAR))
         .transpose()
+}
+
+fn require_master_key(
+    present: bool,
+    github_app: Option<&'static str>,
+    vapid: Option<&'static str>,
+) -> Result<(), ConfigError> {
+    match github_app.or(vapid) {
+        Some(needs) if !present => Err(ConfigError::Invalid {
+            var: MASTER_KEY_FILE_VAR,
+            reason: format!("required when {needs} is set"),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn vapid(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<VapidConfig>, ConfigError> {
+    let key = lookup(VAPID_KEY_VAR).filter(|v| !v.is_empty());
+    let subject = lookup(VAPID_SUBJECT_VAR).filter(|v| !v.is_empty());
+    match (key, subject) {
+        (None, None) => Ok(None),
+        (Some(key), Some(subject)) => Ok(Some(VapidConfig {
+            private_key_pem: Secret::new(key),
+            subject,
+        })),
+        (Some(_), None) => Err(ConfigError::Invalid {
+            var: VAPID_SUBJECT_VAR,
+            reason: format!("required when {VAPID_KEY_VAR} is set"),
+        }),
+        (None, Some(_)) => Err(ConfigError::Invalid {
+            var: VAPID_KEY_VAR,
+            reason: format!("required when {VAPID_SUBJECT_VAR} is set"),
+        }),
+    }
 }
 
 fn github_app(
@@ -1228,12 +1279,12 @@ impl Config {
         }
         let master_key_file = master_key_file(&lookup)?;
         let github_app = github_app(&lookup)?;
-        if github_app.is_some() && master_key_file.is_none() {
-            return Err(ConfigError::Invalid {
-                var: MASTER_KEY_FILE_VAR,
-                reason: format!("required when {GITHUB_APP_ID_VAR} is set"),
-            });
-        }
+        let vapid = vapid(&lookup)?;
+        require_master_key(
+            master_key_file.is_some(),
+            github_app.is_some().then_some(GITHUB_APP_ID_VAR),
+            vapid.is_some().then_some(VAPID_KEY_VAR),
+        )?;
         let update_manifest = update_manifest(&lookup);
         let update_source = update_source(&lookup, update_manifest.is_some())?;
         let web_origin = lookup("FLEET_WEB_ORIGIN").filter(|v| !v.is_empty());
@@ -1286,6 +1337,7 @@ impl Config {
             model_allowlist: model_allowlist(&lookup)?,
             github_app,
             repo_hosts: repo_hosts(&lookup)?,
+            vapid,
             master_key_file,
             update_manifest,
             update_source,

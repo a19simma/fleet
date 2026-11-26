@@ -122,6 +122,18 @@ spec:
                   name: fleet-bootstrap-password
                   key: password
                   optional: true
+            - name: FLEET_VAPID_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-vapid
+                  key: private-key
+                  optional: true
+            - name: FLEET_VAPID_SUBJECT
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-vapid
+                  key: subject
+                  optional: true
             - name: FLEET_TRUSTED_PROXY_HOPS
               value: "1"
             - name: FLEET_UPDATE_HOST

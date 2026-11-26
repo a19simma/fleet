@@ -29,7 +29,8 @@ export const variables = defineEnvVars({
 		schema: (value: string | undefined) => value === '1'
 	},
 	FLEET_PUSH_ENABLED: {
-		description: 'set to 1 to show the push switch in the decision inbox; off by default until the push sender lands',
+		description:
+			'set to 1 to show the push switch in the decision inbox; off by default; set it only once the server has FLEET_VAPID_PRIVATE_KEY',
 		schema: (value: string | undefined) => value === '1'
 	},
 	FLEET_VAPID_PUBLIC_KEY: {

@@ -1,4 +1,4 @@
-//! Compiles `fleet.proto`, `enrol.proto`, `ask.proto` and `own_box.proto` under `proto/fleet/v1/` with
+//! Compiles `fleet.proto`, `enrol.proto`, `ask.proto` and `own_box.proto` and `push.proto` under `proto/fleet/v1/` with
 //! the vendored `protoc`.
 
 use std::error::Error;
@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "proto/fleet/v1/enrol.proto",
             "proto/fleet/v1/ask.proto",
             "proto/fleet/v1/own_box.proto",
+            "proto/fleet/v1/push.proto",
         ],
         &["proto"],
     )?;

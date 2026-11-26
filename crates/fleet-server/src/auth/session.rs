@@ -54,7 +54,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 
 /// Every RPC a session reaches that changes nothing.
 ///
-/// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto`, `ask.proto` and `own_box.proto` and
+/// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto`, `ask.proto`, `own_box.proto` and `push.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
 pub const READ_RPCS: [&str; 56] = [
     "/fleet.v1.FleetQuery/ListFleet",
@@ -113,11 +113,12 @@ pub const READ_RPCS: [&str; 56] = [
     "/fleet.v1.FleetAsks/GetAsk",
     "/fleet.v1.FleetAsks/GetAskImage",
     "/fleet.v1.FleetOwnBox/ListOwnBoxes",
+    "/fleet.v1.FleetPush/ListMyDevices",
 ];
 
 /// Every RPC a session reaches that changes state. It needs a CSRF token on the session arm.
 /// The list exists so the classification test can tell a new RPC from a classified one.
-pub const WRITE_RPCS: [&str; 73] = [
+pub const WRITE_RPCS: [&str; 75] = [
     "/fleet.v1.FleetJobs/SubmitJob",
     "/fleet.v1.FleetJobs/CancelJob",
     "/fleet.v1.FleetProfiles/CreateProfile",
@@ -191,6 +192,8 @@ pub const WRITE_RPCS: [&str; 73] = [
     "/fleet.v1.FleetOwnBox/RemoveOwnBox",
     "/fleet.v1.FleetOwnBoxEnrol/ExchangeOwnBoxCode",
     "/fleet.v1.FleetOwnBoxEnrol/RenewOwnBoxToken",
+    "/fleet.v1.FleetPush/Subscribe",
+    "/fleet.v1.FleetPush/Unsubscribe",
 ];
 
 /// Whether a gRPC path is in [`READ_RPCS`]. Fails closed: any other path is a write.
@@ -420,10 +423,11 @@ mod tests {
 
     use super::*;
 
-    const PROTOS: [&str; 3] = [
+    const PROTOS: [&str; 4] = [
         include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto"),
         include_str!("../../../fleet-proto/proto/fleet/v1/ask.proto"),
         include_str!("../../../fleet-proto/proto/fleet/v1/own_box.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/push.proto"),
     ];
 
     fn proto_rpcs() -> Vec<String> {

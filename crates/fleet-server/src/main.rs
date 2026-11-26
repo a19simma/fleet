@@ -33,15 +33,17 @@ use fleet_server::cred::pinned::PinnedHttps;
 use fleet_server::cred::release::ReleaseFetcher;
 use fleet_server::cred::repo_store::RepoStore;
 use fleet_server::cred::repo_verify::{GithubVerifier, RepoVerifiers};
+use fleet_server::cred::seal::Sealer;
 use fleet_server::cred::store::{AppIdCheck, AppLane, CredentialStore};
 use fleet_server::cred::users::EnrolTtl;
 use fleet_server::cred::{CredentialService, RepoService, Users};
 use fleet_server::environments::{EnvironmentService, EnvironmentStore};
+use fleet_server::push::{PinnedPush, Push, PushSender, PushStore, VapidKey, VapidSubject};
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
     EnrolHandler, FanoutLimits, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
-    serve_with_fanout,
+    serve_with_push,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -152,20 +154,27 @@ async fn bootstrap_password(config: &Config, users: &Users) -> Result<BootstrapP
     Ok(password)
 }
 
+type CredentialParts = (
+    Option<CredentialService>,
+    Option<EnvironmentService>,
+    Option<Push>,
+);
+
 async fn credential_service(
     config: &Config,
     pool: &sqlx::PgPool,
     github_app: Option<AppLane>,
-) -> Result<(Option<CredentialService>, Option<EnvironmentService>), BoxError> {
+) -> Result<CredentialParts, BoxError> {
     let rows_exist: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM credentials)")
         .fetch_one(pool)
         .await?;
     let state = CredentialsState::resolve(config.master_key_file.as_deref(), rows_exist)?;
     let CredentialsState::Enabled(sealer) = state else {
         tracing::info!("{}", CredentialsState::DISABLED_NOTICE);
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     tracing::info!("credential master key loaded");
+    let push = push_service(config, pool, sealer.clone())?;
     let environments = EnvironmentService::new(EnvironmentStore::new(pool.clone(), sealer.clone()));
     let github = HttpsGithub::new()?;
     let mut store = CredentialStore::new(pool.clone(), sealer);
@@ -177,7 +186,30 @@ async fn credential_service(
     Ok((
         Some(CredentialService::new(store, Arc::new(github)).with_repos(repos)),
         Some(environments),
+        push,
     ))
+}
+
+/// The Web Push sender and store when `FLEET_VAPID_PRIVATE_KEY` and `FLEET_VAPID_SUBJECT` are
+/// set. A key or subject that does not parse refuses start without echoing it.
+fn push_service(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    sealer: Arc<dyn Sealer>,
+) -> Result<Option<Push>, BoxError> {
+    let Some(vapid) = config.vapid.as_ref() else {
+        tracing::info!("web push is off: FLEET_VAPID_PRIVATE_KEY is unset");
+        return Ok(None);
+    };
+    let subject =
+        VapidSubject::parse(&vapid.subject).map_err(|err| format!("FLEET_VAPID_SUBJECT: {err}"))?;
+    let key = VapidKey::from_pem(vapid.private_key_pem.expose(), subject)
+        .map_err(|err| format!("FLEET_VAPID_PRIVATE_KEY: {err}"))?;
+    tracing::info!(public_key = key.public_key(), "web push is on");
+    let transport = PinnedPush::system().map_err(|_| "web push TLS roots could not load")?;
+    let store = PushStore::new(pool.clone(), sealer);
+    let sender = PushSender::new(store.clone(), key, Arc::new(transport));
+    Ok(Some(Push::new(store, sender)))
 }
 
 /// The repository registry service: verification dispatches by the `git_hosts` row of the
@@ -419,7 +451,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
     store.migrate().await?;
     prepare_data(&pool).await?;
 
-    let (credential_service, environment_service) =
+    let (credential_service, environment_service, push) =
         credential_service(&config, &pool, github_app).await?;
 
     let users = Users::new(pool.clone());
@@ -478,7 +510,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
         stop_rx.clone(),
     );
     let grpc_server = async {
-        serve_with_fanout(
+        serve_with_push(
             &store,
             &auth,
             web,
@@ -488,7 +520,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
                 box_control,
                 config.box_shell.then(ShellLimits::default),
             ),
-            config.login_fanout.then(FanoutLimits::default),
+            (config.login_fanout.then(FanoutLimits::default), push),
             update,
             grpc,
             stopped(stop_rx.clone()),

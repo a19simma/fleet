@@ -4,14 +4,15 @@ The push switch of the inbox. It renders only when the server flag is on, and as
 -->
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { disablePush, enablePush, pushState, type PushState, type Register } from '#lib/push.js';
+	import { disablePush, enablePush, pushState, type PushState, type Register, type Unregister } from '#lib/push.js';
 
 	interface Props {
 		vapidKey: string;
 		register: Register;
+		unregister?: Unregister;
 	}
 
-	let { vapidKey, register }: Props = $props();
+	let { vapidKey, register, unregister }: Props = $props();
 	let current = $state<PushState>('unsupported');
 	let busy = $state(false);
 
@@ -20,7 +21,7 @@ The push switch of the inbox. It renders only when the server flag is on, and as
 	async function toggle(): Promise<void> {
 		busy = true;
 		try {
-			current = current === 'on' ? await disablePush() : await enablePush(vapidKey, register);
+			current = current === 'on' ? await disablePush(unregister) : await enablePush(vapidKey, register);
 		} finally {
 			busy = false;
 		}

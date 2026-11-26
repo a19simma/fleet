@@ -37,7 +37,8 @@ export function fakeRpc(impl: FakeServices, log: FakeCall[] = []): Rpc {
 		jobs: service(impl.jobs, csrf, log),
 		boxes: service(impl.boxes, csrf, log),
 		account: service(impl.account, csrf, log),
-		asks: service(impl.asks, csrf, log)
+		asks: service(impl.asks, csrf, log),
+		push: service(impl.push, csrf, log)
 	});
 	return { read: () => clients(undefined), write: (csrf) => clients(csrf) };
 }

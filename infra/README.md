@@ -61,6 +61,10 @@ Rotation, backup and restore steps are in [docs/credential-key-runbook.md](../do
 
 If the Secret `fleet-master-key` is deleted outside the generator flow, the ExternalSecret (`CreatedOnce`) mints a new key and every stored credential becomes unreadable. Back the key up first. The runbook covers Back up, Rotate, and Restore with and without the key. The key is the sha256 of a 32 character generator password, so its entropy is that of the password. With about 66 symbols that is roughly 190 bits, and the generator charset is unverified.
 
+## Web Push key
+
+ADR-0129 sends Web Push with a VAPID key. The key is a P-256 key, so the external-secrets Password generator cannot make it, and this repo ships no ExternalSecret for it. The operator creates Secret `fleet-vapid` in namespace `fleet-server` with two keys: `private-key`, a PKCS#8 PEM P-256 key, and `subject`, a `mailto:` or `https:` contact. The Deployment reads both as optional, so push stays off until the Secret exists. The server needs `FLEET_MASTER_KEY_FILE` as well, because it seals the stored subscriptions with it. The public key the UI needs as `FLEET_VAPID_PUBLIC_KEY` is in the server log line `web push is on`.
+
 ## Box image pin
 
 `FLEET_BOXES_IMAGE` in `deployment.yaml` is empty, which leaves Managed Boxes off. The `build-box` job of `.forgejo/workflows/image.yml` builds the box image on a release tag, pushes it and prints the digest as `repo@sha256:<64 hex>` in the job log and the job summary. It opens no pull request. The maintainer's coordinator pins the value at release with `deploy/sandbox/pin-image.sh` (see Release steps below). Argo CD Image Updater rewrites `image:` fields only and cannot manage an env value. `FLEET_BOX_SHELL` is `on` in `deployment.yaml` since homelab applied the egress floor and the `fleet-enrol` route, so `fleet box setup` can open the Claude sign-in shell.
@@ -85,7 +89,7 @@ The operator must enable etcd encryption at rest. Without it the Secret sits in 
 
 ## Server variables
 
-The Deployment sets `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN`, `FLEET_DATABASE_URL`, `FLEET_TOKEN`, `FLEET_CLIENT_TOKEN`, `FLEET_WEB_RP_ID`, `FLEET_WEB_ORIGIN`, `FLEET_WEB_EXTRA_ORIGINS`, `FLEET_MASTER_KEY_FILE`, `FLEET_BOOTSTRAP_PASSWORD` (optional, see [Bootstrap password](#bootstrap-password)), `FLEET_TRUSTED_PROXY_HOPS`, `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO`. Its only volume is the master key. `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO` are plain env values and hold no secret. The other fleet-server variables below are not set by default:
+The Deployment sets `FLEET_LISTEN`, `FLEET_HEALTH_LISTEN`, `FLEET_DATABASE_URL`, `FLEET_TOKEN`, `FLEET_CLIENT_TOKEN`, `FLEET_WEB_RP_ID`, `FLEET_WEB_ORIGIN`, `FLEET_WEB_EXTRA_ORIGINS`, `FLEET_MASTER_KEY_FILE`, `FLEET_BOOTSTRAP_PASSWORD` (optional, see [Bootstrap password](#bootstrap-password)), `FLEET_VAPID_PRIVATE_KEY` and `FLEET_VAPID_SUBJECT` (optional, see [Web Push key](#web-push-key)), `FLEET_TRUSTED_PROXY_HOPS`, `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO`. Its only volume is the master key. `FLEET_UPDATE_HOST` and `FLEET_UPDATE_REPO` are plain env values and hold no secret. The other fleet-server variables below are not set by default:
 
 | Variable | Meaning |
 | --- | --- |

@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package fleet.v1;
+
+// Web Push subscriptions of the signed-in person (ADR-0104, ADR-0129). Client scope: a session
+// or a per-user API token. Every RPC acts on the caller's own subscriptions only. The server
+// sends an empty push when a Job raises an Ask; the notification text never leaves the server.
+service FleetPush {
+  // Stores or replaces the subscription of one browser. The endpoint must be an https URL on a
+  // known push service host.
+  rpc Subscribe(SubscribeRequest) returns (SubscribeReply);
+  // Removes the subscription with this endpoint. Removing an unknown endpoint succeeds.
+  rpc Unsubscribe(UnsubscribeRequest) returns (UnsubscribeReply);
+  // Lists the caller's subscribed devices.
+  rpc ListMyDevices(ListMyDevicesRequest) returns (ListMyDevicesReply);
+}
+
+message SubscribeRequest {
+  // The push service URL from `PushSubscription.endpoint`.
+  string endpoint = 1;
+  // The browser public key, URL-safe base64 of 65 bytes.
+  string p256dh = 2;
+  // The browser auth secret, URL-safe base64 of 16 bytes.
+  string auth = 3;
+}
+
+message SubscribeReply {}
+
+message UnsubscribeRequest {
+  string endpoint = 1;
+}
+
+message UnsubscribeReply {}
+
+message ListMyDevicesRequest {}
+
+// One subscribed device. The endpoint itself is not returned.
+message PushDevice {
+  // Hex SHA-256 of the endpoint.
+  string device_id = 1;
+  // The push service host, such as `fcm.googleapis.com`.
+  string service_host = 2;
+  int64 created_at_unix = 3;
+}
+
+message ListMyDevicesReply {
+  repeated PushDevice devices = 1;
+}
