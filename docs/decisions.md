@@ -1794,3 +1794,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: migration `0081` adds `roll_started_at`, `roll_from_uid` and `roll_attempts` to `managed_box`, and the row is the marker. `begin_roll` locks the row `FOR UPDATE` and checks Jobs and shells inside the transaction. A Job claim takes the row `FOR SHARE` and returns no Job while the roll runs.
 - Answer: a roll fails the row as `roll_failed` after 900 seconds or 8 attempts and leaves the home volume clock unstarted. A pod with no image or no digest counts as drifted. A listed pod with a new UID and the pinned digest is recorded, not deleted.
 - By: agent. Record: ADR-0130. Replaces the in-memory marker of the entry above.
+
+### Does an unreadable pod image roll the box?
+- Why it arose: the second review found that counting a missing image or digest as drift lets a mapper or webhook miss roll every box.
+- Answer: no. Only a readable digest that differs from the pin is drift. A new pod with an unreadable image is recorded. A new pod with a readable wrong digest fails the roll as `roll_failed`, after its pod is deleted. Every Job claim, with or without an owner, takes the box rows `FOR SHARE`. Boxes left `creating` by a pre-`0081` build fail as `create_interrupted` once. Replaces the "no digest counts as drifted" answer above.
+- By: agent. Record: ADR-0130.
