@@ -1667,6 +1667,50 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - By: agent. Record: ADR-0128.
 
 
+## 2026-11-26: box guest log shipping (lane boxlogs-fleetd)
+
+### How does fleetd read the journal?
+- Why it arose: other units' lines need journal read access, and a job must not control what fleetd runs.
+- Options: `journalctl -f -o json` with one fixed argv, a per-job `journalctl -u <id>`, linking libsystemd.
+- Answer: one long-lived `journalctl` with a fixed argv and one `-u` pattern per unit. The job tail comes from a per-job buffer the reader fills, so no job id reaches an argv. No new dependency.
+- By: agent. Record: ADR-0128, `crates/fleetd/src/box_log/journal.rs`.
+
+### How does fleetd get journal read access?
+- Why it arose: the `fleetd` user cannot read units it does not own.
+- Options: `SupplementaryGroups=systemd-journal` on both fleetd units, `sysusers.d` membership, a root helper.
+- Answer: `SupplementaryGroups=systemd-journal` in `fleetd.service` and `fleetd-systemd.service`. The group reads the whole journal, a wider read than the mapped units; fleetd redacts before anything leaves the box. A helper would add a privileged process for no gain.
+- By: agent. Record: `deploy/fleetd-systemd.service`, `deploy/README.md`.
+
+### What does a failure before the job unit starts attach?
+- Why it arose: "workspace could not be prepared" fails inside fleetd, so no job unit has lines.
+- Options: nothing, the last `fleetd.service` lines, a line fleetd writes about the job.
+- Answer: the last 100 `fleetd.service` lines. They hold the existing warning with the clone detail. fleetd writes no new line, so no prompt text can enter.
+- By: agent. Record: ADR-0128.
+
+### Is the journal cursor persisted?
+- Why it arose: a fleetd restart would otherwise re-read old lines.
+- Options: a cursor file in the state dir, an in-memory cursor.
+- Answer: in memory. A restart of `journalctl` resumes after the last cursor, a restart of fleetd re-reads 200 lines. A file adds a write path and a failure mode for a duplicate-lines problem that display data tolerates. Listed as not built in the ADR.
+- By: agent. Record: ADR-0128.
+
+### Which boxes ship?
+- Why it arose: `ReportBoxLog` needs a per-Box token tied to a box the server knows.
+- Options: managed and own boxes only, every box with a token.
+- Answer: managed and own boxes, the set that reports facts. A static box with `FLEET_TOKEN` ships nothing.
+- By: agent. Record: ADR-0128.
+
+### Why is the redactor loaded before enrolment?
+- Why it arose: the reader starts before enrolment and must redact before it buffers.
+- Options: redact at send time, load the redactor first.
+- Answer: load it first. A missing required secrets file now fails before enrolment instead of after. A line then never sits unredacted in memory.
+- By: agent. Record: `crates/fleetd/src/runtime.rs`.
+
+### The server `READ_RPCS` length
+- Why it arose: main did not compile after the merge of the box log and web push lanes: `READ_RPCS` listed 57 paths and declared 56.
+- Options: fix it here, leave it for the coordinator.
+- Answer: changed the length to 57 so this lane builds. No path changed.
+- By: agent. Record: `crates/fleet-server/src/auth/session.rs`.
+
 ## 2026-11-26: Web Push sender
 
 ### Where does the VAPID private key come from?

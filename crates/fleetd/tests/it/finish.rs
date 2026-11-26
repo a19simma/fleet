@@ -20,6 +20,7 @@ use fleet_proto::MAX_CI_LOG_BYTES;
 use fleet_proto::PRECONDITION_APP_MINT_CAP;
 use fleet_proto::is_ci_log;
 use fleet_proto::v1::fleet_worker_server::{FleetWorker, FleetWorkerServer};
+use fleet_proto::v1::{BoxLogLevel, BoxLogUnit};
 use fleet_proto::v1::{CiState, Job, JobState, ReportJobReply, ReportJobRequest};
 use fleet_proto::v1::{
     ClaimJobReply, ClaimJobRequest, GetJobCredentialsReply, GetJobCredentialsRequest,
@@ -27,6 +28,8 @@ use fleet_proto::v1::{
     GitIdentity, JobCredential,
 };
 use fleetd::AgentLauncher;
+use fleetd::box_log::BoxLogBuffer;
+use fleetd::box_log::journal::RawEntry;
 use fleetd::broker::{
     Broker, Denial, ExecError, GhExecutor, Limits, MAX_BODY_BYTES, MAX_TITLE_CHARS, MirrorGit,
     Response,
@@ -1581,6 +1584,42 @@ async fn a_phase_time_is_capped_at_the_server_maximum() -> TestResult {
         let over = fleet_proto::MAX_PHASE_MS * 3;
         let summary = timed_finish("ok", false, true, &[0, over]).await?;
         assert_eq!(summary.push_ms, Some(fleet_proto::MAX_PHASE_MS));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_failed_prepare_carries_the_daemon_log_tail() -> TestResult {
+    common::bounded(Box::pin(async {
+        let rig = rig("ok").await?;
+        let buffer = Arc::new(BoxLogBuffer::new(&Redactor::default()));
+        buffer.push(RawEntry {
+            unit: BoxLogUnit::Fleetd,
+            job: None,
+            level: BoxLogLevel::Warn,
+            message: "job workspace could not be prepared: clone refused".to_owned(),
+            cursor: None,
+        });
+        let (agent, mut rx) = agent(&rig);
+        let agent = agent.with_failure_tail(Some(buffer));
+        let work = job(&rig, true);
+        agent
+            .fail_job(&work, "workspace could not be prepared")
+            .await;
+        let reports = drain(&mut rx);
+        let tail = reports
+            .last()
+            .and_then(|r| r.failure_log.as_ref())
+            .ok_or("no failure log")?;
+        assert_eq!(tail.unit, i32::from(BoxLogUnit::Fleetd));
+        assert_eq!(tail.lines.len(), 1);
+        assert!(tail.lines[0].text.contains("clone refused"));
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.terminal_state.is_some() || r.failure_log.is_none())
+        );
         Ok(())
     }))
     .await

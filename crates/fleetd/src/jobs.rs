@@ -1289,16 +1289,37 @@ pub(crate) struct JobShared {
     pub(crate) hub: Arc<HookHub>,
     /// The logins Jobs run on, read by the login reporter.
     pub(crate) busy_logins: crate::login::BusyLogins,
+    /// The box log buffer whose tail a failed job report carries.
+    pub(crate) box_logs: Option<Arc<crate::box_log::BoxLogBuffer>>,
 }
 
 impl JobShared {
+    /// Shares `buffer` with the runner, whose failed job reports carry its tail.
+    #[must_use]
+    pub(crate) fn with_box_logs(
+        mut self,
+        buffer: Option<Arc<crate::box_log::BoxLogBuffer>>,
+    ) -> Self {
+        self.box_logs = buffer;
+        self
+    }
+
     /// A fresh hub and an empty busy set.
     pub(crate) fn new() -> Self {
         Self {
             hub: HookHub::new(),
             busy_logins: crate::login::BusyLogins::default(),
+            box_logs: None,
         }
     }
+}
+
+fn lifecycle(config: &Config, box_name: &str) -> Option<crate::runner::Lifecycle> {
+    config.lifecycle.then(|| crate::runner::Lifecycle {
+        box_name: box_name.to_owned(),
+        resume_session: config.resume_session,
+        checkpoint: crate::checkpoint::Policy::default(),
+    })
 }
 
 /// Builds the poller when `FLEET_SERVER_URL` is set and non-empty, else `None`.
@@ -1342,11 +1363,7 @@ pub(crate) fn build(
     );
     let environment = Arc::new(EnvironmentClient::shared(channel.clone(), &token)?);
     let mut run = run_config(config, env, shared.busy_logins)?;
-    run.lifecycle = config.lifecycle.then(|| crate::runner::Lifecycle {
-        box_name: box_name.to_owned(),
-        resume_session: config.resume_session,
-        checkpoint: crate::checkpoint::Policy::default(),
-    });
+    run.lifecycle = lifecycle(config, box_name);
     let workspace = job_workspace(config, &mut run).with_redactor(redactor.clone());
     let feeds = Arc::new(FeedBook::default());
     let wired = job_services(config, &feeds);
@@ -1382,6 +1399,7 @@ pub(crate) fn build(
     let refresher = login_refresh(config, &run)?;
     let mut agent = AgentRunner::new(run, reporter, redactor)
         .with_hook_hub(shared.hub)
+        .with_failure_tail(shared.box_logs)
         .with_launcher(launcher)
         .with_login_refresh_opt(refresher);
     if let Some(preflight) = preflight {

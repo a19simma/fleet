@@ -17,6 +17,9 @@ use tokio::time::{Interval, MissedTickBehavior};
 use crate::Error;
 use crate::app::{AppState, hook_router, hook_socket_router, socket_router};
 use crate::backoff::SystemRandom;
+use crate::box_log::BoxLogBuffer;
+use crate::box_log::journal::{JOURNALCTL_PATH, JournalctlSource};
+use crate::box_log::ship::{GrpcSink, Shipper, read_journal};
 use crate::config::Config;
 use crate::enrol::{EnrolFailure, Enrolment, GrpcEnroller, Timing};
 use crate::enrol_store::{DEFAULT_PATH as SAVED_TOKEN_PATH, TokenStore};
@@ -419,6 +422,8 @@ pub async fn run_with_shell(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
     tokio::pin!(shutdown);
+    let redactor = load_redactor(&config)?;
+    let mut box_logs = BoxLogs::start(&config, &redactor);
     let managed = match enrol_at_boot(
         &config,
         env,
@@ -431,14 +436,13 @@ pub async fn run_with_shell(
         Booted::Held(held) => Some(*held),
         Booted::Static => None,
     };
-    let identity = match &managed {
-        Some(held) => read_identity(Some(held.box_name())),
-        None => read_identity(config.box_name.as_deref()),
-    };
+    let identity = read_identity(match &managed {
+        Some(held) => Some(held.box_name()),
+        None => config.box_name.as_deref(),
+    });
     let token = managed.as_ref().map(Held::token);
     tracing::info!(box_name = %identity.box_name, boot_id = %identity.boot_id, "starting");
     log_warnings(&config);
-    let redactor = load_redactor(&config)?;
     let store = Store::open(
         &config.db_path,
         Limits {
@@ -448,20 +452,9 @@ pub async fn run_with_shell(
     )
     .await?;
     let update = UpdateWiring::for_bin_root(DEFAULT_BIN_ROOT);
-    let heartbeat = heartbeat_target(env, token.as_ref(), &update);
-    let (heartbeat, updater_task) = start_updater(
-        heartbeat,
-        || {
-            start_production(
-                &config.update_trust_root,
-                config.update_trust_source,
-                Path::new(DEFAULT_BIN_ROOT),
-                &update,
-            )
-        },
-        |target, sink| target.with_on_reply(move |reply| sink.offer(reply)),
-    );
-    let shared = jobs::JobShared::new();
+    let (heartbeat, updater_task) = start_heartbeat(env, token.as_ref(), &config, &update);
+    let shared = jobs::JobShared::new()
+        .with_box_logs(box_logs.as_ref().map(|logs| Arc::clone(&logs.buffer)));
     let hub = shared.hub.clone();
     let busy_logins = shared.busy_logins.clone();
     let jobs = match jobs::build(
@@ -487,6 +480,13 @@ pub async fn run_with_shell(
         &config,
         &renew_signal,
         busy_logins,
+    );
+    BoxLogs::ship_opt(
+        &mut box_logs,
+        managed.is_some(),
+        token.as_ref(),
+        env,
+        &renew_signal,
     );
     let shell_task = start_shell_service(
         managed.as_ref().is_some_and(Held::is_managed),
@@ -515,6 +515,102 @@ pub async fn run_with_shell(
     stop_tasks(renewal.as_mut(), shell_task).await;
     abort_all([updater_task, login_task, facts_task]);
     expiry.finish(outcome)
+}
+
+struct BoxLogs {
+    buffer: Arc<BoxLogBuffer>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl BoxLogs {
+    fn start(config: &Config, redactor: &Redactor) -> Option<Self> {
+        if config.managed.is_none() && config.own_box.is_none() {
+            return None;
+        }
+        if !Path::new(JOURNALCTL_PATH).is_file() {
+            tracing::info!("box logs disabled: no journalctl");
+            return None;
+        }
+        let buffer = Arc::new(BoxLogBuffer::new(redactor));
+        let reader = tokio::spawn(read_journal(
+            JournalctlSource::new(JOURNALCTL_PATH),
+            Arc::clone(&buffer),
+            std::future::pending(),
+        ));
+        Some(Self {
+            buffer,
+            tasks: vec![reader],
+        })
+    }
+
+    fn ship_opt(
+        logs: &mut Option<Self>,
+        managed: bool,
+        token: Option<&Token>,
+        env: &dyn Fn(&str) -> Option<String>,
+        stop: &watch::Receiver<bool>,
+    ) {
+        if let Some(logs) = logs.as_mut() {
+            logs.ship(managed, token, env, stop);
+        }
+    }
+
+    fn ship(
+        &mut self,
+        managed: bool,
+        token: Option<&Token>,
+        env: &dyn Fn(&str) -> Option<String>,
+        stop: &watch::Receiver<bool>,
+    ) {
+        let Some(token) = token.filter(|_| managed) else {
+            return;
+        };
+        let Some(url) = env(SERVER_URL_ENV).filter(|url| !url.is_empty()) else {
+            return;
+        };
+        let channel = match crate::transport::endpoint(&url, None) {
+            Ok(endpoint) => endpoint.connect_lazy(),
+            Err(err) => {
+                tracing::warn!(%err, "box log reports disabled");
+                return;
+            }
+        };
+        let shipper = Shipper::new(
+            Arc::clone(&self.buffer),
+            GrpcSink::new(channel, token.clone()),
+        );
+        self.tasks
+            .push(tokio::spawn(shipper.run(wait_for(stop.clone()))));
+    }
+}
+
+impl Drop for BoxLogs {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn start_heartbeat(
+    env: &dyn Fn(&str) -> Option<String>,
+    token: Option<&Token>,
+    config: &Config,
+    update: &UpdateWiring,
+) -> (Option<Heartbeat>, Option<JoinHandle<()>>) {
+    let heartbeat = heartbeat_target(env, token, update);
+    start_updater(
+        heartbeat,
+        || {
+            start_production(
+                &config.update_trust_root,
+                config.update_trust_source,
+                Path::new(DEFAULT_BIN_ROOT),
+                update,
+            )
+        },
+        |target, sink| target.with_on_reply(move |reply| sink.offer(reply)),
+    )
 }
 
 fn start_reporters(

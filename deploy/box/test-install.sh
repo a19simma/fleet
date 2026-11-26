@@ -472,6 +472,7 @@ shipped_line() {
 }
 
 shipped_line fleetd-systemd.service 'ProtectHome=tmpfs'
+shipped_line fleetd-systemd.service 'SupplementaryGroups=fleet-work systemd-journal'
 shipped_line fleetd-systemd.service 'BindReadOnlyPaths=-/home/user/.claude-logins'
 shipped_line fleet-agent@.service 'ProtectHome=tmpfs'
 shipped_line fleet-agent@.service 'SupplementaryGroups=fleet-login'
