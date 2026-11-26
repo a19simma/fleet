@@ -88,6 +88,7 @@ mod profile_ownership_schema;
 mod profile_save_guard;
 mod profile_version_by_id_schema;
 mod profiles_rpc;
+mod push;
 mod repo_forgejo;
 mod repo_rpc;
 mod retention;

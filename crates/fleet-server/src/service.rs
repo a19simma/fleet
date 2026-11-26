@@ -101,6 +101,7 @@ mod logins;
 mod managed_boxes;
 mod my_box;
 mod own_box;
+mod push;
 mod shell;
 mod web_api;
 
@@ -376,6 +377,7 @@ pub struct FleetService {
     my_box: Option<my_box::MyBox>,
     cli_logins: crate::cred::cli_login::CliLogins,
     own_boxes: crate::own_box::OwnBoxes,
+    push: Option<crate::push::Push>,
     web_origin: Option<String>,
     shell: Option<shell::ShellRelay>,
     fanout: Option<Arc<shell::Scheduler>>,
@@ -414,6 +416,7 @@ impl FleetService {
                 Arc::new(crate::cred::clock::SystemClock),
             ),
             own_boxes: crate::own_box::OwnBoxes::new(store.pool().clone()),
+            push: None,
             store,
             credentials: None,
             environments: None,
@@ -470,6 +473,14 @@ impl FleetService {
     #[must_use]
     pub fn with_update(mut self, update: UpdateRelay) -> Self {
         self.update = update;
+        self
+    }
+
+    /// Enables the `FleetPush` RPCs and the push on a new Ask. Without it the RPCs answer
+    /// `FAILED_PRECONDITION` and no push goes out.
+    #[must_use]
+    pub fn with_push(mut self, push: Option<crate::push::Push>) -> Self {
+        self.push = push;
         self
     }
 
@@ -2586,13 +2597,46 @@ pub async fn serve_with_fanout(
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_with_push(
+        store,
+        auth,
+        web,
+        services,
+        (fanout, None),
+        update,
+        incoming,
+        shutdown,
+    )
+    .await
+}
+
+/// Same as [`serve_with_fanout`] with Web Push (ADR-0128) on when `extras` holds a
+/// [`crate::push::Push`].
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the server.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends serve_with_fanout without changing its callers"
+)]
+pub async fn serve_with_push(
+    store: &Store,
+    auth: &BearerAuth,
+    web: Web,
+    services: BoxServices,
+    extras: (Option<FanoutLimits>, Option<crate::push::Push>),
+    update: UpdateRelay,
+    incoming: TcpIncoming,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     let (credentials, environments, boxes, shell) = services;
     serve_routes(
         build_routes(
             store,
             auth,
             (credentials, environments, update, boxes, shell),
-            fanout,
+            extras,
         ),
         auth,
         web,
@@ -2665,7 +2709,7 @@ fn routes(
         store,
         auth,
         (credentials, environments, update, boxes, shell),
-        None,
+        (None, None),
     )
 }
 
@@ -2681,9 +2725,10 @@ fn build_routes(
     store: &Store,
     auth: &BearerAuth,
     parts: RouteParts,
-    fanout: Option<FanoutLimits>,
+    extras: (Option<FanoutLimits>, Option<crate::push::Push>),
 ) -> Routes {
     let (credentials, environments, update, boxes, shell) = parts;
+    let (fanout, push) = extras;
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
         Err(error) => {
@@ -2700,6 +2745,7 @@ fn build_routes(
         .with_box_control(boxes)
         .with_box_shell(shell)
         .with_login_fanout(fanout)
+        .with_push(push)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2774,6 +2820,7 @@ fn add_session_services(routes: Routes, service: FleetService) -> Routes {
     let asks = fleet_proto::v1::fleet_asks_server::FleetAsksServer::new(service.clone())
         .max_decoding_message_size(MAX_MESSAGE_BYTES);
     let own_box = fleet_proto::v1::fleet_own_box_server::FleetOwnBoxServer::new(service.clone());
+    let push = fleet_proto::v1::fleet_push_server::FleetPushServer::new(service.clone());
     let own_box_enrol =
         fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service);
     routes
@@ -2786,6 +2833,7 @@ fn add_session_services(routes: Routes, service: FleetService) -> Routes {
         .add_service(box_lifecycle)
         .add_service(asks)
         .add_service(own_box)
+        .add_service(push)
         .add_service(own_box_enrol)
 }
 

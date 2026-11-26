@@ -1596,3 +1596,40 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: `answer` is a mutation and `rpc.write` needs the token.
 - Answer: the source refuses with PermissionDenied before any call leaves, so a route that forgot the token fails closed.
 - By: agent. Record: ADR-0104.
+
+## 2026-11-26: Web Push sender
+
+### Where does the VAPID private key come from?
+- Why it arose: the handoff says to load it like other server secrets, and the credential master key is a file while the tokens are environment variables.
+- Options: a key file path, an environment variable holding the PEM.
+- Answer: `FLEET_VAPID_PRIVATE_KEY` holds a PKCS#8 PEM, with `FLEET_VAPID_SUBJECT` beside it. Both or neither, and a set pair needs `FLEET_MASTER_KEY_FILE`. A Secret `fleet-vapid` feeds both as optional env, so no file mount is needed.
+- By: agent. Record: ADR-0128.
+
+### Which push hosts may a subscription name?
+- Why it arose: the endpoint is client input and the server posts to it.
+- Options: any https host that resolves to a public address, or a vendor allowlist.
+- Answer: an allowlist of `fcm.googleapis.com`, `updates.push.services.mozilla.com` and subdomains of `push.apple.com` and `notify.windows.com`, plus the no-private-address check after resolution. A new vendor needs a code change.
+- By: agent. Record: ADR-0128.
+
+### How often and how hard does the sender push?
+- Why it arose: the handoff asks for a dedupe window, a retry cap and a TTL without numbers.
+- Options: a longer window, no retries.
+- Answer: 30 second dedupe per user, 3 tries with doubling delay, TTL 3600, at most 8 rounds in flight, at most 10 subscriptions per user.
+- By: agent. Record: ADR-0128.
+
+### Who owns an endpoint that two users subscribe?
+- Why it arose: a shared browser can sign in as a second user and subscribe the same endpoint.
+- Options: keep both rows, keep the newest owner only.
+- Answer: the newest subscriber owns it and the other row is deleted, so a push for one person never reaches a device now signed in as someone else.
+- By: agent. Record: ADR-0128.
+
+### Does an idempotent replay of a submit push?
+- Why it arose: a box retries `SubmitAsk` with the same key and gets the stored reply.
+- Options: push on every call, push only when a row was created.
+- Answer: push only when a row was created. `Submitted` carries a `replayed` flag for this.
+- By: agent. Record: ADR-0128.
+
+### Which ADR number?
+- Why it arose: other lanes may add ADRs in parallel.
+- Answer: 0128, the next free number on this branch. The coordinator renumbers on a collision.
+- By: agent. Record: ADR-0128.

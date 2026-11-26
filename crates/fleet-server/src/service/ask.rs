@@ -203,6 +203,11 @@ impl FleetAskWorker for FleetService {
             }
         }
         .map_err(|err| status_of(&err))?;
+        if !submitted.replayed
+            && let Some(push) = &self.push
+        {
+            push.sender().notify(bound.user_id);
+        }
         Ok(Response::new(SubmitAskReply {
             ask_id: submitted.ask_id,
             version: submitted.version,

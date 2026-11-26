@@ -256,6 +256,8 @@ pub struct Submitted {
     pub version: u32,
     /// When the Ask expires, in Unix seconds.
     pub expires_at_unix: i64,
+    /// Whether this call replayed the reply of an earlier submit and created nothing.
+    pub replayed: bool,
 }
 
 /// One Ask as the owner sees it.
@@ -503,6 +505,7 @@ impl Asks {
             ask_id,
             version: 1,
             expires_at_unix,
+            replayed: false,
         })
     }
 
@@ -569,6 +572,7 @@ impl Asks {
             ask_id: ask_id.to_owned(),
             version: version_u32(next)?,
             expires_at_unix,
+            replayed: false,
         })
     }
 
@@ -998,6 +1002,7 @@ async fn replay(
                 ask_id,
                 version: version_u32(version)?,
                 expires_at_unix,
+                replayed: true,
             })
         })
         .transpose()

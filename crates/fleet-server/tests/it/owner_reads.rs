@@ -685,6 +685,9 @@ const CLASSIFIED: &[(&str, &str)] = &[
     ("FleetOwnBox", "AddOwnBox:scoped"),
     ("FleetOwnBox", "ListOwnBoxes:scoped"),
     ("FleetOwnBox", "RemoveOwnBox:scoped"),
+    ("FleetPush", "Subscribe:scoped"),
+    ("FleetPush", "Unsubscribe:scoped"),
+    ("FleetPush", "ListMyDevices:scoped"),
     ("FleetOwnBoxEnrol", "ExchangeOwnBoxCode:anonymous"),
     ("FleetOwnBoxEnrol", "RenewOwnBoxToken:anonymous"),
 ];
@@ -695,6 +698,7 @@ fn every_rpc_in_the_proto_is_classified() {
         include_str!("../../../fleet-proto/proto/fleet/v1/fleet.proto"),
         include_str!("../../../fleet-proto/proto/fleet/v1/ask.proto"),
         include_str!("../../../fleet-proto/proto/fleet/v1/own_box.proto"),
+        include_str!("../../../fleet-proto/proto/fleet/v1/push.proto"),
     ];
     let mut found = Vec::new();
     let mut service = "";

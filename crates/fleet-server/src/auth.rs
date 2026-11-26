@@ -124,6 +124,13 @@ const ASKS: &str = "/fleet.v1.FleetAsks/";
 
 const OWN_BOX: &str = "/fleet.v1.FleetOwnBox/";
 
+const PUSH: &str = "/fleet.v1.FleetPush/";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks to manage push
+/// subscriptions.
+pub const PUSH_NEEDS_USER_TOKEN: &str =
+    "a per-user API token or a session is required to manage push subscriptions";
+
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for the ask RPCs.
 pub const ASKS_NEED_USER_TOKEN: &str = "a per-user API token or a session is required for asks";
 
@@ -304,6 +311,8 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(ASKS_NEED_USER_TOKEN)
     } else if path.starts_with(OWN_BOX) {
         Requirement::Person(OWN_BOX_NEEDS_USER_TOKEN)
+    } else if path.starts_with(PUSH) {
+        Requirement::Person(PUSH_NEEDS_USER_TOKEN)
     } else if path.starts_with(LAYERS) {
         Requirement::Person(fleet_proto::ERR_LAYERS_NEED_USER_TOKEN)
     } else if path.starts_with(ACCOUNT) {
@@ -828,6 +837,7 @@ mod tests {
         for path in [
             "/fleet.v1.FleetAsks/AnswerAsk",
             "/fleet.v1.FleetOwnBox/AddOwnBox",
+            "/fleet.v1.FleetPush/Subscribe",
         ] {
             assert!(
                 matches!(requirement(path), Requirement::Person(_)),

@@ -21,6 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const ENV_SECRET_LABEL: &str = "env-secret";
+const PUSH_LABEL: &str = "push-subscription";
 
 /// Associated data for one sealed credential: `user_id|credential_id|kind`, or for one
 /// Environment secret (see [`Aad::for_environment_secret`]).
@@ -49,6 +50,16 @@ impl Aad {
     /// follows the entry grammar and holds no `|`.
     pub fn for_environment_secret(user_id: i64, environment_id: i64, name: &str) -> Self {
         Self(format!("{ENV_SECRET_LABEL}|{user_id}|{environment_id}|{name}").into_bytes())
+    }
+
+    /// Builds the associated data of one field of a push subscription:
+    /// `push-subscription|user|endpoint hash|field`.
+    ///
+    /// The fixed prefix cannot start a credential AAD, whose first part is a numeric user id, and
+    /// differs from the Environment secret prefix, so no ciphertext opens in another role. The
+    /// hash is lowercase hex and the field is a fixed name, so neither holds `|`.
+    pub fn for_push_subscription(user_id: i64, endpoint_hash_hex: &str, field: &str) -> Self {
+        Self(format!("{PUSH_LABEL}|{user_id}|{endpoint_hash_hex}|{field}").into_bytes())
     }
 
     /// The raw bytes.

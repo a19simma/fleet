@@ -2,6 +2,7 @@ import { Code, ConnectError, createClient, type Client, type Interceptor } from 
 import { error, isHttpError, isRedirect, redirect } from '@sveltejs/kit';
 import { FleetAsks } from '#lib/gen/fleet/v1/ask_pb.js';
 import { FleetAccount, FleetBoxes, FleetJobs } from '#lib/gen/fleet/v1/fleet_pb.js';
+import { FleetPush } from '#lib/gen/fleet/v1/push_pb.js';
 import { PAGE_MESSAGES, type PageStatus } from '#lib/page-messages.js';
 import { serverConfig } from './config.js';
 import { fleetTransport } from './grpc.js';
@@ -13,6 +14,7 @@ export interface FleetClients {
 	readonly boxes: Client<typeof FleetBoxes>;
 	readonly account: Client<typeof FleetAccount>;
 	readonly asks: Client<typeof FleetAsks>;
+	readonly push: Client<typeof FleetPush>;
 }
 
 /**
@@ -32,7 +34,8 @@ export function grpcRpc(baseUrl: URL, identity: Interceptor, session: string): R
 		jobs: createClient(FleetJobs, transport),
 		boxes: createClient(FleetBoxes, transport),
 		account: createClient(FleetAccount, transport),
-		asks: createClient(FleetAsks, transport)
+		asks: createClient(FleetAsks, transport),
+		push: createClient(FleetPush, transport)
 	});
 	return {
 		read: () => clients(fleetTransport(baseUrl, identity, { kind: 'read', session })),

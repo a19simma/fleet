@@ -31,14 +31,31 @@ export async function enablePush(vapidKey: string, register: Register): Promise<
 	if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'off';
 	const reg = await navigator.serviceWorker.ready;
 	const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey) });
-	if (await register(sub.toJSON())) return 'on';
+	const stored = await register(sub.toJSON()).catch(() => false);
+	if (stored) return 'on';
 	await sub.unsubscribe();
 	return 'off';
 }
 
-/** Unsubscribes this device. */
-export async function disablePush(): Promise<PushState> {
+/** Tells the server to forget a subscription by its endpoint. */
+export type Unregister = (endpoint: string) => Promise<void>;
+
+/** Unsubscribes this device, telling the server first so it stops sending to the endpoint. */
+export async function disablePush(unregister?: Unregister): Promise<PushState> {
 	const reg = await navigator.serviceWorker.ready;
-	await (await reg.pushManager.getSubscription())?.unsubscribe();
+	const sub = await reg.pushManager.getSubscription();
+	if (sub !== null) await unregister?.(sub.endpoint).catch(() => undefined);
+	await sub?.unsubscribe();
 	return 'off';
+}
+
+/** The same-origin calls that store and drop this device's subscription. */
+export function pushClient(csrf: string): { register: Register; unregister: Unregister } {
+	const headers = { 'content-type': 'application/json', 'x-csrf-token': csrf };
+	return {
+		register: async (subscription) => (await fetch('/decisions/push', { method: 'POST', headers, body: JSON.stringify(subscription) })).ok,
+		unregister: async (endpoint) => {
+			await fetch('/decisions/push', { method: 'DELETE', headers, body: JSON.stringify({ endpoint }) });
+		}
+	};
 }
