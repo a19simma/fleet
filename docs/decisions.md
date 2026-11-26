@@ -1546,3 +1546,28 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: scale memory to 60% of the new 10 GB guest and double the runtime, or leave the runtime.
 - Answer: `MemoryMax=6G` and `RuntimeMaxSec=4h`. `UNIT_RUNTIME_MAX_SECS` moves to 4h, so the largest `agent_timeout_secs` is 14100. The existing fleetd test reads the unit file and ties both numbers.
 - By: agent. Record: ADR-0031.
+
+## 2026-11-26: UI ask source
+
+### Which asks does the gRPC source list, and how?
+- Why it arose: `ListAsks` returns summaries with a title only, but the UI `Ask` needs a spec, so each ask costs a `GetAsk`.
+- Options: map summaries and fetch the spec on open, fetch every ask, change the proto.
+- Answer: one `ListAsks` page of at most 50, then a `GetAsk` for each, sorted newest first. The proto stays as is. A user with more than 50 asks sees the newest 50 until the server returns them in a documented order.
+- By: agent. Record: `docs/asks-phone-readiness.md`.
+
+### How do children and `superseded` map?
+- Why it arose: `GetAskReply.children` holds summaries without a decision key, and `GetAsk` refuses a child id. The server returns only the newest version.
+- Options: match children by title, by order, add a key to the proto.
+- Answer: pair children with the newest version's open decisions by order, the order the server creates them. A child has no outcome and an empty history. `superseded` is not emitted, because no response carries the fact. Inferred, not part of the design: a later server change may add a child key and a version state.
+- By: agent. Record: `docs/asks-phone-readiness.md`.
+
+### What do the job name and box show?
+- Why it arose: `AskSummary` carries a job id only.
+- Options: show the id, call `GetJob` for each distinct job, extend the proto.
+- Answer: the job id as the name, and the box from `GetJob`, empty when that call fails. The UI has no job name on the wire.
+- By: agent. Record: `docs/asks-phone-readiness.md`.
+
+### A write without a CSRF token
+- Why it arose: `answer` is a mutation and `rpc.write` needs the token.
+- Answer: the source refuses with PermissionDenied before any call leaves, so a route that forgot the token fails closed.
+- By: agent. Record: ADR-0104.

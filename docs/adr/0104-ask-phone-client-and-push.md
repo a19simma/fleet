@@ -1,6 +1,6 @@
 # Ask phone client and push
 
-Status: Proposed 2026-11-22. Updated 2026-11-25: the client is built, not wired. The inbox, review stack, manifest and service worker live under `ui/src/routes/(app)/decisions/` and pass tests on fixtures, but the UI has no gRPC ask source, so a real Ask never reaches it. Push is built on the client only: the server has no subscription store or sender. See `docs/asks-phone-readiness.md`. Builds on ADR-0042 and ADR-0072.
+Status: Proposed 2026-11-22. Updated 2026-11-25: the client is built and wired in code. The inbox, review stack, manifest and service worker live under `ui/src/routes/(app)/decisions/` and pass tests on fixtures, and `grpcAskSource` (2026-11-26) wires them to `FleetAsks`, tested against fakes and not yet run against a live server. Push is built on the client only: the server has no subscription store or sender. See `docs/asks-phone-readiness.md`. Builds on ADR-0042 and ADR-0072.
 
 ## Context
 

@@ -4,7 +4,7 @@ Assessed 2026-11-25 on branch `docs/asks-phone-readiness`, from the source tree.
 
 ## Verdict
 
-A phone shows the swipe UI today only on fixture data. It cannot show a real Ask. Gap 1 below (no gRPC ask source in the UI) blocks every real test. Gap 2 (box config) blocks a real Job from raising one.
+A phone shows the swipe UI today only on fixture data. It cannot show a real Ask. Gap 1 (the gRPC ask source) is closed in code but unrun against a live server. Gap 2 (box config) blocks a real Job from raising one.
 
 ## The path, hop by hop
 
@@ -32,8 +32,8 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 |---|---|---|
 | Route group | The ADR names `ui/src/routes/(app)/asks/`. The pages live under `decisions/`. `asks/` holds only the image proxy route. | `ui/src/routes/(app)/decisions/review/+page.svelte`, `ui/src/routes/(app)/asks/[id]/v/[n]/img/[hash]/+server.ts` |
 | Inbox, review stack, plan card, steer, reroll, reject sheets, undo toast, no-JS form | Built, with unit and Playwright tests on fixtures | `ui/src/lib/components/ReviewStack.svelte`, `ui/src/lib/components/PlainAnswer.svelte`, `ui/tests/e2e/asks.test.ts` |
-| Ask source | Interface plus fixture. The default source fails `Unavailable`. No gRPC adapter exists. | `ui/src/lib/server/asks/source.ts:23`, `ui/src/lib/server/asks/source.ts:49`, `ui/src/hooks.server.ts:20` |
-| Generated client | `ui/src/lib/gen/fleet/v1/` holds `fleet_pb.ts` only. `ask.proto` has no TypeScript output, so `FleetAsks` has no client. | `crates/fleet-proto/proto/fleet/v1/ask.proto:22` |
+| Ask source | Interface, fixture and gRPC adapter. `hooks.server.ts` installs the adapter, or the fixture when `FLEET_ASK_FIXTURES=1`. Tested against fakes, not a live server. | `ui/src/lib/server/asks/grpc.ts`, `ui/src/lib/server/asks/map.ts`, `ui/src/hooks.server.ts` |
+| Generated client | `ask_pb.ts` is generated into `ui/src/lib/gen/fleet/v1/` and `FleetClients` has `asks`. | `ui/src/lib/server/rpc.ts`, `crates/fleet-proto/proto/fleet/v1/ask.proto:22` |
 | Manifest, service worker, offline shell | Built. Manifest start URL is `/decisions`. | `ui/src/routes/manifest.webmanifest/+server.ts:7`, `ui/src/service-worker/index.ts:1` |
 | Push, client half | Toggle, subscribe and service worker `push` handler exist. Hidden unless `FLEET_PUSH_ENABLED=1`. | `ui/src/lib/push.ts:29`, `ui/src/service-worker/index.ts:47`, `ui/src/env.ts:31` |
 | Push, server half | Absent. No `push_subscription` table, no VAPID key, no sender. The toggle's register callback returns false, so a subscription is dropped at once. | `ui/src/routes/(app)/decisions/+page.svelte:16`, `ui/src/lib/push.ts:38` |
@@ -50,7 +50,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 
 | # | Gap | Blocks | Evidence | Size |
 |---|---|---|---|---|
-| 1 | No gRPC `AskSource`. The UI calls `FleetAsks` nowhere. Needs generated stubs for `ask.proto`, a client in `FleetClients`, and a mapper from `AskSummary` and `AskVersion` JSON to the UI `Ask` type (children by `parent_ask_id`, history by version, state `superseded`). | Any real Ask on the phone | `ui/src/lib/server/asks/source.ts:23`, `ui/src/lib/server/rpc.ts:10`, `ui/src/lib/gen/fleet/v1/` | Over 100 lines. Not fixed. |
+| 1 | Closed in code: `ask_pb.ts`, `asks` in `FleetClients`, and `grpcAskSource` with a mapper from `AskSummary` and `AskVersion` JSON to the UI `Ask`. Children pair with the newest version's open decisions by order. History is every older version. The adapter never emits `superseded`, since the server returns only the newest version. A child's outcome and a job's name are not on the wire: the card shows the job id as its name. Unrun against a live server. | Nothing | `ui/src/lib/server/asks/grpc.ts`, `ui/src/lib/server/asks/map.ts`, `ui/src/lib/server/rpc.ts:10` | Built. |
 | 2 | Box config has no `ask_enabled = true`. No Job offers the tools. | A real Job raising an Ask | `deploy/sandbox/image/Dockerfile:43`, `deploy/box/install.sh:175` | One line per box, but a new image pin. Decision below. |
 | 3 | No `fleet asks` or `fleet answer`. There is no way to list or answer a real Ask without the UI, so hops 5 to 10 cannot be checked from a terminal. | Verifying the server half without a phone | `crates/fleet-cli/src/ask.rs:15` | About 100 to 150 lines with tests. Not fixed. |
 | 4 | `viewport-fit=cover` missing, so every `env(safe-area-inset-*)` is 0 on iPhone and the home indicator covers the action bar. | A usable phone layout | `ui/src/app.html:5`, `ui/src/lib/components/ActionBar.svelte:16` | Fixed in this lane. |
