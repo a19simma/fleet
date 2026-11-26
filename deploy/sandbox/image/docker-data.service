@@ -1,6 +1,7 @@
 [Unit]
-Description=Format and mount the docker block volume
-Before=dockerd.service
+Description=Format and mount the scratch claim, bind jobs and tools onto it
+After=systemd-tmpfiles-setup.service
+Before=dockerd.service fleetd.service
 
 [Service]
 Type=oneshot
@@ -9,4 +10,4 @@ ExecStart=/usr/local/bin/docker-data.sh
 
 [Install]
 WantedBy=multi-user.target
-RequiredBy=dockerd.service
+RequiredBy=dockerd.service fleetd.service
