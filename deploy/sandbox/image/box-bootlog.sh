@@ -1,12 +1,19 @@
 #!/bin/sh
 set -u
-umask 077
+umask 027
 log=${1:-/home/box/.fleet-boot.log}
 enrol=${2:-/run/box-enrol}
+group=${3:-fleet-log}
 keep=1048576
 
 if [ -f "$log" ]; then
   tail -c "$keep" "$log" >"$log.tmp" && mv "$log.tmp" "$log"
+fi
+
+touch "$log"
+chmod 0640 "$log"
+if getent group "$group" >/dev/null 2>&1; then
+  chgrp "$group" "$log"
 fi
 
 names() {

@@ -93,6 +93,7 @@ use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod ask;
 mod box_facts;
+mod box_log;
 mod checkpoint;
 mod cli_login;
 mod enrol;
@@ -107,6 +108,11 @@ mod web_api;
 pub use box_facts::{
     FACTS_BOX_NAME_INVALID, FACTS_BOX_NAME_REQUIRED, FACTS_BOX_NOT_OWNED, FACTS_INVALID,
     FACTS_NEED_USER_TOKEN, FACTS_NOT_FOUND, FACTS_STORE_FAILED,
+};
+
+pub use box_log::{
+    LOG_BOX_NAME_REQUIRED, LOG_BOX_NOT_OWNED, LOG_INVALID, LOG_NAME_INVALID, LOG_NEED_USER_TOKEN,
+    LOG_NOT_FOUND, LOG_STORE_FAILED,
 };
 
 pub use logins::{
@@ -383,6 +389,8 @@ pub struct FleetService {
     update: UpdateRelay,
     timing_reply_cap: usize,
     work_redactor: Redactor,
+    box_log_report_cap: usize,
+    box_log_policy: crate::box_log::LogPolicy,
 }
 
 impl FleetService {
@@ -427,6 +435,8 @@ impl FleetService {
             work_redactor: Redactor::default()
                 .with_installation_tokens()
                 .with_box_tokens(),
+            box_log_report_cap: fleet_core::box_log::MAX_BOX_LOG_REPORT_BYTES,
+            box_log_policy: crate::box_log::LogPolicy::default(),
         }
     }
 
@@ -941,6 +951,7 @@ impl FleetWorker for FleetService {
         bound_box(&request, &request.get_ref().r#box)?;
         self.owned_by_token(bound_user(&request), &request.get_ref().job_id)
             .await?;
+        let bound = request.extensions().get::<BoxCaller>().cloned();
         let request = request.into_inner();
         let name = validate_box(&request.r#box)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
@@ -964,6 +975,12 @@ impl FleetWorker for FleetService {
             .report_job_with(&name, &request, hook.as_ref())
             .await
             .map_err(|err| worker_error(&err))?;
+        self.attach_failure_log(
+            bound.as_ref(),
+            &request.job_id,
+            request.failure_log.as_ref(),
+        )
+        .await;
         if let Some(state) = request.terminal_state {
             tracing::info!(
                 job_id = request.job_id.as_str(),
@@ -2652,6 +2669,13 @@ fn box_facts_server(
         .max_decoding_message_size(fleet_core::box_facts::MAX_FACTS_BYTES + 1024)
 }
 
+fn box_logs_server(
+    service: FleetService,
+) -> fleet_proto::v1::fleet_box_logs_server::FleetBoxLogsServer<FleetService> {
+    fleet_proto::v1::fleet_box_logs_server::FleetBoxLogsServer::new(service)
+        .max_decoding_message_size(fleet_core::box_log::MAX_BOX_LOG_REPORT_BYTES * 2)
+}
+
 fn routes(
     store: &Store,
     auth: &BearerAuth,
@@ -2759,6 +2783,7 @@ fn build_routes(
 
 fn add_session_services(routes: Routes, service: FleetService) -> Routes {
     let box_facts = box_facts_server(service.clone());
+    let box_logs = box_logs_server(service.clone());
     let box_shell =
         fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
             .max_decoding_message_size(SHELL_MESSAGE_MAX);
@@ -2778,6 +2803,7 @@ fn add_session_services(routes: Routes, service: FleetService) -> Routes {
         fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service);
     routes
         .add_service(box_facts)
+        .add_service(box_logs)
         .add_service(box_shell)
         .add_service(account)
         .add_service(cli_login)

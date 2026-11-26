@@ -4,6 +4,7 @@ pub mod ask;
 pub mod auth;
 pub mod batches;
 pub mod box_facts;
+pub mod box_log;
 pub mod box_volume;
 pub mod boxes;
 pub mod catalog_convert;

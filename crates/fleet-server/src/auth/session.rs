@@ -56,7 +56,7 @@ pub const CSRF_INVALID: &str = "csrf token invalid";
 ///
 /// Any other path needs a CSRF token on the session arm. A unit test parses `fleet.proto`, `ask.proto` and `own_box.proto` and
 /// requires every non-box RPC in exactly one of this list and [`WRITE_RPCS`].
-pub const READ_RPCS: [&str; 55] = [
+pub const READ_RPCS: [&str; 56] = [
     "/fleet.v1.FleetQuery/ListFleet",
     "/fleet.v1.FleetJobs/GetJob",
     "/fleet.v1.FleetJobs/ListJobsPage",
@@ -107,6 +107,7 @@ pub const READ_RPCS: [&str; 55] = [
     "/fleet.v1.FleetLogins/ListLogins",
     "/fleet.v1.FleetLogins/ListLoginFanout",
     "/fleet.v1.FleetBoxFacts/GetBoxFacts",
+    "/fleet.v1.FleetBoxLogs/GetBoxLogs",
     "/fleet.v1.FleetBoxShell/ListShellTargets",
     "/fleet.v1.FleetAsks/ListAsks",
     "/fleet.v1.FleetAsks/GetAsk",

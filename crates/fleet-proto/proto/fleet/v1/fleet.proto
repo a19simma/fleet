@@ -1059,6 +1059,9 @@ message ReportJobRequest {
   optional JobCi ci = 15;
   repeated CredentialLimitObservation limits = 16;
   optional JobErrorClass error_class = 17;
+  // Last journal lines of the unit that failed the job, display only (ADR-0128). The server drops
+  // a tail outside the limits of fleet_core::box_log and keeps the job report.
+  optional BoxLogTail failure_log = 18;
 }
 
 // Kind of one job telemetry event.
@@ -2764,4 +2767,76 @@ message GetBoxFactsReply {
   string box_name = 1;
   BoxFacts facts = 2;
   uint64 taken_at_ms = 3;
+}
+
+// Box guest logs (ADR-0128). ReportBoxLog takes a per-Box token and stores a bounded, redacted
+// tail of the guest journal under the box named by the token. GetBoxLogs takes a per-user token:
+// the caller reads a box it owns, an admin any box. Log text is display only and grants nothing.
+service FleetBoxLogs {
+  rpc ReportBoxLog(ReportBoxLogRequest) returns (ReportBoxLogReply);
+  rpc GetBoxLogs(GetBoxLogsRequest) returns (GetBoxLogsReply);
+}
+
+// The guest unit a line came from. An unknown or unspecified value is refused.
+enum BoxLogUnit {
+  BOX_LOG_UNIT_UNSPECIFIED = 0;
+  BOX_LOG_UNIT_FLEETD = 1;
+  BOX_LOG_UNIT_JOB = 2;
+  BOX_LOG_UNIT_ENROL = 3;
+  BOX_LOG_UNIT_DOCKERD = 4;
+  BOX_LOG_UNIT_BOOT = 5;
+}
+
+enum BoxLogLevel {
+  BOX_LOG_LEVEL_UNSPECIFIED = 0;
+  BOX_LOG_LEVEL_ERROR = 1;
+  BOX_LOG_LEVEL_WARN = 2;
+  BOX_LOG_LEVEL_INFO = 3;
+  BOX_LOG_LEVEL_DEBUG = 4;
+}
+
+// One journal line. `text` is at most MAX_BOX_LOG_LINE_BYTES.
+message BoxLogLine {
+  BoxLogLevel level = 1;
+  string text = 2;
+}
+
+// Lines of one unit. At most MAX_BOX_LOG_LINES lines and MAX_BOX_LOG_REPORT_BYTES of text.
+message ReportBoxLogRequest {
+  BoxLogUnit unit = 1;
+  repeated BoxLogLine lines = 2;
+}
+
+message ReportBoxLogReply {}
+
+// The tail attached to a failed job report. At most MAX_JOB_TAIL_LINES lines.
+message BoxLogTail {
+  BoxLogUnit unit = 1;
+  repeated BoxLogLine lines = 2;
+}
+
+// `box_name` empty means the caller's only box with logs. `job_id` set returns only the tail
+// attached to that job. `unit` unspecified means every unit. `since_seconds` 0 means no age
+// filter, else only lines the server received at most that many seconds ago. `limit` 0 means
+// the default, and the server caps it.
+message GetBoxLogsRequest {
+  string box_name = 1;
+  string job_id = 2;
+  BoxLogUnit unit = 3;
+  uint32 since_seconds = 4;
+  uint32 limit = 5;
+}
+
+message BoxLogEntry {
+  uint64 at_ms = 1;
+  BoxLogUnit unit = 2;
+  BoxLogLevel level = 3;
+  string text = 4;
+  string job_id = 5;
+}
+
+// Entries oldest first, at most `limit`, the newest ones when more match.
+message GetBoxLogsReply {
+  string box_name = 1;
+  repeated BoxLogEntry entries = 2;
 }

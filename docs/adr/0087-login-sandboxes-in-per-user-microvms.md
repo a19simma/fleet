@@ -94,7 +94,7 @@ The `RuntimeClass` is `kata-qemu`. It carries `scheduling.nodeSelector` for the 
 - Consequences of systemd as PID 1, recorded in the spike:
   - `kubectl exec` fails on both runtimes: `Failed to attach processes to control group: Device or resource busy`. The design needs no exec, since the terminal is an outbound PTY stream. Operator access to a running guest is open (open decision 6).
   - systemd does not pass the container environment to units, so fleetd reads its configuration and the projected ServiceAccount token from files.
-  - Unit output reaches the journal and not `kubectl logs`.
+  - Unit output reaches the journal and not `kubectl logs`. Amended by ADR-0128: fleetd ships a bounded, redacted journal tail to the server and `fleet box logs` reads it.
   - Whether SIGTERM on pod deletion reaches fleetd for the drain below is untested (SBX-K1).
 - Memory and OOM limits of containers inside the guest are not enforced. `dockerd` logged `failed to enable controllers ([cpuset cpu io memory hugetlb pids rdma])` and `failed to watch oom events`. A runaway container can exhaust the guest. The guest is the cap and the harm stays inside that User's sandbox. Whether systemd cgroup delegation fixes it is untested.
 - `dockerd` starts at boot, in parallel with enrollment, as a systemd unit. It needed 62 s to 169 s to become ready in the spike, so starting it on first use would put that delay on the first Docker Job.

@@ -8,6 +8,7 @@ mod batch;
 mod box_add;
 mod box_admin;
 mod box_facts;
+mod box_log;
 mod box_logins;
 mod box_setup_token;
 mod box_token;

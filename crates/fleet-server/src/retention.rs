@@ -263,6 +263,14 @@ pub async fn run_retention(
         if let Some(kind) = stats.error {
             tracing::error!(kind, "retention sweep failed");
         }
+        match crate::box_log::BoxLogStore::new(store.pool().clone())
+            .prune()
+            .await
+        {
+            Ok(rows) if rows > 0 => tracing::info!(rows, "retention sweep pruned box logs"),
+            Ok(_) => {}
+            Err(err) => tracing::error!(kind = ?err, "box log prune failed"),
+        }
         if stats.events_deleted > 0 || stats.summaries_deleted > 0 {
             tracing::info!(
                 events = stats.events_deleted,

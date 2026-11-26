@@ -145,6 +145,13 @@ const REPORT_BOX_FACTS: &str = "/fleet.v1.FleetBoxFacts/ReportBoxFacts";
 /// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for box facts.
 pub const BOX_FACTS_NEED_USER_TOKEN: &str = "a per-user API token is required to read box facts";
 
+const BOX_LOGS: &str = "/fleet.v1.FleetBoxLogs/";
+
+const REPORT_BOX_LOG: &str = "/fleet.v1.FleetBoxLogs/ReportBoxLog";
+
+/// The fixed `PERMISSION_DENIED` reason when a token that names no person asks for a box log.
+pub const BOX_LOG_NEED_USER_TOKEN: &str = "a per-user API token is required to read box logs";
+
 const BOX_SHELL: &str = "/fleet.v1.FleetBoxShell/";
 
 const SERVE_SHELL: &str = "/fleet.v1.FleetBoxShell/ServeShell";
@@ -269,6 +276,7 @@ fn requirement(path: &str) -> Requirement {
         || path == REPORT_LOGIN
         || path == SYNC_LOGINS
         || path == REPORT_BOX_FACTS
+        || path == REPORT_BOX_LOG
         || path == SERVE_SHELL
     {
         Requirement::Box
@@ -296,6 +304,8 @@ fn requirement(path: &str) -> Requirement {
         Requirement::Person(LOGINS_NEED_USER_TOKEN)
     } else if path.starts_with(BOX_FACTS) {
         Requirement::Person(BOX_FACTS_NEED_USER_TOKEN)
+    } else if path.starts_with(BOX_LOGS) {
+        Requirement::Person(BOX_LOG_NEED_USER_TOKEN)
     } else if path.starts_with(BOX_SHELL) {
         Requirement::Person(SHELL_NEEDS_USER_TOKEN)
     } else if path.starts_with(MY_BOX) {

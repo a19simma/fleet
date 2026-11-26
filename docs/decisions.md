@@ -659,6 +659,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Answer:** a journald drop-in forwards the journal to `/dev/console` at info level. fleetd already logged the managed mode but not its settings, so that one line gains the enrol URL, token path, token file presence and whether each env var was set. No `ExecStartPre` env dump and no `StandardOutput=journal+console` on fleetd: the journald forward already carries fleetd output.
 **By:** agent. **Record:** `deploy/sandbox/image/journald-console.conf`.
 
+**Correction 2026-11-26:** the forward does not make the guest journal reach `kubectl logs` under Kata. `kubectl logs` stays empty and `kubectl exec` fails, so the drop-in does not serve its stated purpose. ADR-0128 replaces the route: fleetd ships the journal tail to the server.
+
 ## 2026-11-22: box lifecycle build choices (lane lifecycle-core)
 
 **Question:** is the idle scale-to-zero line in the phase 2 routine choices still in force?
@@ -776,7 +778,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 **Question:** how does the box guest journal reach the node?
 **Why now:** managed boxes boot under Kata and never enrol, and `kubectl logs` is empty.
 **Answer:** `box-bootlog.service` appends `journalctl -b -f` to `/home/box/.fleet-boot.log` on the home volume. Each start keeps the last 1 MiB of the previous log. Only variable names and token file names and sizes are written.
-**By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`.
+**By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`. Amended 2026-11-26: the log is mode 0640 group `fleet-log` (ADR-0128).
 
 ## 2026-11-23: login sync, removal and usage (lane login-remove)
 
@@ -1596,3 +1598,52 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: `answer` is a mutation and `rpc.write` needs the token.
 - Answer: the source refuses with PermissionDenied before any call leaves, so a route that forgot the token fails closed.
 - By: agent. Record: ADR-0104.
+
+## 2026-11-26: box guest log shipping (lane boxlogs-server)
+
+### Where does the guest journal go?
+- Why it arose: `kubectl logs` is empty and `kubectl exec` fails under Kata, and a job failed with no surviving explanation.
+- Options: fleetd ships a redacted tail to the server, a forwarder to Alloy or Loki, the boot log only, console to pod stdout.
+- Answer: fleetd ships to the server over the box token channel (architect decision 2026-11-26). The alternatives are in the ADR.
+- By: agent. Record: ADR-0128.
+
+### Does the Job account join `fleet-log`?
+- Why it arose: the boot log group needs members.
+- Options: box user only, box user and the Job account, box user and `fleetd`.
+- Answer: box user only. The job unit has no use for the boot log and a compromised Job gains nothing from it. `fleetd` reads the journal by its own route in the shipper lane.
+- By: agent. Record: ADR-0128, `deploy/sysusers.d/fleet.conf`.
+
+### Which time does a line carry?
+- Why it arose: a journal line has a box clock time.
+- Options: the box time, the server receive time.
+- Answer: the server receive time. A box with a wrong clock would misorder and misfilter lines, and `ReportBoxFacts` already uses the server time. `--since` counts relative to the server clock.
+- By: agent. Record: ADR-0128.
+
+### What does a bad failure tail do?
+- Why it arose: the tail rides on `ReportJob`, and refusing the request would lose the failure report.
+- Options: refuse the report, drop the tail and keep the report.
+- Answer: drop the tail with a fixed warning. Display data does not block a state change.
+- By: agent. Record: ADR-0128.
+
+### How do plain reads and job reads relate?
+- Why it arose: a job tail and the shipped stream both land in `box_log`.
+- Options: show both together, keep them apart.
+- Answer: apart. A read without `--job` returns unattached lines only. A read with `--job` returns only the tail attached to that job. Job tails are exempt from the age and size sweep and leave with the job row.
+- By: agent. Record: ADR-0128.
+
+### Unit and level sets
+- Why it arose: the handoff asks for a unit enum without naming members.
+- Answer: units `FLEETD`, `JOB`, `ENROL`, `DOCKERD`, `BOOT` cover the units of the sandbox image that matter for diagnosis; levels `ERROR`, `WARN`, `INFO`, `DEBUG`. Adding a member is a proto change.
+- By: agent. Record: ADR-0128.
+
+### Limits
+- Why it arose: the handoff asks for one shared size constant.
+- Answer: `MAX_BOX_LOG_REPORT_BYTES` of 64 KiB, 500 lines, 2048 bytes per line, 100 lines per job tail, in `fleet_core::box_log`. Values are a first guess, with no measurement behind them.
+- By: agent. Record: ADR-0128.
+
+### Where does the prune run?
+- Why it arose: the retention `Policy` is about job telemetry ages.
+- Options: extend `Policy` and `RetentionStats`, call a separate prune from the retention loop.
+- Answer: a separate call in `run_retention`, so the telemetry policy and its tests stay unchanged. A write also trims its box to the byte budget.
+- By: agent. Record: ADR-0128.
+
