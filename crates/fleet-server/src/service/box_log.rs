@@ -127,11 +127,11 @@ impl FleetService {
             .iter()
             .map(|line| {
                 known_level(line.level)?;
-                if line.text.len() > MAX_BOX_LOG_LINE_BYTES {
+                if line.text.is_empty() || line.text.len() > MAX_BOX_LOG_LINE_BYTES {
                     return None;
                 }
                 let cleaned = clean_log_line(&line.text);
-                let mut text = self.work_redactor.redact_str(&cleaned).into_owned();
+                let mut text = self.box_log_redactor.redact_str(&cleaned).into_owned();
                 cut(&mut text, MAX_BOX_LOG_LINE_BYTES);
                 Some(StoredLine {
                     level: line.level,
@@ -141,17 +141,22 @@ impl FleetService {
             .collect()
     }
 
-    /// Stores the tail a failed job report carries, for a per-Box token. An invalid tail is
+    /// Stores the tail a failed job report carries, for a per-Box token. A tail on any other report is dropped. An invalid tail is
     /// dropped with a fixed log line: the job report is not refused over display data.
     pub(super) async fn attach_failure_log(
         &self,
         bound: Option<&BoxCaller>,
         job_id: &str,
         tail: Option<&BoxLogTail>,
+        failed: bool,
     ) {
         let (Some(bound), Some(tail)) = (bound, tail) else {
             return;
         };
+        if !failed {
+            tracing::warn!("failure log tail dropped, the report is not a failure");
+            return;
+        }
         let Some(lines) = self.prepare(
             tail.unit,
             &tail.lines,

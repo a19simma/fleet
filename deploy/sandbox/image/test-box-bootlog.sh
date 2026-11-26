@@ -55,4 +55,20 @@ if grep -q 'secret.invalid' "$log"; then
   exit 1
 fi
 
+rm -f "$log"
+printf 'ROOT-ONLY' >"$work/target"
+chmod 0600 "$work/target"
+ln -s "$work/target" "$log"
+run
+[ ! -L "$log" ] || { echo "a symlinked log was followed" >&2; exit 1; }
+[ "$(cat "$work/target")" = ROOT-ONLY ] || { echo "the symlink target was written" >&2; exit 1; }
+[ "$(ls -ln "$work/target" | cut -c1-10)" = "-rw-------" ] || { echo "the symlink target mode changed" >&2; exit 1; }
+[ "$(ls -ln "$log" | cut -c1-10)" = "-rw-r-----" ] || { echo "a log replacing a symlink is not mode 0640" >&2; exit 1; }
+
+rm -f "$log"
+ln -s "$work/target" "$log.tmp"
+printf 'old\n' >"$log"
+run
+[ "$(cat "$work/target")" = ROOT-ONLY ] || { echo "the tmp symlink target was written" >&2; exit 1; }
+
 echo "box-bootlog: ok"

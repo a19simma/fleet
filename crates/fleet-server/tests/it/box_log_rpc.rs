@@ -10,8 +10,8 @@ use fleet_core::{BoxName, Redactor};
 use fleet_proto::v1::fleet_box_logs_server::FleetBoxLogs;
 use fleet_proto::v1::fleet_worker_server::FleetWorker;
 use fleet_proto::v1::{
-    BoxLogLevel, BoxLogLine, BoxLogTail, BoxLogUnit, GetBoxLogsRequest, ReportBoxLogRequest,
-    ReportJobRequest, SubmitJobRequest,
+    BoxLogLevel, BoxLogLine, BoxLogTail, BoxLogUnit, GetBoxLogsRequest, JobState,
+    ReportBoxLogRequest, ReportJobRequest, SubmitJobRequest,
 };
 use fleet_server::auth::{BoxCaller, Caller, Credential};
 use fleet_server::box_log::{BoxLogStore, LogPolicy};
@@ -385,6 +385,7 @@ async fn the_sweep_prunes_by_age_and_by_size_and_keeps_job_tails(pool: PgPool) {
     let store = BoxLogStore::new(pool.clone()).with_policy(LogPolicy {
         max_age_secs: 7 * 24 * 3600,
         max_bytes: 10,
+        ..LogPolicy::default()
     });
     insert_aged(&pool, alice, &sbx, "ancient", 24 * 7 + 1).await;
     insert_aged(&pool, alice, &sbx, "aaaaa", 3).await;
@@ -396,6 +397,7 @@ async fn the_sweep_prunes_by_age_and_by_size_and_keeps_job_tails(pool: PgPool) {
     let tight = BoxLogStore::new(pool.clone()).with_policy(LogPolicy {
         max_age_secs: 3600,
         max_bytes: 10,
+        ..LogPolicy::default()
     });
     sqlx::query("UPDATE box_log SET logged_at = now() - interval '30 days'")
         .execute(&pool)
@@ -428,18 +430,20 @@ async fn the_sweep_prunes_by_age_and_by_size_and_keeps_job_tails(pool: PgPool) {
     assert_eq!(stored_rows(&pool).await, 0);
 }
 
-#[sqlx::test]
-async fn a_failed_job_report_stores_its_tail_with_the_job_and_drops_an_invalid_one(pool: PgPool) {
-    let svc = service(&pool).await;
-    let alice = user(&pool, "alice").await;
-    let bx = "box-1";
-    let name = BoxName::new(bx).unwrap();
+struct Running {
+    job: String,
+    bx: String,
+}
+
+async fn running_job(pool: &PgPool, owner: i64, key: &str) -> Running {
+    let bx = format!("box-{}", 1);
+    let name = BoxName::new(&bx).unwrap();
     let store = Store::new(pool.clone());
     let job = store
         .submit_job_for(
-            Some(alice),
+            Some(owner),
             &SubmitJobRequest {
-                idempotency_key: "k".to_owned(),
+                idempotency_key: key.to_owned(),
                 prompt: "p".to_owned(),
                 repo: "https://example.com/o/r.git".to_owned(),
                 base_ref: "main".to_owned(),
@@ -450,66 +454,222 @@ async fn a_failed_job_report_stores_its_tail_with_the_job_and_drops_an_invalid_o
         .unwrap()
         .job_id;
     store
-        .claim_job_for(&name, Some(alice))
+        .claim_job_for(&name, Some(owner))
         .await
         .unwrap()
         .unwrap();
-    let job_report = |tail: Option<BoxLogTail>| {
-        let mut request = Request::new(ReportJobRequest {
-            job_id: job.clone(),
-            attempt: 1,
-            r#box: bx.to_owned(),
-            phase: "run".to_owned(),
-            progress: "x".to_owned(),
-            failure_log: tail,
-            ..ReportJobRequest::default()
-        });
-        request.extensions_mut().insert(BoxCaller {
-            token_id: 1,
-            user_id: alice,
-            box_name: bx.to_owned(),
-        });
-        request
-    };
-    let tail = |texts: Vec<BoxLogLine>, unit: BoxLogUnit| BoxLogTail {
-        unit: unit.into(),
-        lines: texts,
-    };
-    svc.report_job(job_report(Some(tail(
+    Running { job, bx }
+}
+
+fn job_report(
+    run: &Running,
+    owner: i64,
+    state: Option<JobState>,
+    lines: Vec<BoxLogLine>,
+    unit: BoxLogUnit,
+) -> Request<ReportJobRequest> {
+    let mut request = Request::new(ReportJobRequest {
+        job_id: run.job.clone(),
+        attempt: 1,
+        r#box: run.bx.clone(),
+        phase: "run".to_owned(),
+        progress: "x".to_owned(),
+        terminal_state: state.map(|state| state as i32),
+        failure_log: Some(BoxLogTail {
+            unit: unit.into(),
+            lines,
+        }),
+        ..ReportJobRequest::default()
+    });
+    request.extensions_mut().insert(BoxCaller {
+        token_id: 1,
+        user_id: owner,
+        box_name: run.bx.clone(),
+    });
+    request
+}
+
+#[sqlx::test]
+async fn a_failed_job_report_stores_its_tail_with_the_job_masked(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let run = running_job(&pool, alice, "k").await;
+    svc.report_job(job_report(
+        &run,
+        alice,
+        Some(JobState::Failed),
         lines(&["workspace could not be prepared", CANARY]),
         BoxLogUnit::Job,
-    ))))
+    ))
     .await
     .unwrap();
     let mut by_job = get(alice, false, "");
-    by_job.get_mut().job_id = job.clone();
+    by_job.get_mut().job_id = run.job.clone();
     let read = svc.get_box_logs(by_job).await.unwrap().into_inner();
-    assert_eq!(read.box_name, bx);
+    assert_eq!(read.box_name, run.bx);
     let seen: Vec<&str> = read.entries.iter().map(|e| e.text.as_str()).collect();
     assert_eq!(seen[0], "workspace could not be prepared");
     assert!(!seen[1].contains(CANARY));
-    assert!(read.entries.iter().all(|e| e.job_id == job));
+    assert!(read.entries.iter().all(|e| e.job_id == run.job));
     assert_eq!(stored_rows(&pool).await, 2);
-    svc.report_job(job_report(Some(tail(
+}
+
+#[sqlx::test]
+async fn an_invalid_tail_or_a_tail_on_a_non_failure_report_is_dropped_and_the_report_lands(
+    pool: PgPool,
+) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let run = running_job(&pool, alice, "k").await;
+    for state in [None, Some(JobState::Succeeded)] {
+        svc.report_job(job_report(
+            &run,
+            alice,
+            state,
+            lines(&["x"]),
+            BoxLogUnit::Job,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(stored_rows(&pool).await, 0);
+    }
+    let invalid = [
+        (vec![line("x"); MAX_JOB_TAIL_LINES + 1], BoxLogUnit::Job),
+        (lines(&["x"]), BoxLogUnit::Unspecified),
+        (lines(&[""]), BoxLogUnit::Job),
+    ];
+    for (tail, unit) in invalid {
+        svc.report_job(job_report(&run, alice, None, tail.clone(), unit))
+            .await
+            .unwrap();
+    }
+    svc.report_job(job_report(
+        &run,
+        alice,
+        Some(JobState::Failed),
         vec![line("x"); MAX_JOB_TAIL_LINES + 1],
         BoxLogUnit::Job,
-    ))))
+    ))
     .await
     .unwrap();
-    svc.report_job(job_report(Some(tail(
-        lines(&["x"]),
-        BoxLogUnit::Unspecified,
-    ))))
-    .await
-    .unwrap();
-    assert_eq!(stored_rows(&pool).await, 2);
-    svc.report_job(job_report(Some(tail(lines(&["second"]), BoxLogUnit::Job))))
+    assert_eq!(stored_rows(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_tail_is_replaced_per_job_and_the_oldest_tails_go_past_the_user_budget(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    for job in ["job-a", "job-b"] {
+        sqlx::query(
+            "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state) \
+             VALUES ($1, 'p', 'r', 'main', 'b', false, 'FAILED')",
+        )
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let store = BoxLogStore::new(pool.clone()).with_policy(LogPolicy {
+        max_tail_rows: 2,
+        ..LogPolicy::default()
+    });
+    let stored = |text: &str| fleet_server::box_log::StoredLine {
+        level: BoxLogLevel::Info.into(),
+        text: text.to_owned(),
+    };
+    store
+        .attach_tail(alice, &sbx, "job-a", 2, &[stored("a1")])
+        .await
+        .unwrap();
+    store
+        .attach_tail(alice, &sbx, "job-a", 2, &[stored("a2")])
         .await
         .unwrap();
     assert_eq!(stored_rows(&pool).await, 1);
-    let mut replaced = get(alice, false, bx);
-    replaced.get_mut().job_id = job;
-    let read = svc.get_box_logs(replaced).await.unwrap().into_inner();
-    assert_eq!(read.entries.len(), 1);
-    assert_eq!(read.entries[0].text, "second");
+    store
+        .attach_tail(alice, &sbx, "job-b", 2, &[stored("b1"), stored("b2")])
+        .await
+        .unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT line FROM box_log ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["b1", "b2"]);
+    drop(svc);
+}
+
+#[sqlx::test]
+async fn an_empty_line_is_refused_and_a_short_line_is_charged_the_row_floor(pool: PgPool) {
+    let alice_pool = pool.clone();
+    let svc = service(&pool).await.with_box_log_policy(LogPolicy {
+        max_bytes: 640,
+        max_rows: 4,
+        ..LogPolicy::default()
+    });
+    let alice = user(&alice_pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    let empty = svc
+        .report_box_log(report(alice, &sbx, BoxLogUnit::Fleetd, lines(&["a", ""])))
+        .await
+        .unwrap_err();
+    assert_eq!(empty.code(), Code::InvalidArgument);
+    assert_eq!(empty.message(), LOG_INVALID);
+    assert_eq!(stored_rows(&pool).await, 0);
+    let one_byte: Vec<&str> = vec!["x"; 8];
+    svc.report_box_log(report(alice, &sbx, BoxLogUnit::Fleetd, lines(&one_byte)))
+        .await
+        .unwrap();
+    assert_eq!(stored_rows(&pool).await, 4);
+    let floor: i32 = sqlx::query_scalar("SELECT min(bytes) FROM box_log")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(floor, 64);
+    let tight = BoxLogStore::new(pool.clone()).with_policy(LogPolicy {
+        max_rows: 2,
+        ..LogPolicy::default()
+    });
+    assert_eq!(tight.prune().await.unwrap(), 2);
+    assert_eq!(stored_rows(&pool).await, 2);
+}
+
+#[sqlx::test]
+async fn a_credential_of_each_shape_is_masked_before_storage(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    let hex = "0123456789abcdef".repeat(4);
+    let secrets = [
+        format!("flt_{hex}"),
+        "sk-ant-api03-abcdefghijklmnop".to_owned(),
+        "ghp_abcdefghijklmnop1234".to_owned(),
+        "github_pat_11ABCDEFG0abcdefghij_klmnop".to_owned(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl".to_owned(),
+        "abcdef0123456789abcd".to_owned(),
+    ];
+    let texts: Vec<String> = secrets
+        .iter()
+        .enumerate()
+        .map(|(n, secret)| {
+            if n == secrets.len() - 1 {
+                format!("Authorization: Bearer {secret}")
+            } else {
+                format!("token {secret} end")
+            }
+        })
+        .collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    svc.report_box_log(report(alice, &sbx, BoxLogUnit::Fleetd, lines(&refs)))
+        .await
+        .unwrap();
+    let stored: Vec<String> = sqlx::query_scalar("SELECT line FROM box_log ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), secrets.len());
+    for (line, secret) in stored.iter().zip(&secrets) {
+        assert!(!line.contains(secret.as_str()), "{line}");
+        assert!(line.contains("[REDACTED]"), "{line}");
+    }
 }

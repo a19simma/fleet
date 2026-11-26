@@ -777,8 +777,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 **Question:** how does the box guest journal reach the node?
 **Why now:** managed boxes boot under Kata and never enrol, and `kubectl logs` is empty.
-**Answer:** `box-bootlog.service` appends `journalctl -b -f` to `/home/box/.fleet-boot.log` on the home volume. Each start keeps the last 1 MiB of the previous log. Only variable names and token file names and sizes are written.
-**By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`. Amended 2026-11-26: the log is mode 0640 group `fleet-log` (ADR-0128).
+**Answer:** `box-bootlog.service` appends `journalctl -b -f` to `/var/log/fleet/boot.log` (first `/home/box/.fleet-boot.log` on the home volume, moved by ADR-0128). Each start keeps the last 1 MiB of the previous log. Only variable names and token file names and sizes are written.
+**By:** agent. **Record:** `deploy/sandbox/image/box-bootlog.sh`. Amended 2026-11-26: the log is mode 0640 group `fleet-log` (ADR-0128), and moved to the root-owned `/var/log/fleet/boot.log` after the security review (SEC-002).
 
 ## 2026-11-23: login sync, removal and usage (lane login-remove)
 
@@ -1703,3 +1703,32 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: other lanes may add ADRs in parallel.
 - Answer: 0129, renumbered by the coordinator after a collision with ADR-0128.
 - By: agent. Record: ADR-0129.
+
+## 2026-11-26: box log security review fixes
+
+### Where does the boot log live?
+- Why it arose: a root script wrote `/home/box/.fleet-boot.log` inside a directory the box user writes, so a planted symlink made a root-only file box-readable (SEC-002).
+- Options: harden the script on the home path, move the log to a root-owned directory.
+- Answer: `/var/log/fleet/boot.log` in a `root:fleet-log` 0750 directory, plus symlink refusal and `install`/`chgrp -h`. The log no longer survives a pod restart, which the home volume copy did; the shipped journal covers that need.
+- By: agent. Record: ADR-0128.
+
+### How are many tiny lines bounded?
+- Why it arose: the byte budget summed text bytes, so empty lines cost nothing (SEC-001).
+- Answer: refuse empty lines, charge at least 64 bytes per row, cap 20 000 rows per box.
+- By: agent. Record: ADR-0128.
+
+### Which job reports may carry a tail, and how much per user?
+- Why it arose: a tail attached to any report let a box store rows with no budget (SEC-006).
+- Answer: only a `FAILED` terminal report, and each user keeps 5 MiB and 20 000 tail rows, the oldest evicted first.
+- By: agent. Record: ADR-0128.
+
+### What does the log redactor mask?
+- Why it arose: only the box token, client token and two shapes were masked (SEC-003).
+- Answer: add `with_common_shapes` to the `fleet-core` redactor for per-user API tokens, `sk-ant-`, `ghp_`-style tokens, JSON web tokens and bearer values, used for box logs only. The cross-line limit is in the ADR.
+- By: agent. Record: ADR-0128.
+
+### Is the box row locked on write?
+- Why it arose: the live-box check and the insert ran without a lock, so a box could be removed between them (SEC-005).
+- Answer: `SELECT ... FOR SHARE` on the box row in the insert transaction.
+- By: agent. Record: ADR-0128.
+
