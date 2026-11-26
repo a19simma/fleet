@@ -171,7 +171,8 @@ async fn token_audit(rig: &Rig, name: &str) -> Vec<String> {
 
 async fn backdate(rig: &Rig, id: i64, seconds: i32) {
     sqlx::query(
-        "UPDATE managed_box SET created_at = now() - make_interval(secs => $2) WHERE id = $1",
+        "UPDATE managed_box SET created_at = now() - make_interval(secs => $2), \
+         starting_at = now() - make_interval(secs => $2) WHERE id = $1",
     )
     .bind(id)
     .bind(f64::from(seconds))

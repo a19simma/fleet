@@ -51,7 +51,7 @@ const INSERT: &str = concat!(
 );
 const RECORD_POD: &str = concat!(
     "UPDATE managed_box SET pod_name = $2, pod_uid = $3, state = 'starting', \
-     roll_started_at = NULL, roll_from_uid = NULL, roll_attempts = 0 \
+     starting_at = now(), roll_started_at = NULL, roll_from_uid = NULL, roll_attempts = 0 \
      WHERE id = $1 AND state IN ('requested', 'creating') RETURNING ",
     columns!()
 );
@@ -121,7 +121,7 @@ const COUNT_LIVE: &str = "SELECT count(*) FROM managed_box \
 const LIVE_WITH_AGE: &str = concat!(
     "SELECT ",
     columns!(),
-    ", extract(epoch FROM now() - created_at)::bigint FROM managed_box \
+    ", extract(epoch FROM now() - coalesce(starting_at, created_at))::bigint FROM managed_box \
      WHERE state NOT IN ('gone', 'failed_start', 'lost') ORDER BY id LIMIT $1"
 );
 const LIST_RECENT: &str = concat!(
@@ -957,6 +957,9 @@ impl ManagedBoxes {
 
     /// Every non-terminal row with its age in whole seconds on the database clock, oldest
     /// first, at most [`MAX_LIVE_ROWS`].
+    ///
+    /// The age counts from the last [`ManagedBoxes::record_pod`], so a rolled or resumed box
+    /// measures its start from the new pod. A row with no such stamp counts from creation.
     ///
     /// # Errors
     ///

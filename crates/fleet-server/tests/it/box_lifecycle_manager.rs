@@ -714,6 +714,14 @@ async fn drifted_ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
     row
 }
 
+async fn backdate_created(rig: &Rig, id: i64) {
+    sqlx::query("UPDATE managed_box SET created_at = now() - interval '1 day' WHERE id = $1")
+        .bind(id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+}
+
 async fn pod_image(rig: &Rig, name: &str) -> Option<String> {
     rig.fake
         .list_pods()
@@ -1098,4 +1106,37 @@ async fn an_unscoped_job_claim_gets_nothing_while_the_box_rolls(pool: PgPool) {
         .unwrap();
     assert!(claimed.is_none());
     assert_eq!(job_state(&rig, "job-q").await, "QUEUED");
+}
+
+#[sqlx::test]
+async fn an_old_box_that_rolls_keeps_a_full_start_window(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    backdate_created(&rig, row.id).await;
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.failed_start, 0, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+}
+
+#[sqlx::test]
+async fn an_old_box_that_resumes_keeps_a_full_start_window(pool: PgPool) {
+    let rig = rig_with(pool, true, 10);
+    let alice = user(&rig, "alice").await;
+    let row = paused_waiting(&rig, alice).await;
+    backdate_created(&rig, row.id).await;
+    answer(&rig, "job-1").await;
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.resumed, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.failed_start, 0, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
 }
