@@ -500,11 +500,11 @@ async fn stored_token(stores: &StoreSet, account: &str) -> Option<StoredToken> {
     Some(StoredToken::new(token, TokenSource::File, warning))
 }
 
-/// Whether a stored login exists in the keychain or the file, for the warning that the
-/// environment variable overrides it.
+/// Whether a stored login exists in the token file, for the warning that the environment
+/// variable overrides it. The keychain is left unread: an unsigned dev build prompts on
+/// every read, and a token from the environment must never trigger that prompt.
 pub async fn has_stored_login(stores: &StoreSet, account: &str) -> bool {
-    load_from(&stores.keychain, account).await.is_some()
-        || load_from(&stores.file, account).await.is_some()
+    load_from(&stores.file, account).await.is_some()
 }
 
 /// Every distinct token held in the keychain or the file, whatever the environment says.
