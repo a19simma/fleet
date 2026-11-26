@@ -9,6 +9,7 @@ mod bootstrap_password;
 mod box_facts_rpc;
 mod box_lifecycle_manager;
 mod box_lifecycle_store;
+mod box_log_rpc;
 mod box_pod_spec;
 mod box_token_auth;
 mod box_token_lease_owner;

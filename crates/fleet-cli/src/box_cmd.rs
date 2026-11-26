@@ -146,6 +146,23 @@ pub enum BoxAction {
         #[arg(long)]
         json: bool,
     },
+    /// Show the guest log a box shipped to the server. Needs a per-user API token. Without a name,
+    /// your only box; with several, name one. An admin may name any box. With `--job`, the log
+    /// tail attached to that failed job.
+    Logs {
+        /// Box name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Show the log tail attached to this job id.
+        #[arg(long)]
+        job: Option<String>,
+        /// Only lines received within this long ago, such as 45s, 90m, 24h or 7d.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only lines of this unit.
+        #[arg(long, value_enum)]
+        unit: Option<crate::box_log::LogUnit>,
+    },
     /// Start a box for a user. Needs an admin token.
     Create {
         /// The user's numeric id.

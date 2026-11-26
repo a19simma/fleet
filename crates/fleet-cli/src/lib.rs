@@ -5,6 +5,7 @@ pub mod auth;
 pub mod batch;
 pub mod box_cmd;
 pub mod box_facts;
+pub mod box_log;
 pub mod box_token;
 pub mod catalog;
 pub mod config;
@@ -860,6 +861,7 @@ struct Session {
     asks: ask::AsksClient,
     logins: box_cmd::LoginsClient,
     box_facts: box_facts::FactsClient,
+    box_logs: box_log::LogsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
     work: work::WorkClient,
@@ -1110,6 +1112,11 @@ async fn session_with(
         logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         box_facts: fleet_proto::v1::fleet_box_facts_client::FleetBoxFactsClient::with_interceptor(
+            channel.clone(),
+            token.clone(),
+        )
+        .max_decoding_message_size(MAX_DECODE_BYTES),
+        box_logs: fleet_proto::v1::fleet_box_logs_client::FleetBoxLogsClient::with_interceptor(
             channel.clone(),
             token.clone(),
         )
@@ -1376,6 +1383,31 @@ fn parse_login(login: Option<&str>) -> Result<Option<LoginName>, CliError> {
         .map_err(|err| CliError::Usage(err.to_string()))
 }
 
+async fn run_box_logs(
+    env: &Resolution,
+    timeouts: bool,
+    name: Option<String>,
+    job: Option<String>,
+    since: Option<String>,
+    unit: Option<box_log::LogUnit>,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let since_seconds = since.as_deref().map(box_log::parse_span).transpose()?;
+    let mut session = session(env, timeouts).await?;
+    box_log::logs(
+        &mut session.box_logs,
+        &session.scrub,
+        box_log::LogQuery {
+            name,
+            job,
+            since_seconds: since_seconds.unwrap_or_default(),
+            unit,
+        },
+        out,
+    )
+    .await
+}
+
 async fn run_box_admin(
     action: box_cmd::BoxAction,
     env: &Resolution,
@@ -1422,21 +1454,7 @@ async fn run_box_admin(
             let mut session = session(env, timeouts).await?;
             box_cmd::status(&mut session.my_box, &session.scrub, out).await
         }
-        box_cmd::BoxAction::Own { action } => {
-            let server = env.as_ref().map_err(Clone::clone)?.config.server.clone();
-            let mut session = session(env, timeouts).await?;
-            match action {
-                own_box::OwnBoxAction::Add { label } => {
-                    own_box::add(&mut session.own_boxes, &session.scrub, &server, label, out).await
-                }
-                own_box::OwnBoxAction::List => {
-                    own_box::list(&mut session.own_boxes, &session.scrub, out).await
-                }
-                own_box::OwnBoxAction::Remove { name } => {
-                    own_box::remove(&mut session.own_boxes, &session.scrub, &name, out).await
-                }
-            }
-        }
+        box_cmd::BoxAction::Own { action } => run_own_box(action, env, timeouts, out).await,
         box_cmd::BoxAction::Logins { action } => {
             let mut session = session(env, timeouts).await?;
             match action {
@@ -1464,6 +1482,12 @@ async fn run_box_admin(
             )
             .await
         }
+        box_cmd::BoxAction::Logs {
+            name,
+            job,
+            since,
+            unit,
+        } => run_box_logs(env, timeouts, name, job, since, unit, out).await,
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;
             let mut session = session(env, timeouts).await?;
@@ -1477,6 +1501,27 @@ async fn run_box_admin(
         box_cmd::BoxAction::List => {
             let mut session = session(env, timeouts).await?;
             box_cmd::list(&mut session.managed_boxes, &session.scrub, out).await
+        }
+    }
+}
+
+async fn run_own_box(
+    action: own_box::OwnBoxAction,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let server = env.as_ref().map_err(Clone::clone)?.config.server.clone();
+    let mut session = session(env, timeouts).await?;
+    match action {
+        own_box::OwnBoxAction::Add { label } => {
+            own_box::add(&mut session.own_boxes, &session.scrub, &server, label, out).await
+        }
+        own_box::OwnBoxAction::List => {
+            own_box::list(&mut session.own_boxes, &session.scrub, out).await
+        }
+        own_box::OwnBoxAction::Remove { name } => {
+            own_box::remove(&mut session.own_boxes, &session.scrub, &name, out).await
         }
     }
 }

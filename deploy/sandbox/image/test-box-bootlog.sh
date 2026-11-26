@@ -19,10 +19,22 @@ stub journalctl 'echo "journal line"'
 secret=hunter2-token-body
 printf '%s' "$secret" >"$work/enrol/token"
 
+mygroup=$(id -gn)
+
 run() {
-  PATH="$bin:$PATH" sh "$here/box-bootlog.sh" "$log" "$work/enrol"
+  PATH="$bin:$PATH" sh "$here/box-bootlog.sh" "$log" "$work/enrol" "$mygroup"
 }
 
+head -c 3000000 /dev/zero | tr '\0' 'x' >"$log"
+echo OLD-TAIL >>"$log"
+chmod 0600 "$log"
+run
+
+[ "$(ls -ln "$log" | cut -c1-10)" = "-rw-r-----" ] || { echo "log is not mode 0640" >&2; exit 1; }
+[ "$(ls -l "$log" | awk '{print $4}')" = "$mygroup" ] || { echo "log group was not set" >&2; exit 1; }
+rm -f "$log"
+run
+[ "$(ls -ln "$log" | cut -c1-10)" = "-rw-r-----" ] || { echo "a new log is not mode 0640" >&2; exit 1; }
 head -c 3000000 /dev/zero | tr '\0' 'x' >"$log"
 echo OLD-TAIL >>"$log"
 run

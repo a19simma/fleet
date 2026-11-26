@@ -4,6 +4,7 @@
 
 pub mod ask;
 pub mod box_facts;
+pub mod box_log;
 mod box_name;
 pub mod box_token;
 pub mod capability;
