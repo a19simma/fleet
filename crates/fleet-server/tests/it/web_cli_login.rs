@@ -63,7 +63,10 @@ impl Reply {
     fn without_cookie(&self) -> String {
         self.head
             .lines()
-            .filter(|line| !line.to_ascii_lowercase().starts_with("set-cookie"))
+            .filter(|line| {
+                let line = line.to_ascii_lowercase();
+                !line.starts_with("set-cookie") && !line.starts_with("date:")
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
