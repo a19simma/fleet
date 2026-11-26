@@ -521,6 +521,16 @@ async fn an_invalid_tail_or_a_tail_on_a_non_failure_report_is_dropped_and_the_re
     let svc = service(&pool).await;
     let alice = user(&pool, "alice").await;
     let run = running_job(&pool, alice, "k").await;
+    let invalid = [
+        (vec![line("x"); MAX_JOB_TAIL_LINES + 1], BoxLogUnit::Job),
+        (lines(&["x"]), BoxLogUnit::Unspecified),
+        (lines(&[""]), BoxLogUnit::Job),
+    ];
+    for (tail, unit) in invalid {
+        svc.report_job(job_report(&run, alice, None, tail, unit))
+            .await
+            .unwrap();
+    }
     for state in [None, Some(JobState::Succeeded)] {
         svc.report_job(job_report(
             &run,
@@ -533,18 +543,9 @@ async fn an_invalid_tail_or_a_tail_on_a_non_failure_report_is_dropped_and_the_re
         .unwrap();
         assert_eq!(stored_rows(&pool).await, 0);
     }
-    let invalid = [
-        (vec![line("x"); MAX_JOB_TAIL_LINES + 1], BoxLogUnit::Job),
-        (lines(&["x"]), BoxLogUnit::Unspecified),
-        (lines(&[""]), BoxLogUnit::Job),
-    ];
-    for (tail, unit) in invalid {
-        svc.report_job(job_report(&run, alice, None, tail.clone(), unit))
-            .await
-            .unwrap();
-    }
+    let failing = running_job(&pool, alice, "k2").await;
     svc.report_job(job_report(
-        &run,
+        &failing,
         alice,
         Some(JobState::Failed),
         vec![line("x"); MAX_JOB_TAIL_LINES + 1],
