@@ -1,6 +1,7 @@
 import { FLEET_ASK_FIXTURES } from '$app/env/private';
 import type { Handle, ServerInit } from '@sveltejs/kit/hooks';
 import { serverConfig } from '#lib/server/config.js';
+import { grpcAskSource } from '#lib/server/asks/grpc.js';
 import { fixtureSource, useAskSource } from '#lib/server/asks/source.js';
 import { createHandle } from '#lib/server/handle.js';
 
@@ -14,10 +15,11 @@ function built(): Handle {
 	return inner;
 }
 
-/** Fails server start when the fleet-server URLs or `ORIGIN` are missing. Installs the fixture ask source when `FLEET_ASK_FIXTURES` is 1. */
+/** Fails server start when the fleet-server URLs or `ORIGIN` are missing. Installs the gRPC ask source, or the fixture source when `FLEET_ASK_FIXTURES` is 1. */
 export const init: ServerInit = () => {
+	const config = serverConfig();
 	built();
-	if (FLEET_ASK_FIXTURES) useAskSource(fixtureSource());
+	useAskSource(FLEET_ASK_FIXTURES ? fixtureSource() : grpcAskSource(config.rpcFor));
 };
 
 /** Delegates to {@link createHandle} built from the runtime environment. */
