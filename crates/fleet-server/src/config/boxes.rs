@@ -46,6 +46,10 @@ pub const BOX_SHELL_VAR: &str = "FLEET_BOX_SHELL";
 /// and the volume expiry clocks of ADR-0111. It needs Managed Boxes.
 pub const BOXES_LIFECYCLE_VAR: &str = "FLEET_BOXES_LIFECYCLE";
 
+/// Variable that turns the image roll on (`on`, the default) or off (`off`): the reconciler
+/// recreates a box whose pod runs an older image than `FLEET_BOXES_IMAGE` (ADR-0130).
+pub(super) const BOXES_ROLL_IMAGE_VAR: &str = "FLEET_BOXES_ROLL_IMAGE";
+
 /// Variable with the `https` URL boxes report to, passed to the guest as `FLEET_SERVER_URL`.
 pub const BOXES_SERVER_URL_VAR: &str = "FLEET_BOXES_SERVER_URL";
 
@@ -190,6 +194,40 @@ pub(super) fn resolve_lifecycle(
     }
 }
 
+/// Applies `FLEET_BOXES_LIFECYCLE` and `FLEET_BOXES_ROLL_IMAGE` to the box settings and returns
+/// them with the lifecycle flag.
+///
+/// # Errors
+///
+/// The errors of [`resolve_lifecycle`] and [`resolve_roll_image`].
+pub(super) fn with_flags(
+    lookup: &impl Fn(&str) -> Option<String>,
+    boxes: Option<BoxesConfig>,
+) -> Result<(Option<BoxesConfig>, bool), ConfigError> {
+    let lifecycle = resolve_lifecycle(lookup, boxes.is_some())?;
+    let roll = resolve_roll_image(lookup)?;
+    let boxes = boxes.map(|b| b.with_scratch_persistent(lifecycle).with_roll_image(roll));
+    Ok((boxes, lifecycle))
+}
+
+/// Reads `FLEET_BOXES_ROLL_IMAGE`: unset, empty or `on` is on, `off` is off.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] naming the variable for any other value.
+pub(super) fn resolve_roll_image(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<bool, ConfigError> {
+    match present(lookup, BOXES_ROLL_IMAGE_VAR).as_deref() {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(_) => Err(ConfigError::Invalid {
+            var: BOXES_ROLL_IMAGE_VAR,
+            reason: "must be off or on".to_owned(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -239,6 +277,19 @@ mod tests {
             let (var, _) =
                 var_and_reason(resolve_lifecycle(&lookup(value), boxes_on).map(|_| None));
             assert_eq!(var, BOXES_LIFECYCLE_VAR);
+        }
+    }
+
+    #[test]
+    fn the_image_roll_is_on_by_default_and_refuses_other_values() {
+        let lookup = |value: &'static str| move |_: &str| Some(value.to_owned());
+        assert!(resolve_roll_image(&|_: &str| None).unwrap());
+        assert!(resolve_roll_image(&lookup("on")).unwrap());
+        assert!(!resolve_roll_image(&lookup("off")).unwrap());
+        for value in ["ON", "true", "0"] {
+            let (var, reason) = var_and_reason(resolve_roll_image(&lookup(value)).map(|_| None));
+            assert_eq!(var, BOXES_ROLL_IMAGE_VAR);
+            assert!(!reason.contains(value));
         }
     }
 

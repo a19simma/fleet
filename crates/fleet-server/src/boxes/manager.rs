@@ -20,9 +20,17 @@
 //! before it ensures the scratch claim, so an expiry racing a resume deletes nothing. A resume
 //! with no free slot leaves the row `paused` and retries with a backoff.
 //!
+//! With `BoxesConfig::roll_image` on (ADR-0130) the pass also rolls boxes onto a newer image:
+//! a `ready` box whose pod runs another image digest than the configured one, with no Job or
+//! shell on it, moves to `creating` with its tokens closed, loses its pod and gets a new pod on
+//! the same row and home volume. One box rolls per pass, and a roll that cannot finish keeps its
+//! row `creating`, marked by columns on the row so a restart resumes it, and retries with a
+//! backoff until `ROLL_BOUND_SECS` or `MAX_ROLL_ATTEMPTS` fails it as `roll_failed`. The roll
+//! needs neither the lifecycle nor a `paused` row.
+//!
 //! [`BoxManagerError`] holds fixed reasons only. No client value reaches its `Display`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -36,12 +44,12 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use super::config::BoxesConfig;
 use super::lifecycle::Lifecycle;
-use super::platform::{BoxPlatform, CreatedPod, PlatformError, PodInfo};
+use super::platform::{BoxPlatform, CreatedPod, PlatformError, PodInfo, PodPhase};
 use super::spec::{BoxId, BoxSpec, ManagedBoxName, OwnerId};
 use crate::box_volume::BoxVolumes;
 use crate::managed_box::{
     MAX_BOXES_PER_USER, ManagedBox, ManagedBoxError, ManagedBoxState, ManagedBoxes, PodName,
-    PodUid, RetireReason,
+    PodUid, RetireReason, RollState,
 };
 
 /// Box slots: the most live Managed Boxes at once. The `ResourceQuota` `pods: 10` in
@@ -53,6 +61,12 @@ pub const BOXES_LOCK_KEY: i64 = 0x666c_6565_7442_6f78;
 
 /// How long a box may stay `starting` before the reconciler gives up on it, in seconds.
 pub const START_BOUND_SECS: i64 = 180;
+
+/// Seconds an image roll may run before the row fails as `roll_failed` (ADR-0130).
+pub const ROLL_BOUND_SECS: i64 = 900;
+
+/// Failed attempts to start the new pod of a roll before the row fails as `roll_failed`.
+pub const MAX_ROLL_ATTEMPTS: i32 = 8;
 
 /// First wait before a resume that found no free slot tries again.
 pub const RESUME_BACKOFF_START: Duration = Duration::from_secs(5);
@@ -136,11 +150,12 @@ enum Why {
     PodFailed,
     Deleted,
     ResumeFailed,
+    RollFailed,
 }
 
 impl Why {
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::CreateFailed,
         Self::PodRecordFailed,
         Self::CreateInterrupted,
@@ -149,6 +164,7 @@ impl Why {
         Self::PodFailed,
         Self::Deleted,
         Self::ResumeFailed,
+        Self::RollFailed,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -161,6 +177,7 @@ impl Why {
             Self::PodFailed => "pod_failed",
             Self::Deleted => "deleted",
             Self::ResumeFailed => "resume_failed",
+            Self::RollFailed => "roll_failed",
         }
     }
 
@@ -191,6 +208,10 @@ pub struct ReconcileReport {
     pub gone: u32,
     /// Labelled pods with no live row that the pass deleted.
     pub orphans_deleted: u32,
+    /// Boxes whose roll made a new pod.
+    pub rolled: u32,
+    /// Rolls that wait for the old pod to go or for a backoff to pass.
+    pub roll_waiting: u32,
     /// Items the pass could not finish. The next pass retries them.
     pub errors: u32,
 }
@@ -202,6 +223,8 @@ impl ReconcileReport {
             && self.paused == 0
             && self.resumed == 0
             && self.resume_waiting == 0
+            && self.rolled == 0
+            && self.roll_waiting == 0
             && self.scratch_deleted == 0
             && self.home_expired == 0
             && self.lost == 0
@@ -229,6 +252,9 @@ pub trait BoxControl: Send + Sync {
 
     /// See [`BoxManager::list`].
     fn list(&self) -> BoxFuture<'_, Result<Vec<ManagedBox>, BoxManagerError>>;
+
+    /// See [`BoxManager::image_pending`].
+    fn image_pending(&self, box_id: i64) -> bool;
 }
 
 /// Creates, deletes and reconciles Managed Boxes.
@@ -242,6 +268,8 @@ pub struct BoxManager<P> {
     lifecycle: Lifecycle,
     volumes: BoxVolumes,
     resume_waits: Mutex<HashMap<i64, ResumeWait>>,
+    roll_waits: Mutex<HashMap<i64, ResumeWait>>,
+    image_pending: Mutex<HashSet<i64>>,
     resume_backoff: (Duration, Duration),
 }
 
@@ -249,6 +277,13 @@ pub struct BoxManager<P> {
 struct ResumeWait {
     retry_at: Instant,
     wait: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollStep {
+    Waiting,
+    Rolled,
+    Failed,
 }
 
 impl<P: BoxPlatform> BoxManager<P> {
@@ -259,6 +294,8 @@ impl<P: BoxPlatform> BoxManager<P> {
             lifecycle: Lifecycle::new(pool.clone()),
             volumes: BoxVolumes::new(pool.clone()),
             resume_waits: Mutex::new(HashMap::new()),
+            roll_waits: Mutex::new(HashMap::new()),
+            image_pending: Mutex::new(HashSet::new()),
             resume_backoff: (RESUME_BACKOFF_START, RESUME_BACKOFF_MAX),
             pool,
             platform,
@@ -516,8 +553,10 @@ impl<P: BoxPlatform> BoxManager<P> {
     ///   could not be told apart from a missing pod.
     /// - A `paused` row with a pod: delete the pod.
     ///
-    /// With the lifecycle on, the pass ends with the pause, resume, scratch expiry and home
-    /// expiry steps, in that order.
+    /// - A `creating` row that an image roll holds waits for its pod to go, then gets a new one.
+    ///
+    /// With the lifecycle on, the pass runs the pause, resume, scratch expiry and home expiry
+    /// steps, in that order. With the image roll on, it ends with the roll step.
     ///
     /// An item that fails is counted in [`ReconcileReport::errors`] and retried next pass.
     ///
@@ -545,16 +584,26 @@ impl<P: BoxPlatform> BoxManager<P> {
         }
         let by_name: HashMap<&str, &PodInfo> =
             pods.iter().map(|p| (p.box_name.as_str(), p)).collect();
+        let rolls: HashMap<i64, RollState> = self
+            .store
+            .rolls()
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
         let mut report = ReconcileReport::default();
         for (row, age) in &rows {
             let pod = by_name.get(row.name.as_str()).copied();
-            if let Err(e) = self.reconcile_row(row, *age, pod, &mut report).await {
+            let rolling = rolls.contains_key(&row.id);
+            if let Err(e) = self
+                .reconcile_row(row, *age, pod, rolling, &mut report)
+                .await
+            {
                 report.errors += 1;
                 tracing::warn!(box_id = row.id, reason = %e, "box reconcile step failed");
             }
         }
-        let live: std::collections::HashSet<&str> =
-            rows.iter().map(|(r, _)| r.name.as_str()).collect();
+        let live: HashSet<&str> = rows.iter().map(|(r, _)| r.name.as_str()).collect();
         for pod in pods.iter().filter(|p| !live.contains(p.box_name.as_str())) {
             match self.platform.delete_pod(&pod.box_name).await {
                 Ok(()) => report.orphans_deleted += 1,
@@ -566,6 +615,9 @@ impl<P: BoxPlatform> BoxManager<P> {
         }
         if self.lifecycle_on() {
             self.lifecycle_passes(&rows, &pods, &mut report).await;
+        }
+        if self.config.roll_image() {
+            self.roll_pass(&rows, &pods, &rolls, &mut report).await;
         }
         Ok(report)
     }
@@ -667,14 +719,21 @@ impl<P: BoxPlatform> BoxManager<P> {
     }
 
     fn note_resume_wait(&self, id: i64) {
+        self.back_off(&self.resume_waits, id);
+    }
+
+    fn back_off(&self, waits: &Mutex<HashMap<i64, ResumeWait>>, id: i64) {
         let (start, max) = self.resume_backoff;
-        let mut waits = self
-            .resume_waits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
         let wait = waits
             .get(&id)
-            .map_or(start, |w| w.wait.saturating_mul(2))
+            .map_or(start, |w| {
+                if w.wait.is_zero() {
+                    start
+                } else {
+                    w.wait.saturating_mul(2)
+                }
+            })
             .min(max.max(start));
         waits.insert(
             id,
@@ -742,14 +801,7 @@ impl<P: BoxPlatform> BoxManager<P> {
         self.lifecycle
             .requeue_parked(row.owner_user_id, row.name.as_str())
             .await?;
-        let started = async {
-            self.platform.ensure_home_pvc(&spec).await?;
-            self.ensure_scratch(&spec).await?;
-            let created = self.platform.create_pod(&spec).await?;
-            self.record(row, &created).await
-        }
-        .await;
-        match started {
+        match self.start_pod(row, &spec).await {
             Ok(_) => {
                 report.resumed += 1;
                 Ok(())
@@ -760,6 +812,243 @@ impl<P: BoxPlatform> BoxManager<P> {
                 Err(e)
             }
         }
+    }
+
+    async fn start_pod(
+        &self,
+        row: &ManagedBox,
+        spec: &BoxSpec,
+    ) -> Result<ManagedBox, BoxManagerError> {
+        self.platform.ensure_home_pvc(spec).await?;
+        self.ensure_scratch(spec).await?;
+        let created = self.platform.create_pod(spec).await?;
+        self.record(row, &created).await
+    }
+
+    /// Whether the box runs an older image than the configured one and waits for a quiet moment
+    /// to roll. The answer is from the last reconcile pass of this server.
+    pub fn image_pending(&self, box_id: i64) -> bool {
+        self.image_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&box_id)
+    }
+
+    async fn roll_pass(
+        &self,
+        rows: &[(ManagedBox, i64)],
+        pods: &[PodInfo],
+        rolls: &HashMap<i64, RollState>,
+        report: &mut ReconcileReport,
+    ) {
+        let by_name: HashMap<&str, &PodInfo> =
+            pods.iter().map(|p| (p.box_name.as_str(), p)).collect();
+        self.roll_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| rolls.contains_key(id));
+        let settled = |result: Result<(), BoxManagerError>, report: &mut ReconcileReport| {
+            if let Err(e) = result {
+                report.errors += 1;
+                tracing::warn!(reason = %e, "box roll step failed");
+            }
+        };
+        let mut in_flight = false;
+        for (row, _) in rows
+            .iter()
+            .filter(|(r, _)| r.state == ManagedBoxState::Creating)
+        {
+            let Some(roll) = rolls.get(&row.id) else {
+                continue;
+            };
+            let pod = by_name.get(row.name.as_str()).copied();
+            match self.continue_roll(row, roll, pod, report).await {
+                Ok(RollStep::Waiting) => in_flight = true,
+                Ok(RollStep::Rolled | RollStep::Failed) => {}
+                Err(e) => {
+                    in_flight = true;
+                    settled(Err(e), report);
+                }
+            }
+        }
+        let busy = in_flight
+            || report.rolled > 0
+            || rows
+                .iter()
+                .any(|(r, _)| r.state == ManagedBoxState::Starting);
+        let mut pending: HashSet<i64> = rows
+            .iter()
+            .map(|(r, _)| r)
+            .filter(|r| r.state == ManagedBoxState::Ready)
+            .filter(|r| {
+                by_name.get(r.name.as_str()).is_some_and(|pod| {
+                    pod.phase == PodPhase::Running && pod.drifted_from(self.config.image())
+                })
+            })
+            .map(|r| r.id)
+            .collect();
+        if !busy {
+            let mut candidates: Vec<i64> = pending.iter().copied().collect();
+            candidates.sort_unstable();
+            for id in candidates {
+                let Some((row, _)) = rows.iter().find(|(r, _)| r.id == id) else {
+                    continue;
+                };
+                match self.begin_roll(row, report).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        pending.remove(&id);
+                        break;
+                    }
+                    Err(e) => {
+                        settled(Err(e), report);
+                        break;
+                    }
+                }
+            }
+        }
+        *self
+            .image_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pending;
+    }
+
+    async fn begin_roll(
+        &self,
+        row: &ManagedBox,
+        report: &mut ReconcileReport,
+    ) -> Result<bool, BoxManagerError> {
+        let name = ManagedBoxName::new(row.name.as_str())
+            .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
+        match self.store.begin_roll(row.id).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(ManagedBoxError::BadTransition) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        let started = RollState {
+            id: row.id,
+            from_uid: row.pod_uid.clone(),
+            attempts: 0,
+            age_secs: 0,
+        };
+        let deleted = self.platform.delete_pod(&name).await;
+        if let Err(e) = deleted {
+            self.note_roll_failure(row.id).await;
+            return Err(e.into());
+        }
+        self.continue_roll(row, &started, None, report).await?;
+        Ok(true)
+    }
+
+    async fn continue_roll(
+        &self,
+        row: &ManagedBox,
+        roll: &RollState,
+        pod: Option<&PodInfo>,
+        report: &mut ReconcileReport,
+    ) -> Result<RollStep, BoxManagerError> {
+        if roll.age_secs > ROLL_BOUND_SECS || roll.attempts >= MAX_ROLL_ATTEMPTS {
+            self.fail_roll(row, pod, report).await?;
+            return Ok(RollStep::Failed);
+        }
+        let stepped = self.roll_step(row, roll, pod, report).await;
+        if stepped.is_err() {
+            self.note_roll_failure(row.id).await;
+        }
+        stepped
+    }
+
+    async fn roll_step(
+        &self,
+        row: &ManagedBox,
+        roll: &RollState,
+        pod: Option<&PodInfo>,
+        report: &mut ReconcileReport,
+    ) -> Result<RollStep, BoxManagerError> {
+        if let Some(pod) = pod {
+            let old = roll.from_uid.as_deref() == Some(pod.uid.as_str());
+            if !old && !pod.drifted_from(self.config.image()) {
+                let created = CreatedPod {
+                    name: pod.name.clone(),
+                    uid: pod.uid.clone(),
+                };
+                self.record(row, &created).await?;
+                self.finish_roll(row.id, report);
+                return Ok(RollStep::Rolled);
+            }
+            report.roll_waiting += 1;
+            self.platform.delete_pod(&pod.box_name).await?;
+            return Ok(RollStep::Waiting);
+        }
+        let due = self
+            .roll_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&row.id)
+            .is_none_or(|w| w.retry_at <= Instant::now());
+        if !due {
+            report.roll_waiting += 1;
+            return Ok(RollStep::Waiting);
+        }
+        let spec = BoxSpec::new(row.name.as_str(), row.id, row.owner_user_id)
+            .map_err(|_| BoxManagerError::Store(ManagedBoxError::BadTransition))?;
+        match self.start_pod(row, &spec).await {
+            Ok(_) => {
+                self.finish_roll(row.id, report);
+                Ok(RollStep::Rolled)
+            }
+            Err(BoxManagerError::Platform(PlatformError::AlreadyExists)) => {
+                report.roll_waiting += 1;
+                Ok(RollStep::Waiting)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn finish_roll(&self, id: i64, report: &mut ReconcileReport) {
+        self.roll_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        report.rolled += 1;
+    }
+
+    async fn note_roll_failure(&self, id: i64) {
+        self.back_off(&self.roll_waits, id);
+        if self.store.note_roll_attempt(id).await.is_err() {
+            tracing::warn!(box_id = id, "box roll attempt not counted");
+        }
+    }
+
+    async fn fail_roll(
+        &self,
+        row: &ManagedBox,
+        pod: Option<&PodInfo>,
+        report: &mut ReconcileReport,
+    ) -> Result<(), BoxManagerError> {
+        match self
+            .store
+            .set_state(
+                row.id,
+                ManagedBoxState::FailedStart,
+                Why::RollFailed.reason().as_ref(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(ManagedBoxError::BadTransition) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        self.roll_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&row.id);
+        report.failed_start += 1;
+        tracing::warn!(box_id = row.id, "box roll gave up, the home volume stays");
+        if let Some(pod) = pod {
+            self.platform.delete_pod(&pod.box_name).await?;
+        }
+        Ok(())
     }
 
     async fn expire_scratch(&self, report: &mut ReconcileReport) -> Result<(), BoxManagerError> {
@@ -801,9 +1090,11 @@ impl<P: BoxPlatform> BoxManager<P> {
         row: &ManagedBox,
         age: i64,
         pod: Option<&PodInfo>,
+        rolling: bool,
         report: &mut ReconcileReport,
     ) -> Result<(), BoxManagerError> {
         match (row.state, pod) {
+            (ManagedBoxState::Creating, _) if rolling => Ok(()),
             (ManagedBoxState::Requested | ManagedBoxState::Creating, pod) => {
                 self.fail_start(row, pod, Why::CreateInterrupted, report)
                     .await
@@ -923,6 +1214,10 @@ impl<P: BoxPlatform + 'static> BoxControl for BoxManager<P> {
     fn list(&self) -> BoxFuture<'_, Result<Vec<ManagedBox>, BoxManagerError>> {
         Box::pin(Self::list(self))
     }
+
+    fn image_pending(&self, box_id: i64) -> bool {
+        Self::image_pending(self, box_id)
+    }
 }
 
 /// Runs [`BoxManager::reconcile_once`] every `period` until `stop` turns true.
@@ -951,6 +1246,8 @@ pub async fn run_reconciler<P: BoxPlatform>(
                 paused = report.paused,
                 resumed = report.resumed,
                 resume_waiting = report.resume_waiting,
+                rolled = report.rolled,
+                roll_waiting = report.roll_waiting,
                 scratch_deleted = report.scratch_deleted,
                 home_expired = report.home_expired,
                 lost = report.lost,

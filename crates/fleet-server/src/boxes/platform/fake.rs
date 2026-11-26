@@ -73,6 +73,7 @@ struct FakePod {
     uid: String,
     phase: PodPhase,
     box_id: BoxId,
+    image: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +88,7 @@ struct State {
     errors: HashMap<Op, VecDeque<PlatformError>>,
     calls: Vec<Op>,
     skipped: u32,
+    image: Option<String>,
 }
 
 /// An in-memory cluster of box pods and home PVCs.
@@ -134,6 +136,26 @@ impl FakePlatform {
     /// The scratch deletion steps taken so far, in order.
     pub fn scratch_steps(&self) -> Vec<ScratchStep> {
         self.lock().scratch_steps.clone()
+    }
+
+    /// Sets the image later [`BoxPlatform::create_pod`] calls record, as the configured image of
+    /// the server that creates them. `None` makes the pod's image unknown.
+    pub fn set_create_image(&self, image: Option<&str>) {
+        self.lock().image = image.map(str::to_owned);
+    }
+
+    /// Replaces the image of an existing pod. Returns false when the pod does not exist.
+    pub fn set_pod_image(&self, name: &str, image: Option<&str>) -> bool {
+        self.lock()
+            .pods
+            .get_mut(name)
+            .map(|pod| pod.image = image.map(str::to_owned))
+            .is_some()
+    }
+
+    /// The UID of the pod, when it exists.
+    pub fn pod_uid(&self, name: &str) -> Option<String> {
+        self.lock().pods.get(name).map(|pod| pod.uid.clone())
     }
 
     /// Makes later [`BoxPlatform::list_pods`] calls report `count` unreadable labelled pods.
@@ -227,6 +249,7 @@ impl BoxPlatform for FakePlatform {
                 return Err(PlatformError::AlreadyExists);
             }
             state.next_uid += 1;
+            let image = state.image.clone();
             let uid = format!("fake-uid-{}", state.next_uid);
             state.pods.insert(
                 name.clone(),
@@ -235,6 +258,7 @@ impl BoxPlatform for FakePlatform {
                     uid: uid.clone(),
                     phase: PodPhase::Pending,
                     box_id: spec.box_id(),
+                    image,
                 },
             );
             Ok(CreatedPod { name, uid })
@@ -360,6 +384,7 @@ impl BoxPlatform for FakePlatform {
                         uid: pod.uid.clone(),
                         phase: pod.phase,
                         box_name: pod.box_name.clone(),
+                        image: pod.image.clone(),
                     })
                     .collect(),
                 skipped: state.skipped,

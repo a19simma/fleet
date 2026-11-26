@@ -50,12 +50,14 @@ const INSERT: &str = concat!(
     columns!()
 );
 const RECORD_POD: &str = concat!(
-    "UPDATE managed_box SET pod_name = $2, pod_uid = $3, state = 'starting' \
+    "UPDATE managed_box SET pod_name = $2, pod_uid = $3, state = 'starting', \
+     roll_started_at = NULL, roll_from_uid = NULL, roll_attempts = 0 \
      WHERE id = $1 AND state IN ('requested', 'creating') RETURNING ",
     columns!()
 );
 const SET_STATE: &str = concat!(
-    "UPDATE managed_box SET state = $2, retire_reason = coalesce($3, retire_reason) \
+    "UPDATE managed_box SET state = $2, retire_reason = coalesce($3, retire_reason), \
+     roll_started_at = NULL, roll_from_uid = NULL, roll_attempts = 0 \
      WHERE id = $1 AND state = ANY($4) RETURNING ",
     columns!()
 );
@@ -68,6 +70,39 @@ const RESUME: &str = concat!(
     "UPDATE managed_box SET state = 'creating' WHERE id = $1 AND state = 'paused' RETURNING ",
     columns!()
 );
+const ROLL_LOCK: &str = "SELECT id FROM managed_box WHERE id = $1 AND state = 'ready' FOR UPDATE";
+const ROLL: &str = concat!(
+    "UPDATE managed_box SET state = 'creating', roll_from_uid = pod_uid, pod_name = NULL, \
+     pod_uid = NULL, pause_deadline_at = NULL, roll_started_at = now(), roll_attempts = 0 \
+     WHERE id = $1 AND state = 'ready' RETURNING ",
+    columns!()
+);
+const ROLLS: &str = "SELECT id, roll_from_uid, roll_attempts, \
+     extract(epoch FROM now() - roll_started_at)::bigint FROM managed_box \
+     WHERE state = 'creating' AND roll_started_at IS NOT NULL";
+const ROLL_ATTEMPT: &str = "UPDATE managed_box SET roll_attempts = roll_attempts + 1 \
+     WHERE id = $1 AND state = 'creating' AND roll_started_at IS NOT NULL \
+     RETURNING roll_attempts";
+
+/// The statement behind [`ManagedBoxes::begin_roll`] and the roll check of the reconciler: a
+/// queued or running Job on the box, or an open shell, keeps the box on its image.
+pub(crate) const ROLL_BLOCKED: &str = "\
+SELECT EXISTS (SELECT 1 FROM managed_box b JOIN jobs j ON j.box = b.name \
+AND j.user_id = b.owner_user_id AND j.state IN ('QUEUED', 'RUNNING') WHERE b.id = $1) \
+OR EXISTS (SELECT 1 FROM shell_session s WHERE s.managed_box_id = $1 AND s.ended_at IS NULL)";
+
+/// A box in the middle of an image roll (ADR-0130), read from the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollState {
+    /// Row id.
+    pub id: i64,
+    /// The UID of the pod the roll replaces.
+    pub from_uid: Option<String>,
+    /// Failed or deferred attempts to create the new pod.
+    pub attempts: i32,
+    /// Seconds since the roll began.
+    pub age_secs: i64,
+}
 const GET: &str = concat!("SELECT ", columns!(), " FROM managed_box WHERE id = $1");
 const LIST_FOR_OWNER: &str = concat!(
     "SELECT ",
@@ -295,9 +330,10 @@ impl ManagedBoxState {
 
     /// Whether the state machine has an edge from `self` to `to`.
     ///
-    /// [`ManagedBoxes::set_state`] allows every edge except two: `ready` to `paused` and
-    /// `paused` to `creating`, which [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own
-    /// because they change the box's volume clocks. `ready` and `requested` are never
+    /// [`ManagedBoxes::set_state`] allows every edge except three: `ready` to `paused`,
+    /// `paused` to `creating` and `ready` to `creating`, which [`ManagedBoxes::pause`],
+    /// [`ManagedBoxes::resume`] and [`ManagedBoxes::begin_roll`] own because they change the
+    /// box's volume clocks or its tokens. `ready` and `requested` are never
     /// `set_state` targets: enrolment owns the first and creation the second.
     pub const fn can_move_to(self, to: Self) -> bool {
         use ManagedBoxState::{
@@ -308,7 +344,7 @@ impl ManagedBoxState {
             (Requested, Creating | FailedStart | Gone)
                 | (Creating, Starting | FailedStart | Gone | Lost)
                 | (Starting, FailedStart | Draining | Gone | Lost)
-                | (Ready, Draining | Paused | Gone | Lost)
+                | (Ready, Draining | Paused | Creating | Gone | Lost)
                 | (Paused, Creating | Gone)
                 | (Draining, Gone | Lost)
         )
@@ -435,7 +471,10 @@ fn set_state_sources(to: ManagedBoxState) -> Vec<&'static str> {
     ManagedBoxState::ALL
         .into_iter()
         .filter(|s| s.can_move_to(to))
-        .filter(|s| !(*s == ManagedBoxState::Paused && to == ManagedBoxState::Creating))
+        .filter(|s| {
+            !(matches!(*s, ManagedBoxState::Paused | ManagedBoxState::Ready)
+                && to == ManagedBoxState::Creating)
+        })
         .map(ManagedBoxState::as_str)
         .collect()
 }
@@ -747,6 +786,73 @@ impl ManagedBoxes {
         crate::box_volume::clear_clocks(&mut tx, resumed.id).await?;
         tx.commit().await?;
         Ok(resumed)
+    }
+
+    /// Moves a `ready` row to `creating` for an image roll (ADR-0130): remembers the old pod's
+    /// UID, forgets its name and UID, clears the pause deadline, stamps the roll on the row and
+    /// closes the box's tokens, in one transaction. The transaction takes the row `FOR UPDATE`
+    /// first and checks for Jobs and shells afterwards. A Job claim and a shell open take the
+    /// same row `FOR SHARE`, so one that committed before is seen here and one that starts
+    /// later waits for the roll. Returns `None` when a Job or shell holds the box.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::NoSuchBox`], [`ManagedBoxError::BadTransition`] when the row is
+    /// not `ready`, and [`ManagedBoxError::Db`].
+    pub async fn begin_roll(&self, id: i64) -> Result<Option<ManagedBox>, ManagedBoxError> {
+        let mut tx = self.pool.begin().await?;
+        let locked: Option<i64> = sqlx::query_scalar(ROLL_LOCK)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if locked.is_none() {
+            drop(tx);
+            return Err(self.missing_or_stuck(id).await);
+        }
+        let blocked: bool = sqlx::query_scalar(ROLL_BLOCKED)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if blocked {
+            return Ok(None);
+        }
+        let updated: Row = sqlx::query_as(ROLL).bind(id).fetch_one(&mut *tx).await?;
+        let rolled = row(updated)?;
+        close_tokens(&mut tx, &rolled.name).await?;
+        tx.commit().await?;
+        Ok(Some(rolled))
+    }
+
+    /// Every row that is mid-roll: `creating` with the roll stamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn rolls(&self) -> Result<Vec<RollState>, ManagedBoxError> {
+        let rows: Vec<(i64, Option<String>, i32, i64)> =
+            sqlx::query_as(ROLLS).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, from_uid, attempts, age_secs)| RollState {
+                id,
+                from_uid,
+                attempts,
+                age_secs,
+            })
+            .collect())
+    }
+
+    /// Counts one failed attempt to start the new pod of a roll and returns the count, or
+    /// `None` when the row is no longer mid-roll.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::Db`].
+    pub async fn note_roll_attempt(&self, id: i64) -> Result<Option<i32>, ManagedBoxError> {
+        Ok(sqlx::query_scalar(ROLL_ATTEMPT)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     /// Sets `last_activity_at` to now on a `ready` row. Returns whether a row changed.

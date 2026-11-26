@@ -330,7 +330,7 @@ impl MyBox {
         match self.create(user, owner, name).await {
             Ok(row) => {
                 self.record(user, "added", Some(row.id)).await?;
-                Ok(info_of(&row))
+                Ok(info_of(&row, false))
             }
             Err(refusal) => Err(self.refuse(user, refusal).await),
         }
@@ -350,7 +350,7 @@ impl MyBox {
             .await
             .map_err(|_| Status::internal(STORE_FAILED))?;
         match picked {
-            LivePick::One(row) => Ok(info_of(&row)),
+            LivePick::One(row) => Ok(info_of(&row, self.control.image_pending(row.id))),
             LivePick::NoBox => Err(Status::not_found(NO_BOX_YET)),
             LivePick::Unknown => Err(Status::not_found(NO_SUCH_MY_BOX)),
             LivePick::Several(names) => Err(Status::invalid_argument(
@@ -364,16 +364,20 @@ impl MyBox {
             .live_for_owner(user)
             .await
             .map_err(|_| Status::internal(STORE_FAILED))?;
-        Ok(rows.iter().map(info_of).collect())
+        Ok(rows
+            .iter()
+            .map(|row| info_of(row, self.control.image_pending(row.id)))
+            .collect())
     }
 }
 
-fn info_of(row: &ManagedBox) -> MyBoxInfo {
+fn info_of(row: &ManagedBox, image_pending: bool) -> MyBoxInfo {
     MyBoxInfo {
         name: row.name.as_str().to_owned(),
         state: row.state.as_str().to_owned(),
         created_at: row.created_at.clone(),
         ready_at: row.ready_at.clone(),
+        image_pending,
     }
 }
 

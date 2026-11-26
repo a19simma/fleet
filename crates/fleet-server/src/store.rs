@@ -330,6 +330,9 @@ RETURNING ",
     job_columns!()
 );
 
+const LOCK_BOX_ROW: &str = "SELECT roll_started_at IS NOT NULL FROM managed_box \
+WHERE name = $1 AND owner_user_id = $2 FOR SHARE";
+
 const LOCK_OWNER_LOGINS: &str = "SELECT id FROM credentials WHERE user_id = $1 \
 AND kind = 'claude_login' AND tombstoned_at IS NULL ORDER BY id FOR NO KEY UPDATE";
 
@@ -1736,6 +1739,9 @@ impl Store {
         self.claim_job_gated(box_name, owner, None).await
     }
 
+    /// With an `owner` the claim takes the owner's Managed Box row of that name `FOR SHARE` and
+    /// returns no Job while the box is mid image roll (ADR-0130).
+    ///
     /// Claims like [`Store::claim_job_for`], and with `margin` set skips a Login Job whose login
     /// is in `interactive_fanout` mode unless `box_name` holds an installed token with at least
     /// `margin` left (ADR-0121). `None` applies no gate.
@@ -1755,6 +1761,17 @@ impl Store {
                 .bind(owner)
                 .fetch_all(&mut *tx)
                 .await?;
+        }
+        if let Some(owner) = owner {
+            let rolling: Option<bool> = sqlx::query_scalar(LOCK_BOX_ROW)
+                .bind(box_name.as_str())
+                .bind(owner)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if rolling == Some(true) {
+                tx.commit().await?;
+                return Ok(None);
+            }
         }
         let row = sqlx::query(CLAIM_JOB)
             .bind(box_name.as_str())
