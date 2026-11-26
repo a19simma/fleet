@@ -699,3 +699,217 @@ async fn pausing_one_box_leaves_the_other_live_and_each_expires_on_its_own_clock
     assert!(rig.fake.has_scratch_pvc(bid(&second)));
     assert_eq!(rig.fake.pod_names(), [second.name.as_str().to_owned()]);
 }
+
+const OLD_IMAGE: &str = "registry.example.org/fleet/box@sha256:ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000";
+
+fn new_image() -> String {
+    format!("registry.example.org/fleet/box@sha256:{HEX}")
+}
+
+async fn drifted_ready(rig: &Rig, owner: OwnerId) -> ManagedBox {
+    rig.fake.set_create_image(Some(OLD_IMAGE));
+    let row = ready(rig, owner).await;
+    assert!(rig.fake.set_phase(row.name.as_str(), PodPhase::Running));
+    rig.fake.set_create_image(Some(&new_image()));
+    row
+}
+
+async fn pod_image(rig: &Rig, name: &str) -> Option<String> {
+    rig.fake
+        .list_pods()
+        .await
+        .unwrap()
+        .iter()
+        .find(|pod| pod.box_name.as_str() == name)
+        .and_then(|pod| pod.image.clone())
+}
+
+async fn open_tokens(rig: &Rig, row: &ManagedBox) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM box_tokens WHERE box_name = $1 AND revoked_at IS NULL")
+        .bind(row.name.as_str())
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap()
+}
+
+async fn token_closes(rig: &Rig, row: &ManagedBox) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM box_token_audit WHERE box_name = $1 AND action = 'revoke'",
+    )
+    .bind(row.name.as_str())
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn an_idle_box_on_an_old_image_gets_a_new_pod_on_the_same_row_and_home(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    let old_uid = rig.fake.pod_uid(row.name.as_str()).unwrap();
+    assert_eq!(open_tokens(&rig, &row).await, 1);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    let rolled = rig.boxes.get(row.id).await.unwrap().unwrap();
+    assert_eq!(rolled.state, ManagedBoxState::Starting);
+    assert_eq!(rolled.name, row.name);
+    assert_eq!(rolled.pod_name, row.pod_name);
+    assert_ne!(rolled.pod_uid, row.pod_uid);
+    assert_ne!(rig.fake.pod_uid(row.name.as_str()).unwrap(), old_uid);
+    assert_eq!(
+        pod_image(&rig, row.name.as_str()).await.as_deref(),
+        Some(new_image().as_str())
+    );
+    assert!(rig.fake.has_home_pvc(bid(&row)));
+    assert_eq!(open_tokens(&rig, &row).await, 0);
+
+    enrol(&rig, &rolled).await;
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert_eq!(open_tokens(&rig, &row).await, 1);
+    assert!(rig.manager.reconcile_once().await.unwrap().is_quiet());
+    assert!(!rig.manager.image_pending(row.id));
+}
+
+#[sqlx::test]
+async fn a_running_job_holds_the_roll_until_it_ends(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    job(&rig, "job-1", alice, row.name.as_str(), "RUNNING").await;
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 0);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert_eq!(open_tokens(&rig, &row).await, 1);
+    assert!(rig.manager.image_pending(row.id));
+
+    sqlx::query("UPDATE jobs SET state = 'SUCCEEDED' WHERE job_id = 'job-1'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1);
+    assert!(!rig.manager.image_pending(row.id));
+}
+
+#[sqlx::test]
+async fn an_open_shell_holds_the_roll(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    sqlx::query(
+        "INSERT INTO shell_session (user_id, managed_box_id, target_kind, client_kind, \
+         admin_override) VALUES ($1, $2, 'box', 'fleet-cli', false)",
+    )
+    .bind(alice.get())
+    .bind(row.id)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 0);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert!(rig.manager.image_pending(row.id));
+}
+
+#[sqlx::test]
+async fn a_pod_with_an_unknown_image_is_never_rolled(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    rig.fake.set_create_image(None);
+    let row = ready(&rig, alice).await;
+    assert!(rig.fake.set_phase(row.name.as_str(), PodPhase::Running));
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert!(report.is_quiet(), "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
+    assert!(!rig.manager.image_pending(row.id));
+}
+
+#[sqlx::test]
+async fn two_drifted_boxes_roll_one_per_pass(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let first = drifted_ready(&rig, alice).await;
+    let second = drifted_ready(&rig, alice).await;
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1);
+    assert_eq!(state(&rig, first.id).await, ManagedBoxState::Starting);
+    assert_eq!(state(&rig, second.id).await, ManagedBoxState::Ready);
+    assert!(rig.manager.image_pending(second.id));
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 0);
+    assert_eq!(state(&rig, second.id).await, ManagedBoxState::Ready);
+
+    let rolled = rig.boxes.get(first.id).await.unwrap().unwrap();
+    enrol(&rig, &rolled).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1);
+    assert_eq!(state(&rig, second.id).await, ManagedBoxState::Starting);
+}
+
+#[sqlx::test]
+async fn a_refused_new_pod_leaves_the_row_and_home_and_the_next_pass_retries(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    rig.fake
+        .inject_error(Op::CreatePod, PlatformError::QuotaExceeded);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.errors, 1, "{report:?}");
+    assert_eq!(report.rolled, 0);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Creating);
+    assert!(rig.fake.has_home_pvc(bid(&row)));
+    assert_eq!(rig.fake.pod_names().len(), 0);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert!(rig.fake.has_home_pvc(bid(&row)));
+}
+
+#[sqlx::test]
+async fn a_pod_name_still_held_retries_without_closing_the_tokens_again(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = drifted_ready(&rig, alice).await;
+    rig.fake
+        .inject_error(Op::CreatePod, PlatformError::AlreadyExists);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(report.roll_waiting, 1);
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Creating);
+    assert_eq!(token_closes(&rig, &row).await, 1);
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert_eq!(token_closes(&rig, &row).await, 1);
+}
+
+#[sqlx::test]
+async fn a_busy_box_of_another_user_is_skipped_and_left_untouched(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let bob = user(&rig, "bob").await;
+    let alice = user(&rig, "alice").await;
+    let busy = drifted_ready(&rig, bob).await;
+    let idle = drifted_ready(&rig, alice).await;
+    job(&rig, "job-1", bob, busy.name.as_str(), "RUNNING").await;
+    let busy_uid = rig.fake.pod_uid(busy.name.as_str()).unwrap();
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, idle.id).await, ManagedBoxState::Starting);
+    assert_eq!(state(&rig, busy.id).await, ManagedBoxState::Ready);
+    assert_eq!(rig.fake.pod_uid(busy.name.as_str()).unwrap(), busy_uid);
+    assert_eq!(open_tokens(&rig, &busy).await, 1);
+    assert_eq!(job_state(&rig, "job-1").await, "RUNNING");
+}

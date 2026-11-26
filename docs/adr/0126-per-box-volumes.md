@@ -28,3 +28,7 @@ ADR-0119 lets a User own three boxes. ADR-0111 named the home and scratch claims
 - Inferred, not part of the design: the PVC quota of 24 (ADR-0108) fits 12 boxes at two claims each. Three boxes per User on the 8 to 10 box sandbox node stay under it, but homelab confirms the number.
 - The migration drops the old clock rows. A box that paused before it has a home volume `home-<owner id>` that no row names now. Fleet is closed pre-alpha, so the old claims are left for a manual cleanup, and a box resumed after the migration gets a new empty home.
 - The pause plan and the resume check still read the owner's queued Jobs: a queued Job of the owner blocks the pause of every box and counts as work for every paused box. Claim by any owned box and on-demand creation (later lanes) decide the final rule.
+
+## Amendment 2026-11-26 (ADR-0130)
+
+An image roll recreates the pod on the same `home-<box id>` and scratch claims. `fleet box delete` then `fleet box add` still makes a new home (ADR-0130).

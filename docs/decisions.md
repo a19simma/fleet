@@ -1781,3 +1781,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: operator-made Secret, cert-manager Certificate.
 - Answer: a namespaced self-signed `Issuer` and a `Certificate` write Secret `fleet-vapid` with an ECDSA P-256 PKCS#8 key in `tls.key`, `rotationPolicy: Never`. `FLEET_VAPID_SUBJECT` is a plain env value in `infra/deployment.yaml`. The server takes PKCS#8 only and refuses SEC1. Replaces the Secret-source part of the 2026-11-26 entry "Where does the VAPID private key come from?".
 - By: user (cert-manager); agent (subject as plain env, 100-year duration, `renewBefore: 1h`, placeholder `.invalid` DNS name). Record: ADR-0129.
+
+### How does a box move to a newer image without a new home?
+- Why it arose: a release pins a new digest, but a box pod keeps the image it was created with. Delete and add made a new row and a new `home-<id>` volume, which lost the User's Claude logins.
+- Options: pause and resume (needs `FLEET_BOXES_LIFECYCLE`, off in production), a new `rolling` state with a migration, an in-memory marker on a `creating` row.
+- Answer: the reconciler rolls one idle `ready` box per pass: tokens close, the row goes `creating` with the pod cleared, the pod is deleted and recreated through the resume tail. The set of rolls in flight lives in memory, so no migration and no lifecycle dependency. A crash mid-roll fails the row as an interrupted create.
+- Answer: any `QUEUED` or `RUNNING` Job or open shell blocks the roll, so a box parked on an Ask keeps its old image until the Job ends. `FLEET_BOXES_ROLL_IMAGE` is on by default. `fleet box status` shows `image_pending`. Delete then add does not reuse the home volume.
+- By: agent. Record: ADR-0130.

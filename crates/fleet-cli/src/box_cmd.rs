@@ -445,6 +445,8 @@ pub(crate) fn parse_id(what: &str, text: &str) -> Result<u64, CliError> {
         .ok_or_else(|| CliError::Usage(format!("{what}: a positive whole number")))
 }
 
+const IMAGE_PENDING: &str = "\tnewer image waits for the box to be idle";
+
 fn own_row(scrub: &Scrub, info: &MyBoxInfo) -> String {
     format!("{}\t{}", scrub.ident(&info.name), scrub.ident(&info.state))
 }
@@ -499,7 +501,12 @@ pub(crate) async fn status(
         return Err(CliError::Refused(NO_BOX));
     }
     for info in &reply.boxes {
-        writeln!(out, "{}", own_row(scrub, info))?;
+        let pending = if info.image_pending {
+            IMAGE_PENDING
+        } else {
+            ""
+        };
+        writeln!(out, "{}{pending}", own_row(scrub, info))?;
     }
     Ok(())
 }

@@ -9,6 +9,7 @@
 
 use std::future::Future;
 
+use super::config::ImageRef;
 use super::spec::{BoxId, BoxSpec, ManagedBoxName};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -121,6 +122,20 @@ pub struct PodInfo {
     pub phase: PodPhase,
     /// Value of the `fleet.dev/managed-box` label, validated as a box name.
     pub box_name: ManagedBoxName,
+    /// Image of the box container from the pod spec, when the pod has one.
+    pub image: Option<String>,
+}
+
+impl PodInfo {
+    /// Whether the pod runs another image than `configured`. Only the `sha256:` digest is
+    /// compared, so a webhook that rewrites the repository does not count. A pod with no image
+    /// or no digest is never drifted.
+    pub fn drifted_from(&self, configured: &ImageRef) -> bool {
+        self.image
+            .as_deref()
+            .and_then(|image| image.split_once('@'))
+            .is_some_and(|(_, digest)| digest != configured.digest())
+    }
 }
 
 /// The pods one [`BoxPlatform::list_pods`] call returned and how many labelled pods it could not
@@ -227,6 +242,27 @@ mod tests {
         assert_eq!(PodPhase::parse(Some("running")), PodPhase::Unknown);
         assert_eq!(PodPhase::parse(Some("")), PodPhase::Unknown);
         assert_eq!(PodPhase::parse(None), PodPhase::Unknown);
+    }
+
+    #[test]
+    fn only_a_differing_digest_is_drift() {
+        let hex = |c: char| c.to_string().repeat(64);
+        let configured = ImageRef::new(&format!("registry.example.org/box@sha256:{}", hex('a')))
+            .unwrap_or_else(|err| unreachable!("fixture is valid: {err}"));
+        let pod = |image: Option<String>| PodInfo {
+            name: "p".to_owned(),
+            uid: "u".to_owned(),
+            phase: PodPhase::Running,
+            box_name: ManagedBoxName::new("sbx-1")
+                .unwrap_or_else(|err| unreachable!("fixture is valid: {err}")),
+            image,
+        };
+        let on = |image: String| pod(Some(image)).drifted_from(&configured);
+        assert!(on(format!("registry.example.org/box@sha256:{}", hex('b'))));
+        assert!(!on(format!("registry.example.org/box@sha256:{}", hex('a'))));
+        assert!(!on(format!("mirror.example.net/other@sha256:{}", hex('a'))));
+        assert!(!on("registry.example.org/box:latest".to_owned()));
+        assert!(!pod(None).drifted_from(&configured));
     }
 
     #[test]

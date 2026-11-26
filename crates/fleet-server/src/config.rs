@@ -1305,8 +1305,7 @@ impl Config {
         let listeners = internal_client::resolve(&lookup)?;
         let boxes = boxes::resolve(&lookup)?;
         let box_shell = boxes::resolve_shell(&lookup, boxes.is_some())?;
-        let boxes_lifecycle = boxes::resolve_lifecycle(&lookup, boxes.is_some())?;
-        let boxes = boxes.map(|b| b.with_scratch_persistent(boxes_lifecycle));
+        let (boxes, boxes_lifecycle) = boxes::with_flags(&lookup, boxes)?;
         if boxes.is_some() && listeners.enrol.is_none() {
             return Err(ConfigError::Invalid {
                 var: BOXES_IMAGE_VAR,

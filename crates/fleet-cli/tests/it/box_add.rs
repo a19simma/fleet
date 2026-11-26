@@ -26,6 +26,7 @@ fn info(name: &str, state: &str) -> MyBoxInfo {
         state: state.to_owned(),
         created_at: "2026-11-20 10:00:00+00".to_owned(),
         ready_at: None,
+        image_pending: false,
     }
 }
 
@@ -216,5 +217,27 @@ async fn status_prints_one_line_per_box() -> TestResult {
     let (result, out) = run_box(stub, "status", &[]).await?;
     result?;
     assert_eq!(out, "sbx-4\tready\ndev\tstarting\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_marks_a_box_that_waits_for_a_newer_image() -> TestResult {
+    let waiting = MyBoxInfo {
+        image_pending: true,
+        ..info("sbx-4", "ready")
+    };
+    let stub = Stub {
+        add: Err(Status::internal("unused")),
+        existing: None,
+        seen: Arc::default(),
+        asked_name: Arc::default(),
+        listed: vec![waiting, info("dev", "ready")],
+    };
+    let (result, out) = run_box(stub, "status", &[]).await?;
+    result?;
+    assert_eq!(
+        out,
+        "sbx-4\tready\tnewer image waits for the box to be idle\ndev\tready\n"
+    );
     Ok(())
 }

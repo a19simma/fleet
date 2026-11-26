@@ -39,3 +39,7 @@ Capacity is the 10 `fleet-boxes` slots. Own boxes sit outside them (ADR-0105).
 ## Amendment 2026-11-22 (ADR-0111)
 
 The deferral of idle scale to zero is replaced by the `paused` state. Capacity counts active pods: a paused box holds no slot (ADR-0111).
+
+## Amendment 2026-11-26 (ADR-0130)
+
+A `ready` box whose pod runs an older image digest than `FLEET_BOXES_IMAGE` is rolled onto the new image on the same row and home volume (ADR-0130).

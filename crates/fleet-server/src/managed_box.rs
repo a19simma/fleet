@@ -68,6 +68,11 @@ const RESUME: &str = concat!(
     "UPDATE managed_box SET state = 'creating' WHERE id = $1 AND state = 'paused' RETURNING ",
     columns!()
 );
+const ROLL: &str = concat!(
+    "UPDATE managed_box SET state = 'creating', pod_name = NULL, pod_uid = NULL, \
+     pause_deadline_at = NULL WHERE id = $1 AND state = 'ready' RETURNING ",
+    columns!()
+);
 const GET: &str = concat!("SELECT ", columns!(), " FROM managed_box WHERE id = $1");
 const LIST_FOR_OWNER: &str = concat!(
     "SELECT ",
@@ -295,9 +300,10 @@ impl ManagedBoxState {
 
     /// Whether the state machine has an edge from `self` to `to`.
     ///
-    /// [`ManagedBoxes::set_state`] allows every edge except two: `ready` to `paused` and
-    /// `paused` to `creating`, which [`ManagedBoxes::pause`] and [`ManagedBoxes::resume`] own
-    /// because they change the box's volume clocks. `ready` and `requested` are never
+    /// [`ManagedBoxes::set_state`] allows every edge except three: `ready` to `paused`,
+    /// `paused` to `creating` and `ready` to `creating`, which [`ManagedBoxes::pause`],
+    /// [`ManagedBoxes::resume`] and [`ManagedBoxes::begin_roll`] own because they change the
+    /// box's volume clocks or its tokens. `ready` and `requested` are never
     /// `set_state` targets: enrolment owns the first and creation the second.
     pub const fn can_move_to(self, to: Self) -> bool {
         use ManagedBoxState::{
@@ -308,7 +314,7 @@ impl ManagedBoxState {
             (Requested, Creating | FailedStart | Gone)
                 | (Creating, Starting | FailedStart | Gone | Lost)
                 | (Starting, FailedStart | Draining | Gone | Lost)
-                | (Ready, Draining | Paused | Gone | Lost)
+                | (Ready, Draining | Paused | Creating | Gone | Lost)
                 | (Paused, Creating | Gone)
                 | (Draining, Gone | Lost)
         )
@@ -435,7 +441,10 @@ fn set_state_sources(to: ManagedBoxState) -> Vec<&'static str> {
     ManagedBoxState::ALL
         .into_iter()
         .filter(|s| s.can_move_to(to))
-        .filter(|s| !(*s == ManagedBoxState::Paused && to == ManagedBoxState::Creating))
+        .filter(|s| {
+            !(matches!(*s, ManagedBoxState::Paused | ManagedBoxState::Ready)
+                && to == ManagedBoxState::Creating)
+        })
         .map(ManagedBoxState::as_str)
         .collect()
 }
@@ -747,6 +756,31 @@ impl ManagedBoxes {
         crate::box_volume::clear_clocks(&mut tx, resumed.id).await?;
         tx.commit().await?;
         Ok(resumed)
+    }
+
+    /// Moves a `ready` row to `creating` for an image roll (ADR-0130): forgets the old pod's
+    /// name and UID, clears the pause deadline and closes the box's tokens in one transaction.
+    /// The old pod can no longer renew, and [`ManagedBoxes::record_pod`] takes the new pod. The
+    /// row id, name and home volume stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedBoxError::NoSuchBox`], [`ManagedBoxError::BadTransition`] when the row is
+    /// not `ready`, and [`ManagedBoxError::Db`].
+    pub async fn begin_roll(&self, id: i64) -> Result<ManagedBox, ManagedBoxError> {
+        let mut tx = self.pool.begin().await?;
+        let updated: Option<Row> = sqlx::query_as(ROLL)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(updated) = updated else {
+            drop(tx);
+            return Err(self.missing_or_stuck(id).await);
+        };
+        let rolled = row(updated)?;
+        close_tokens(&mut tx, &rolled.name).await?;
+        tx.commit().await?;
+        Ok(rolled)
     }
 
     /// Sets `last_activity_at` to now on a `ready` row. Returns whether a row changed.

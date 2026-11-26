@@ -22,6 +22,8 @@ With `FLEET_BOXES_LIFECYCLE=on` the pod mounts the box's claim `scratch-<box id>
 
 Deletion: the lvm class stays `Retain` because other workloads use it. fleet-server patches the bound PV to `Delete`, then deletes the claim. `pv-reclaim.yaml` is the whole of that authority.
 
+Image roll: when a release pins a new digest, the reconciler deletes and recreates an idle box's pod on the same `home-<box id>` and scratch claims, one box per pass (ADR-0130). Both claims are `ReadWriteOncePod`, so the new pod waits until the old one is gone. This needs no extra cluster object and works with `FLEET_BOXES_LIFECYCLE` off.
+
 Unverified: the lvm driver honouring `ReadWriteOncePod` on a `Block` claim. If it refuses, set `FLEET_BOXES_SCRATCH_ACCESS_MODE=rwo` in `infra/deployment.yaml` and change the `ReadWriteOncePod` rule of `admission-policy.yaml` to admit `ReadWriteOnce`. Unverified too: that the PV and claim CEL expressions evaluate as written.
 
 ## Egress floor policy (draft)
@@ -158,6 +160,7 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_SERVER_URL` | unset | `server_url` |
 | `FLEET_BOXES_ENROL_URL` | unset | `enrol_url` |
 | `FLEET_BOXES_IMAGE_PULL_SECRET` | `harbor-registry` | `image_pull_secret` |
+| `FLEET_BOXES_ROLL_IMAGE` | `on`; `off` keeps boxes on their create-time image (ADR-0130) | `roll_image` |
 | `FLEET_BOXES_TERMINATION_GRACE_SECONDS` | `60` | `termination_grace_seconds` |
 
 The audience, namespace, service account, storage class names and sizes must match the policy and quota in this directory. The defaults do.

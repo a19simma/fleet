@@ -189,6 +189,11 @@ impl ImageRef {
         &self.0
     }
 
+    /// The `sha256:<hex>` part after the `@`.
+    pub fn digest(&self) -> &str {
+        self.0.split_once('@').map_or("", |(_, digest)| digest)
+    }
+
     /// The repository part, up to the `@`, for the admission policy's registry prefix.
     pub fn repository(&self) -> &str {
         self.0
@@ -358,6 +363,7 @@ pub struct BoxesConfig {
     scratch_storage_class: String,
     scratch_access_mode: ScratchAccessMode,
     scratch_persistent: bool,
+    roll_image: bool,
     image_pull_secret: String,
     termination_grace_seconds: i64,
     image: ImageRef,
@@ -389,6 +395,13 @@ fn https_origin(value: &str) -> bool {
         && !host.is_empty()
         && host.bytes().all(|b| b.is_ascii_graphic())
         && !host.contains(['/', '@', '?', '#', '\\'])
+}
+
+fn bad_origin(server_url: Option<&str>, enrol_url: Option<&str>) -> Option<&'static str> {
+    [("server_url", server_url), ("enrol_url", enrol_url)]
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(|v| !https_origin(v)))
+        .map(|(field, _)| field)
 }
 
 fn quantity(value: &str) -> bool {
@@ -501,10 +514,8 @@ impl BoxesConfig {
         if !(1..=MAX_TERMINATION_GRACE_SECONDS).contains(&termination_grace_seconds) {
             return Err(bad("termination_grace_seconds"));
         }
-        for (field, value) in [("server_url", &server_url), ("enrol_url", &enrol_url)] {
-            if value.as_deref().is_some_and(|v| !https_origin(v)) {
-                return Err(bad(field));
-            }
+        if let Some(field) = bad_origin(server_url.as_deref(), enrol_url.as_deref()) {
+            return Err(bad(field));
         }
         Ok(Self {
             lifecycle: LifecycleConfig::default(),
@@ -524,6 +535,7 @@ impl BoxesConfig {
             scratch_storage_class,
             scratch_access_mode,
             scratch_persistent,
+            roll_image: true,
             image_pull_secret,
             termination_grace_seconds,
             image,
@@ -536,6 +548,13 @@ impl BoxesConfig {
     #[must_use]
     pub const fn with_scratch_persistent(mut self, persistent: bool) -> Self {
         self.scratch_persistent = persistent;
+        self
+    }
+
+    /// Turns the image roll on or off (ADR-0130). It is on by default.
+    #[must_use]
+    pub const fn with_roll_image(mut self, roll: bool) -> Self {
+        self.roll_image = roll;
         self
     }
 
@@ -629,6 +648,11 @@ impl BoxesConfig {
     /// Whether scratch is one persistent claim per box instead of an ephemeral volume.
     pub const fn scratch_persistent(&self) -> bool {
         self.scratch_persistent
+    }
+
+    /// Whether the reconciler moves boxes with an older image to the configured one.
+    pub const fn roll_image(&self) -> bool {
+        self.roll_image
     }
 
     /// Name of the image pull secret.

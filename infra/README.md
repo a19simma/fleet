@@ -79,6 +79,8 @@ Pin a digest only after homelab has applied the box cluster objects (ADR-0108) a
 4. Pin it: `deploy/sandbox/pin-image.sh <ref>` rewrites `FLEET_BOXES_IMAGE` in `infra/deployment.yaml` and refuses anything that is not `repo@sha256:<64 hex>`. Run `infra/check-kinds.sh`, commit as `chore(infra): pin the box image to <version>` and push `main`.
 5. Argo CD syncs the Deployment. Check `fleet auth status` and the box list on the dev instance.
 
+The release ends at the pin. Existing boxes follow without a step: with `FLEET_BOXES_ROLL_IMAGE` on, the reconciler recreates each idle `ready` box on the new digest, one per pass, keeping its row and home volume (ADR-0130). `fleet box status` marks a box that waits for a Job or shell to end. Do not delete and add boxes to move them: that makes a new home.
+
 ## Bootstrap password
 
 ADR-0042 lets the first admin enroll a passkey with a one-time bootstrap password. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` create Secret `fleet-bootstrap-password` (key `password`, 32 generator characters) once, with the same `CreatedOnce` and `Orphan` settings as the master key. The Deployment passes it as `FLEET_BOOTSTRAP_PASSWORD` (optional, so a missing Secret falls back to the logged setup URL). The server hashes it with argon2id at startup and never stores the plaintext. The first passkey revokes it in the same transaction; a revoked password stays revoked, so a restart or a regenerated Secret does not re-arm it. Read it once with `kubectl -n fleet-server get secret fleet-bootstrap-password -o jsonpath='{.data.password}'` and delete the Secret after setup.

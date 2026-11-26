@@ -24,3 +24,7 @@ Inferred, not part of the design: the `docker` runner builds the Rust target ins
 - URLs baked at build time from repository variables: a rebuild per URL change.
 - Tag-pinned image: the server refuses a reference without a digest.
 - Mount the home at `/home/user`: `user` may be a real account on an own box, and the managed box needs no such name.
+
+## Amendment 2026-11-26 (ADR-0130)
+
+The pinned image is no longer applied at create only: the reconciler recreates an idle box whose pod digest differs from the pin (ADR-0130). A release ends at the pin.

@@ -153,11 +153,18 @@ fn pod_info(pod: Pod) -> Result<PodInfo, PlatformError> {
         .ok_or(PlatformError::InvalidResponse)?;
     let box_name = ManagedBoxName::new(&label).map_err(|_| PlatformError::InvalidResponse)?;
     let phase = PodPhase::parse(pod.status.and_then(|s| s.phase).as_deref());
+    let image = pod.spec.and_then(|spec| {
+        spec.containers
+            .into_iter()
+            .find(|c| c.name == spec::CONTAINER_NAME)
+            .and_then(|c| c.image)
+    });
     Ok(PodInfo {
         name,
         uid,
         phase,
         box_name,
+        image,
     })
 }
 

@@ -2352,6 +2352,9 @@ message MyBoxInfo {
   string state = 2;
   string created_at = 3;
   optional string ready_at = 4;
+  // The box runs an older image than the server is configured for and waits for a quiet moment
+  // to move to it (ADR-0130). Set by ListMyBoxes and GetMyBox only.
+  bool image_pending = 5;
 }
 
 // Claude login registry (ADR-0094). ReportLogin takes the box token of the box's owner. The
