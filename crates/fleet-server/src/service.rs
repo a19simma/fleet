@@ -391,6 +391,7 @@ pub struct FleetService {
     update: UpdateRelay,
     timing_reply_cap: usize,
     work_redactor: Redactor,
+    box_log_redactor: Redactor,
     box_log_report_cap: usize,
     box_log_policy: crate::box_log::LogPolicy,
 }
@@ -438,6 +439,10 @@ impl FleetService {
             work_redactor: Redactor::default()
                 .with_installation_tokens()
                 .with_box_tokens(),
+            box_log_redactor: Redactor::default()
+                .with_installation_tokens()
+                .with_box_tokens()
+                .with_common_shapes(),
             box_log_report_cap: fleet_core::box_log::MAX_BOX_LOG_REPORT_BYTES,
             box_log_policy: crate::box_log::LogPolicy::default(),
         }
@@ -468,6 +473,7 @@ impl FleetService {
     /// default masks GitHub App installation tokens by shape.
     #[must_use]
     pub fn with_work_redactor(mut self, redactor: Redactor) -> Self {
+        self.box_log_redactor = redactor.clone().with_common_shapes();
         self.work_redactor = redactor;
         self
     }
@@ -990,6 +996,7 @@ impl FleetWorker for FleetService {
             bound.as_ref(),
             &request.job_id,
             request.failure_log.as_ref(),
+            request.terminal_state == Some(fleet_proto::v1::JobState::Failed as i32),
         )
         .await;
         if let Some(state) = request.terminal_state {

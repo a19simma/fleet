@@ -1,23 +1,35 @@
 //! The box guest log store (ADR-0128): redacted journal lines per box in `box_log`. Lines of a
 //! box are pruned by age and by size. A tail attached to a job is kept with the job row.
 
-use fleet_core::box_log::{BOX_LOG_MAX_AGE_SECS, BOX_LOG_MAX_BYTES_PER_BOX};
+use fleet_core::box_log::{
+    BOX_LOG_MAX_AGE_SECS, BOX_LOG_MAX_BYTES_PER_BOX, BOX_LOG_MAX_ROWS_PER_BOX,
+    BOX_LOG_MAX_TAIL_BYTES_PER_USER, BOX_LOG_MAX_TAIL_ROWS_PER_USER,
+};
 use sqlx::PgPool;
 
-const LIVE_BOX: &str = "SELECT (\
-EXISTS (SELECT 1 FROM managed_box WHERE name = $2 AND owner_user_id = $1 \
-AND state NOT IN ('gone', 'failed_start', 'lost')) \
-OR EXISTS (SELECT 1 FROM own_box WHERE name = $2 AND owner_user_id = $1 AND state = 'enrolled'))";
+const LIVE_MANAGED: &str = "\
+SELECT 1 FROM managed_box WHERE name = $2 AND owner_user_id = $1 \
+AND state NOT IN ('gone', 'failed_start', 'lost') FOR SHARE";
+
+const LIVE_OWN: &str = "\
+SELECT 1 FROM own_box WHERE name = $2 AND owner_user_id = $1 AND state = 'enrolled' FOR SHARE";
 
 const INSERT_LINES: &str = "\
 INSERT INTO box_log (owner_user_id, box_name, job_id, unit, level, line, bytes) \
-SELECT $1, $2, $3, $4, l.level, l.line, octet_length(l.line) \
+SELECT $1, $2, $3, $4, l.level, l.line, greatest(octet_length(l.line), 64) \
 FROM unnest($5::smallint[], $6::text[]) WITH ORDINALITY AS l(level, line, n) ORDER BY l.n";
 
 const TRIM_BOX: &str = "\
-DELETE FROM box_log WHERE id IN (SELECT id FROM (SELECT id, sum(bytes) OVER \
-(ORDER BY id DESC) AS newer FROM box_log \
-WHERE owner_user_id = $1 AND box_name = $2 AND job_id IS NULL) t WHERE t.newer > $3)";
+DELETE FROM box_log WHERE id IN (SELECT id FROM (SELECT id, \
+sum(bytes) OVER (ORDER BY id DESC) AS newer, row_number() OVER (ORDER BY id DESC) AS rank \
+FROM box_log WHERE owner_user_id = $1 AND box_name = $2 AND job_id IS NULL) t \
+WHERE t.newer > $3 OR t.rank > $4)";
+
+const TRIM_USER_TAILS: &str = "\
+DELETE FROM box_log WHERE id IN (SELECT id FROM (SELECT id, \
+sum(bytes) OVER (ORDER BY id DESC) AS newer, row_number() OVER (ORDER BY id DESC) AS rank \
+FROM box_log WHERE owner_user_id = $1 AND job_id IS NOT NULL) t \
+WHERE t.newer > $2 OR t.rank > $3)";
 
 const DELETE_JOB_TAIL: &str = "DELETE FROM box_log WHERE job_id = $1";
 
@@ -25,9 +37,10 @@ const PRUNE_AGE: &str = "\
 DELETE FROM box_log WHERE job_id IS NULL AND logged_at < now() - make_interval(secs => $1)";
 
 const PRUNE_SIZE: &str = "\
-DELETE FROM box_log WHERE id IN (SELECT id FROM (SELECT id, sum(bytes) OVER \
-(PARTITION BY owner_user_id, box_name ORDER BY id DESC) AS newer FROM box_log \
-WHERE job_id IS NULL) t WHERE t.newer > $1)";
+DELETE FROM box_log WHERE id IN (SELECT id FROM (SELECT id, \
+sum(bytes) OVER (PARTITION BY owner_user_id, box_name ORDER BY id DESC) AS newer, \
+row_number() OVER (PARTITION BY owner_user_id, box_name ORDER BY id DESC) AS rank \
+FROM box_log WHERE job_id IS NULL) t WHERE t.newer > $1 OR t.rank > $2)";
 
 const RESOLVE: &str = "\
 SELECT DISTINCT owner_user_id, box_name FROM box_log \
@@ -60,8 +73,14 @@ pub enum LogError {
 pub struct LogPolicy {
     /// Seconds a line is kept.
     pub max_age_secs: u64,
-    /// Bytes of line text kept per box.
+    /// Bytes kept per box, each line charged at least [`BOX_LOG_ROW_FLOOR_BYTES`].
     pub max_bytes: u64,
+    /// Rows kept per box.
+    pub max_rows: u64,
+    /// Bytes of failure tail kept per user, charged like `max_bytes`.
+    pub max_tail_bytes: u64,
+    /// Rows of failure tail kept per user.
+    pub max_tail_rows: u64,
 }
 
 impl Default for LogPolicy {
@@ -69,6 +88,9 @@ impl Default for LogPolicy {
         Self {
             max_age_secs: BOX_LOG_MAX_AGE_SECS,
             max_bytes: BOX_LOG_MAX_BYTES_PER_BOX,
+            max_rows: BOX_LOG_MAX_ROWS_PER_BOX,
+            max_tail_bytes: BOX_LOG_MAX_TAIL_BYTES_PER_USER,
+            max_tail_rows: BOX_LOG_MAX_TAIL_ROWS_PER_USER,
         }
     }
 }
@@ -174,7 +196,7 @@ impl BoxLogStore {
     }
 
     /// Stores `lines` of `unit` under the box `box_name` of `user_id`, then trims the box to its
-    /// byte budget. The caller cleaned and redacted `lines`.
+    /// byte and row budget. The caller cleaned and redacted `lines`.
     ///
     /// # Errors
     ///
@@ -188,27 +210,37 @@ impl BoxLogStore {
         lines: &[StoredLine],
     ) -> Result<(), LogError> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
-        let live: bool = sqlx::query_scalar(LIVE_BOX)
+        let managed = sqlx::query(LIVE_MANAGED)
             .bind(user_id)
             .bind(box_name)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(storage)?;
-        if !live {
-            return Err(LogError::NotOwner);
+        if managed.is_none() {
+            let own = sqlx::query(LIVE_OWN)
+                .bind(user_id)
+                .bind(box_name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+            if own.is_none() {
+                return Err(LogError::NotOwner);
+            }
         }
         Self::insert(&mut tx, (user_id, box_name), None, unit, lines).await?;
         sqlx::query(TRIM_BOX)
             .bind(user_id)
             .bind(box_name)
             .bind(i64::try_from(self.policy.max_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(self.policy.max_rows).unwrap_or(i64::MAX))
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
         tx.commit().await.map_err(storage)
     }
 
-    /// Replaces the tail attached to `job_id` with `lines`.
+    /// Replaces the tail attached to `job_id` with `lines`, then trims the oldest tail rows of
+    /// `user_id` past the per-user budget.
     ///
     /// # Errors
     ///
@@ -228,6 +260,13 @@ impl BoxLogStore {
             .await
             .map_err(storage)?;
         Self::insert(&mut tx, (user_id, box_name), Some(job_id), unit, lines).await?;
+        sqlx::query(TRIM_USER_TAILS)
+            .bind(user_id)
+            .bind(i64::try_from(self.policy.max_tail_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(self.policy.max_tail_rows).unwrap_or(i64::MAX))
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
         tx.commit().await.map_err(storage)
     }
 
@@ -286,6 +325,7 @@ impl BoxLogStore {
             .map_err(storage)?;
         let sized = sqlx::query(PRUNE_SIZE)
             .bind(i64::try_from(self.policy.max_bytes).unwrap_or(i64::MAX))
+            .bind(i64::try_from(self.policy.max_rows).unwrap_or(i64::MAX))
             .execute(&self.pool)
             .await
             .map_err(storage)?;
