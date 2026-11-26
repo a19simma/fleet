@@ -89,6 +89,29 @@ fn vapid_key() -> VapidKey {
     VapidKey::from_pem(&pem, VapidSubject::parse("mailto:ops@example.com").unwrap()).unwrap()
 }
 
+#[test]
+fn a_pkcs8_pem_with_a_trailing_newline_is_accepted() {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    let pem = pem::encode(&pem::Pem::new("PRIVATE KEY", pkcs8.as_ref().to_vec()));
+    let subject = VapidSubject::parse("mailto:ops@example.com").unwrap();
+    assert!(VapidKey::from_pem(&format!("{pem}\n"), subject).is_ok());
+}
+
+#[test]
+fn a_sec1_pem_is_refused() {
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .unwrap();
+    let pem = pem::encode(&pem::Pem::new("EC PRIVATE KEY", pkcs8.as_ref().to_vec()));
+    let subject = VapidSubject::parse("mailto:ops@example.com").unwrap();
+    assert_eq!(
+        VapidKey::from_pem(&pem, subject).unwrap_err(),
+        fleet_server::push::VapidError::Key
+    );
+}
+
 fn keys() -> PushKeys {
     let mut point = vec![4_u8];
     point.extend([7_u8; 64]);

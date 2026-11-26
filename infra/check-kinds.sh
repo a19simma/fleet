@@ -26,8 +26,8 @@ fi
 kinds=$(printf '%s\n' "$out" | sed -n 's/^kind:[[:space:]]*//p')
 for k in $kinds; do
   case "$k" in
-    Deployment | Service | ExternalSecret | Password | NetworkPolicy | ServiceAccount) ;;
-    *) bad "kind $k is not allowed, only Deployment, Service, ExternalSecret, Password, NetworkPolicy and ServiceAccount" ;;
+    Deployment | Service | ExternalSecret | Password | NetworkPolicy | ServiceAccount | Issuer | Certificate) ;;
+    *) bad "kind $k is not allowed, only Deployment, Service, ExternalSecret, Password, NetworkPolicy, ServiceAccount, Issuer and Certificate" ;;
   esac
 done
 
