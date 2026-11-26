@@ -14,7 +14,7 @@ The probe fails at step 4 until the large defects below are fixed. They are not 
 | L2 | fleetd runs `mise install --locked` and writes no lockfile, and `--locked` with no lockfile fails for the aqua tool `cargo-nextest` | The install unit fails for any Profile that lists `cargo-nextest` | `deploy/fleet-tool-install@.service`, ADR-0124 Researched facts |
 | L3 | `jobs_dir` and the tool cache sit on the guest root filesystem, and the 15 GiB scratch claim mounts only at `/var/lib/docker` | A cold `target/` fills the root disk, not the claim | `deploy/sandbox/image/docker-data.sh`, `deploy/tmpfiles.d/fleet.conf` |
 | L4 | The pod has 1 cpu and 2Gi, and the agent unit has `MemoryMax=2300M` and `RuntimeMaxSec=2h` | A cold build of a large workspace can be killed by the memory cap | `deploy/sandbox/box.yaml`, `deploy/fleet-agent@.service:19`, `deploy/fleet-agent@.service:22` |
-| L5 | A job has no per-box flag. The server hands it to a box of the owning user | With several boxes the job may run on another one | `crates/fleet-cli/src/lib.rs:128` |
+| L5 | A job has no per-box flag. The server hands it to a box of the owning user | With several boxes the job may run on another one | `crates/fleet-cli/src/lib.rs:130` |
 
 Fixed in this branch: `fleet submit --profile` and `fleet profile create --toml` did not exist, the box egress preset lacked two hosts that `check_tool_hosts` requires, and the agent `PATH` named a `bin` directory that the nextest install does not have. The box needs a fleetd and an image built from those commits.
 
