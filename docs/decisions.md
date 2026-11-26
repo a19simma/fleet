@@ -1799,3 +1799,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the second review found that counting a missing image or digest as drift lets a mapper or webhook miss roll every box.
 - Answer: no. Only a readable digest that differs from the pin is drift. A new pod with an unreadable image is recorded. A new pod with a readable wrong digest fails the roll as `roll_failed`, after its pod is deleted. Every Job claim, with or without an owner, takes the box rows `FOR SHARE`. Boxes left `creating` by a pre-`0081` build fail as `create_interrupted` once. Replaces the "no digest counts as drifted" answer above.
 - By: agent. Record: ADR-0130.
+
+### What does the start bound measure?
+- Why it arose: the first live roll failed box 14 as `start_timeout` on the pass after the roll began. The bound counted from `created_at`, so any old box that restarted its pod exceeded 180 seconds at once. A resume had the same fault.
+- Options: reuse `roll_started_at` (cleared by `record_pod`, unset on resume), add a stamp.
+- Answer: migration `0082` adds `starting_at`, set by `record_pod`. The reconciler ages a row from `coalesce(starting_at, created_at)`. The migration stamps rows already `starting` with now, so a deploy does not fail them.
+- By: agent. Record: ADR-0130.
