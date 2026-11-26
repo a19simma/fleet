@@ -82,21 +82,6 @@ pub const CONTAINER_NAME: &str = "box";
 /// Init command of the box image.
 pub const BOX_COMMAND: &str = "/sbin/init";
 
-/// The one box size, the single seam for future resource tiers (ADR-0088).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoxSize {
-    /// CPU request and limit.
-    pub cpu: &'static str,
-    /// Memory request and limit.
-    pub memory: &'static str,
-}
-
-/// 1 CPU and 2Gi, which Kata doubles into a 2 vCPU and 4 GB guest.
-pub const BOX_SIZE: BoxSize = BoxSize {
-    cpu: "1",
-    memory: "2Gi",
-};
-
 /// Why a [`BoxSpec`] input was refused. Carries no input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -348,7 +333,8 @@ fn ephemeral_scratch(config: &BoxesConfig, labels: BTreeMap<String, String>) -> 
 #[expect(clippy::too_many_lines, reason = "one flat table of cases")]
 pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
     let name = spec.box_name().as_str();
-    let size = BOX_SIZE;
+    let cpu = config.cpu().to_string();
+    let memory = config.memory();
     let labels = BTreeMap::from([
         (LABEL_MANAGED_BOX.to_owned(), name.to_owned()),
         (LABEL_OWNER.to_owned(), spec.owner().label_value()),
@@ -398,8 +384,8 @@ pub fn pod(spec: &BoxSpec, config: &BoxesConfig) -> Pod {
             ..SecurityContext::default()
         }),
         resources: Some(ResourceRequirements {
-            requests: Some(quantities(size.cpu, size.memory)),
-            limits: Some(quantities(size.cpu, size.memory)),
+            requests: Some(quantities(&cpu, memory)),
+            limits: Some(quantities(&cpu, memory)),
             ..ResourceRequirements::default()
         }),
         volume_mounts: Some(vec![

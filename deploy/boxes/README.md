@@ -120,17 +120,17 @@ An external provisioner such as the sig-storage local static provisioner would a
 
 ## RuntimeClass overhead
 
-Change in the homelab chart `system/kata-runtime`, not here. The pod requests 1 CPU and 2Gi. Kata adds a 1 vCPU, 2 GB guest base, so each box is a 2 vCPU, 4 GB guest, plus about 256Mi and 250m of VMM and shim cost (the figures the current overhead already assumes).
+Change in the homelab chart `system/kata-runtime`, not here. The pod requests 4 CPU and 8Gi by default (`FLEET_BOXES_CPU`, `FLEET_BOXES_MEMORY`, capped at 4 and 8Gi, see ADR-0088). Kata adds a 1 vCPU, 2 GB guest base, so each box is a 5 vCPU, 10 GB guest, plus about 256Mi and 250m of VMM and shim cost (the figures the current overhead already assumes).
 
 | | CPU | Memory |
 |---|---|---|
-| Pod requests and limits | 1 | 2Gi |
+| Pod requests and limits | 4 | 8Gi |
 | Current overhead | 250m | 256Mi |
-| Scheduler sees per box today | 1.25 | 2.25Gi |
-| True cost: guest 2 vCPU, 4Gi, plus 250m and 256Mi | 2.25 | 4.25Gi (4352Mi) |
+| Scheduler sees per box today | 4.25 | 8.25Gi |
+| True cost: guest 5 vCPU, 10Gi, plus 250m and 256Mi | 5.25 | 10.25Gi (10496Mi) |
 | New overhead: true cost minus requests | 1250m | 2304Mi |
 
-Ten boxes then need 22.5 CPU and 42.5Gi on a node of 24 vCPU and 48 GB. Kata overhead is scheduler accounting only, so the change moves no real limit. If node allocatable (check 8) leaves less than 42.5Gi after the system pods, the tenth box stays `Pending`; the reconciler slot cap and the quota stay at 10 either way.
+Kata overhead is scheduler accounting only, so the change moves no real limit. The node has 24 vCPU and about 49 GB allocatable (about 45.6Gi). Four boxes need 21 CPU and 41Gi at the true cost, so four fit and a fifth does not. The `fleet-boxes` ResourceQuota carries `requests.cpu: "21"` and `requests.memory: 41Gi` for that reason: the fifth box is refused at admission instead of staying `Pending`. The `pods: "11"` and the 11 storage slots stay as they were, because paused boxes hold a slot and no pod. The repo holds no LimitRange for `fleet-boxes`; if the cluster has one, its default and max must admit 4 CPU and 8Gi (unverified).
 
 ## fleet-server changes
 
@@ -148,6 +148,8 @@ Names are proposed. The wiring vertical owns the final list and the parser. Ever
 | `FLEET_BOXES_TOKEN_EXPIRATION_SECONDS` | `600` | `token_expiration_seconds` |
 | `FLEET_BOXES_TOKEN_PATH` | `/run/box-enrol/token` | `token_path` |
 | `FLEET_BOXES_HOME_MOUNT_PATH` | `/home/box` | `home_mount_path` |
+| `FLEET_BOXES_CPU` | `4`, whole cores, 1 to 4 | `cpu` |
+| `FLEET_BOXES_MEMORY` | `8Gi`, at most `8Gi` | `memory` |
 | `FLEET_BOXES_HOME_SIZE` | `2Gi` | `home_size` |
 | `FLEET_BOXES_SCRATCH_SIZE` | `15Gi` | `scratch_size` |
 | `FLEET_BOXES_STORAGE_CLASS` | `fleet-box-home`; `infra/deployment.yaml` sets `lvm-local-nvme` | `home_storage_class` |

@@ -6,6 +6,8 @@ metadata:
 spec:
   hard:
     pods: "11"
+    requests.cpu: "21"
+    requests.memory: 41Gi
     persistentvolumeclaims: "24"
     fleet-box-home.storageclass.storage.k8s.io/persistentvolumeclaims: "11"
     fleet-box-scratch.storageclass.storage.k8s.io/persistentvolumeclaims: "11"

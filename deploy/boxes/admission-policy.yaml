@@ -66,10 +66,10 @@ spec:
       message: "an ephemeral volume pins no volume and has no data source"
     - expression: "variables.spec.containers.all(c, has(c.resources) && has(c.resources.requests) && has(c.resources.limits) && 'cpu' in c.resources.requests && 'memory' in c.resources.requests && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)"
       message: "requests and limits for cpu and memory are required"
-    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['cpu']).compareTo(quantity('1')) == 0 && quantity(c.resources.limits['cpu']).compareTo(quantity('1')) == 0)"
-      message: "cpu requests and limits must be 1"
-    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['memory']).compareTo(quantity('2Gi')) == 0 && quantity(c.resources.limits['memory']).compareTo(quantity('2Gi')) == 0)"
-      message: "memory requests and limits must be 2Gi"
+    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['cpu']).compareTo(quantity('4')) <= 0 && quantity(c.resources.limits['cpu']).compareTo(quantity(c.resources.requests['cpu'])) == 0)"
+      message: "cpu limits must equal requests and be at most 4"
+    - expression: "variables.spec.containers.all(c, quantity(c.resources.requests['memory']).compareTo(quantity('8Gi')) <= 0 && quantity(c.resources.limits['memory']).compareTo(quantity(c.resources.requests['memory'])) == 0)"
+      message: "memory limits must equal requests and be at most 8Gi"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

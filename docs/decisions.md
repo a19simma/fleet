@@ -1486,3 +1486,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: traits and plain data types with no bodies, because the workspace denies `todo`. Lane C supplies the implementation.
 - By: agent. Record: ADR-0127.
 
+
+## 2026-11-26: box and agent resource limits
+
+### What size is a box, and what caps it?
+- Why it arose: a cold `cargo clippy --workspace` of fleet does not fit the 1 cpu, 2Gi pod and the 2300M agent unit. The node has 24 cpu and about 49 GB allocatable, and a box costs its pod size plus 1 vCPU, 2 GB of Kata guest base and VMM overhead.
+- Options: raise the constant to 4 cpu and 8Gi, make it server config with the cap equal to the default, make it server config with a higher cap.
+- Answer: server config `FLEET_BOXES_CPU` and `FLEET_BOXES_MEMORY`, default 4 and 8Gi, cap 4 and 8Gi, refused with a fixed message above the cap. Four boxes at 5.25 cpu and 10.25Gi fill the node, so the `fleet-boxes` quota gains `requests.cpu: "21"` and `requests.memory: 41Gi` and the admission policy admits up to the cap with limits equal to requests. A larger cap needs a bigger node.
+- By: agent. Record: ADR-0088.
+
+### How are the agent unit limits scaled?
+- Why it arose: the unit has `MemoryMax=2300M` (56% of the old 4 GB guest) and `RuntimeMaxSec=2h`, tied to a constant in `fleetd` config.
+- Options: scale memory to 60% of the new 10 GB guest and double the runtime, or leave the runtime.
+- Answer: `MemoryMax=6G` and `RuntimeMaxSec=4h`. `UNIT_RUNTIME_MAX_SECS` moves to 4h, so the largest `agent_timeout_secs` is 14100. The existing fleetd test reads the unit file and ties both numbers.
+- By: agent. Record: ADR-0031.
