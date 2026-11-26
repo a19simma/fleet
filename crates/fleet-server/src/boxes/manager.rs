@@ -967,7 +967,11 @@ impl<P: BoxPlatform> BoxManager<P> {
     ) -> Result<RollStep, BoxManagerError> {
         if let Some(pod) = pod {
             let old = roll.from_uid.as_deref() == Some(pod.uid.as_str());
-            if !old && !pod.drifted_from(self.config.image()) {
+            if !old && pod.drifted_from(self.config.image()) {
+                self.fail_roll(row, Some(pod), report).await?;
+                return Ok(RollStep::Failed);
+            }
+            if !old {
                 let created = CreatedPod {
                     name: pod.name.clone(),
                     uid: pod.uid.clone(),
@@ -1026,6 +1030,9 @@ impl<P: BoxPlatform> BoxManager<P> {
         pod: Option<&PodInfo>,
         report: &mut ReconcileReport,
     ) -> Result<(), BoxManagerError> {
+        if let Some(pod) = pod {
+            self.platform.delete_pod(&pod.box_name).await?;
+        }
         match self
             .store
             .set_state(
@@ -1045,9 +1052,6 @@ impl<P: BoxPlatform> BoxManager<P> {
             .remove(&row.id);
         report.failed_start += 1;
         tracing::warn!(box_id = row.id, "box roll gave up, the home volume stays");
-        if let Some(pod) = pod {
-            self.platform.delete_pod(&pod.box_name).await?;
-        }
         Ok(())
     }
 
