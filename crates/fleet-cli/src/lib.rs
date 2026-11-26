@@ -48,6 +48,7 @@ use clap::{Parser, Subcommand};
 use fleet_core::LoginName;
 use fleet_core::environment::EnvironmentName;
 use fleet_core::text::{Cap, sanitise_lines, sanitise_text};
+use fleet_proto::v1::fleet_asks_client::FleetAsksClient;
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
 use fleet_proto::v1::fleet_box_shell_client::FleetBoxShellClient;
 use fleet_proto::v1::fleet_box_tokens_client::FleetBoxTokensClient;
@@ -203,13 +204,11 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// List the Asks your Jobs are waiting on. Needs a per-user API token.
-    Asks,
-    /// Answer an Ask by id. Needs a per-user API token.
-    Answer {
-        /// Ask id.
-        #[arg(allow_hyphen_values = true)]
-        id: String,
+    /// List, show and answer the Asks your Jobs wait on. Needs a per-user API token.
+    Ask {
+        #[command(subcommand)]
+        /// The action.
+        action: ask::AskAction,
     },
     /// Request cancellation of a job.
     Cancel {
@@ -858,6 +857,7 @@ struct Session {
     managed_boxes: box_cmd::ManagedBoxesClient,
     my_box: box_cmd::MyBoxClient,
     own_boxes: own_box::OwnBoxClient,
+    asks: ask::AsksClient,
     logins: box_cmd::LoginsClient,
     box_facts: box_facts::FactsClient,
     identity: auth::IdentityClient,
@@ -1104,6 +1104,8 @@ async fn session_with(
         my_box: FleetMyBoxClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         own_boxes: FleetOwnBoxClient::with_interceptor(channel.clone(), token.clone())
+            .max_decoding_message_size(MAX_DECODE_BYTES),
+        asks: FleetAsksClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         logins: FleetLoginsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
@@ -2232,8 +2234,20 @@ async fn dispatch(
         | Command::Improvement(_)
         | Command::Pitfall(_)
         | Command::Edit(_)) => run_family(family, env, timeouts, stdin, out).await?,
-        Command::Asks => ask::list()?,
-        Command::Answer { id } => ask::answer(&id)?,
+        Command::Ask { action } => {
+            let mut session = session(env, timeouts).await?;
+            match action {
+                ask::AskAction::List { state, json } => {
+                    ask::list(&mut session.asks, &session.scrub, &state, json, out).await?;
+                }
+                ask::AskAction::Show { id } => {
+                    ask::show(&mut session.asks, &session.scrub, &id, out).await?;
+                }
+                ask::AskAction::Answer(args) => {
+                    ask::answer(&mut session.asks, &session.scrub, &args, out).await?;
+                }
+            }
+        }
         Command::Cancel { id } => {
             let session = session(env, timeouts).await?;
             cancel(session.jobs, &session.scrub, id, out).await?;

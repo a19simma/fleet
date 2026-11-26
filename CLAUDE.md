@@ -11,10 +11,10 @@ Run the project verify before every commit: `cargo fmt --check`, `cargo clippy -
 A box has no Postgres and no docker for the agent. Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the nextest command below and the private-pattern scan, then commit. Skip `cargo test --workspace --doc` only if it runs past the job's time budget.
 
 ```sh
-cargo nextest run --workspace --no-fail-fast -E 'not (package(fleet-server) or (binary_id(fleet-cli::it) and test(/^(parity_[a-z_]+|batch|catalog|profile)::/)) or (binary_id(fleetd::spawn) and test(/^journey_box_setup::/)))'
+cargo nextest run --workspace --no-fail-fast -E 'not (package(fleet-server) or (binary_id(fleet-cli::it) and test(/^(ask|parity_[a-z_]+|batch|catalog|profile)::/)) or (binary_id(fleetd::spawn) and test(/^journey_box_setup::/)))'
 ```
 
-The scan is the `git grep` in the `private pattern scan` step of `.github/workflows/ci.yml`; copy it from there, since the pattern must not appear in a tracked file. It must print nothing. The filter drops every test that reads `DATABASE_URL`: all of `fleet-server`, the `fleet-cli` modules `parity_*`, `batch`, `catalog` and `profile`, and the `fleetd` `journey_box_setup` journey. Add a new Postgres-backed test module to the filter in the same commit. The GitHub mirror CI (`.github/workflows/ci.yml`) runs the full verify against Postgres after the push; the Forgejo `ci.yml` runs only the infra scripts and the UI checks, so a box job leaves the Postgres tests unrun until the mirror runs.
+The scan is the `git grep` in the `private pattern scan` step of `.github/workflows/ci.yml`; copy it from there, since the pattern must not appear in a tracked file. It must print nothing. The filter drops every test that reads `DATABASE_URL`: all of `fleet-server`, the `fleet-cli` modules `ask`, `parity_*`, `batch`, `catalog` and `profile`, and the `fleetd` `journey_box_setup` journey. Add a new Postgres-backed test module to the filter in the same commit. The GitHub mirror CI (`.github/workflows/ci.yml`) runs the full verify against Postgres after the push; the Forgejo `ci.yml` runs only the infra scripts and the UI checks, so a box job leaves the Postgres tests unrun until the mirror runs.
 
 ## Secrets in tasks
 

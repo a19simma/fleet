@@ -1,6 +1,7 @@
 //! Integration tests for fleet-cli, built as one binary.
 
 mod agents;
+mod ask;
 mod auth_login;
 mod auth_status;
 mod batch;

@@ -1546,3 +1546,29 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: scale memory to 60% of the new 10 GB guest and double the runtime, or leave the runtime.
 - Answer: `MemoryMax=6G` and `RuntimeMaxSec=4h`. `UNIT_RUNTIME_MAX_SECS` moves to 4h, so the largest `agent_timeout_secs` is 14100. The existing fleetd test reads the unit file and ties both numbers.
 - By: agent. Record: ADR-0031.
+
+## 2026-11-26: fleet ask CLI
+
+### How do the stub `fleet asks` and `fleet answer` become real?
+- Why it arose: ADR-0101 and the phone readiness review (gap 3) found no way to list or answer a real Ask from a terminal.
+- Options: keep two top-level commands, or one `fleet ask` group with `list`, `show` and `answer`.
+- Answer: one `fleet ask` group. The old commands and the dead `ask::own_box` stub are deleted. No alias, since both only refused.
+- By: agent. Record: ADR-0101.
+
+### What does `ask answer` validate, and against which version?
+- Why it arose: the server validates again, but a local check gives a fixed, clear refusal and sends nothing for a bad key.
+- Options: send and map the server refusal, or validate first with `Outcome::from_json` against the spec of the version answered.
+- Answer: validate first, against the spec of `--version` (default newest from `GetAsk`). A version the Ask does not hold prints "answer is stale, reload" without a send. A server `FAILED_PRECONDITION` with the stale text prints the same line. `expired` has no flag and no path to the wire.
+- By: agent. Record: ADR-0101.
+
+### What do the refusals print?
+- Why it arose: job text must not reach error output.
+- Options: pass server messages through `Scrub`, or fixed strings by status code.
+- Answer: fixed strings by status code, as `fleet box own`. The shared client token surfaces as "a per-user API token is required for asks".
+- By: agent. Record: ADR-0101.
+
+### Which asks does `ask list` show by default?
+- Why it arose: the task names `--state open` and no default.
+- Options: all states, or open only.
+- Answer: open only without `--state`. `--state` repeats and takes any state name. The list pages with `page_token` until the server returns none, at most 50 pages of 100.
+- By: agent. Record: ADR-0101.
