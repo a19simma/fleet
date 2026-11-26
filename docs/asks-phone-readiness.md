@@ -11,7 +11,7 @@ A phone shows the swipe UI today only on fixture data. It cannot show a real Ask
 | # | Hop | State | Evidence |
 |---|---|---|---|
 | 1 | Box enables the channel | Off by default. The sandbox image and `install.sh` do not set it. | `crates/fleetd/src/config.rs:314`, `deploy/sandbox/image/Dockerfile:43`, `deploy/box/install.sh:175` |
-| 2 | fleetd registers an Ask service and a gate for each Job | Built and wired. Needs `ask_enabled` and `agent_launcher = "systemd"`. | `crates/fleetd/src/jobs.rs:560`, `crates/fleetd/src/jobs.rs:1050`, `crates/fleetd/src/jobs.rs:1099` |
+| 2 | fleetd registers an Ask service and a gate for each Job | Built and wired. Needs `ask_enabled` and `agent_launcher = "systemd"`; the sandbox image and a new box config set both. | `crates/fleetd/src/jobs.rs:560`, `crates/fleetd/src/jobs.rs:1050`, `crates/fleetd/src/jobs.rs:1099` |
 | 3 | Runner injects `fleetd ask-mcp` and the ask protocol text for a Job with a gate | Built and wired. Tools are `ask_decision`, `submit_plan`, `ask_wait`. | `crates/fleetd/src/runner.rs:1484`, `crates/fleetd/src/runner.rs:2631`, `crates/fleetd/src/runner.rs:2694`, `crates/fleetd/src/ask_mcp.rs:134` |
 | 4 | Job reports `AWAITING_INPUT` and its wall-clock timeout pauses | Built | `crates/fleetd/src/ask.rs:214`, `crates/fleetd/src/runner.rs:258` |
 | 5 | fleetd sends `SubmitAsk` and long-polls `PollAsk` with the box token | Built. Covered by fake-backend tests. Not run against a real server. | `crates/fleetd/tests/it/ask.rs:274` |
@@ -40,6 +40,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 | `ReopenAsk` | `UNIMPLEMENTED` | `crates/fleet-server/src/service/ask.rs:358` |
 | Ask images | Refused while `IMAGES_ENABLED` is false | `crates/fleet-server/src/service/ask.rs:365` |
 | CLI `fleet ask list`, `show`, `answer` | Built. Needs a per-user API token; the shared client token is refused. Validates the answer with `fleet_core::ask` before sending and never sends `expired`. | `crates/fleet-cli/src/ask.rs`, `crates/fleet-cli/tests/it/ask.rs` |
+| Shell path for an agent with no MCP | Built: `fleetd ask submit --kind decision\|plan --spec @file\|-` prints the ask id; `fleetd ask wait <ask_id> [--timeout S]` long polls at most 25 s and exits 0 on an answer, 75 while pending, 3 on expiry, 4 on cancel, 1 on a failure. The ask protocol text names both. | `crates/fleetd/src/ask_cli.rs`, `crates/fleetd/tests/it/ask.rs` |
 | Plan hook path | Not built (ADR-0102) | `docs/adr/0102-ask-job-channel.md` |
 
 ### Unmerged worktrees
@@ -51,7 +52,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 | # | Gap | Blocks | Evidence | Size |
 |---|---|---|---|---|
 | 1 | Closed in code: `ask_pb.ts`, `asks` in `FleetClients`, and `grpcAskSource` with a mapper from `AskSummary` and `AskVersion` JSON to the UI `Ask`. Children pair with the newest version's open decisions by order. History is every older version. The adapter never emits `superseded`, since the server returns only the newest version. A child's outcome and a job's name are not on the wire: the card shows the job id as its name. Unrun against a live server. | Nothing | `ui/src/lib/server/asks/grpc.ts`, `ui/src/lib/server/asks/map.ts`, `ui/src/lib/server/rpc.ts:10` | Built. |
-| 2 | Box config has no `ask_enabled = true`. No Job offers the tools. | A real Job raising an Ask | `deploy/sandbox/image/Dockerfile:43`, `deploy/box/install.sh:175` | One line per box, but a new image pin. Decision below. |
+| 2 | Fixed in the files: `ask_enabled = true` is in the sandbox image config and in a new `install.sh` config. An existing box config keeps its value, and a running box takes the image change only with a new image pin. | A real Job raising an Ask | `deploy/sandbox/image/Dockerfile:80`, `deploy/box/install.sh:176` | Needs the new image pin to take effect. |
 | 3 | Fixed: `fleet ask list`, `fleet ask show` and `fleet ask answer` list and answer a real Ask from a terminal. Hops 5 to 10 can be checked without the UI. | Verifying the server half without a phone | `crates/fleet-cli/src/ask.rs` | Done. |
 | 4 | `viewport-fit=cover` missing, so every `env(safe-area-inset-*)` is 0 on iPhone and the home indicator covers the action bar. | A usable phone layout | `ui/src/app.html:5`, `ui/src/lib/components/ActionBar.svelte:16` | Fixed in this lane. |
 | 5 | Manifest lists only an SVG icon and the page has no `apple-touch-icon`. iOS ignores the SVG, so the installed app has no icon. Web Push on iOS needs the installed app. | Install and push | `ui/src/routes/manifest.webmanifest/+server.ts:9` | PNG assets plus a link tag. Needs image files. Not fixed. |
@@ -61,7 +62,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 | 9 | Push needs a server: table, VAPID keys in fnox, sender, a subscribe route. The UI register callback is a stub. | Push | `ui/src/routes/(app)/decisions/+page.svelte:16` | Large. Not fixed. |
 | 10 | Defer has a button only on the image bars. The normal decision bar has no Defer button, and no bar has a Skip button. ADR-0104 requires a button for each gesture. | Accessibility | `ui/src/lib/components/ReviewStack.svelte:308` | Small. Needs the gesture decision (gap 6) first. |
 | 11 | No end-to-end test across UI, server and fleetd. | Confidence | `docs/journeys/asks/answer-from-phone.md` | Follows gap 1. |
-| 12 | Stale text: `crates/fleetd/src/config.rs` says "Nothing reads it until the asks lane lands", and ADR-0104 names a route group (`asks/`) that holds only the image route. The ADR status line and README row are corrected in this lane. | Trust in the docs | `crates/fleetd/src/config.rs:312`, `docs/adr/0104-ask-phone-client-and-push.md:3` | Docs only. |
+| 12 | Stale text: `crates/fleetd/src/config.rs` said "Nothing reads it until the asks lane lands" (rewritten), and ADR-0104 names a route group (`asks/`) that holds only the image route. The ADR status line and README row are corrected in this lane. | Trust in the docs | `crates/fleetd/src/config.rs:312`, `docs/adr/0104-ask-phone-client-and-push.md:3` | Docs only. |
 
 The route group wording in ADR-0104 and the rustdoc at `config.rs:312` are left for the lane that closes gap 1.
 
@@ -80,7 +81,7 @@ These facts come from the designer audit of the code and a research pass that co
 
 These work only after gaps 1 and 2 close. Each step names a real route or command.
 
-1. On the box, set `ask_enabled = true` in `/etc/fleetd/config.toml` and restart `fleetd`. The box needs `agent_launcher = "systemd"`.
+1. On a box built from the new image, `ask_enabled = true` is already set. On any other box, set it in `/etc/fleetd/config.toml` and restart `fleetd`. The box needs `agent_launcher = "systemd"`.
 2. Submit a Job as the user who owns the box token (the box claims only that user's Jobs):
    `fleet submit --repo <owner/name> --base main "Call ask_decision with the question 'Which colour?' and options red and blue, then print the answer and stop."`
    `fleet submit` prints the job id.

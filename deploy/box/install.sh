@@ -150,6 +150,7 @@ ln -sfn "/opt/claude/$claude_version/claude" "$root/usr/local/bin/claude-real"
 
 claude_bin_line='claude_bin = "/usr/local/bin/claude-real"'
 passthrough_line='agent_env_passthrough = ["DISABLE_UPDATES"]'
+ask_line='ask_enabled = true'
 config="$root/etc/fleetd/config.toml"
 if [ -e "$config" ]; then
   awk -v line="$claude_bin_line" -v pass="$passthrough_line" '
@@ -172,7 +173,7 @@ if [ -e "$config" ]; then
     exit 1
   }
 else
-  printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n%s\n%s\n' "$claude_bin_line" "$passthrough_line" > "$work/config.toml"
+  printf 'agent_launcher = "systemd"\njob_group = "fleet-work"\n%s\n%s\n%s\n' "$ask_line" "$claude_bin_line" "$passthrough_line" > "$work/config.toml"
 fi
 install -m 0644 -o root -g root "$work/config.toml" "$config"
 

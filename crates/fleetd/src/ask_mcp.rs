@@ -180,9 +180,9 @@ impl ToolResult {
     }
 }
 
-const UNAVAILABLE: &str = "The ask service is not available. Decide yourself and record your assumption; for a plan, write it to a file and stop.";
+pub(crate) const UNAVAILABLE: &str = "The ask service is not available. Decide yourself and record your assumption; for a plan, write it to a file and stop.";
 
-fn error_text(code: &str, detail: Option<&str>) -> String {
+pub(crate) fn error_text(code: &str, detail: Option<&str>) -> String {
     match (code, detail) {
         ("invalid", Some(detail)) => {
             format!("The ask was refused: {detail}. Fix it and call again.")
@@ -196,7 +196,7 @@ fn error_text(code: &str, detail: Option<&str>) -> String {
     }
 }
 
-async fn exchange(transport: &dyn AskTransport, request: &Value) -> Option<Value> {
+pub(crate) async fn exchange(transport: &dyn AskTransport, request: &Value) -> Option<Value> {
     let bytes = serde_json::to_vec(request).ok()?;
     if bytes.len() > MAX_FRAME_BYTES {
         return None;
@@ -243,25 +243,33 @@ async fn wait_for(transport: &dyn AskTransport, ask_id: &str) -> ToolResult {
         .unwrap_or_else(|| ToolResult::err(UNAVAILABLE))
 }
 
-async fn submit(transport: &dyn AskTransport, tool: &str, arguments: &Value) -> ToolResult {
-    let Some(Value::Object(mut spec)) = Some(arguments.clone()) else {
-        return ToolResult::err(error_text("invalid", None));
+/// The `submit` request for a spec given as `arguments`, with `kind` set and an `ask_id` field
+/// moved out of the spec. `None` when `arguments` is not an object or the request is over
+/// [`MAX_FRAME_BYTES`].
+pub(crate) fn submit_request(kind: &str, arguments: &Value) -> Option<Value> {
+    let Value::Object(mut spec) = arguments.clone() else {
+        return None;
     };
     let ask_id = spec.remove("ask_id");
-    let kind = if tool == "ask_decision" {
-        "decision"
-    } else {
-        "plan"
-    };
     spec.insert("kind".to_owned(), json!(kind));
     if kind == "decision" {
         spec.entry("key".to_owned())
             .or_insert_with(|| json!("decision"));
     }
     let request = json!({"op": "submit", "spec": spec, "ask_id": ask_id});
-    if serde_json::to_vec(&request).map_or(0, |bytes| bytes.len()) > MAX_FRAME_BYTES {
+    let size = serde_json::to_vec(&request).ok()?.len();
+    (size <= MAX_FRAME_BYTES).then_some(request)
+}
+
+async fn submit(transport: &dyn AskTransport, tool: &str, arguments: &Value) -> ToolResult {
+    let kind = if tool == "ask_decision" {
+        "decision"
+    } else {
+        "plan"
+    };
+    let Some(request) = submit_request(kind, arguments) else {
         return ToolResult::err(error_text("invalid", None));
-    }
+    };
     let Some(reply) = exchange(transport, &request).await else {
         return ToolResult::err(UNAVAILABLE);
     };

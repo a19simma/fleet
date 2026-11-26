@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use fleet_core::ask::AskKind;
 use fleetd::agent_exec::{MISE_BINARY, MISE_OWNER_UID, exec_job, exec_tool_install};
+use fleetd::ask_cli::{self, SpecSource};
 use fleetd::ask_mcp::{PROGRESS_EVERY, SocketTransport, serve as serve_ask_mcp};
 use fleetd::broker::Denial;
 use fleetd::env_launcher::{DEFAULT_RUN_ROOT, exec_env_setup};
@@ -35,6 +37,39 @@ struct Cli {
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AskKindArg {
+    Decision,
+    Plan,
+}
+
+fn parse_spec_source(raw: &str) -> Result<SpecSource, String> {
+    SpecSource::parse(raw).ok_or_else(|| "expected `-` or `@<file>`".to_owned())
+}
+
+#[derive(Subcommand)]
+enum AskCommand {
+    /// Validate a spec and submit it. Prints `{"status":"ok","ask_id":...}` and exits 0; then
+    /// call `ask wait`. Exits 1 on no job socket, an invalid spec or a refusal.
+    Submit {
+        /// The kind of ask.
+        #[arg(long, value_enum)]
+        kind: AskKindArg,
+        /// The spec as JSON: `@<file>` or `-` for stdin.
+        #[arg(long, value_parser = parse_spec_source)]
+        spec: SpecSource,
+    },
+    /// Wait for the answer to one ask for at most 25 s. Exits 0 on a reply (read `outcome`), 75 while still
+    /// pending (call it again), 3 on expiry, 4 on cancel and 1 on a failure.
+    Wait {
+        /// The ask id `ask submit` printed.
+        ask_id: String,
+        /// Seconds to wait, at most 25.
+        #[arg(long, default_value_t = 25)]
+        timeout: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -62,6 +97,10 @@ enum Command {
     /// Serve the ask tools as a stdio MCP server for Claude Code. Reads `FLEET_JOB_ID`; exits 1
     /// when it is missing or malformed.
     AskMcp,
+    /// Submit a decision or a plan to the job's owner, or wait for its answer, from the shell.
+    /// Reads `FLEET_JOB_ID`. Prints one JSON line to stdout and a fixed error line to stderr.
+    #[command(subcommand)]
+    Ask(AskCommand),
     /// Fetch a web page through the daemon over the job socket and print its text. Takes one URL.
     /// Prints a fixed error line to stderr and exits 1 on any refusal or failure.
     Fetch {
@@ -162,6 +201,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::Askpass { prompt } => Ok(askpass_reply(&prompt)),
         Command::AskMcp => Ok(run_ask_mcp().await),
+        Command::Ask(command) => Ok(run_ask(command).await),
         Command::Fetch { args } => {
             let job_id = std::env::var_os(JOB_ID_ENV);
             let fetched = run_fetch(
@@ -269,6 +309,38 @@ async fn exchange(socket: &Path, service: ServiceName, request: &[u8]) -> std::i
     let mut stream = connect(socket, service, uid).await?;
     write_frame(&mut stream, request).await?;
     read_frame(&mut BufReader::new(stream)).await
+}
+
+fn job_socket() -> Option<PathBuf> {
+    std::env::var(JOB_ID_ENV)
+        .ok()
+        .and_then(|id| socket_path(Path::new(DEFAULT_RUN_DIR), &id))
+}
+
+async fn run_ask(command: AskCommand) -> ExitCode {
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
+    let code = match command {
+        AskCommand::Submit { kind, spec } => {
+            let kind = match kind {
+                AskKindArg::Decision => AskKind::Decision,
+                AskKindArg::Plan => AskKind::Plan,
+            };
+            ask_cli::submit(
+                job_socket(),
+                kind,
+                &spec,
+                &mut std::io::stdin(),
+                &mut out,
+                &mut err,
+            )
+            .await
+        }
+        AskCommand::Wait { ask_id, timeout } => {
+            ask_cli::wait(job_socket(), &ask_id, timeout, &mut out, &mut err).await
+        }
+    };
+    ExitCode::from(code)
 }
 
 async fn run_ask_mcp() -> ExitCode {

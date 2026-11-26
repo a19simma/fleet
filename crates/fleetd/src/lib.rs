@@ -14,6 +14,7 @@ pub mod agent_config;
 pub mod agent_exec;
 mod app;
 pub mod ask;
+pub mod ask_cli;
 pub mod ask_mcp;
 mod ask_text;
 pub mod askpass;

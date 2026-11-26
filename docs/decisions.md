@@ -1596,3 +1596,22 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: `answer` is a mutation and `rpc.write` needs the token.
 - Answer: the source refuses with PermissionDenied before any call leaves, so a route that forgot the token fails closed.
 - By: agent. Record: ADR-0104.
+## 2026-11-26: fleetd ask shell commands
+
+### How does an agent with no MCP reach the ask service?
+- Why it arose: the tools exist only as an MCP server, and a box agent that cannot load one has no path to the owner.
+- Options: a new socket service, a new CLI over the same `AskTransport`, or a hook.
+- Answer: `fleetd ask submit` and `fleetd ask wait` over the existing Job socket transport. No new auth or egress path. The spec is validated with `fleet_core::ask` before any send, and the request is built by the same function the MCP tools use.
+- By: agent. Record: ADR-0102.
+
+### Which exit codes does `ask wait` use?
+- Why it arose: the task fixes 0, 75 and "nonzero" for expired and cancelled.
+- Options: one nonzero code, or one per end state.
+- Answer: 3 for expired, 4 for cancelled, 1 for a refusal or transport failure. The reply JSON still goes to stdout for 3 and 4, so an expired decision shows its default option.
+- By: agent. Record: `docs/asks-phone-readiness.md`.
+
+### Does `install.sh` force `ask_enabled = true` into an existing config?
+- Why it arose: the same config merge serves `--claude-only` installs and operator-edited files.
+- Options: always set it, or set it only in a new config.
+- Answer: a new config only. An operator value stays. The sandbox image sets it, and a running box takes it with a new image pin.
+- By: agent. Record: `deploy/README.md`.
