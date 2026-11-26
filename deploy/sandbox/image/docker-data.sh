@@ -3,9 +3,17 @@ set -eu
 dev=${1:-/dev/docker-data}
 mnt=${2:-/var/lib/docker}
 [ -e "$dev" ] || { echo "docker-data: $dev is missing" >&2; exit 1; }
-if mountpoint -q "$mnt"; then
-  exit 0
-fi
+bind() {
+  src=$1
+  dst=$2
+  mode=$3
+  owner=$4
+  group=$5
+  install -d -m "$mode" -o "$owner" -g "$group" "$src"
+  install -d -m "$mode" -o "$owner" -g "$group" "$dst"
+  mountpoint -q "$dst" || mount --bind "$src" "$dst"
+}
+mount_docker() {
 rc=0
 signature=$(blkid -p "$dev") || rc=$?
 case $rc in
@@ -27,3 +35,7 @@ case $rc in
 esac
 install -d -m 0711 "$mnt"
 mount "$dev" "$mnt"
+}
+mountpoint -q "$mnt" || mount_docker
+bind "$mnt/jobs" "${3:-/var/lib/fleet/jobs}" 3770 fleetd fleet-work
+bind "$mnt/tools" "${4:-/var/lib/fleet/tools}" 0750 fleet-job fleet-work

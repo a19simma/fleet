@@ -6,6 +6,16 @@ Rust workspace: `fleetd` (box daemon), `fleet-server` (gRPC on Postgres), `fleet
 
 Run the project verify before every commit: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --no-fail-fast`, `cargo test --workspace --doc`, `mise run css:check` and the private-pattern scan below. Server tests need `DATABASE_URL` pointing at Postgres 17 (`#[sqlx::test]`).
 
+### Verify in a fleet job box
+
+A box has no Postgres and no docker for the agent. Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the nextest command below and the private-pattern scan, then commit. Skip `cargo test --workspace --doc` only if it runs past the job's time budget.
+
+```sh
+cargo nextest run --workspace --no-fail-fast -E 'not (package(fleet-server) or (binary_id(fleet-cli::it) and test(/^(parity_[a-z_]+|batch|catalog|profile)::/)) or (binary_id(fleetd::spawn) and test(/^journey_box_setup::/)))'
+```
+
+The scan is the `git grep` in the `private pattern scan` step of `.github/workflows/ci.yml`; copy it from there, since the pattern must not appear in a tracked file. It must print nothing. The filter drops every test that reads `DATABASE_URL`: all of `fleet-server`, the `fleet-cli` modules `parity_*`, `batch`, `catalog` and `profile`, and the `fleetd` `journey_box_setup` journey. Add a new Postgres-backed test module to the filter in the same commit. The GitHub mirror CI (`.github/workflows/ci.yml`) runs the full verify against Postgres after the push; the Forgejo `ci.yml` runs only the infra scripts and the UI checks, so a box job leaves the Postgres tests unrun until the mirror runs.
+
 ## Secrets in tasks
 
 A mise task that needs a secret runs its command through `fnox exec --`, as `mise run fleet` does. `mise exec` alone exports no fnox secrets here, and the `_.fnox-env` plugin is archived upstream. Keep secret values out of `mise.toml`; only names live in `fnox.toml` in plaintext.
@@ -32,6 +42,8 @@ The Fleet server behind `FLEET_SERVER_URL` (in `fnox.toml`) is the development i
 ## Git
 
 This file overrides the global "never push, create no tags" rule for this repo. An agent may push the default branch (`main`) to `origin` and create and push release tags (`vX.Y.Z`, matching `release.yml` and `image.yml`) without asking. The default branch only takes fast-forward merges of verified work. A tag points at a commit that passed the full verify.
+
+An agent in a fleet job never pushes, not even its job branch: commit on the job branch and `fleetd` pushes it.
 
 Everything else in the global git rule still holds: never force-push, never rewrite `main` history, never push any other branch to `origin`, never delete a tag, and run `git branch --show-current` before any commit.
 
