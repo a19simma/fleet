@@ -39,7 +39,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 | Push, server half | Absent. No `push_subscription` table, no VAPID key, no sender. The toggle's register callback returns false, so a subscription is dropped at once. | `ui/src/routes/(app)/decisions/+page.svelte:16`, `ui/src/lib/push.ts:38` |
 | `ReopenAsk` | `UNIMPLEMENTED` | `crates/fleet-server/src/service/ask.rs:358` |
 | Ask images | Refused while `IMAGES_ENABLED` is false | `crates/fleet-server/src/service/ask.rs:365` |
-| CLI `fleet asks`, `fleet answer` | Stubs that refuse with "asks are not built yet" | `crates/fleet-cli/src/ask.rs:15`, `crates/fleet-cli/src/ask.rs:22`, `crates/fleet-cli/src/lib.rs:2227` |
+| CLI `fleet ask list`, `show`, `answer` | Built. Needs a per-user API token; the shared client token is refused. Validates the answer with `fleet_core::ask` before sending and never sends `expired`. | `crates/fleet-cli/src/ask.rs`, `crates/fleet-cli/tests/it/ask.rs` |
 | Plan hook path | Not built (ADR-0102) | `docs/adr/0102-ask-job-channel.md` |
 
 ### Unmerged worktrees
@@ -52,7 +52,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 |---|---|---|---|---|
 | 1 | No gRPC `AskSource`. The UI calls `FleetAsks` nowhere. Needs generated stubs for `ask.proto`, a client in `FleetClients`, and a mapper from `AskSummary` and `AskVersion` JSON to the UI `Ask` type (children by `parent_ask_id`, history by version, state `superseded`). | Any real Ask on the phone | `ui/src/lib/server/asks/source.ts:23`, `ui/src/lib/server/rpc.ts:10`, `ui/src/lib/gen/fleet/v1/` | Over 100 lines. Not fixed. |
 | 2 | Box config has no `ask_enabled = true`. No Job offers the tools. | A real Job raising an Ask | `deploy/sandbox/image/Dockerfile:43`, `deploy/box/install.sh:175` | One line per box, but a new image pin. Decision below. |
-| 3 | No `fleet asks` or `fleet answer`. There is no way to list or answer a real Ask without the UI, so hops 5 to 10 cannot be checked from a terminal. | Verifying the server half without a phone | `crates/fleet-cli/src/ask.rs:15` | About 100 to 150 lines with tests. Not fixed. |
+| 3 | Fixed: `fleet ask list`, `fleet ask show` and `fleet ask answer` list and answer a real Ask from a terminal. Hops 5 to 10 can be checked without the UI. | Verifying the server half without a phone | `crates/fleet-cli/src/ask.rs` | Done. |
 | 4 | `viewport-fit=cover` missing, so every `env(safe-area-inset-*)` is 0 on iPhone and the home indicator covers the action bar. | A usable phone layout | `ui/src/app.html:5`, `ui/src/lib/components/ActionBar.svelte:16` | Fixed in this lane. |
 | 5 | Manifest lists only an SVG icon and the page has no `apple-touch-icon`. iOS ignores the SVG, so the installed app has no icon. Web Push on iOS needs the installed app. | Install and push | `ui/src/routes/manifest.webmanifest/+server.ts:9` | PNG assets plus a link tag. Needs image files. Not fixed. |
 | 6 | The gestures differ from ADR-0104. Up opens details, never steer. Left rejects a decision and opens reroll on a plan, and skip is key `s` or swipe down. Down defers. The card has `axes: 'x'`, so the main card has no vertical gesture. The ADR or the code must change. | Matching the spec | `ui/src/lib/components/ReviewStack.svelte:226`, `ui/src/lib/components/ReviewStack.svelte:234`, `ui/src/lib/components/ReviewStack.svelte:393` | Product decision. |
