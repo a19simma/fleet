@@ -1,6 +1,6 @@
 # Box guest log shipping to the server
 
-Status: Proposed 2026-11-26. Built in the server and CLI: `ReportBoxLog`, `GetBoxLogs`, the `failure_log` field of `ReportJobRequest`, migration `0079_box_log.sql`, the retention sweep and `fleet box logs`. Built in the box image: the boot log is group-readable by `fleet-log`. Not built: the fleetd shipper that calls `ReportBoxLog` and the fleetd side of the failure tail. The server tests need Postgres and were not run in the job box. Amends ADR-0055 and ADR-0087.
+Status: Proposed 2026-11-26. Built in the server and CLI: `ReportBoxLog`, `GetBoxLogs`, the `failure_log` field of `ReportJobRequest`, migration `0079_box_log.sql`, the retention sweep and `fleet box logs`. Built in the box image: the boot log is group-readable by `fleet-log`. Built in fleetd (`crates/fleetd/src/box_log`): the journal reader, the ring, the sender that calls `ReportBoxLog` and the failure tail on the terminal `FAILED` report, wired in `run_with_shell` for managed and own boxes. Not run on a live box. The server tests need Postgres and were not run in the job box. Amends ADR-0055 and ADR-0087.
 
 ## Context
 
@@ -19,6 +19,8 @@ The guest journal of a managed box (a Kata microVM, ADR-0087) never reaches the 
 - **`GetBoxLogs`** takes a per-user token. A user reads a box they own. An admin reads any box when the request names it. An empty name means the caller's only box with logs: two or more return `INVALID_ARGUMENT`, none returns `NOT_FOUND`. A box of another user and an unknown box both return `NOT_FOUND` with the same text. Filters: `job_id` returns only the tail attached to that job, `unit`, `since_seconds` (relative to the server clock) and `limit` (default 200, at most 1000, newest lines when more match). The reply lists lines oldest first. A session may call it as a read.
 - **CLI.** `fleet box logs [<name>] [--job ID] [--since DUR] [--unit U]` prints time, unit, level and text per line. `DUR` is a number with `s`, `m`, `h` or `d`.
 - **Log text is display only.** It never grants permission and no code path reads it to decide anything (ADR-0101).
+- **fleetd shipper.** fleetd follows the journal through one fixed `journalctl` argv (`--follow --output=json --all`, a field list and one `-u` per unit pattern), with no job-controlled argument. The only value from the journal that reaches an argv is the resume cursor, and only when it matches `[A-Za-z0-9=;_-]` up to 512 bytes. The reader starts before enrolment and keeps lines in a 256 KiB ring that drops its oldest line when full. The sender starts after enrolment and sends one `ReportBoxLog` per unit every 5 seconds on the box token, at most 8 per tick, with a 10 second timeout. A failed send puts the batch back, and the next wait is the longer of 5 seconds and a jittered backoff that only a successful send resets. A refused batch (`INVALID_ARGUMENT`, `PERMISSION_DENIED`) is dropped. The unit map is `fleetd.service` to `FLEETD`; `fleet-agent@`, `fleet-env@` and `fleet-tool-install@` to `JOB`; `box-enroll.service` to `ENROL`; `dockerd.service` and `docker.service` to `DOCKERD`; `box-bootlog.service` and `docker-data.service` to `BOOT`. A line from pid 1 about a unit (`_SYSTEMD_UNIT=init.scope`) maps through its `UNIT` field. Priority 0 to 3 is `ERROR`, 4 `WARN`, 7 `DEBUG`, anything else `INFO`. fleetd needs the `systemd-journal` group to read other units: `SupplementaryGroups=systemd-journal` in both fleetd unit files. That group reads the whole journal, not only the mapped units. The reader skips an entry over 64 KiB and decodes a binary message lossily.
+- **fleetd failure tail.** The runner keeps the last 100 lines per job unit (16 jobs) and the last 100 lines of `fleetd.service`. A terminal `FAILED` report carries the job unit tail, else the `fleetd.service` tail, cut to 100 lines and 64 KiB and redacted again with the job's redactor. A job that fails before its unit starts, such as "workspace could not be prepared", therefore carries the daemon lines around the failure, which include the warning with the clone detail. fleetd adds no line of its own and puts no prompt text in one.
 - **Boot log readable by the box user.** `box-bootlog.sh` writes `/var/log/fleet/boot.log` in a root-owned directory (`root:fleet-log`, 0750) that the box user cannot write, with mode 0640 and group `fleet-log`. A script running as root on a path inside a box-writable directory followed a planted symlink (SEC-002), so the log moved out of `/home/box`; the script also removes a symlink at the log and tmp paths and writes with `install` and `chgrp -h`. The log lives on the container filesystem and does not survive a pod restart; the home volume copy did. The boot log is not redacted: it holds unit status, environment variable names and file sizes, never values, and the box user, who is group-readable, can read all of it (SEC-004). `sysusers.d` creates the group and the image adds the box user to it. The Job account and `fleetd` are not members: neither needs to read the boot log, and a compromised Job gains nothing from it.
 
 ## Alternatives rejected
@@ -30,8 +32,10 @@ The guest journal of a managed box (a Kata microVM, ADR-0087) never reaches the 
 
 ## Not built
 
-- The fleetd shipper: unit selection, cursor, batching, backoff and the journal group fleetd needs to read other units.
-- The fleetd attach of the failure tail to `fail_job` reports.
+- A persistent journal cursor: a fleetd restart re-reads the last 200 lines of the mapped units and ships them again.
+- Level from the message text: `fleetd` logs to stderr, so its lines carry journal priority 6 and show as `INFO`.
+- A final flush at shutdown: lines still in the ring when fleetd stops are lost.
+- Shipping from a static box (`FLEET_TOKEN`, no enrolment).
 - A web page for the logs.
 - A per-box report rate limit. The byte budget bounds storage, and a box can still write the budget repeatedly inside the sweep period.
 
@@ -40,4 +44,5 @@ The guest journal of a managed box (a Kata microVM, ADR-0087) never reaches the 
 - Inferred, not part of the design: a box that reports a line the redactor cannot match (an encoded secret, one split over two lines, or one with no known shape) stores it. The redactor does not catch base64, URL-encoded or split forms.
 - Inferred, not part of the design: the size trim runs on every write and sums the unattached rows of one box, so a box at its budget pays one windowed delete per report.
 - Unverified: the migration, the store queries and the server tests ran only through `cargo check` and clippy in the job box, which has no Postgres.
+- Unverified: the shipper ran only against a fake journal source and a fake sink. Not run against a real `journalctl`, a real `systemd-journal` group or the server.
 - Unverified: group membership of the box user after `useradd --groups fleet-login,fleet-log` on a real image build.

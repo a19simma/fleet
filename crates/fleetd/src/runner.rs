@@ -932,6 +932,7 @@ pub struct AgentRunner<R> {
     pub(crate) publishing: Mutex<HashMap<String, Arc<JobPublish>>>,
     asks: Option<AskGates>,
     refresher: Option<Arc<dyn LoginRefresh>>,
+    failure_tail: Option<Arc<crate::box_log::BoxLogBuffer>>,
 }
 
 #[derive(Debug, Default)]
@@ -1001,6 +1002,7 @@ impl<R: Reporter> AgentRunner<R> {
             redactor,
             credentials: None,
             job_redactors: Mutex::new(HashMap::new()),
+            failure_tail: None,
             carries: Mutex::new(HashMap::new()),
             phases: Mutex::new(HashMap::new()),
             asks: None,
@@ -1027,6 +1029,26 @@ impl<R: Reporter> AgentRunner<R> {
     pub fn with_login_refresh_opt(mut self, refresher: Option<Arc<dyn LoginRefresh>>) -> Self {
         self.refresher = refresher;
         self
+    }
+
+    /// Attaches the last lines of the unit that ran a failed job, from `buffer`, to its terminal
+    /// `FAILED` report. A job whose unit never started gets the daemon's own last lines.
+    #[must_use]
+    pub fn with_failure_tail(mut self, buffer: Option<Arc<crate::box_log::BoxLogBuffer>>) -> Self {
+        self.failure_tail = buffer;
+        self
+    }
+
+    fn failure_source(&self, job: &Job) -> Option<FailureSource> {
+        let buffer = Arc::clone(self.failure_tail.as_ref()?);
+        let own = self
+            .job_redactors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&job.job_id)
+            .cloned();
+        let redactor = own.map_or_else(|| self.redactor.clone(), |own| self.redactor.merged(&own));
+        Some(FailureSource { buffer, redactor })
     }
 
     /// Captures a timing breakdown of each job and reports it through `wiring` just before the
@@ -1570,7 +1592,7 @@ impl<R: Reporter> AgentRunner<R> {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&Self::carry_key(job))
             .unwrap_or_default();
-        let stream = Stream::new(
+        let mut stream = Stream::new(
             &self.reporter,
             job,
             self.config.terminal_report_timeout,
@@ -1580,6 +1602,7 @@ impl<R: Reporter> AgentRunner<R> {
         );
         stream.feed().record(self.take_phases(job));
         self.feed_notes(job, &stream);
+        stream.failure = self.failure_source(job);
         stream
     }
 
@@ -1711,6 +1734,7 @@ impl<R: Reporter> AgentRunner<R> {
         );
         stream.feed().record(self.take_phases(job));
         self.feed_notes(job, &stream);
+        stream.failure = self.failure_source(job);
         let result = self
             .run_stream(job, cwd, shutdown, &mut stream, launch)
             .await;
@@ -3043,6 +3067,12 @@ struct Stream<'a, R> {
     limits: LimitSink,
     session: Option<String>,
     auth: AuthWatch,
+    failure: Option<FailureSource>,
+}
+
+struct FailureSource {
+    buffer: Arc<crate::box_log::BoxLogBuffer>,
+    redactor: Redactor,
 }
 
 /// True when `job` runs under a runner whose output the telemetry parser reads: Claude, and every
@@ -3118,6 +3148,7 @@ impl<'a, R: Reporter> Stream<'a, R> {
             limits: carry.limits.unwrap_or_default(),
             session: None,
             auth: AuthWatch::default(),
+            failure: None,
         }
     }
 
@@ -3504,6 +3535,15 @@ impl<'a, R: Reporter> Stream<'a, R> {
         request.pr_url = end.pr_url;
         request.verdict = end.verdict;
         request.ci = end.ci;
+        request.failure_log = self
+            .failure
+            .as_ref()
+            .filter(|_| end.state == JobState::Failed)
+            .and_then(|source| {
+                source
+                    .buffer
+                    .failure_tail(&self.job.job_id, &source.redactor)
+            });
         let drained = self.limits.drain();
         request.error_class = end
             .class
