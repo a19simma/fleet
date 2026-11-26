@@ -1788,3 +1788,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: the reconciler rolls one idle `ready` box per pass: tokens close, the row goes `creating` with the pod cleared, the pod is deleted and recreated through the resume tail. The set of rolls in flight lives in memory, so no migration and no lifecycle dependency. A crash mid-roll fails the row as an interrupted create.
 - Answer: any `QUEUED` or `RUNNING` Job or open shell blocks the roll, so a box parked on an Ask keeps its old image until the Job ends. `FLEET_BOXES_ROLL_IMAGE` is on by default. `fleet box status` shows `image_pending`. Delete then add does not reuse the home volume.
 - By: agent. Record: ADR-0130.
+
+### Where does the image roll keep its state, and when does it give up?
+- Why it arose: review of the roll found that the in-memory marker made a restart mid-roll fail the row as an interrupted create and start the home expiry, that the busy check and the roll were separate steps, that a roll could retry forever and that a pod with no readable image never rolled.
+- Answer: migration `0081` adds `roll_started_at`, `roll_from_uid` and `roll_attempts` to `managed_box`, and the row is the marker. `begin_roll` locks the row `FOR UPDATE` and checks Jobs and shells inside the transaction. A Job claim takes the row `FOR SHARE` and returns no Job while the roll runs.
+- Answer: a roll fails the row as `roll_failed` after 900 seconds or 8 attempts and leaves the home volume clock unstarted. A pod with no image or no digest counts as drifted. A listed pod with a new UID and the pinned digest is recorded, not deleted.
+- By: agent. Record: ADR-0130. Replaces the in-memory marker of the entry above.

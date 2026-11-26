@@ -76,11 +76,6 @@ UPDATE credentials c SET login_state = 'auth_failed', login_checked_at = now() \
 FROM managed_box b WHERE b.id = $1 AND c.user_id = b.owner_user_id AND c.login_box = b.name \
 AND c.kind = 'claude_login' AND c.tombstoned_at IS NULL AND c.login_state IS DISTINCT FROM 'auth_failed'";
 
-const ROLL_BLOCKED: &str = "\
-SELECT EXISTS (SELECT 1 FROM managed_box b JOIN jobs j ON j.box = b.name \
-AND j.user_id = b.owner_user_id AND j.state IN ('QUEUED', 'RUNNING') WHERE b.id = $1) \
-OR EXISTS (SELECT 1 FROM shell_session s WHERE s.managed_box_id = $1 AND s.ended_at IS NULL)";
-
 const ACTIVE_POD: &str = "\
 SELECT EXISTS (SELECT 1 FROM managed_box WHERE id = $1 \
 AND state IN ('requested', 'creating', 'starting', 'ready', 'draining'))";
@@ -202,19 +197,6 @@ impl Lifecycle {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    /// Whether an image roll must wait for the box: a Job that is `QUEUED` or `RUNNING` on it,
-    /// which includes one parked on an open Ask, or an open shell. Idle timers do not count.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ManagedBoxError::Db`].
-    pub async fn roll_blocked(&self, box_id: i64) -> Result<bool, ManagedBoxError> {
-        Ok(sqlx::query_scalar(ROLL_BLOCKED)
-            .bind(box_id)
-            .fetch_one(&self.pool)
-            .await?)
     }
 
     /// Whether the box row holds or is making a pod.

@@ -129,12 +129,12 @@ pub struct PodInfo {
 impl PodInfo {
     /// Whether the pod runs another image than `configured`. Only the `sha256:` digest is
     /// compared, so a webhook that rewrites the repository does not count. A pod with no image
-    /// or no digest is never drifted.
+    /// or no digest counts as drifted: the box cannot be shown to run the configured image.
     pub fn drifted_from(&self, configured: &ImageRef) -> bool {
         self.image
             .as_deref()
             .and_then(|image| image.split_once('@'))
-            .is_some_and(|(_, digest)| digest != configured.digest())
+            .is_none_or(|(_, digest)| digest != configured.digest())
     }
 }
 
@@ -261,8 +261,8 @@ mod tests {
         assert!(on(format!("registry.example.org/box@sha256:{}", hex('b'))));
         assert!(!on(format!("registry.example.org/box@sha256:{}", hex('a'))));
         assert!(!on(format!("mirror.example.net/other@sha256:{}", hex('a'))));
-        assert!(!on("registry.example.org/box:latest".to_owned()));
-        assert!(!pod(None).drifted_from(&configured));
+        assert!(on("registry.example.org/box:latest".to_owned()));
+        assert!(pod(None).drifted_from(&configured));
     }
 
     #[test]

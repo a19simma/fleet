@@ -816,17 +816,21 @@ async fn an_open_shell_holds_the_roll(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn a_pod_with_an_unknown_image_is_never_rolled(pool: PgPool) {
+async fn a_pod_with_an_unreadable_image_is_rolled(pool: PgPool) {
     let rig = rig_with(pool, false, 10);
     let alice = user(&rig, "alice").await;
     rig.fake.set_create_image(None);
     let row = ready(&rig, alice).await;
     assert!(rig.fake.set_phase(row.name.as_str(), PodPhase::Running));
+    rig.fake.set_create_image(Some(&new_image()));
 
     let report = rig.manager.reconcile_once().await.unwrap();
-    assert!(report.is_quiet(), "{report:?}");
-    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Ready);
-    assert!(!rig.manager.image_pending(row.id));
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert_eq!(
+        pod_image(&rig, row.name.as_str()).await.as_deref(),
+        Some(new_image().as_str())
+    );
 }
 
 #[sqlx::test]
@@ -912,4 +916,108 @@ async fn a_busy_box_of_another_user_is_skipped_and_left_untouched(pool: PgPool) 
     assert_eq!(rig.fake.pod_uid(busy.name.as_str()).unwrap(), busy_uid);
     assert_eq!(open_tokens(&rig, &busy).await, 1);
     assert_eq!(job_state(&rig, "job-1").await, "RUNNING");
+}
+
+fn second_manager(rig: &Rig) -> BoxManager<Shared> {
+    BoxManager::new(
+        rig.pool.clone(),
+        Shared(Arc::clone(&rig.fake)),
+        config(false),
+    )
+    .with_slots(10)
+    .with_resume_backoff(Duration::from_millis(1), Duration::from_millis(1))
+}
+
+async fn stalled_roll(rig: &Rig, owner: OwnerId) -> ManagedBox {
+    let row = drifted_ready(rig, owner).await;
+    rig.fake
+        .inject_error(Op::CreatePod, PlatformError::QuotaExceeded);
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.errors, 1, "{report:?}");
+    assert_eq!(state(rig, row.id).await, ManagedBoxState::Creating);
+    row
+}
+
+#[sqlx::test]
+async fn a_roll_survives_a_restart_of_the_server(pool: PgPool) {
+    let rig = rig_with(pool, true, 10);
+    let alice = user(&rig, "alice").await;
+    let row = stalled_roll(&rig, alice).await;
+
+    let restarted = second_manager(&rig);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = restarted.reconcile_once().await.unwrap();
+    assert_eq!(report.failed_start, 0, "{report:?}");
+    assert_eq!(report.rolled, 1, "{report:?}");
+    assert_eq!(state(&rig, row.id).await, ManagedBoxState::Starting);
+    assert!(rig.fake.has_home_pvc(bid(&row)));
+    let clocks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM box_volume WHERE box_id = $1 AND home_expires_at IS NOT NULL",
+    )
+    .bind(row.id)
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(clocks, 0);
+}
+
+#[sqlx::test]
+async fn a_roll_that_keeps_failing_fails_the_row_and_frees_the_next_box(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let bob = user(&rig, "bob").await;
+    let stuck = stalled_roll(&rig, alice).await;
+    let next = drifted_ready(&rig, bob).await;
+    sqlx::query("UPDATE managed_box SET roll_attempts = 8 WHERE id = $1")
+        .bind(stuck.id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.failed_start, 1, "{report:?}");
+    let failed = rig.boxes.get(stuck.id).await.unwrap().unwrap();
+    assert_eq!(failed.state, ManagedBoxState::FailedStart);
+    assert_eq!(failed.retire_reason.as_deref(), Some("roll_failed"));
+    assert!(rig.fake.has_home_pvc(bid(&stuck)));
+    assert_eq!(state(&rig, next.id).await, ManagedBoxState::Starting);
+}
+
+#[sqlx::test]
+async fn a_new_pod_whose_record_failed_is_recorded_not_deleted(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = stalled_roll(&rig, alice).await;
+    let spec = BoxSpec::new(row.name.as_str(), row.id, alice.get()).unwrap();
+    let created = rig.fake.create_pod(&spec).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = rig.manager.reconcile_once().await.unwrap();
+    assert_eq!(report.rolled, 1, "{report:?}");
+    let recorded = rig.boxes.get(row.id).await.unwrap().unwrap();
+    assert_eq!(recorded.state, ManagedBoxState::Starting);
+    assert_eq!(recorded.pod_uid.as_deref(), Some(created.uid.as_str()));
+    assert_eq!(rig.fake.pod_uid(row.name.as_str()).unwrap(), created.uid);
+}
+
+#[sqlx::test]
+async fn a_job_claim_gets_nothing_while_the_box_rolls(pool: PgPool) {
+    let rig = rig_with(pool, false, 10);
+    let alice = user(&rig, "alice").await;
+    let row = stalled_roll(&rig, alice).await;
+    sqlx::query(
+        "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, user_id) \
+         VALUES ('job-q', 'p', 'r', 'main', 'b', false, 'QUEUED', $1)",
+    )
+    .bind(alice.get())
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    let claimed = Store::new(rig.pool.clone())
+        .claim_job_for(&BoxName::new(row.name.as_str()).unwrap(), Some(alice.get()))
+        .await
+        .unwrap();
+    assert!(claimed.is_none());
+    assert_eq!(job_state(&rig, "job-q").await, "QUEUED");
 }
