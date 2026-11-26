@@ -1069,6 +1069,7 @@ fn run_config(
 ) -> Result<RunConfig, Error> {
     let mut run = agent_binaries(config);
     run.jobs_dir = Some(config.jobs_dir.clone());
+    run.baked_rust = Some(PathBuf::from(crate::tools::BAKED_RUST_DIR)).filter(|dir| dir.is_dir());
     run.job_gid = job_gid(config)?;
     run.login_access = login_access(config)?;
     run.busy_logins = busy_logins;

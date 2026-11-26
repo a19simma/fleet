@@ -976,6 +976,11 @@ pub const RUSTUP_SUBDIR: &str = "rustup";
 
 const RUSTUP_TOOLCHAINS: &str = "toolchains";
 
+/// The toolchain directory the box image bakes in (ADR-0124), a symlink to the pinned rustup toolchain.
+///
+/// Its `bin` holds `cargo` and `rustc`, which the image also links into `/usr/local/bin`.
+pub const BAKED_RUST_DIR: &str = "/opt/rust/toolchain";
+
 /// Name of the per-job `CARGO_TARGET_DIR` inside the agent home.
 pub const CARGO_TARGET_DIR: &str = "cargo-target";
 
