@@ -37,7 +37,7 @@ pub const MAX_BOX_TOKEN_DAYS: u32 = fleet_core::box_token::MAX_DAYS;
 /// The longest per-Box token label in characters.
 pub const MAX_BOX_TOKEN_LABEL_CHARS: usize = fleet_core::box_token::MAX_LABEL_CHARS;
 
-pub(crate) const TOKEN_PREFIX: &str = "flt_";
+pub(crate) const TOKEN_PREFIX: &str = fleet_core::API_TOKEN_PREFIX;
 const RANDOM_BYTES: usize = 32;
 const SETUP_LOCK: i64 = 0x4655_5345_5253;
 

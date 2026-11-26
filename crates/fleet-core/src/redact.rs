@@ -22,6 +22,13 @@ pub const BOX_TOKEN_PREFIX: &str = "fbx_";
 /// The hex digits after [`BOX_TOKEN_PREFIX`] in a per-Box token.
 pub const BOX_TOKEN_HEX_LEN: usize = 64;
 
+/// The prefix of a per-user API token.
+pub const API_TOKEN_PREFIX: &str = "flt_";
+
+/// Fewest characters after a provider prefix, or in a bearer value, that
+/// [`Redactor::with_common_shapes`] counts as a credential.
+pub const SHAPE_MIN_BODY: usize = 16;
+
 /// Text that replaces a scrubbed value.
 pub const PLACEHOLDER: &str = "[REDACTED]";
 
@@ -45,6 +52,7 @@ pub struct Redactor {
     skipped: Vec<String>,
     installation_tokens: bool,
     box_tokens: bool,
+    common_shapes: bool,
 }
 
 impl std::fmt::Debug for Redactor {
@@ -54,6 +62,7 @@ impl std::fmt::Debug for Redactor {
             .field("skipped_keys", &self.skipped)
             .field("installation_tokens", &self.installation_tokens)
             .field("box_tokens", &self.box_tokens)
+            .field("common_shapes", &self.common_shapes)
             .finish()
     }
 }
@@ -100,6 +109,7 @@ impl Redactor {
             skipped,
             installation_tokens: false,
             box_tokens: false,
+            common_shapes: false,
         }
     }
 
@@ -122,6 +132,18 @@ impl Redactor {
     #[must_use]
     pub const fn with_box_tokens(mut self) -> Self {
         self.box_tokens = true;
+        self
+    }
+
+    /// Also masks credentials by shape: a per-user API token ([`API_TOKEN_PREFIX`] and 64 hex
+    /// digits), `sk-ant-` keys, GitHub `ghp_`, `gho_`, `ghu_`, `ghr_` and `github_pat_` tokens,
+    /// JSON web tokens (three dot-separated base64url parts, the first starting `eyJ`) and the
+    /// value after `Bearer `. Each needs at least [`SHAPE_MIN_BODY`] body characters. A secret
+    /// split over two strings or two lines is not matched. The flag survives
+    /// [`Redactor::merged`] and a clone.
+    #[must_use]
+    pub const fn with_common_shapes(mut self) -> Self {
+        self.common_shapes = true;
         self
     }
 
@@ -151,6 +173,7 @@ impl Redactor {
             skipped,
             installation_tokens: self.installation_tokens || other.installation_tokens,
             box_tokens: self.box_tokens || other.box_tokens,
+            common_shapes: self.common_shapes || other.common_shapes,
         }
     }
 
@@ -196,6 +219,9 @@ impl Redactor {
         }
         if self.box_tokens {
             box_token_ranges(input, &mut ranges);
+        }
+        if self.common_shapes {
+            common_shape_ranges(input, &mut ranges);
         }
         if ranges.is_empty() {
             return Cow::Borrowed(input);
@@ -275,6 +301,83 @@ fn box_token_ranges(input: &str, ranges: &mut Vec<(usize, usize)>) {
         }
         from = body;
     }
+}
+
+fn run_len(input: &str, from: usize, accept: impl Fn(u8) -> bool) -> usize {
+    input
+        .get(from..)
+        .map_or(0, |rest| rest.bytes().take_while(|b| accept(*b)).count())
+}
+
+fn prefixed_ranges(
+    input: &str,
+    prefix: &str,
+    accept: impl Fn(u8) -> bool,
+    min_body: usize,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut from = 0;
+    while let Some(found) = input.get(from..).and_then(|rest| rest.find(prefix)) {
+        let start = from + found;
+        let begin = start + prefix.len();
+        let run = run_len(input, begin, &accept);
+        if run >= min_body {
+            ranges.push((start, begin + run));
+        }
+        from = begin + run;
+    }
+}
+
+fn url_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn jwt_ranges(input: &str, ranges: &mut Vec<(usize, usize)>) {
+    let mut from = 0;
+    while let Some(found) = input.get(from..).and_then(|rest| rest.find("eyJ")) {
+        let start = from + found;
+        let first = run_len(input, start, url_safe);
+        let dot = start + first;
+        let mut end = dot;
+        let mut parts = 1;
+        while parts < 3 && input.as_bytes().get(end) == Some(&b'.') {
+            let run = run_len(input, end + 1, url_safe);
+            if run == 0 {
+                break;
+            }
+            end += 1 + run;
+            parts += 1;
+        }
+        if parts == 3 && first >= 8 {
+            ranges.push((start, end));
+        }
+        from = start + first.max(1);
+    }
+}
+
+fn bearer_ranges(input: &str, ranges: &mut Vec<(usize, usize)>) {
+    let mut from = 0;
+    while let Some(found) = input.get(from..).and_then(|rest| rest.find("Bearer ")) {
+        let begin = from + found + "Bearer ".len();
+        let run = run_len(input, begin, |b| {
+            url_safe(b) || matches!(b, b'.' | b'~' | b'+' | b'/' | b'=')
+        });
+        if run >= SHAPE_MIN_BODY {
+            ranges.push((begin, begin + run));
+        }
+        from = begin + run;
+    }
+}
+
+fn common_shape_ranges(input: &str, ranges: &mut Vec<(usize, usize)>) {
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    prefixed_ranges(input, API_TOKEN_PREFIX, hex, BOX_TOKEN_HEX_LEN, ranges);
+    prefixed_ranges(input, "sk-ant-", url_safe, SHAPE_MIN_BODY, ranges);
+    for prefix in ["ghp_", "gho_", "ghu_", "ghr_", "github_pat_"] {
+        prefixed_ranges(input, prefix, url_safe, SHAPE_MIN_BODY, ranges);
+    }
+    jwt_ranges(input, ranges);
+    bearer_ranges(input, ranges);
 }
 
 fn installation_token_ranges(input: &str, ranges: &mut Vec<(usize, usize)>) {
@@ -629,5 +732,37 @@ mod tests {
         Redactor::new(["tok-123456789"]).redact_envelope(&mut env);
         assert_eq!(env.payload["raw"]["prompt"], "use [REDACTED] now");
         assert_eq!(env.session_id.as_deref(), Some("[REDACTED]"));
+    }
+
+    #[test]
+    fn the_common_shape_mode_masks_each_shape_and_leaves_plain_text() {
+        let hex = "0123456789abcdef".repeat(4);
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl";
+        let cases = [
+            format!("flt_{hex}"),
+            "sk-ant-api03-abcdefghijklmnop".to_owned(),
+            "ghp_abcdefghijklmnop1234".to_owned(),
+            "gho_abcdefghijklmnop1234".to_owned(),
+            "github_pat_11ABCDEFG0abcdefghij_klmnop".to_owned(),
+            jwt.to_owned(),
+        ];
+        let on = Redactor::default().with_common_shapes();
+        for secret in &cases {
+            assert_eq!(
+                on.redact_str(&format!("a {secret} b")),
+                format!("a {PLACEHOLDER} b")
+            );
+        }
+        assert_eq!(
+            on.redact_str("Authorization: Bearer abcdef0123456789abcd"),
+            format!("Authorization: Bearer {PLACEHOLDER}")
+        );
+        let plain = "flt_short sk-ant-x ghp_ eyJ.a.b Bearer short plain text";
+        assert_eq!(on.redact_str(plain), plain);
+        assert_eq!(Redactor::default().redact_str(&cases[1]), cases[1]);
+        assert_eq!(
+            on.merged(&Redactor::default()).redact_str(&cases[1]),
+            PLACEHOLDER
+        );
     }
 }

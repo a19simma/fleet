@@ -19,6 +19,19 @@ pub const BOX_LOG_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 /// Bytes of unattached line text kept per box: 5 MiB.
 pub const BOX_LOG_MAX_BYTES_PER_BOX: u64 = 5 * 1024 * 1024;
 
+/// Bytes each stored line is charged at least, so empty and one-byte lines cannot hold millions
+/// of rows inside the byte budget. The SQL of the box log store holds the same number.
+pub const BOX_LOG_ROW_FLOOR_BYTES: u64 = 64;
+
+/// Most unattached rows kept per box.
+pub const BOX_LOG_MAX_ROWS_PER_BOX: u64 = 20_000;
+
+/// Most bytes of failure tail kept per user, charged with [`BOX_LOG_ROW_FLOOR_BYTES`].
+pub const BOX_LOG_MAX_TAIL_BYTES_PER_USER: u64 = 5 * 1024 * 1024;
+
+/// Most failure tail rows kept per user.
+pub const BOX_LOG_MAX_TAIL_ROWS_PER_USER: u64 = 20_000;
+
 /// Lines a read returns when the request names no limit.
 pub const DEFAULT_BOX_LOG_READ_LINES: u32 = 200;
 
