@@ -53,8 +53,8 @@ pub enum BackupAction {
         #[arg(allow_hyphen_values = true)]
         name: Option<String>,
     },
-    /// Delete every backup of yours for a box name, including those of deleted boxes with that
-    /// name. Needs no live box, so name it.
+    /// Delete every backup of yours for the named box. The box may be deleted, so name it when
+    /// you have no live box.
     Purge {
         /// Box name. Without it, your only live box.
         #[arg(allow_hyphen_values = true)]
@@ -65,7 +65,7 @@ pub enum BackupAction {
 /// Which backup a restore reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// The newest backup of yours for the box name.
+    /// The newest backup of yours across all your boxes, deleted ones included.
     Latest,
     /// The backup with this id.
     Id(u64),
@@ -104,6 +104,7 @@ fn refuse(status: &Status, op: &Refusals) -> CliError {
         Code::FailedPrecondition if status.message() == BOX_BACKUP_KEY_OFF_TEXT => {
             "box backup is not configured on this server"
         }
+        Code::Aborted => op.aborted,
         Code::FailedPrecondition => op.precondition,
         Code::DeadlineExceeded => op.timed_out,
         Code::ResourceExhausted => "the login files are too large to back up",
@@ -118,19 +119,22 @@ struct Refusals {
     not_found: &'static str,
     precondition: &'static str,
     timed_out: &'static str,
+    aborted: &'static str,
     failed: &'static str,
 }
 
 const BACKUP_REFUSALS: Refusals = Refusals {
     not_found: "backup refused: you have no such box",
-    precondition: "backup refused: the box is busy or not ready, it needs no running Job and no open shell",
+    precondition: "backup refused: the box is busy or not ready, it needs no running Job, no open shell and no pending task",
+    aborted: "backup failed: the box could not finish the task",
     timed_out: "backup refused: the box did not take the task in time, is it online?",
     failed: "backup failed",
 };
 
 const RESTORE_REFUSALS: Refusals = Refusals {
-    not_found: "restore refused: no backup of yours matches, list them with: fleet box backup list",
+    not_found: "restore refused: no such box or backup of yours, list backups with: fleet box backup list",
     precondition: "restore refused: the box is busy or not ready, it needs no running Job and no open shell",
+    aborted: "restore failed: the box could not finish the task",
     timed_out: "restore refused: the box did not take the task in time, is it online?",
     failed: "restore failed",
 };
@@ -138,6 +142,7 @@ const RESTORE_REFUSALS: Refusals = Refusals {
 const PLAIN_REFUSALS: Refusals = Refusals {
     not_found: "you have no such box",
     precondition: "the request was refused",
+    aborted: "the request failed",
     timed_out: "the request failed",
     failed: "the request failed",
 };

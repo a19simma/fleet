@@ -25,4 +25,4 @@ pub const MAX_BOX_BACKUPS_IN_FLIGHT: usize = 8;
 
 /// The `FAILED_PRECONDITION` text of every backup RPC while the server has no backup key. The
 /// server sends it and the CLI matches it, so the CLI can tell this refusal from a busy box.
-pub const BOX_BACKUP_KEY_OFF_TEXT: &str = "box backup is not configured on this server";
+pub const BOX_BACKUP_KEY_OFF_TEXT: &str = "box backups are off: the server has no backup key";

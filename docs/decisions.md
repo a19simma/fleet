@@ -1876,7 +1876,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### How does the CLI tell a server without a backup key from a busy box?
 - Why it arose: the contract answers both with `FAILED_PRECONDITION` and a fixed message, and names no shared text for either, so the CLI cannot choose between "not configured" and "busy" by code alone.
 - Options: treat every `FAILED_PRECONDITION` as one refusal that lists both causes; add a shared constant in `fleet-core` that the server sends and the CLI matches.
-- Answer: `fleet_core::box_backup::BOX_BACKUP_KEY_OFF_TEXT`. The CLI prints "not configured" for that exact message and "busy or not ready" for any other `FAILED_PRECONDITION`. The server lane must send the constant. The proto is unchanged.
+- Answer: `fleet_core::box_backup::BOX_BACKUP_KEY_OFF_TEXT`, which the server now sends through its `BackupError::Off` text. The CLI prints "not configured" for that exact message and "busy or not ready" for any other `FAILED_PRECONDITION`. The server lane must send the constant. The proto is unchanged.
 - By: agent. Record: ADR-0131.
 
 ### Which box does a backup command use, and how long does it wait?
