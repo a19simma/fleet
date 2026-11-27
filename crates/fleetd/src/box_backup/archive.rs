@@ -184,13 +184,38 @@ impl Place {
     }
 }
 
-/// A failed collect and the class of the entry it stopped on.
+/// The stage of a restore that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Making the staging directory.
+    Staging,
+    /// Unpacking the archive into staging.
+    Unpack,
+    /// Moving the entries into the home.
+    Install,
+}
+
+impl Step {
+    /// The fixed word the restore child prints and fleetd logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staging => "staging",
+            Self::Unpack => "unpack",
+            Self::Install => "install",
+        }
+    }
+}
+
+/// A failed collect or restore and the class of the entry it stopped on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure {
-    /// Why the collect stopped.
+    /// Why it stopped.
     pub error: BackupError,
     /// Where it stopped, when an entry caused it.
     pub place: Option<Place>,
+    /// The restore stage that failed. Always `None` for a collect.
+    pub step: Option<Step>,
 }
 
 /// Writes the archive of the `.claude*` entries of `home` to `out`.
@@ -234,7 +259,11 @@ pub fn collect_placed(home: &Path, limits: &Limits, out: impl Write) -> Result<u
     let place = writer.place;
     walked
         .and_then(|()| finish(writer))
-        .map_err(|error| Failure { error, place })
+        .map_err(|error| Failure {
+            error,
+            place,
+            step: None,
+        })
 }
 
 fn collect_into<W: Write>(writer: &mut Writer<W>, home: &Path) -> Result<(), BackupError> {
@@ -725,16 +754,38 @@ fn identity(meta: &fs::Metadata) -> String {
 ///
 /// [`BackupError::Io`] when a rename or a write fails.
 pub fn install(staging: &Path, home: &Path) -> Result<(), BackupError> {
+    install_placed(staging, home).map_err(|failure| failure.error)
+}
+
+/// Like [`install`], and a failure also names the [`Place`] of the entry whose rename failed.
+///
+/// # Errors
+///
+/// The [`Failure`] of the rename or write that stopped the install.
+pub fn install_placed(staging: &Path, home: &Path) -> Result<(), Failure> {
+    let failed = |err: io::Error, name: &std::ffi::OsStr| Failure {
+        error: BackupError::Io(err.kind()),
+        place: Some(Place::of(&name.to_string_lossy())),
+        step: Some(Step::Install),
+    };
     let (new, old, ids) = (staging.join(NEW), staging.join(OLD), staging.join(IDS));
-    let mut names: Vec<std::ffi::OsString> = fs::read_dir(&new)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<Result<_, _>>()?;
+    let other = |err: io::Error| Failure {
+        error: BackupError::Io(err.kind()),
+        place: None,
+        step: Some(Step::Install),
+    };
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(&new)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect()
+        })
+        .map_err(other)?;
     names.sort();
     for name in &names {
-        fs::write(
-            ids.join(name),
-            identity(&fs::symlink_metadata(new.join(name))?),
-        )?;
+        fs::symlink_metadata(new.join(name))
+            .and_then(|meta| fs::write(ids.join(name), identity(&meta)))
+            .map_err(|err| failed(err, name))?;
     }
     for name in &names {
         let had = fs::symlink_metadata(home.join(name)).is_ok();
@@ -746,7 +797,7 @@ pub fn install(staging: &Path, home: &Path) -> Result<(), BackupError> {
         })();
         if let Err(err) = step {
             rollback(staging, home);
-            return Err(BackupError::Io(err.kind()));
+            return Err(failed(err, name));
         }
     }
     Ok(())
@@ -1059,6 +1110,7 @@ mod tests {
             Err(Failure {
                 error: BackupError::Io(io::ErrorKind::PermissionDenied),
                 place: Some(Place::Logins),
+                step: None,
             })
         );
         assert_eq!(Place::of(".claude.json").as_str(), "claude_json");

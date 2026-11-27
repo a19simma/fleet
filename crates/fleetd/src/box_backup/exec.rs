@@ -3,7 +3,8 @@
 //! fleetd never reads or writes the box home itself. [`Exec`] starts `fleetd box-backup collect`
 //! or `fleetd box-backup restore` in a transient systemd unit under the box uid, or as a plain
 //! child where there is no systemd (tests and hosts without it). A child prints nothing fleetd
-//! forwards: its exit code carries the outcome and its stderr is dropped.
+//! forwards: its exit code carries the outcome, and fleetd logs only the fixed words of its stderr
+//! (`io_kind`, `where`, `step`, `skipped`).
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -248,13 +249,23 @@ impl Exec {
     /// failure, including [`CHILD_TIMEOUT`].
     pub async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
         let mut command = self.command("restore");
-        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         let mut guard = self.sandbox.guard();
-        let mut child = command.spawn().map_err(|err| BackupError::Io(err.kind()))?;
+        let mut child = command.spawn().map_err(|err| {
+            tracing::warn!(io_kind = ?err.kind(), "box backup restore child did not start");
+            BackupError::Io(err.kind())
+        })?;
         let mut stdin = child
             .stdin
             .take()
             .ok_or(BackupError::Io(std::io::ErrorKind::BrokenPipe))?;
+        let mut tail = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(drain(stderr)));
         let work = async {
             let feed = async move {
                 let _ = stdin.write_all(&archive).await;
@@ -263,30 +274,46 @@ impl Exec {
             let (status, ()) = tokio::join!(child.wait(), feed);
             let status = status.map_err(|err| BackupError::Io(err.kind()))?;
             guard.disarm();
+            let report = finish_drain(tail.take()).await;
             match status.code() {
                 Some(0) => Ok(()),
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
                 code => {
-                    tracing::warn!(exit_code = ?code, "box backup restore child failed");
+                    tracing::warn!(
+                        exit_code = ?code,
+                        io_kind = report.io_kind.as_deref(),
+                        r#where = report.place,
+                        step = report.step,
+                        "box backup restore child failed"
+                    );
                     Err(BackupError::Io(std::io::ErrorKind::Other))
                 }
             }
         };
-        tokio::time::timeout(CHILD_TIMEOUT, work)
-            .await
-            .unwrap_or(Err(BackupError::Io(std::io::ErrorKind::TimedOut)))
+        let outcome = tokio::time::timeout(CHILD_TIMEOUT, work).await;
+        if let Some(task) = tail {
+            task.abort();
+        }
+        outcome.unwrap_or_else(|_| {
+            tracing::warn!(io_kind = ?std::io::ErrorKind::TimedOut, "box backup restore timed out");
+            Err(BackupError::Io(std::io::ErrorKind::TimedOut))
+        })
     }
 }
 
-/// What a collect child said on stderr: the error class and the count of files left out.
+/// What a child said on stderr: the error class, the place and step that failed, and the count of
+/// files left out.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Report {
     pub(crate) io_kind: Option<String>,
     pub(crate) skipped: Option<usize>,
     pub(crate) place: Option<&'static str>,
+    pub(crate) step: Option<&'static str>,
 }
 
 const PLACES: [&str; 4] = ["logins", "claude_dir", "claude_json", "other"];
+
+const STEPS: [&str; 3] = ["staging", "unpack", "install"];
 
 const REPORT_BYTES: usize = 512;
 
@@ -354,6 +381,10 @@ pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
             && let Some(place) = PLACES.iter().find(|known| **known == place)
         {
             report.place = Some(place);
+        } else if let Some(step) = line.strip_prefix("step=")
+            && let Some(step) = STEPS.iter().find(|known| **known == step)
+        {
+            report.step = Some(step);
         } else if let Some(count) = line.strip_prefix("skipped=")
             && let Ok(count) = count.parse()
         {
@@ -456,13 +487,14 @@ mod tests {
 
     #[test]
     fn a_child_report_yields_only_the_class_and_the_count() {
-        let raw = b"/home/box/.claude/secret: denied\nio_kind=PermissionDenied\nio_kind=../x y\nwhere=/home/box/x\nwhere=logins\nskipped=3\nskipped=x9\nskipped=7";
+        let raw = b"/home/box/.claude/secret: denied\nio_kind=PermissionDenied\nio_kind=../x y\nwhere=/home/box/x\nwhere=logins\nstep=/x\nstep=install\nskipped=3\nskipped=x9\nskipped=7";
         assert_eq!(
             parse_report(raw, false),
             Report {
                 io_kind: Some("PermissionDenied".to_owned()),
                 skipped: Some(3),
                 place: Some("logins"),
+                step: Some("install"),
             }
         );
     }
