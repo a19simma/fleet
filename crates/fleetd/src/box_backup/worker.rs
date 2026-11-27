@@ -1,0 +1,528 @@
+//! The task loop of the managed box login backup.
+//!
+//! [`BackupWorker`] polls the server for one task at a time. A backup task collects the archive and
+//! uploads it; a restore task downloads one and unpacks it. A refusal is reported with a fixed
+//! outcome and carries no path or archive byte.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fleet_core::box_backup::{BOX_BACKUP_CHUNK_BYTES, MAX_BOX_BACKUP_ARCHIVE_BYTES};
+use fleet_proto::v1::fleet_box_backup_worker_client::FleetBoxBackupWorkerClient;
+use fleet_proto::v1::poll_box_backup_task_reply::Task;
+use fleet_proto::v1::{
+    BoxBackupOutcome, DownloadBoxBackupRequest, PollBoxBackupTaskRequest,
+    ReportBoxBackupResultRequest, UploadBoxBackupChunk,
+};
+use tokio::sync::watch;
+use tonic::transport::Channel;
+use tonic::{Request, Status};
+
+use super::archive::BackupError;
+use super::exec::Exec;
+use crate::token::Token;
+
+/// Time between polls while the server has no task.
+pub const POLL_PERIOD: Duration = Duration::from_secs(5);
+
+/// Longest wait after failed polls.
+pub const POLL_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One task the server queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupTask {
+    /// Collect and upload the login archive.
+    Backup {
+        /// Names the task in every later call.
+        task_id: String,
+    },
+    /// Download and unpack the login archive.
+    Restore {
+        /// Names the task in every later call.
+        task_id: String,
+        /// Length of the decrypted archive.
+        size_bytes: u64,
+    },
+}
+
+/// The server side of the worker protocol.
+pub trait BackupApi: Send + Sync + 'static {
+    /// Asks for a task.
+    fn poll(&self) -> impl Future<Output = Result<Option<BackupTask>, Status>> + Send;
+    /// Uploads the archive of a backup task.
+    fn upload(
+        &self,
+        task_id: &str,
+        archive: Vec<u8>,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+    /// Downloads the archive of a restore task, at most `limit` bytes.
+    fn download(
+        &self,
+        task_id: &str,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
+    /// Ends a task.
+    fn report(
+        &self,
+        task_id: &str,
+        outcome: BoxBackupOutcome,
+    ) -> impl Future<Output = Result<(), Status>> + Send;
+}
+
+/// The child side of the worker: what runs as the box user.
+pub trait Archiver: Send + Sync + 'static {
+    /// Collects the login archive.
+    fn collect(&self) -> impl Future<Output = Result<Vec<u8>, BackupError>> + Send;
+    /// Unpacks `archive` into the home.
+    fn restore(&self, archive: Vec<u8>) -> impl Future<Output = Result<(), BackupError>> + Send;
+}
+
+impl Archiver for Exec {
+    async fn collect(&self) -> Result<Vec<u8>, BackupError> {
+        Self::collect(self).await
+    }
+
+    async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
+        Self::restore(self, archive).await
+    }
+}
+
+/// The gRPC client of the worker service, over the box token.
+#[derive(Clone)]
+pub struct GrpcApi {
+    channel: Channel,
+    token: Token,
+}
+
+impl GrpcApi {
+    /// An API over `channel` that reads `token` on every call.
+    #[must_use]
+    pub const fn new(channel: Channel, token: Token) -> Self {
+        Self { channel, token }
+    }
+
+    fn request<T>(&self, message: T) -> Result<Request<T>, Status> {
+        let authorization = self
+            .token
+            .header()
+            .map_err(|_| Status::unauthenticated("token is not usable"))?;
+        let mut request = Request::new(message);
+        request
+            .metadata_mut()
+            .insert("authorization", authorization);
+        Ok(request)
+    }
+
+    fn client(&self) -> FleetBoxBackupWorkerClient<Channel> {
+        FleetBoxBackupWorkerClient::new(self.channel.clone())
+    }
+}
+
+fn timed_out() -> Status {
+    Status::deadline_exceeded("timed out")
+}
+
+impl BackupApi for GrpcApi {
+    async fn poll(&self) -> Result<Option<BackupTask>, Status> {
+        let request = self.request(PollBoxBackupTaskRequest {})?;
+        let reply = tokio::time::timeout(CALL_TIMEOUT, self.client().poll_box_backup_task(request))
+            .await
+            .map_err(|_| timed_out())??
+            .into_inner();
+        Ok(reply.task.map(|task| match task {
+            Task::Backup(task) => BackupTask::Backup {
+                task_id: task.task_id,
+            },
+            Task::Restore(task) => BackupTask::Restore {
+                task_id: task.task_id,
+                size_bytes: task.size_bytes,
+            },
+        }))
+    }
+
+    async fn upload(&self, task_id: &str, archive: Vec<u8>) -> Result<(), Status> {
+        let id = task_id.to_owned();
+        let chunks: Vec<UploadBoxBackupChunk> = archive
+            .chunks(BOX_BACKUP_CHUNK_BYTES)
+            .enumerate()
+            .map(|(at, data)| UploadBoxBackupChunk {
+                task_id: if at == 0 { id.clone() } else { String::new() },
+                data: data.to_vec(),
+            })
+            .collect();
+        let request = self.request(tokio_stream::iter(chunks))?;
+        tokio::time::timeout(TRANSFER_TIMEOUT, self.client().upload_box_backup(request))
+            .await
+            .map_err(|_| timed_out())??;
+        Ok(())
+    }
+
+    async fn download(&self, task_id: &str, limit: usize) -> Result<Vec<u8>, Status> {
+        let request = self.request(DownloadBoxBackupRequest {
+            task_id: task_id.to_owned(),
+        })?;
+        let read = async {
+            let mut stream = self
+                .client()
+                .download_box_backup(request)
+                .await?
+                .into_inner();
+            let mut archive = Vec::new();
+            while let Some(chunk) = stream.message().await? {
+                if chunk.data.len() > BOX_BACKUP_CHUNK_BYTES
+                    || archive.len() + chunk.data.len() > limit
+                {
+                    return Err(Status::resource_exhausted("archive is too large"));
+                }
+                archive.extend_from_slice(&chunk.data);
+            }
+            Ok(archive)
+        };
+        tokio::time::timeout(TRANSFER_TIMEOUT, read)
+            .await
+            .map_err(|_| timed_out())?
+    }
+
+    async fn report(&self, task_id: &str, outcome: BoxBackupOutcome) -> Result<(), Status> {
+        let request = self.request(ReportBoxBackupResultRequest {
+            task_id: task_id.to_owned(),
+            outcome: outcome.into(),
+        })?;
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.client().report_box_backup_result(request),
+        )
+        .await
+        .map_err(|_| timed_out())??;
+        Ok(())
+    }
+}
+
+/// What one poll did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Polled {
+    /// The server had no task.
+    Idle,
+    /// A task ran to its end, whatever the outcome.
+    Handled,
+    /// The poll failed.
+    Failed,
+}
+
+/// Polls the server and runs the tasks it hands out.
+pub struct BackupWorker<A, X> {
+    api: A,
+    archiver: Arc<X>,
+    period: Duration,
+}
+
+impl<A: BackupApi, X: Archiver> BackupWorker<A, X> {
+    /// A worker that polls every [`POLL_PERIOD`].
+    #[must_use]
+    pub fn new(api: A, archiver: X) -> Self {
+        Self {
+            api,
+            archiver: Arc::new(archiver),
+            period: POLL_PERIOD,
+        }
+    }
+
+    /// Replaces the time between polls.
+    #[must_use]
+    pub const fn with_period(mut self, period: Duration) -> Self {
+        self.period = period;
+        self
+    }
+
+    /// Polls once and runs the task it returns.
+    pub async fn poll_once(&self) -> Polled {
+        match self.api.poll().await {
+            Ok(None) => Polled::Idle,
+            Ok(Some(BackupTask::Backup { task_id })) => {
+                self.backup(&task_id).await;
+                Polled::Handled
+            }
+            Ok(Some(BackupTask::Restore {
+                task_id,
+                size_bytes,
+            })) => {
+                self.restore(&task_id, size_bytes).await;
+                Polled::Handled
+            }
+            Err(status) => {
+                tracing::warn!(code = ?status.code(), "box backup poll failed");
+                Polled::Failed
+            }
+        }
+    }
+
+    async fn backup(&self, task_id: &str) {
+        let outcome = match self.archiver.collect().await {
+            Ok(archive) => match self.api.upload(task_id, archive).await {
+                Ok(()) => return,
+                Err(status) => {
+                    tracing::warn!(code = ?status.code(), "box backup upload failed");
+                    BoxBackupOutcome::Failed
+                }
+            },
+            Err(err) => outcome_of(err),
+        };
+        self.report(task_id, outcome).await;
+    }
+
+    async fn restore(&self, task_id: &str, size_bytes: u64) {
+        let outcome = self.restore_outcome(task_id, size_bytes).await;
+        self.report(task_id, outcome).await;
+    }
+
+    async fn restore_outcome(&self, task_id: &str, size_bytes: u64) -> BoxBackupOutcome {
+        let too_large =
+            usize::try_from(size_bytes).map_or(true, |size| size > MAX_BOX_BACKUP_ARCHIVE_BYTES);
+        if too_large {
+            return BoxBackupOutcome::TooLarge;
+        }
+        let archive = match self
+            .api
+            .download(task_id, MAX_BOX_BACKUP_ARCHIVE_BYTES)
+            .await
+        {
+            Ok(archive) if archive.len() as u64 == size_bytes => archive,
+            Ok(_) => return BoxBackupOutcome::Failed,
+            Err(status) => {
+                tracing::warn!(code = ?status.code(), "box backup download failed");
+                return BoxBackupOutcome::Failed;
+            }
+        };
+        match self.archiver.restore(archive).await {
+            Ok(()) => BoxBackupOutcome::Ok,
+            Err(err) => outcome_of(err),
+        }
+    }
+
+    async fn report(&self, task_id: &str, outcome: BoxBackupOutcome) {
+        if let Err(status) = self.api.report(task_id, outcome).await {
+            tracing::warn!(code = ?status.code(), "box backup report failed");
+        }
+    }
+
+    /// Polls until `stop` flips to `true`. After a failed poll the wait doubles up to
+    /// [`POLL_BACKOFF_MAX`]; any answer from the server resets it.
+    pub async fn run(self, mut stop: watch::Receiver<bool>) {
+        let mut delay = self.period;
+        while !*stop.borrow() {
+            let polled = tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => return,
+                polled = self.poll_once() => polled,
+            };
+            delay = match polled {
+                Polled::Failed => (delay * 2).min(POLL_BACKOFF_MAX),
+                Polled::Idle | Polled::Handled => self.period,
+            };
+            if polled == Polled::Handled {
+                continue;
+            }
+            tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+}
+
+fn outcome_of(err: BackupError) -> BoxBackupOutcome {
+    tracing::warn!(reason = %err, "box backup task failed");
+    match err {
+        BackupError::TooLarge => BoxBackupOutcome::TooLarge,
+        _ => BoxBackupOutcome::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Calls {
+        uploaded: Vec<(String, Vec<u8>)>,
+        reported: Vec<(String, BoxBackupOutcome)>,
+        restored: Vec<Vec<u8>>,
+        downloads: usize,
+    }
+
+    struct FakeApi {
+        task: Mutex<Option<BackupTask>>,
+        archive: Vec<u8>,
+        calls: Arc<Mutex<Calls>>,
+    }
+
+    fn locked(calls: &Mutex<Calls>) -> std::sync::MutexGuard<'_, Calls> {
+        calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    impl BackupApi for FakeApi {
+        fn poll(&self) -> impl Future<Output = Result<Option<BackupTask>, Status>> + Send {
+            let task = self
+                .task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            std::future::ready(Ok(task))
+        }
+
+        fn upload(
+            &self,
+            task_id: &str,
+            archive: Vec<u8>,
+        ) -> impl Future<Output = Result<(), Status>> + Send {
+            locked(&self.calls)
+                .uploaded
+                .push((task_id.to_owned(), archive));
+            std::future::ready(Ok(()))
+        }
+
+        fn download(
+            &self,
+            _: &str,
+            _: usize,
+        ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send {
+            locked(&self.calls).downloads += 1;
+            std::future::ready(Ok(self.archive.clone()))
+        }
+
+        fn report(
+            &self,
+            task_id: &str,
+            outcome: BoxBackupOutcome,
+        ) -> impl Future<Output = Result<(), Status>> + Send {
+            locked(&self.calls)
+                .reported
+                .push((task_id.to_owned(), outcome));
+            std::future::ready(Ok(()))
+        }
+    }
+
+    struct FakeArchiver {
+        collected: Result<Vec<u8>, BackupError>,
+        restored: Result<(), BackupError>,
+        calls: Arc<Mutex<Calls>>,
+    }
+
+    impl Archiver for FakeArchiver {
+        fn collect(&self) -> impl Future<Output = Result<Vec<u8>, BackupError>> + Send {
+            std::future::ready(self.collected.clone())
+        }
+
+        fn restore(
+            &self,
+            archive: Vec<u8>,
+        ) -> impl Future<Output = Result<(), BackupError>> + Send {
+            locked(&self.calls).restored.push(archive);
+            std::future::ready(self.restored)
+        }
+    }
+
+    fn rig(
+        task: BackupTask,
+        collected: Result<Vec<u8>, BackupError>,
+        restored: Result<(), BackupError>,
+    ) -> (BackupWorker<FakeApi, FakeArchiver>, Arc<Mutex<Calls>>) {
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let api = FakeApi {
+            task: Mutex::new(Some(task)),
+            archive: b"archive".to_vec(),
+            calls: Arc::clone(&calls),
+        };
+        let archiver = FakeArchiver {
+            collected,
+            restored,
+            calls: Arc::clone(&calls),
+        };
+        (BackupWorker::new(api, archiver), calls)
+    }
+
+    fn backup() -> BackupTask {
+        BackupTask::Backup {
+            task_id: "t1".to_owned(),
+        }
+    }
+
+    fn restore(size_bytes: u64) -> BackupTask {
+        BackupTask::Restore {
+            task_id: "t2".to_owned(),
+            size_bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_task_uploads_the_collected_archive_and_reports_nothing() {
+        let (worker, calls) = rig(backup(), Ok(b"gz".to_vec()), Ok(()));
+        assert_eq!(worker.poll_once().await, Polled::Handled);
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.uploaded, [("t1".to_owned(), b"gz".to_vec())]);
+        assert_eq!(calls.reported.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_collect_over_the_cap_reports_too_large_and_uploads_nothing() {
+        let (worker, calls) = rig(backup(), Err(BackupError::TooLarge), Ok(()));
+        worker.poll_once().await;
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.uploaded.len(), 0);
+        assert_eq!(
+            calls.reported,
+            [("t1".to_owned(), BoxBackupOutcome::TooLarge)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_task_downloads_unpacks_and_reports_ok() {
+        let (worker, calls) = rig(restore(7), Ok(Vec::new()), Ok(()));
+        worker.poll_once().await;
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.restored, [b"archive".to_vec()]);
+        assert_eq!(calls.reported, [("t2".to_owned(), BoxBackupOutcome::Ok)]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_restore_reports_failed() {
+        let (worker, calls) = rig(restore(7), Ok(Vec::new()), Err(BackupError::Traversal));
+        worker.poll_once().await;
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            calls.reported,
+            [("t2".to_owned(), BoxBackupOutcome::Failed)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_announcing_more_than_the_cap_is_not_downloaded() {
+        let over = MAX_BOX_BACKUP_ARCHIVE_BYTES as u64 + 1;
+        let (worker, calls) = rig(restore(over), Ok(Vec::new()), Ok(()));
+        worker.poll_once().await;
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.downloads, 0);
+        assert_eq!(calls.restored.len(), 0);
+        assert_eq!(
+            calls.reported,
+            [("t2".to_owned(), BoxBackupOutcome::TooLarge)]
+        );
+    }
+}

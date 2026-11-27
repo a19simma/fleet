@@ -1882,3 +1882,31 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the review found `finish` sealed and stored before it checked the task was live, so a late upload stored a backup and pruned older ones.
 - Answer: `finish` takes the task out of the broker first and refuses when the client has gone, then stores, then replies. A broken upload returns the task to offered, and an offered task is offered again until fleetd starts it. Purge is refused while a task is pending. The server holds at most 8 tasks and refuses empty chunks after the first. Zeroizing archive buffers is skipped.
 - By: agent. Record: ADR-0131.
+
+### How does fleetd read and write the box home for the login backup?
+- Why it arose: fleetd runs as its own uid and must not touch the box home as root or as itself (ADR-0094), yet the backup reads and the restore writes files the box user owns.
+- Options: `setuid` in the daemon (needs a capability fleetd lacks), a transient systemd unit under the box uid like the login status check, an in-process read as fleetd.
+- Answer: the transient unit. `fleetd box-backup collect|restore --home <home>` runs under the box uid through `systemd-run` (a plain child where the launcher is not systemd). Collect prints the archive to stdout and fleetd reads at most the 31 MiB cap plus one byte; restore reads the archive from stdin. The exit code carries the outcome (3 for a size limit, 1 otherwise). A hostile archive therefore reaches only what the box user already owns. Design: ADR-0131.
+- By: agent.
+
+### Which tar implementation does fleetd use?
+- Why it arose: the `tar` crate is not in `Cargo.lock` and the box had no registry access. Its `unpack` also accepts symlinks and hardlinks that the restore must refuse, so every entry needs a custom check anyway.
+- Options: add `tar`, hand-write the ustar subset on the existing `flate2` dependency.
+- Answer: hand-write it in `crates/fleetd/src/box_backup/archive.rs`. It reads and writes regular files, directories and symlinks, and refuses every other type, GNU long names and pax headers as malformed. No dependency is added, so `deny.toml` is unaffected.
+- By: agent.
+
+### Which symlinks and hardlinks does a restore accept?
+- Why it arose: the handoff asks to refuse links that escape the root. A lexical `..` check can be defeated by a chain of links, so "escape" is hard to decide per entry.
+- Options: resolve each target against the extracted tree, accept relative targets with a lexical bound, accept only descendant targets.
+- Answer: a symlink is accepted only when its target is relative and holds no `..` component, so a chain of links can only descend. An entry path that runs through a symlink created earlier in the same archive is refused. Every hardlink is refused. The collector leaves symlinks out of a backup, so a restore of an own archive never meets one. The rule is stricter than "escaping" and can be loosened later.
+- By: agent.
+
+### What caps does the login archive carry, and what does a collect do past them?
+- Why it arose: the contract fixes only the 31 MiB gzip cap. A restore also needs bounds on what a small gzip can expand into.
+- Answer: 16 MiB per file, 128 MiB of file bytes in total, 8192 entries, and 31 MiB of gzip (`MAX_BOX_BACKUP_ARCHIVE_BYTES`). The collect and the restore enforce the same numbers on the bytes they produce or read, and the restore also bounds the decoded stream. A collect that passes any cap aborts with the `TOO_LARGE` outcome instead of leaving a file out, so a stored backup is never silently partial. An entry whose path does not fit a ustar header (over 255 bytes) is left out.
+- By: agent.
+
+### Where does a restore unpack, and does it re-probe the logins?
+- Why it arose: a failed restore must leave the home unchanged, and the handoff says to restart or re-probe the login units if the login reporter needs it.
+- Answer: the restore unpacks into `<home>/.fleet-restore-*/new` on the home filesystem, refuses any top-level entry that does not start with `.claude`, then renames each existing entry into `old/` and each new entry into place, and undoes the renames when one fails. A killed restore leaves a staging directory that the next restore removes. The login reporter needs no nudge: a login directory that appears is checked every 10 seconds for 30 minutes, and a replaced one is checked within the 30 minute sweep. Inferred, not part of the design: a restore over an already signed-in login shows the old status for up to 30 minutes.
+- By: agent.

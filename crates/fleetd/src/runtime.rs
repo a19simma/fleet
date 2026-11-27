@@ -473,7 +473,7 @@ pub async fn run_with_shell(
         }
     };
     let (renew_stop, renew_signal) = watch::channel(false);
-    let [login_task, facts_task] = start_reporters(
+    let [login_task, facts_task, backup_task] = start_reporters(
         managed.is_some(),
         token.as_ref(),
         env,
@@ -513,7 +513,7 @@ pub async fn run_with_shell(
     .await;
     let _ = renew_stop.send(true);
     stop_tasks(renewal.as_mut(), shell_task).await;
-    abort_all([updater_task, login_task, facts_task]);
+    abort_all([updater_task, login_task, facts_task, backup_task]);
     expiry.finish(outcome)
 }
 
@@ -620,10 +620,11 @@ fn start_reporters(
     config: &Config,
     stop: &watch::Receiver<bool>,
     busy_logins: login::BusyLogins,
-) -> [Option<JoinHandle<()>>; 2] {
+) -> [Option<JoinHandle<()>>; 3] {
     [
         start_login_reporter(managed, token, env, config, stop, busy_logins),
         start_facts_reporter(managed, token, env, config, stop),
+        start_box_backup(managed, token, env, config, stop),
     ]
 }
 
@@ -633,7 +634,7 @@ fn log_warnings(config: &Config) {
     }
 }
 
-fn abort_all(tasks: [Option<JoinHandle<()>>; 3]) {
+fn abort_all(tasks: [Option<JoinHandle<()>>; 4]) {
     for task in tasks.into_iter().flatten() {
         task.abort();
     }
@@ -752,6 +753,55 @@ fn start_login_reporter(
             None
         }
     }
+}
+
+fn start_box_backup(
+    managed: bool,
+    token: Option<&Token>,
+    env: &dyn Fn(&str) -> Option<String>,
+    config: &Config,
+    stop: &watch::Receiver<bool>,
+) -> Option<JoinHandle<()>> {
+    use crate::box_backup::exec::{Exec, Sandbox};
+    use crate::box_backup::worker::{BackupWorker, GrpcApi};
+    let token = token.filter(|_| managed)?;
+    let url = env(SERVER_URL_ENV).filter(|url| !url.is_empty())?;
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let account = crate::shell::passwd_account(&passwd, &config.login.user)?;
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    let fleetd = std::env::current_exe().ok()?;
+    let login_gid = jobs::login_access(config)
+        .ok()
+        .flatten()
+        .map(|access| access.gid);
+    let sandbox = if config.agent_launcher == crate::AgentLauncher::Systemd {
+        if account.uid == 0 || account.uid == fleetd_uid {
+            tracing::warn!("box backup disabled: the login user is root or fleetd");
+            return None;
+        }
+        Sandbox::Systemd {
+            systemd_run: PathBuf::from(SYSTEMD_RUN_BIN),
+            account: crate::login_status::StatusAccount {
+                uid: account.uid,
+                gid: account.gid,
+            },
+            login_gid,
+        }
+    } else {
+        Sandbox::Local
+    };
+    let channel = match crate::transport::endpoint(&url, None) {
+        Ok(endpoint) => endpoint.connect_lazy(),
+        Err(err) => {
+            tracing::warn!(%err, "box backup disabled");
+            return None;
+        }
+    };
+    let worker = BackupWorker::new(
+        GrpcApi::new(channel, token.clone()),
+        Exec::new(fleetd, account.home, sandbox),
+    );
+    Some(tokio::spawn(worker.run(stop.clone())))
 }
 
 fn start_facts_reporter(

@@ -1,0 +1,898 @@
+//! The login archive of the managed box backup (ADR-0131): a gzip-compressed ustar of the
+//! `.claude*` entries of the box home.
+//!
+//! [`collect`] writes the archive and [`extract`] unpacks one into an empty staging directory.
+//! Both run as the box user, never as fleetd, so a hostile archive cannot reach anything the box
+//! user cannot. The format is a small subset written by hand: regular files, directories and
+//! symlinks to a descendant. Every refusal is a [`BackupError`] with a fixed message that names
+//! no path and no byte of the archive.
+
+#![expect(
+    clippy::indexing_slicing,
+    reason = "ustar headers are fixed 512-byte blocks with constant field offsets"
+)]
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use fleet_core::box_backup::MAX_BOX_BACKUP_ARCHIVE_BYTES;
+
+/// Prefix every top-level entry of a backup carries.
+pub const SCOPE_PREFIX: &str = ".claude";
+
+/// Largest single file in a backup, 16 MiB.
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Largest sum of file sizes in a backup, 128 MiB.
+pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Most entries in a backup.
+pub const MAX_ENTRIES: usize = 8192;
+
+const BLOCK: usize = 512;
+
+/// The size limits of one collect or extract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes of gzip output a collect may produce and an extract may read.
+    pub archive_bytes: usize,
+    /// Bytes of one file.
+    pub file_bytes: u64,
+    /// Bytes of all files together.
+    pub total_bytes: u64,
+    /// Entries of any kind.
+    pub entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            archive_bytes: MAX_BOX_BACKUP_ARCHIVE_BYTES,
+            file_bytes: MAX_FILE_BYTES,
+            total_bytes: MAX_TOTAL_BYTES,
+            entries: MAX_ENTRIES,
+        }
+    }
+}
+
+/// Why a collect or an extract stopped. The messages are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackupError {
+    /// A size limit was exceeded.
+    TooLarge,
+    /// An entry path is absolute.
+    Absolute,
+    /// An entry path holds a `..` component.
+    Traversal,
+    /// A symlink target leaves the entry's directory tree, or an entry path runs through a
+    /// symlink.
+    Symlink,
+    /// An entry is a hardlink.
+    Hardlink,
+    /// An entry is a device node, fifo or other special file.
+    Special,
+    /// A top-level entry does not start with [`SCOPE_PREFIX`].
+    OutOfScope,
+    /// The archive is not a valid archive of the supported subset.
+    Malformed,
+    /// A filesystem or stream call failed.
+    Io,
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "backup is too large",
+            Self::Absolute => "archive entry path is absolute",
+            Self::Traversal => "archive entry path leaves the home",
+            Self::Symlink => "archive symlink is refused",
+            Self::Hardlink => "archive hardlink is refused",
+            Self::Special => "archive special file is refused",
+            Self::OutOfScope => "archive entry is outside the login files",
+            Self::Malformed => "archive is malformed",
+            Self::Io => "backup file operation failed",
+        })
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+impl From<io::Error> for BackupError {
+    fn from(err: io::Error) -> Self {
+        match err.kind() {
+            io::ErrorKind::FileTooLarge => Self::TooLarge,
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Self::Malformed,
+            _ => Self::Io,
+        }
+    }
+}
+
+struct Capped<W> {
+    inner: W,
+    left: usize,
+}
+
+impl<W: Write> Write for Capped<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.inner.write(buf)?;
+        self.left -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct Writer<W: Write> {
+    out: GzEncoder<Capped<W>>,
+    limits: Limits,
+    entries: usize,
+    total: u64,
+}
+
+/// Writes the archive of the `.claude*` entries of `home` to `out`.
+///
+/// Symlinks, sockets and other special files are left out, and so is an entry whose path does not
+/// fit a ustar header. `out` receives at most [`Limits::archive_bytes`] bytes of gzip.
+///
+/// # Errors
+///
+/// [`BackupError::TooLarge`] when the output, a file, the file total or the entry count passes its
+/// limit, [`BackupError::Io`] when a read or write fails.
+pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<(), BackupError> {
+    let mut writer = Writer {
+        out: GzEncoder::new(
+            Capped {
+                inner: out,
+                left: limits.archive_bytes,
+            },
+            Compression::default(),
+        ),
+        limits: *limits,
+        entries: 0,
+        total: 0,
+    };
+    let mut names: Vec<String> = fs::read_dir(home)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(SCOPE_PREFIX))
+        .collect();
+    names.sort();
+    for name in names {
+        writer.add(&home.join(&name), &name)?;
+    }
+    writer.out.write_all(&[0; 2 * BLOCK])?;
+    let mut capped = writer.out.finish()?;
+    capped.flush()?;
+    Ok(())
+}
+
+impl<W: Write> Writer<W> {
+    fn add(&mut self, path: &Path, name: &str) -> Result<(), BackupError> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            let Some(header) = Header::new(&format!("{name}/"), b'5', 0, &meta) else {
+                return Ok(());
+            };
+            self.count()?;
+            self.out.write_all(&header.0)?;
+            let mut names: Vec<String> = fs::read_dir(path)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            for child in names {
+                self.add(&path.join(&child), &format!("{name}/{child}"))?;
+            }
+        } else if meta.is_file() {
+            self.add_file(path, name, &meta)?;
+        }
+        Ok(())
+    }
+
+    fn add_file(
+        &mut self,
+        path: &Path,
+        name: &str,
+        meta: &fs::Metadata,
+    ) -> Result<(), BackupError> {
+        let size = meta.len();
+        if size > self.limits.file_bytes {
+            return Err(BackupError::TooLarge);
+        }
+        let Some(header) = Header::new(name, b'0', size, meta) else {
+            return Ok(());
+        };
+        self.count()?;
+        self.total += size;
+        if self.total > self.limits.total_bytes {
+            return Err(BackupError::TooLarge);
+        }
+        let file = File::open(path)?;
+        self.out.write_all(&header.0)?;
+        let copied = io::copy(&mut file.take(size), &mut self.out)?;
+        if copied != size {
+            return Err(BackupError::Io);
+        }
+        let pad = (BLOCK - usize::try_from(size % BLOCK as u64).unwrap_or(0)) % BLOCK;
+        self.out.write_all(&[0; BLOCK][..pad])?;
+        Ok(())
+    }
+
+    fn count(&mut self) -> Result<(), BackupError> {
+        self.entries += 1;
+        if self.entries > self.limits.entries {
+            return Err(BackupError::TooLarge);
+        }
+        Ok(())
+    }
+}
+
+struct Header([u8; BLOCK]);
+
+impl Header {
+    fn new(name: &str, kind: u8, size: u64, meta: &fs::Metadata) -> Option<Self> {
+        let mut block = [0_u8; BLOCK];
+        let (prefix, short) = split_name(name)?;
+        block[..short.len()].copy_from_slice(short.as_bytes());
+        block[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        octal(
+            &mut block[100..108],
+            u64::from(meta.permissions().mode() & 0o777),
+        );
+        octal(&mut block[108..116], 0);
+        octal(&mut block[116..124], 0);
+        octal(&mut block[124..136], size);
+        octal(
+            &mut block[136..148],
+            u64::try_from(meta.mtime()).unwrap_or(0),
+        );
+        block[156] = kind;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        let sum = checksum(&block);
+        let digits = format!("{sum:06o}\0 ");
+        block[148..156].copy_from_slice(digits.as_bytes());
+        Some(Self(block))
+    }
+}
+
+fn split_name(name: &str) -> Option<(&str, &str)> {
+    if name.len() <= 100 {
+        return Some(("", name));
+    }
+    name.match_indices('/')
+        .map(|(at, _)| (&name[..at], &name[at + 1..]))
+        .find(|(prefix, short)| prefix.len() <= 155 && !short.is_empty() && short.len() <= 100)
+}
+
+fn octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let text = format!("{value:0width$o}");
+    let bytes = text.as_bytes();
+    field[..width].copy_from_slice(&bytes[bytes.len().saturating_sub(width)..]);
+}
+
+fn checksum(block: &[u8; BLOCK]) -> u32 {
+    block
+        .iter()
+        .enumerate()
+        .map(|(at, byte)| {
+            u32::from(if (148..156).contains(&at) {
+                b' '
+            } else {
+                *byte
+            })
+        })
+        .sum()
+}
+
+fn field(block: &[u8], range: std::ops::Range<usize>) -> &[u8] {
+    let bytes = &block[range];
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+fn parse_octal(bytes: &[u8]) -> Result<u64, BackupError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| BackupError::Malformed)?
+        .trim_matches([' ', '\0']);
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(text, 8).map_err(|_| BackupError::Malformed)
+}
+
+fn entry_path(block: &[u8]) -> Result<PathBuf, BackupError> {
+    let name = field(block, 0..100);
+    let prefix = if &block[257..262] == b"ustar" {
+        field(block, 345..500)
+    } else {
+        &[]
+    };
+    let mut joined = Vec::with_capacity(prefix.len() + name.len() + 1);
+    joined.extend_from_slice(prefix);
+    if !prefix.is_empty() {
+        joined.push(b'/');
+    }
+    joined.extend_from_slice(name);
+    let text = std::str::from_utf8(&joined).map_err(|_| BackupError::Malformed)?;
+    relative(text)
+}
+
+fn relative(text: &str) -> Result<PathBuf, BackupError> {
+    let mut path = PathBuf::new();
+    for component in Path::new(text).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => return Err(BackupError::Traversal),
+            Component::RootDir | Component::Prefix(_) => return Err(BackupError::Absolute),
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(BackupError::Malformed);
+    }
+    Ok(path)
+}
+
+fn descendant_target(text: &str) -> Result<PathBuf, BackupError> {
+    let mut target = PathBuf::new();
+    for component in Path::new(text).components() {
+        match component {
+            Component::Normal(part) => target.push(part),
+            Component::CurDir => {}
+            _ => return Err(BackupError::Symlink),
+        }
+    }
+    if target.as_os_str().is_empty() {
+        return Err(BackupError::Symlink);
+    }
+    Ok(target)
+}
+
+/// What [`extract`] does to the unpacked entries beyond writing them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unpack {
+    /// Group given to every entry under `.claude-logins`, so the login reporter's ownership check
+    /// holds after a restore.
+    pub login_gid: Option<u32>,
+}
+
+/// Unpacks the gzip archive `input` into the existing, empty directory `dest`.
+///
+/// # Errors
+///
+/// The [`BackupError`] of the first entry that breaks a rule. Entries
+/// already written stay in `dest`; the caller discards it.
+pub fn extract(
+    input: impl Read,
+    dest: &Path,
+    limits: &Limits,
+    unpack: Unpack,
+) -> Result<(), BackupError> {
+    let bounded = input.take(limits.archive_bytes as u64 + 1);
+    let decode_cap =
+        limits.total_bytes + limits.entries as u64 * (2 * BLOCK as u64) + 2 * BLOCK as u64;
+    let mut stream = GzDecoder::new(bounded).take(decode_cap);
+    let result = unpack_entries(&mut stream, dest, limits);
+    if stream.get_ref().get_ref().limit() == 0 {
+        return Err(BackupError::TooLarge);
+    }
+    result?;
+    if let Some(gid) = unpack.login_gid {
+        chown_logins(&dest.join(".claude-logins"), gid)?;
+    }
+    Ok(())
+}
+
+fn unpack_entries(stream: &mut impl Read, dest: &Path, limits: &Limits) -> Result<(), BackupError> {
+    let mut seen = Seen::default();
+    loop {
+        let mut block = [0_u8; BLOCK];
+        if !read_block(stream, &mut block)? || block.iter().all(|byte| *byte == 0) {
+            return Ok(());
+        }
+        seen.entries += 1;
+        if seen.entries > limits.entries {
+            return Err(BackupError::TooLarge);
+        }
+        if u64::from(checksum(&block)) != parse_octal(&block[148..156])? {
+            return Err(BackupError::Malformed);
+        }
+        seen.entry(stream, &block, dest, limits)?;
+    }
+}
+
+fn read_block(stream: &mut impl Read, block: &mut [u8; BLOCK]) -> Result<bool, BackupError> {
+    let mut filled = 0;
+    while filled < BLOCK {
+        let read = stream.read(&mut block[filled..])?;
+        if read == 0 {
+            return if filled == 0 {
+                Ok(false)
+            } else {
+                Err(BackupError::Malformed)
+            };
+        }
+        filled += read;
+    }
+    Ok(true)
+}
+
+#[derive(Default)]
+struct Seen {
+    entries: usize,
+    total: u64,
+    symlinks: HashSet<PathBuf>,
+}
+
+impl Seen {
+    fn entry(
+        &mut self,
+        stream: &mut impl Read,
+        block: &[u8; BLOCK],
+        dest: &Path,
+        limits: &Limits,
+    ) -> Result<(), BackupError> {
+        let path = entry_path(block)?;
+        let in_scope = path.components().next().is_some_and(|first| {
+            first
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(SCOPE_PREFIX.as_bytes())
+        });
+        match block[156] {
+            b'1' => return Err(BackupError::Hardlink),
+            b'3' | b'4' | b'6' | b'7' => return Err(BackupError::Special),
+            b'0' | 0 | b'5' | b'2' => {}
+            _ => return Err(BackupError::Malformed),
+        }
+        if !in_scope {
+            return Err(BackupError::OutOfScope);
+        }
+        let target = dest.join(&path);
+        if path
+            .ancestors()
+            .any(|ancestor| self.symlinks.contains(ancestor))
+        {
+            return Err(BackupError::Symlink);
+        }
+        match block[156] {
+            b'5' => make_dir(&target, parse_octal(&block[100..108])?),
+            b'2' => {
+                let link = std::str::from_utf8(field(block, 157..257))
+                    .map_err(|_| BackupError::Malformed)?;
+                let link = descendant_target(link)?;
+                make_parent(&target)?;
+                std::os::unix::fs::symlink(link, &target)?;
+                self.symlinks.insert(path);
+                Ok(())
+            }
+            _ => self.file(stream, block, &target, limits),
+        }
+    }
+
+    fn file(
+        &mut self,
+        stream: &mut impl Read,
+        block: &[u8; BLOCK],
+        target: &Path,
+        limits: &Limits,
+    ) -> Result<(), BackupError> {
+        let size = parse_octal(&block[124..136])?;
+        if size > limits.file_bytes {
+            return Err(BackupError::TooLarge);
+        }
+        self.total += size;
+        if self.total > limits.total_bytes {
+            return Err(BackupError::TooLarge);
+        }
+        make_parent(target)?;
+        let mode = u32::try_from(parse_octal(&block[100..108])? & 0o777).unwrap_or(0o600) | 0o600;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(target)?;
+        let copied = io::copy(&mut stream.take(size), &mut file)?;
+        if copied != size {
+            return Err(BackupError::Malformed);
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
+        io::copy(&mut stream.take(pad), &mut io::sink())?;
+        Ok(())
+    }
+}
+
+fn make_parent(target: &Path) -> Result<(), BackupError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn make_dir(target: &Path, mode: u64) -> Result<(), BackupError> {
+    fs::create_dir_all(target)?;
+    let mode = u32::try_from(mode & 0o777).unwrap_or(0o700) | 0o700;
+    fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn chown_logins(dir: &Path, gid: u32) -> Result<(), BackupError> {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    std::os::unix::fs::lchown(dir, None, Some(gid))?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(dir)? {
+            chown_logins(&entry?.path(), gid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the `.claude*` entries of `home` with those of `staged`, all or nothing.
+///
+/// Each existing entry moves aside first, then the staged one moves in. When a rename fails the
+/// moves so far are undone and `home` keeps its content. Both directories must be on one
+/// filesystem, and `aside` must be an empty directory on it too.
+///
+/// # Errors
+///
+/// [`BackupError::Io`] when a rename fails.
+pub fn install(staged: &Path, aside: &Path, home: &Path) -> Result<(), BackupError> {
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(staged)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    let mut moved: Vec<(std::ffi::OsString, bool)> = Vec::new();
+    for name in &names {
+        let had = fs::symlink_metadata(home.join(name)).is_ok();
+        let step = (|| {
+            if had {
+                fs::rename(home.join(name), aside.join(name))?;
+            }
+            fs::rename(staged.join(name), home.join(name))
+        })();
+        if step.is_err() {
+            if had && fs::symlink_metadata(home.join(name)).is_err() {
+                let _ = fs::rename(aside.join(name), home.join(name));
+            }
+            undo(&moved, staged, aside, home);
+            return Err(BackupError::Io);
+        }
+        moved.push((name.clone(), had));
+    }
+    Ok(())
+}
+
+fn undo(moved: &[(std::ffi::OsString, bool)], staged: &Path, aside: &Path, home: &Path) {
+    for (name, had) in moved.iter().rev() {
+        let _ = fs::rename(home.join(name), staged.join(name));
+        if *had {
+            let _ = fs::rename(aside.join(name), home.join(name));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn raw(name: &str, kind: u8, link: &str, data: &[u8]) -> Vec<u8> {
+        let mut block = [0_u8; BLOCK];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        octal(&mut block[100..108], 0o644);
+        octal(&mut block[124..136], data.len() as u64);
+        block[156] = kind;
+        block[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        let digits = format!("{:06o}\0 ", checksum(&block));
+        block[148..156].copy_from_slice(digits.as_bytes());
+        let mut out = block.to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(BLOCK) * BLOCK, 0);
+        out
+    }
+
+    fn gzip(entries: &[Vec<u8>]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        for entry in entries {
+            encoder.write_all(entry)?;
+        }
+        encoder.write_all(&[0; 2 * BLOCK])?;
+        Ok(encoder.finish()?)
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new() -> Result<Self, io::Error> {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir(dir.path().join("dest"))?;
+            Ok(Self { dir })
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.dir.path().join("dest")
+        }
+
+        fn run(&self, entries: &[Vec<u8>], limits: &Limits) -> Result<(), BackupError> {
+            let archive = gzip(entries).map_err(|_| BackupError::Io)?;
+            extract(
+                Cursor::new(archive),
+                &self.dest(),
+                limits,
+                Unpack::default(),
+            )
+        }
+
+        fn refused(&self, entries: &[Vec<u8>]) -> Option<BackupError> {
+            self.run(entries, &Limits::default()).err()
+        }
+
+        fn written(&self) -> Result<usize, io::Error> {
+            fs::read_dir(self.dest())?.try_fold(0, |count, entry| entry.map(|_| count + 1))
+        }
+    }
+
+    fn file(name: &str, data: &[u8]) -> Vec<u8> {
+        raw(name, b'0', "", data)
+    }
+
+    #[test]
+    fn a_collected_archive_extracts_to_the_same_login_files() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::create_dir_all(root.join(".claude/sub"))?;
+        fs::create_dir_all(root.join(".claude-logins/work"))?;
+        fs::write(root.join(".claude.json"), b"{\"a\":1}")?;
+        fs::write(root.join(".claude/sub/deep.txt"), vec![7_u8; 1500])?;
+        fs::write(root.join(".claude-logins/work/.credentials.json"), b"token")?;
+        fs::write(root.join("notes.txt"), b"private")?;
+        fs::create_dir(root.join(".ssh"))?;
+        fs::write(root.join(".ssh/id"), b"key")?;
+        std::os::unix::fs::symlink("/etc/passwd", root.join(".claude/link"))?;
+        let mut archive = Vec::new();
+        collect(root, &Limits::default(), &mut archive)?;
+        let rig = Rig::new()?;
+        extract(
+            Cursor::new(archive),
+            &rig.dest(),
+            &Limits::default(),
+            Unpack::default(),
+        )?;
+        let dest = rig.dest();
+        assert_eq!(fs::read(dest.join(".claude.json"))?, b"{\"a\":1}");
+        assert_eq!(
+            fs::read(dest.join(".claude/sub/deep.txt"))?,
+            vec![7_u8; 1500]
+        );
+        assert_eq!(
+            fs::read(dest.join(".claude-logins/work/.credentials.json"))?,
+            b"token"
+        );
+        assert_eq!(rig.written()?, 3);
+        assert!(fs::symlink_metadata(dest.join(".claude/link")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_absolute_path_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        assert_eq!(
+            rig.refused(&[file("/tmp/.claude-planted", b"x")]),
+            Some(BackupError::Absolute)
+        );
+        assert_eq!(rig.written()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dot_dot_component_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        assert_eq!(
+            rig.refused(&[file(".claude/../../.claude-planted", b"x")]),
+            Some(BackupError::Traversal)
+        );
+        assert_eq!(rig.written()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_escaping_or_absolute_symlink_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        for target in ["../../etc", "/etc", ".claude/../..", "", "a/../.."] {
+            assert_eq!(
+                rig.refused(&[raw(".claude/link", b'2', target, b"")]),
+                Some(BackupError::Symlink),
+                "{target}"
+            );
+        }
+        assert!(fs::symlink_metadata(rig.dest().join(".claude/link")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_that_runs_through_a_symlink_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        let err = rig.refused(&[
+            raw(".claude/dir", b'2', "sub", b""),
+            file(".claude/dir/planted", b"x"),
+        ]);
+        assert_eq!(err, Some(BackupError::Symlink));
+        assert!(fs::symlink_metadata(rig.dest().join(".claude/sub/planted")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hardlink_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        assert_eq!(
+            rig.refused(&[raw(".claude/hard", b'1', ".claude.json", b"")]),
+            Some(BackupError::Hardlink)
+        );
+        assert_eq!(rig.written()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn device_nodes_and_fifos_are_refused() -> TestResult {
+        let rig = Rig::new()?;
+        for kind in *b"346" {
+            assert_eq!(
+                rig.refused(&[raw(".claude/node", kind, "", b"")]),
+                Some(BackupError::Special)
+            );
+        }
+        assert_eq!(rig.written()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_outside_the_login_files_is_refused() -> TestResult {
+        let rig = Rig::new()?;
+        assert_eq!(
+            rig.refused(&[file(".ssh/authorized_keys", b"x")]),
+            Some(BackupError::OutOfScope)
+        );
+        assert_eq!(rig.written()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_over_the_file_cap_is_refused_and_one_at_the_cap_is_kept() -> TestResult {
+        let limits = Limits {
+            file_bytes: 10,
+            ..Limits::default()
+        };
+        let rig = Rig::new()?;
+        rig.run(&[file(".claude/ok", &[1; 10])], &limits)?;
+        let err = rig.run(&[file(".claude/big", &[1; 11])], &limits);
+        assert_eq!(err, Err(BackupError::TooLarge));
+        assert!(fs::symlink_metadata(rig.dest().join(".claude/big")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn files_over_the_total_cap_are_refused() -> TestResult {
+        let limits = Limits {
+            total_bytes: 15,
+            ..Limits::default()
+        };
+        let rig = Rig::new()?;
+        let err = rig.run(
+            &[file(".claude/a", &[1; 8]), file(".claude/b", &[1; 8])],
+            &limits,
+        );
+        assert_eq!(err, Err(BackupError::TooLarge));
+        assert!(fs::symlink_metadata(rig.dest().join(".claude/b")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_archive_over_the_byte_cap_is_refused() -> TestResult {
+        let noise: Vec<u8> = (0_u32..4096)
+            .map(|n| u8::try_from(n.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
+            .collect();
+        let limits = Limits {
+            archive_bytes: 1024,
+            ..Limits::default()
+        };
+        let rig = Rig::new()?;
+        let err = rig.run(&[file(".claude/noise", &noise)], &limits);
+        assert_eq!(err, Err(BackupError::TooLarge));
+        Ok(())
+    }
+
+    #[test]
+    fn a_collect_past_the_byte_cap_aborts() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let noise: Vec<u8> = (0_u32..4096)
+            .map(|n| u8::try_from(n.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
+            .collect();
+        fs::write(home.path().join(".claude.json"), noise)?;
+        let limits = Limits {
+            archive_bytes: 1024,
+            ..Limits::default()
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            collect(home.path(), &limits, &mut out),
+            Err(BackupError::TooLarge)
+        );
+        assert!(out.len() <= 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_install_leaves_the_home_unchanged() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (home, staged, aside) = (
+            root.path().join("home"),
+            root.path().join("staged"),
+            root.path().join("aside"),
+        );
+        for dir in [&home, &staged, &aside] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(home.join(".claude.json"), b"old")?;
+        fs::write(home.join(".claude-a"), b"old-a")?;
+        fs::write(staged.join(".claude.json"), b"new")?;
+        fs::write(staged.join(".claude-a"), b"new-a")?;
+        fs::write(staged.join(".claude-b"), b"new-b")?;
+        fs::create_dir(home.join(".claude-b"))?;
+        fs::write(home.join(".claude-b/keep"), b"old-b")?;
+        fs::create_dir(aside.join(".claude-b"))?;
+        fs::write(aside.join(".claude-b/blocks"), b"x")?;
+        assert_eq!(install(&staged, &aside, &home), Err(BackupError::Io));
+        assert_eq!(fs::read(home.join(".claude.json"))?, b"old");
+        assert_eq!(fs::read(home.join(".claude-a"))?, b"old-a");
+        assert_eq!(fs::read(home.join(".claude-b/keep"))?, b"old-b");
+        assert_eq!(fs::read(staged.join(".claude-a"))?, b"new-a");
+        Ok(())
+    }
+
+    #[test]
+    fn install_replaces_the_login_entries_and_keeps_other_files() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (home, staged, aside) = (
+            root.path().join("home"),
+            root.path().join("staged"),
+            root.path().join("aside"),
+        );
+        for dir in [&home, &staged, &aside] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(home.join(".claude.json"), b"old")?;
+        fs::write(home.join("notes.txt"), b"mine")?;
+        fs::write(staged.join(".claude.json"), b"new")?;
+        install(&staged, &aside, &home)?;
+        assert_eq!(fs::read(home.join(".claude.json"))?, b"new");
+        assert_eq!(fs::read(home.join("notes.txt"))?, b"mine");
+        assert_eq!(fs::read(aside.join(".claude.json"))?, b"old");
+        Ok(())
+    }
+}

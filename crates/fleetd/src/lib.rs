@@ -21,6 +21,7 @@ pub mod askpass;
 pub mod auth_signal;
 pub mod backoff;
 pub mod bg_command;
+pub mod box_backup;
 pub mod box_log;
 pub mod broker;
 pub mod checkpoint;
