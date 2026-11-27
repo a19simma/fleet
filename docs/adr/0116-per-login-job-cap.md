@@ -41,5 +41,5 @@ The owner wants one Claude login to run several Jobs in parallel on the same cre
 ## Inferred, not part of the design:
 
 - The doubling backoff counts requeues of one Job. Two Jobs of one login that hit a limit together set one `limited_until` (the later of the two), and each requeues once.
-- Whether Anthropic counts parallel Jobs on one subscription as "ordinary, individual usage" is unanswered. It is asked as requirements.md question 3a. Cap 3 ships before the answer under the owner's route B decision (ADR-0087).
+- Whether Anthropic counts parallel Jobs on one subscription as "ordinary, individual usage" is unanswered. It is asked as requirements.md question 3a. Cap 3 ships before the answer under the owner's route B decision (ADR-0087, amended 2026-11-27 by ADR-0131: restoring a login backup into a second box adds another holder of the same token, which this cap does not count).
 - Parallel refresh of one setup token is unaffected, because Claude does not refresh a setup token. Parallel refresh of an `oauth` login is the reason for cap 1 there, and its behaviour stays unverified.

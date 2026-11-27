@@ -95,7 +95,7 @@ Plain answer: for a commercial Fleet, the legal text does not support consumer l
 ## What Fleet may store
 
 - Store: API keys, cloud-provider credentials, forge credentials, and a resident credential row: label, priority, pool membership, login state, limit observations. The row has no secret.
-- Never store or log: an OAuth access or refresh token, the contents of `.credentials.json`, the authorization code the user pastes, or relayed terminal bytes.
+- Never store or log: an OAuth access or refresh token, the contents of `.credentials.json`, the authorization code the user pastes, or relayed terminal bytes. Exception, 2026-11-27: the encrypted box backup of ADR-0131 stores the login files, `.credentials.json` included, readable by fleet-server. The setup flow and the shell relay still store and log none of these.
 - Stays inside the sandbox: the Claude config directory, including the credentials file, on a per-login encrypted volume.
 - Fleet sees: the login URL and the user's terminal keystrokes while the relay is open. This is the weak point. See open question 1.
 
