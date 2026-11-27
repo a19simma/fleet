@@ -15,7 +15,10 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use archive::{BackupError, DISCARD, IDS, Limits, NEW, OLD, Unpack, extract, install, rollback};
+use archive::{
+    BackupError, DISCARD, Failure, IDS, Limits, NEW, OLD, Step, Unpack, extract, install_placed,
+    rollback,
+};
 
 /// Prefix of the staging directory a restore makes in the home.
 pub const STAGING_PREFIX: &str = ".fleet-restore-";
@@ -36,19 +39,43 @@ pub fn restore(
     limits: &Limits,
     unpack: Unpack,
 ) -> Result<(), BackupError> {
+    restore_placed(home, input, limits, unpack).map_err(|failure| failure.error)
+}
+
+/// Like [`restore`], and a failure also names the stage and the entry class that stopped it.
+///
+/// # Errors
+///
+/// The [`Failure`] of the step that stopped the unpack or the install.
+pub fn restore_placed(
+    home: &Path,
+    input: impl Read,
+    limits: &Limits,
+    unpack: Unpack,
+) -> Result<(), Failure> {
+    let at = |step| {
+        move |error: BackupError| Failure {
+            error,
+            place: None,
+            step: Some(step),
+        }
+    };
     remove_stale_staging(home);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let staging = home.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700).create(&staging)?;
+    builder
+        .mode(0o700)
+        .create(&staging)
+        .map_err(|err| at(Step::Staging)(err.into()))?;
     let outcome = [NEW, OLD, IDS, DISCARD]
         .iter()
         .try_for_each(|dir| builder.create(staging.join(dir)))
-        .map_err(BackupError::from)
-        .and_then(|()| extract(input, &staging.join(NEW), limits, unpack))
-        .and_then(|()| install(&staging, home));
+        .map_err(|err| at(Step::Staging)(err.into()))
+        .and_then(|()| extract(input, &staging.join(NEW), limits, unpack).map_err(at(Step::Unpack)))
+        .and_then(|()| install_placed(&staging, home));
     if outcome.is_ok() || rollback(&staging, home) {
         let _ = fs::remove_dir_all(&staging);
     }
@@ -133,6 +160,28 @@ mod tests {
         assert_eq!(err, Err(BackupError::TooLarge));
         assert_eq!(fs::read(home.path().join(".claude.json"))?, b"old");
         assert_eq!(names(home.path())?, [".claude.json"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_install_names_the_stage_and_the_entry_class() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let staging = home.path().join(format!("{STAGING_PREFIX}1-1"));
+        for dir in [NEW, OLD, IDS, DISCARD] {
+            fs::create_dir_all(staging.join(dir))?;
+        }
+        fs::create_dir_all(staging.join(NEW).join(".claude-logins"))?;
+        fs::create_dir_all(staging.join(OLD).join(".claude-logins/held"))?;
+        fs::create_dir_all(home.path().join(".claude-logins"))?;
+        let failure = install_placed(&staging, home.path()).err();
+        assert_eq!(
+            failure,
+            Some(Failure {
+                error: BackupError::Io(std::io::ErrorKind::DirectoryNotEmpty),
+                place: Some(archive::Place::Logins),
+                step: Some(Step::Install),
+            })
+        );
         Ok(())
     }
 

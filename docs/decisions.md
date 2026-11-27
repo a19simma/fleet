@@ -1958,3 +1958,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the live collect child exited 1 with `PermissionDenied` as the box uid. Claude writes `.credentials.json` with mode 0600 under the uid that refreshes it, so a file rewritten by a job account or another status account is unreadable to the box uid.
 - Answer: the collect unit keeps `CAP_DAC_READ_SEARCH` as an ambient capability and nothing else; the restore unit keeps none and still runs as uid 2000. The collect walks the home by file descriptor (`openat` with `O_NOFOLLOW` per entry, `fstat` on the descriptor, entries on another device skipped), so a path swapped for a symlink mid-walk is never followed. The collect unit also runs with `TemporaryFileSystem=/:ro` and read-only binds of the home, the fleetd binary and the system library paths, `ProtectProc=invisible`, `PrivateDevices=yes` and a syscall filter that denies `open_by_handle_at` and `name_to_handle_at`; the home is read-only for it. Inferred, not part of the design: this is the live cause; the `where` field in the next failure log confirms it. The collect child also prints `where=<logins|claude_dir|claude_json|other>` and fleetd logs it as `where`, never a name or path.
 - By: agent. Record: ADR-0131.
+
+### How does a failed restore name its cause?
+- Why it arose: the live restore child exited 1 and fleetd logged only the exit code, so the failing step stayed hidden.
+- Options: log the child's stderr verbatim; print fixed words only, as collect does.
+- Answer: the restore child prints `io_kind=<ErrorKind>`, `where=<logins|claude_dir|claude_json|other>` (the class of the entry whose rename failed) and `step=<staging|unpack|install>`. fleetd reads at most 512 bytes of stderr, accepts only those fixed words and logs them as `io_kind`, `where` and `step`. No path, file name or content reaches the log. Restore needs no new capability.
+- By: agent. Record: ADR-0131.

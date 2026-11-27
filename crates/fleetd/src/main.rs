@@ -343,20 +343,19 @@ fn job_socket() -> Option<PathBuf> {
 
 fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
     use fleetd::box_backup::archive::{BackupError, Failure, Limits, Unpack, collect_placed};
-    use fleetd::box_backup::{exec, restore};
+    use fleetd::box_backup::{exec, restore_placed};
     let limits = Limits::default();
     let outcome = match command {
         BoxBackupCommand::Collect { home } => {
             collect_placed(&home, &limits, std::io::stdout().lock())
         }
-        BoxBackupCommand::Restore { home, login_gid } => restore(
+        BoxBackupCommand::Restore { home, login_gid } => restore_placed(
             &home,
             std::io::stdin().lock(),
             &limits,
             Unpack { login_gid },
         )
-        .map(|()| 0)
-        .map_err(|error| Failure { error, place: None }),
+        .map(|()| 0),
     };
     match outcome {
         Ok(skipped) => {
@@ -365,12 +364,19 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(Failure { error: err, place }) => {
+        Err(Failure {
+            error: err,
+            place,
+            step,
+        }) => {
             if let BackupError::Io(kind) = err {
                 eprintln!("io_kind={kind:?}");
             }
             if let Some(place) = place {
                 eprintln!("where={}", place.as_str());
+            }
+            if let Some(step) = step {
+                eprintln!("step={}", step.as_str());
             }
             eprintln!("fleetd box-backup: {err}");
             ExitCode::from(match err {
