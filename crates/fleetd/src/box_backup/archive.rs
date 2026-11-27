@@ -82,8 +82,8 @@ pub enum BackupError {
     OutOfScope,
     /// The archive is not a valid archive of the supported subset.
     Malformed,
-    /// A filesystem or stream call failed.
-    Io,
+    /// A filesystem or stream call failed with this kind of error.
+    Io(io::ErrorKind),
 }
 
 impl fmt::Display for BackupError {
@@ -97,7 +97,7 @@ impl fmt::Display for BackupError {
             Self::Special => "archive special file is refused",
             Self::OutOfScope => "archive entry is outside the login files",
             Self::Malformed => "archive is malformed",
-            Self::Io => "backup file operation failed",
+            Self::Io(_) => "backup file operation failed",
         })
     }
 }
@@ -111,7 +111,7 @@ impl From<io::Error> for BackupError {
             io::ErrorKind::InvalidData
             | io::ErrorKind::InvalidInput
             | io::ErrorKind::UnexpectedEof => Self::Malformed,
-            _ => Self::Io,
+            kind => Self::Io(kind),
         }
     }
 }
@@ -141,6 +141,7 @@ struct Writer<W: Write> {
     limits: Limits,
     entries: usize,
     total: u64,
+    skipped: usize,
 }
 
 /// Writes the archive of the `.claude*` entries of `home` to `out`.
@@ -152,7 +153,10 @@ struct Writer<W: Write> {
 ///
 /// [`BackupError::TooLarge`] when the output, a file, the file total or the entry count passes its
 /// limit, [`BackupError::Io`] when a read or write fails.
-pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<(), BackupError> {
+///
+/// An entry the box user may not read is left out and counted, unless it is a login credential
+/// (see [`credential`]): then the collect fails. Returns the number of entries left out that way.
+pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, BackupError> {
     let mut writer = Writer {
         out: GzEncoder::new(
             Capped {
@@ -164,6 +168,7 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<(), Back
         limits: *limits,
         entries: 0,
         total: 0,
+        skipped: 0,
     };
     let mut names: Vec<String> = fs::read_dir(home)?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -176,7 +181,16 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<(), Back
     writer.out.write_all(&[0; 2 * BLOCK])?;
     let mut capped = writer.out.finish()?;
     capped.flush()?;
-    Ok(())
+    Ok(writer.skipped)
+}
+
+/// Whether `name`, relative to the home, holds login credentials: anything under
+/// `.claude-logins`, a `.credentials.json` or the `.claude.json` account file.
+#[must_use]
+pub fn credential(name: &str) -> bool {
+    let first = name.split('/').next();
+    let last = name.rsplit('/').next();
+    first == Some(".claude-logins") || matches!(last, Some(".credentials.json" | ".claude.json"))
 }
 
 /// Whether a backup leaves out `path`, relative to the home.
@@ -204,18 +218,26 @@ fn vanished(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound
 }
 
-fn open_regular(path: &Path) -> Result<Option<File>, BackupError> {
+fn open_regular(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(File::from(fd))),
         Err(Errno::NOENT | Errno::LOOP) => Ok(None),
-        Err(_) => Err(BackupError::Io),
+        Err(errno) => Err(errno.into()),
     }
 }
 
 impl<W: Write> Writer<W> {
+    fn tolerate(&mut self, err: io::Error, name: &str) -> Result<(), BackupError> {
+        if err.kind() == io::ErrorKind::PermissionDenied && !credential(name) {
+            self.skipped += 1;
+            return Ok(());
+        }
+        Err(err.into())
+    }
+
     fn add(&mut self, path: &Path, name: &str) -> Result<(), BackupError> {
         if excluded(Path::new(name)) {
             return Ok(());
@@ -223,13 +245,13 @@ impl<W: Write> Writer<W> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if vanished(&err) => return Ok(()),
-            Err(err) => return Err(err.into()),
+            Err(err) => return self.tolerate(err, name),
         };
         if meta.is_dir() {
             let children = match fs::read_dir(path) {
                 Ok(children) => children,
                 Err(err) if vanished(&err) => return Ok(()),
-                Err(err) => return Err(err.into()),
+                Err(err) => return self.tolerate(err, name),
             };
             let Some(header) = Header::new(&format!("{name}/"), b'5', 0, &meta) else {
                 return Ok(());
@@ -250,8 +272,10 @@ impl<W: Write> Writer<W> {
     }
 
     fn add_file(&mut self, path: &Path, name: &str) -> Result<(), BackupError> {
-        let Some(mut file) = open_regular(path)? else {
-            return Ok(());
+        let mut file = match open_regular(path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(()),
+            Err(err) => return self.tolerate(err, name),
         };
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -622,7 +646,7 @@ pub fn install(staging: &Path, home: &Path) -> Result<(), BackupError> {
         })();
         if step.is_err() {
             rollback(staging, home);
-            return Err(BackupError::Io);
+            return Err(BackupError::Io(io::ErrorKind::Other));
         }
     }
     Ok(())
@@ -707,7 +731,7 @@ mod tests {
         }
 
         fn run(&self, entries: &[Vec<u8>], limits: &Limits) -> Result<(), BackupError> {
-            let archive = gzip(entries).map_err(|_| BackupError::Io)?;
+            let archive = gzip(entries).map_err(|_| BackupError::Io(io::ErrorKind::Other))?;
             extract(
                 Cursor::new(archive),
                 &self.dest(),
@@ -883,6 +907,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_is_skipped_and_counted_but_an_unreadable_credential_fails() -> TestResult
+    {
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join(".claude"))?;
+        fs::write(home.path().join(".claude/ok"), b"x")?;
+        let locked = home.path().join(".claude/locked");
+        fs::write(&locked, b"x")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        if fs::read(&locked).is_ok() {
+            return Ok(());
+        }
+        let skipped = collect(home.path(), &Limits::default(), Vec::new())?;
+        assert_eq!(skipped, 1);
+        let credentials = home.path().join(".claude/.credentials.json");
+        fs::write(&credentials, b"x")?;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o000))?;
+        assert_eq!(
+            collect(home.path(), &Limits::default(), Vec::new()),
+            Err(BackupError::Io(io::ErrorKind::PermissionDenied))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_collect_past_the_byte_cap_aborts() -> TestResult {
         let home = tempfile::tempdir()?;
         let noise: Vec<u8> = (0_u32..4096)
@@ -925,7 +973,10 @@ mod tests {
         fs::write(home.join(".claude-b/keep"), b"old-b")?;
         fs::create_dir(old.join(".claude-b"))?;
         fs::write(old.join(".claude-b/blocks"), b"x")?;
-        assert_eq!(install(&staging, &home), Err(BackupError::Io));
+        assert_eq!(
+            install(&staging, &home),
+            Err(BackupError::Io(io::ErrorKind::Other))
+        );
         assert_eq!(fs::read(home.join(".claude.json"))?, b"old");
         assert_eq!(fs::read(home.join(".claude-a"))?, b"old-a");
         assert_eq!(fs::read(home.join(".claude-b/keep"))?, b"old-b");

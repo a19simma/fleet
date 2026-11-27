@@ -352,11 +352,20 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
             std::io::stdin().lock(),
             &limits,
             Unpack { login_gid },
-        ),
+        )
+        .map(|()| 0),
     };
     match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(skipped) => {
+            if skipped > 0 {
+                eprintln!("skipped={skipped}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
+            if let BackupError::Io(kind) = err {
+                eprintln!("io_kind={kind:?}");
+            }
             eprintln!("fleetd box-backup: {err}");
             ExitCode::from(match err {
                 BackupError::TooLarge => u8::try_from(exec::EXIT_TOO_LARGE).unwrap_or(1),
