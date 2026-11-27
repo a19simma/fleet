@@ -1964,3 +1964,33 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: log the child's stderr verbatim; print fixed words only, as collect does.
 - Answer: the restore child prints `io_kind=<ErrorKind>`, `where=<logins|claude_dir|claude_json|other>` (the class of the entry whose rename failed) and `step=<staging|unpack|install>`. fleetd reads at most 512 bytes of stderr, accepts only those fixed words and logs them as `io_kind`, `where` and `step`. No path, file name or content reaches the log. Restore needs no new capability.
 - By: agent. Record: ADR-0131.
+
+### How does a restore run when the box user cannot write the home?
+- Why it arose: the live restore child failed at `step=staging` with `PermissionDenied`. The home is a persistent volume mounted without `fsGroup` or a chown, so the box user probably cannot create entries in it.
+- Options: give the restore unit a write capability; stage inside the writable `.claude-logins` and install what the home allows; fail the whole restore.
+- Answer: no capability. Stage in the home when the child can write it, as before. Stage inside `.claude-logins` only when the home is not writable. A failure logs `dir_uid`, `dir_gid` and `dir_mode` as numbers parsed strictly. The classes left out travel as fixed words (`logins`, `claude_dir`, `claude_json`, `other`) in the restore reply, which the CLI prints.
+- By: agent. Record: ADR-0131.
+
+### Does a restore replace or merge the login directories?
+- Why it arose: an install into `.claude-logins` cannot replace the directory itself without a writable home.
+- Options: replace the directory when the home is writable and merge otherwise; always merge.
+- Answer: replace wholesale when the home is writable, as before. Merge child by child only when the home is not writable and both the archive and the home hold a real `.claude-logins` directory. A login the box holds and the archive lacks stays in that case.
+- By: agent. Record: ADR-0131.
+
+### What does a restore do with a login child it may not move?
+- Why it arose: moving an existing login directory aside needs write permission on that directory, which a login owned by another user denies. The sticky bit on `.claude-logins` denies the same for foreign entries.
+- Options: fail the restore; skip that child and report `logins`.
+- Answer: skip the child and report `logins`. The rest of the restore proceeds.
+- By: agent. Record: ADR-0131.
+
+### Which directories may rollback and stale cleanup touch?
+- Why it arose: a stale `.fleet-restore-*` directory in a shared location could be planted, and rollback then moves entries by name.
+- Options: trust names; require every staging directory to be a real directory owned by the effective uid with mode 0700, opened with `O_NOFOLLOW`.
+- Answer: the second. A stale staging directory that fails the check is skipped, never rolled back or removed. Rollback moves only entries whose identity (device and inode) matches what the run installed, and removes entries added without an old counterpart the same way.
+- By: agent. Record: ADR-0131.
+
+### Install through a descriptor or re-verify before each rename batch?
+- Why it arose: installing through the staging descriptor means `renameat` calls throughout the unpack and install code.
+- Options: rewrite install around `renameat` on the staging fd; verify device, inode, owner and mode 0700 right before each rename batch.
+- Answer: the cheaper second option. The check and the rename resolve the path separately, so a race remains for an attacker who can already replace a 0700 directory of the same uid. Recorded as a residual in ADR-0131.
+- By: agent. Record: ADR-0131.

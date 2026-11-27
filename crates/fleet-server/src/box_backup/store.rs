@@ -61,6 +61,7 @@ fn info(
         box_name,
         created_at_ms: u64::try_from(created_ms).map_err(|_| BackupError::Storage)?,
         size_bytes: u64::try_from(size).map_err(|_| BackupError::Storage)?,
+        skipped: Vec::new(),
     })
 }
 

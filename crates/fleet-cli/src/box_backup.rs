@@ -16,8 +16,8 @@ use fleet_core::box_backup::{BOX_BACKUP_KEY_OFF_TEXT, BOX_BACKUP_TASK_TTL};
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_box_backups_client::FleetBoxBackupsClient;
 use fleet_proto::v1::{
-    BoxBackupInfo, ListBoxBackupsRequest, ListMyBoxesRequest, PurgeBoxBackupsRequest,
-    RestoreBoxBackupRequest, StartBoxBackupRequest,
+    BoxBackupInfo, BoxBackupSkipped, ListBoxBackupsRequest, ListMyBoxesRequest,
+    PurgeBoxBackupsRequest, RestoreBoxBackupRequest, StartBoxBackupRequest,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -357,7 +357,29 @@ async fn restore_call(
     .await?
     .map_err(|status| refuse(&status, &RESTORE_REFUSALS))?;
     writeln!(out, "restored {} into {target}", summary(scrub, &info))?;
+    let left_out: Vec<&str> = info
+        .skipped
+        .iter()
+        .map(|class| skipped_word(*class))
+        .collect();
+    if !left_out.is_empty() {
+        writeln!(
+            out,
+            "left out, the box home is not writable: {}",
+            left_out.join(", ")
+        )?;
+    }
     Ok(())
+}
+
+fn skipped_word(class: i32) -> &'static str {
+    match BoxBackupSkipped::try_from(class) {
+        Ok(BoxBackupSkipped::Logins) => "logins",
+        Ok(BoxBackupSkipped::ClaudeDir) => "claude_dir",
+        Ok(BoxBackupSkipped::ClaudeJson) => "claude_json",
+        Ok(BoxBackupSkipped::Other) => "other",
+        Ok(BoxBackupSkipped::Unspecified) | Err(_) => "unknown",
+    }
 }
 
 /// Prints the box and its backup count, then deletes every backup of the caller for the box name

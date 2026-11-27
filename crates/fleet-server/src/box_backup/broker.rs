@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use fleet_core::EventId;
 use fleet_core::box_backup::MAX_BOX_BACKUPS_IN_FLIGHT;
-use fleet_proto::v1::{BoxBackupInfo, BoxBackupOutcome};
+use fleet_proto::v1::{BoxBackupInfo, BoxBackupOutcome, BoxBackupSkipped};
 use tokio::sync::oneshot;
 
 use super::BackupError;
@@ -235,12 +235,14 @@ impl Broker {
     /// # Errors
     ///
     /// Returns [`BackupError::BadTask`] for an unknown task and for an `OK` on a backup task,
-    /// which ends on its upload.
+    /// which ends on its upload. `skipped` names the entry classes an `OK` restore left out; the
+    /// reply to the client carries them.
     pub fn report(
         &self,
         box_id: i64,
         task_id: &str,
         outcome: BoxBackupOutcome,
+        skipped: &[BoxBackupSkipped],
     ) -> Result<(), BackupError> {
         let reply = match outcome {
             BoxBackupOutcome::Ok => {
@@ -251,7 +253,10 @@ impl Broker {
                                 task: Task::Restore { info, .. },
                                 phase: Phase::Transferring,
                                 ..
-                            }) => Some(info.clone()),
+                            }) => Some(BoxBackupInfo {
+                                skipped: skipped.iter().map(|class| *class as i32).collect(),
+                                ..info.clone()
+                            }),
                             _ => None,
                         },
                     );
@@ -287,6 +292,30 @@ mod tests {
         assert!(broker.offer(1).is_none());
         broker.release(1, &id);
         assert_eq!(broker.offer(1).unwrap().task_id, id);
+    }
+
+    #[test]
+    fn an_ok_restore_reply_carries_the_skipped_classes() {
+        let broker = Broker::default();
+        let task = Task::Restore {
+            plain: Arc::new(Vec::new()),
+            info: BoxBackupInfo::default(),
+        };
+        let (id, mut rx) = broker.enqueue(1, task).unwrap();
+        broker.offer(1).unwrap();
+        broker.begin_download(1, &id).unwrap();
+        let skipped = [BoxBackupSkipped::ClaudeDir, BoxBackupSkipped::Other];
+        broker
+            .report(1, &id, BoxBackupOutcome::Ok, &skipped)
+            .unwrap();
+        let info = rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            info.skipped,
+            [
+                BoxBackupSkipped::ClaudeDir as i32,
+                BoxBackupSkipped::Other as i32
+            ]
+        );
     }
 
     #[test]

@@ -2916,6 +2916,18 @@ message BoxBackupInfo {
   string box_name = 2;
   uint64 created_at_ms = 3;
   uint64 size_bytes = 4;
+  // Set only in the RestoreBoxBackup reply: the classes of entries the restore left out because
+  // the box home was not writable. Empty when nothing was left out and in every list entry.
+  repeated BoxBackupSkipped skipped = 5;
+}
+
+// The class of a restore entry left out. A class names no file.
+enum BoxBackupSkipped {
+  BOX_BACKUP_SKIPPED_UNSPECIFIED = 0;
+  BOX_BACKUP_SKIPPED_LOGINS = 1;
+  BOX_BACKUP_SKIPPED_CLAUDE_DIR = 2;
+  BOX_BACKUP_SKIPPED_CLAUDE_JSON = 3;
+  BOX_BACKUP_SKIPPED_OTHER = 4;
 }
 
 // Newest first, at most BOX_BACKUPS_KEPT per box.
@@ -2975,6 +2987,8 @@ enum BoxBackupOutcome {
 message ReportBoxBackupResultRequest {
   string task_id = 1;
   BoxBackupOutcome outcome = 2;
+  // On an OK restore: the classes left out. At most 8 entries are read.
+  repeated BoxBackupSkipped skipped = 3;
 }
 
 message ReportBoxBackupResultReply {}

@@ -348,6 +348,7 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
     let outcome = match command {
         BoxBackupCommand::Collect { home } => {
             collect_placed(&home, &limits, std::io::stdout().lock())
+                .map(|skipped| (skipped, Vec::new()))
         }
         BoxBackupCommand::Restore { home, login_gid } => restore_placed(
             &home,
@@ -355,12 +356,15 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
             &limits,
             Unpack { login_gid },
         )
-        .map(|()| 0),
+        .map(|places| (0, places)),
     };
     match outcome {
-        Ok(skipped) => {
+        Ok((skipped, places)) => {
             if skipped > 0 {
                 eprintln!("skipped={skipped}");
+            }
+            for place in places {
+                eprintln!("skipped_place={}", place.as_str());
             }
             ExitCode::SUCCESS
         }
@@ -368,6 +372,7 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
             error: err,
             place,
             step,
+            dir,
         }) => {
             if let BackupError::Io(kind) = err {
                 eprintln!("io_kind={kind:?}");
@@ -377,6 +382,11 @@ fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
             }
             if let Some(step) = step {
                 eprintln!("step={}", step.as_str());
+            }
+            if let Some(dir) = dir {
+                eprintln!("dir_uid={}", dir.uid);
+                eprintln!("dir_gid={}", dir.gid);
+                eprintln!("dir_mode={:o}", dir.mode);
             }
             eprintln!("fleetd box-backup: {err}");
             ExitCode::from(match err {
