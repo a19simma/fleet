@@ -2859,15 +2859,14 @@ service FleetBoxBackups {
   // the task in time. Keeps the newest BOX_BACKUPS_KEPT (3) backups per box and prunes older ones
   // in the same transaction.
   rpc StartBoxBackup(StartBoxBackupRequest) returns (BoxBackupInfo);
-  // The caller's backups for the box name, newest first. Reads backups of earlier boxes of that
-  // name too, because a delete keeps them.
+  // The caller's backups of the named box, newest first. A deleted box still lists its backups,
+  // because a delete keeps them.
   rpc ListBoxBackups(ListBoxBackupsRequest) returns (ListBoxBackupsReply);
   // Queues a restore task, decrypts the backup for fleetd to download and waits for the result.
   // Refused with FAILED_PRECONDITION unless the box is ready and idle, and with NOT_FOUND when no
   // backup of the caller matches.
   rpc RestoreBoxBackup(RestoreBoxBackupRequest) returns (BoxBackupInfo);
-  // Deletes every backup of the caller for the box name, including those of deleted boxes with
-  // that name. Needs no live box.
+  // Deletes every backup of the caller for the named box. The box may be deleted.
   rpc PurgeBoxBackups(PurgeBoxBackupsRequest) returns (PurgeBoxBackupsReply);
 }
 
@@ -2897,8 +2896,8 @@ message ListBoxBackupsRequest {
   string box_name = 1;
 }
 
-// `backup_id` unset means the newest backup of the caller for the box name, the target's own or
-// an earlier box of that name.
+// `box_name` is the box that receives the files. `backup_id` unset means the newest backup of the
+// caller across all their boxes, so a new box restores the backup of a box that was deleted.
 message RestoreBoxBackupRequest {
   string box_name = 1;
   optional uint64 backup_id = 2;
