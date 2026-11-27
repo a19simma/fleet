@@ -154,8 +154,8 @@ struct Writer<W: Write> {
 /// [`BackupError::TooLarge`] when the output, a file, the file total or the entry count passes its
 /// limit, [`BackupError::Io`] when a read or write fails.
 ///
-/// An entry the box user may not read is left out and counted, unless it is a login credential
-/// (see [`credential`]): then the collect fails. Returns the number of entries left out that way.
+/// A denied entry is left out and counted only when [`skippable`]: a top-level entry, a login
+/// directory and a credential (see [`credential`]) fail the collect. Returns the number of entries left out that way.
 pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, BackupError> {
     let mut writer = Writer {
         out: GzEncoder::new(
@@ -182,6 +182,13 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, B
     let mut capped = writer.out.finish()?;
     capped.flush()?;
     Ok(writer.skipped)
+}
+
+/// Whether a denied entry may be left out: it lies strictly below a top-level `.claude*`
+/// directory and is no credential.
+#[must_use]
+pub fn skippable(name: &str) -> bool {
+    name.contains('/') && !credential(name)
 }
 
 /// Whether `name`, relative to the home, holds login credentials: anything under
@@ -231,7 +238,7 @@ fn open_regular(path: &Path) -> io::Result<Option<File>> {
 
 impl<W: Write> Writer<W> {
     fn tolerate(&mut self, err: io::Error, name: &str) -> Result<(), BackupError> {
-        if err.kind() == io::ErrorKind::PermissionDenied && !credential(name) {
+        if err.kind() == io::ErrorKind::PermissionDenied && skippable(name) {
             self.skipped += 1;
             return Ok(());
         }
@@ -644,9 +651,9 @@ pub fn install(staging: &Path, home: &Path) -> Result<(), BackupError> {
             }
             fs::rename(new.join(name), home.join(name))
         })();
-        if step.is_err() {
+        if let Err(err) = step {
             rollback(staging, home);
-            return Err(BackupError::Io(io::ErrorKind::Other));
+            return Err(BackupError::Io(err.kind()));
         }
     }
     Ok(())
@@ -906,27 +913,55 @@ mod tests {
         Ok(())
     }
 
+    fn lock(path: &Path) -> Result<bool, io::Error> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+        let enforced = fs::symlink_metadata(path).is_ok_and(|meta| {
+            if meta.is_dir() {
+                fs::read_dir(path).is_err()
+            } else {
+                fs::read(path).is_err()
+            }
+        });
+        if !enforced {
+            eprintln!("skipped: mode 000 is not enforced for this user (running as root)");
+        }
+        Ok(enforced)
+    }
+
+    fn unlock(path: &Path) -> Result<(), io::Error> {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+
     #[test]
-    fn an_unreadable_file_is_skipped_and_counted_but_an_unreadable_credential_fails() -> TestResult
-    {
+    fn a_locked_top_level_login_directory_holding_credentials_fails_unless_root() -> TestResult {
         let home = tempfile::tempdir()?;
-        fs::create_dir_all(home.path().join(".claude"))?;
-        fs::write(home.path().join(".claude/ok"), b"x")?;
-        let locked = home.path().join(".claude/locked");
-        fs::write(&locked, b"x")?;
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
-        if fs::read(&locked).is_ok() {
+        let dir = home.path().join(".claude-a");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(".credentials.json"), b"x")?;
+        if !lock(&dir)? {
             return Ok(());
         }
-        let skipped = collect(home.path(), &Limits::default(), Vec::new())?;
-        assert_eq!(skipped, 1);
-        let credentials = home.path().join(".claude/.credentials.json");
-        fs::write(&credentials, b"x")?;
-        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o000))?;
+        let result = collect(home.path(), &Limits::default(), Vec::new());
+        unlock(&dir)?;
         assert_eq!(
-            collect(home.path(), &Limits::default(), Vec::new()),
+            result,
             Err(BackupError::Io(io::ErrorKind::PermissionDenied))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_locked_nested_directory_is_skipped_and_counted_unless_root() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let nested = home.path().join(".claude/cache");
+        fs::create_dir_all(&nested)?;
+        fs::write(home.path().join(".claude/ok"), b"x")?;
+        if !lock(&nested)? {
+            return Ok(());
+        }
+        let result = collect(home.path(), &Limits::default(), Vec::new());
+        unlock(&nested)?;
+        assert_eq!(result, Ok(1));
         Ok(())
     }
 
@@ -975,7 +1010,7 @@ mod tests {
         fs::write(old.join(".claude-b/blocks"), b"x")?;
         assert_eq!(
             install(&staging, &home),
-            Err(BackupError::Io(io::ErrorKind::Other))
+            Err(BackupError::Io(io::ErrorKind::DirectoryNotEmpty))
         );
         assert_eq!(fs::read(home.join(".claude.json"))?, b"old");
         assert_eq!(fs::read(home.join(".claude-a"))?, b"old-a");

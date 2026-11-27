@@ -107,7 +107,7 @@ pub trait Archiver: Send + Sync + 'static {
 
 impl Archiver for Exec {
     async fn collect(&self) -> Result<Vec<u8>, BackupError> {
-        Self::collect(self).await
+        Self::collect(self).await.map(|collected| collected.archive)
     }
 
     async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
