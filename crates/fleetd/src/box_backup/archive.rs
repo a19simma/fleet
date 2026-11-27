@@ -142,6 +142,53 @@ struct Writer<W: Write> {
     entries: usize,
     total: u64,
     skipped: usize,
+    place: Option<Place>,
+}
+
+/// The class of the top-level entry a collect failed on. It names no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Under `.claude-logins`.
+    Logins,
+    /// Under `.claude`.
+    ClaudeDir,
+    /// The `.claude.json` account file.
+    ClaudeJson,
+    /// Any other `.claude*` entry or the home itself.
+    Other,
+}
+
+impl Place {
+    /// The fixed word the collect child prints and fleetd logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logins => "logins",
+            Self::ClaudeDir => "claude_dir",
+            Self::ClaudeJson => "claude_json",
+            Self::Other => "other",
+        }
+    }
+
+    /// The class of `name`, a path relative to the home.
+    #[must_use]
+    pub fn of(name: &str) -> Self {
+        match name.split('/').next() {
+            Some(".claude-logins") => Self::Logins,
+            Some(".claude") => Self::ClaudeDir,
+            Some(".claude.json") => Self::ClaudeJson,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A failed collect and the class of the entry it stopped on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    /// Why the collect stopped.
+    pub error: BackupError,
+    /// Where it stopped, when an entry caused it.
+    pub place: Option<Place>,
 }
 
 /// Writes the archive of the `.claude*` entries of `home` to `out`.
@@ -157,6 +204,15 @@ struct Writer<W: Write> {
 /// A denied entry is left out and counted only when [`skippable`]: a top-level entry, a login
 /// directory and a credential (see [`credential`]) fail the collect. Returns the number of entries left out that way.
 pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, BackupError> {
+    collect_placed(home, limits, out).map_err(|failure| failure.error)
+}
+
+/// Like [`collect`], and a failure also names the [`Place`] of the entry that denied the read.
+///
+/// # Errors
+///
+/// The [`Failure`] of the entry or write that stopped the collect.
+pub fn collect_placed(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, Failure> {
     let mut writer = Writer {
         out: GzEncoder::new(
             Capped {
@@ -169,8 +225,18 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, B
         entries: 0,
         total: 0,
         skipped: 0,
+        place: None,
     };
-    let mut names: Vec<String> = fs::read_dir(home)?
+    let walked = collect_into(&mut writer, home);
+    let place = writer.place;
+    walked
+        .and_then(|()| finish(writer))
+        .map_err(|error| Failure { error, place })
+}
+
+fn collect_into<W: Write>(writer: &mut Writer<W>, home: &Path) -> Result<(), BackupError> {
+    let mut names: Vec<String> = fs::read_dir(home)
+        .inspect_err(|_| writer.place = Some(Place::Other))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .filter(|name| name.starts_with(SCOPE_PREFIX))
         .collect();
@@ -178,6 +244,10 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, B
     for name in names {
         writer.add(&home.join(&name), &name)?;
     }
+    Ok(())
+}
+
+fn finish<W: Write>(mut writer: Writer<W>) -> Result<usize, BackupError> {
     writer.out.write_all(&[0; 2 * BLOCK])?;
     let mut capped = writer.out.finish()?;
     capped.flush()?;
@@ -242,6 +312,7 @@ impl<W: Write> Writer<W> {
             self.skipped += 1;
             return Ok(());
         }
+        self.place = Some(Place::of(name));
         Err(err.into())
     }
 
@@ -947,6 +1018,30 @@ mod tests {
             result,
             Err(BackupError::Io(io::ErrorKind::PermissionDenied))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_denied_collect_names_the_class_of_the_entry_and_never_its_name() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join(".claude-logins/work");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(".credentials.json"), b"x")?;
+        if !lock(&dir)? {
+            return Ok(());
+        }
+        let result = collect_placed(home.path(), &Limits::default(), Vec::new());
+        unlock(&dir)?;
+        assert_eq!(
+            result,
+            Err(Failure {
+                error: BackupError::Io(io::ErrorKind::PermissionDenied),
+                place: Some(Place::Logins),
+            })
+        );
+        assert_eq!(Place::of(".claude.json").as_str(), "claude_json");
+        assert_eq!(Place::of(".claude/cache/x").as_str(), "claude_dir");
+        assert_eq!(Place::of(".claude-other").as_str(), "other");
         Ok(())
     }
 

@@ -26,6 +26,12 @@ pub const EXIT_FAILED: i32 = 1;
 /// rest of the 120 second task time to live on the download and the report.
 pub const CHILD_TIMEOUT: Duration = super::worker::TASK_DEADLINE;
 
+/// The one capability the collect unit keeps: read and search past file modes.
+///
+/// A credential that another account rewrote (Claude writes it with mode 0600 under
+/// its own uid) stays readable to the collect, and the unit still holds no write bypass.
+pub const READ_CAPABILITY: &str = "CAP_DAC_READ_SEARCH";
+
 /// Name of the transient unit. One task runs at a time.
 pub const UNIT: &str = "fleet-box-backup.service";
 
@@ -145,7 +151,7 @@ impl Exec {
             } => {
                 let mut command = Command::new(systemd_run);
                 command
-                    .args(unit_args(self, *account, *login_gid))
+                    .args(unit_args(self, *account, *login_gid, verb == "collect"))
                     .arg(&self.fleetd);
                 command
             }
@@ -217,6 +223,7 @@ impl Exec {
                     tracing::warn!(
                         exit_code = ?code,
                         io_kind = report.io_kind.as_deref(),
+                        r#where = report.place,
                         "box backup collect child failed"
                     );
                     Err(BackupError::Io(std::io::ErrorKind::Other))
@@ -276,7 +283,10 @@ impl Exec {
 pub(crate) struct Report {
     pub(crate) io_kind: Option<String>,
     pub(crate) skipped: Option<usize>,
+    pub(crate) place: Option<&'static str>,
 }
+
+const PLACES: [&str; 4] = ["logins", "claude_dir", "claude_json", "other"];
 
 const REPORT_BYTES: usize = 512;
 
@@ -340,6 +350,10 @@ pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
             && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
         {
             report.io_kind = Some(kind.to_owned());
+        } else if let Some(place) = line.strip_prefix("where=")
+            && let Some(place) = PLACES.iter().find(|known| **known == place)
+        {
+            report.place = Some(place);
         } else if let Some(count) = line.strip_prefix("skipped=")
             && let Ok(count) = count.parse()
         {
@@ -349,7 +363,12 @@ pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
     report
 }
 
-fn unit_args(exec: &Exec, account: StatusAccount, login_gid: Option<u32>) -> Vec<String> {
+fn unit_args(
+    exec: &Exec,
+    account: StatusAccount,
+    login_gid: Option<u32>,
+    read_all: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "--wait".to_owned(),
         "--pipe".to_owned(),
@@ -363,12 +382,18 @@ fn unit_args(exec: &Exec, account: StatusAccount, login_gid: Option<u32>) -> Vec
     if let Some(gid) = login_gid {
         args.push(format!("--property=SupplementaryGroups={gid}"));
     }
+    if read_all {
+        args.push(format!("--property=AmbientCapabilities={READ_CAPABILITY}"));
+    }
     args.extend([
         "--property=ProtectSystem=strict".to_owned(),
         format!("--property=ReadWritePaths={}", exec.home.display()),
         "--property=PrivateTmp=yes".to_owned(),
         "--property=NoNewPrivileges=yes".to_owned(),
-        "--property=CapabilityBoundingSet=".to_owned(),
+        format!(
+            "--property=CapabilityBoundingSet={}",
+            if read_all { READ_CAPABILITY } else { "" }
+        ),
         "--property=KillMode=control-group".to_owned(),
         format!("--property=RuntimeMaxSec={}", CHILD_TIMEOUT.as_secs() + 10),
         "--".to_owned(),
@@ -407,14 +432,35 @@ mod tests {
 
     #[test]
     fn a_child_report_yields_only_the_class_and_the_count() {
-        let raw = b"/home/box/.claude/secret: denied\nio_kind=PermissionDenied\nio_kind=../x y\nskipped=3\nskipped=x9\nskipped=7";
+        let raw = b"/home/box/.claude/secret: denied\nio_kind=PermissionDenied\nio_kind=../x y\nwhere=/home/box/x\nwhere=logins\nskipped=3\nskipped=x9\nskipped=7";
         assert_eq!(
             parse_report(raw, false),
             Report {
                 io_kind: Some("PermissionDenied".to_owned()),
                 skipped: Some(3),
+                place: Some("logins"),
             }
         );
+    }
+
+    #[test]
+    fn only_the_collect_unit_keeps_the_read_capability() {
+        let exec = Exec::new(PathBuf::from("/f"), PathBuf::from("/h"), Sandbox::Local);
+        let account = StatusAccount {
+            uid: 2000,
+            gid: 2000,
+        };
+        let collect = unit_args(&exec, account, Some(7), true);
+        let restore = unit_args(&exec, account, Some(7), false);
+        let ambient = format!("--property=AmbientCapabilities={READ_CAPABILITY}");
+        let bound = format!("--property=CapabilityBoundingSet={READ_CAPABILITY}");
+        assert!(collect.contains(&ambient) && collect.contains(&bound));
+        assert!(
+            !restore
+                .iter()
+                .any(|arg| arg.contains("AmbientCapabilities"))
+        );
+        assert!(restore.contains(&"--property=CapabilityBoundingSet=".to_owned()));
     }
 
     #[test]

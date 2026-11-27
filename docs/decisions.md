@@ -1953,3 +1953,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: a live box backup failed with the fixed `backup file operation failed` and the guest log held no cause.
 - Answer: a `PermissionDenied` on an entry under `.claude*` is left out and counted, unless the entry is a login credential (anything under `.claude-logins`, `.credentials.json`, `.claude.json`): that fails the backup. The collect child prints `io_kind=<ErrorKind>` and `skipped=<n>` on stderr, fleetd reads at most 512 bytes, accepts only an alphanumeric kind, and logs `io_kind`, `exit_code` and `skipped`. No path, file name or content reaches the log or the user.
 - By: agent. Record: ADR-0131.
+
+### Which privilege does the collect unit keep to read credentials another account wrote?
+- Why it arose: the live collect child exited 1 with `PermissionDenied` as the box uid. Claude writes `.credentials.json` with mode 0600 under the uid that refreshes it, so a file rewritten by a job account or another status account is unreadable to the box uid.
+- Answer: the collect unit keeps `CAP_DAC_READ_SEARCH` as an ambient capability and nothing else; the restore unit keeps none and still runs as uid 2000. The collect opens files with `O_NOFOLLOW` and never follows a directory symlink. Inferred, not part of the design: this is the live cause; the `where` field in the next failure log confirms it. The collect child also prints `where=<logins|claude_dir|claude_json|other>` and fleetd logs it as `where`, never a name or path.
+- By: agent. Record: ADR-0131.
