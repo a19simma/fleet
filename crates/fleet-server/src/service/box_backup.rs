@@ -359,6 +359,7 @@ impl FleetBoxBackupWorker for FleetService {
         let mut skipped: Vec<BoxBackupSkipped> = report
             .skipped
             .iter()
+            .take(8)
             .filter_map(|class| BoxBackupSkipped::try_from(*class).ok())
             .filter(|class| *class != BoxBackupSkipped::Unspecified)
             .collect();

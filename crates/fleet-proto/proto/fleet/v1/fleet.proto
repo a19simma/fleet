@@ -2987,7 +2987,7 @@ enum BoxBackupOutcome {
 message ReportBoxBackupResultRequest {
   string task_id = 1;
   BoxBackupOutcome outcome = 2;
-  // On an OK restore: the classes left out. At most 4 entries are read.
+  // On an OK restore: the classes left out. At most 8 entries are read.
   repeated BoxBackupSkipped skipped = 3;
 }
 

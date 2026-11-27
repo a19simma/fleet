@@ -219,13 +219,17 @@ async fn a_restore_names_the_classes_it_left_out() -> TestResult {
         restore_skipped: vec![
             BoxBackupSkipped::ClaudeDir as i32,
             BoxBackupSkipped::ClaudeJson as i32,
+            BoxBackupSkipped::Unspecified as i32,
+            99,
         ],
         ..Stub::default()
     };
     let (result, out) = run_box(stub, &["restore", "work"]).await?;
     result.unwrap();
     assert!(
-        out.ends_with("left out, the box home is not writable: claude_dir, claude_json\n"),
+        out.ends_with(
+            "left out, the box home is not writable: claude_dir, claude_json, unknown, unknown\n"
+        ),
         "{out}"
     );
     let (result, out) = run_box(Stub::default(), &["restore", "work"]).await?;

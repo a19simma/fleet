@@ -1,4 +1,4 @@
-# Report: restore fails at step=staging (milestone 1: provisioning proven, fix in progress)
+# Report: restore fails at step=staging (turn 2 fixes in; verification below)
 
 ## Home owner and mode on a managed Kata box
 - The home is a PVC mounted at `/home/box`: `crates/fleet-server/src/boxes/spec.rs:369-375` (volume `home` from `home_pvc_name()`), `spec.rs:395` (`mount(VOLUME_HOME, config.home_mount_path(), false)`), `crates/fleet-server/src/boxes/config.rs:268` (`/home/box`).
@@ -7,17 +7,18 @@
 - Only `.claude-logins` is set up inside the volume, by tmpfiles: `d /home/user/.claude-logins 2775 root fleet-login` (`deploy/tmpfiles.d/fleet.conf:3`, rewritten to `/home/box` at `Dockerfile:78`).
 - Inferred, unverified: a fresh PV filesystem root is root:root 0755, so uid 2000 cannot create entries in the home. The new `dir_uid`/`dir_gid`/`dir_mode` log fields prove it on the next live failure.
 
-## Fix
-- Restore stages inside `.claude-logins` when it exists, else in the home (`crates/fleetd/src/box_backup.rs`).
-- `.claude-logins` merges child by child (`archive.rs` `Set::logins`), so it needs only that directory writable. Other top-level entries install only when `accessat(W_OK|X_OK, EACCESS)` on the home passes; else skipped by class (`logins`, `claude_dir`, `claude_json`, `other`).
-- Classes travel: child stderr `skipped_place=` -> `Exec::restore` `Restored` -> worker -> `ReportBoxBackupResultRequest.skipped` -> broker -> `BoxBackupInfo.skipped` in the `RestoreBoxBackup` reply -> `fleet box restore` prints `left out, the box home is not writable: ...`. Proto fields are additive.
-- Failure report adds `dir_uid=`, `dir_gid=`, `dir_mode=` (octal), parsed strictly (digits only, bounded length) in `exec.rs` and logged by fleetd.
-- A staging dir directly under `.claude-logins` is excluded from collect and refused on extract.
-- No capability added. Decisions appended to `docs/decisions.md`; ADR-0131 updated.
+## Fix (turn 2: review findings)
+- Staging location (`box_backup.rs` `restore_placed`): in the home when the child can write it (old behaviour, wholesale `.claude-logins` replace, no EXDEV). In `.claude-logins` only when the home is unwritable and `.claude-logins` is a real directory; then logins merge child by child.
+- SEC-001: `Staging` (`archive.rs`) creates the root 0700 and records dev and ino. `adopt` opens it `O_NOFOLLOW|O_DIRECTORY` and requires owner == euid and mode 0700; the set dirs (new, old, ids, discard, added, logins/*) get the same check. A stale staging that fails is skipped by `remove_stale_staging`, never rolled back or removed. Rollback moves by identity only.
+- SEC-002: cheaper fix. `verify()` re-checks dev, ino, owner and mode 0700 before each install and rollback batch. Residual race: the check and the rename resolve the path separately. Recorded in ADR-0131. Installing through the staging fd was not done: it means rewriting every rename as `renameat`.
+- Bug High: a login child that cannot be moved aside (EACCES or EPERM, foreign owner or sticky bit) is skipped and reported as `logins`; the restore goes on.
+- Bug Medium: rollback also moves entries that had no old counterpart (an `added/<name>` marker is written before the rename) to discard by identity.
+- Low: login readers already ignore `.fleet-restore-*` because the dot is outside the login name grammar; `excluded` also refuses the prefix directly under `.claude-logins`. The server takes at most 8 skipped values before dedup (proto comment says 8). The CLI prints `unknown` for an unspecified or unrecognised value. A symlinked `.claude-logins` is unsupported and treated as absent (ADR-0131).
+- Decisions appended to `docs/decisions.md`; the "always merge" entry is corrected.
 
 ## Tests (nextest, via test agent)
-fleetd `box_backup`: 41 pass. fleet-server broker lib: 3 pass. fleet-cli backup/restore: 15 pass. Clippy `-p fleetd --all-targets -D warnings` clean, fmt clean, private scan prints nothing.
-New: unwritable home installs logins and skips the rest; writable home skips nothing; staging failure carries uid/gid/mode; stale login staging removed; strict dir/skipped parse; worker reports classes; broker reply carries classes; CLI prints classes; child integration test for an unwritable home.
+fleetd `test(box_backup)`: 46 pass. fleet-cli `test(backup)`: 11 pass. fleet-server broker lib: 3 pass. Clippy `-p fleetd -p fleet-cli -p fleet-server --all-targets -D warnings` clean, fmt clean.
+New in turn 2: planted stale staging not rolled back; foreign-owned login child skipped, restore succeeds; unwritable-home staging choice; added-child rollback; swapped staging root refused; CLI prints `unknown` for unspecified and unrecognised values.
 
 ## Unverified
 - Real owner/mode of the live home (inferred root:root 0755). The next failure's `dir_*` fields show it.

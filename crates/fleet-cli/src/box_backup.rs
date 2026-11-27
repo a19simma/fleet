@@ -360,7 +360,7 @@ async fn restore_call(
     let left_out: Vec<&str> = info
         .skipped
         .iter()
-        .filter_map(|class| skipped_word(*class))
+        .map(|class| skipped_word(*class))
         .collect();
     if !left_out.is_empty() {
         writeln!(
@@ -372,13 +372,13 @@ async fn restore_call(
     Ok(())
 }
 
-fn skipped_word(class: i32) -> Option<&'static str> {
-    match BoxBackupSkipped::try_from(class).ok()? {
-        BoxBackupSkipped::Unspecified => None,
-        BoxBackupSkipped::Logins => Some("logins"),
-        BoxBackupSkipped::ClaudeDir => Some("claude_dir"),
-        BoxBackupSkipped::ClaudeJson => Some("claude_json"),
-        BoxBackupSkipped::Other => Some("other"),
+fn skipped_word(class: i32) -> &'static str {
+    match BoxBackupSkipped::try_from(class) {
+        Ok(BoxBackupSkipped::Logins) => "logins",
+        Ok(BoxBackupSkipped::ClaudeDir) => "claude_dir",
+        Ok(BoxBackupSkipped::ClaudeJson) => "claude_json",
+        Ok(BoxBackupSkipped::Other) => "other",
+        Ok(BoxBackupSkipped::Unspecified) | Err(_) => "unknown",
     }
 }
 

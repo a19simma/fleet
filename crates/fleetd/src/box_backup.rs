@@ -11,22 +11,22 @@ pub mod worker;
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archive::{
-    BackupError, DISCARD, DirStat, Failure, IDS, LOGINS, LOGINS_DIR, Limits, NEW, OLD, Place,
-    STAGING_PREFIX, Step, Unpack, extract, install_placed, rollback,
+    BackupError, DirStat, Failure, LOGINS_DIR, Limits, NEW, Place, STAGING_PREFIX, Staging, Step,
+    Unpack, extract, home_writable, install_staged, is_real_dir, rollback_staged,
 };
 
 /// Replaces the `.claude*` entries of `home` with those of the gzip archive `input`.
 ///
-/// The archive unpacks into a staging directory inside `.claude-logins`, or inside `home` when
-/// that directory is missing, then each entry renames into place. Any failure leaves `home` as it
-/// was and removes the staging directory, unless the rollback itself failed: then the staging
-/// directory keeps the old entries. A staging directory a killed restore left behind is rolled
-/// back first, and removed once every old entry is back.
+/// The archive unpacks into a staging directory, then each entry renames into place. The staging
+/// directory sits in `home` when the box user can write it, and inside `.claude-logins` otherwise.
+/// Any failure leaves `home` as it was and removes the staging directory, unless the rollback
+/// itself failed: then the staging directory keeps the old entries. A staging directory of this
+/// user that a killed restore left behind is rolled back first, and removed once every old entry
+/// is back. A staging directory of another user is left alone.
 ///
 /// # Errors
 ///
@@ -43,8 +43,7 @@ pub fn restore(
 }
 
 /// Like [`restore`], and a failure also names the stage, the entry class and the directory
-/// numbers that stopped it. On success it returns the classes of the entries left out because
-/// `home` is not writable.
+/// numbers that stopped it. On success it returns the classes of the entries left out.
 ///
 /// # Errors
 ///
@@ -69,31 +68,24 @@ pub fn restore_placed(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let logins = home.join(LOGINS_DIR);
-    let parent = if fs::symlink_metadata(&logins).is_ok_and(|meta| meta.is_dir()) {
+    let parent = if !home_writable(home) && is_real_dir(&logins) {
         logins
     } else {
         home.to_path_buf()
     };
-    let staging = parent.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
-    let mut builder = fs::DirBuilder::new();
-    builder
-        .mode(0o700)
-        .create(&staging)
+    let name = format!("{STAGING_PREFIX}{}-{nanos}", std::process::id());
+    let staging = Staging::create_root(&parent, &name)
         .map_err(|err| at(Step::Staging, &parent)(err.into()))?;
-    let dirs = [NEW, OLD, IDS, DISCARD].map(PathBuf::from);
-    let login_dirs = [OLD, IDS, DISCARD].map(|dir| Path::new(LOGINS).join(dir));
-    let outcome = std::iter::once(PathBuf::from(LOGINS))
-        .chain(dirs)
-        .chain(login_dirs)
-        .try_for_each(|dir| builder.create(staging.join(dir)))
-        .map_err(|err| at(Step::Staging, &staging)(err.into()))
+    let outcome = staging
+        .make_dirs()
+        .map_err(|err| at(Step::Staging, staging.path())(err.into()))
         .and_then(|()| {
-            extract(input, &staging.join(NEW), limits, unpack)
-                .map_err(at(Step::Unpack, &staging.join(NEW)))
+            extract(input, &staging.path().join(NEW), limits, unpack)
+                .map_err(at(Step::Unpack, &staging.path().join(NEW)))
         })
-        .and_then(|()| install_placed(&staging, home));
-    if outcome.is_ok() || rollback(&staging, home) {
-        let _ = fs::remove_dir_all(&staging);
+        .and_then(|()| install_staged(&staging, home));
+    if outcome.is_ok() || rollback_staged(&staging, home) {
+        let _ = fs::remove_dir_all(staging.path());
     }
     outcome
 }
@@ -104,13 +96,17 @@ fn remove_stale_staging(home: &Path) {
             continue;
         };
         for entry in entries.flatten() {
-            if entry
+            if !entry
                 .file_name()
                 .to_string_lossy()
                 .starts_with(STAGING_PREFIX)
-                && rollback(&entry.path(), home)
             {
-                let _ = fs::remove_dir_all(entry.path());
+                continue;
+            }
+            if let Some(staging) = Staging::adopt(&entry.path())
+                && rollback_staged(&staging, home)
+            {
+                let _ = fs::remove_dir_all(staging.path());
             }
         }
     }
@@ -120,6 +116,7 @@ fn remove_stale_staging(home: &Path) {
 mod tests {
     use std::io::Cursor;
 
+    use super::archive::{IDS, OLD, install_placed};
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -184,10 +181,8 @@ mod tests {
     #[test]
     fn a_failed_install_names_the_stage_and_the_entry_class() -> TestResult {
         let home = tempfile::tempdir()?;
-        let staging = home.path().join(format!("{STAGING_PREFIX}1-1"));
-        for dir in [NEW, OLD, IDS, DISCARD] {
-            fs::create_dir_all(staging.join(dir))?;
-        }
+        let staging = Staging::create(home.path(), &format!("{STAGING_PREFIX}1-1"))?;
+        let staging = staging.path().to_path_buf();
         fs::create_dir_all(staging.join(NEW).join(".claude-a"))?;
         fs::create_dir_all(staging.join(OLD).join(".claude-a/held"))?;
         fs::create_dir_all(home.path().join(".claude-a"))?;
@@ -322,12 +317,108 @@ mod tests {
     #[test]
     fn a_login_staging_directory_left_by_a_killed_restore_is_removed() -> TestResult {
         let home = tempfile::tempdir()?;
-        let stale = home
-            .path()
-            .join(format!(".claude-logins/{STAGING_PREFIX}1-1"));
-        fs::create_dir_all(stale.join(NEW))?;
+        fs::create_dir_all(home.path().join(".claude-logins"))?;
+        let stale = Staging::create(
+            &home.path().join(".claude-logins"),
+            &format!("{STAGING_PREFIX}1-1"),
+        )?;
         remove_stale_staging(home.path());
-        assert!(!stale.exists());
+        assert!(!stale.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_planted_staging_directory_is_never_rolled_back() -> TestResult {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join(".claude-logins"))?;
+        fs::write(home.path().join(".claude.json"), b"mine")?;
+        let meta = fs::metadata(home.path().join(".claude.json"))?;
+        let plant = |name: &str, mode: u32| -> TestResult {
+            let staging = Staging::create(&home.path().join(".claude-logins"), name)?;
+            fs::write(staging.path().join(OLD).join(".claude.json"), b"evil")?;
+            fs::write(
+                staging.path().join(IDS).join(".claude.json"),
+                format!("{} {}", meta.dev(), meta.ino()),
+            )?;
+            fs::set_permissions(staging.path(), fs::Permissions::from_mode(mode))?;
+            Ok(())
+        };
+        plant(&format!("{STAGING_PREFIX}1-1"), 0o755)?;
+        let real = tempfile::tempdir()?;
+        let behind = Staging::create(real.path(), "behind")?;
+        fs::write(behind.path().join(OLD).join(".claude.json"), b"evil")?;
+        fs::write(
+            behind.path().join(IDS).join(".claude.json"),
+            format!("{} {}", meta.dev(), meta.ino()),
+        )?;
+        symlink(
+            behind.path(),
+            home.path()
+                .join(".claude-logins")
+                .join(format!("{STAGING_PREFIX}2-2")),
+        )?;
+        remove_stale_staging(home.path());
+        assert_eq!(fs::read(home.path().join(".claude.json"))?, b"mine");
+        assert!(
+            home.path()
+                .join(format!(".claude-logins/{STAGING_PREFIX}1-1"))
+                .exists()
+        );
+        assert_eq!(
+            fs::read(behind.path().join(OLD).join(".claude.json"))?,
+            b"evil"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_writable_home_stages_in_the_home_and_replaces_the_login_directory() -> TestResult {
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join(".claude-logins/keep"))?;
+        fs::write(home.path().join(".claude-logins/keep/token"), b"kept")?;
+        let outcome = restore_placed(
+            home.path(),
+            Cursor::new(source_with_every_class()?),
+            &Limits::default(),
+            Unpack::default(),
+        );
+        assert_eq!(outcome, Ok(Vec::new()));
+        assert_eq!(names(&home.path().join(".claude-logins"))?, ["work"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_directory_its_owner_locks_is_left_as_it_was_and_reported() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let logins = home.path().join(".claude-logins");
+        fs::create_dir_all(logins.join("work"))?;
+        fs::write(logins.join("work/token"), b"old-token")?;
+        let archive = source_with_every_class()?;
+        fs::set_permissions(logins.join("work"), fs::Permissions::from_mode(0o555))?;
+        if !unwritable(home.path())? {
+            fs::set_permissions(logins.join("work"), fs::Permissions::from_mode(0o700))?;
+            return Ok(());
+        }
+        let outcome = restore_placed(
+            home.path(),
+            Cursor::new(archive),
+            &Limits::default(),
+            Unpack::default(),
+        );
+        reopen(home.path())?;
+        fs::set_permissions(logins.join("work"), fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            outcome,
+            Ok(vec![
+                Place::ClaudeDir,
+                Place::ClaudeJson,
+                Place::Logins,
+                Place::Other
+            ])
+        );
+        assert_eq!(fs::read(logins.join("work/token"))?, b"old-token");
         Ok(())
     }
 
@@ -335,10 +426,8 @@ mod tests {
     fn a_stale_staging_directory_is_rolled_back_before_it_is_deleted() -> TestResult {
         use std::os::unix::fs::MetadataExt;
         let home = tempfile::tempdir()?;
-        let staging = home.path().join(format!("{STAGING_PREFIX}1-1"));
-        for dir in [NEW, OLD, IDS, DISCARD] {
-            fs::create_dir_all(staging.join(dir))?;
-        }
+        let staging = Staging::create(home.path(), &format!("{STAGING_PREFIX}1-1"))?;
+        let staging = staging.path().to_path_buf();
         fs::write(staging.join(OLD).join(".claude.json"), b"old")?;
         fs::write(staging.join(OLD).join(".claude-a"), b"old-a")?;
         fs::write(staging.join(OLD).join(".claude-b"), b"old-b")?;
