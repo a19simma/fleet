@@ -18,3 +18,7 @@ pub const BOX_BACKUP_CHUNK_BYTES: usize = 256 * 1024;
 
 /// How long a queued task waits for fleetd and how long a client RPC waits for the result.
 pub const BOX_BACKUP_TASK_TTL: Duration = Duration::from_secs(120);
+
+/// How many backup or restore tasks the server holds at once, across all boxes. A task holds up to
+/// one archive in memory.
+pub const MAX_BOX_BACKUPS_IN_FLIGHT: usize = 8;

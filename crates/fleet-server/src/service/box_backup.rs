@@ -44,7 +44,8 @@ fn status_of(err: BackupError) -> Status {
         BackupError::NoSuchBox | BackupError::NoSuchBackup | BackupError::BadTask => {
             Status::not_found(text)
         }
-        BackupError::TooLarge => Status::resource_exhausted(text),
+        BackupError::TooLarge | BackupError::TooManyTransfers => Status::resource_exhausted(text),
+        BackupError::BadChunk => Status::invalid_argument(text),
         BackupError::TimedOut => Status::deadline_exceeded(text),
         BackupError::Failed => Status::aborted(text),
         _ => Status::internal(text),
@@ -229,6 +230,9 @@ impl FleetBoxBackups for FleetService {
             .box_of(caller.user_id, &request.get_ref().box_name)
             .await
             .map_err(status_of)?;
+        if backups.broker().has_task(row.id) {
+            return Err(status_of(BackupError::TaskPending));
+        }
         let removed = backups
             .store()
             .purge(caller.user_id, row.id)
@@ -281,15 +285,20 @@ impl FleetBoxBackupWorker for FleetService {
             .map_err(status_of)?;
         let mut stream = request.into_inner();
         let mut upload = Upload::new(backups.clone(), bound.user_id, row);
+        let deadline = tokio::time::Instant::now() + backups.wait();
         loop {
-            match stream.message().await {
-                Ok(Some(chunk)) => upload
+            match tokio::time::timeout_at(deadline, stream.message()).await {
+                Ok(Ok(Some(chunk))) => upload
                     .push(&chunk.task_id, &chunk.data)
                     .map_err(status_of)?,
-                Ok(None) => break,
-                Err(_) => {
-                    upload.abort(BackupError::Failed);
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) => {
+                    upload.abort(BackupError::Failed).map_err(status_of)?;
                     return Err(status_of(BackupError::Failed));
+                }
+                Err(_) => {
+                    upload.abort(BackupError::TimedOut).map_err(status_of)?;
+                    return Err(status_of(BackupError::TimedOut));
                 }
             }
         }
@@ -316,7 +325,10 @@ impl FleetBoxBackupWorker for FleetService {
             .begin_download(row.id, task_id)
             .map_err(status_of)?;
         if let Err(err) = backups.store().ensure_idle(row.id).await {
-            let _ = backups.broker().finish(row.id, task_id, Err(err));
+            backups
+                .broker()
+                .finish(row.id, task_id, Err(err))
+                .map_err(status_of)?;
             return Err(status_of(err));
         }
         let chunks = plain.len().div_ceil(BOX_BACKUP_CHUNK_BYTES);

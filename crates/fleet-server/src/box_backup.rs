@@ -48,6 +48,10 @@ pub enum BackupError {
     Failed,
     /// The task id is unknown, belongs to another box, or has the wrong kind or state.
     BadTask,
+    /// A later upload chunk carried no bytes.
+    BadChunk,
+    /// The server already holds the most transfers it allows.
+    TooManyTransfers,
     /// The cipher refused.
     Crypto,
     /// The store failed.
@@ -67,6 +71,8 @@ impl fmt::Display for BackupError {
             Self::TimedOut => "the box did not answer in time",
             Self::Failed => "the box could not finish the task",
             Self::BadTask => "no such task for this box",
+            Self::BadChunk => "an upload chunk after the first carried no bytes",
+            Self::TooManyTransfers => "too many backups are in flight, try again later",
             Self::Crypto => "the archive cannot be encrypted or decrypted",
             Self::Storage => "box backup store error",
         })

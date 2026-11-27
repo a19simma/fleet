@@ -2,7 +2,11 @@
 //! fake fleetd, and the refusals for another user's box, a busy box, an oversize upload, a wrong
 //! task id and a missing key config. The tests need a Postgres superuser URL in `DATABASE_URL`.
 
-#![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code asserts by panicking"
+)]
 
 use std::time::Duration;
 
@@ -26,7 +30,6 @@ use tonic::{Code, Request};
 const PLAIN: &[u8] = b"claude login files, plain tar bytes";
 
 struct Rig {
-    pool: PgPool,
     svc: FleetService,
     backups: BoxBackups,
 }
@@ -41,15 +44,15 @@ fn key() -> BackupKey {
 }
 
 async fn rig(pool: &PgPool) -> Rig {
+    rig_waiting(pool, Duration::from_secs(5)).await
+}
+
+async fn rig_waiting(pool: &PgPool, wait: Duration) -> Rig {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
-    let backups = BoxBackups::new(pool.clone(), key()).with_wait(Duration::from_secs(5));
+    let backups = BoxBackups::new(pool.clone(), key()).with_wait(wait);
     let svc = FleetService::new(store).with_box_backups(Some(backups.clone()));
-    Rig {
-        pool: pool.clone(),
-        svc,
-        backups,
-    }
+    Rig { svc, backups }
 }
 
 async fn user(pool: &PgPool, username: &str) -> i64 {
@@ -133,6 +136,79 @@ async fn backup(rig: &Rig, owner: i64, name: &str) -> BoxBackupInfo {
     });
     fleetd_uploads(rig, owner, name, PLAIN).await;
     start.await.unwrap().unwrap().into_inner()
+}
+
+type Pending = tokio::task::JoinHandle<Result<tonic::Response<BoxBackupInfo>, tonic::Status>>;
+
+fn start(rig: &Rig, owner: i64, name: &str) -> Pending {
+    let svc = rig.svc.clone();
+    let request = client(
+        owner,
+        StartBoxBackupRequest {
+            box_name: name.to_owned(),
+        },
+    );
+    tokio::spawn(async move { svc.start_box_backup(request).await })
+}
+
+async fn backup_task(rig: &Rig, owner: i64, name: &str) -> String {
+    let Polled::Backup(task) = poll(rig, owner, name).await else {
+        panic!("expected a backup task");
+    };
+    task.task_id
+}
+
+async fn upload_of(rig: &Rig, owner: i64, name: &str) -> Upload {
+    let row = rig.backups.store().box_of(owner, name).await.unwrap();
+    Upload::new(rig.backups.clone(), owner, row)
+}
+
+async fn ids(rig: &Rig, owner: i64, name: &str) -> Vec<u64> {
+    list(rig, owner, name).await.iter().map(|b| b.id).collect()
+}
+
+async fn restore(rig: &Rig, owner: i64, name: &str, backup_id: Option<u64>) -> BoxBackupInfo {
+    let pending = tokio::spawn({
+        let svc = rig.svc.clone();
+        let request = client(
+            owner,
+            RestoreBoxBackupRequest {
+                box_name: name.to_owned(),
+                backup_id,
+            },
+        );
+        async move { svc.restore_box_backup(request).await }
+    });
+    let Polled::Restore(task) = poll(rig, owner, name).await else {
+        panic!("expected a restore task");
+    };
+    let mut stream = rig
+        .svc
+        .download_box_backup(worker(
+            owner,
+            name,
+            DownloadBoxBackupRequest {
+                task_id: task.task_id.clone(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+    rig.svc
+        .report_box_backup_result(worker(
+            owner,
+            name,
+            ReportBoxBackupResultRequest {
+                task_id: task.task_id,
+                outcome: BoxBackupOutcome::Ok.into(),
+            },
+        ))
+        .await
+        .unwrap();
+    pending.await.unwrap().unwrap().into_inner()
 }
 
 async fn list(rig: &Rig, owner: i64, name: &str) -> Vec<BoxBackupInfo> {
@@ -310,7 +386,7 @@ async fn a_busy_box_refuses_backup_and_restore(pool: PgPool) {
     assert_eq!(start.code(), Code::FailedPrecondition);
     assert_eq!(restore.code(), Code::FailedPrecondition);
 
-    sqlx::query("UPDATE shell_session SET ended_at = now(), end_reason = 'closed'")
+    sqlx::query("UPDATE shell_session SET ended_at = now(), end_reason = 'exited'")
         .execute(&pool)
         .await
         .unwrap();
@@ -519,4 +595,129 @@ async fn without_key_config_every_rpc_is_failed_precondition(pool: PgPool) {
             .code(),
     ];
     assert_eq!(codes, [Code::FailedPrecondition; 5]);
+}
+
+#[sqlx::test]
+async fn the_cap_counts_received_bytes_and_allows_exactly_the_cap(pool: PgPool) {
+    let rig = rig(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let (_, name) = managed_box(&pool, alice, "ready").await;
+
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let mut upload = upload_of(&rig, alice, &name).await.with_cap(8);
+    upload.push(&task, &[1; 8]).unwrap();
+    upload.finish().await.unwrap();
+    pending.await.unwrap().unwrap();
+    assert_eq!(list(&rig, alice, &name).await.len(), 1);
+
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let mut upload = upload_of(&rig, alice, &name).await.with_cap(8);
+    upload.push(&task, &[1; 8]).unwrap();
+    assert!(upload.push("", &[1]).is_err());
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    assert_eq!(list(&rig, alice, &name).await.len(), 1);
+}
+
+#[sqlx::test]
+async fn an_empty_chunk_after_the_first_is_refused(pool: PgPool) {
+    let rig = rig(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let (_, name) = managed_box(&pool, alice, "ready").await;
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let mut upload = upload_of(&rig, alice, &name).await;
+    upload.push(&task, &[1; 4]).unwrap();
+    assert!(upload.push("", &[]).is_err());
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[sqlx::test]
+async fn an_upload_after_the_ttl_stores_nothing_and_prunes_nothing(pool: PgPool) {
+    let rig = rig_waiting(&pool, Duration::from_secs(1)).await;
+    let alice = user(&pool, "alice").await;
+    let (_, name) = managed_box(&pool, alice, "ready").await;
+    for _ in 0..3 {
+        backup(&rig, alice, &name).await;
+    }
+    let before = ids(&rig, alice, &name).await;
+
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let mut upload = upload_of(&rig, alice, &name).await;
+    upload.push(&task, PLAIN).unwrap();
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().code(),
+        Code::DeadlineExceeded
+    );
+    assert!(upload.finish().await.is_err());
+    assert_eq!(ids(&rig, alice, &name).await, before);
+}
+
+#[sqlx::test]
+async fn a_dropped_upload_can_be_retried(pool: PgPool) {
+    let rig = rig(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let (_, name) = managed_box(&pool, alice, "ready").await;
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let mut broken = upload_of(&rig, alice, &name).await;
+    broken.push(&task, &[9; 4]).unwrap();
+    drop(broken);
+
+    let again = backup_task(&rig, alice, &name).await;
+    assert_eq!(again, task);
+    let mut upload = upload_of(&rig, alice, &name).await;
+    upload.push(&again, PLAIN).unwrap();
+    upload.finish().await.unwrap();
+    pending.await.unwrap().unwrap();
+    assert_eq!(list(&rig, alice, &name).await.len(), 1);
+}
+
+#[sqlx::test]
+async fn purge_is_refused_while_a_task_is_pending(pool: PgPool) {
+    let rig = rig(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let (_, name) = managed_box(&pool, alice, "ready").await;
+    backup(&rig, alice, &name).await;
+    let pending = start(&rig, alice, &name);
+    let task = backup_task(&rig, alice, &name).await;
+    let err = rig
+        .svc
+        .purge_box_backups(client(
+            alice,
+            PurgeBoxBackupsRequest {
+                box_name: name.clone(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(list(&rig, alice, &name).await.len(), 1);
+    let mut upload = upload_of(&rig, alice, &name).await;
+    upload.push(&task, PLAIN).unwrap();
+    upload.finish().await.unwrap();
+    pending.await.unwrap().unwrap();
+}
+
+#[sqlx::test]
+async fn latest_restores_the_newest_backup_of_any_box_and_names_its_source(pool: PgPool) {
+    let rig = rig(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let (_, first) = managed_box(&pool, alice, "ready").await;
+    let (_, second) = managed_box(&pool, alice, "ready").await;
+    let (_, fresh) = managed_box(&pool, alice, "ready").await;
+    backup(&rig, alice, &first).await;
+    let newest = backup(&rig, alice, &second).await;
+
+    let restored = restore(&rig, alice, &fresh, None).await;
+    assert_eq!(restored.id, newest.id);
+    assert_eq!(restored.box_name, second);
 }

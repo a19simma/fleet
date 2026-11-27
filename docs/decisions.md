@@ -1871,3 +1871,14 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: a Job can claim the box during the up to 120 second wait.
 - Answer: `ensure_idle` (state `ready` and no `ROLL_BLOCKED` cause) runs at start, at restore, when an upload completes and when a download begins. A Job claimed between the last check and the transfer is not blocked. Accepted: the backup is manual and the window is short.
 - By: agent. Record: ADR-0131.
+
+### May a backup restore into a different box of the same User?
+- Why it arose: the security review flagged that `restore` takes any backup id of the caller for any box of the caller.
+- Options: bind a backup to its source box; allow any of the owner's boxes.
+- Answer: allow it. Box names are never reused, so a restore into a new box needs the backup of the old box. Backups of another User stay `NOT_FOUND`. The restore reply names the source box so a wrong pick is visible.
+- By: agent. Record: ADR-0131.
+
+### How is an upload that outlives its task handled?
+- Why it arose: the review found `finish` sealed and stored before it checked the task was live, so a late upload stored a backup and pruned older ones.
+- Answer: `finish` takes the task out of the broker first and refuses when the client has gone, then stores, then replies. A broken upload returns the task to offered, and an offered task is offered again until fleetd starts it. Purge is refused while a task is pending. The server holds at most 8 tasks and refuses empty chunks after the first. Zeroizing archive buffers is skipped.
+- By: agent. Record: ADR-0131.

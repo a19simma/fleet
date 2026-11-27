@@ -2864,9 +2864,11 @@ service FleetBoxBackups {
   rpc ListBoxBackups(ListBoxBackupsRequest) returns (ListBoxBackupsReply);
   // Queues a restore task, decrypts the backup for fleetd to download and waits for the result.
   // Refused with FAILED_PRECONDITION unless the box is ready and idle, and with NOT_FOUND when no
-  // backup of the caller matches.
+  // backup of the caller matches. Any backup of the caller restores into any box of the caller. The
+  // reply names the box the backup came from in `box_name`, so a wrong pick shows.
   rpc RestoreBoxBackup(RestoreBoxBackupRequest) returns (BoxBackupInfo);
-  // Deletes every backup of the caller for the named box. The box may be deleted.
+  // Deletes every backup of the caller for the named box. The box may be deleted. Refused with
+  // FAILED_PRECONDITION while the box has a backup or restore task pending.
   rpc PurgeBoxBackups(PurgeBoxBackupsRequest) returns (PurgeBoxBackupsReply);
 }
 
@@ -2907,8 +2909,8 @@ message PurgeBoxBackupsRequest {
   string box_name = 1;
 }
 
-// One stored backup. `size_bytes` is the stored ciphertext length, at most
-// MAX_BOX_BACKUP_CIPHERTEXT_BYTES (32 MiB).
+// One stored backup. `box_name` is the box the backup was taken from. `size_bytes` is the stored
+// ciphertext length, at most MAX_BOX_BACKUP_CIPHERTEXT_BYTES (32 MiB).
 message BoxBackupInfo {
   uint64 id = 1;
   string box_name = 2;

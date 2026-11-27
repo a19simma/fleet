@@ -42,12 +42,13 @@ impl Upload {
     ///
     /// # Errors
     ///
-    /// Returns [`BackupError::BadTask`] for a task the box was not offered, [`BackupError::TooLarge`]
+    /// Returns [`BackupError::BadTask`] for a task the box was not offered or one that is gone,
+    /// [`BackupError::BadChunk`] for an empty chunk after the first and [`BackupError::TooLarge`]
     /// when the total passes the cap. The task ends with the same error.
     pub fn push(&mut self, task_id: &str, data: &[u8]) -> Result<(), BackupError> {
         let result = self.take(task_id, data);
         if let Err(err) = result {
-            self.abort(err);
+            self.abort(err)?;
         }
         result
     }
@@ -64,6 +65,7 @@ impl Upload {
             Some(first) if !task_id.is_empty() && task_id != first => {
                 return Err(BackupError::BadTask);
             }
+            Some(_) if data.is_empty() => return Err(BackupError::BadChunk),
             Some(_) => {}
         }
         if self.data.len().saturating_add(data.len()) > self.cap {
@@ -74,34 +76,42 @@ impl Upload {
     }
 
     /// Ends the task with `err` once it is known.
-    pub fn abort(&self, err: BackupError) {
-        if let Some(id) = &self.task_id {
-            let _ = self.backups.broker().finish(self.row.id, id, Err(err));
-        }
-    }
-
-    /// Checks the box is still idle, encrypts, stores and wakes the client.
     ///
     /// # Errors
     ///
-    /// Returns [`BackupError::BadTask`] when no chunk arrived, [`BackupError::TooLarge`] for an
-    /// empty archive, [`BackupError::NotReady`] or [`BackupError::Busy`] when the box changed,
-    /// and the store and cipher errors. The task ends with the same error.
-    pub async fn finish(self) -> Result<BoxBackupInfo, BackupError> {
-        let Self {
-            backups,
-            owner,
-            row,
-            task_id,
-            data,
-            ..
-        } = self;
-        let Some(task_id) = task_id else {
+    /// Returns [`BackupError::BadTask`] when the task is already gone or its client has left.
+    pub fn abort(&self, err: BackupError) -> Result<(), BackupError> {
+        self.task_id.as_ref().map_or(Ok(()), |id| {
+            self.backups.broker().finish(self.row.id, id, Err(err))
+        })
+    }
+
+    /// Takes the task out of the broker, checks the box is still idle, encrypts, stores and then
+    /// wakes the client. A task that timed out or whose client left stores nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::BadTask`] when no chunk arrived or the task is gone,
+    /// [`BackupError::TooLarge`] for an empty archive, [`BackupError::NotReady`] or
+    /// [`BackupError::Busy`] when the box changed, and the store and cipher errors. The client
+    /// hears the same error.
+    pub async fn finish(mut self) -> Result<BoxBackupInfo, BackupError> {
+        let Some(task_id) = self.task_id.take() else {
             return Err(BackupError::BadTask);
         };
-        let stored = seal_and_store(&backups, owner, &row, data).await;
-        let _ = backups.broker().finish(row.id, &task_id, stored.clone());
+        let claim = self.backups.broker().claim(self.row.id, &task_id)?;
+        let data = std::mem::take(&mut self.data);
+        let stored = seal_and_store(&self.backups, self.owner, &self.row, data).await;
+        claim.reply(stored.clone())?;
         stored
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some(id) = &self.task_id {
+            self.backups.broker().release(self.row.id, id);
+        }
     }
 }
 
