@@ -200,6 +200,14 @@ The RPCs these ADRs add, from `crates/fleet-proto/proto/fleet/v1/fleet.proto`:
 | `FleetBoxFacts` | `GetBoxFacts` | Client | Per-user API token. A user reads only a box they own; an admin reads any named box. Another user's box answers like an unknown one (ADR-0110). |
 | `FleetBoxLogs` | `ReportBoxLog` | Box | Box token of the box's owner only. The token names the box, the request names none. The server cleans, redacts and caps every line and refuses a violation with one fixed message (ADR-0128). |
 | `FleetBoxLogs` | `GetBoxLogs` | Client | Per-user API token. A user reads only a box they own; an admin reads any named box. Another user's box answers like an unknown one (ADR-0128). |
+| `FleetBoxBackups` | `StartBoxBackup` | Client | Per-user API token. A user backs up only a Managed Box they own; another user's box answers like an unknown one (ADR-0131). |
+| `FleetBoxBackups` | `ListBoxBackups` | Client | Per-user API token. It lists only the caller's backups (ADR-0131). |
+| `FleetBoxBackups` | `RestoreBoxBackup` | Client | Per-user API token. It restores only the caller's backup into a Managed Box the caller owns (ADR-0131). |
+| `FleetBoxBackups` | `PurgeBoxBackups` | Client | Per-user API token. It deletes only the caller's backups (ADR-0131). |
+| `FleetBoxBackupWorker` | `PollBoxBackupTask` | Box | Box token of the box's owner only. The token names the box; the reply holds a task of that box alone (ADR-0131). |
+| `FleetBoxBackupWorker` | `UploadBoxBackup` | Box | Box token of the box's owner only. The task id must belong to the token's box; the server counts the received bytes against the cap (ADR-0131). |
+| `FleetBoxBackupWorker` | `DownloadBoxBackup` | Box | Box token of the box's owner only. The task id must be a restore task of the token's box (ADR-0131). |
+| `FleetBoxBackupWorker` | `ReportBoxBackupResult` | Box | Box token of the box's owner only. The task id must belong to the token's box (ADR-0131). |
 | `FleetBoxShell` | `OpenShell` | Client | Per-user API token of the box owner. An admin opens a shell in another box only with the explicit admin flag, and the audit row records it (ADR-0090). |
 | `FleetBoxShell` | `ServeShell` | Box | Box token of the box that serves the shell; fleetd opens the stream outbound (ADR-0090). |
 | `FleetBoxShell` | `ListShellTargets` | Client | Per-user API token. It lists the caller's own box and that box's running Jobs; an admin sees every box (ADR-0096). |

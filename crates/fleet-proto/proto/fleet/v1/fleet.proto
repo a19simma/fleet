@@ -2843,3 +2843,138 @@ message GetBoxLogsReply {
   string box_name = 1;
   repeated BoxLogEntry entries = 2;
 }
+
+// Managed Box login backup (ADR-0131). The server keeps an encrypted copy of the Claude login
+// files and the `.claude*` entries of the box home, and restores one into a box. Both RPC groups
+// are pull-only like ADR-0016: the server never dials fleetd. A client RPC queues a task for the
+// box and waits for the result; fleetd polls with PollBoxBackupTask and answers over the box
+// scope. Answers FAILED_PRECONDITION with a fixed message while the server has no backup key.
+// Every refusal carries a fixed message; no archive byte, path or client value reaches a status.
+//
+// Client scope, per-user API token. A box of another user answers NOT_FOUND like an unknown one.
+service FleetBoxBackups {
+  // Queues a backup task and waits until fleetd has uploaded the archive and the server has
+  // encrypted and stored it. Refused with FAILED_PRECONDITION while the box is not ready or has
+  // a non-terminal Job or an open shell, and with DEADLINE_EXCEEDED when fleetd does not take
+  // the task in time. Keeps the newest BOX_BACKUPS_KEPT (3) backups per box and prunes older ones
+  // in the same transaction.
+  rpc StartBoxBackup(StartBoxBackupRequest) returns (BoxBackupInfo);
+  // The caller's backups of the named box, newest first. A deleted box still lists its backups,
+  // because a delete keeps them.
+  rpc ListBoxBackups(ListBoxBackupsRequest) returns (ListBoxBackupsReply);
+  // Queues a restore task, decrypts the backup for fleetd to download and waits for the result.
+  // Refused with FAILED_PRECONDITION unless the box is ready and idle, and with NOT_FOUND when no
+  // backup of the caller matches. Any backup of the caller restores into any box of the caller. The
+  // reply names the box the backup came from in `box_name`, so a wrong pick shows.
+  rpc RestoreBoxBackup(RestoreBoxBackupRequest) returns (BoxBackupInfo);
+  // Deletes every backup of the caller for the named box. The box may be deleted. Refused with
+  // FAILED_PRECONDITION while the box has a backup or restore task pending.
+  rpc PurgeBoxBackups(PurgeBoxBackupsRequest) returns (PurgeBoxBackupsReply);
+}
+
+// Box scope, per-Box token. The token names the box; no request names one.
+service FleetBoxBackupWorker {
+  // fleetd asks for work. The reply holds at most one task, or none. Poll about every 5 seconds;
+  // a task expires BOX_BACKUP_TASK_TTL (120 seconds) after the client queued it.
+  rpc PollBoxBackupTask(PollBoxBackupTaskRequest) returns (PollBoxBackupTaskReply);
+  // fleetd uploads the archive of a backup task. The first chunk carries `task_id`, later chunks
+  // leave it empty. The server counts the bytes it receives and refuses the stream with
+  // RESOURCE_EXHAUSTED past MAX_BOX_BACKUP_ARCHIVE_BYTES (31 MiB), whatever the client claims.
+  rpc UploadBoxBackup(stream UploadBoxBackupChunk) returns (UploadBoxBackupReply);
+  // fleetd downloads the decrypted archive of a restore task in chunks of at most
+  // BOX_BACKUP_CHUNK_BYTES.
+  rpc DownloadBoxBackup(DownloadBoxBackupRequest) returns (stream BoxBackupChunk);
+  // fleetd ends a task. A backup task ends on the upload, so only a failure needs a report there.
+  // A restore task needs a report either way.
+  rpc ReportBoxBackupResult(ReportBoxBackupResultRequest) returns (ReportBoxBackupResultReply);
+}
+
+// `box_name` is a Managed Box of the caller.
+message StartBoxBackupRequest {
+  string box_name = 1;
+}
+
+message ListBoxBackupsRequest {
+  string box_name = 1;
+}
+
+// `box_name` is the box that receives the files. `backup_id` unset means the newest backup of the
+// caller across all their boxes, so a new box restores the backup of a box that was deleted.
+message RestoreBoxBackupRequest {
+  string box_name = 1;
+  optional uint64 backup_id = 2;
+}
+
+message PurgeBoxBackupsRequest {
+  string box_name = 1;
+}
+
+// One stored backup. `box_name` is the box the backup was taken from. `size_bytes` is the stored
+// ciphertext length, at most MAX_BOX_BACKUP_CIPHERTEXT_BYTES (32 MiB).
+message BoxBackupInfo {
+  uint64 id = 1;
+  string box_name = 2;
+  uint64 created_at_ms = 3;
+  uint64 size_bytes = 4;
+}
+
+// Newest first, at most BOX_BACKUPS_KEPT per box.
+message ListBoxBackupsReply {
+  repeated BoxBackupInfo backups = 1;
+}
+
+message PurgeBoxBackupsReply {
+  uint32 removed = 1;
+}
+
+message PollBoxBackupTaskRequest {}
+
+// Upload the login archive: a gzip-compressed tar of the Claude login files and the `.claude*`
+// entries of /home/box, at most MAX_BOX_BACKUP_ARCHIVE_BYTES.
+message BoxBackupTask {
+  string task_id = 1;
+}
+
+// Download the archive with DownloadBoxBackup and unpack it into /home/box. `size_bytes` is the
+// decrypted archive length.
+message BoxRestoreTask {
+  string task_id = 1;
+  uint64 size_bytes = 2;
+}
+
+message PollBoxBackupTaskReply {
+  oneof task {
+    BoxBackupTask backup = 1;
+    BoxRestoreTask restore = 2;
+  }
+}
+
+// One piece of the archive, at most BOX_BACKUP_CHUNK_BYTES (256 KiB) of `data`.
+message UploadBoxBackupChunk {
+  string task_id = 1;
+  bytes data = 2;
+}
+
+message UploadBoxBackupReply {}
+
+message DownloadBoxBackupRequest {
+  string task_id = 1;
+}
+
+message BoxBackupChunk {
+  bytes data = 1;
+}
+
+enum BoxBackupOutcome {
+  BOX_BACKUP_OUTCOME_UNSPECIFIED = 0;
+  BOX_BACKUP_OUTCOME_OK = 1;
+  BOX_BACKUP_OUTCOME_FAILED = 2;
+  BOX_BACKUP_OUTCOME_TOO_LARGE = 3;
+}
+
+message ReportBoxBackupResultRequest {
+  string task_id = 1;
+  BoxBackupOutcome outcome = 2;
+}
+
+message ReportBoxBackupResultReply {}
