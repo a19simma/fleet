@@ -15,7 +15,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use archive::{BackupError, Limits, Unpack, extract, install};
+use archive::{BackupError, DISCARD, IDS, Limits, NEW, OLD, Unpack, extract, install, rollback};
 
 /// Prefix of the staging directory a restore makes in the home.
 pub const STAGING_PREFIX: &str = ".fleet-restore-";
@@ -23,8 +23,9 @@ pub const STAGING_PREFIX: &str = ".fleet-restore-";
 /// Replaces the `.claude*` entries of `home` with those of the gzip archive `input`.
 ///
 /// The archive unpacks into a staging directory inside `home`, then each entry renames into place.
-/// Any failure leaves `home` as it was and removes the staging directory. A staging directory a
-/// killed restore left behind is removed first.
+/// Any failure leaves `home` as it was and removes the staging directory, unless the rollback
+/// itself failed: then the staging directory keeps the old entries. A staging directory a killed
+/// restore left behind is rolled back first, and removed once every old entry is back.
 ///
 /// # Errors
 ///
@@ -40,16 +41,17 @@ pub fn restore(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let staging = home.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
-    let (new, old) = (staging.join("new"), staging.join("old"));
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700).create(&staging)?;
-    let outcome = builder
-        .create(&new)
-        .and_then(|()| builder.create(&old))
+    let outcome = [NEW, OLD, IDS, DISCARD]
+        .iter()
+        .try_for_each(|dir| builder.create(staging.join(dir)))
         .map_err(BackupError::from)
-        .and_then(|()| extract(input, &new, limits, unpack))
-        .and_then(|()| install(&new, &old, home));
-    let _ = fs::remove_dir_all(&staging);
+        .and_then(|()| extract(input, &staging.join(NEW), limits, unpack))
+        .and_then(|()| install(&staging, home));
+    if outcome.is_ok() || rollback(&staging, home) {
+        let _ = fs::remove_dir_all(&staging);
+    }
     outcome
 }
 
@@ -62,6 +64,7 @@ fn remove_stale_staging(home: &Path) {
             .file_name()
             .to_string_lossy()
             .starts_with(STAGING_PREFIX)
+            && rollback(&entry.path(), home)
         {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -130,6 +133,32 @@ mod tests {
         assert_eq!(err, Err(BackupError::TooLarge));
         assert_eq!(fs::read(home.path().join(".claude.json"))?, b"old");
         assert_eq!(names(home.path())?, [".claude.json"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_staging_directory_is_rolled_back_before_it_is_deleted() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir()?;
+        let staging = home.path().join(format!("{STAGING_PREFIX}1-1"));
+        for dir in [NEW, OLD, IDS, DISCARD] {
+            fs::create_dir_all(staging.join(dir))?;
+        }
+        fs::write(staging.join(OLD).join(".claude.json"), b"old")?;
+        fs::write(staging.join(OLD).join(".claude-a"), b"old-a")?;
+        fs::write(staging.join(OLD).join(".claude-b"), b"old-b")?;
+        fs::write(home.path().join(".claude.json"), b"new")?;
+        let meta = fs::metadata(home.path().join(".claude.json"))?;
+        fs::write(
+            staging.join(IDS).join(".claude.json"),
+            format!("{} {}", meta.dev(), meta.ino()),
+        )?;
+        fs::write(home.path().join(".claude-b"), b"written since")?;
+        remove_stale_staging(home.path());
+        assert_eq!(fs::read(home.path().join(".claude.json"))?, b"old");
+        assert_eq!(fs::read(home.path().join(".claude-a"))?, b"old-a");
+        assert_eq!(fs::read(home.path().join(".claude-b"))?, b"written since");
+        assert_eq!(fs::read(staging.join(OLD).join(".claude-b"))?, b"old-b");
         Ok(())
     }
 }

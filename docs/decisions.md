@@ -1892,13 +1892,13 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### Which tar implementation does fleetd use?
 - Why it arose: the `tar` crate is not in `Cargo.lock` and the box had no registry access. Its `unpack` also accepts symlinks and hardlinks that the restore must refuse, so every entry needs a custom check anyway.
 - Options: add `tar`, hand-write the ustar subset on the existing `flate2` dependency.
-- Answer: hand-write it in `crates/fleetd/src/box_backup/archive.rs`. It reads and writes regular files, directories and symlinks, and refuses every other type, GNU long names and pax headers as malformed. No dependency is added, so `deny.toml` is unaffected.
+- Answer: hand-write it in `crates/fleetd/src/box_backup/archive.rs`. It reads and writes regular files and directories, and refuses every other type (symlinks included), GNU long names and pax headers as malformed. No dependency is added, so `deny.toml` is unaffected.
 - By: agent.
 
 ### Which symlinks and hardlinks does a restore accept?
-- Why it arose: the handoff asks to refuse links that escape the root. A lexical `..` check can be defeated by a chain of links, so "escape" is hard to decide per entry.
-- Options: resolve each target against the extracted tree, accept relative targets with a lexical bound, accept only descendant targets.
-- Answer: a symlink is accepted only when its target is relative and holds no `..` component, so a chain of links can only descend. An entry path that runs through a symlink created earlier in the same archive is refused. Every hardlink is refused. The collector leaves symlinks out of a backup, so a restore of an own archive never meets one. The rule is stricter than "escaping" and can be loosened later.
+- Why it arose: the handoff asks to refuse links that escape the root. A lexical check on targets can be defeated by a chain of links, and review found that a symlink with a one-component path or a target outside its first component still escapes.
+- Options: resolve each target against the extracted tree, accept descendant-only targets, refuse every link.
+- Answer: refuse every symlink and hardlink. The collector never emits a link, so a restore of an own archive never meets one. Superseded an earlier descendant-only rule.
 - By: agent.
 
 ### What caps does the login archive carry, and what does a collect do past them?
@@ -1908,5 +1908,25 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 ### Where does a restore unpack, and does it re-probe the logins?
 - Why it arose: a failed restore must leave the home unchanged, and the handoff says to restart or re-probe the login units if the login reporter needs it.
-- Answer: the restore unpacks into `<home>/.fleet-restore-*/new` on the home filesystem, refuses any top-level entry that does not start with `.claude`, then renames each existing entry into `old/` and each new entry into place, and undoes the renames when one fails. A killed restore leaves a staging directory that the next restore removes. The login reporter needs no nudge: a login directory that appears is checked every 10 seconds for 30 minutes, and a replaced one is checked within the 30 minute sweep. Inferred, not part of the design: a restore over an already signed-in login shows the old status for up to 30 minutes.
+- Answer: the restore unpacks into `<home>/.fleet-restore-*/new` on the home filesystem, refuses any top-level entry that does not start with `.claude`, records the identity (device and inode) of each new entry in `ids/`, renames each existing entry into `old/` and each new entry into place, and rolls the renames back when one fails. A killed restore leaves a staging directory. The next start rolls it back before deleting it: for each entry in `old/`, if the home entry is absent or is the recorded new one, the old entry goes back. A foreign entry or a failed undo keeps the staging directory. The login reporter needs no nudge: a login directory that appears is checked every 10 seconds for 30 minutes, and a replaced one is checked within the 30 minute sweep. Inferred, not part of the design: a restore over an already signed-in login shows the old status for up to 30 minutes.
+- By: agent.
+
+### Which paths does a login backup leave out?
+- Why it arose: review SEC-002 found that `.claude` holds session transcripts, shell snapshots and plugin trees that are bulky and private.
+- Answer: collect skips `projects`, `shell-snapshots`, `plugins`, `todos` and every `history*` entry of `.claude` and of each `.claude-logins/<name>`. Restore refuses an entry under those paths as out of scope. The `.claude*` prefix stays.
+- By: agent.
+
+### Where may the unsandboxed child run, and what happens to its unit on a timeout?
+- Why it arose: review SEC-003 and a unit leak. The plain-child fallback runs the archive code as fleetd's uid, and killing the `systemd-run` client leaves the unit running.
+- Answer: `Sandbox::Local` exists only under `cfg(test)` or the `testing` feature. A box with a non-systemd launcher, uid 0 or the box user equal to fleetd's uid logs a warning and runs no box backup. A guard runs `systemctl stop --no-block fleet-box-backup.service` when a task is cut short and is disarmed after a clean child exit.
+- By: agent.
+
+### What time limit and server URL rule does box backup use?
+- Why it arose: the task lease is 120 s, and the archive crosses the network (review SEC-005).
+- Answer: one 100 s deadline covers download, collect and upload; a task past it reports FAILED. The child limit equals it. The server URL must be https, or http to a loopback host; otherwise box backup is disabled with a warning.
+- By: agent.
+
+### How does a restore treat a truncated or corrupt archive?
+- Why it arose: review SEC-006 found that a cut-off stream could unpack as a partial login.
+- Answer: restore requires the tar end marker, reads the stream to EOF so the gzip CRC is checked, and treats an exhausted decode cap as TooLarge. A file is opened with `O_NOFOLLOW|O_NONBLOCK` and checked with fstat before it is read (SEC-004); a file that vanishes or shrinks during collect is skipped.
 - By: agent.

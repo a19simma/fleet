@@ -774,22 +774,26 @@ fn start_box_backup(
         .ok()
         .flatten()
         .map(|access| access.gid);
-    let sandbox = if config.agent_launcher == crate::AgentLauncher::Systemd {
-        if account.uid == 0 || account.uid == fleetd_uid {
-            tracing::warn!("box backup disabled: the login user is root or fleetd");
-            return None;
-        }
-        Sandbox::Systemd {
-            systemd_run: PathBuf::from(SYSTEMD_RUN_BIN),
-            account: crate::login_status::StatusAccount {
-                uid: account.uid,
-                gid: account.gid,
-            },
-            login_gid,
-        }
-    } else {
-        Sandbox::Local
+    let Some(sandbox) = Sandbox::production(
+        config.agent_launcher == crate::AgentLauncher::Systemd,
+        crate::login_status::StatusAccount {
+            uid: account.uid,
+            gid: account.gid,
+        },
+        fleetd_uid,
+        login_gid,
+        [
+            PathBuf::from(SYSTEMD_RUN_BIN),
+            config.systemctl_path.clone(),
+        ],
+    ) else {
+        tracing::warn!("box backup disabled: it needs the systemd launcher and a box user");
+        return None;
     };
+    if !crate::box_backup::worker::secure_url(&url) {
+        tracing::warn!("box backup disabled: the server URL is neither https nor loopback");
+        return None;
+    }
     let channel = match crate::transport::endpoint(&url, None) {
         Ok(endpoint) => endpoint.connect_lazy(),
         Err(err) => {

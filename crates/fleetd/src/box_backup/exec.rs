@@ -22,8 +22,9 @@ pub const EXIT_TOO_LARGE: i32 = 3;
 /// Exit code of a child that stopped on any other [`BackupError`].
 pub const EXIT_FAILED: i32 = 1;
 
-/// Longest a child may run, inside the 120 second task time to live.
-pub const CHILD_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longest one child may run: the whole task deadline of the worker, since a restore spends the
+/// rest of the 120 second task time to live on the download and the report.
+pub const CHILD_TIMEOUT: Duration = super::worker::TASK_DEADLINE;
 
 /// Name of the transient unit. One task runs at a time.
 pub const UNIT: &str = "fleet-box-backup.service";
@@ -31,17 +32,72 @@ pub const UNIT: &str = "fleet-box-backup.service";
 /// How the child starts.
 #[derive(Debug, Clone)]
 pub enum Sandbox {
-    /// A child of fleetd, under fleetd's own uid.
+    /// A child of fleetd, under fleetd's own uid. Tests only: the daemon never starts one.
+    #[cfg(any(test, feature = "testing"))]
     Local,
     /// A transient systemd unit under the box uid.
     Systemd {
         /// Absolute path of `systemd-run`.
         systemd_run: PathBuf,
+        /// Absolute path of `systemctl`, which stops a unit that outlives its task.
+        systemctl: PathBuf,
         /// The box account.
         account: StatusAccount,
         /// Group of the login directories, kept as a supplementary group of the unit.
         login_gid: Option<u32>,
     },
+}
+
+impl Sandbox {
+    /// The sandbox of a box whose launcher is systemd and whose box user is neither root nor
+    /// fleetd. `None` for anything else: the daemon never runs the children under its own uid.
+    #[must_use]
+    pub fn production(
+        systemd: bool,
+        account: StatusAccount,
+        fleetd_uid: u32,
+        login_gid: Option<u32>,
+        tools: [PathBuf; 2],
+    ) -> Option<Self> {
+        let [systemd_run, systemctl] = tools;
+        (systemd && account.uid != 0 && account.uid != fleetd_uid).then_some(Self::Systemd {
+            systemd_run,
+            systemctl,
+            account,
+            login_gid,
+        })
+    }
+
+    fn guard(&self) -> UnitGuard {
+        match self {
+            #[cfg(any(test, feature = "testing"))]
+            Self::Local => UnitGuard(None),
+            Self::Systemd { systemctl, .. } => UnitGuard(Some(systemctl.clone())),
+        }
+    }
+}
+
+/// Stops the transient unit when dropped while armed, so a timeout or a cancelled task leaves no
+/// unit running as the box user.
+struct UnitGuard(Option<PathBuf>);
+
+impl UnitGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for UnitGuard {
+    fn drop(&mut self) {
+        if let Some(systemctl) = self.0.take() {
+            let _ = std::process::Command::new(systemctl)
+                .args(["stop", "--no-block", UNIT])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 /// Starts the backup children.
@@ -79,11 +135,13 @@ impl Exec {
 
     fn command(&self, verb: &str) -> Command {
         let mut command = match &self.sandbox {
+            #[cfg(any(test, feature = "testing"))]
             Sandbox::Local => Command::new(&self.fleetd),
             Sandbox::Systemd {
                 systemd_run,
                 account,
                 login_gid,
+                ..
             } => {
                 let mut command = Command::new(systemd_run);
                 command
@@ -109,6 +167,7 @@ impl Exec {
     pub async fn collect(&self) -> Result<Vec<u8>, BackupError> {
         let mut command = self.command("collect");
         command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut guard = self.sandbox.guard();
         let mut child = command.spawn().map_err(|_| BackupError::Io)?;
         let stdout = child.stdout.take().ok_or(BackupError::Io)?;
         let work = async {
@@ -123,6 +182,7 @@ impl Exec {
                 return Err(BackupError::TooLarge);
             }
             let status = child.wait().await.map_err(|_| BackupError::Io)?;
+            guard.disarm();
             match status.code() {
                 Some(0) => Ok(archive),
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
@@ -143,6 +203,7 @@ impl Exec {
     pub async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
         let mut command = self.command("restore");
         command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut guard = self.sandbox.guard();
         let mut child = command.spawn().map_err(|_| BackupError::Io)?;
         let mut stdin = child.stdin.take().ok_or(BackupError::Io)?;
         let work = async {
@@ -151,7 +212,9 @@ impl Exec {
                 let _ = stdin.shutdown().await;
             };
             let (status, ()) = tokio::join!(child.wait(), feed);
-            match status.map_err(|_| BackupError::Io)?.code() {
+            let status = status.map_err(|_| BackupError::Io)?;
+            guard.disarm();
+            match status.code() {
                 Some(0) => Ok(()),
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
                 _ => Err(BackupError::Io),
@@ -188,4 +251,44 @@ fn unit_args(exec: &Exec, account: StatusAccount, login_gid: Option<u32>) -> Vec
         "--".to_owned(),
     ]);
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_dropped_armed_guard_stops_the_unit_and_a_disarmed_one_does_not()
+    -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("log");
+        let script = dir.path().join("systemctl");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let mut quiet = UnitGuard(Some(script.clone()));
+        quiet.disarm();
+        drop(quiet);
+        assert!(!log.exists());
+        drop(UnitGuard(Some(script)));
+        assert_eq!(
+            std::fs::read_to_string(&log)?,
+            format!("stop --no-block {UNIT}\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_daemon_builds_no_sandbox_without_systemd_or_for_root_or_itself() {
+        let tools = || [PathBuf::from("/a"), PathBuf::from("/b")];
+        let account = |uid| StatusAccount { uid, gid: uid };
+        assert!(Sandbox::production(true, account(2000), 990, None, tools()).is_some());
+        assert!(Sandbox::production(false, account(2000), 990, None, tools()).is_none());
+        assert!(Sandbox::production(true, account(0), 990, None, tools()).is_none());
+        assert!(Sandbox::production(true, account(990), 990, None, tools()).is_none());
+    }
 }

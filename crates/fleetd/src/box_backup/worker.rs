@@ -29,8 +29,32 @@ pub const POLL_PERIOD: Duration = Duration::from_secs(5);
 /// Longest wait after failed polls.
 pub const POLL_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// Longest a task may take from the poll answer to its report: the 120 second task time to live
+/// minus a margin. The download, the child and the upload share it.
+pub const TASK_DEADLINE: Duration = Duration::from_secs(100);
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether `url` may carry the archive: `https`, or `http` to a loopback host.
+#[must_use]
+pub fn secure_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.strip_prefix('[').map_or_else(
+        || host.rsplit_once(':').map_or(host, |(name, _)| name),
+        |v6| v6.split(']').next().unwrap_or_default(),
+    );
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
 
 /// One task the server queued.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,21 +266,32 @@ impl<A: BackupApi, X: Archiver> BackupWorker<A, X> {
     pub async fn poll_once(&self) -> Polled {
         match self.api.poll().await {
             Ok(None) => Polled::Idle,
-            Ok(Some(BackupTask::Backup { task_id })) => {
-                self.backup(&task_id).await;
-                Polled::Handled
-            }
-            Ok(Some(BackupTask::Restore {
-                task_id,
-                size_bytes,
-            })) => {
-                self.restore(&task_id, size_bytes).await;
+            Ok(Some(task)) => {
+                self.handle(task).await;
                 Polled::Handled
             }
             Err(status) => {
                 tracing::warn!(code = ?status.code(), "box backup poll failed");
                 Polled::Failed
             }
+        }
+    }
+
+    async fn handle(&self, task: BackupTask) {
+        let (BackupTask::Backup { task_id } | BackupTask::Restore { task_id, .. }) = &task;
+        let task_id = task_id.clone();
+        let run = async {
+            match task {
+                BackupTask::Backup { task_id } => self.backup(&task_id).await,
+                BackupTask::Restore {
+                    task_id,
+                    size_bytes,
+                } => self.restore(&task_id, size_bytes).await,
+            }
+        };
+        if tokio::time::timeout(TASK_DEADLINE, run).await.is_err() {
+            tracing::warn!("box backup task passed its deadline");
+            self.report(&task_id, BoxBackupOutcome::Failed).await;
         }
     }
 
@@ -524,5 +559,54 @@ mod tests {
             calls.reported,
             [("t2".to_owned(), BoxBackupOutcome::TooLarge)]
         );
+    }
+
+    struct Hanging;
+
+    impl Archiver for Hanging {
+        fn collect(&self) -> impl Future<Output = Result<Vec<u8>, BackupError>> + Send {
+            std::future::pending()
+        }
+
+        fn restore(&self, _: Vec<u8>) -> impl Future<Output = Result<(), BackupError>> + Send {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_passes_the_shared_deadline_is_cut_and_reported_failed() {
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let api = FakeApi {
+            task: Mutex::new(Some(backup())),
+            archive: Vec::new(),
+            calls: Arc::clone(&calls),
+        };
+        let worker = BackupWorker::new(api, Hanging);
+        assert_eq!(worker.poll_once().await, Polled::Handled);
+        assert_eq!(
+            locked(&calls).reported,
+            [("t1".to_owned(), BoxBackupOutcome::Failed)]
+        );
+    }
+
+    #[test]
+    fn only_https_or_a_loopback_host_may_carry_the_archive() {
+        for ok in [
+            "https://fleet.example",
+            "http://127.0.0.1:8080",
+            "http://localhost/x",
+            "http://[::1]:1",
+        ] {
+            assert!(secure_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://fleet.example",
+            "http://127.0.0.1.example",
+            "http://localhost@evil.example",
+            "ftp://127.0.0.1",
+            "",
+        ] {
+            assert!(!secure_url(bad), "{bad}");
+        }
     }
 }
