@@ -12,23 +12,21 @@ pub mod worker;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archive::{
-    BackupError, DISCARD, Failure, IDS, Limits, NEW, OLD, Step, Unpack, extract, install_placed,
-    rollback,
+    BackupError, DISCARD, DirStat, Failure, IDS, LOGINS, LOGINS_DIR, Limits, NEW, OLD, Place,
+    STAGING_PREFIX, Step, Unpack, extract, install_placed, rollback,
 };
-
-/// Prefix of the staging directory a restore makes in the home.
-pub const STAGING_PREFIX: &str = ".fleet-restore-";
 
 /// Replaces the `.claude*` entries of `home` with those of the gzip archive `input`.
 ///
-/// The archive unpacks into a staging directory inside `home`, then each entry renames into place.
-/// Any failure leaves `home` as it was and removes the staging directory, unless the rollback
-/// itself failed: then the staging directory keeps the old entries. A staging directory a killed
-/// restore left behind is rolled back first, and removed once every old entry is back.
+/// The archive unpacks into a staging directory inside `.claude-logins`, or inside `home` when
+/// that directory is missing, then each entry renames into place. Any failure leaves `home` as it
+/// was and removes the staging directory, unless the rollback itself failed: then the staging
+/// directory keeps the old entries. A staging directory a killed restore left behind is rolled
+/// back first, and removed once every old entry is back.
 ///
 /// # Errors
 ///
@@ -39,10 +37,14 @@ pub fn restore(
     limits: &Limits,
     unpack: Unpack,
 ) -> Result<(), BackupError> {
-    restore_placed(home, input, limits, unpack).map_err(|failure| failure.error)
+    restore_placed(home, input, limits, unpack)
+        .map(drop)
+        .map_err(|failure| failure.error)
 }
 
-/// Like [`restore`], and a failure also names the stage and the entry class that stopped it.
+/// Like [`restore`], and a failure also names the stage, the entry class and the directory
+/// numbers that stopped it. On success it returns the classes of the entries left out because
+/// `home` is not writable.
 ///
 /// # Errors
 ///
@@ -52,29 +54,43 @@ pub fn restore_placed(
     input: impl Read,
     limits: &Limits,
     unpack: Unpack,
-) -> Result<(), Failure> {
-    let at = |step| {
+) -> Result<Vec<Place>, Failure> {
+    let at = |step, dir: &Path| {
+        let dir = DirStat::of(dir);
         move |error: BackupError| Failure {
             error,
             place: None,
             step: Some(step),
+            dir,
         }
     };
     remove_stale_staging(home);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let staging = home.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
+    let logins = home.join(LOGINS_DIR);
+    let parent = if fs::symlink_metadata(&logins).is_ok_and(|meta| meta.is_dir()) {
+        logins
+    } else {
+        home.to_path_buf()
+    };
+    let staging = parent.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
     builder
         .mode(0o700)
         .create(&staging)
-        .map_err(|err| at(Step::Staging)(err.into()))?;
-    let outcome = [NEW, OLD, IDS, DISCARD]
-        .iter()
+        .map_err(|err| at(Step::Staging, &parent)(err.into()))?;
+    let dirs = [NEW, OLD, IDS, DISCARD].map(PathBuf::from);
+    let login_dirs = [OLD, IDS, DISCARD].map(|dir| Path::new(LOGINS).join(dir));
+    let outcome = std::iter::once(PathBuf::from(LOGINS))
+        .chain(dirs)
+        .chain(login_dirs)
         .try_for_each(|dir| builder.create(staging.join(dir)))
-        .map_err(|err| at(Step::Staging)(err.into()))
-        .and_then(|()| extract(input, &staging.join(NEW), limits, unpack).map_err(at(Step::Unpack)))
+        .map_err(|err| at(Step::Staging, &staging)(err.into()))
+        .and_then(|()| {
+            extract(input, &staging.join(NEW), limits, unpack)
+                .map_err(at(Step::Unpack, &staging.join(NEW)))
+        })
         .and_then(|()| install_placed(&staging, home));
     if outcome.is_ok() || rollback(&staging, home) {
         let _ = fs::remove_dir_all(&staging);
@@ -83,17 +99,19 @@ pub fn restore_placed(
 }
 
 fn remove_stale_staging(home: &Path) {
-    let Ok(entries) = fs::read_dir(home) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
-            && rollback(&entry.path(), home)
-        {
-            let _ = fs::remove_dir_all(entry.path());
+    for parent in [home.to_path_buf(), home.join(LOGINS_DIR)] {
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+                && rollback(&entry.path(), home)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -170,18 +188,146 @@ mod tests {
         for dir in [NEW, OLD, IDS, DISCARD] {
             fs::create_dir_all(staging.join(dir))?;
         }
-        fs::create_dir_all(staging.join(NEW).join(".claude-logins"))?;
-        fs::create_dir_all(staging.join(OLD).join(".claude-logins/held"))?;
-        fs::create_dir_all(home.path().join(".claude-logins"))?;
+        fs::create_dir_all(staging.join(NEW).join(".claude-a"))?;
+        fs::create_dir_all(staging.join(OLD).join(".claude-a/held"))?;
+        fs::create_dir_all(home.path().join(".claude-a"))?;
         let failure = install_placed(&staging, home.path()).err();
         assert_eq!(
             failure,
             Some(Failure {
                 error: BackupError::Io(std::io::ErrorKind::DirectoryNotEmpty),
-                place: Some(archive::Place::Logins),
+                place: Some(Place::Other),
                 step: Some(Step::Install),
+                dir: DirStat::of(home.path()),
             })
         );
+        Ok(())
+    }
+
+    fn unwritable(home: &Path) -> Result<bool, std::io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o555))?;
+        let enforced = fs::create_dir(home.join(".probe")).is_err();
+        if !enforced {
+            fs::remove_dir(home.join(".probe"))?;
+            eprintln!("skipped: mode 555 is not enforced for this user (running as root)");
+        }
+        Ok(enforced)
+    }
+
+    fn reopen(home: &Path) -> Result<(), std::io::Error> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700))
+    }
+
+    fn source_with_every_class() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let source = tempfile::tempdir()?;
+        fs::write(source.path().join(".claude.json"), b"new-json")?;
+        fs::create_dir_all(source.path().join(".claude"))?;
+        fs::write(source.path().join(".claude/settings.json"), b"new-dir")?;
+        fs::write(source.path().join(".claude-extra"), b"new-extra")?;
+        fs::create_dir_all(source.path().join(".claude-logins/work"))?;
+        fs::write(
+            source.path().join(".claude-logins/work/token"),
+            b"new-token",
+        )?;
+        Ok(archive_of(source.path())?)
+    }
+
+    #[test]
+    fn a_restore_into_an_unwritable_home_installs_the_logins_and_skips_the_rest() -> TestResult {
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join(".claude-logins/work"))?;
+        fs::create_dir_all(home.path().join(".claude-logins/keep"))?;
+        fs::write(home.path().join(".claude-logins/work/token"), b"old-token")?;
+        fs::write(home.path().join(".claude-logins/keep/token"), b"kept")?;
+        fs::write(home.path().join(".claude.json"), b"old-json")?;
+        let archive = source_with_every_class()?;
+        if !unwritable(home.path())? {
+            return Ok(());
+        }
+        let outcome = restore_placed(
+            home.path(),
+            Cursor::new(archive),
+            &Limits::default(),
+            Unpack::default(),
+        );
+        reopen(home.path())?;
+        assert_eq!(
+            outcome,
+            Ok(vec![Place::ClaudeDir, Place::ClaudeJson, Place::Other])
+        );
+        let logins = home.path().join(".claude-logins");
+        assert_eq!(fs::read(logins.join("work/token"))?, b"new-token");
+        assert_eq!(fs::read(logins.join("keep/token"))?, b"kept");
+        assert_eq!(fs::read(home.path().join(".claude.json"))?, b"old-json");
+        assert_eq!(names(home.path())?, [".claude-logins", ".claude.json"]);
+        assert_eq!(names(&logins)?, ["keep", "work"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_into_a_writable_home_skips_nothing() -> TestResult {
+        let home = tempfile::tempdir()?;
+        fs::create_dir_all(home.path().join(".claude-logins"))?;
+        let outcome = restore_placed(
+            home.path(),
+            Cursor::new(source_with_every_class()?),
+            &Limits::default(),
+            Unpack::default(),
+        );
+        assert_eq!(outcome, Ok(Vec::new()));
+        assert_eq!(fs::read(home.path().join(".claude.json"))?, b"new-json");
+        assert_eq!(fs::read(home.path().join(".claude-extra"))?, b"new-extra");
+        assert_eq!(
+            fs::read(home.path().join(".claude-logins/work/token"))?,
+            b"new-token"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_staging_failure_carries_the_numbers_of_the_directory() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir()?;
+        let meta = fs::metadata(home.path())?;
+        let archive = source_with_every_class()?;
+        if !unwritable(home.path())? {
+            return Ok(());
+        }
+        let outcome = restore_placed(
+            home.path(),
+            Cursor::new(archive),
+            &Limits::default(),
+            Unpack::default(),
+        );
+        reopen(home.path())?;
+        assert_eq!(
+            outcome,
+            Err(Failure {
+                error: BackupError::Io(std::io::ErrorKind::PermissionDenied),
+                place: None,
+                step: Some(Step::Staging),
+                dir: Some(DirStat {
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                    mode: 0o555,
+                }),
+            })
+        );
+        assert_eq!(names(home.path())?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_staging_directory_left_by_a_killed_restore_is_removed() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let stale = home
+            .path()
+            .join(format!(".claude-logins/{STAGING_PREFIX}1-1"));
+        fs::create_dir_all(stale.join(NEW))?;
+        remove_stale_staging(home.path());
+        assert!(!stale.exists());
         Ok(())
     }
 

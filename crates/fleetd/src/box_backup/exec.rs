@@ -14,7 +14,7 @@ use fleet_core::box_backup::MAX_BOX_BACKUP_ARCHIVE_BYTES;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use super::archive::BackupError;
+use super::archive::{BackupError, Place};
 use crate::login_status::StatusAccount;
 
 /// Exit code of a child that stopped on [`BackupError::TooLarge`].
@@ -246,8 +246,9 @@ impl Exec {
     /// # Errors
     ///
     /// [`BackupError::TooLarge`] when the child reports it, [`BackupError::Io`] on any other
-    /// failure, including [`CHILD_TIMEOUT`].
-    pub async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
+    /// failure, including [`CHILD_TIMEOUT`]. A failure logs the class of the entry and the numeric
+    /// owner and mode of the directory that failed.
+    pub async fn restore(&self, archive: Vec<u8>) -> Result<Restored, BackupError> {
         let mut command = self.command("restore");
         command
             .stdin(Stdio::piped())
@@ -276,7 +277,17 @@ impl Exec {
             guard.disarm();
             let report = finish_drain(tail.take()).await;
             match status.code() {
-                Some(0) => Ok(()),
+                Some(0) => {
+                    if !report.skipped_places.is_empty() {
+                        tracing::warn!(
+                            skipped = report.skipped_places.len(),
+                            "box restore left out entries the home does not let the box user write"
+                        );
+                    }
+                    Ok(Restored {
+                        skipped: report.skipped_places,
+                    })
+                }
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
                 code => {
                     tracing::warn!(
@@ -284,6 +295,9 @@ impl Exec {
                         io_kind = report.io_kind.as_deref(),
                         r#where = report.place,
                         step = report.step,
+                        dir_uid = report.dir_uid,
+                        dir_gid = report.dir_gid,
+                        dir_mode = report.dir_mode.map(|mode| format!("{mode:o}")).as_deref(),
                         "box backup restore child failed"
                     );
                     Err(BackupError::Io(std::io::ErrorKind::Other))
@@ -309,6 +323,22 @@ pub(crate) struct Report {
     pub(crate) skipped: Option<usize>,
     pub(crate) place: Option<&'static str>,
     pub(crate) step: Option<&'static str>,
+    pub(crate) dir_uid: Option<u32>,
+    pub(crate) dir_gid: Option<u32>,
+    pub(crate) dir_mode: Option<u32>,
+    pub(crate) skipped_places: Vec<Place>,
+}
+
+fn decimal(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.len() <= 10 && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+fn octal(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.len() <= 4 && text.bytes().all(|byte| matches!(byte, b'0'..=b'7')))
+        .then(|| u32::from_str_radix(text, 8).ok())
+        .flatten()
 }
 
 const PLACES: [&str; 4] = ["logins", "claude_dir", "claude_json", "other"];
@@ -316,6 +346,13 @@ const PLACES: [&str; 4] = ["logins", "claude_dir", "claude_json", "other"];
 const STEPS: [&str; 3] = ["staging", "unpack", "install"];
 
 const REPORT_BYTES: usize = 512;
+
+/// What a successful restore returns.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Classes of the entries left out because the box user could not write the home.
+    pub skipped: Vec<Place>,
+}
 
 /// What a successful collect returns: the archive and the count of unreadable entries left out.
 #[derive(Debug)]
@@ -389,6 +426,17 @@ pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
             && let Ok(count) = count.parse()
         {
             report.skipped = Some(count);
+        } else if let Some(word) = line.strip_prefix("skipped_place=")
+            && let Some(place) = Place::from_word(word)
+            && !report.skipped_places.contains(&place)
+        {
+            report.skipped_places.push(place);
+        } else if let Some(text) = line.strip_prefix("dir_uid=") {
+            report.dir_uid = decimal(text).or(report.dir_uid);
+        } else if let Some(text) = line.strip_prefix("dir_gid=") {
+            report.dir_gid = decimal(text).or(report.dir_gid);
+        } else if let Some(text) = line.strip_prefix("dir_mode=") {
+            report.dir_mode = octal(text).or(report.dir_mode);
         }
     }
     report
@@ -495,8 +543,20 @@ mod tests {
                 skipped: Some(3),
                 place: Some("logins"),
                 step: Some("install"),
+                ..Report::default()
             }
         );
+    }
+
+    #[test]
+    fn a_child_report_yields_the_directory_numbers_and_the_skipped_classes_strictly() {
+        let raw = b"dir_uid=+5\ndir_uid=0x10\ndir_uid=2000\ndir_gid=-1\ndir_gid=12345678901\ndir_gid=2001\ndir_mode=9\ndir_mode=77777\ndir_mode=/x\ndir_mode=755\nskipped_place=/home/x\nskipped_place=claude_json\nskipped_place=claude_json\nskipped_place=logins\n";
+        let report = parse_report(raw, false);
+        assert_eq!(
+            (report.dir_uid, report.dir_gid, report.dir_mode),
+            (Some(2000), Some(2001), Some(0o755))
+        );
+        assert_eq!(report.skipped_places, [Place::ClaudeJson, Place::Logins]);
     }
 
     #[test]

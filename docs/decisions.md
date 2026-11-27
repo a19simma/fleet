@@ -1964,3 +1964,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: log the child's stderr verbatim; print fixed words only, as collect does.
 - Answer: the restore child prints `io_kind=<ErrorKind>`, `where=<logins|claude_dir|claude_json|other>` (the class of the entry whose rename failed) and `step=<staging|unpack|install>`. fleetd reads at most 512 bytes of stderr, accepts only those fixed words and logs them as `io_kind`, `where` and `step`. No path, file name or content reaches the log. Restore needs no new capability.
 - By: agent. Record: ADR-0131.
+
+### How does a restore run when the box user cannot write the home?
+- Why it arose: the live restore child failed at `step=staging` with `PermissionDenied`. The home is a persistent volume mounted without `fsGroup` or a chown, so the box user probably cannot create entries in it.
+- Options: give the restore unit a write capability; stage inside the writable `.claude-logins` and install what the home allows; fail the whole restore.
+- Answer: no capability. Stage inside `.claude-logins` when it exists. Merge `.claude-logins` child by child. Install every other top-level entry only when the child can write the home, and report the classes left out as fixed words (`logins`, `claude_dir`, `claude_json`, `other`) in the restore reply, which the CLI prints. A failure logs `dir_uid`, `dir_gid` and `dir_mode` as numbers parsed strictly.
+- By: agent. Record: ADR-0131.
+
+### Does a restore replace or merge the login directories?
+- Why it arose: an install into `.claude-logins` cannot replace the directory itself without a writable home.
+- Options: replace the directory when the home is writable and merge otherwise; always merge.
+- Answer: always merge, one code path. A login the box holds and the archive lacks stays, so a restore deletes no login.
+- By: agent. Record: ADR-0131.

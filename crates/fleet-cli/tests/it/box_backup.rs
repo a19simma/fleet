@@ -13,9 +13,9 @@ use fleet_core::box_backup::BOX_BACKUP_KEY_OFF_TEXT;
 use fleet_proto::v1::fleet_box_backups_server::{FleetBoxBackups, FleetBoxBackupsServer};
 use fleet_proto::v1::fleet_my_box_server::{FleetMyBox, FleetMyBoxServer};
 use fleet_proto::v1::{
-    AddMyBoxRequest, BoxBackupInfo, GetMyBoxRequest, ListBoxBackupsReply, ListBoxBackupsRequest,
-    ListMyBoxesReply, ListMyBoxesRequest, MyBoxInfo, PurgeBoxBackupsReply, PurgeBoxBackupsRequest,
-    RestoreBoxBackupRequest, StartBoxBackupRequest,
+    AddMyBoxRequest, BoxBackupInfo, BoxBackupSkipped, GetMyBoxRequest, ListBoxBackupsReply,
+    ListBoxBackupsRequest, ListMyBoxesReply, ListMyBoxesRequest, MyBoxInfo, PurgeBoxBackupsReply,
+    PurgeBoxBackupsRequest, RestoreBoxBackupRequest, StartBoxBackupRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -32,6 +32,7 @@ fn stored(id: u64, size_bytes: u64) -> BoxBackupInfo {
         box_name: "work".to_owned(),
         created_at_ms: 1_700_000_000_000,
         size_bytes,
+        skipped: Vec::new(),
     }
 }
 
@@ -39,6 +40,7 @@ fn stored(id: u64, size_bytes: u64) -> BoxBackupInfo {
 struct Stub {
     refuse: Option<Status>,
     refuse_restore: Option<Status>,
+    restore_skipped: Vec<i32>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -85,7 +87,9 @@ impl FleetBoxBackups for Stub {
         if let Some(status) = self.refuse_restore.clone() {
             return Err(status);
         }
-        Ok(Response::new(stored(request.backup_id.unwrap_or(7), 2048)))
+        let mut info = stored(request.backup_id.unwrap_or(7), 2048);
+        info.skipped.clone_from(&self.restore_skipped);
+        Ok(Response::new(info))
     }
 
     async fn purge_box_backups(
@@ -206,6 +210,27 @@ async fn restore_picks_from_the_named_boxs_own_list_and_prints_the_source_first(
             "restore work Some(5)"
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restore_names_the_classes_it_left_out() -> TestResult {
+    let stub = Stub {
+        restore_skipped: vec![
+            BoxBackupSkipped::ClaudeDir as i32,
+            BoxBackupSkipped::ClaudeJson as i32,
+        ],
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub, &["restore", "work"]).await?;
+    result.unwrap();
+    assert!(
+        out.ends_with("left out, the box home is not writable: claude_dir, claude_json\n"),
+        "{out}"
+    );
+    let (result, out) = run_box(Stub::default(), &["restore", "work"]).await?;
+    result.unwrap();
+    assert!(!out.contains("left out"), "{out}");
     Ok(())
 }
 

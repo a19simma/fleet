@@ -11,11 +11,11 @@ use fleet_proto::v1::fleet_box_backup_worker_server::FleetBoxBackupWorker;
 use fleet_proto::v1::fleet_box_backups_server::FleetBoxBackups;
 use fleet_proto::v1::poll_box_backup_task_reply::Task as PolledTask;
 use fleet_proto::v1::{
-    BoxBackupChunk, BoxBackupInfo, BoxBackupTask, BoxRestoreTask, DownloadBoxBackupRequest,
-    ListBoxBackupsReply, ListBoxBackupsRequest, PollBoxBackupTaskReply, PollBoxBackupTaskRequest,
-    PurgeBoxBackupsReply, PurgeBoxBackupsRequest, ReportBoxBackupResultReply,
-    ReportBoxBackupResultRequest, RestoreBoxBackupRequest, StartBoxBackupRequest,
-    UploadBoxBackupChunk, UploadBoxBackupReply,
+    BoxBackupChunk, BoxBackupInfo, BoxBackupSkipped, BoxBackupTask, BoxRestoreTask,
+    DownloadBoxBackupRequest, ListBoxBackupsReply, ListBoxBackupsRequest, PollBoxBackupTaskReply,
+    PollBoxBackupTaskRequest, PurgeBoxBackupsReply, PurgeBoxBackupsRequest,
+    ReportBoxBackupResultReply, ReportBoxBackupResultRequest, RestoreBoxBackupRequest,
+    StartBoxBackupRequest, UploadBoxBackupChunk, UploadBoxBackupReply,
 };
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -356,9 +356,17 @@ impl FleetBoxBackupWorker for FleetService {
         let report = request.get_ref();
         let outcome = fleet_proto::v1::BoxBackupOutcome::try_from(report.outcome)
             .unwrap_or(fleet_proto::v1::BoxBackupOutcome::Unspecified);
+        let mut skipped: Vec<BoxBackupSkipped> = report
+            .skipped
+            .iter()
+            .filter_map(|class| BoxBackupSkipped::try_from(*class).ok())
+            .filter(|class| *class != BoxBackupSkipped::Unspecified)
+            .collect();
+        skipped.sort_by_key(|class| *class as i32);
+        skipped.dedup();
         backups
             .broker()
-            .report(row.id, &report.task_id, outcome)
+            .report(row.id, &report.task_id, outcome, &skipped)
             .map_err(status_of)?;
         Ok(Response::new(ReportBoxBackupResultReply {}))
     }

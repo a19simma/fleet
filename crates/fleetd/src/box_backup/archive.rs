@@ -172,6 +172,14 @@ impl Place {
         }
     }
 
+    /// The class a [`Self::as_str`] word names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Logins, Self::ClaudeDir, Self::ClaudeJson, Self::Other]
+            .into_iter()
+            .find(|place| place.as_str() == word)
+    }
+
     /// The class of `name`, a path relative to the home.
     #[must_use]
     pub fn of(name: &str) -> Self {
@@ -216,6 +224,33 @@ pub struct Failure {
     pub place: Option<Place>,
     /// The restore stage that failed. Always `None` for a collect.
     pub step: Option<Step>,
+    /// Owner and mode of the directory the failing restore step worked in. Always `None` for a
+    /// collect.
+    pub dir: Option<DirStat>,
+}
+
+/// Numeric owner and mode of a directory. It holds no name and no path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirStat {
+    /// Owner user id.
+    pub uid: u32,
+    /// Owner group id.
+    pub gid: u32,
+    /// Permission bits including setuid, setgid and sticky.
+    pub mode: u32,
+}
+
+impl DirStat {
+    /// The numbers of `dir`, or `None` when it cannot be read.
+    #[must_use]
+    pub fn of(dir: &Path) -> Option<Self> {
+        let meta = fs::metadata(dir).ok()?;
+        Some(Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+        })
+    }
 }
 
 /// Writes the archive of the `.claude*` entries of `home` to `out`.
@@ -263,6 +298,7 @@ pub fn collect_placed(home: &Path, limits: &Limits, out: impl Write) -> Result<u
             error,
             place,
             step: None,
+            dir: None,
         })
 }
 
@@ -309,7 +345,8 @@ pub fn credential(name: &str) -> bool {
 ///
 /// Left out are the `projects`, `shell-snapshots`, `plugins` and `todos` directories and every
 /// `history*` entry of a config directory. A config directory is `.claude` or a login directory
-/// under `.claude-logins`.
+/// under `.claude-logins`. Also left out is a restore staging directory directly under
+/// `.claude-logins`.
 #[must_use]
 pub fn excluded(path: &Path) -> bool {
     let mut parts = path.components().map(|part| part.as_os_str().to_str());
@@ -318,10 +355,21 @@ pub fn excluded(path: &Path) -> bool {
         Some(Some(".claude-logins")) => 1,
         _ => return false,
     };
-    parts.nth(depth).flatten().is_some_and(|name| {
+    let mut rest = parts.map(Option::unwrap_or_default);
+    if depth == 1
+        && rest
+            .next()
+            .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+    {
+        return true;
+    }
+    rest.next().is_some_and(|name| {
         EXCLUDED_NAMES.contains(&name) || name.starts_with(EXCLUDED_HISTORY_PREFIX)
     })
 }
+
+/// Prefix of the staging directory a restore makes.
+pub const STAGING_PREFIX: &str = ".fleet-restore-";
 
 const EXCLUDED_NAMES: [&str; 4] = ["projects", "shell-snapshots", "plugins", "todos"];
 const EXCLUDED_HISTORY_PREFIX: &str = "history";
@@ -743,93 +791,199 @@ fn identity(meta: &fs::Metadata) -> String {
     format!("{} {}", meta.dev(), meta.ino())
 }
 
+/// Directory of a staging directory that holds the old, id and discard sets of the login merge.
+pub const LOGINS: &str = "logins";
+/// Name of the login directory in the home.
+pub const LOGINS_DIR: &str = ".claude-logins";
+
+/// One set of entries an install moves: where they come from, where the replaced ones go and which
+/// directory they land in.
+struct Set {
+    new: PathBuf,
+    old: PathBuf,
+    ids: PathBuf,
+    discard: PathBuf,
+    target: PathBuf,
+    place: Option<Place>,
+}
+
+impl Set {
+    fn top(staging: &Path, home: &Path) -> Self {
+        Self {
+            new: staging.join(NEW),
+            old: staging.join(OLD),
+            ids: staging.join(IDS),
+            discard: staging.join(DISCARD),
+            target: home.to_path_buf(),
+            place: None,
+        }
+    }
+
+    fn logins(staging: &Path, home: &Path) -> Self {
+        let base = staging.join(LOGINS);
+        Self {
+            new: staging.join(NEW).join(LOGINS_DIR),
+            old: base.join(OLD),
+            ids: base.join(IDS),
+            discard: base.join(DISCARD),
+            target: home.join(LOGINS_DIR),
+            place: Some(Place::Logins),
+        }
+    }
+
+    fn failure(&self, err: &io::Error, name: &std::ffi::OsStr) -> Failure {
+        Failure {
+            error: BackupError::Io(err.kind()),
+            place: self
+                .place
+                .or_else(|| Some(Place::of(&name.to_string_lossy()))),
+            step: Some(Step::Install),
+            dir: DirStat::of(&self.target),
+        }
+    }
+
+    fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        let mut names: Vec<std::ffi::OsString> = fs::read_dir(&self.new)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    fn record(&self, names: &[std::ffi::OsString]) -> Result<(), Failure> {
+        for name in names {
+            fs::symlink_metadata(self.new.join(name))
+                .and_then(|meta| fs::write(self.ids.join(name), identity(&meta)))
+                .map_err(|err| self.failure(&err, name))?;
+        }
+        Ok(())
+    }
+
+    fn move_in(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        let target = self.target.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::rename(&target, self.old.join(name))?;
+        }
+        fs::rename(self.new.join(name), target)
+    }
+
+    fn rollback(&self) -> bool {
+        let Ok(entries) = fs::read_dir(&self.old) else {
+            return true;
+        };
+        let mut clean = true;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let target = self.target.join(&name);
+            let free = match fs::symlink_metadata(&target) {
+                Err(err) => vanished(&err),
+                Ok(meta) => {
+                    fs::read_to_string(self.ids.join(&name)).is_ok_and(|id| id == identity(&meta))
+                        && fs::rename(&target, self.discard.join(&name)).is_ok()
+                }
+            };
+            if !free || fs::rename(entry.path(), &target).is_err() {
+                clean = false;
+            }
+        }
+        clean
+    }
+}
+
+fn writable(dir: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD};
+    rustix::fs::accessat(
+        CWD,
+        dir,
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .is_ok()
+}
+
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 /// Replaces the `.claude*` entries of `home` with those under `staging/new`, all or nothing.
 ///
-/// `staging` holds the directories [`NEW`], [`OLD`], [`IDS`] and [`DISCARD`] on the filesystem of
-/// `home`. The identity of each new entry is written to `ids` first. Each existing entry then moves
-/// into `old` and the new one moves in. When a rename fails, [`rollback`] puts the old entries
-/// back and `home` keeps its content.
+/// `staging` holds the directories [`NEW`], [`OLD`], [`IDS`] and [`DISCARD`], and [`LOGINS`] with
+/// the same three, on the filesystem of `home`. The identity of each new entry is written to `ids`
+/// first. Each existing entry then moves into `old` and the new one moves in. When a rename fails,
+/// [`rollback`] puts the old entries back and `home` keeps its content.
+///
+/// A `.claude-logins` directory in both the archive and the home merges child by child, so it
+/// needs write access to that directory only. Every other top-level entry needs a writable home.
 ///
 /// # Errors
 ///
 /// [`BackupError::Io`] when a rename or a write fails.
 pub fn install(staging: &Path, home: &Path) -> Result<(), BackupError> {
-    install_placed(staging, home).map_err(|failure| failure.error)
+    install_placed(staging, home)
+        .map(drop)
+        .map_err(|failure| failure.error)
 }
 
-/// Like [`install`], and a failure also names the [`Place`] of the entry whose rename failed.
+/// Like [`install`], and a failure also names the [`Place`] of the entry whose rename failed. On
+/// success it returns the classes of the entries left out because the home is not writable.
 ///
 /// # Errors
 ///
 /// The [`Failure`] of the rename or write that stopped the install.
-pub fn install_placed(staging: &Path, home: &Path) -> Result<(), Failure> {
-    let failed = |err: io::Error, name: &std::ffi::OsStr| Failure {
-        error: BackupError::Io(err.kind()),
-        place: Some(Place::of(&name.to_string_lossy())),
-        step: Some(Step::Install),
-    };
-    let (new, old, ids) = (staging.join(NEW), staging.join(OLD), staging.join(IDS));
-    let other = |err: io::Error| Failure {
+pub fn install_placed(staging: &Path, home: &Path) -> Result<Vec<Place>, Failure> {
+    let top = Set::top(staging, home);
+    let logins = Set::logins(staging, home);
+    let other = |err: &io::Error| Failure {
         error: BackupError::Io(err.kind()),
         place: None,
         step: Some(Step::Install),
+        dir: DirStat::of(home),
     };
-    let mut names: Vec<std::ffi::OsString> = fs::read_dir(&new)
-        .and_then(|entries| {
-            entries
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect()
-        })
-        .map_err(other)?;
-    names.sort();
-    for name in &names {
-        fs::symlink_metadata(new.join(name))
-            .and_then(|meta| fs::write(ids.join(name), identity(&meta)))
-            .map_err(|err| failed(err, name))?;
+    let mut names = top.names().map_err(|err| other(&err))?;
+    let merged = is_dir(&logins.new) && is_dir(&logins.target);
+    let mut skipped = Vec::new();
+    if merged {
+        names.retain(|name| name != LOGINS_DIR);
     }
-    for name in &names {
-        let had = fs::symlink_metadata(home.join(name)).is_ok();
-        let step = (|| {
-            if had {
-                fs::rename(home.join(name), old.join(name))?;
+    if !writable(home) {
+        for name in &names {
+            skipped.push(Place::of(&name.to_string_lossy()));
+        }
+        names.clear();
+    }
+    skipped.sort_by_key(|place| place.as_str());
+    skipped.dedup();
+    let login_names = if merged {
+        logins
+            .names()
+            .map_err(|err| logins.failure(&err, "".as_ref()))?
+    } else {
+        Vec::new()
+    };
+    top.record(&names)?;
+    logins.record(&login_names)?;
+    for (set, entries) in [(&top, &names), (&logins, &login_names)] {
+        for name in entries {
+            if let Err(err) = set.move_in(name) {
+                rollback(staging, home);
+                return Err(set.failure(&err, name));
             }
-            fs::rename(new.join(name), home.join(name))
-        })();
-        if let Err(err) = step {
-            rollback(staging, home);
-            return Err(failed(err, name));
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
-/// Puts back every entry an install or an interrupted install moved into `staging/old`.
+/// Puts back every entry an install or an interrupted install moved into `staging/old` and
+/// `staging/logins/old`.
 ///
-/// For each old entry, the home entry of that name must be absent or be the new entry recorded in
-/// `ids`; the new entry moves to `discard` and the old one moves back. A home entry of another
+/// For each old entry, the target entry of that name must be absent or be the new entry recorded in
+/// `ids`; the new entry moves to `discard` and the old one moves back. A target entry of another
 /// identity is left alone. Returns `true` when every old entry is back, which is the only case
 /// where `staging` may be deleted.
 pub fn rollback(staging: &Path, home: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(staging.join(OLD)) else {
-        return true;
-    };
-    let mut clean = true;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let target = home.join(&name);
-        let free = match fs::symlink_metadata(&target) {
-            Err(err) => vanished(&err),
-            Ok(meta) => {
-                fs::read_to_string(staging.join(IDS).join(&name))
-                    .is_ok_and(|id| id == identity(&meta))
-                    && fs::rename(&target, staging.join(DISCARD).join(&name)).is_ok()
-            }
-        };
-        if !free || fs::rename(entry.path(), &target).is_err() {
-            clean = false;
-        }
-    }
-    clean
+    let top = Set::top(staging, home).rollback();
+    let logins = Set::logins(staging, home).rollback();
+    top && logins
 }
 
 #[cfg(test)]
@@ -1111,6 +1265,7 @@ mod tests {
                 error: BackupError::Io(io::ErrorKind::PermissionDenied),
                 place: Some(Place::Logins),
                 step: None,
+                dir: None,
             })
         );
         assert_eq!(Place::of(".claude.json").as_str(), "claude_json");
@@ -1244,6 +1399,7 @@ mod tests {
             ".claude/projects/x",
             ".claude/history.jsonl",
             ".claude-logins/w/todos/x",
+            ".claude-logins/.fleet-restore-1-1/x",
         ] {
             assert_eq!(
                 rig.refused(&[file(name, b"x")]),

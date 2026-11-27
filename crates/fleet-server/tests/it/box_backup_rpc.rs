@@ -204,6 +204,7 @@ async fn restore(rig: &Rig, owner: i64, name: &str, backup_id: Option<u64>) -> B
             ReportBoxBackupResultRequest {
                 task_id: task.task_id,
                 outcome: BoxBackupOutcome::Ok.into(),
+                skipped: Vec::new(),
             },
         ))
         .await
@@ -288,6 +289,7 @@ async fn a_backup_lists_and_restores_through_a_fake_fleetd(pool: PgPool) {
             ReportBoxBackupResultRequest {
                 task_id: task.task_id,
                 outcome: BoxBackupOutcome::Ok.into(),
+                skipped: Vec::new(),
             },
         ))
         .await
@@ -500,6 +502,7 @@ async fn a_task_id_of_another_box_is_refused(pool: PgPool) {
             ReportBoxBackupResultRequest {
                 task_id: task.task_id,
                 outcome: BoxBackupOutcome::Failed.into(),
+                skipped: Vec::new(),
             },
         ))
         .await
