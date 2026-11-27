@@ -11,6 +11,7 @@ use fleet_core::model_allowlist::ModelAllowlist;
 use fleet_proto::{DEFAULT_CI_RETRIES, MAX_CI_RETRIES, UpdateHost};
 use url::Url;
 
+use crate::box_backup::BACKUP_KEY_DIR_VAR;
 use crate::boxes::BoxesConfig;
 use crate::cred::app_jwt::{AppKey, AppKeyError};
 use crate::cred::app_policy::{AppPolicy, PolicyError as AppPolicyError};
@@ -693,6 +694,10 @@ pub struct Config {
     /// Whether the interactive login fan-out is on, from `FLEET_LOGIN_FANOUT` (`on` or `off`,
     /// default `off`, ADR-0121). `on` needs [`Self::box_shell`] and refuses start without it.
     pub login_fanout: bool,
+    /// The directory that holds `tls.crt` and `tls.key` of the backup certificate, from
+    /// `FLEET_BACKUP_KEY_DIR` (ADR-0131). `None` when unset or empty: the box backup RPCs answer
+    /// `FAILED_PRECONDITION`. The directory must be absolute.
+    pub backup_key_dir: Option<PathBuf>,
     /// Whether the box lifecycle is on, from `FLEET_BOXES_LIFECYCLE` (`on` or `off`, default
     /// `off`, ADR-0111). `on` needs [`Self::boxes`] and refuses start without it.
     pub boxes_lifecycle: bool,
@@ -1051,6 +1056,15 @@ fn master_key_file(
         .transpose()
 }
 
+fn backup_key_dir(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<PathBuf>, ConfigError> {
+    lookup(BACKUP_KEY_DIR_VAR)
+        .filter(|v| !v.is_empty())
+        .map(|v| absolute(PathBuf::from(v), BACKUP_KEY_DIR_VAR))
+        .transpose()
+}
+
 fn require_master_key(
     present: bool,
     github_app: Option<&'static str>,
@@ -1326,6 +1340,7 @@ impl Config {
             boxes,
             box_shell,
             login_fanout: fanout::resolve(&lookup, box_shell)?,
+            backup_key_dir: backup_key_dir(&lookup)?,
             boxes_lifecycle,
             internal_client: listeners.identity,
             database_url: Secret::new(database_url),

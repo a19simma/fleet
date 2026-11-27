@@ -190,6 +190,37 @@ async fn credential_service(
     ))
 }
 
+/// The box backup service when `FLEET_BACKUP_KEY_DIR` is set (ADR-0131). A directory whose key
+/// pair does not load refuses start; the error names no path.
+fn box_backups(
+    config: &Config,
+    pool: &sqlx::PgPool,
+) -> Result<Option<fleet_server::box_backup::BoxBackups>, BoxError> {
+    let Some(dir) = config.backup_key_dir.as_deref() else {
+        return Ok(None);
+    };
+    let key = fleet_server::box_backup::BackupKey::load(dir)
+        .map_err(|err| format!("{}: {err}", fleet_server::box_backup::BACKUP_KEY_DIR_VAR))?;
+    tracing::info!("box backups on");
+    Ok(Some(fleet_server::box_backup::BoxBackups::new(
+        pool.clone(),
+        key,
+    )))
+}
+
+/// The optional services `serve_with_push` takes after the box services.
+fn service_extras(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    push: Option<Push>,
+) -> Result<fleet_server::service::Extras, BoxError> {
+    Ok((
+        config.login_fanout.then(FanoutLimits::default),
+        push,
+        box_backups(config, pool)?,
+    ))
+}
+
 /// The Web Push sender and store when `FLEET_VAPID_PRIVATE_KEY` and `FLEET_VAPID_SUBJECT` are
 /// set. A key or subject that does not parse refuses start without echoing it.
 fn push_service(
@@ -520,7 +551,7 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
                 box_control,
                 config.box_shell.then(ShellLimits::default),
             ),
-            (config.login_fanout.then(FanoutLimits::default), push),
+            service_extras(&config, &pool, push)?,
             update,
             grpc,
             stopped(stop_rx.clone()),

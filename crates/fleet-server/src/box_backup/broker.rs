@@ -1,0 +1,210 @@
+//! The in-memory queue between a client RPC and fleetd (ADR-0131). One task per box. A restart
+//! of the server drops every task and the waiting client sees its RPC fail.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use fleet_core::EventId;
+use fleet_proto::v1::{BoxBackupInfo, BoxBackupOutcome};
+use tokio::sync::oneshot;
+
+use super::BackupError;
+
+/// What a task asks of the box.
+#[derive(Debug, Clone)]
+pub enum Task {
+    /// Upload a login archive.
+    Backup,
+    /// Download `plain`, the decrypted archive of `info`, and unpack it.
+    Restore {
+        /// The decrypted archive.
+        plain: Arc<Vec<u8>>,
+        /// The backup restored.
+        info: BoxBackupInfo,
+    },
+}
+
+/// A queued task as fleetd sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// The task id fleetd quotes on every later call.
+    pub task_id: String,
+    /// The decrypted archive length of a restore task, `None` for a backup task.
+    pub restore_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Queued,
+    Offered,
+    Transferring,
+}
+
+type Reply = Result<BoxBackupInfo, BackupError>;
+
+#[derive(Debug)]
+struct Entry {
+    id: String,
+    task: Task,
+    phase: Phase,
+    done: oneshot::Sender<Reply>,
+}
+
+/// The task table, keyed by `managed_box.id`.
+#[derive(Debug, Default)]
+pub struct Broker {
+    tasks: Mutex<HashMap<i64, Entry>>,
+}
+
+impl Broker {
+    fn with<R>(&self, f: impl FnOnce(&mut HashMap<i64, Entry>) -> R) -> R {
+        let mut tasks: MutexGuard<'_, HashMap<i64, Entry>> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut tasks)
+    }
+
+    /// Queues `task` for the box and returns its id and the receiver of the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::TaskPending`] while the box has a task.
+    pub fn enqueue(
+        &self,
+        box_id: i64,
+        task: Task,
+    ) -> Result<(String, oneshot::Receiver<Reply>), BackupError> {
+        let id = EventId::generate().to_string();
+        let (done, rx) = oneshot::channel();
+        let entry = Entry {
+            id: id.clone(),
+            task,
+            phase: Phase::Queued,
+            done,
+        };
+        self.with(|tasks| match tasks.entry(box_id) {
+            std::collections::hash_map::Entry::Occupied(_) => Err(BackupError::TaskPending),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+                Ok((id, rx))
+            }
+        })
+    }
+
+    /// Hands the box its queued task once.
+    pub fn offer(&self, box_id: i64) -> Option<Offer> {
+        self.with(|tasks| {
+            let entry = tasks
+                .get_mut(&box_id)
+                .filter(|e| e.phase == Phase::Queued)?;
+            entry.phase = Phase::Offered;
+            Some(Offer {
+                task_id: entry.id.clone(),
+                restore_size: match &entry.task {
+                    Task::Backup => None,
+                    Task::Restore { plain, .. } => Some(plain.len() as u64),
+                },
+            })
+        })
+    }
+
+    /// Marks an offered backup task as receiving its upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::BadTask`] unless the box holds that id as an offered backup task.
+    pub fn begin_upload(&self, box_id: i64, task_id: &str) -> Result<(), BackupError> {
+        self.with(|tasks| {
+            let entry = tasks
+                .get_mut(&box_id)
+                .filter(|e| e.id == task_id && e.phase == Phase::Offered)
+                .filter(|e| matches!(e.task, Task::Backup))
+                .ok_or(BackupError::BadTask)?;
+            entry.phase = Phase::Transferring;
+            Ok(())
+        })
+    }
+
+    /// Returns the decrypted archive of an offered restore task. A repeat call after a dropped
+    /// download works.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::BadTask`] unless the box holds that id as a restore task that fleetd
+    /// has been offered.
+    pub fn begin_download(&self, box_id: i64, task_id: &str) -> Result<Arc<Vec<u8>>, BackupError> {
+        self.with(|tasks| {
+            let entry = tasks
+                .get_mut(&box_id)
+                .filter(|e| e.id == task_id && e.phase != Phase::Queued)
+                .ok_or(BackupError::BadTask)?;
+            let Task::Restore { plain, .. } = &entry.task else {
+                return Err(BackupError::BadTask);
+            };
+            let plain = Arc::clone(plain);
+            entry.phase = Phase::Transferring;
+            Ok(plain)
+        })
+    }
+
+    /// Ends a task with `reply` and wakes the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::BadTask`] when the box holds no task of that id.
+    pub fn finish(&self, box_id: i64, task_id: &str, reply: Reply) -> Result<(), BackupError> {
+        let entry = self.with(|tasks| {
+            if tasks.get(&box_id).is_some_and(|e| e.id == task_id) {
+                tasks.remove(&box_id)
+            } else {
+                None
+            }
+        });
+        let entry = entry.ok_or(BackupError::BadTask)?;
+        let _ = entry.done.send(reply);
+        Ok(())
+    }
+
+    /// Ends a task from fleetd's report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupError::BadTask`] for an unknown task and for an `OK` on a backup task,
+    /// which ends on its upload.
+    pub fn report(
+        &self,
+        box_id: i64,
+        task_id: &str,
+        outcome: BoxBackupOutcome,
+    ) -> Result<(), BackupError> {
+        let reply = match outcome {
+            BoxBackupOutcome::Ok => {
+                let info =
+                    self.with(
+                        |tasks| match tasks.get(&box_id).filter(|e| e.id == task_id) {
+                            Some(Entry {
+                                task: Task::Restore { info, .. },
+                                phase: Phase::Transferring,
+                                ..
+                            }) => Some(info.clone()),
+                            _ => None,
+                        },
+                    );
+                Ok(info.ok_or(BackupError::BadTask)?)
+            }
+            BoxBackupOutcome::TooLarge => Err(BackupError::TooLarge),
+            BoxBackupOutcome::Failed | BoxBackupOutcome::Unspecified => Err(BackupError::Failed),
+        };
+        self.finish(box_id, task_id, reply)
+    }
+
+    /// Drops the task of a client that gave up. A task of another id stays.
+    pub fn cancel(&self, box_id: i64, task_id: &str) {
+        self.with(|tasks| {
+            if tasks.get(&box_id).is_some_and(|e| e.id == task_id) {
+                tasks.remove(&box_id);
+            }
+        });
+    }
+}

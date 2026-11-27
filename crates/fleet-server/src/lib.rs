@@ -3,6 +3,7 @@
 pub mod ask;
 pub mod auth;
 pub mod batches;
+pub mod box_backup;
 pub mod box_facts;
 pub mod box_log;
 pub mod box_volume;

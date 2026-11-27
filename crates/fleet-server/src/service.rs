@@ -92,6 +92,7 @@ use tower::layer::util::{Identity, Stack};
 use crate::auth::client_identity::ClientIdentity;
 use crate::auth::{ADMIN_REQUIRED, BOX_TOKENS_NEED_USER_TOKEN, BearerAuth, BoxCaller, Caller};
 mod ask;
+mod box_backup;
 mod box_facts;
 mod box_log;
 mod checkpoint;
@@ -105,6 +106,8 @@ mod own_box;
 mod push;
 mod shell;
 mod web_api;
+
+pub use box_backup::{BACKUP_BOX_NAME_INVALID, BACKUP_NEED_BOX_TOKEN, BACKUP_NEED_USER_TOKEN};
 
 pub use box_facts::{
     FACTS_BOX_NAME_INVALID, FACTS_BOX_NAME_REQUIRED, FACTS_BOX_NOT_OWNED, FACTS_INVALID,
@@ -394,6 +397,7 @@ pub struct FleetService {
     box_log_redactor: Redactor,
     box_log_report_cap: usize,
     box_log_policy: crate::box_log::LogPolicy,
+    box_backups: Option<crate::box_backup::BoxBackups>,
 }
 
 impl FleetService {
@@ -445,6 +449,7 @@ impl FleetService {
                 .with_common_shapes(),
             box_log_report_cap: fleet_core::box_log::MAX_BOX_LOG_REPORT_BYTES,
             box_log_policy: crate::box_log::LogPolicy::default(),
+            box_backups: None,
         }
     }
 
@@ -497,6 +502,13 @@ impl FleetService {
     #[must_use]
     pub fn with_push(mut self, push: Option<crate::push::Push>) -> Self {
         self.push = push;
+        self
+    }
+
+    /// Turns the box backup RPCs on (ADR-0131). With `None` they answer `FAILED_PRECONDITION`.
+    #[must_use]
+    pub fn with_box_backups(mut self, backups: Option<crate::box_backup::BoxBackups>) -> Self {
+        self.box_backups = backups;
         self
     }
 
@@ -2626,7 +2638,7 @@ pub async fn serve_with_fanout(
         auth,
         web,
         services,
-        (fanout, None),
+        (fanout, None, None),
         update,
         incoming,
         shutdown,
@@ -2649,7 +2661,7 @@ pub async fn serve_with_push(
     auth: &BearerAuth,
     web: Web,
     services: BoxServices,
-    extras: (Option<FanoutLimits>, Option<crate::push::Push>),
+    extras: Extras,
     update: UpdateRelay,
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
@@ -2740,9 +2752,16 @@ fn routes(
         store,
         auth,
         (credentials, environments, update, boxes, shell),
-        (None, None),
+        (None, None, None),
     )
 }
+
+/// The optional services after the box services: fan-out limits, Web Push and box backups.
+pub type Extras = (
+    Option<FanoutLimits>,
+    Option<crate::push::Push>,
+    Option<crate::box_backup::BoxBackups>,
+);
 
 type RouteParts = (
     Option<CredentialService>,
@@ -2752,14 +2771,9 @@ type RouteParts = (
     Option<ShellLimits>,
 );
 
-fn build_routes(
-    store: &Store,
-    auth: &BearerAuth,
-    parts: RouteParts,
-    extras: (Option<FanoutLimits>, Option<crate::push::Push>),
-) -> Routes {
+fn build_routes(store: &Store, auth: &BearerAuth, parts: RouteParts, extras: Extras) -> Routes {
     let (credentials, environments, update, boxes, shell) = parts;
-    let (fanout, push) = extras;
+    let (fanout, push, backups) = extras;
     let hosts = match HostService::system(store.pool().clone()) {
         Ok(hosts) => Some(hosts),
         Err(error) => {
@@ -2777,6 +2791,7 @@ fn build_routes(
         .with_box_shell(shell)
         .with_login_fanout(fanout)
         .with_push(push)
+        .with_box_backups(backups)
         .with_update(update);
     let ingest =
         FleetIngestServer::new(service.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -2836,6 +2851,13 @@ fn build_routes(
 
 fn add_session_services(routes: Routes, service: FleetService) -> Routes {
     let box_facts = box_facts_server(service.clone());
+    let box_backups =
+        fleet_proto::v1::fleet_box_backups_server::FleetBoxBackupsServer::new(service.clone());
+    let box_backup_worker =
+        fleet_proto::v1::fleet_box_backup_worker_server::FleetBoxBackupWorkerServer::new(
+            service.clone(),
+        )
+        .max_decoding_message_size(fleet_core::box_backup::BOX_BACKUP_CHUNK_BYTES + 1024);
     let box_logs = box_logs_server(service.clone());
     let box_shell =
         fleet_proto::v1::fleet_box_shell_server::FleetBoxShellServer::new(service.clone())
@@ -2857,6 +2879,8 @@ fn add_session_services(routes: Routes, service: FleetService) -> Routes {
         fleet_proto::v1::fleet_own_box_enrol_server::FleetOwnBoxEnrolServer::new(service);
     routes
         .add_service(box_facts)
+        .add_service(box_backups)
+        .add_service(box_backup_worker)
         .add_service(box_logs)
         .add_service(box_shell)
         .add_service(account)
