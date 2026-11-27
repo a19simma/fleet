@@ -1805,3 +1805,39 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: reuse `roll_started_at` (cleared by `record_pod`, unset on resume), add a stamp.
 - Answer: migration `0082` adds `starting_at`, set by `record_pod`. The reconciler ages a row from `coalesce(starting_at, created_at)`. The migration stamps rows already `starting` with now, so a deploy does not fail them.
 - By: agent. Record: ADR-0130.
+
+## 2026-11-27: box backup
+
+### Should a Managed Box have a server-held backup of the login files?
+- Why it arose: a lost home volume, a deleted box or a failed roll costs every Claude sign-in, and each is a browser round trip.
+- Options: no backup, a backup the User holds the key for, a backup the server can decrypt.
+- Answer: the server keeps an encrypted backup of the login files and restores it into a new box. This ends the route B promise that fleet never stores Claude tokens server-side (ADR-0087), and the maintainer accepted that for the closed pre-alpha stage.
+- By: user. Record: ADR-0131.
+
+### Who holds the backup key?
+- Why it arose: a user-held key keeps route B whole but loses the logins when the User loses the key.
+- Options: user-held age key, server key from cert-manager, ESO or Vault key.
+- Answer: the server holds the key. cert-manager generates it into Secret `fleet-backup`, mounted optional and read-only at `/etc/fleet/backup-key`. The Secret is the only copy, so the operator backs it up by hand and never rotates it.
+- By: user (server holds the key); agent (cert-manager mechanism, separate from the master key, optional mount). Record: ADR-0131.
+
+### What does the first slice back up?
+- Why it arose: a whole-home backup grows with repositories and caches and widens a leak.
+- Options: (A) login files and `.claude*` only, (B) the whole home.
+- Answer: scope A.
+- By: user. Record: ADR-0131.
+
+### Is the backup restored on box create?
+- Why it arose: a manual restore after every create is one more step, but it needs the create path to know the backup.
+- Answer: yes, later. Slice 1 is manual backup and restore. Auto restore on create is deferred.
+- By: user. Record: ADR-0131.
+
+### What happens to backups when a box is deleted?
+- Why it arose: a backup that dies with the box does not help recovery, and a backup that stays holds login material.
+- Options: delete with the box, keep until purged.
+- Answer: keep, with a purge command.
+- By: user. Record: ADR-0131.
+
+### Where does the backup live, and does it reuse the credentials table?
+- Why it arose: the `credentials` table seals under the master key and logs a use row per Job, which does not fit a blob restored on demand.
+- Answer: a separate table sealed under the backup key. The server lane fixes the schema. Own boxes are out of scope, because fleetd on user hardware never uploads `.credentials.json` (ADR-0105).
+- By: agent. Record: ADR-0131.

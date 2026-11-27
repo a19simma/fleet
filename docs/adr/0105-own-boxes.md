@@ -13,7 +13,7 @@ A user may want Jobs to run on their own hardware. A Static Box is shared and a 
 - **Cap.** 5 per user. The constant lands with the own-box lane. Own boxes sit outside the 10 slots and have no reconciler.
 - **Enrolment.** ADR-0106.
 - **Routing.** The claim filter widens from `sbx-` to `sbx-` or `own-`, owner bound (amends ADR-0095). Any owner box may claim a plain Job, first come. A Login Job goes to the box that reports the login (ADR-0094). A Static Box still never takes a Login Job.
-- **Logins.** `FLEETD_LOGINS_DIR` is set on an own box. The user signs in to unmodified `claude` there. fleetd never uploads `.credentials.json`. Route B holds (ADR-0087).
+- **Logins.** `FLEETD_LOGINS_DIR` is set on an own box. The user signs in to unmodified `claude` there. fleetd never uploads `.credentials.json`. Route B holds on an own box (ADR-0087); the box backup of ADR-0131 does not cover own boxes (cross-reference added 2026-11-27).
 - **Credentials.** An own box gets only credentials its owner owns, never a shared credential. ADR-0118 removed the agent pool.
 - **Shell.** Off in alpha. The egress floor (ADR-0092) cannot be enforced on user hardware, so `fleet exec` and the shell do not extend to own boxes (ADR-0090).
 - **Lifecycle.** The owner may remove their own box: the token is revoked and the row ends. Managed delete stays admin-only.

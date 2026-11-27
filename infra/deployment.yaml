@@ -34,6 +34,11 @@ spec:
           secret:
             secretName: fleet-master-key
             defaultMode: 0440
+        - name: backup-key
+          secret:
+            secretName: fleet-backup
+            defaultMode: 0440
+            optional: true
         - name: kube-api-access
           projected:
             defaultMode: 0444
@@ -128,6 +133,8 @@ spec:
                   name: fleet-vapid
                   key: tls.key
                   optional: true
+            - name: FLEET_BACKUP_KEY_DIR
+              value: /etc/fleet/backup-key
             - name: FLEET_VAPID_SUBJECT
               value: mailto:simon.studet@gmail.com
             - name: FLEET_TRUSTED_PROXY_HOPS
@@ -139,6 +146,9 @@ spec:
           volumeMounts:
             - name: master-key
               mountPath: /etc/fleet/master-key
+              readOnly: true
+            - name: backup-key
+              mountPath: /etc/fleet/backup-key
               readOnly: true
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
