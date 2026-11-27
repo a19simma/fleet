@@ -1840,6 +1840,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### Where does the backup live, and does it reuse the credentials table?
 - Why it arose: the `credentials` table seals under the master key and logs a use row per Job, which does not fit a blob restored on demand.
 - Answer: a separate table sealed under the backup key. The server lane fixes the schema. Own boxes are out of scope, because fleetd on user hardware never uploads `.credentials.json` (ADR-0105).
+- By: agent. Record: ADR-0131.
+
 ## 2026-11-27: box login backup (lane backup-server)
 
 ### Which cipher seals a backup to the P-256 certificate?
