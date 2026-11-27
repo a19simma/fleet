@@ -363,6 +363,28 @@ pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
     report
 }
 
+fn confinement(exec: &Exec) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--property=TemporaryFileSystem=/:ro",
+        "--property=ProtectProc=invisible",
+        "--property=PrivateDevices=yes",
+        "--property=SystemCallFilter=~open_by_handle_at name_to_handle_at",
+    ]
+    .map(str::to_owned)
+    .into();
+    let mut binds: Vec<String> = READ_ONLY_BINDS.map(str::to_owned).into();
+    binds.push(format!("-{}", exec.fleetd.display()));
+    binds.push(exec.home.display().to_string());
+    args.extend(
+        binds
+            .into_iter()
+            .map(|path| format!("--property=BindReadOnlyPaths={path}")),
+    );
+    args
+}
+
+const READ_ONLY_BINDS: [&str; 5] = ["-/usr", "-/lib", "-/lib64", "-/bin", "-/etc/ld.so.cache"];
+
 fn unit_args(
     exec: &Exec,
     account: StatusAccount,
@@ -384,10 +406,12 @@ fn unit_args(
     }
     if read_all {
         args.push(format!("--property=AmbientCapabilities={READ_CAPABILITY}"));
+        args.extend(confinement(exec));
+    } else {
+        args.push(format!("--property=ReadWritePaths={}", exec.home.display()));
     }
     args.extend([
         "--property=ProtectSystem=strict".to_owned(),
-        format!("--property=ReadWritePaths={}", exec.home.display()),
         "--property=PrivateTmp=yes".to_owned(),
         "--property=NoNewPrivileges=yes".to_owned(),
         format!(
