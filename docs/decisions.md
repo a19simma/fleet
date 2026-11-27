@@ -1870,6 +1870,19 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### When is the idle guard checked?
 - Why it arose: a Job can claim the box during the up to 120 second wait.
 - Answer: `ensure_idle` (state `ready` and no `ROLL_BLOCKED` cause) runs at start, at restore, when an upload completes and when a download begins. A Job claimed between the last check and the transfer is not blocked. Accepted: the backup is manual and the window is short.
+
+## 2026-11-27: box backup CLI
+
+### How does the CLI tell a server without a backup key from a busy box?
+- Why it arose: the contract answers both with `FAILED_PRECONDITION` and a fixed message, and names no shared text for either, so the CLI cannot choose between "not configured" and "busy" by code alone.
+- Options: treat every `FAILED_PRECONDITION` as one refusal that lists both causes; add a shared constant in `fleet-core` that the server sends and the CLI matches.
+- Answer: `fleet_core::box_backup::BOX_BACKUP_KEY_OFF_TEXT`. The CLI prints "not configured" for that exact message and "busy or not ready" for any other `FAILED_PRECONDITION`. The server lane must send the constant. The proto is unchanged.
+- By: agent. Record: ADR-0131.
+
+### Which box does a backup command use, and how long does it wait?
+- Why it arose: the contract takes a box name and defines no empty name, and the client RPCs return only when fleetd has finished, which can take the task wait of 120 seconds, longer than the 45 second request timeout of the shared channel.
+- Options: send an empty name and let the server pick; the CLI picks from `ListMyBoxes`. A shared channel timeout; a channel with none and a per-call deadline.
+- Answer: the CLI validates a named box with `BoxName` and, without one, takes the only live box from `ListMyBoxes`, listing the names when there are several. Backup and restore run on a channel without the request timeout and give up after the task wait plus 15 seconds, with a fixed notice that says the outcome is unknown. `purge` with no name and no live box asks for the name. `args_conflicts_with_subcommands` makes a box named `list` or `purge` unreachable as a positional name.
 - By: agent. Record: ADR-0131.
 
 ### May a backup restore into a different box of the same User?

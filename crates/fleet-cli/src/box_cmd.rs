@@ -1,4 +1,4 @@
-//! `fleet box add|status|logins` for a User's own Managed Box (ADR-0093) and `fleet box
+//! `fleet box add|status|logins|backup|restore` for a User's own Managed Box (ADR-0093) and `fleet box
 //! create|delete|list` for admin control (ADR-0088).
 //!
 //! Every server-supplied field prints through [`Scrub`]. A refusal prints fixed text and never a
@@ -162,6 +162,34 @@ pub enum BoxAction {
         /// Only lines of this unit.
         #[arg(long, value_enum)]
         unit: Option<crate::box_log::LogUnit>,
+    },
+    /// Back up the Claude login files of a box to the server, or list or purge the backups. Needs
+    /// a per-user API token. Without a name, your only box. A box named `list` or `purge` cannot
+    /// be given by name here.
+    #[command(args_conflicts_with_subcommands = true)]
+    Backup {
+        /// Box name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: Option<String>,
+        /// Without an action, take a backup.
+        #[command(subcommand)]
+        action: Option<crate::box_backup::BackupAction>,
+    },
+    /// Restore a stored backup of the Claude login files into a box. Needs a per-user API token.
+    /// Without a name, your only box. The box must be ready, with no running Job and no open
+    /// shell.
+    Restore {
+        /// Box name, as listed.
+        #[arg(allow_hyphen_values = true)]
+        name: Option<String>,
+        /// The backup to restore: `latest` or an id from `fleet box backup list`.
+        #[arg(
+            long,
+            value_name = "latest|ID",
+            default_value = "latest",
+            allow_hyphen_values = true
+        )]
+        from: String,
     },
     /// Start a box for a user. Needs an admin token.
     Create {

@@ -3,6 +3,7 @@
 pub mod ask;
 pub mod auth;
 pub mod batch;
+pub mod box_backup;
 pub mod box_cmd;
 pub mod box_facts;
 pub mod box_log;
@@ -861,6 +862,7 @@ struct Session {
     asks: ask::AsksClient,
     logins: box_cmd::LoginsClient,
     box_facts: box_facts::FactsClient,
+    backups: box_backup::BackupsClient,
     box_logs: box_log::LogsClient,
     identity: auth::IdentityClient,
     repos: repo::ReposClient,
@@ -1116,6 +1118,12 @@ async fn session_with(
             token.clone(),
         )
         .max_decoding_message_size(MAX_DECODE_BYTES),
+        backups:
+            fleet_proto::v1::fleet_box_backups_client::FleetBoxBackupsClient::with_interceptor(
+                channel.clone(),
+                token.clone(),
+            )
+            .max_decoding_message_size(MAX_DECODE_BYTES),
         box_logs: fleet_proto::v1::fleet_box_logs_client::FleetBoxLogsClient::with_interceptor(
             channel.clone(),
             token.clone(),
@@ -1488,6 +1496,12 @@ async fn run_box_admin(
             since,
             unit,
         } => run_box_logs(env, timeouts, name, job, since, unit, out).await,
+        box_cmd::BoxAction::Backup { name, action } => {
+            run_box_backup(name, action, env, timeouts, out).await
+        }
+        box_cmd::BoxAction::Restore { name, from } => {
+            run_box_restore(name, &from, env, timeouts, out).await
+        }
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;
             let mut session = session(env, timeouts).await?;
@@ -1501,6 +1515,54 @@ async fn run_box_admin(
         box_cmd::BoxAction::List => {
             let mut session = session(env, timeouts).await?;
             box_cmd::list(&mut session.managed_boxes, &session.scrub, out).await
+        }
+    }
+}
+
+async fn run_box_restore(
+    name: Option<String>,
+    from: &str,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let from = box_backup::Source::parse(from)?;
+    let mut session = session_with(env, timeouts, false).await?;
+    let target = box_backup::target(
+        &mut session.my_box,
+        &session.scrub,
+        name.as_deref(),
+        box_backup::no_box(),
+    )
+    .await?;
+    box_backup::restore(&mut session.backups, &session.scrub, target, from, out).await
+}
+
+async fn run_box_backup(
+    name: Option<String>,
+    action: Option<box_backup::BackupAction>,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let mut session = session_with(env, timeouts, false).await?;
+    let (name, none) = match &action {
+        None => (name, box_backup::no_box()),
+        Some(box_backup::BackupAction::List { name }) => (name.clone(), box_backup::no_box()),
+        Some(box_backup::BackupAction::Purge { name }) => {
+            (name.clone(), box_backup::no_live_box_to_purge())
+        }
+    };
+    let target =
+        box_backup::target(&mut session.my_box, &session.scrub, name.as_deref(), none).await?;
+    let (client, scrub) = (&mut session.backups, &session.scrub);
+    match action {
+        None => box_backup::backup(client, scrub, target, out).await,
+        Some(box_backup::BackupAction::List { .. }) => {
+            box_backup::list(client, scrub, target, out).await
+        }
+        Some(box_backup::BackupAction::Purge { .. }) => {
+            box_backup::purge(client, scrub, target, out).await
         }
     }
 }
