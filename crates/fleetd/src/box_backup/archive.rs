@@ -15,6 +15,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -142,6 +143,54 @@ struct Writer<W: Write> {
     entries: usize,
     total: u64,
     skipped: usize,
+    place: Option<Place>,
+    dev: u64,
+}
+
+/// The class of the top-level entry a collect failed on. It names no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Under `.claude-logins`.
+    Logins,
+    /// Under `.claude`.
+    ClaudeDir,
+    /// The `.claude.json` account file.
+    ClaudeJson,
+    /// Any other `.claude*` entry or the home itself.
+    Other,
+}
+
+impl Place {
+    /// The fixed word the collect child prints and fleetd logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logins => "logins",
+            Self::ClaudeDir => "claude_dir",
+            Self::ClaudeJson => "claude_json",
+            Self::Other => "other",
+        }
+    }
+
+    /// The class of `name`, a path relative to the home.
+    #[must_use]
+    pub fn of(name: &str) -> Self {
+        match name.split('/').next() {
+            Some(".claude-logins") => Self::Logins,
+            Some(".claude") => Self::ClaudeDir,
+            Some(".claude.json") => Self::ClaudeJson,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A failed collect and the class of the entry it stopped on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    /// Why the collect stopped.
+    pub error: BackupError,
+    /// Where it stopped, when an entry caused it.
+    pub place: Option<Place>,
 }
 
 /// Writes the archive of the `.claude*` entries of `home` to `out`.
@@ -157,6 +206,15 @@ struct Writer<W: Write> {
 /// A denied entry is left out and counted only when [`skippable`]: a top-level entry, a login
 /// directory and a credential (see [`credential`]) fail the collect. Returns the number of entries left out that way.
 pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, BackupError> {
+    collect_placed(home, limits, out).map_err(|failure| failure.error)
+}
+
+/// Like [`collect`], and a failure also names the [`Place`] of the entry that denied the read.
+///
+/// # Errors
+///
+/// The [`Failure`] of the entry or write that stopped the collect.
+pub fn collect_placed(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, Failure> {
     let mut writer = Writer {
         out: GzEncoder::new(
             Capped {
@@ -169,15 +227,33 @@ pub fn collect(home: &Path, limits: &Limits, out: impl Write) -> Result<usize, B
         entries: 0,
         total: 0,
         skipped: 0,
+        place: None,
+        dev: 0,
     };
-    let mut names: Vec<String> = fs::read_dir(home)?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with(SCOPE_PREFIX))
-        .collect();
-    names.sort();
-    for name in names {
-        writer.add(&home.join(&name), &name)?;
+    let walked = collect_into(&mut writer, home);
+    let place = writer.place;
+    walked
+        .and_then(|()| finish(writer))
+        .map_err(|error| Failure { error, place })
+}
+
+fn collect_into<W: Write>(writer: &mut Writer<W>, home: &Path) -> Result<(), BackupError> {
+    let home_fd = open_dir(home).inspect_err(|_| writer.place = Some(Place::Other))?;
+    writer.dev = home_fd.metadata()?.dev();
+    let names = child_names(&home_fd).inspect_err(|_| writer.place = Some(Place::Other))?;
+    for name in names.iter().filter(|name| name.starts_with(SCOPE_PREFIX)) {
+        writer.add(&home_fd, name, name)?;
     }
+    Ok(())
+}
+
+fn open_dir(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::open(path, flags, Mode::empty())?))
+}
+
+fn finish<W: Write>(mut writer: Writer<W>) -> Result<usize, BackupError> {
     writer.out.write_all(&[0; 2 * BLOCK])?;
     let mut capped = writer.out.finish()?;
     capped.flush()?;
@@ -225,15 +301,31 @@ fn vanished(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound
 }
 
-fn open_regular(path: &Path) -> io::Result<Option<File>> {
+fn open_at(parent: impl AsFd, name: &str) -> io::Result<Option<File>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    match rustix::fs::open(path, flags, Mode::empty()) {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    match rustix::fs::openat(parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(File::from(fd))),
-        Err(Errno::NOENT | Errno::LOOP) => Ok(None),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => Ok(None),
         Err(errno) => Err(errno.into()),
     }
+}
+
+fn child_names(dir: &File) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().to_str()
+            && name != "."
+            && name != ".."
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 impl<W: Write> Writer<W> {
@@ -242,21 +334,30 @@ impl<W: Write> Writer<W> {
             self.skipped += 1;
             return Ok(());
         }
+        self.place = Some(Place::of(name));
         Err(err.into())
     }
 
-    fn add(&mut self, path: &Path, name: &str) -> Result<(), BackupError> {
+    fn add(&mut self, parent: &File, leaf: &str, name: &str) -> Result<(), BackupError> {
         if excluded(Path::new(name)) {
             return Ok(());
         }
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
+        let file = match open_at(parent, leaf) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(()),
             Err(err) if vanished(&err) => return Ok(()),
             Err(err) => return self.tolerate(err, name),
         };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => return self.tolerate(err, name),
+        };
+        if meta.dev() != self.dev {
+            return Ok(());
+        }
         if meta.is_dir() {
-            let children = match fs::read_dir(path) {
-                Ok(children) => children,
+            let names = match child_names(&file) {
+                Ok(names) => names,
                 Err(err) if vanished(&err) => return Ok(()),
                 Err(err) => return self.tolerate(err, name),
             };
@@ -265,34 +366,26 @@ impl<W: Write> Writer<W> {
             };
             self.count()?;
             self.out.write_all(&header.0)?;
-            let mut names: Vec<String> = children
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .collect();
-            names.sort();
             for child in names {
-                self.add(&path.join(&child), &format!("{name}/{child}"))?;
+                self.add(&file, &child, &format!("{name}/{child}"))?;
             }
         } else if meta.is_file() {
-            self.add_file(path, name)?;
+            self.add_file(file, &meta, name)?;
         }
         Ok(())
     }
 
-    fn add_file(&mut self, path: &Path, name: &str) -> Result<(), BackupError> {
-        let mut file = match open_regular(path) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Ok(()),
-            Err(err) => return self.tolerate(err, name),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Ok(());
-        }
+    fn add_file(
+        &mut self,
+        mut file: File,
+        meta: &fs::Metadata,
+        name: &str,
+    ) -> Result<(), BackupError> {
         let size = meta.len();
         if size > self.limits.file_bytes {
             return Err(BackupError::TooLarge);
         }
-        let Some(header) = Header::new(name, b'0', size, &meta) else {
+        let Some(header) = Header::new(name, b'0', size, meta) else {
             return Ok(());
         };
         let mut data = Vec::new();
@@ -951,6 +1044,30 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_collect_names_the_class_of_the_entry_and_never_its_name() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join(".claude-logins/work");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(".credentials.json"), b"x")?;
+        if !lock(&dir)? {
+            return Ok(());
+        }
+        let result = collect_placed(home.path(), &Limits::default(), Vec::new());
+        unlock(&dir)?;
+        assert_eq!(
+            result,
+            Err(Failure {
+                error: BackupError::Io(io::ErrorKind::PermissionDenied),
+                place: Some(Place::Logins),
+            })
+        );
+        assert_eq!(Place::of(".claude.json").as_str(), "claude_json");
+        assert_eq!(Place::of(".claude/cache/x").as_str(), "claude_dir");
+        assert_eq!(Place::of(".claude-other").as_str(), "other");
+        Ok(())
+    }
+
+    #[test]
     fn a_locked_nested_directory_is_skipped_and_counted_unless_root() -> TestResult {
         let home = tempfile::tempdir()?;
         let nested = home.path().join(".claude/cache");
@@ -1085,13 +1202,54 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_symlinked_file_opens_as_none() -> TestResult {
+    fn a_missing_or_symlinked_entry_opens_as_none_and_a_swap_is_never_followed() -> TestResult {
         let dir = tempfile::tempdir()?;
+        let parent = open_dir(dir.path())?;
         fs::write(dir.path().join("real"), b"x")?;
+        fs::create_dir(dir.path().join("sub"))?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("secret"), b"s")?;
         std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link"))?;
-        assert!(open_regular(&dir.path().join("real"))?.is_some());
-        assert!(open_regular(&dir.path().join("gone"))?.is_none());
-        assert!(open_regular(&dir.path().join("link"))?.is_none());
+        assert!(open_at(&parent, "real")?.is_some());
+        assert!(open_at(&parent, "gone")?.is_none());
+        assert!(open_at(&parent, "link")?.is_none());
+        fs::remove_dir(dir.path().join("sub"))?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub"))?;
+        assert!(open_at(&parent, "sub")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_symlink_mid_walk_leaks_nothing() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("secret"), b"LEAK")?;
+        fs::create_dir_all(home.path().join(".claude/inner"))?;
+        fs::write(home.path().join(".claude/inner/own"), b"mine")?;
+        let held = open_dir(&home.path().join(".claude"))?;
+        fs::remove_dir_all(home.path().join(".claude/inner"))?;
+        std::os::unix::fs::symlink(outside.path(), home.path().join(".claude/inner"))?;
+        let mut writer = Writer {
+            out: GzEncoder::new(
+                Capped {
+                    inner: Vec::new(),
+                    left: usize::MAX,
+                },
+                Compression::default(),
+            ),
+            limits: Limits::default(),
+            entries: 0,
+            total: 0,
+            skipped: 0,
+            place: None,
+            dev: held.metadata()?.dev(),
+        };
+        writer.add(&held, "inner", ".claude/inner")?;
+        let bytes = writer.out.finish()?.inner;
+        let mut plain = Vec::new();
+        GzDecoder::new(&bytes[..]).read_to_end(&mut plain)?;
+        assert_eq!(plain.len(), 0);
+        assert_eq!(writer.entries, 0);
         Ok(())
     }
 
