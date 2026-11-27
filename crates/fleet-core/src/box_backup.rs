@@ -22,3 +22,7 @@ pub const BOX_BACKUP_TASK_TTL: Duration = Duration::from_secs(120);
 /// How many backup or restore tasks the server holds at once, across all boxes. A task holds up to
 /// one archive in memory.
 pub const MAX_BOX_BACKUPS_IN_FLIGHT: usize = 8;
+
+/// The `FAILED_PRECONDITION` text of every backup RPC while the server has no backup key. The
+/// server sends it and the CLI matches it, so the CLI can tell this refusal from a busy box.
+pub const BOX_BACKUP_KEY_OFF_TEXT: &str = "box backups are off: the server has no backup key";

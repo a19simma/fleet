@@ -1,6 +1,6 @@
 # Box backup
 
-Status: Proposed 2026-11-27. Built on the server side: migration `0083`, `FleetBoxBackups`, `FleetBoxBackupWorker`, the broker and the key loader in `crates/fleet-server/src/box_backup.rs`. Not wired on the fleetd or CLI side. The tests that need Postgres did not run in the sandbox. Amends 0013 (the sealed store gains a backup table and key), 0087 (route B invariants 3 and 4) and 0090 (credentials and the server). Builds on 0040, 0091, 0105 and 0116.
+Status: Proposed 2026-11-27. Built on the server side: migration `0083`, `FleetBoxBackups`, `FleetBoxBackupWorker`, the broker and the key loader in `crates/fleet-server/src/box_backup.rs`. The CLI is built and calls those RPCs: `fleet box backup`, `fleet box backup list`, `fleet box backup purge` and `fleet box restore` (`crates/fleet-cli/src/box_backup.rs`). Not wired on the fleetd side, so no box answers a task yet. The tests that need Postgres did not run in the sandbox. Amends 0013 (the sealed store gains a backup table and key), 0087 (route B invariants 3 and 4) and 0090 (credentials and the server). Builds on 0040, 0091, 0105 and 0116.
 
 ## Context
 

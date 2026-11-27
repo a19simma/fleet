@@ -61,7 +61,7 @@ pub enum BackupError {
 impl fmt::Display for BackupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Off => "box backups are off: the server has no backup key",
+            Self::Off => fleet_core::box_backup::BOX_BACKUP_KEY_OFF_TEXT,
             Self::NoSuchBox => "no such box",
             Self::NoSuchBackup => "no such backup",
             Self::NotReady => "the box is not ready",
