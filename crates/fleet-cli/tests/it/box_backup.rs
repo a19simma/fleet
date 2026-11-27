@@ -38,6 +38,7 @@ fn stored(id: u64, size_bytes: u64) -> BoxBackupInfo {
 #[derive(Clone, Default)]
 struct Stub {
     refuse: Option<Status>,
+    refuse_restore: Option<Status>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -81,6 +82,9 @@ impl FleetBoxBackups for Stub {
             "restore {} {:?}",
             request.box_name, request.backup_id
         ))?;
+        if let Some(status) = self.refuse_restore.clone() {
+            return Err(status);
+        }
         Ok(Response::new(stored(request.backup_id.unwrap_or(7), 2048)))
     }
 
@@ -183,28 +187,90 @@ async fn list_prints_one_row_per_backup_newest_first() -> TestResult {
 }
 
 #[tokio::test]
-async fn restore_takes_the_latest_unless_an_id_is_named() -> TestResult {
+async fn restore_picks_from_the_named_boxs_own_list_and_prints_the_source_first() -> TestResult {
     let stub = Stub::default();
     let (result, out) = run_box(stub.clone(), &["restore", "work"]).await?;
     result.unwrap();
-    assert!(out.starts_with("restored backup 7 of work"), "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("restoring backup 7 of work"), "{out}");
+    assert!(lines[1].starts_with("restored backup 7 of work"), "{out}");
     let (result, out) = run_box(stub.clone(), &["restore", "work", "--from", "5"]).await?;
     result.unwrap();
-    assert!(out.starts_with("restored backup 5 of work"), "{out}");
+    assert!(out.starts_with("restoring backup 5 of work"), "{out}");
     assert_eq!(
         *stub.asked.lock().unwrap(),
-        vec!["restore work None", "restore work Some(5)"]
+        vec![
+            "list work",
+            "restore work Some(7)",
+            "list work",
+            "restore work Some(5)"
+        ]
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn purge_prints_how_many_backups_went() -> TestResult {
+async fn a_restore_that_may_cross_boxes_needs_yes() -> TestResult {
+    for from in ["latest-any", "99"] {
+        let stub = Stub::default();
+        let (result, _) = run_box(stub.clone(), &["restore", "work", "--from", from]).await?;
+        assert!(refused(result).contains("--yes"), "{from}");
+        assert_eq!(*stub.asked.lock().unwrap(), vec!["list work"], "{from}");
+    }
+    let stub = Stub::default();
+    let confirmed = ["restore", "work", "--from", "latest-any", "--yes"];
+    let (result, out) = run_box(stub.clone(), &confirmed).await?;
+    result.unwrap();
+    assert!(
+        out.starts_with("restoring the newest backup across all"),
+        "{out}"
+    );
+    assert_eq!(
+        *stub.asked.lock().unwrap(),
+        vec!["list work", "restore work None"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restore_deadline_says_the_outcome_is_unknown() -> TestResult {
+    let stub = Stub {
+        refuse_restore: Some(Status::new(Code::DeadlineExceeded, LEAK)),
+        ..Stub::default()
+    };
+    let (result, _) = run_box(stub, &["restore", "work"]).await?;
+    let text = refused(result);
+    assert!(text.contains("may or may not have been restored"), "{text}");
+    assert!(!text.contains(LEAK));
+    Ok(())
+}
+
+#[tokio::test]
+async fn purge_shows_the_count_and_deletes_only_with_yes() -> TestResult {
     let stub = Stub::default();
     let (result, out) = run_box(stub.clone(), &["backup", "purge", "old-box"]).await?;
+    assert!(refused(result).contains("--yes"));
+    assert_eq!(out, "box old-box: 2 backups\n");
+    assert_eq!(*stub.asked.lock().unwrap(), vec!["list old-box"]);
+    let (result, out) = run_box(stub.clone(), &["backup", "purge", "old-box", "--yes"]).await?;
     result.unwrap();
-    assert_eq!(*stub.asked.lock().unwrap(), vec!["purge old-box"]);
-    assert_eq!(out, "removed 3 backups of old-box\n");
+    assert_eq!(
+        out,
+        "box old-box: 2 backups\nremoved 3 backups of old-box\n"
+    );
+    assert_eq!(
+        *stub.asked.lock().unwrap(),
+        vec!["list old-box", "list old-box", "purge old-box"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn purge_never_picks_a_box() -> TestResult {
+    let stub = Stub::default();
+    let parsed = Cli::try_parse_from(["fleet", "box", "backup", "purge"]);
+    assert!(parsed.is_err());
+    assert_eq!(stub.asked.lock().unwrap().len(), 0);
     Ok(())
 }
 

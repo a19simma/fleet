@@ -182,14 +182,18 @@ pub enum BoxAction {
         /// Box name, as listed.
         #[arg(allow_hyphen_values = true)]
         name: Option<String>,
-        /// The backup to restore: `latest` or an id from `fleet box backup list`.
+        /// The backup to restore: `latest` (the newest backup of this box, the default), an id
+        /// from `fleet box backup list`, or `latest-any` (the newest across all your boxes).
         #[arg(
             long,
-            value_name = "latest|ID",
+            value_name = "latest|ID|latest-any",
             default_value = "latest",
             allow_hyphen_values = true
         )]
         from: String,
+        /// Confirm a restore of a backup that may come from another box.
+        #[arg(long)]
+        yes: bool,
     },
     /// Start a box for a user. Needs an admin token.
     Create {

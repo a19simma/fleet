@@ -1895,3 +1895,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the review found `finish` sealed and stored before it checked the task was live, so a late upload stored a backup and pruned older ones.
 - Answer: `finish` takes the task out of the broker first and refuses when the client has gone, then stores, then replies. A broken upload returns the task to offered, and an offered task is offered again until fleetd starts it. Purge is refused while a task is pending. The server holds at most 8 tasks and refuses empty chunks after the first. Zeroizing archive buffers is skipped.
 - By: agent. Record: ADR-0131.
+
+### How does the CLI keep purge and a cross-box restore from running by accident?
+- Why it arose: review of the CLI. Purge deletes every backup of a box and the default box was implicit. An unset `backup_id` restores the newest backup across all the User's boxes, which can put another box's login into this one.
+- Options: trust the server contract as is; confirm in the CLI.
+- Answer: `purge` takes a required box name and deletes only with `--yes`, after printing the box and the `ListBoxBackups` count. `restore` picks the backup from `ListBoxBackups` of the named box (newest by default) and sends its id, printing source box and id first. An id the list does not hold and `--from latest-any` (the newest across all boxes, sent as an unset `backup_id`) need `--yes`. The server contract is unchanged. A `DEADLINE_EXCEEDED` on restore says the restore may or may not have happened.
+- By: user (review). Record: ADR-0131.

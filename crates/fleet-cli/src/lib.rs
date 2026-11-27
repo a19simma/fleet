@@ -1499,8 +1499,8 @@ async fn run_box_admin(
         box_cmd::BoxAction::Backup { name, action } => {
             run_box_backup(name, action, env, timeouts, out).await
         }
-        box_cmd::BoxAction::Restore { name, from } => {
-            run_box_restore(name, &from, env, timeouts, out).await
+        box_cmd::BoxAction::Restore { name, from, yes } => {
+            run_box_restore(name, (&from, yes), env, timeouts, out).await
         }
         box_cmd::BoxAction::Create { user } => {
             let user_id = box_cmd::parse_id("for", &user)?;
@@ -1521,7 +1521,7 @@ async fn run_box_admin(
 
 async fn run_box_restore(
     name: Option<String>,
-    from: &str,
+    (from, yes): (&str, bool),
     env: &Resolution,
     timeouts: bool,
     out: &mut impl Write,
@@ -1535,7 +1535,14 @@ async fn run_box_restore(
         box_backup::no_box(),
     )
     .await?;
-    box_backup::restore(&mut session.backups, &session.scrub, target, from, out).await
+    box_backup::restore(
+        &mut session.backups,
+        &session.scrub,
+        target,
+        (from, yes),
+        out,
+    )
+    .await
 }
 
 async fn run_box_backup(
@@ -1546,23 +1553,26 @@ async fn run_box_backup(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let mut session = session_with(env, timeouts, false).await?;
-    let (name, none) = match &action {
-        None => (name, box_backup::no_box()),
-        Some(box_backup::BackupAction::List { name }) => (name.clone(), box_backup::no_box()),
-        Some(box_backup::BackupAction::Purge { name }) => {
-            (name.clone(), box_backup::no_live_box_to_purge())
-        }
+    let name = match &action {
+        None => name,
+        Some(box_backup::BackupAction::List { name }) => name.clone(),
+        Some(box_backup::BackupAction::Purge { name, .. }) => Some(name.clone()),
     };
-    let target =
-        box_backup::target(&mut session.my_box, &session.scrub, name.as_deref(), none).await?;
+    let target = box_backup::target(
+        &mut session.my_box,
+        &session.scrub,
+        name.as_deref(),
+        box_backup::no_box(),
+    )
+    .await?;
     let (client, scrub) = (&mut session.backups, &session.scrub);
     match action {
         None => box_backup::backup(client, scrub, target, out).await,
         Some(box_backup::BackupAction::List { .. }) => {
             box_backup::list(client, scrub, target, out).await
         }
-        Some(box_backup::BackupAction::Purge { .. }) => {
-            box_backup::purge(client, scrub, target, out).await
+        Some(box_backup::BackupAction::Purge { yes, .. }) => {
+            box_backup::purge(client, scrub, target, yes, out).await
         }
     }
 }

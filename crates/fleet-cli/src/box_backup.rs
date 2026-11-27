@@ -35,9 +35,14 @@ const LIST_HEADER: &str = "id\tcreated\tsize";
 const WAIT_MARGIN: Duration = Duration::from_secs(15);
 
 const BAD_BOX_NAME: &str = "box name is invalid";
-const BAD_FROM: &str = "--from: latest or a backup id";
+const BAD_FROM: &str = "--from: latest, latest-any or a backup id";
 const NO_BOX: &str = "you have no box, run: fleet box add";
-const NO_LIVE_BOX_TO_PURGE: &str = "you have no live box, name the box whose backups to purge";
+const NEEDS_YES_PURGE: &str =
+    "purge refused: this deletes every backup listed above, run again with --yes";
+const NEEDS_YES_RESTORE: &str =
+    "restore refused: this backup may come from another box, run again with --yes";
+const NO_BACKUP_OF_BOX: &str =
+    "restore refused: no backup of that box, list backups with: fleet box backup list";
 
 const BACKUP_TIMED_OUT: &str =
     "backup gave up waiting, check whether it was stored with: fleet box backup list";
@@ -53,20 +58,25 @@ pub enum BackupAction {
         #[arg(allow_hyphen_values = true)]
         name: Option<String>,
     },
-    /// Delete every backup of yours for the named box. The box may be deleted, so name it when
-    /// you have no live box.
+    /// Delete every backup of yours for the named box. The box may be deleted. Prints the box
+    /// and the backup count, and deletes only with `--yes`.
     Purge {
-        /// Box name. Without it, your only live box.
+        /// Box name, as listed. Required: purge never picks a box for you.
         #[arg(allow_hyphen_values = true)]
-        name: Option<String>,
+        name: String,
+        /// Confirm the deletion.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
 /// Which backup a restore reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// The newest backup of yours across all your boxes, deleted ones included.
+    /// The newest backup of the named box.
     Latest,
+    /// The newest backup of yours across all your boxes, deleted ones included.
+    LatestAny,
     /// The backup with this id.
     Id(u64),
 }
@@ -78,8 +88,10 @@ impl Source {
     ///
     /// Returns [`CliError::Usage`] with fixed text for anything else.
     pub(crate) fn parse(raw: &str) -> Result<Self, CliError> {
-        if raw == "latest" {
-            return Ok(Self::Latest);
+        match raw {
+            "latest" => return Ok(Self::Latest),
+            "latest-any" => return Ok(Self::LatestAny),
+            _ => {}
         }
         Some(raw)
             .filter(|raw| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
@@ -87,13 +99,6 @@ impl Source {
             .filter(|id| *id > 0)
             .map(Self::Id)
             .ok_or_else(|| CliError::Usage(BAD_FROM.to_owned()))
-    }
-
-    fn id(self) -> Option<u64> {
-        match self {
-            Self::Latest => None,
-            Self::Id(id) => Some(id),
-        }
     }
 }
 
@@ -107,7 +112,9 @@ fn refuse(status: &Status, op: &Refusals) -> CliError {
         Code::Aborted => op.aborted,
         Code::FailedPrecondition => op.precondition,
         Code::DeadlineExceeded => op.timed_out,
-        Code::ResourceExhausted => "the login files are too large to back up",
+        Code::ResourceExhausted => {
+            "the login files are too large to back up, or the server has too many backups in flight, try again later"
+        }
         Code::InvalidArgument => "the server refused the box name",
         Code::Unauthenticated => "the server refused the token",
         Code::Unavailable => "the server is unavailable",
@@ -127,7 +134,7 @@ const BACKUP_REFUSALS: Refusals = Refusals {
     not_found: "backup refused: you have no such box",
     precondition: "backup refused: the box is busy or not ready, it needs no running Job, no open shell and no pending task",
     aborted: "backup failed: the box could not finish the task",
-    timed_out: "backup refused: the box did not take the task in time, is it online?",
+    timed_out: BACKUP_TIMED_OUT,
     failed: "backup failed",
 };
 
@@ -135,7 +142,7 @@ const RESTORE_REFUSALS: Refusals = Refusals {
     not_found: "restore refused: no such box or backup of yours, list backups with: fleet box backup list",
     precondition: "restore refused: the box is busy or not ready, it needs no running Job and no open shell",
     aborted: "restore failed: the box could not finish the task",
-    timed_out: "restore refused: the box did not take the task in time, is it online?",
+    timed_out: RESTORE_TIMED_OUT,
     failed: "restore failed",
 };
 
@@ -145,6 +152,11 @@ const PLAIN_REFUSALS: Refusals = Refusals {
     aborted: "the request failed",
     timed_out: "the request failed",
     failed: "the request failed",
+};
+
+const PURGE_REFUSALS: Refusals = Refusals {
+    precondition: "purge refused: a backup or restore is pending for this box, try again later",
+    ..PLAIN_REFUSALS
 };
 
 async fn waiting<T>(
@@ -241,6 +253,18 @@ pub(crate) async fn backup(
     Ok(())
 }
 
+async fn listed(
+    client: &mut BackupsClient,
+    box_name: String,
+) -> Result<Vec<BoxBackupInfo>, CliError> {
+    Ok(client
+        .list_box_backups(ListBoxBackupsRequest { box_name })
+        .await
+        .map_err(|status| refuse(&status, &PLAIN_REFUSALS))?
+        .into_inner()
+        .backups)
+}
+
 /// Prints the header and one line per backup of the box, newest first.
 ///
 /// # Errors
@@ -253,13 +277,8 @@ pub(crate) async fn list(
     box_name: String,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let reply = client
-        .list_box_backups(ListBoxBackupsRequest { box_name })
-        .await
-        .map_err(|status| refuse(&status, &PLAIN_REFUSALS))?
-        .into_inner();
     writeln!(out, "{LIST_HEADER}")?;
-    for info in &reply.backups {
+    for info in &listed(client, box_name).await? {
         writeln!(
             out,
             "{}\t{}\t{}",
@@ -273,69 +292,105 @@ pub(crate) async fn list(
 
 /// Restores a backup into the box and prints which one.
 ///
+/// The backup is chosen from `ListBoxBackups` for the named box, so the default is the newest
+/// backup of that box. `--from <id>` of a backup the list does not hold, and `latest-any`, may
+/// come from another box and need `yes`. The source box and id print before the restore starts.
+///
 /// # Errors
 ///
-/// Returns [`CliError::Refused`] with fixed text for a server refusal or a wait that ran out, and
-/// [`CliError::Io`] when writing fails.
+/// Returns [`CliError::Refused`] with fixed text for a server refusal, a missing `yes`, a box with
+/// no backup or a wait that ran out, and [`CliError::Io`] when writing fails.
 pub(crate) async fn restore(
     client: &mut BackupsClient,
     scrub: &Scrub,
     box_name: String,
-    from: Source,
+    (from, yes): (Source, bool),
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let target = scrub.ident(&box_name);
+    let own = listed(client, box_name.clone()).await?;
+    let backup_id = match from {
+        Source::Latest => {
+            let newest = own.first().ok_or(CliError::Refused(NO_BACKUP_OF_BOX))?;
+            writeln!(out, "restoring {} into {target}", summary(scrub, newest))?;
+            newest.id
+        }
+        Source::Id(id) => {
+            if let Some(known) = own.iter().find(|info| info.id == id) {
+                writeln!(out, "restoring {} into {target}", summary(scrub, known))?;
+            } else if yes {
+                writeln!(out, "restoring backup {id} of another box into {target}")?;
+            } else {
+                return Err(CliError::Refused(NEEDS_YES_RESTORE));
+            }
+            id
+        }
+        Source::LatestAny => {
+            if !yes {
+                return Err(CliError::Refused(NEEDS_YES_RESTORE));
+            }
+            writeln!(
+                out,
+                "restoring the newest backup across all your boxes into {target}"
+            )?;
+            return restore_call(client, scrub, box_name, None, out).await;
+        }
+    };
+    restore_call(client, scrub, box_name, Some(backup_id), out).await
+}
+
+async fn restore_call(
+    client: &mut BackupsClient,
+    scrub: &Scrub,
+    box_name: String,
+    backup_id: Option<u64>,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let target = scrub.ident(&box_name);
     let info = waiting(
         client.restore_box_backup(RestoreBoxBackupRequest {
-            box_name: box_name.clone(),
-            backup_id: from.id(),
+            box_name,
+            backup_id,
         }),
         RESTORE_TIMED_OUT,
     )
     .await?
     .map_err(|status| refuse(&status, &RESTORE_REFUSALS))?;
-    writeln!(
-        out,
-        "restored {} into {}",
-        summary(scrub, &info),
-        scrub.ident(&box_name)
-    )?;
+    writeln!(out, "restored {} into {target}", summary(scrub, &info))?;
     Ok(())
 }
 
-/// Deletes every backup of the caller for the box name and prints how many went.
+/// Prints the box and its backup count, then deletes every backup of the caller for the box name
+/// when `yes` is set.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Refused`] with fixed text for a server refusal and [`CliError::Io`] when
-/// writing fails.
+/// Returns [`CliError::Refused`] with fixed text for a server refusal or a missing `yes`, and
+/// [`CliError::Io`] when writing fails.
 pub(crate) async fn purge(
     client: &mut BackupsClient,
     scrub: &Scrub,
     box_name: String,
+    yes: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let shown = scrub.ident(&box_name);
+    let count = listed(client, box_name.clone()).await?.len();
+    writeln!(out, "box {shown}: {count} backups")?;
+    if !yes {
+        return Err(CliError::Refused(NEEDS_YES_PURGE));
+    }
     let removed = client
-        .purge_box_backups(PurgeBoxBackupsRequest {
-            box_name: box_name.clone(),
-        })
+        .purge_box_backups(PurgeBoxBackupsRequest { box_name })
         .await
-        .map_err(|status| refuse(&status, &PLAIN_REFUSALS))?
+        .map_err(|status| refuse(&status, &PURGE_REFUSALS))?
         .into_inner()
         .removed;
-    writeln!(
-        out,
-        "removed {removed} backups of {}",
-        scrub.ident(&box_name)
-    )?;
+    writeln!(out, "removed {removed} backups of {shown}")?;
     Ok(())
 }
 
 /// The refusal text when a command that needs a live box finds none.
 pub(crate) const fn no_box() -> &'static str {
     NO_BOX
-}
-
-/// The refusal text when purge names no box and the caller has no live one.
-pub(crate) const fn no_live_box_to_purge() -> &'static str {
-    NO_LIVE_BOX_TO_PURGE
 }
