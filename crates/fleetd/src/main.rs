@@ -73,6 +73,25 @@ enum AskCommand {
 }
 
 #[derive(Subcommand)]
+enum BoxBackupCommand {
+    /// Write the gzip archive of the `.claude*` entries of the home to stdout.
+    Collect {
+        /// The home to read.
+        #[arg(long)]
+        home: PathBuf,
+    },
+    /// Read a gzip archive from stdin and replace the `.claude*` entries of the home with it.
+    Restore {
+        /// The home to write.
+        #[arg(long)]
+        home: PathBuf,
+        /// Group given to the restored login directories.
+        #[arg(long)]
+        login_gid: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run the daemon. This is the default.
     Serve,
@@ -152,6 +171,10 @@ enum Command {
         #[arg(long, default_value = DEFAULT_BIN_ROOT)]
         bin_root: PathBuf,
     },
+    /// Collect or restore the login backup of a home, as the box user, for the daemon.
+    /// Prints a fixed error line to stderr and exits 1, or 3 when a size limit stopped it.
+    #[command(subcommand)]
+    BoxBackup(BoxBackupCommand),
     /// Report a finished pueue task. Not implemented yet.
     PueueCallback {
         /// pueue task id.
@@ -199,6 +222,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
             eprintln!("fleetd update-guard: {}", guard_line(&outcome));
             Ok(ExitCode::SUCCESS)
         }
+        Command::BoxBackup(command) => Ok(run_box_backup(command)),
         Command::Askpass { prompt } => Ok(askpass_reply(&prompt)),
         Command::AskMcp => Ok(run_ask_mcp().await),
         Command::Ask(command) => Ok(run_ask(command).await),
@@ -315,6 +339,31 @@ fn job_socket() -> Option<PathBuf> {
     std::env::var(JOB_ID_ENV)
         .ok()
         .and_then(|id| socket_path(Path::new(DEFAULT_RUN_DIR), &id))
+}
+
+fn run_box_backup(command: BoxBackupCommand) -> ExitCode {
+    use fleetd::box_backup::archive::{BackupError, Limits, Unpack, collect};
+    use fleetd::box_backup::{exec, restore};
+    let limits = Limits::default();
+    let outcome = match command {
+        BoxBackupCommand::Collect { home } => collect(&home, &limits, std::io::stdout().lock()),
+        BoxBackupCommand::Restore { home, login_gid } => restore(
+            &home,
+            std::io::stdin().lock(),
+            &limits,
+            Unpack { login_gid },
+        ),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("fleetd box-backup: {err}");
+            ExitCode::from(match err {
+                BackupError::TooLarge => u8::try_from(exec::EXIT_TOO_LARGE).unwrap_or(1),
+                _ => u8::try_from(exec::EXIT_FAILED).unwrap_or(1),
+            })
+        }
+    }
 }
 
 async fn run_ask(command: AskCommand) -> ExitCode {

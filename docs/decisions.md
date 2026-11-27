@@ -1882,3 +1882,51 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the review found `finish` sealed and stored before it checked the task was live, so a late upload stored a backup and pruned older ones.
 - Answer: `finish` takes the task out of the broker first and refuses when the client has gone, then stores, then replies. A broken upload returns the task to offered, and an offered task is offered again until fleetd starts it. Purge is refused while a task is pending. The server holds at most 8 tasks and refuses empty chunks after the first. Zeroizing archive buffers is skipped.
 - By: agent. Record: ADR-0131.
+
+### How does fleetd read and write the box home for the login backup?
+- Why it arose: fleetd runs as its own uid and must not touch the box home as root or as itself (ADR-0094), yet the backup reads and the restore writes files the box user owns.
+- Options: `setuid` in the daemon (needs a capability fleetd lacks), a transient systemd unit under the box uid like the login status check, an in-process read as fleetd.
+- Answer: the transient unit. `fleetd box-backup collect|restore --home <home>` runs under the box uid through `systemd-run` (a plain child where the launcher is not systemd). Collect prints the archive to stdout and fleetd reads at most the 31 MiB cap plus one byte; restore reads the archive from stdin. The exit code carries the outcome (3 for a size limit, 1 otherwise). A hostile archive therefore reaches only what the box user already owns. Design: ADR-0131.
+- By: agent.
+
+### Which tar implementation does fleetd use?
+- Why it arose: the `tar` crate is not in `Cargo.lock` and the box had no registry access. Its `unpack` also accepts symlinks and hardlinks that the restore must refuse, so every entry needs a custom check anyway.
+- Options: add `tar`, hand-write the ustar subset on the existing `flate2` dependency.
+- Answer: hand-write it in `crates/fleetd/src/box_backup/archive.rs`. It reads and writes regular files and directories, and refuses every other type (symlinks included), GNU long names and pax headers as malformed. No dependency is added, so `deny.toml` is unaffected.
+- By: agent.
+
+### Which symlinks and hardlinks does a restore accept?
+- Why it arose: the handoff asks to refuse links that escape the root. A lexical check on targets can be defeated by a chain of links, and review found that a symlink with a one-component path or a target outside its first component still escapes.
+- Options: resolve each target against the extracted tree, accept descendant-only targets, refuse every link.
+- Answer: refuse every symlink and hardlink. The collector never emits a link, so a restore of an own archive never meets one. Superseded an earlier descendant-only rule.
+- By: agent.
+
+### What caps does the login archive carry, and what does a collect do past them?
+- Why it arose: the contract fixes only the 31 MiB gzip cap. A restore also needs bounds on what a small gzip can expand into.
+- Answer: 16 MiB per file, 128 MiB of file bytes in total, 8192 entries, and 31 MiB of gzip (`MAX_BOX_BACKUP_ARCHIVE_BYTES`). The collect and the restore enforce the same numbers on the bytes they produce or read, and the restore also bounds the decoded stream. A collect that passes any cap aborts with the `TOO_LARGE` outcome instead of leaving a file out, so a stored backup is never silently partial. An entry whose path does not fit a ustar header (over 255 bytes) is left out.
+- By: agent.
+
+### Where does a restore unpack, and does it re-probe the logins?
+- Why it arose: a failed restore must leave the home unchanged, and the handoff says to restart or re-probe the login units if the login reporter needs it.
+- Answer: the restore unpacks into `<home>/.fleet-restore-*/new` on the home filesystem, refuses any top-level entry that does not start with `.claude`, records the identity (device and inode) of each new entry in `ids/`, renames each existing entry into `old/` and each new entry into place, and rolls the renames back when one fails. A killed restore leaves a staging directory. The next start rolls it back before deleting it: for each entry in `old/`, if the home entry is absent or is the recorded new one, the old entry goes back. A foreign entry or a failed undo keeps the staging directory. The login reporter needs no nudge: a login directory that appears is checked every 10 seconds for 30 minutes, and a replaced one is checked within the 30 minute sweep. Inferred, not part of the design: a restore over an already signed-in login shows the old status for up to 30 minutes.
+- By: agent.
+
+### Which paths does a login backup leave out?
+- Why it arose: review SEC-002 found that `.claude` holds session transcripts, shell snapshots and plugin trees that are bulky and private.
+- Answer: collect skips `projects`, `shell-snapshots`, `plugins`, `todos` and every `history*` entry of `.claude` and of each `.claude-logins/<name>`. Restore refuses an entry under those paths as out of scope. The `.claude*` prefix stays.
+- By: agent.
+
+### Where may the unsandboxed child run, and what happens to its unit on a timeout?
+- Why it arose: review SEC-003 and a unit leak. The plain-child fallback runs the archive code as fleetd's uid, and killing the `systemd-run` client leaves the unit running.
+- Answer: `Sandbox::Local` exists only under `cfg(test)` or the `testing` feature. A box with a non-systemd launcher, uid 0 or the box user equal to fleetd's uid logs a warning and runs no box backup. A guard runs `systemctl stop --no-block fleet-box-backup.service` when a task is cut short and is disarmed after a clean child exit.
+- By: agent.
+
+### What time limit and server URL rule does box backup use?
+- Why it arose: the task lease is 120 s, and the archive crosses the network (review SEC-005).
+- Answer: one 100 s deadline covers download, collect and upload; a task past it reports FAILED. The child limit equals it. The server URL must be https, or http to a loopback host; otherwise box backup is disabled with a warning.
+- By: agent.
+
+### How does a restore treat a truncated or corrupt archive?
+- Why it arose: review SEC-006 found that a cut-off stream could unpack as a partial login.
+- Answer: restore requires the tar end marker, reads the stream to EOF so the gzip CRC is checked, and treats an exhausted decode cap as TooLarge. A file is opened with `O_NOFOLLOW|O_NONBLOCK` and checked with fstat before it is read (SEC-004); a file that vanishes or shrinks during collect is skipped.
+- By: agent.

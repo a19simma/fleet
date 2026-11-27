@@ -1,0 +1,294 @@
+//! Runs the collect and restore children as the box user.
+//!
+//! fleetd never reads or writes the box home itself. [`Exec`] starts `fleetd box-backup collect`
+//! or `fleetd box-backup restore` in a transient systemd unit under the box uid, or as a plain
+//! child where there is no systemd (tests and hosts without it). A child prints nothing fleetd
+//! forwards: its exit code carries the outcome and its stderr is dropped.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use fleet_core::box_backup::MAX_BOX_BACKUP_ARCHIVE_BYTES;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use super::archive::BackupError;
+use crate::login_status::StatusAccount;
+
+/// Exit code of a child that stopped on [`BackupError::TooLarge`].
+pub const EXIT_TOO_LARGE: i32 = 3;
+
+/// Exit code of a child that stopped on any other [`BackupError`].
+pub const EXIT_FAILED: i32 = 1;
+
+/// Longest one child may run: the whole task deadline of the worker, since a restore spends the
+/// rest of the 120 second task time to live on the download and the report.
+pub const CHILD_TIMEOUT: Duration = super::worker::TASK_DEADLINE;
+
+/// Name of the transient unit. One task runs at a time.
+pub const UNIT: &str = "fleet-box-backup.service";
+
+/// How the child starts.
+#[derive(Debug, Clone)]
+pub enum Sandbox {
+    /// A child of fleetd, under fleetd's own uid. Tests only: the daemon never starts one.
+    #[cfg(any(test, feature = "testing"))]
+    Local,
+    /// A transient systemd unit under the box uid.
+    Systemd {
+        /// Absolute path of `systemd-run`.
+        systemd_run: PathBuf,
+        /// Absolute path of `systemctl`, which stops a unit that outlives its task.
+        systemctl: PathBuf,
+        /// The box account.
+        account: StatusAccount,
+        /// Group of the login directories, kept as a supplementary group of the unit.
+        login_gid: Option<u32>,
+    },
+}
+
+impl Sandbox {
+    /// The sandbox of a box whose launcher is systemd and whose box user is neither root nor
+    /// fleetd. `None` for anything else: the daemon never runs the children under its own uid.
+    #[must_use]
+    pub fn production(
+        systemd: bool,
+        account: StatusAccount,
+        fleetd_uid: u32,
+        login_gid: Option<u32>,
+        tools: [PathBuf; 2],
+    ) -> Option<Self> {
+        let [systemd_run, systemctl] = tools;
+        (systemd && account.uid != 0 && account.uid != fleetd_uid).then_some(Self::Systemd {
+            systemd_run,
+            systemctl,
+            account,
+            login_gid,
+        })
+    }
+
+    fn guard(&self) -> UnitGuard {
+        match self {
+            #[cfg(any(test, feature = "testing"))]
+            Self::Local => UnitGuard(None),
+            Self::Systemd { systemctl, .. } => UnitGuard(Some(systemctl.clone())),
+        }
+    }
+}
+
+/// Stops the transient unit when dropped while armed, so a timeout or a cancelled task leaves no
+/// unit running as the box user.
+struct UnitGuard(Option<PathBuf>);
+
+impl UnitGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for UnitGuard {
+    fn drop(&mut self) {
+        if let Some(systemctl) = self.0.take() {
+            let _ = std::process::Command::new(systemctl)
+                .args(["stop", "--no-block", UNIT])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Starts the backup children.
+#[derive(Debug, Clone)]
+pub struct Exec {
+    fleetd: PathBuf,
+    home: PathBuf,
+    sandbox: Sandbox,
+}
+
+impl Exec {
+    /// An executor that runs `fleetd` against `home`.
+    #[must_use]
+    pub const fn new(fleetd: PathBuf, home: PathBuf, sandbox: Sandbox) -> Self {
+        Self {
+            fleetd,
+            home,
+            sandbox,
+        }
+    }
+
+    pub(crate) fn argv(&self, verb: &str) -> Vec<String> {
+        let mut args = vec!["box-backup".to_owned(), verb.to_owned()];
+        args.push(format!("--home={}", self.home.display()));
+        if verb == "restore"
+            && let Sandbox::Systemd {
+                login_gid: Some(gid),
+                ..
+            } = &self.sandbox
+        {
+            args.push(format!("--login-gid={gid}"));
+        }
+        args
+    }
+
+    fn command(&self, verb: &str) -> Command {
+        let mut command = match &self.sandbox {
+            #[cfg(any(test, feature = "testing"))]
+            Sandbox::Local => Command::new(&self.fleetd),
+            Sandbox::Systemd {
+                systemd_run,
+                account,
+                login_gid,
+                ..
+            } => {
+                let mut command = Command::new(systemd_run);
+                command
+                    .args(unit_args(self, *account, *login_gid))
+                    .arg(&self.fleetd);
+                command
+            }
+        };
+        command
+            .args(self.argv(verb))
+            .env_clear()
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Runs the collect child and returns the archive it prints.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::TooLarge`] when the child reports it or prints more than the archive cap,
+    /// [`BackupError::Io`] on any other failure, including [`CHILD_TIMEOUT`].
+    pub async fn collect(&self) -> Result<Vec<u8>, BackupError> {
+        let mut command = self.command("collect");
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut guard = self.sandbox.guard();
+        let mut child = command.spawn().map_err(|_| BackupError::Io)?;
+        let stdout = child.stdout.take().ok_or(BackupError::Io)?;
+        let work = async {
+            let mut archive = Vec::new();
+            stdout
+                .take(MAX_BOX_BACKUP_ARCHIVE_BYTES as u64 + 1)
+                .read_to_end(&mut archive)
+                .await
+                .map_err(|_| BackupError::Io)?;
+            if archive.len() > MAX_BOX_BACKUP_ARCHIVE_BYTES {
+                let _ = child.kill().await;
+                return Err(BackupError::TooLarge);
+            }
+            let status = child.wait().await.map_err(|_| BackupError::Io)?;
+            guard.disarm();
+            match status.code() {
+                Some(0) => Ok(archive),
+                Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
+                _ => Err(BackupError::Io),
+            }
+        };
+        tokio::time::timeout(CHILD_TIMEOUT, work)
+            .await
+            .unwrap_or(Err(BackupError::Io))
+    }
+
+    /// Runs the restore child with `archive` on its stdin.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::TooLarge`] when the child reports it, [`BackupError::Io`] on any other
+    /// failure, including [`CHILD_TIMEOUT`].
+    pub async fn restore(&self, archive: Vec<u8>) -> Result<(), BackupError> {
+        let mut command = self.command("restore");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut guard = self.sandbox.guard();
+        let mut child = command.spawn().map_err(|_| BackupError::Io)?;
+        let mut stdin = child.stdin.take().ok_or(BackupError::Io)?;
+        let work = async {
+            let feed = async move {
+                let _ = stdin.write_all(&archive).await;
+                let _ = stdin.shutdown().await;
+            };
+            let (status, ()) = tokio::join!(child.wait(), feed);
+            let status = status.map_err(|_| BackupError::Io)?;
+            guard.disarm();
+            match status.code() {
+                Some(0) => Ok(()),
+                Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
+                _ => Err(BackupError::Io),
+            }
+        };
+        tokio::time::timeout(CHILD_TIMEOUT, work)
+            .await
+            .unwrap_or(Err(BackupError::Io))
+    }
+}
+
+fn unit_args(exec: &Exec, account: StatusAccount, login_gid: Option<u32>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--wait".to_owned(),
+        "--pipe".to_owned(),
+        "--quiet".to_owned(),
+        "--collect".to_owned(),
+        format!("--unit={UNIT}"),
+        format!("--uid={}", account.uid),
+        format!("--gid={}", account.gid),
+    ]
+    .into();
+    if let Some(gid) = login_gid {
+        args.push(format!("--property=SupplementaryGroups={gid}"));
+    }
+    args.extend([
+        "--property=ProtectSystem=strict".to_owned(),
+        format!("--property=ReadWritePaths={}", exec.home.display()),
+        "--property=PrivateTmp=yes".to_owned(),
+        "--property=NoNewPrivileges=yes".to_owned(),
+        "--property=CapabilityBoundingSet=".to_owned(),
+        "--property=KillMode=control-group".to_owned(),
+        format!("--property=RuntimeMaxSec={}", CHILD_TIMEOUT.as_secs() + 10),
+        "--".to_owned(),
+    ]);
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_dropped_armed_guard_stops_the_unit_and_a_disarmed_one_does_not()
+    -> Result<(), std::io::Error> {
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("log");
+        let script = dir.path().join("systemctl");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let mut quiet = UnitGuard(Some(script.clone()));
+        quiet.disarm();
+        drop(quiet);
+        assert!(!log.exists());
+        drop(UnitGuard(Some(script)));
+        assert_eq!(
+            std::fs::read_to_string(&log)?,
+            format!("stop --no-block {UNIT}\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_daemon_builds_no_sandbox_without_systemd_or_for_root_or_itself() {
+        let tools = || [PathBuf::from("/a"), PathBuf::from("/b")];
+        let account = |uid| StatusAccount { uid, gid: uid };
+        assert!(Sandbox::production(true, account(2000), 990, None, tools()).is_some());
+        assert!(Sandbox::production(false, account(2000), 990, None, tools()).is_none());
+        assert!(Sandbox::production(true, account(0), 990, None, tools()).is_none());
+        assert!(Sandbox::production(true, account(990), 990, None, tools()).is_none());
+    }
+}
