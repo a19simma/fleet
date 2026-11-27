@@ -1840,4 +1840,32 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### Where does the backup live, and does it reuse the credentials table?
 - Why it arose: the `credentials` table seals under the master key and logs a use row per Job, which does not fit a blob restored on demand.
 - Answer: a separate table sealed under the backup key. The server lane fixes the schema. Own boxes are out of scope, because fleetd on user hardware never uploads `.credentials.json` (ADR-0105).
+## 2026-11-27: box login backup (lane backup-server)
+
+### Which cipher seals a backup to the P-256 certificate?
+- Why it arose: the design said `openssl cms` to an ECDSA P-256 certificate, with a fallback if the `openssl` crate could not do it.
+- Options: CMS EnvelopedData with AES-256-GCM (ECDH key agreement to the certificate); CMS with AES-256-CBC (no integrity); an ECIES scheme built by hand on openssl primitives.
+- Answer: `CmsContentInfo::encrypt` with `Cipher::aes_256_gcm()` and `CMSOptions::BINARY`, stored as DER. `decrypt` takes the private key and the certificate. The unit tests seal and open a payload, reject one flipped byte and reject a certificate of another key, and passed. GCM gives tamper detection, so no fallback was needed.
+- By: agent. Record: ADR-0131.
+
+### What does `restore --from latest` mean?
+- Why it arose: box names are unique and never reused (ADR-0116), so a new box has no backups of its own and "latest of this box" would be empty.
+- Options: newest backup of the named box; newest backup of the caller across all their boxes.
+- Answer: an unset `backup_id` restores the newest backup of the caller across every box they own or owned. An id restores that backup if the caller owns it. List and purge take a box name in any state, so a deleted box still lists and purges its backups.
+- By: agent. Record: ADR-0131.
+
+### How does the server reach fleetd for a backup or restore?
+- Why it arose: ADR-0016 keeps the server from dialling fleetd.
+- Options: a task table in Postgres; an in-memory broker with one task per box; a new server-to-fleetd stream.
+- Answer: an in-memory broker. The client RPC queues one task for the box and blocks for up to 120 seconds. fleetd polls `PollBoxBackupTask` about every 5 seconds, then uploads or downloads. A server restart drops a pending task and the client sees a failure, which is acceptable because the backup is manual and retried by hand.
+- By: agent. Record: ADR-0131.
+
+### One gRPC service or two?
+- Why it arose: the client RPCs need a per-user token and the fleetd RPCs a per-Box token, and auth picks the requirement by service path.
+- Answer: `FleetBoxBackups` (client, `Person`) and `FleetBoxBackupWorker` (box scope). The worker service allows messages of one chunk plus 1 KiB.
+- By: agent. Record: ADR-0131.
+
+### When is the idle guard checked?
+- Why it arose: a Job can claim the box during the up to 120 second wait.
+- Answer: `ensure_idle` (state `ready` and no `ROLL_BLOCKED` cause) runs at start, at restore, when an upload completes and when a download begins. A Job claimed between the last check and the transfer is not blocked. Accepted: the backup is manual and the window is short.
 - By: agent. Record: ADR-0131.
