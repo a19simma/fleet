@@ -1948,3 +1948,8 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: trust the server contract as is; confirm in the CLI.
 - Answer: `purge` takes a required box name and deletes only with `--yes`, after printing the box and the `ListBoxBackups` count. `restore` picks the backup from `ListBoxBackups` of the named box (newest by default) and sends its id, printing source box and id first. An id the list does not hold and `--from latest-any` (the newest across all boxes, sent as an unset `backup_id`) need `--yes`. The server contract is unchanged. A `DEADLINE_EXCEEDED` on restore says the restore may or may not have happened.
 - By: user (review). Record: ADR-0131.
+
+### What does a collect do with a file the box user cannot read, and how does a failure name its cause?
+- Why it arose: a live box backup failed with the fixed `backup file operation failed` and the guest log held no cause.
+- Answer: a `PermissionDenied` on an entry under `.claude*` is left out and counted, unless the entry is a login credential (anything under `.claude-logins`, `.credentials.json`, `.claude.json`): that fails the backup. The collect child prints `io_kind=<ErrorKind>` and `skipped=<n>` on stderr, fleetd reads at most 512 bytes, accepts only an alphanumeric kind, and logs `io_kind`, `exit_code` and `skipped`. No path, file name or content reaches the log or the user.
+- By: agent. Record: ADR-0131.

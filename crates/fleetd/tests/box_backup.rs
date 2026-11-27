@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use fleetd::box_backup::archive::BackupError;
 use fleetd::box_backup::exec::{Exec, Sandbox};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -20,7 +21,7 @@ async fn a_collect_child_and_a_restore_child_round_trip_the_login_files() -> Tes
     std::fs::create_dir_all(source.path().join(".claude-logins/work"))?;
     std::fs::write(source.path().join(".claude-logins/work/token"), b"secret")?;
     std::fs::write(source.path().join("other"), b"skipped")?;
-    let archive = exec(source.path()).collect().await?;
+    let archive = exec(source.path()).collect().await?.archive;
     let target = tempfile::tempdir()?;
     exec(target.path()).restore(archive).await?;
     assert_eq!(
@@ -28,5 +29,34 @@ async fn a_collect_child_and_a_restore_child_round_trip_the_login_files() -> Tes
         b"secret"
     );
     assert!(!target.path().join("other").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_that_cannot_start_reports_the_real_error_kind() {
+    let exec = Exec::new(
+        PathBuf::from("/nonexistent/fleetd"),
+        PathBuf::from("/nonexistent"),
+        Sandbox::Local,
+    );
+    let kind = std::io::ErrorKind::NotFound;
+    assert!(matches!(exec.collect().await, Err(BackupError::Io(found)) if found == kind));
+    assert!(matches!(exec.restore(Vec::new()).await, Err(BackupError::Io(found)) if found == kind));
+}
+
+#[tokio::test]
+async fn a_collect_child_returns_the_skipped_count_unless_root() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let source = tempfile::tempdir()?;
+    let nested = source.path().join(".claude/cache");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&nested).is_ok() {
+        eprintln!("skipped: mode 000 is not enforced for this user (running as root)");
+        return Ok(());
+    }
+    let collected = exec(source.path()).collect().await;
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(collected?.skipped, 1);
     Ok(())
 }

@@ -163,35 +163,74 @@ impl Exec {
     /// # Errors
     ///
     /// [`BackupError::TooLarge`] when the child reports it or prints more than the archive cap,
-    /// [`BackupError::Io`] on any other failure, including [`CHILD_TIMEOUT`].
-    pub async fn collect(&self) -> Result<Vec<u8>, BackupError> {
+    /// [`BackupError::Io`] on any other failure, including [`CHILD_TIMEOUT`]. Each failure logs
+    /// its class (`io_kind` or `exit_code`) and never a path.
+    pub async fn collect(&self) -> Result<Collected, BackupError> {
         let mut command = self.command("collect");
-        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut guard = self.sandbox.guard();
-        let mut child = command.spawn().map_err(|_| BackupError::Io)?;
-        let stdout = child.stdout.take().ok_or(BackupError::Io)?;
+        let mut child = command.spawn().map_err(|err| {
+            tracing::warn!(io_kind = ?err.kind(), "box backup collect child did not start");
+            BackupError::Io(err.kind())
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(BackupError::Io(std::io::ErrorKind::BrokenPipe))?;
+        let mut tail = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(drain(stderr)));
         let work = async {
             let mut archive = Vec::new();
             stdout
                 .take(MAX_BOX_BACKUP_ARCHIVE_BYTES as u64 + 1)
                 .read_to_end(&mut archive)
                 .await
-                .map_err(|_| BackupError::Io)?;
+                .map_err(|err| {
+                    tracing::warn!(io_kind = ?err.kind(), "box backup collect output unreadable");
+                    BackupError::Io(err.kind())
+                })?;
             if archive.len() > MAX_BOX_BACKUP_ARCHIVE_BYTES {
                 let _ = child.kill().await;
                 return Err(BackupError::TooLarge);
             }
-            let status = child.wait().await.map_err(|_| BackupError::Io)?;
+            let status = child.wait().await.map_err(|err| {
+                tracing::warn!(io_kind = ?err.kind(), "box backup collect child not awaited");
+                BackupError::Io(err.kind())
+            })?;
             guard.disarm();
+            let report = finish_drain(tail.take()).await;
             match status.code() {
-                Some(0) => Ok(archive),
+                Some(0) => {
+                    let skipped = report.skipped.unwrap_or(0);
+                    if skipped > 0 {
+                        tracing::warn!(skipped, "box backup left out unreadable files");
+                    }
+                    Ok(Collected { archive, skipped })
+                }
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
-                _ => Err(BackupError::Io),
+                code => {
+                    tracing::warn!(
+                        exit_code = ?code,
+                        io_kind = report.io_kind.as_deref(),
+                        "box backup collect child failed"
+                    );
+                    Err(BackupError::Io(std::io::ErrorKind::Other))
+                }
             }
         };
-        tokio::time::timeout(CHILD_TIMEOUT, work)
-            .await
-            .unwrap_or(Err(BackupError::Io))
+        let outcome = tokio::time::timeout(CHILD_TIMEOUT, work).await;
+        if let Some(task) = tail {
+            task.abort();
+        }
+        outcome.unwrap_or_else(|_| {
+            tracing::warn!(io_kind = ?std::io::ErrorKind::TimedOut, "box backup collect timed out");
+            Err(BackupError::Io(std::io::ErrorKind::TimedOut))
+        })
     }
 
     /// Runs the restore child with `archive` on its stdin.
@@ -204,26 +243,110 @@ impl Exec {
         let mut command = self.command("restore");
         command.stdin(Stdio::piped()).stdout(Stdio::null());
         let mut guard = self.sandbox.guard();
-        let mut child = command.spawn().map_err(|_| BackupError::Io)?;
-        let mut stdin = child.stdin.take().ok_or(BackupError::Io)?;
+        let mut child = command.spawn().map_err(|err| BackupError::Io(err.kind()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or(BackupError::Io(std::io::ErrorKind::BrokenPipe))?;
         let work = async {
             let feed = async move {
                 let _ = stdin.write_all(&archive).await;
                 let _ = stdin.shutdown().await;
             };
             let (status, ()) = tokio::join!(child.wait(), feed);
-            let status = status.map_err(|_| BackupError::Io)?;
+            let status = status.map_err(|err| BackupError::Io(err.kind()))?;
             guard.disarm();
             match status.code() {
                 Some(0) => Ok(()),
                 Some(EXIT_TOO_LARGE) => Err(BackupError::TooLarge),
-                _ => Err(BackupError::Io),
+                code => {
+                    tracing::warn!(exit_code = ?code, "box backup restore child failed");
+                    Err(BackupError::Io(std::io::ErrorKind::Other))
+                }
             }
         };
         tokio::time::timeout(CHILD_TIMEOUT, work)
             .await
-            .unwrap_or(Err(BackupError::Io))
+            .unwrap_or(Err(BackupError::Io(std::io::ErrorKind::TimedOut)))
     }
+}
+
+/// What a collect child said on stderr: the error class and the count of files left out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Report {
+    pub(crate) io_kind: Option<String>,
+    pub(crate) skipped: Option<usize>,
+}
+
+const REPORT_BYTES: usize = 512;
+
+/// What a successful collect returns: the archive and the count of unreadable entries left out.
+#[derive(Debug)]
+pub struct Collected {
+    /// The gzip archive the child printed.
+    pub archive: Vec<u8>,
+    /// Entries left out because the box user could not read them.
+    pub skipped: usize,
+}
+
+struct Tail {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+async fn drain(mut stderr: tokio::process::ChildStderr) -> Tail {
+    let mut tail = Tail {
+        bytes: Vec::new(),
+        cut: false,
+    };
+    let mut chunk = [0_u8; 256];
+    while let Ok(read) = stderr.read(&mut chunk).await {
+        let Some(part) = chunk.get(..read).filter(|part| !part.is_empty()) else {
+            break;
+        };
+        tail.bytes.extend_from_slice(part);
+        if tail.bytes.len() > REPORT_BYTES {
+            let excess = tail.bytes.len() - REPORT_BYTES;
+            tail.bytes.drain(..excess);
+            tail.cut = true;
+        }
+    }
+    tail
+}
+
+async fn finish_drain(task: Option<tokio::task::JoinHandle<Tail>>) -> Report {
+    let Some(mut task) = task else {
+        return Report::default();
+    };
+    if let Ok(Ok(tail)) = tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        return parse_report(&tail.bytes, tail.cut);
+    }
+    task.abort();
+    Report::default()
+}
+
+pub(crate) fn parse_report(raw: &[u8], cut: bool) -> Report {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop();
+    if cut && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let mut report = Report::default();
+    for line in lines {
+        if let Some(kind) = line.strip_prefix("io_kind=")
+            && !kind.is_empty()
+            && kind.len() <= 32
+            && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            report.io_kind = Some(kind.to_owned());
+        } else if let Some(count) = line.strip_prefix("skipped=")
+            && let Ok(count) = count.parse()
+        {
+            report.skipped = Some(count);
+        }
+    }
+    report
 }
 
 fn unit_args(exec: &Exec, account: StatusAccount, login_gid: Option<u32>) -> Vec<String> {
@@ -280,6 +403,18 @@ mod tests {
             format!("stop --no-block {UNIT}\n")
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_child_report_yields_only_the_class_and_the_count() {
+        let raw = b"/home/box/.claude/secret: denied\nio_kind=PermissionDenied\nio_kind=../x y\nskipped=3\nskipped=x9\nskipped=7";
+        assert_eq!(
+            parse_report(raw, false),
+            Report {
+                io_kind: Some("PermissionDenied".to_owned()),
+                skipped: Some(3),
+            }
+        );
     }
 
     #[test]
