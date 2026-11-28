@@ -82,8 +82,8 @@ Probe 0.6.33 failed with `tool rust is not in the cache, checked rustup/toolchai
 Inferred, not part of the design: the mode is the cause. No live listing exists yet.
 
 - **Umask.** The install unit runs with `UMask=0027`.
-- **Seal.** After a zero exit, `tool-install-exec` clears group and other write bits under `MISE_DATA_DIR` (`seal_cache`), skipping symlinks and the `cache` and `state` directories. This also repairs directories an earlier run left at `0770`.
-- **Diagnostic.** A `NotCached` or `BinDir` refusal logs a second warning, `tool cache layout`: at most 64 entries to depth 3, breadth first, `<path> <kind><octal mode> u<uid>`, names sanitised to `[A-Za-z0-9._+-]` and 48 characters, no symlink target, no contents. The probe shows the real layout and modes.
+- **Seal.** After any exit, `tool-install-exec` clears group and other write bits under `MISE_DATA_DIR` (`seal_cache`), skipping symlinks and the `cache` and `state` directories. This also repairs directories an earlier run left at `0770`.
+- **Diagnostic.** A `NotCached` or `BinDir` refusal logs a second warning, `tool cache layout`: at most 64 entries to depth 4 (`rustup` and `installs` first, a `+N more` marker on a cut), breadth first, `<path> <kind><octal mode> u<uid>`, names sanitised to `[A-Za-z0-9._+-]` and 48 characters, no symlink target, no contents. The probe shows the real layout and modes.
 - **Confinement.** Unchanged: real directories, owner, no group or other write, canonical path inside the cache root. A toolchain directory that is a symlink out of the cache is a miss.
 
 ## Slice 2 lanes

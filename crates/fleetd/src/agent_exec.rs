@@ -958,7 +958,7 @@ fn report_egress(event: EgressEvent<'_>) {
 
 /// Runs `program install` in the environment of [`install_env`] and returns the exit code.
 ///
-/// After a zero exit the cache under `MISE_DATA_DIR` is sealed ([`crate::tools::seal_cache`]), so a
+/// After any exit the cache under `MISE_DATA_DIR` is sealed ([`crate::tools::seal_cache`]), so a
 /// umask or a toolchain installer that leaves group write on a directory cannot fail the cache checks.
 ///
 /// `--locked` is passed only when `run_dir/<id>/mise.lock` is a regular file. The proxy variables
@@ -1001,17 +1001,19 @@ pub fn run_tool_install(
         command.args(TOOL_INSTALL_ARGS_UNLOCKED);
     }
     apply_proxy_env(&mut command, &proxy);
-    let mut child = command
+    let outcome = command
         .spawn()
-        .map_err(|err| ToolInstallError::Exec(err.kind()))?;
-    let code = child.wait().map_or(1, exit_code);
+        .map_err(|err| ToolInstallError::Exec(err.kind()))
+        .map(|mut child| child.wait().map_or(1, exit_code));
     drop(forwarder);
-    if code == 0
-        && let Some(root) = std::env::var_os("MISE_DATA_DIR")
-    {
-        crate::tools::seal_cache(Path::new(&root));
+    if let Some(root) = std::env::var_os("MISE_DATA_DIR") {
+        let counts = crate::tools::seal_cache(Path::new(&root));
+        eprintln!(
+            "fleetd tool-install-exec: cache sealed, {} changed, {} failed",
+            counts.changed, counts.failed
+        );
     }
-    Ok(code)
+    outcome
 }
 
 /// Fixed system directories that follow the cache bin dirs on the agent `PATH`.

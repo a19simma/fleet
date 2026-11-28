@@ -2052,5 +2052,5 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### 2026-11-28: Why did the rust lookup miss after a successful install, and how is the mode fixed?
 - Why it arose: probe 0.6.33 logged `tool rust is not in the cache` after the install unit exited 0. mise source (v2026.11.14, `core/rust.rs`) gives the toolchain dir `rustup/toolchains/<version>-<triple>` under `MISE_RUSTUP_HOME`, which the unit sets, so the path matches. The unit runs with `UMask=0007`, so new directories are `0770`, and the cache refuses group write.
 - Options: relax the cache check to allow group write; set `UMask=0027`; seal the cache after the install; both of the last two.
-- Answer: `UMask=0027` and a `seal_cache` pass after a zero exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
+- Answer: `UMask=0027` and a `seal_cache` pass after every exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.

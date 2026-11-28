@@ -1346,7 +1346,6 @@ fn the_layout_listing_is_bounded_sanitised_and_never_follows_a_symlink() {
     let cache = ToolCache::new(&root, cache_owner(&root));
     let listing = cache.layout_listing();
     assert!(listing.contains("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu d"));
-    assert!(!listing.contains("linux-gnu/bin"));
     assert!(listing.contains("installs-link l"));
     assert!(!listing.contains("outside"));
     assert!(!listing.contains("inner"));
@@ -1366,7 +1365,7 @@ fn the_layout_listing_stops_at_the_entry_cap() {
     let listing = cache.layout_listing();
     assert_eq!(
         listing.split(", ").count(),
-        fleetd::tools::LAYOUT_MAX_ENTRIES
+        fleetd::tools::LAYOUT_MAX_ENTRIES + 1
     );
 }
 
@@ -1415,9 +1414,29 @@ fn a_cache_laid_out_by_a_umask_0007_install_resolves_once_sealed() {
     }
     let cache = ToolCache::new(root, cache_owner(root));
     assert!(cache.lookup("rust", "1.99.0").unwrap().is_none());
-    assert_eq!(fleetd::tools::seal_cache(root), 4);
+    let counts = fleetd::tools::seal_cache(root);
+    assert_eq!((counts.changed, counts.failed), (4, 0));
     let hit = cache.lookup("rust", "1.99.0").unwrap().unwrap();
     assert_eq!(hit.path(), toolchain.as_path());
     assert_eq!(fs::metadata(&toolchain).unwrap().mode() & 0o777, 0o750);
-    assert_eq!(fleetd::tools::seal_cache(root), 0);
+    assert_eq!(fleetd::tools::seal_cache(root).changed, 0);
+}
+
+#[test]
+fn the_layout_listing_reaches_bin_dirs_lists_rustup_first_and_marks_a_cut() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin")).unwrap();
+    for n in 0..60 {
+        fs::create_dir_all(root.join(format!(
+            "rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/z{n:03}"
+        )))
+        .unwrap();
+    }
+    fs::create_dir_all(root.join("aaa")).unwrap();
+    let cache = ToolCache::new(root, cache_owner(root));
+    let listing = cache.layout_listing();
+    assert!(listing.starts_with("rustup d"));
+    assert!(listing.contains("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin d"));
+    assert!(listing.ends_with(" more"));
 }

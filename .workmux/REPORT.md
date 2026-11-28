@@ -1,50 +1,37 @@
-# Report: tool-agent-path
+# Report: tool-rust-layout
 
-## Root cause
-`ToolCache` keyed entries at `root/<name>/<version>`. The install unit runs mise with `MISE_DATA_DIR=/var/lib/fleet/tools`, so mise writes `root/installs/<install dir>/<version>`, and names the aqua dir `aqua-nextest-rs-nextest-cargo-nextest`. `cargo-nextest` never hit, so `build_agent_path` returned NotCached right after a successful install. `rust` was already resolved through `rustup/toolchains/<version>-<triple>` and was not the failing tool. Every other non-rust tool was keyed wrong the same way.
+## Root cause (inferred, not confirmed live)
+mise 2026.11.14 `core/rust.rs` runs `rustup toolchain install <version>` with `RUSTUP_HOME`/`CARGO_HOME` from `MISE_RUSTUP_HOME`/`MISE_CARGO_HOME` (the unit sets both under `/var/lib/fleet/tools`, and `install_env` keeps them, plus `HOME`, `MISE_DATA_DIR`). The toolchain dir is `rustup/toolchains/1.99.0-<host triple>`, a real directory (rustup behaviour, unverified: rustup docs fetch failed). `installs/rust/<v>` is a symlink to `$CARGO_HOME/bin` (rustup proxies). So the path the resolver reads is right.
+
+The mismatch is the mode. `fleet-tool-install@.service` has `UMask=0007`, so rustup and mise create `rustup`, `toolchains` and the toolchain dir as 0770. `ToolCache::usable_dir` refuses any dir with group or other write (`mode & 0o022`). Every existing test chmods 0755 by hand, so this was never exercised. Rust is first in the Profile, so it is the one named; cargo-nextest (also created under umask 0007) very likely fails the same check, so the fix covers both.
 
 ## Commit
-One semantic commit on branch tool-agent-path: `fix(fleetd): read the tool cache at the mise installs layout`.
+`git rev-parse HEAD` in the worktree: see final message (one commit: `fix(fleetd): seal the tool cache after install and log its layout on refusal`).
 
 ## Changes
-- `tools.rs`: `INSTALLS_SUBDIR`, `install_dir`, `entry_shape`, `bin_shape`, `ToolCache::confines` (canonical path must sit inside the cache root). Lookup, lease, scan and evict use `installs/<dir>/<version>` and check `installs` too.
-- `agent_exec.rs`: `AgentPathError::NotCached` and new `BinDir` carry the registry tool name and a fixed shape string; Display is fixed text. Bin dirs must canonicalize inside the cache.
-- `preflight.rs`: info logs `tool install finished` (`install_unit` = succeeded/failed, error kind) and `tool preflight resolved` (`bin_dirs`).
-- Docs: ADR-0124 amendment, deploy/README tool cache paragraph, decisions.md entry.
+- `deploy/fleet-tool-install@.service`: `UMask=0027` (dirs 0750, group still reads).
+- `tools.rs`: `seal_cache(root)` clears g/o write bits under the cache root, skipping symlinks and top-level `cache`/`state`; `tool-install-exec` (`run_tool_install`) calls it after a zero exit, which also repairs dirs an earlier run left 0770.
+- `tools.rs`: `ToolCache::layout_listing()`; `runner/preflight.rs` logs it as warn `tool cache layout` on `NotCached`/`BinDir` refusals. Format: `<relpath> <kind><octal mode> u<uid>`, breadth first sorted, depth 3, 64 entries, names sanitised to `[A-Za-z0-9._+-]` and 48 chars, `cache`/`state` listed not entered, no symlink target, no contents.
+- ADR-0124 amendment, decisions.md entry.
+- Resolver and `install_env` unchanged: they already match the mise layout; confinement checks unchanged.
 
 ## On-box layout assumptions (confirm on the next probe)
-- rust: `/var/lib/fleet/tools/rustup/toolchains/1.99.0-<triple>/bin/{cargo,rustc}` (from mise source: toolchains live under `RUSTUP_HOME`; mise's `installs/rust/<v>` is a symlink to `cargo/bin`, which holds only rustup proxies).
-- cargo-nextest: `/var/lib/fleet/tools/installs/aqua-nextest-rs-nextest-cargo-nextest/0.9.150/cargo-nextest`, binary at the entry root, no `bin` (registry entry has no `files:`; tarball listing not checked, and the extractor's top-level-dir handling not read).
-- `installs`, the name dir and the entry are real dirs owned by the cache uid with no group/other write.
-- jq, just, uv install dir names unconfirmed (probably `aqua-...`); they keep the wire name.
-Next probe: the `tool preflight resolved bin_dirs=` info line, or the refusal warn naming tool and shape.
+- `/var/lib/fleet/tools/rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/{cargo,rustc}`, real dirs, owner fleet-job uid, mode 0750 after seal.
+- `/var/lib/fleet/tools/installs/rust/1.99.0` symlink to `/var/lib/fleet/tools/cargo/bin` (unused).
+- `/var/lib/fleet/tools/installs/aqua-nextest-rs-nextest-cargo-nextest/0.9.150/cargo-nextest`.
+- The probe shows `tool preflight resolved`, or on refusal the `tool cache layout` line with real names, modes and uids. If rust still misses with 0750 dirs, read that line: owner uid vs `tool_cache_uid` is the next suspect.
 
 ## Tests
-- agent_path: real mise rust + aqua layout resolves both bin dirs (happy); bin dir symlinked outside the cache refused (BinDir); existing refusals now assert tool and shape.
-- Existing cache, installer and preflight tests moved to the `installs/` layout.
+New in `crates/fleetd/tests/it/tools.rs`: bounded/sanitised/no-symlink-follow listing, entry cap, toolchain symlink outside the cache is a miss (refusal), a 0770 mise-style rust layout misses then resolves after `seal_cache` (idempotent). Spawn test updated for `UMask=0027`.
 
 ## Verify
-- fmt clean, clippy `--workspace --all-targets -D warnings` clean.
-- nextest fleetd `it` + tool/agent_exec/preflight tests: 1354 passed, 0 failed.
-- Full fleetd run earlier: 4 failures unrelated to this change (bg_command kill NotFound x2, spawn setsid test NotFound, timing test needs DATABASE_URL); not rerun on a clean base. Doc tests, css:check and server tests not run (no Postgres here).
-- Private scan: only hit is the pre-existing `box-7` fixture in fleet-proto tests.
-- No ENOSPC seen.
+- fmt clean; `cargo clippy --workspace --all-targets -D warnings` clean.
+- `cargo nextest run -p fleetd`: 2576 passed, 5 failed, all pre-existing and unrelated: bg_command kill NotFound x2, spawn setsid NotFound, two tests needing DATABASE_URL.
+- Doc tests, css:check, server tests not run (no Postgres here). No ENOSPC.
+- Private scan: only hit is the pre-existing fixture in fleet-proto tests.
+- Review agents not run; the security-relevant change is the chmod-only seal (never widens modes, skips symlinks).
 
 ## Decided
-- Moved every non-rust tool to `installs/<dir>/<version>`, not just nextest (decisions.md entry, By: agent).
-- Confinement via canonicalize on top of the existing symlink and mode checks.
-- Review agents not run (small diff); security-relevant change is the added canonical check.
-
-## Follow-up: review of af7cf4d3
-Commit: `fix(fleetd): probe install and bin dirs, one cache resolver`.
-
-1. Install dirs: researcher read mise v2026.11.14. The dir is the kebab-cased configured spelling (`aqua:jqlang/jq` gives `aqua-jqlang-jq`). Registry backends: jq `aqua:jqlang/jq`, just `aqua:casey/just`, uv `aqua:astral-sh/uv`, cargo-nextest `aqua:nextest-rs/nextest/cargo-nextest`; node, python, go, java, rust are core. `install_dirs` gives a probe list per tool: aqua-derived first, wire name second, each under `usable_dir`. The researcher's source reading says a short-name config yields the wire name; the live nextest run produced the aqua name, hence both. Unverified for jq, just, uv.
-2. Bin dir: `ToolCache::bin_dir` probes `bin`, the entry root, then `uv-*` wrappers (uv archive wraps in `uv-<arch>-unknown-linux-musl/`), and requires the tool's probe binary inside (`probe_binary`). Rust is `bin` only. go, java, node, python flatten into `bin` per mise source; unverified live.
-3. One resolver `entry_path` serves lookup, lease, touch, open_entry, last_used, entry_size, scan, evict. Rust is non-evictable and outside the budget (`rustup/` shares with `cargo/`); scan skips it.
-4. `rust_toolchain` requires `<version>-<triple>` shape (3-4 segments, no `.`, not beta/nightly/stable/dev) and refuses on two matches.
-5. `evict` first renames legacy `root/<name>/` dirs aside, then the existing sweep deletes them. Nothing in the daemon calls `evict` yet, so the sweep does not run in production.
-6. PATH holds the canonical, owner-checked dir; the resolved log line carries `tools=name@version,...` and `bin_dirs`.
-
-Tests: shapes table (jq aqua and wire, just, uv wrapper and bin, go, java, python), rust lease/touch/never-evicted, prerelease and ambiguous rust refusal, legacy sweep. Existing fixtures now write the probe binary.
-Verify: fmt clean, clippy workspace clean, fleetd it + tool tests 1358 passed, 0 failed. Docs: ADR-0124 amendment, decisions.md entry, deploy/README.
-Decided: rust non-evictable (option offered by review); probe binary check added so `.` never wins over a wrapper dir.
+- UMask=0027 plus seal, not relaxing the cache check (decisions.md, By: agent).
+- Listing includes mode and uid beyond "names only", since mode is the suspected cause.
+- Seal skips symlinks via `symlink_metadata`; `set_permissions` still follows, accepted because only the install unit writes the cache.
