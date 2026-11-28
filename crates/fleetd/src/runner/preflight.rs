@@ -27,7 +27,7 @@ use fleet_core::Redactor;
 use fleet_core::tools::ToolSpec;
 use fleet_proto::v1::Job;
 
-use crate::agent_exec::{AgentPathError, build_agent_path, refuse_path_override};
+use crate::agent_exec::{AgentPathError, SYSTEM_PATH_TAIL, build_agent_path, refuse_path_override};
 use crate::runner::{AgentRunner, Reporter};
 use crate::systemd::InstallOutput;
 use crate::tools::ToolCache;
@@ -141,12 +141,14 @@ impl ToolPreflight {
             let installer = self.installer.as_ref().ok_or(PreflightError::NoInstaller)?;
             installer.install(job_id, &missing).await.map_err(|err| {
                 let kind = err.kind();
+                tracing::info!(install_unit = "failed", error_kind = %kind, "tool install finished");
                 let output = err
                     .into_inner()
                     .and_then(|inner| inner.downcast::<InstallOutput>().ok())
                     .map(|boxed| *boxed);
                 PreflightError::Install(kind, output)
             })?;
+            tracing::info!(install_unit = "succeeded", "tool install finished");
         }
         let pairs: Vec<(String, String)> = tools
             .iter()
@@ -157,7 +159,10 @@ impl ToolPreflight {
                 )
             })
             .collect();
-        build_agent_path(&self.cache, &pairs).map_err(PreflightError::Path)
+        let path = build_agent_path(&self.cache, &pairs).map_err(PreflightError::Path)?;
+        let bin_dirs = path.strip_suffix(SYSTEM_PATH_TAIL).unwrap_or(&path);
+        tracing::info!(bin_dirs, "tool preflight resolved");
+        Ok(path)
     }
 }
 

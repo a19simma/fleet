@@ -63,6 +63,15 @@ The first live install failed with `tunnel error: unexpected end of file` on `ap
 - **Log.** The install forwarder reads the `CONNECT` line of each connection and writes one line to the unit journal per host: `egress proxy refused host <host>` for a non-`200` answer, `egress connection closed before the proxy replied for host <host>` for a bare close, a client close or an idle timeout before the reply, `egress forwarder at its connection cap` once, and `egress further hosts suppressed` once when 64 (kind, host) pairs are spent. The forwarder buffers up to 8 KiB until the `CONNECT` line ends, so a split write names the whole host, and judges the reply once 12 bytes arrived (`HTTP/1.1 200` or `HTTP/1.0 200` passes). The line holds the lowercase host and nothing else. The agent forwarder does not log.
 - Unverified: that mise or rustup needs no host beyond the table, for example a sigstore host for attestation checks.
 
+## Amendment 2026-11-28: cache layout follows mise
+
+The probe on 0.6.32 failed with `agent path refused: tool is not in the cache`. The install unit had succeeded. `ToolCache` looked for `root/<name>/<version>`, while mise with `MISE_DATA_DIR=/var/lib/fleet/tools` writes `installs/<install dir>/<version>`, and names the aqua install dir `aqua-nextest-rs-nextest-cargo-nextest`. So `cargo-nextest` never hit.
+
+- **Layout.** `ToolCache` now reads `root/installs/<install dir>/<version>` and checks `installs`, the name dir and the entry as real, owner-matching, non-group-writable directories. `rust` is unchanged: `rustup/toolchains/<version>-<triple>`, whose `bin` holds `cargo` and `rustc`. mise's `installs/rust/<version>` is a symlink to `cargo/bin`, which holds rustup proxies, so the cache never uses it.
+- **PATH.** `rust` puts the toolchain `bin` on the agent `PATH`, `cargo-nextest` puts its entry directory (the binary sits at the entry root), other tools put `bin`. Each directory must also canonicalize to a place inside the cache root.
+- **Logs.** A refusal logs a fixed text naming the registry tool and the checked directory shape, no job input. The preflight logs `tool install finished` (`install_unit` succeeded or failed) and `tool preflight resolved` with the bin dirs.
+- Inferred, not part of the design: the install dir names of `jq`, `just` and `uv` (aqua backends) are `aqua-<owner>-<repo>`-style and unconfirmed; they keep their wire name until a live install shows them.
+
 ## Slice 2 lanes
 
 Inferred, not part of the design: a split of slice 2 into lanes, one line each with the files it would touch.
@@ -78,14 +87,14 @@ Inferred, not part of the design: a split of slice 2 into lanes, one line each w
 
 ## Researched facts
 
-- `mise install --locked` with the core `rust` tool records only the top-level version and needs no URL. `cargo-nextest` resolves to `aqua:nextest-rs/nextest/cargo-nextest`, which needs a lockfile URL and checksum per platform in locked mode. Source: the mise docs (`mise.lock`) and `registry/cargo-nextest.toml`. fleetd writes no lockfile today, and reading the mise source at v2026.11.14 shows `--locked` with no lockfile fails for aqua tools, so the install of `cargo-nextest` fails until slice 1 writes a lockfile or drops `--locked` for it. The nextest archive puts the binary in `installs/cargo-nextest/<version>/` with no `bin` directory, and `build_agent_path` puts that entry directory on the `PATH`.
+- `mise install --locked` with the core `rust` tool records only the top-level version and needs no URL. `cargo-nextest` resolves to `aqua:nextest-rs/nextest/cargo-nextest`, which needs a lockfile URL and checksum per platform in locked mode. Source: the mise docs (`mise.lock`) and `registry/cargo-nextest.toml`. fleetd writes no lockfile today, and reading the mise source at v2026.11.14 shows `--locked` with no lockfile fails for aqua tools, so the install of `cargo-nextest` fails until slice 1 writes a lockfile or drops `--locked` for it. The nextest archive puts the binary in `installs/aqua-nextest-rs-nextest-cargo-nextest/<version>/` with no `bin` directory, and `build_agent_path` puts that entry directory on the `PATH`.
 - mise downloads `rustup-init` from `sh.rustup.rs` when rustup is not set up, and rustup fetches from `static.rust-lang.org`. Whether mise also calls `api.github.com` for a pinned version is unverified.
 - The nextest asset exists for linux amd64 and arm64, macOS and Windows in the aqua recipe, so the registry entry resolves on every OS and architecture.
 
 ## Unverified
 
 - A live `mise install` of `rust` with the minimal profile under the install unit sandbox, and the real toolchain directory name.
-- The nextest archive layout is read from mise source only; a live install has not confirmed it.
+- The nextest archive layout and the `installs/aqua-nextest-rs-nextest-cargo-nextest/<version>` directory name are read from mise source and a failed unit output only; a live install has not confirmed the binary sits at the entry root.
 - The cold build time of fleet on 2 cores. Inferred, not part of the design: it runs in tens of minutes, which is why the timeouts are raised.
 - That `mold` is found by the linker without a `.cargo/config.toml` entry. A repo selects it with `-C link-arg=-fuse-ld=mold`; this slice does not set it.
 

@@ -37,8 +37,8 @@ printf '%s' "$PATH" > "$PWD/seen-path"
 const FAKE_MISE: &str = r#"#!/bin/sh
 echo run >> "$FAKE_LOG"
 [ -n "$FAKE_FAIL" ] && { echo "secret-stderr $FAKE_CACHE" >&2; exit 1; }
-mkdir -p "$FAKE_CACHE/jq/1.7.1/bin"
-chmod 755 "$FAKE_CACHE/jq" "$FAKE_CACHE/jq/1.7.1" "$FAKE_CACHE/jq/1.7.1/bin"
+mkdir -p "$FAKE_CACHE/installs/jq/1.7.1/bin"
+chmod 755 "$FAKE_CACHE/installs" "$FAKE_CACHE/installs/jq" "$FAKE_CACHE/installs/jq/1.7.1" "$FAKE_CACHE/installs/jq/1.7.1/bin"
 "#;
 
 #[derive(Debug)]
@@ -204,9 +204,15 @@ fn rig(profile: Profile, fail: bool, preflight: bool) -> Rig {
 }
 
 fn seed_hit(cache: &Path) {
-    let bin = cache.join("jq").join("1.7.1").join("bin");
+    let name_dir = cache.join("installs").join("jq");
+    let bin = name_dir.join("1.7.1").join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for dir in [cache.join("jq"), cache.join("jq").join("1.7.1"), bin] {
+    for dir in [
+        cache.join("installs"),
+        name_dir.clone(),
+        name_dir.join("1.7.1"),
+        bin,
+    ] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
@@ -242,7 +248,7 @@ async fn a_cache_hit_skips_the_install_and_puts_the_tool_first_on_the_path() {
     assert_eq!(rig.mise.calls.load(Ordering::SeqCst), 0);
     let (outcome, seen) = run_agent(&rig, &job).await;
     assert!(matches!(outcome, AgentOutcome::Succeeded));
-    let bin = rig.cache.join("jq/1.7.1/bin");
+    let bin = rig.cache.join("installs/jq/1.7.1/bin");
     assert_eq!(
         seen.unwrap(),
         format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display())
@@ -276,7 +282,7 @@ async fn a_failed_install_gives_the_fixed_message_and_the_agent_never_runs() {
     assert_eq!(TOOL_PREFLIGHT_FAILED, "tool preflight failed");
     assert_eq!(rig.mise.calls.load(Ordering::SeqCst), 1);
     assert!(!rig.dir.path().join("work/seen-path").exists());
-    assert!(!rig.cache.join("jq").exists());
+    assert!(!rig.cache.join("installs/jq").exists());
 }
 
 #[tokio::test]
@@ -369,7 +375,7 @@ fn seed_rust(cache: &Path) -> (PathBuf, PathBuf) {
         .join("rustup/toolchains")
         .join(format!("1.91.0-{TRIPLE}"))
         .join("bin");
-    let nextest_bin = cache.join("cargo-nextest/0.9.100");
+    let nextest_bin = cache.join("installs/aqua-nextest-rs-nextest-cargo-nextest/0.9.100");
     for dir in [&rust_bin, &nextest_bin] {
         fs::create_dir_all(dir).unwrap();
     }

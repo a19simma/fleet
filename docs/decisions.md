@@ -2036,3 +2036,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: raise the caps for the install unit only; raise them for every job; leave them and retry in mise. For the log: install forwarder only; both forwarders.
 - Answer: raise the install forwarder and the proxy tunnel cap to 16 and the job socket cap to 24; the agent forwarder keeps 4. The caps are resource limits, not a host boundary. Log from the install forwarder only, so the agent path keeps its bytes-only relay.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: Where does the tool cache look for an installed tool?
+- Why it arose: probe 0.6.32 failed with `agent path refused: tool is not in the cache` after a successful install. The cache keyed `root/<name>/<version>`; mise writes `installs/<install dir>/<version>` and names the nextest aqua dir `aqua-nextest-rs-nextest-cargo-nextest`.
+- Options: map only `cargo-nextest`; move every non-rust tool to `installs/<dir>/<version>` with a per-tool dir name; ask mise for a flat layout.
+- Answer: every non-rust tool reads `installs/<install dir>/<version>`, the dir name mapped for nextest and the wire name for the rest, since core tools use their own name. `jq`, `just` and `uv` stay unconfirmed. Every bin dir must also canonicalize inside the cache root. Refusals log a fixed text with the tool and the directory shape; the preflight logs the install result and the resolved bin dirs.
+- By: agent. Record: ADR-0124 amendment 2026-11-28.

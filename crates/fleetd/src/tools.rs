@@ -669,7 +669,7 @@ pub struct CacheHit {
 }
 
 impl CacheHit {
-    /// The entry directory, `root/<name>/<version>`.
+    /// The entry directory, `root/installs/<install dir>/<version>` (see [`install_dir`]).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -689,7 +689,8 @@ pub struct UseLease {
 
 /// Cache of installed tools keyed by `(tool name, version)` under one root.
 ///
-/// An entry is the directory `root/<name>/<version>`. Names and versions pass the closed
+/// An entry is the directory `root/installs/<install dir>/<version>`, the layout mise writes under
+/// `MISE_DATA_DIR`; `rust` is the rustup toolchain instead. Names and versions pass the closed
 /// registry validators before any path is built, so no input reaches the filesystem unchecked.
 #[derive(Debug, Clone)]
 pub struct ToolCache {
@@ -728,8 +729,20 @@ impl ToolCache {
         }
     }
 
+    fn name_dir(&self, name: ToolName) -> PathBuf {
+        self.root.join(INSTALLS_SUBDIR).join(install_dir(name))
+    }
+
     fn entry_path(&self, name: ToolName, version: &Version) -> PathBuf {
-        self.root.join(name.as_str()).join(version.as_str())
+        self.name_dir(name).join(version.as_str())
+    }
+
+    /// Whether `path` resolves, with every symlink followed, to a place inside the cache root.
+    pub(crate) fn confines(&self, path: &Path) -> bool {
+        match (fs::canonicalize(&self.root), fs::canonicalize(path)) {
+            (Ok(root), Ok(real)) => real.starts_with(root),
+            _ => false,
+        }
     }
 
     fn usable_dir(&self, path: &Path) -> bool {
@@ -738,7 +751,8 @@ impl ToolCache {
     }
 
     fn usable_entry(&self, name: ToolName, version: &Version) -> bool {
-        self.usable_dir(&self.root.join(name.as_str()))
+        self.usable_dir(&self.root.join(INSTALLS_SUBDIR))
+            && self.usable_dir(&self.name_dir(name))
             && self.usable_dir(&self.entry_path(name, version))
     }
 
@@ -920,7 +934,7 @@ impl ToolCache {
     fn scan(&self) -> Vec<(u64, ToolName, Version, u64)> {
         let mut found = Vec::new();
         for name in ToolName::ALL {
-            let name_dir = self.root.join(name.as_str());
+            let name_dir = self.name_dir(name);
             if !self.usable_dir(&name_dir) {
                 continue;
             }
@@ -1012,6 +1026,44 @@ impl ToolCache {
             skipped_in_use,
             remaining_bytes: total,
         })
+    }
+}
+
+/// Directory under the tool cache root where mise puts every non-rust install, as
+/// `installs/<install dir>/<version>` (`MISE_DATA_DIR` is the cache root).
+pub const INSTALLS_SUBDIR: &str = "installs";
+
+/// The directory name mise gives `name` under [`INSTALLS_SUBDIR`].
+///
+/// Core tools use their own name. `cargo-nextest` resolves to the aqua backend, and mise names
+/// that install directory after the backend id with `:` and `/` turned into `-`. Inferred, not
+/// part of the design: `jq`, `just` and `uv` also resolve to aqua and so use a prefixed name that
+/// no live install has confirmed; they keep their wire name here.
+#[must_use]
+pub const fn install_dir(name: ToolName) -> &'static str {
+    match name {
+        ToolName::CargoNextest => "aqua-nextest-rs-nextest-cargo-nextest",
+        other => other.as_str(),
+    }
+}
+
+/// The fixed shape of the entry directory of `name` under the cache root, for a log line.
+#[must_use]
+pub const fn entry_shape(name: ToolName) -> &'static str {
+    match name {
+        ToolName::Rust => "rustup/toolchains/<version>-<triple>",
+        ToolName::CargoNextest => "installs/aqua-nextest-rs-nextest-cargo-nextest/<version>",
+        _ => "installs/<tool>/<version>",
+    }
+}
+
+/// The fixed shape of the directory `build_agent_path` puts on the agent `PATH` for `name`.
+#[must_use]
+pub const fn bin_shape(name: ToolName) -> &'static str {
+    match name {
+        ToolName::Rust => "rustup/toolchains/<version>-<triple>/bin",
+        ToolName::CargoNextest => "installs/aqua-nextest-rs-nextest-cargo-nextest/<version>",
+        _ => "installs/<tool>/<version>/bin",
     }
 }
 

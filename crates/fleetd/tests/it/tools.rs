@@ -708,7 +708,7 @@ fn cache_owner(dir: &Path) -> u32 {
 }
 
 fn put_entry(root: &Path, name: &str, version: &str, bytes: usize) -> PathBuf {
-    let dir = root.join(name).join(version);
+    let dir = root.join("installs").join(name).join(version);
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(dir.join("payload"), vec![7u8; bytes]).unwrap();
@@ -716,7 +716,7 @@ fn put_entry(root: &Path, name: &str, version: &str, bytes: usize) -> PathBuf {
 }
 
 fn entry_exists(root: &Path, name: &str, version: &str) -> bool {
-    root.join(name).join(version).exists()
+    root.join("installs").join(name).join(version).exists()
 }
 
 fn leftovers(root: &Path) -> Vec<String> {
@@ -767,10 +767,14 @@ fn cache_refuses_symlink_entry_and_symlink_name_dir() {
     let owner = cache_owner(tmp.path());
     let cache = ToolCache::new(tmp.path(), owner);
     let real = put_entry(tmp.path(), "go", "1.22.0", 4);
-    fs::create_dir_all(tmp.path().join("jq")).unwrap();
-    symlink(&real, tmp.path().join("jq").join("1.7.1")).unwrap();
+    fs::create_dir_all(tmp.path().join("installs/jq")).unwrap();
+    symlink(&real, tmp.path().join("installs/jq/1.7.1")).unwrap();
     assert!(cache.lookup("jq", "1.7.1").unwrap().is_none());
-    symlink(tmp.path().join("go"), tmp.path().join("uv")).unwrap();
+    symlink(
+        tmp.path().join("installs/go"),
+        tmp.path().join("installs/uv"),
+    )
+    .unwrap();
     assert!(cache.lookup("uv", "1.22.0").unwrap().is_none());
     assert!(cache.lookup("go", "1.22.0").unwrap().is_some());
 }
@@ -1125,8 +1129,8 @@ fn lease_refuses_an_entry_renamed_aside_between_open_and_lock() {
     let root = tmp.path();
     let cache = ToolCache::new(root, cache_owner(root));
     put_entry(root, "jq", "1.0.0", 5);
-    let entry = root.join("jq").join("1.0.0");
-    let aside = root.join("jq").join("aside");
+    let entry = root.join("installs/jq/1.0.0");
+    let aside = root.join("installs/jq/aside");
     let result = cache.lease_with_hook("jq", "1.0.0", || {
         fs::rename(&entry, &aside).unwrap();
     });
@@ -1141,8 +1145,8 @@ fn lease_refuses_an_entry_replaced_by_a_new_dir_between_open_and_lock() {
     let root = tmp.path();
     let cache = ToolCache::new(root, cache_owner(root));
     put_entry(root, "jq", "1.0.0", 5);
-    let entry = root.join("jq").join("1.0.0");
-    let aside = root.join("jq").join("aside");
+    let entry = root.join("installs/jq/1.0.0");
+    let aside = root.join("installs/jq/aside");
     let result = cache.lease_with_hook("jq", "1.0.0", || {
         fs::rename(&entry, &aside).unwrap();
         fs::create_dir(&entry).unwrap();
@@ -1158,7 +1162,7 @@ fn lease_refuses_an_entry_removed_between_open_and_lock() {
     let root = tmp.path();
     let cache = ToolCache::new(root, cache_owner(root));
     put_entry(root, "jq", "1.0.0", 5);
-    let entry = root.join("jq").join("1.0.0");
+    let entry = root.join("installs/jq/1.0.0");
     let result = cache.lease_with_hook("jq", "1.0.0", || {
         fs::remove_dir_all(&entry).unwrap();
     });

@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use fleet_core::tools::ToolName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -1021,8 +1022,22 @@ pub enum AgentPathError {
     DuplicateTool,
     /// The list is longer than [`MAX_PATH_TOOLS`].
     TooMany,
-    /// An entry or its `bin` directory failed the cache check.
-    NotCached,
+    /// A tool's cache entry is missing or failed the cache check. Carries the registry name and
+    /// the fixed directory shape that was checked.
+    NotCached {
+        /// The registry name of the tool.
+        tool: &'static str,
+        /// The fixed shape of the entry directory, relative to the cache root.
+        shape: &'static str,
+    },
+    /// A tool's entry exists but its executable directory is missing, a symlink, writable by
+    /// group or other, or resolves outside the cache. Carries the same two fields.
+    BinDir {
+        /// The registry name of the tool.
+        tool: &'static str,
+        /// The fixed shape of the executable directory, relative to the cache root.
+        shape: &'static str,
+    },
     /// The cache could not be read.
     Cache,
     /// The environment sets `PATH`.
@@ -1031,13 +1046,22 @@ pub enum AgentPathError {
 
 impl fmt::Display for AgentPathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCached { tool, shape } => {
+                return write!(f, "tool {tool} is not in the cache, checked {shape}");
+            }
+            Self::BinDir { tool, shape } => {
+                return write!(f, "tool {tool} bin directory refused, checked {shape}");
+            }
+            _ => {}
+        }
         f.write_str(match self {
             Self::InvalidTool => "tool name or version is not valid",
             Self::DuplicateTool => "tool list names a tool twice",
             Self::TooMany => "tool list is too long",
-            Self::NotCached => "tool is not in the cache",
             Self::Cache => "tool cache could not be read",
             Self::PathOverride => "environment sets PATH",
+            Self::NotCached { .. } | Self::BinDir { .. } => "",
         })
     }
 }
@@ -1052,12 +1076,13 @@ impl std::error::Error for AgentPathError {}
 /// an error, never skipped. A repeated name is refused so list order alone decides precedence.
 /// Nothing comes from the parent environment or the profile.
 ///
-/// Layout: the entry is `root/<name>/<version>` and this function assumes the tool puts its
-/// executables in `bin` below it, the layout mise uses for `installs/<tool>/<version>/bin`.
-/// `cargo-nextest` is the one mapped exception: its aqua recipe lists no files, so mise puts the
-/// binary directly in the entry and the entry itself goes on the `PATH`. Unverified: that every
-/// other registry tool installs into `bin` (tools that unpack to a differently named directory,
-/// or that mise shims, are not mapped). No live run has confirmed it.
+/// Layout (mise 2026.11.14, `MISE_DATA_DIR` is the cache root): `rust` is the rustup toolchain
+/// directory `rustup/toolchains/<version>-<triple>` with `bin` holding `cargo` and `rustc`;
+/// `cargo-nextest` is `installs/aqua-nextest-rs-nextest-cargo-nextest/<version>` with the binary
+/// at the entry root and no `bin`; every other tool is `installs/<tool>/<version>/bin`. See
+/// [`bin_shape`](crate::tools::bin_shape). Each bin directory must resolve inside the cache.
+/// Unverified: the tarball layout of `cargo-nextest` and the install directory of `jq`, `just`
+/// and `uv`; no live run has confirmed them.
 ///
 /// # Errors
 ///
@@ -1069,29 +1094,37 @@ pub fn build_agent_path(
     if tools.len() > MAX_PATH_TOOLS {
         return Err(AgentPathError::TooMany);
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(tools.len());
+    let mut seen: Vec<ToolName> = Vec::with_capacity(tools.len());
     let mut path = String::new();
     for (name, version) in tools {
+        let tool = ToolName::new(name).map_err(|_| AgentPathError::InvalidTool)?;
         let hit = cache
             .lookup(name, version)
             .map_err(|err| match err {
                 crate::tools::ToolsError::InvalidTool => AgentPathError::InvalidTool,
                 _ => AgentPathError::Cache,
             })?
-            .ok_or(AgentPathError::NotCached)?;
-        if seen.contains(&name.as_str()) {
+            .ok_or_else(|| AgentPathError::NotCached {
+                tool: tool.as_str(),
+                shape: crate::tools::entry_shape(tool),
+            })?;
+        if seen.contains(&tool) {
             return Err(AgentPathError::DuplicateTool);
         }
-        seen.push(name);
-        let bin = if name == fleet_core::tools::ToolName::CargoNextest.as_str() {
+        seen.push(tool);
+        let bin = if tool == ToolName::CargoNextest {
             hit.path().to_path_buf()
         } else {
             hit.path().join("bin")
         };
-        let usable =
-            fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o022 == 0);
+        let usable = fs::symlink_metadata(&bin)
+            .is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o022 == 0)
+            && cache.confines(&bin);
         if !usable {
-            return Err(AgentPathError::NotCached);
+            return Err(AgentPathError::BinDir {
+                tool: tool.as_str(),
+                shape: crate::tools::bin_shape(tool),
+            });
         }
         path.push_str(bin.to_str().ok_or(AgentPathError::Cache)?);
         path.push(':');
