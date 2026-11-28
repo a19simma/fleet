@@ -12,9 +12,9 @@ use fleet_cli::{Cli, CliError, run_with};
 use fleet_proto::v1::fleet_logins_server::{FleetLogins, FleetLoginsServer};
 use fleet_proto::v1::{
     ClaudeLoginInfo, FanoutMode, FanoutTargetInfo, ListLoginFanoutReply, ListLoginFanoutRequest,
-    ListLoginsReply, ListLoginsRequest, LoginFanoutInfo, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SetLoginModeRequest, SyncLoginsReply,
-    SyncLoginsRequest,
+    ListLoginsReply, ListLoginsRequest, LoginFanoutInfo, LoginState, PlanLoginRemovalReply,
+    PlanLoginRemovalRequest, RemoveLoginReply, RemoveLoginRequest, ReportLoginRequest,
+    SetLoginModeRequest, SyncLoginsReply, SyncLoginsRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -79,18 +79,7 @@ impl FleetLogins for Stub {
             ));
         }
         let request = request.into_inner();
-        if !request.confirm {
-            self.planned.lock().unwrap().push(request.name);
-            return Ok(Response::new(if self.old_server {
-                RemoveLoginReply::default()
-            } else {
-                RemoveLoginReply {
-                    boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
-                    planned: true,
-                    ..RemoveLoginReply::default()
-                }
-            }));
-        }
+        assert!(request.confirm, "the CLI never removes without confirm");
         self.removed.lock().unwrap().push(request.name);
         self.forced.lock().unwrap().push(request.force);
         Ok(Response::new(if self.kept.is_empty() {
@@ -98,15 +87,32 @@ impl FleetLogins for Stub {
                 boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
                 kept: Vec::new(),
                 removed: true,
-                planned: false,
             }
         } else {
             RemoveLoginReply {
                 boxes: vec!["sbx-1".to_owned()],
                 kept: self.kept.clone(),
                 removed: request.force,
-                planned: false,
             }
+        }))
+    }
+
+    async fn plan_login_removal(
+        &self,
+        request: Request<PlanLoginRemovalRequest>,
+    ) -> Result<Response<PlanLoginRemovalReply>, Status> {
+        if self.old_server {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        if let Some(code) = self.refuse {
+            return Err(Status::new(
+                code,
+                "client-visible text that must not be echoed",
+            ));
+        }
+        self.planned.lock().unwrap().push(request.into_inner().name);
+        Ok(Response::new(PlanLoginRemovalReply {
+            boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
         }))
     }
 
@@ -222,7 +228,7 @@ async fn remove_with_yes_deletes_on_every_box_and_names_them()
 }
 
 #[tokio::test]
-async fn remove_against_an_old_server_refuses_and_sends_no_confirm()
+async fn remove_against_an_old_server_refuses_before_any_removal_call()
 -> Result<(), Box<dyn std::error::Error>> {
     let stub = Stub {
         old_server: true,
@@ -232,7 +238,7 @@ async fn remove_against_an_old_server_refuses_and_sends_no_confirm()
     let text = result.unwrap_err().to_string();
     assert!(text.contains("server too old, upgrade"), "{text}");
     assert!(!out.contains("removed login"), "{out}");
-    assert_eq!(stub.planned.lock().unwrap().len(), 1);
+    assert_eq!(stub.planned.lock().unwrap().len(), 0);
     assert_eq!(stub.removed.lock().unwrap().len(), 0);
     Ok(())
 }

@@ -5,12 +5,13 @@
 
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
-    ListLoginsRequest, LoginState, RemoveLoginRequest, ReportLoginRequest, SyncLoginsRequest,
+    ListLoginsRequest, LoginState, PlanLoginRemovalRequest, RemoveLoginRequest, ReportLoginRequest,
+    SyncLoginsRequest,
 };
 use fleet_server::auth::{BoxCaller, Caller};
 use fleet_server::service::{
-    FleetService, LOGIN_ACTIVE_JOBS, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED,
-    LOGIN_FORCE_NEEDS_CONFIRM, LOGIN_NAME_TAKEN, LOGIN_NOT_FOUND,
+    FleetService, LOGIN_ACTIVE_JOBS, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_CONFIRM_NEEDED,
+    LOGIN_NAME_TAKEN, LOGIN_NOT_FOUND,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -440,7 +441,6 @@ async fn removing_a_login_keeps_the_row_when_the_box_cannot_be_reached(pool: PgP
         .unwrap()
         .into_inner();
     assert!(!reply.removed);
-    assert!(!reply.planned);
     assert_eq!(reply.kept, vec![sbx]);
     assert_eq!(labels(&pool).await, vec!["work"]);
     let held: bool = sqlx::query_scalar(
@@ -453,20 +453,21 @@ async fn removing_a_login_keeps_the_row_when_the_box_cannot_be_reached(pool: PgP
 }
 
 #[sqlx::test]
-async fn a_request_without_confirm_is_a_plan_that_changes_nothing(pool: PgPool) {
+async fn planning_a_removal_lists_the_boxes_and_changes_nothing(pool: PgPool) {
     let svc = service(&pool).await;
     let alice = user(&pool, "alice").await;
     let sbx = managed_box(&pool, alice).await;
     svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
         .await
         .unwrap();
-    let reply = svc
-        .remove_login(remove_with(alice, "work", false, false))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(reply.planned);
-    assert!(!reply.removed);
+    let mut request = Request::new(PlanLoginRemovalRequest {
+        name: "work".to_owned(),
+    });
+    request.extensions_mut().insert(Caller {
+        user_id: alice,
+        is_admin: false,
+    });
+    let reply = svc.plan_login_removal(request).await.unwrap().into_inner();
     assert_eq!(reply.boxes, vec![sbx]);
     assert_eq!(labels(&pool).await, vec!["work"]);
     let held: bool = sqlx::query_scalar(
@@ -479,15 +480,41 @@ async fn a_request_without_confirm_is_a_plan_that_changes_nothing(pool: PgPool) 
 }
 
 #[sqlx::test]
-async fn force_without_confirm_is_refused(pool: PgPool) {
+async fn a_removal_without_confirm_is_refused_and_changes_nothing(pool: PgPool) {
     let svc = service(&pool).await;
     let alice = user(&pool, "alice").await;
-    let refused = svc
-        .remove_login(remove_with(alice, "work", false, true))
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
         .await
-        .unwrap_err();
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    assert_eq!(refused.message(), LOGIN_FORCE_NEEDS_CONFIRM);
+        .unwrap();
+    for force in [false, true] {
+        let refused = svc
+            .remove_login(remove_with(alice, "work", false, force))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert_eq!(refused.message(), LOGIN_CONFIRM_NEEDED);
+    }
+    assert_eq!(labels(&pool).await, vec!["work"]);
+}
+
+#[sqlx::test]
+async fn a_sync_keeps_a_removing_login_and_its_pending_boxes(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    svc.remove_login(remove(alice, "work")).await.unwrap();
+    svc.sync_logins(sync(alice, &sbx, &[])).await.unwrap();
+    assert_eq!(labels(&pool).await, vec!["work"]);
+    let pending: Vec<String> =
+        sqlx::query_scalar("SELECT login_removing_boxes FROM credentials WHERE label = 'work'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, vec![sbx]);
 }
 
 #[sqlx::test]

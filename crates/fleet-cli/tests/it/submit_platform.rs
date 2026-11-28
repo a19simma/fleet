@@ -144,6 +144,13 @@ impl FleetLogins for NoLogins {
         Err(Status::unimplemented("not used"))
     }
 
+    async fn plan_login_removal(
+        &self,
+        _: Request<fleet_proto::v1::PlanLoginRemovalRequest>,
+    ) -> Result<Response<fleet_proto::v1::PlanLoginRemovalReply>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
     async fn set_login_mode(
         &self,
         _: Request<fleet_proto::v1::SetLoginModeRequest>,

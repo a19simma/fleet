@@ -3,7 +3,8 @@
 //!
 //! The boxes are the login box named in the login row, the managed boxes that took a fan-out copy
 //! and the boxes a failed earlier removal left pending. A plan names them and changes nothing. A
-//! confirmed removal first marks the row `removing` in one transaction that locks it, checks for
+//! confirmed removal first takes an advisory lock on the login, so a second removal of the same
+//! login is refused while one runs, then marks the row `removing` in one transaction that locks it, checks for
 //! active Jobs and drops the fan-out rows: enqueue, claim and the fan-out scheduler refuse a
 //! login in that state. The server then opens one `LoginRemove` shell session per ready managed
 //! box, four at a time, each bounded by [`BOX_LIMIT`]. An Own Box has no relay, and an offline,
@@ -22,13 +23,14 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::fanout::SessionError;
+use crate::fanout::{SESSION_LIMIT, SessionError};
 
 /// The most boxes one removal deletes on at the same time.
 const CONCURRENCY: usize = 4;
 
-/// How long one box gets to delete its directory.
-pub(super) const BOX_LIMIT: Duration = Duration::from_secs(30);
+/// How long one box gets to delete its directory: the session limit plus time for the session to
+/// close, record its end and clean up before this outer limit cancels it.
+pub(super) const BOX_LIMIT: Duration = SESSION_LIMIT.saturating_add(Duration::from_secs(5));
 
 macro_rules! login_row {
     () => {
@@ -45,6 +47,11 @@ const TARGET_NAMES: &str = "\
 SELECT mb.name FROM login_fanout_target t JOIN managed_box mb ON mb.id = t.box_id \
 WHERE t.owner_id = $1 AND t.login_name = $2 ORDER BY mb.id";
 
+const OWN: &str = "SELECT name FROM own_box WHERE owner_user_id = $1 AND name = ANY($2)";
+
+const RUN_LOCK: &str =
+    "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text || ':' || $2, 0))";
+
 const MANAGED: &str = "\
 SELECT id, name, state FROM managed_box WHERE owner_user_id = $1 AND name = ANY($2)";
 
@@ -54,11 +61,15 @@ AND state IN ('QUEUED', 'RUNNING')";
 
 const MARK: &str = "\
 UPDATE credentials SET login_removing_at = COALESCE(login_removing_at, now()), \
-login_removing_boxes = $3 WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
+login_removing_boxes = ARRAY(SELECT DISTINCT unnest(login_removing_boxes || $3)) WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
 AND label = $2";
 
+const PEND: &str = "\
+UPDATE credentials SET login_removing_boxes = $3 WHERE user_id = $1 AND kind = 'claude_login' \
+AND host = 'claude' AND label = $2";
+
 const CLEAR: &str = "\
-UPDATE credentials SET login_removing_at = NULL WHERE user_id = $1 AND kind = 'claude_login' \
+UPDATE credentials SET login_removing_at = NULL, login_removing_boxes = '{}' WHERE user_id = $1 AND kind = 'claude_login' \
 AND host = 'claude' AND label = $2";
 
 const DELETE_FANOUT: &str = "DELETE FROM login_fanout WHERE owner_id = $1 AND login_name = $2";
@@ -79,19 +90,6 @@ pub(super) trait LoginRemover: Send + Sync {
     ) -> impl Future<Output = Result<(), SessionError>> + Send;
 }
 
-/// What a request asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
-    /// Name the boxes that hold the login and change nothing.
-    Plan,
-    /// Delete the files and the server state. With `force` the row goes although a box kept its
-    /// files.
-    Confirm {
-        /// Remove the row whatever the boxes did.
-        force: bool,
-    },
-}
-
 /// Why a removal did not run or did not finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoveError {
@@ -99,6 +97,8 @@ pub(super) enum RemoveError {
     NotFound,
     /// A Job of the login is queued or running. Nothing was touched.
     Active,
+    /// Another removal of the login is running. Nothing was touched.
+    Running,
     /// A Job started after the boxes were touched: files may already be deleted. The login is
     /// open for Jobs again and the row stays.
     ActiveLate,
@@ -166,6 +166,12 @@ async fn holders(
     user_id: i64,
     names: &[String],
 ) -> Result<Vec<Holder>, RemoveError> {
+    let own: Vec<String> = sqlx::query_scalar(OWN)
+        .bind(user_id)
+        .bind(names)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(early)?;
     let managed: Vec<(i64, String, String)> = sqlx::query_as(MANAGED)
         .bind(user_id)
         .bind(names)
@@ -175,14 +181,14 @@ async fn holders(
     Ok(names
         .iter()
         .filter_map(|name| {
-            if name.starts_with("own-") {
+            if own.contains(name) {
                 return Some(Holder {
                     reachable: None,
                     name: name.clone(),
                 });
             }
             let (id, _, state) = managed.iter().find(|(_, found, _)| found == name)?;
-            (!matches!(state.as_str(), "gone" | "failed_start")).then(|| Holder {
+            (!matches!(state.as_str(), "gone" | "failed_start" | "lost")).then(|| Holder {
                 reachable: (state == "ready").then_some(*id),
                 name: name.clone(),
             })
@@ -203,21 +209,24 @@ async fn active_jobs(
         .map_err(early)
 }
 
-async fn plan(pool: &PgPool, user_id: i64, login: &LoginName) -> Result<Outcome, RemoveError> {
+/// Names the boxes that hold the login `login` of `user_id` and changes nothing.
+///
+/// A login with a queued or running Job is refused.
+pub(super) async fn plan(
+    pool: &PgPool,
+    user_id: i64,
+    login: &LoginName,
+) -> Result<Vec<String>, RemoveError> {
     let mut conn = pool.acquire().await.map_err(early)?;
     let names = names(&mut conn, user_id, login, false).await?;
     if active_jobs(&mut conn, user_id, login).await? > 0 {
         return Err(RemoveError::Active);
     }
-    let boxes = holders(&mut conn, user_id, &names)
+    Ok(holders(&mut conn, user_id, &names)
         .await?
         .into_iter()
         .map(|holder| holder.name)
-        .collect();
-    Ok(Outcome {
-        boxes,
-        ..Outcome::default()
-    })
+        .collect())
 }
 
 async fn begin(pool: &PgPool, user_id: i64, login: &LoginName) -> Result<Vec<String>, RemoveError> {
@@ -240,7 +249,21 @@ async fn begin(pool: &PgPool, user_id: i64, login: &LoginName) -> Result<Vec<Str
         .await
         .map_err(early)?;
     tx.commit().await.map_err(early)?;
-    Ok(names)
+    let counted = match pool.acquire().await {
+        Ok(mut conn) => active_jobs(&mut conn, user_id, login).await,
+        Err(_) => Err(RemoveError::Storage),
+    };
+    match counted {
+        Ok(0) => Ok(names),
+        Ok(_) => {
+            clear(pool, user_id, login).await;
+            Err(RemoveError::Active)
+        }
+        Err(error) => {
+            clear(pool, user_id, login).await;
+            Err(error)
+        }
+    }
 }
 
 async fn clear(pool: &PgPool, user_id: i64, login: &LoginName) {
@@ -264,7 +287,7 @@ async fn pend(
     login: &LoginName,
     pending: &[String],
 ) -> Result<(), RemoveError> {
-    sqlx::query(MARK)
+    sqlx::query(PEND)
         .bind(user_id)
         .bind(login.as_str())
         .bind(pending)
@@ -354,6 +377,16 @@ async fn confirm<R: LoginRemover + Clone + 'static>(
     force: bool,
     limit: Duration,
 ) -> Result<Outcome, RemoveError> {
+    let mut guard = pool.begin().await.map_err(early)?;
+    let free: bool = sqlx::query_scalar(RUN_LOCK)
+        .bind(user_id)
+        .bind(login.as_str())
+        .fetch_one(&mut *guard)
+        .await
+        .map_err(early)?;
+    if !free {
+        return Err(RemoveError::Running);
+    }
     let names = begin(pool, user_id, login).await?;
     let found = match pool.acquire().await {
         Ok(mut conn) => holders(&mut conn, user_id, &names).await,
@@ -391,8 +424,18 @@ async fn confirm<R: LoginRemover + Clone + 'static>(
             }
         }
     }
-    pend(pool, user_id, login, &outcome.kept).await?;
-    if !outcome.kept.is_empty() && !force {
+    let deleting = outcome.kept.is_empty() || force;
+    if let Err(error) = pend(pool, user_id, login, &outcome.kept).await {
+        if !deleting {
+            return Err(error);
+        }
+        tracing::warn!(
+            user_id,
+            login = login.as_str(),
+            "pending boxes not saved: the row is removed next"
+        );
+    }
+    if !deleting {
         tracing::warn!(
             user_id,
             login = login.as_str(),
@@ -416,7 +459,7 @@ async fn confirm<R: LoginRemover + Clone + 'static>(
     Ok(outcome)
 }
 
-/// Plans or runs the removal of the login `login` of `user_id`.
+/// Removes the login `login` of `user_id`: its directory on every box, then the row.
 ///
 /// A login with a queued or running Job is refused before any box is touched. `remover` is `None`
 /// while the Box shell is off, which keeps every box.
@@ -425,23 +468,9 @@ pub(super) async fn run<R: LoginRemover + Clone + 'static>(
     remover: Option<&R>,
     user_id: i64,
     login: &LoginName,
-    mode: Mode,
+    force: bool,
 ) -> Result<Outcome, RemoveError> {
-    run_within(pool, remover, user_id, login, mode, BOX_LIMIT).await
-}
-
-async fn run_within<R: LoginRemover + Clone + 'static>(
-    pool: &PgPool,
-    remover: Option<&R>,
-    user_id: i64,
-    login: &LoginName,
-    mode: Mode,
-    limit: Duration,
-) -> Result<Outcome, RemoveError> {
-    match mode {
-        Mode::Plan => plan(pool, user_id, login).await,
-        Mode::Confirm { force } => confirm(pool, remover, user_id, login, force, limit).await,
-    }
+    confirm(pool, remover, user_id, login, force, BOX_LIMIT).await
 }
 
 #[cfg(test)]
@@ -450,8 +479,8 @@ mod tests {
 
     use super::*;
 
-    const CONFIRM: Mode = Mode::Confirm { force: false };
-    const FORCE: Mode = Mode::Confirm { force: true };
+    const CONFIRM: bool = false;
+    const FORCE: bool = true;
 
     #[derive(Clone, Default)]
     struct Fake {
@@ -641,6 +670,12 @@ mod tests {
         assert_eq!(outcome, Err(RemoveError::ActiveLate));
         assert_eq!(rows(&pool).await, 1);
         assert!(!removing(&pool).await);
+        let pending: Vec<String> =
+            sqlx::query_scalar("SELECT login_removing_boxes FROM credentials")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending.len(), 0);
         sqlx::query("DELETE FROM jobs")
             .execute(&pool)
             .await
@@ -726,35 +761,85 @@ mod tests {
     #[sqlx::test]
     async fn an_own_box_keeps_its_files_until_force_removes_the_row(pool: PgPool) {
         let owner = user(&pool).await;
-        login(&pool, owner, "work", "own-1").await;
+        let own: String = sqlx::query_scalar(
+            "INSERT INTO own_box (owner_user_id, state) VALUES ($1, 'enrolled') RETURNING name",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        login(&pool, owner, "work", &own).await;
         let fake = Fake::default();
         let kept = run(&pool, Some(&fake), owner, &work(), CONFIRM)
             .await
             .unwrap();
-        assert_eq!(kept.kept, ["own-1"]);
+        assert_eq!(kept.kept.as_slice(), std::slice::from_ref(&own));
         assert!(!kept.removed);
         assert_eq!(rows(&pool).await, 1);
         let forced = run(&pool, Some(&fake), owner, &work(), FORCE)
             .await
             .unwrap();
-        assert_eq!(forced.kept, ["own-1"]);
+        assert_eq!(forced.kept.as_slice(), std::slice::from_ref(&own));
         assert!(forced.removed);
         assert_eq!(rows(&pool).await, 0);
         assert_eq!(fake.called().len(), 0);
     }
 
     #[sqlx::test]
-    async fn a_lost_box_counts_as_unreachable_for_force(pool: PgPool) {
+    async fn a_lost_box_is_dropped_and_does_not_pend(pool: PgPool) {
         let owner = user(&pool).await;
-        let (_, stopped) = managed_box(&pool, owner, "lost").await;
-        login(&pool, owner, "work", &stopped).await;
+        let (_, lost) = managed_box(&pool, owner, "lost").await;
+        login(&pool, owner, "work", &lost).await;
         let fake = Fake::default();
-        let forced = run(&pool, Some(&fake), owner, &work(), FORCE)
+        let outcome = run(&pool, Some(&fake), owner, &work(), CONFIRM)
             .await
             .unwrap();
-        assert_eq!(forced.kept, [stopped]);
-        assert!(forced.removed);
+        assert_eq!(outcome.kept.len(), 0);
+        assert!(outcome.removed);
         assert_eq!(fake.called().len(), 0);
+    }
+
+    #[sqlx::test]
+    async fn an_own_prefixed_name_without_an_own_box_row_is_dropped(pool: PgPool) {
+        let owner = user(&pool).await;
+        login(&pool, owner, "work", "own-99").await;
+        let outcome = run(&pool, Some(&Fake::default()), owner, &work(), CONFIRM)
+            .await
+            .unwrap();
+        assert_eq!(outcome.kept.len(), 0);
+        assert!(outcome.removed);
+    }
+
+    #[sqlx::test]
+    async fn a_second_removal_of_the_same_login_is_refused_while_one_runs(pool: PgPool) {
+        let owner = user(&pool).await;
+        let (_, login_box) = managed_box(&pool, owner, "ready").await;
+        login(&pool, owner, "work", &login_box).await;
+        let mut holder = pool.begin().await.unwrap();
+        let free: bool = sqlx::query_scalar(RUN_LOCK)
+            .bind(owner)
+            .bind("work")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        assert!(free);
+        let fake = Fake::default();
+        let outcome = run(&pool, Some(&fake), owner, &work(), CONFIRM).await;
+        assert_eq!(outcome, Err(RemoveError::Running));
+        assert_eq!(fake.called().len(), 0);
+        assert!(!removing(&pool).await);
+        drop(holder);
+        assert!(
+            run(&pool, Some(&fake), owner, &work(), CONFIRM)
+                .await
+                .unwrap()
+                .removed
+        );
+    }
+
+    #[test]
+    fn the_box_limit_outlasts_the_session_limit() {
+        assert!(BOX_LIMIT > SESSION_LIMIT);
     }
 
     #[sqlx::test]
@@ -768,7 +853,7 @@ mod tests {
             hang: vec![hung_id],
             ..Fake::default()
         };
-        let outcome = run_within(
+        let outcome = confirm(
             &pool,
             Some(&fake),
             owner,
@@ -790,11 +875,8 @@ mod tests {
         login(&pool, owner, "work", &login_box).await;
         fanout(&pool, owner, login_id, None).await;
         let fake = Fake::default();
-        let outcome = run(&pool, Some(&fake), owner, &work(), Mode::Plan)
-            .await
-            .unwrap();
-        assert_eq!(outcome.boxes, [login_box]);
-        assert!(!outcome.removed);
+        let boxes = plan(&pool, owner, &work()).await.unwrap();
+        assert_eq!(boxes, [login_box]);
         assert_eq!(fake.called().len(), 0);
         assert_eq!(rows(&pool).await, 1);
         assert_eq!(fanout_rows(&pool).await, 1);

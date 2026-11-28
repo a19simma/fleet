@@ -17,7 +17,7 @@ use fleet_proto::v1::fleet_my_box_client::FleetMyBoxClient;
 use fleet_proto::v1::{
     AddMyBoxRequest, ClaudeLoginInfo, CreateManagedBoxRequest, DeleteManagedBoxRequest, Job,
     ListLoginsReply, ListLoginsRequest, ListManagedBoxesRequest, ListMyBoxesRequest, LoginState,
-    ManagedBoxInfo, MyBoxInfo, RemoveLoginRequest,
+    ManagedBoxInfo, MyBoxInfo, PlanLoginRemovalRequest, RemoveLoginRequest,
 };
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -414,10 +414,11 @@ const NEEDS_YES_REMOVE: &str =
     "remove refused: this deletes the login files on the boxes listed above, run again with --yes";
 const KEPT_BOXES: &str = "login kept and closed to new jobs: the boxes above could not delete \
 it, run the command again when they are ready, or add --force to remove the row and leave their files";
-const OLD_SERVER: &str = "server too old, upgrade it: it does not plan a login removal and may \
-already have removed the login row; the files on the boxes stay, delete ~/.claude-logins/<name> there";
-const REMOVE_ABORTED: &str = "a job started during the removal: files may already be deleted on \
-some boxes and the login stays, check it with: fleet box logins";
+const OLD_SERVER: &str = "server too old, upgrade it: it cannot plan a login removal, so nothing \
+was changed";
+const REMOVE_ABORTED: &str = "a job started during the removal, or another removal of this login \
+is running: files may already be deleted on some boxes and the login stays, check it with: fleet \
+box logins";
 const REMOVE_STORE_LATE: &str = "the server store failed during the removal: files may already be \
 deleted on some boxes, run the command again";
 const FORCED_LEFTOVER: &str = "the login row is gone but the files stay on the boxes listed \
@@ -454,8 +455,8 @@ fn box_list(scrub: &Scrub, boxes: &[String]) -> String {
 
 /// Deletes the caller's login `name` on every box that holds it, then on the server.
 ///
-/// A first request without `confirm` is a plan: it names the boxes and changes nothing. A server
-/// that answers it without the `planned` marker predates the plan and is refused. Without `yes`
+/// The plan is its own read-only RPC: it names the boxes and changes nothing. A server that
+/// answers it `UNIMPLEMENTED` predates the plan and is refused before any removal call. Without `yes`
 /// the command prints the plan and refuses. With `yes` it sends `confirm`: the server closes the
 /// login to new Jobs, deletes the directory on each ready managed box, then removes the row and
 /// the fan-out state. A box that cannot delete (an Own Box, offline, busy) keeps its files and
@@ -478,17 +479,15 @@ pub(crate) async fn remove_login(
     let name = LoginName::new(name).map_err(|_| CliError::Usage(BAD_REMOVE_NAME.to_owned()))?;
     let shown = scrub.ident(name.as_str());
     let plan = client
-        .remove_login(RemoveLoginRequest {
+        .plan_login_removal(PlanLoginRemovalRequest {
             name: name.as_str().to_owned(),
-            confirm: false,
-            force: false,
         })
         .await
-        .map_err(|s| refuse_remove(&s))?
+        .map_err(|s| match s.code() {
+            Code::Unimplemented => CliError::Refused(OLD_SERVER),
+            _ => refuse_remove(&s),
+        })?
         .into_inner();
-    if !plan.planned {
-        return Err(CliError::Refused(OLD_SERVER));
-    }
     writeln!(
         out,
         "login {shown}: delete ~/.claude-logins/{shown} on {}",

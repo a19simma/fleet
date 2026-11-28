@@ -1,8 +1,8 @@
-# Report: fleet box logins remove deletes login files (round 2)
+# Report: fleet box logins remove deletes login files (round 3: review round 2)
 
 ## Design
-- `RemoveLoginRequest { name, confirm, force }`. `confirm` unset (default) is a plan: lists boxes, changes nothing, reply has `planned = true`. Old field `dry_run` is reserved.
-- CLI sends `confirm = true` only with `--yes`. A reply without `planned` means an old server: the CLI refuses with "server too old, upgrade".
+- `RemoveLoginRequest { name, confirm, force }`. Without `confirm` the server refuses with `INVALID_ARGUMENT`. `dry_run` and `planned` are reserved.
+- The plan is its own read-only RPC `PlanLoginRemoval(name)`, listed in `READ_RPCS`. The CLI calls it first. An old server answers `UNIMPLEMENTED` and the CLI refuses with "server too old, upgrade" before any `RemoveLogin` call, so nothing changes. The CLI sends `confirm = true` only with `--yes`.
 - Durable `removing` state: `credentials.login_removing_at` and `login_removing_boxes` (migration 0084). Set in one transaction (row `FOR UPDATE`, active-job check inside) before any box is touched; fan-out rows deleted in the same transaction.
 - While removing: enqueue returns `LoginNotReady`, claim skips the login, fan-out upsert/due/authorise/gated skip it, `report_login` leaves the row unchanged.
 - Per-box deletes run concurrently (4 at a time), 30 s limit each.
@@ -11,15 +11,33 @@
 - Errors: late Active is ABORTED, storage error after deletes is DATA_LOSS; the CLI text says files may already be deleted.
 - After removal the CLI prints: revoke the token at the provider; deleting files is not a secure erase; per-box backups remain until purged.
 
+## Review round 2 fixes
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | new CLI plans through `RemoveLogin`, a real removal on an old server | `PlanLoginRemoval` RPC, `UNIMPLEMENTED` refuses | cli `remove_against_an_old_server_refuses_before_any_removal_call`; server `planning_a_removal_lists_the_boxes_and_changes_nothing`, `a_removal_without_confirm_is_refused_and_changes_nothing` |
+| 2 | `BOX_LIMIT` = `SESSION_LIMIT` cancels `run_internal` early | `BOX_LIMIT` = `SESSION_LIMIT` + 5 s | `the_box_limit_outlasts_the_session_limit` |
+| 3 | `lost` box pends forever | `lost` dropped like `gone`, `failed_start` | `a_lost_box_is_dropped_and_does_not_pend` |
+| 4 | `SyncLogins` deletes a removing row | `login_removing_at IS NULL` guard in `SYNC` | `a_sync_keeps_a_removing_login_and_its_pending_boxes` |
+| 5 | concurrent confirms | transaction-scoped advisory lock per user and login for the whole run, `ABORTED` when held; `MARK` merges pending lists in SQL | `a_second_removal_of_the_same_login_is_refused_while_one_runs` |
+| 6 | `CLEAR` leaves pending boxes | `CLEAR` also sets `login_removing_boxes = '{}'` | assertion in the late-job test |
+| 7 | pend error fails a forced removal | the error is logged and the row delete follows when it will run | none: needs a store fault injected between two statements |
+| 8 | SEC-005 claim race | `begin` recounts active jobs after the mark commits and clears on a hit. Claim code read: it takes no row lock, but a claim only turns a QUEUED Job into RUNNING, and the first count already refuses any QUEUED or RUNNING Job; submit takes `FOR SHARE`. The recount covers a Job requeued between the count and the commit | none: needs a Job injected between commit and recount |
+| 9 | SEC-006 own-prefix by name | Own Box resolved through `own_box` of the same owner; an `own-` name without a row is dropped | `an_own_box_keeps_its_files_until_force_removes_the_row`, `an_own_prefixed_name_without_an_own_box_row_is_dropped` |
+
+Other deleters of a login row: `Logins::remove` has no caller outside tests and stays unguarded. The generic `DeleteCredential` tombstones or deletes only kinds that `CredentialKind` knows, which excludes `claude_login`; tombstoning applies to GitHub App rows only.
+
+An old CLI against this server is now refused with `INVALID_ARGUMENT` instead of printing "removed" with nothing deleted. The earlier known limit is gone.
+
 ## Audit
 No audit table fits per-box outcomes (`credential_audit` has only put/delete). Each box outcome is logged at warn with user id, login, box name and error class.
 
 ## Tests
 | Test | Result |
 |---|---|
-| fleet-cli `box_logins` (14: old-server refusal, force, force without yes, Aborted/DataLoss text, happy path text) | pass |
-| fleetd spawn (41, incl. not-owned directory refusal) | pass |
-| fleet-server unit `a_client_cannot_open_a_login_remove_session` | pass |
+| fleet-cli `box_logins`, `submit_platform` (24, incl. old-server refusal before any removal call) | pass |
+| fleet-server lib, non-DB filter (6: box limit, client-open refusal, RPC classification) | pass |
+| fleetd (2582 pass, 2 skipped, 5 fail) | 2 fail on `DATABASE_URL`; 3 fail because this sandbox has no `kill` binary (`bg_command` x2, `runner::a_setsid_descendant...`); fleetd changed only by a trait stub |
+| doc tests | 0 tests, pass |
 | fleet-server `login_remove` (10 sqlx: happy, active job, late job, partial then re-run, remover None, Own Box force, lost box, hung box, plan, unreachable) | not run, needs DATABASE_URL |
 | fleet-server `login_rpc`, `login_jobs` (plan without confirm, force without confirm, force with kept box, submit refused, claim skipped) | not run, needs DATABASE_URL |
 | fmt, clippy `-D warnings` | clean |
@@ -27,8 +45,7 @@ No audit table fits per-box outcomes (`credential_audit` has only put/delete). E
 ## Known limits
 - SEC-003 (plan hash binding plan to confirm): skipped.
 - SEC-004 (busybox `rm` behaviour): skipped.
-- Old CLI against a new server sees a plan, prints "removed", and deletes nothing.
-- Postgres tests and a live box are unverified.
+- No `DATABASE_URL` and no Postgres binary in this sandbox: every sqlx test of this round (11 `login_remove`, `login_rpc`, `login_jobs`) is unrun. The migration, the advisory lock and the `MARK` array merge SQL are unexecuted. A live box is unverified.
 - The private-pattern scan has one hit that predates this work, in the fleet-proto envelope_convert test.
 
 ## Decided

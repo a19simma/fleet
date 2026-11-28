@@ -2082,11 +2082,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### 2026-11-28: How does `RemoveLogin` stay safe against old clients, old servers and a Job that starts mid-removal?
 - Why it arose: review found that a `dry_run` flag defaults to execute, so an old server ignores it and deletes the row, an old client skips the plan, and a Job could enqueue between the active check and the row delete.
 - Options: keep `dry_run`; invert it into `confirm`; a durable `removing` state on the row.
-- Answer: `confirm` (default plan only) with a `planned` marker in the plan reply, so a new CLI refuses a server that answers a plan without it. The row carries `login_removing_at`, set under a row lock with the active check inside; enqueue, claim, the fan-out scheduler and `ReportLogin` upserts refuse or skip a removing login. A late Job or store failure clears the state and says files may already be deleted. Known limits: an old CLI against a new server sees a plan and prints "removed" (it deletes nothing); the plan hash and a busybox `rm` hardening are not built.
+- Answer: `confirm` (default plan only) and a separate read-only `PlanLoginRemoval` RPC. A plan sent as a `RemoveLogin` is a real removal on an old server, so an old server answers the new RPC `UNIMPLEMENTED` and the new CLI refuses before any removal call. A `RemoveLogin` without `confirm` is `INVALID_ARGUMENT`. The row carries `login_removing_at`, set under a row lock with the active check inside; enqueue, claim, the fan-out scheduler and `ReportLogin` upserts refuse or skip a removing login. A late Job or store failure clears the state and says files may already be deleted. Known limits: an old CLI against a new server sees a plan and prints "removed" (it deletes nothing); the plan hash and a busybox `rm` hardening are not built.
 - By: agent. Record: ADR-0112 amendment 2026-11-28.
 
 ### 2026-11-28: What can finish a removal that a box cannot complete?
 - Why it arose: an Own Box can never delete through the relay, so a removal that needs every box could never finish.
 - Options: no way out; a re-run only; `--force` that removes the row and reports the boxes that keep files.
 - Answer: a re-run deletes on the pending boxes; `--force` (with `--yes`) removes the row and states which boxes keep files. A sweep may list the login again while such a directory exists. Boxes that are not `ready` count as unreachable for `--force`.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: How do two removals of one login, an Own Box name and a lost box behave?
+- Why it arose: round 2 of review found that two confirms overwrote each other's pending list, `own-` names were told from managed boxes by prefix, a `lost` box pended forever, and a sweep could drop a removing row.
+- Options: a lease on `login_removing_at`; a transaction-scoped advisory lock per user and login for the whole run; keep as is.
+- Answer: the advisory lock, since a lease cannot tell a live run from a finished one and a re-run must not wait. The lock lives in a transaction, so it goes when the server dies. Own Boxes resolve through `own_box` of the same owner. `lost` is dropped like `gone`. `SyncLogins` skips a removing row. A failed run clears the pending list with the state.
 - By: agent. Record: ADR-0112 amendment 2026-11-28.

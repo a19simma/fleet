@@ -2366,6 +2366,9 @@ service FleetLogins {
   rpc SyncLogins(SyncLoginsRequest) returns (SyncLoginsReply);
   // Per-user token. Removes the caller's own login row (ADR-0112).
   rpc RemoveLogin(RemoveLoginRequest) returns (RemoveLoginReply);
+  // Per-user token. Read-only: names the boxes that hold the caller's login and changes nothing.
+  // A server that predates it answers UNIMPLEMENTED, which tells the CLI not to call RemoveLogin.
+  rpc PlanLoginRemoval(PlanLoginRemovalRequest) returns (PlanLoginRemovalReply);
   // Per-user token. Sets the caller's own login cap of parallel Jobs (ADR-0116).
   rpc SetLoginCap(SetLoginCapRequest) returns (ClaudeLoginInfo);
   // Per-user token. Sets how the caller's own login reaches the caller's other boxes (ADR-0121).
@@ -2486,10 +2489,9 @@ message SyncLoginsReply {
   uint32 removed = 1;
 }
 
-// `dry_run` removes nothing and returns the boxes that hold the login in `boxes` (ADR-0132).
-// With `confirm` unset the server only plans: it names the boxes that hold the login and changes
-// nothing. Only `confirm = true` deletes files and rows. `force` needs `confirm` and removes the
-// server row although a box could not delete its directory.
+// Only `confirm = true` deletes files and rows: a request without it is refused, so a client
+// that predates the field cannot trigger a deletion by accident. `force` needs `confirm` and
+// removes the server row although a box could not delete its directory.
 message RemoveLoginRequest {
   reserved 2;
   reserved "dry_run";
@@ -2498,17 +2500,25 @@ message RemoveLoginRequest {
   bool force = 4;
 }
 
-// `boxes` are the boxes whose login directory was deleted, or in a plan the boxes that hold it.
-// `kept` are the boxes whose files stay because the box is an Own Box, offline or busy, or the
-// delete failed. `removed` is true once the server row is gone, which needs `kept` empty unless
-// the request set `force`. `planned` is true on every reply to a request without `confirm`: a
-// server that predates it leaves it false, so a client treats a plan reply without it as a server
-// too old to plan.
+// `boxes` are the boxes whose login directory was deleted. `kept` are the boxes whose files stay
+// because the box is an Own Box, offline or busy, or the delete failed. `removed` is true once
+// the server row is gone, which needs `kept` empty unless the request set `force`.
 message RemoveLoginReply {
+  reserved 4;
+  reserved "planned";
   repeated string boxes = 1;
   repeated string kept = 2;
   bool removed = 3;
-  bool planned = 4;
+}
+
+message PlanLoginRemovalRequest {
+  string name = 1;
+}
+
+// The boxes that hold the login: its login box, the managed boxes with a fan-out copy and the
+// boxes a failed earlier removal left pending.
+message PlanLoginRemovalReply {
+  repeated string boxes = 1;
 }
 
 message ListLoginsRequest {}
