@@ -704,6 +704,24 @@ fn parse_key(name: &str, version: &str) -> Result<(ToolName, Version), ToolsErro
     Ok((name, version))
 }
 
+/// Whether `text` has the shape of a host triple: three or four `-` separated segments of
+/// lowercase letters, digits and `_`, the first starting with a letter and not a release channel.
+/// A pre-release tag such as `beta.1` or `nightly` fails it.
+fn is_host_triple(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let shaped = (3..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        });
+    let arch = parts.first().copied().unwrap_or_default();
+    shaped
+        && arch.starts_with(|c: char| c.is_ascii_lowercase())
+        && !matches!(arch, "beta" | "nightly" | "stable" | "dev")
+}
+
 fn same_inode(handle: &OwnedFd, path: &Path) -> Result<bool, ToolsError> {
     let held = File::from(handle.try_clone().map_err(ToolsError::Io)?)
         .metadata()
@@ -729,12 +747,53 @@ impl ToolCache {
         }
     }
 
-    fn name_dir(&self, name: ToolName) -> PathBuf {
-        self.root.join(INSTALLS_SUBDIR).join(install_dir(name))
+    fn name_dirs(&self, name: ToolName) -> impl Iterator<Item = PathBuf> + '_ {
+        let installs = self.root.join(INSTALLS_SUBDIR);
+        let usable = self.usable_dir(&installs);
+        install_dirs(name)
+            .iter()
+            .map(move |dir| installs.join(dir))
+            .filter(move |dir| usable && self.usable_dir(dir))
     }
 
-    fn entry_path(&self, name: ToolName, version: &Version) -> PathBuf {
-        self.name_dir(name).join(version.as_str())
+    fn entry_path(&self, name: ToolName, version: &Version) -> Option<PathBuf> {
+        if name == ToolName::Rust {
+            return self.rust_toolchain(version);
+        }
+        self.name_dirs(name)
+            .map(|dir| dir.join(version.as_str()))
+            .find(|entry| self.usable_dir(entry))
+    }
+
+    /// The directory of `entry` that goes on the agent `PATH`, canonicalized, or `None`.
+    ///
+    /// Candidates are `entry/bin`, then the entry root, then for `uv` each `uv-*` directory in
+    /// the entry (the archive wraps its files). A candidate counts when it is a real directory
+    /// owned by the install uid without group or other write bits, holds the tool's probe binary
+    /// and resolves inside the cache root. `rust` has only `bin`. The first match wins.
+    pub(crate) fn bin_dir(&self, name: ToolName, entry: &Path) -> Option<PathBuf> {
+        let mut candidates = vec![entry.join("bin")];
+        if name != ToolName::Rust {
+            candidates.push(entry.to_path_buf());
+        }
+        if name == ToolName::Uv {
+            let mut wrapped: Vec<PathBuf> = fs::read_dir(entry)
+                .ok()?
+                .filter_map(Result::ok)
+                .filter(|item| item.file_name().to_string_lossy().starts_with("uv-"))
+                .map(|item| item.path())
+                .collect();
+            wrapped.sort();
+            candidates.extend(wrapped);
+        }
+        let binary = probe_binary(name);
+        candidates.into_iter().find_map(|dir| {
+            let real = fs::canonicalize(&dir).ok()?;
+            let usable = self.usable_dir(&dir)
+                && self.confines(&real)
+                && fs::symlink_metadata(real.join(binary)).is_ok();
+            usable.then_some(real)
+        })
     }
 
     /// Whether `path` resolves, with every symlink followed, to a place inside the cache root.
@@ -750,12 +809,6 @@ impl ToolCache {
             .is_ok_and(|meta| meta.is_dir() && meta.uid() == self.owner && meta.mode() & 0o022 == 0)
     }
 
-    fn usable_entry(&self, name: ToolName, version: &Version) -> bool {
-        self.usable_dir(&self.root.join(INSTALLS_SUBDIR))
-            && self.usable_dir(&self.name_dir(name))
-            && self.usable_dir(&self.entry_path(name, version))
-    }
-
     /// Looks `(name, version)` up.
     ///
     /// A hit needs the name directory and the entry directory to exist, to be real directories
@@ -768,16 +821,9 @@ impl ToolCache {
     /// is not an exact pin.
     pub fn lookup(&self, name: &str, version: &str) -> Result<Option<CacheHit>, ToolsError> {
         let (name, version) = parse_key(name, version)?;
-        if name == ToolName::Rust {
-            return Ok(self.rust_toolchain(&version).map(|path| CacheHit { path }));
-        }
-        if self.usable_entry(name, &version) {
-            Ok(Some(CacheHit {
-                path: self.entry_path(name, &version),
-            }))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .entry_path(name, &version)
+            .map(|path| CacheHit { path }))
     }
 
     fn rust_toolchain(&self, version: &Version) -> Option<PathBuf> {
@@ -787,22 +833,29 @@ impl ToolCache {
             return None;
         }
         let prefix = format!("{version}-");
-        let mut found: Vec<PathBuf> = fs::read_dir(&toolchains)
+        let mut found = fs::read_dir(&toolchains)
             .ok()?
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-            .map(|entry| entry.path())
-            .collect();
-        found.sort();
-        let path = found.into_iter().next()?;
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix(&prefix)
+                    .is_some_and(is_host_triple)
+            })
+            .map(|entry| entry.path());
+        let path = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
         self.usable_dir(&path).then_some(path)
     }
 
     fn open_entry(&self, name: ToolName, version: &Version) -> Result<OwnedFd, ToolsError> {
-        if !self.usable_entry(name, version) {
-            return Err(ToolsError::NotCached);
-        }
-        rustix::fs::open(self.entry_path(name, version), dir_flags(), Mode::empty())
+        let path = self
+            .entry_path(name, version)
+            .ok_or(ToolsError::NotCached)?;
+        rustix::fs::open(path, dir_flags(), Mode::empty())
             .map_err(|errno| ToolsError::Io(errno.into()))
     }
 
@@ -838,7 +891,10 @@ impl ToolCache {
         between();
         rustix::fs::flock(&dir, FlockOperation::LockShared)
             .map_err(|errno| ToolsError::Io(errno.into()))?;
-        if !same_inode(&dir, &self.entry_path(name, &version))? {
+        let current = self
+            .entry_path(name, &version)
+            .ok_or(ToolsError::NotCached)?;
+        if !same_inode(&dir, &current)? {
             return Err(ToolsError::NotCached);
         }
         Ok(UseLease { _dir: dir })
@@ -880,7 +936,10 @@ impl ToolCache {
     }
 
     fn last_used(&self, name: ToolName, version: &Version) -> u64 {
-        let path = self.entry_path(name, version).join(LAST_USED_FILE);
+        let Some(entry) = self.entry_path(name, version) else {
+            return 0;
+        };
+        let path = entry.join(LAST_USED_FILE);
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return 0;
         };
@@ -894,7 +953,7 @@ impl ToolCache {
     }
 
     fn entry_size(&self, name: ToolName, version: &Version) -> u64 {
-        let mut stack = vec![self.entry_path(name, version)];
+        let mut stack: Vec<PathBuf> = self.entry_path(name, version).into_iter().collect();
         let mut visited = 0usize;
         let mut total: u64 = 0;
         while let Some(dir) = stack.pop() {
@@ -931,29 +990,46 @@ impl ToolCache {
         }
     }
 
-    fn scan(&self) -> Vec<(u64, ToolName, Version, u64)> {
-        let mut found = Vec::new();
-        for name in ToolName::ALL {
-            let name_dir = self.name_dir(name);
-            if !self.usable_dir(&name_dir) {
+    /// Renames each legacy `root/<name>/` directory, the pre-`installs/` layout, to an aside
+    /// directory for [`ToolCache::sweep_aside`] to delete. Nothing reads those directories.
+    fn sweep_legacy(&self) {
+        for (serial, name) in ToolName::ALL.into_iter().enumerate() {
+            if name == ToolName::Rust {
                 continue;
             }
-            let Ok(read) = fs::read_dir(&name_dir) else {
-                continue;
-            };
-            for item in read.flatten() {
-                let Some(version) = item
-                    .file_name()
-                    .to_str()
-                    .and_then(|raw| Version::new(raw).ok())
-                else {
+            let legacy = self.root.join(name.as_str());
+            if fs::symlink_metadata(&legacy).is_ok_and(|meta| meta.is_dir()) {
+                let aside = self
+                    .root
+                    .join(format!("{ASIDE_PREFIX}legacy-{}-{serial}", name.as_str()));
+                let _ = fs::rename(&legacy, &aside);
+            }
+        }
+    }
+
+    /// Every evictable entry. `rust` is never listed: its toolchain lives under `rustup/`,
+    /// shared with `cargo/`, and stays until the whole cache is rebuilt.
+    fn scan(&self) -> Vec<(u64, ToolName, Version, u64)> {
+        let mut found = Vec::new();
+        for name in ToolName::ALL.into_iter().filter(|n| *n != ToolName::Rust) {
+            for name_dir in self.name_dirs(name) {
+                let Ok(read) = fs::read_dir(&name_dir) else {
                     continue;
                 };
-                if !self.usable_entry(name, &version) {
-                    continue;
+                for item in read.flatten() {
+                    let Some(version) = item
+                        .file_name()
+                        .to_str()
+                        .and_then(|raw| Version::new(raw).ok())
+                    else {
+                        continue;
+                    };
+                    if self.entry_path(name, &version).as_deref() != Some(item.path().as_path()) {
+                        continue;
+                    }
+                    let size = self.entry_size(name, &version);
+                    found.push((self.last_used(name, &version), name, version, size));
                 }
-                let size = self.entry_size(name, &version);
-                found.push((self.last_used(name, &version), name, version, size));
             }
         }
         found.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
@@ -974,7 +1050,10 @@ impl ToolCache {
         if rustix::fs::flock(&dir, FlockOperation::NonBlockingLockExclusive).is_err() {
             return Ok(false);
         }
-        if !same_inode(&dir, &self.entry_path(name, version))? {
+        let Some(current) = self.entry_path(name, version) else {
+            return Ok(false);
+        };
+        if !same_inode(&dir, &current)? {
             return Ok(false);
         }
         let aside = self.root.join(format!(
@@ -982,7 +1061,7 @@ impl ToolCache {
             name.as_str(),
             version.as_str()
         ));
-        fs::rename(self.entry_path(name, version), &aside).map_err(ToolsError::Io)?;
+        fs::rename(&current, &aside).map_err(ToolsError::Io)?;
         drop(dir);
         fs::remove_dir_all(&aside).map_err(ToolsError::Io)?;
         Ok(true)
@@ -996,13 +1075,16 @@ impl ToolCache {
     /// held by a [`UseLease`] fails the non-blocking exclusive lock and is skipped, never waited
     /// on. A removed entry is renamed to `root/.evicting-*` and then deleted, so a crash leaves
     /// either the whole entry or an aside directory that the next pass sweeps. One pass visits
-    /// each entry once and walks at most [`MAX_ENTRY_WALK`] items per entry. Writer only.
+    /// each entry once and walks at most [`MAX_ENTRY_WALK`] items per entry. The first step moves
+    /// the legacy `root/<name>/` directories aside for deletion. `rust` is never evicted. Writer
+    /// only.
     ///
     /// # Errors
     ///
     /// Returns [`ToolsError::Io`] when a rename or delete fails; entries removed before the
     /// failure stay removed.
     pub fn evict(&self, limits: CacheLimits) -> Result<EvictReport, ToolsError> {
+        self.sweep_legacy();
         self.sweep_aside();
         let entries = self.scan();
         let mut total: u64 = entries.iter().fold(0, |acc, e| acc.saturating_add(e.3));
@@ -1033,17 +1115,43 @@ impl ToolCache {
 /// `installs/<install dir>/<version>` (`MISE_DATA_DIR` is the cache root).
 pub const INSTALLS_SUBDIR: &str = "installs";
 
-/// The directory name mise gives `name` under [`INSTALLS_SUBDIR`].
+/// The directory names mise may give `name` under [`INSTALLS_SUBDIR`], in probe order.
 ///
-/// Core tools use their own name. `cargo-nextest` resolves to the aqua backend, and mise names
-/// that install directory after the backend id with `:` and `/` turned into `-`. Inferred, not
-/// part of the design: `jq`, `just` and `uv` also resolve to aqua and so use a prefixed name that
-/// no live install has confirmed; they keep their wire name here.
+/// mise names the directory after the spelling the tool was configured with, kebab-cased: a
+/// registry short name gives `<name>`, a full backend id such as `aqua:jqlang/jq` gives
+/// `aqua-jqlang-jq`. The first install of `cargo-nextest` on a live box produced the aqua name
+/// although the config used the short name, so the aqua-derived name is probed first and the
+/// wire name second. Core tools (`node`, `python`, `go`, `java`) use their own name. Inferred,
+/// not part of the design: the aqua names of `jq`, `just` and `uv` follow the `cargo-nextest`
+/// pattern and no live install has confirmed them.
 #[must_use]
-pub const fn install_dir(name: ToolName) -> &'static str {
+pub const fn install_dirs(name: ToolName) -> &'static [&'static str] {
     match name {
-        ToolName::CargoNextest => "aqua-nextest-rs-nextest-cargo-nextest",
-        other => other.as_str(),
+        ToolName::CargoNextest => &["aqua-nextest-rs-nextest-cargo-nextest", "cargo-nextest"],
+        ToolName::Jq => &["aqua-jqlang-jq", "jq"],
+        ToolName::Just => &["aqua-casey-just", "just"],
+        ToolName::Uv => &["aqua-astral-sh-uv", "uv"],
+        ToolName::Node => &["node"],
+        ToolName::Python => &["python"],
+        ToolName::Go => &["go"],
+        ToolName::Java => &["java"],
+        ToolName::Rust => &["rust"],
+    }
+}
+
+/// The binary a bin directory of `name` must hold, checked before the directory is used.
+#[must_use]
+pub const fn probe_binary(name: ToolName) -> &'static str {
+    match name {
+        ToolName::Node => "node",
+        ToolName::Python => "python3",
+        ToolName::Go => "go",
+        ToolName::Java => "java",
+        ToolName::Jq => "jq",
+        ToolName::Just => "just",
+        ToolName::Uv => "uv",
+        ToolName::Rust => "cargo",
+        ToolName::CargoNextest => "cargo-nextest",
     }
 }
 
@@ -1052,18 +1160,23 @@ pub const fn install_dir(name: ToolName) -> &'static str {
 pub const fn entry_shape(name: ToolName) -> &'static str {
     match name {
         ToolName::Rust => "rustup/toolchains/<version>-<triple>",
-        ToolName::CargoNextest => "installs/aqua-nextest-rs-nextest-cargo-nextest/<version>",
+        ToolName::CargoNextest => {
+            "installs/{aqua-nextest-rs-nextest-cargo-nextest,cargo-nextest}/<version>"
+        }
+        ToolName::Jq => "installs/{aqua-jqlang-jq,jq}/<version>",
+        ToolName::Just => "installs/{aqua-casey-just,just}/<version>",
+        ToolName::Uv => "installs/{aqua-astral-sh-uv,uv}/<version>",
         _ => "installs/<tool>/<version>",
     }
 }
 
-/// The fixed shape of the directory `build_agent_path` puts on the agent `PATH` for `name`.
+/// The fixed shape of the directories probed for the binaries of `name`, for a log line.
 #[must_use]
 pub const fn bin_shape(name: ToolName) -> &'static str {
     match name {
         ToolName::Rust => "rustup/toolchains/<version>-<triple>/bin",
-        ToolName::CargoNextest => "installs/aqua-nextest-rs-nextest-cargo-nextest/<version>",
-        _ => "installs/<tool>/<version>/bin",
+        ToolName::Uv => "<entry>/{bin,.,uv-*}",
+        _ => "<entry>/{bin,.}",
     }
 }
 

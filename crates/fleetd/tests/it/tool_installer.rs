@@ -58,6 +58,7 @@ case "$1" in
     if [ -f "$st/cache" ]; then
       cache=$(cat "$st/cache")
       mkdir -p "$cache/installs/jq/1.7.1/bin"
+touch "$cache/installs/jq/1.7.1/bin/jq"
       chmod 755 "$cache/installs" "$cache/installs/jq" "$cache/installs/jq/1.7.1" "$cache/installs/jq/1.7.1/bin"
     fi
     exit "$(cat "$st/start.rc" 2>/dev/null || echo 0)"
@@ -598,6 +599,7 @@ async fn a_cache_hit_starts_no_unit() {
     let fx = Fx::new();
     let bin = fx.cache.join("installs/jq/1.7.1/bin");
     fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("jq"), b"").unwrap();
     for dir in [
         fx.cache.join("installs"),
         fx.cache.join("installs/jq"),
