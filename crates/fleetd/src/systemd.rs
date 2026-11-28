@@ -194,7 +194,8 @@ fn exact_egress_hosts(config: &Config) -> Vec<String> {
 }
 
 /// The production [`ToolInstaller`]: `Some` only when the config selects the systemd launcher
-/// and holds valid `[mise]` pins, else `None` and every missing tool fails the pre-flight.
+/// and sets `tool_cache_uid` or holds valid `[mise]` pins, else `None` and every missing tool
+/// fails the pre-flight.
 ///
 /// `services` are the job socket services the install unit may select (only the egress proxy is
 /// accepted for it), `hosts` receives the job id and the install hosts before the unit starts.

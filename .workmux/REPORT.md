@@ -35,3 +35,13 @@ Drop the box-side pin requirement; install what the Profile names. Kept: registr
 
 ## Test run
 `cargo nextest run -p fleetd`: 2549 passed, 9 failed. Four failures were in `tool_installer` and came from this change (the installer gate needed `tool_cache_uid` or `[mise]`); fixed and rerun green (82/82 in the `tools` and `tool_installer` filter). The five left are environmental on this agent host, not from this change: two need `DATABASE_URL`, three spawn `kill`/`setsid` and fail with `NotFound` (`bg_command` x2, `a_setsid_descendant...`). Not rerun on main to confirm they fail there too.
+
+## Review fixes (second commit)
+1. `deploy/tests/__pycache__/*.pyc` removed from git, `__pycache__/` ignored.
+2. `mise.lock` check uses `symlink_metadata` and a regular file (test: a symlinked lockfile stays unlocked).
+3. Install child runs after `env_clear()` with `install_env`: keeps `HOME`, `MISE_SAFE`, `MISE_DATA_DIR`, `MISE_CACHE_DIR`, `MISE_STATE_DIR`, `MISE_RUSTUP_HOME`, `MISE_CARGO_HOME`, `MISE_CONFIG_FILE` from the unit env (the set the install unit defines); sets `PATH` to the system tail, `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE` to `/dev/null`, `MISE_CEILING_PATHS` to the job dir, `MISE_TRUSTED_CONFIG_PATHS` to the job `mise.toml`; proxy vars as before. Tests: pure env test and a spawned child that sees no inherited `CARGO_HOME`. Unverified: mise on a live box with this reduced env.
+4. The absent-binary test now calls `exec_tool_install` with a missing path argument; the subcommand test that read the host path is gone.
+5. `verify_mise_unpinned` requires the owner exec bit (`ToolsError::NotExecutable`, tested).
+6. Stale docs fixed: `jobs.rs`, `systemd.rs`, `runner/preflight.rs`, `tools.rs`, `config.rs`, `deploy/README.md` (tool_cache_uid alone enables the preflight; dropped the stale `--locked` unverified claim).
+Deferred, logged in `docs/decisions.md` (By: agent): SEC-001 no run-time hash of mise, SEC-002 unlocked installs with no checksums; both close before beta or real user data.
+Tests: 227 fleetd tests in the tool, config and preflight filters pass; clippy clean; sandbox image Python tests pass. Full fleetd suite not rerun.

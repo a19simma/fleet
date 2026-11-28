@@ -10,8 +10,9 @@
 //! whatever the parent environment held ([`apply_agent_path_env`]). A job without tools never
 //! passes through here, so its environment is unchanged.
 //!
-//! Nothing here is verified on a live box. No production [`ToolInstaller`] exists yet: a box
-//! with `[mise]` configured serves cache hits and fails every miss.
+//! Nothing here is verified on a live box. A box with `tool_cache_uid` set and the systemd
+//! launcher installs misses through the production [`ToolInstaller`]; any other box serves cache
+//! hits and fails every miss.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

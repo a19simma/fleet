@@ -1109,9 +1109,10 @@ fn ask_wiring(
     )))
 }
 
-/// The tool pre-flight of a box: `None` without a `[mise]` table, so every tool profile fails
-/// with the fixed message. With one it reads the cache `/var/lib/fleet/tools` as
-/// `tool_cache_uid` and installs misses through [`select_tool_installer`], which exists only
+/// The tool pre-flight of a box: `None` without `tool_cache_uid` and without a `[mise]` table, so
+/// every tool profile fails with the fixed message. With `tool_cache_uid` alone, or with the
+/// table and the uid, it reads the cache `/var/lib/fleet/tools` as that uid and installs misses
+/// through [`select_tool_installer`], which exists only
 /// with the systemd launcher.
 ///
 /// # Errors

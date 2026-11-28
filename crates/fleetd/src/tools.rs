@@ -1,8 +1,8 @@
 //! Verification of the bundled mise binary before its first run (ADR-0048).
 //!
-//! The pins live in Box config as [`MisePinsConfig`]. [`verify_mise`] checks the sha256 pin and
+//! The pins live in Box config as [`MisePinsConfig`] and are optional. [`verify_mise`] checks the sha256 pin and
 //! the minisign signature of the binary with the key the UPD-2 loader accepts
-//! ([`crate::update::load_trust_root`]), and only then returns a [`VerifiedMise`]. Nothing here
+//! ([`crate::update::load_trust_root`]), and only then returns a [`VerifiedMise`]. A box with no pins uses [`verify_mise_unpinned`], which checks owner and mode. Nothing here
 //! runs mise or installs a tool.
 //!
 //! [`tool_hosts`] derives the exact hosts an install may reach from the closed tool registry,
@@ -73,6 +73,8 @@ pub enum ToolsError {
         /// The uid required.
         expected: u32,
     },
+    /// The binary has no owner execute bit.
+    NotExecutable,
     /// The binary is larger than the cap.
     TooLarge,
     /// The binary hashes to a different sha256 than the pin.
@@ -112,6 +114,7 @@ impl fmt::Display for ToolsError {
             Self::Owner { found, expected } => {
                 write!(f, "mise binary owned by uid {found}, expected {expected}")
             }
+            Self::NotExecutable => f.write_str("mise binary is not executable"),
             Self::TooLarge => f.write_str("mise binary exceeds the size cap"),
             Self::ShaMismatch => f.write_str("mise binary does not match the pinned sha256"),
             Self::Signature(why) => write!(f, "mise signature refused: {why}"),
@@ -308,6 +311,9 @@ pub fn verify_mise_unpinned(binary: &Path, expected_owner: u32) -> Result<PathBu
         return Err(ToolsError::NotRegular);
     }
     check_owner_and_mode(&meta, expected_owner)?;
+    if meta.mode() & 0o100 == 0 {
+        return Err(ToolsError::NotExecutable);
+    }
     if meta.len() > MAX_MISE_BYTES {
         return Err(ToolsError::TooLarge);
     }

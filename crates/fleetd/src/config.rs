@@ -287,8 +287,9 @@ pub struct Config {
     /// the signed manifest` when the file sets
     /// `update_hosts`.
     pub warnings: Vec<&'static str>,
-    /// Pins for the bundled mise binary, the `[mise]` table. Config file only, unknown keys
-    /// refused. Use [`Config::mise_pins`] to validate them.
+    /// Pins for the bundled mise binary, the `[mise]` table, optional: `tool_cache_uid` alone
+    /// enables the tool preflight and the binary is then checked by owner and mode. Config file
+    /// only, unknown keys refused. Use [`Config::mise_pins`] to validate them.
     pub mise: Option<MisePinsConfig>,
     /// Uid that owns the tool cache `/var/lib/fleet/tools`, the install uid the agent side
     /// reads the cache as. Env `FLEETD_TOOL_CACHE_UID` wins over the file key. Required when

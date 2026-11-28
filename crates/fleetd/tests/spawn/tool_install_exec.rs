@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use fleetd::agent_exec::{
     TOOL_INSTALL_ARGS, TOOL_INSTALL_ARGS_UNLOCKED, ToolInstallError, apply_proxy_env,
-    exec_tool_install, run_tool_install,
+    exec_tool_install, install_env, run_tool_install,
 };
 use fleetd::jobsock::{
     JobContext, JobSocket, Limits, Peer, PeerId, ServeFuture, Service, ServiceName, Services,
@@ -266,14 +266,78 @@ fn run_binary(config: &str, id: &str) -> (Option<i32>, String, String) {
 }
 
 #[test]
-fn the_subcommand_exits_2_with_a_fixed_message_when_the_bundled_mise_is_absent() {
-    let (code, stdout, stderr) = run_binary("", ID);
-    assert_eq!(code, Some(2), "{stderr}");
-    assert_eq!(stdout, "");
+fn a_missing_bundled_mise_is_unverified_with_a_fixed_message() {
+    let dir = run_dir();
+    let err = exec_tool_install(dir.path(), ID, &dir.path().join("absent"), None, 0);
+    assert_eq!(err, ToolInstallError::Unverified);
+    assert_eq!(err.to_string(), "bundled mise failed verification");
+}
+
+#[test]
+fn the_install_env_keeps_only_what_mise_needs_and_pins_the_config_search() {
+    let os = |text: &str| std::ffi::OsString::from(text);
+    let vars = [
+        ("HOME", "/h"),
+        ("MISE_SAFE", "1"),
+        ("MISE_DATA_DIR", "/d"),
+        ("MISE_CONFIG_FILE", "/run/fleet/j/mise.toml"),
+        ("PATH", "/evil"),
+        ("LD_PRELOAD", "/x.so"),
+        ("MISE_ENV", "evil"),
+        ("MISE_GLOBAL_CONFIG_FILE", "/evil"),
+    ]
+    .map(|(name, value)| (os(name), os(value)));
+    let job = Path::new("/run/fleet/j");
+    let env = install_env(vars, job);
+    let get = |name: &str| env.get(&os(name)).map(|v| v.to_string_lossy().into_owned());
+    assert_eq!(get("HOME").as_deref(), Some("/h"));
+    assert_eq!(get("MISE_SAFE").as_deref(), Some("1"));
+    assert_eq!(get("MISE_DATA_DIR").as_deref(), Some("/d"));
+    assert_eq!(get("PATH").as_deref(), Some("/usr/local/bin:/usr/bin:/bin"));
+    assert_eq!(get("MISE_GLOBAL_CONFIG_FILE").as_deref(), Some("/dev/null"));
+    assert_eq!(get("MISE_SYSTEM_CONFIG_FILE").as_deref(), Some("/dev/null"));
+    assert_eq!(get("MISE_CEILING_PATHS").as_deref(), Some("/run/fleet/j"));
     assert_eq!(
-        stderr,
-        "fleetd tool-install-exec: bundled mise failed verification\n"
+        get("MISE_TRUSTED_CONFIG_PATHS").as_deref(),
+        Some("/run/fleet/j/mise.toml")
     );
+    assert_eq!(get("LD_PRELOAD"), None);
+    assert_eq!(get("MISE_ENV"), None);
+}
+
+#[test]
+fn the_child_runs_in_a_cleared_environment() {
+    let dir = run_dir();
+    let out = dir.path().join("seen");
+    let program = script(
+        dir.path(),
+        &format!(
+            "printf '%s|%s' \"${{CARGO_HOME-unset}}\" \"$MISE_CEILING_PATHS\" > {}",
+            out.display()
+        ),
+    );
+    assert_eq!(
+        run_tool_install(dir.path(), ID, &program, ephemeral()).unwrap(),
+        0
+    );
+    let seen = fs::read_to_string(&out).unwrap();
+    assert!(seen.starts_with("unset|"), "{seen}");
+    assert!(seen.ends_with(ID), "{seen}");
+}
+
+#[test]
+fn a_symlinked_lockfile_does_not_turn_locked_on() {
+    let dir = run_dir();
+    let real = dir.path().join("real.lock");
+    fs::write(&real, "").unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join(ID).join("mise.lock")).unwrap();
+    let out = dir.path().join("seen");
+    let program = script(
+        dir.path(),
+        &format!("printf '%s' \"$*\" > {}", out.display()),
+    );
+    run_tool_install(dir.path(), ID, &program, ephemeral()).unwrap();
+    assert_eq!(fs::read_to_string(&out).unwrap(), "install");
 }
 
 #[test]

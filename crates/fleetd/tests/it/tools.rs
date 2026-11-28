@@ -487,6 +487,11 @@ fn an_unpinned_binary_passes_on_owner_and_mode_and_fails_on_a_wrong_owner_or_a_w
         verify_mise_unpinned(&fx.binary, fx.owner()),
         Err(ToolsError::Writable { .. })
     ));
+    fs::set_permissions(&fx.binary, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        verify_mise_unpinned(&fx.binary, fx.owner()),
+        Err(ToolsError::NotExecutable)
+    ));
 }
 
 #[test]

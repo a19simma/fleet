@@ -665,8 +665,50 @@ pub fn exec_tool_install(
     }
 }
 
-/// Runs `program install`, with `--locked` only when `run_dir/<id>/mise.lock` exists, with the proxy variables of an egress [`Forwarder`] bound on
-/// `addr`, and returns the exit code. The forwarder is dropped before this returns.
+/// Variables the install child keeps from the unit environment, because mise needs them to run.
+const INSTALL_KEEP_ENV: [&str; 8] = [
+    "MISE_SAFE",
+    "HOME",
+    "MISE_DATA_DIR",
+    "MISE_CACHE_DIR",
+    "MISE_STATE_DIR",
+    "MISE_RUSTUP_HOME",
+    "MISE_CARGO_HOME",
+    "MISE_CONFIG_FILE",
+];
+
+/// The whole environment of the install child, built from the unit environment `vars`.
+///
+/// Only [`INSTALL_KEEP_ENV`] survives. `PATH` is [`SYSTEM_PATH_TAIL`]. Global and system mise
+/// config are `/dev/null`, mise stops searching at `job_dir`, and only `job_dir/mise.toml` is
+/// trusted. Proxy variables are added later by [`apply_proxy_env`].
+#[doc(hidden)]
+pub fn install_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    job_dir: &Path,
+) -> std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let mut env: std::collections::BTreeMap<_, _> = vars
+        .into_iter()
+        .filter(|(name, _)| INSTALL_KEEP_ENV.iter().any(|keep| name == keep))
+        .collect();
+    let mut set = |name: &str, value: &std::ffi::OsStr| {
+        env.insert(name.into(), value.to_owned());
+    };
+    set("PATH", SYSTEM_PATH_TAIL.as_ref());
+    set("MISE_GLOBAL_CONFIG_FILE", "/dev/null".as_ref());
+    set("MISE_SYSTEM_CONFIG_FILE", "/dev/null".as_ref());
+    set("MISE_CEILING_PATHS", job_dir.as_os_str());
+    set(
+        "MISE_TRUSTED_CONFIG_PATHS",
+        job_dir.join(crate::tools::MISE_TOML_FILE).as_os_str(),
+    );
+    env
+}
+
+/// Runs `program install` in the environment of [`install_env`] and returns the exit code.
+///
+/// `--locked` is passed only when `run_dir/<id>/mise.lock` is a regular file. The proxy variables
+/// name an egress [`Forwarder`] bound on `addr`. The forwarder is dropped before this returns.
 ///
 /// # Errors
 ///
@@ -687,8 +729,13 @@ pub fn run_tool_install(
     let forwarder = Forwarder::start_on(addr, socket, uid, ForwardLimits::default())
         .map_err(|err| ToolInstallError::Listen(err.kind()))?;
     let proxy = format!("http://127.0.0.1:{}", forwarder.port());
+    let job_dir = run_dir.join(id);
     let mut command = Command::new(program);
-    if run_dir.join(id).join(MISE_LOCK_FILE).is_file() {
+    command.env_clear();
+    command.envs(install_env(std::env::vars_os(), &job_dir));
+    let locked = fs::symlink_metadata(job_dir.join(MISE_LOCK_FILE))
+        .is_ok_and(|meta| meta.file_type().is_file());
+    if locked {
         command.args(TOOL_INSTALL_ARGS);
     } else {
         command.args(TOOL_INSTALL_ARGS_UNLOCKED);
