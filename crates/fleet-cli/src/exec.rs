@@ -1,5 +1,13 @@
-//! `fleet exec [JOB_ID] [--as-admin]`: opens a shell in the caller's Managed Box or in one of its
-//! running Jobs (ADR-0090, ADR-0096).
+//! `fleet exec [JOB_ID] [--as-admin] [-c COMMAND]`: opens a shell in the caller's Managed Box or in
+//! one of its running Jobs (ADR-0090, ADR-0096).
+//!
+//! With `--command` the same shell session runs one command line and exits with its status. The
+//! CLI sends the line, then a bare `exit`, which keeps the status of the last command. It needs
+//! no terminal, never starts the picker, and refuses several targets unless `--box` or a job id
+//! names one: `--box` selects that box's home. A wall-clock limit (`--timeout`) and a total
+//! output cap end the session with a non-zero status and fixed text on standard error. The shell
+//! is a PTY, so the output carries its echo of the command and its prompts. No byte of the
+//! command or its output is logged, and the terminal reset sequence is not written.
 //!
 //! `ListShellTargets` supplies the choices. One target, or an explicit job id, skips the picker.
 //! Several targets without a terminal on standard input refuse with fixed text. Every printed
@@ -56,10 +64,21 @@ const MAX_DIMENSION: u32 = 1000;
 const DEFAULT_COLS: u32 = 80;
 const DEFAULT_ROWS: u32 = 24;
 const MAX_ANSWER_BYTES: usize = 16;
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const MAX_TIMEOUT_SECS: u64 = 600;
+const COMMAND_MAX: usize = 16 * 1024;
+pub(crate) const ONE_SHOT_OUTPUT_MAX: usize = 1024 * 1024;
 
 const NO_TARGETS: &str = "you have no ready box or running job to open, run: fleet box status";
 const NEEDS_TERMINAL: &str =
     "several shell targets and no terminal on standard input, name a job: fleet exec <job-id>";
+const NEEDS_TARGET: &str =
+    "several shell targets, name one: fleet exec --box <name> -c <command>, or a job id";
+const EMPTY_COMMAND: &str = "the command is empty";
+const COMMAND_TOO_LONG: &str = "the command is longer than 16 KiB";
+const COMMAND_NUL: &str = "the command contains a NUL byte";
+const TIMED_OUT: &str = "the command did not finish within the time limit";
+const OUTPUT_CAPPED: &str = "the command output passed the size limit and was cut off";
 const NOT_CHOSEN: &str = "no shell target chosen";
 const NO_JOB: &str = "no running job with that id in your box";
 const NO_BOX: &str = "you have no box, run: fleet box add";
@@ -102,6 +121,68 @@ pub struct ExecArgs {
     /// control strings and reply-eliciting sequences.
     #[arg(long)]
     pub raw_output: bool,
+    /// Run this command line in the shell, print its output and exit with its status. Needs no
+    /// terminal and never starts the picker: with several targets, name one with `--box` or a job
+    /// id.
+    #[arg(
+        short = 'c',
+        long = "command",
+        value_name = "CMD",
+        value_parser = parse_command,
+        allow_hyphen_values = true
+    )]
+    pub command: Option<String>,
+    /// Seconds a `--command` run may take before the session ends with a non-zero status.
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "command",
+        default_value_t = DEFAULT_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECS)
+    )]
+    pub timeout: u64,
+}
+
+fn parse_command(text: &str) -> Result<String, &'static str> {
+    if text.trim().is_empty() {
+        Err(EMPTY_COMMAND)
+    } else if text.len() > COMMAND_MAX {
+        Err(COMMAND_TOO_LONG)
+    } else if text.contains('\0') {
+        Err(COMMAND_NUL)
+    } else {
+        Ok(text.to_owned())
+    }
+}
+
+fn command_input(command: &str) -> Vec<u8> {
+    format!("{command}\nexit\n").into_bytes()
+}
+
+/// Limits of a `--command` run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OneShot {
+    pub(crate) timeout: Duration,
+    pub(crate) max_output: usize,
+}
+
+struct NoPicker;
+
+impl Picker for NoPicker {
+    fn pick(&mut self, _: &[String]) -> Result<Option<usize>, CliError> {
+        Err(CliError::Refused(NEEDS_TARGET))
+    }
+}
+
+fn one_shot_target(mut entries: Vec<Entry>, box_name: Option<&str>) -> Result<Entry, CliError> {
+    match box_name {
+        Some(wanted) => entries
+            .into_iter()
+            .find(|entry| entry.box_name == wanted && entry.job_id.is_none())
+            .ok_or(CliError::Refused(NO_TARGETS)),
+        None if entries.len() > 1 => Err(CliError::Refused(NEEDS_TARGET)),
+        None => entries.pop().ok_or(CliError::Refused(NO_TARGETS)),
+    }
 }
 
 impl ExecArgs {
@@ -407,6 +488,7 @@ pub(crate) struct Settings {
     pub(crate) deadline: Option<Duration>,
     pub(crate) filter_output: bool,
     pub(crate) claude_link: bool,
+    pub(crate) one_shot: Option<OneShot>,
 }
 
 const FRAME_TOO_LARGE: &str = "the shell sent an oversized frame";
@@ -539,6 +621,8 @@ struct Display<O> {
     out: O,
     filter: Option<OutputFilter>,
     link: Option<LinkScanner>,
+    cap: Option<usize>,
+    written: usize,
 }
 
 impl<O: AsyncWrite + Unpin> Display<O> {
@@ -547,6 +631,8 @@ impl<O: AsyncWrite + Unpin> Display<O> {
             out,
             filter: settings.filter_output.then(OutputFilter::default),
             link: (settings.claude_link && settings.interactive).then(LinkScanner::default),
+            cap: settings.one_shot.map(|one_shot| one_shot.max_output),
+            written: 0,
         }
     }
 
@@ -556,6 +642,17 @@ impl<O: AsyncWrite + Unpin> Display<O> {
         }
         let filtered = self.filter.as_mut().map(|filter| filter.feed(bytes));
         let shown = filtered.as_deref().unwrap_or(bytes);
+        if let Some(cap) = self.cap {
+            let room = cap.saturating_sub(self.written);
+            if shown.len() > room {
+                self.out
+                    .write_all(shown.get(..room).unwrap_or_default())
+                    .await?;
+                self.out.flush().await?;
+                return Err(CliError::Refused(OUTPUT_CAPPED));
+            }
+            self.written += shown.len();
+        }
         if !shown.is_empty() {
             self.out.write_all(shown).await?;
             if let Some(url) = self.link.as_mut().and_then(|scanner| scanner.feed(shown)) {
@@ -570,8 +667,10 @@ impl<O: AsyncWrite + Unpin> Display<O> {
         if let Some(filter) = self.filter.as_mut() {
             filter.finish();
         }
-        let _ = self.out.write_all(TERMINAL_RESET).await;
-        let _ = self.out.flush().await;
+        if self.cap.is_none() {
+            let _ = self.out.write_all(TERMINAL_RESET).await;
+            let _ = self.out.flush().await;
+        }
     }
 }
 
@@ -772,7 +871,13 @@ where
         typed_ahead,
         ahead_by: None,
     };
-    let result = relay(&mut inbound, &frames, &mut guard, &mut display, &mut flow).await;
+    let relayed = relay(&mut inbound, &frames, &mut guard, &mut display, &mut flow);
+    let result = match settings.one_shot {
+        Some(one_shot) => tokio::time::timeout(one_shot.timeout, relayed)
+            .await
+            .unwrap_or(Err(CliError::Refused(TIMED_OUT))),
+        None => relayed.await,
+    };
     if flow.opened {
         display.reset().await;
     }
@@ -891,8 +996,10 @@ where
         job_id,
         as_admin,
         box_name,
+        command,
         ..
     } = args;
+    let typed_ahead = command.as_deref().map(command_input).unwrap_or_default();
     let chosen = match job_id {
         Some(job_id) if !as_admin => Chosen {
             box_name: String::new(),
@@ -909,17 +1016,21 @@ where
             .ok_or(CliError::Refused(NO_JOB))?,
         None => {
             let mut entries = list(client, as_admin, settings.deadline).await?;
-            if let Some(wanted) = &box_name {
-                entries.retain(|entry| &entry.box_name == wanted);
-            }
-            let entry = select(entries, scrub, settings.interactive, picker)?;
+            let entry = if command.is_some() {
+                one_shot_target(entries, box_name.as_deref())?
+            } else {
+                if let Some(wanted) = &box_name {
+                    entries.retain(|entry| &entry.box_name == wanted);
+                }
+                select(entries, scrub, settings.interactive, picker)?
+            };
             Chosen {
                 box_name: entry.box_name,
                 job_id: entry.job_id,
             }
         }
     };
-    session(client, (&chosen, as_admin), settings, console, Vec::new()).await
+    session(client, (&chosen, as_admin), settings, console, typed_ahead).await
 }
 
 /// Opens the caller's own box home, sends `typed_ahead` as the first input and runs the shell
@@ -953,6 +1064,7 @@ pub(crate) async fn open_home(
         deadline,
         filter_output: true,
         claude_link: true,
+        one_shot: None,
     };
     session(client, (&chosen, false), settings, console, typed_ahead).await
 }
@@ -1091,6 +1203,24 @@ pub(crate) async fn command(
     (tty, deadline): (bool, Option<Duration>),
     (stdin, out): (&mut impl Read, &mut impl Write),
 ) -> Result<(), CliError> {
+    if args.command.is_some() {
+        let console = Console {
+            term: system::SystemTerminal::new(false),
+            input: || mpsc::channel(1).1,
+            output: tokio::io::stdout(),
+        };
+        let settings = Settings {
+            interactive: false,
+            deadline,
+            filter_output: args.filters_output(),
+            claude_link: false,
+            one_shot: Some(OneShot {
+                timeout: Duration::from_secs(args.timeout),
+                max_output: ONE_SHOT_OUTPUT_MAX,
+            }),
+        };
+        return run(shell, scrub, args, &mut NoPicker, settings, console).await;
+    }
     let console = Console {
         term: system::SystemTerminal::new(tty),
         input: system::start_input,
@@ -1110,6 +1240,7 @@ pub(crate) async fn command(
         deadline,
         filter_output: args.filters_output(),
         claude_link: false,
+        one_shot: None,
     };
     run(shell, scrub, args, &mut picker, settings, console).await
 }
@@ -1450,6 +1581,7 @@ mod tests {
             deadline: None,
             filter_output: false,
             claude_link: false,
+            one_shot: None,
         };
         let chosen = Chosen {
             box_name: String::new(),
@@ -1530,12 +1662,15 @@ mod tests {
             deadline: None,
             filter_output: false,
             claude_link: false,
+            one_shot: None,
         };
         let args = ExecArgs {
             job_id: None,
             box_name: None,
             as_admin: false,
             raw_output: false,
+            command: None,
+            timeout: DEFAULT_TIMEOUT_SECS,
         };
         run(
             &mut client,
@@ -1672,6 +1807,7 @@ mod tests {
             deadline: None,
             filter_output,
             claude_link: false,
+            one_shot: None,
         };
         let chosen = Chosen {
             box_name: String::new(),
@@ -1813,6 +1949,7 @@ mod tests {
             deadline: None,
             filter_output: true,
             claude_link: true,
+            one_shot: None,
         };
         let mut display = Display::new(Vec::new(), settings);
         let chunks: [&[u8]; 3] = [
@@ -1967,6 +2104,99 @@ mod tests {
         expected.extend_from_slice(TERMINAL_RESET);
         assert_eq!(osc52_session(&["--as-admin"]).await, expected);
         assert!(osc52_session(&["--as-admin", "--raw-output"]).await.len() > expected.len());
+    }
+
+    async fn drive_command(
+        script: Vec<(u64, ServerFrame)>,
+        one_shot: OneShot,
+    ) -> (Result<(), CliError>, Vec<u8>, Vec<String>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let scripted = Scripted {
+            frames: script,
+            seen: seen.clone(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(FleetBoxShellServer::new(scripted))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = connect(url).await;
+        let mut out = Vec::new();
+        let console = Console {
+            term: fake(false),
+            input: || mpsc::channel(1).1,
+            output: &mut out,
+        };
+        let settings = Settings {
+            interactive: false,
+            deadline: None,
+            filter_output: true,
+            claude_link: false,
+            one_shot: Some(one_shot),
+        };
+        let chosen = Chosen {
+            box_name: String::new(),
+            job_id: None,
+        };
+        let typed = command_input("echo hi");
+        let result = session(&mut client, (&chosen, false), settings, console, typed).await;
+        let seen = seen.lock().unwrap().clone();
+        (result, out, seen)
+    }
+
+    fn limits(timeout_ms: u64, max_output: usize) -> OneShot {
+        OneShot {
+            timeout: Duration::from_millis(timeout_ms),
+            max_output,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_runs_streams_its_output_and_returns_the_exit_status() {
+        let script = vec![
+            (0, opened_frame()),
+            (100, ServerFrame::Data(b"hi\r\n".to_vec())),
+            (300, exited(Some(3))),
+        ];
+        let (result, out, seen) = drive_command(script, limits(10_000, 1024)).await;
+        assert!(matches!(result, Err(CliError::ShellExit(3))));
+        assert_eq!(out, b"hi\r\n");
+        assert!(
+            seen.contains(&"data:echo hi\nexit\n".to_owned()),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_outlasts_the_time_limit_is_refused() {
+        let script = vec![(0, opened_frame()), (5_000, exited(Some(0)))];
+        let (result, _, _) = drive_command(script, limits(300, 1024)).await;
+        assert!(matches!(result, Err(CliError::Refused(TIMED_OUT))));
+    }
+
+    #[tokio::test]
+    async fn output_past_the_cap_is_cut_off_and_refused() {
+        let script = vec![
+            (0, opened_frame()),
+            (0, ServerFrame::Data(b"abcdefgh".to_vec())),
+            (0, exited(Some(0))),
+        ];
+        let (result, out, _) = drive_command(script, limits(10_000, 4)).await;
+        assert!(matches!(result, Err(CliError::Refused(OUTPUT_CAPPED))));
+        assert_eq!(out, b"abcd");
+    }
+
+    #[test]
+    fn a_command_with_several_targets_needs_a_box_or_a_job_id() {
+        let several = || vec![entry("sbx-a", None), entry("sbx-a", Some("j1"))];
+        let refused = one_shot_target(several(), None).unwrap_err();
+        assert!(matches!(refused, CliError::Refused(NEEDS_TARGET)));
+        let home = one_shot_target(several(), Some("sbx-a")).unwrap();
+        assert_eq!(home.job_id, None);
+        let other = one_shot_target(several(), Some("sbx-b")).unwrap_err();
+        assert!(matches!(other, CliError::Refused(NO_TARGETS)));
     }
 
     #[test]

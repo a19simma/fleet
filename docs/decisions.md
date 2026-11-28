@@ -2054,3 +2054,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: relax the cache check to allow group write; set `UMask=0027`; seal the cache after the install; both of the last two.
 - Answer: `UMask=0027` and a `seal_cache` pass after every exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: How does `fleet exec` run one command without a terminal?
+- Why it arose: the coordinator and other agents cannot inspect a box, because `fleet exec` refuses without a terminal.
+- Options: a new RPC that runs a command; a new flag on the existing shell session; a new subcommand.
+- Answer: `--command` on the existing session, which sends the line and a bare `exit` as typed-ahead input. No proto or server change, so no new capability and the audit row is identical. Bounds: `--timeout` default 60 s, max 600 s; 1 MiB total output after the filter, then a non-zero exit. `--box` picks the box home when a box has running Jobs too; several targets without `--box` or a job id refuse. The PTY echo and prompts stay in the output.
+- By: agent. Record: ADR-0096 amendment 2026-11-28.
