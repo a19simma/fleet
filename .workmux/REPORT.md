@@ -1,51 +1,60 @@
-# Report: box tool install unit fails with no visible reason
+# Report: tool install egress on the box
 
-## Root cause (proven, with the image's mise)
-`install_env` (commit 5378d063) set `MISE_GLOBAL_CONFIG_FILE=/dev/null` and `MISE_SYSTEM_CONFIG_FILE=/dev/null`.
-I downloaded mise v2026.11.14 linux-arm64 (sha256 matches the Dockerfile pin) and ran it in a scratch dir with the exact
-`install_env` keys: it exits 1 in under a second with `mise ERROR error parsing config file: /dev/null / unknown config file type: /dev/null`.
-That matches the 2.6 s failure with a bare non-zero exit. Without the two variables mise reads the job `mise.toml` and lists `rust 1.99.0` and `cargo-nextest 0.9.150`.
-Also found: with either variable set to an empty regular file, mise ignores `MISE_CONFIG_FILE` and lists no tools ("all tools are installed"), so an empty-file workaround is wrong.
+## Finding
 
-## Fix
-`install_env` no longer sets either variable (`crates/fleetd/src/agent_exec.rs`). Isolation stays: `MISE_CEILING_PATHS` and `MISE_TRUSTED_CONFIG_PATHS` limit trust to the job `mise.toml`; env_clear drops inherited vars. Decision entry appended to `docs/decisions.md`.
+The host allowlist is not the refusing layer (proved by code reading, not by a live run).
 
-## Diagnostics (task 1)
-- `systemd.rs`: on a non-zero unit exit the installer reads `journalctl -u <unit> -n 40 -o cat --no-pager -q` (absolute path, env cleared, 64 KiB read cap, 30 s timeout), strips control chars, keeps the last 2048 bytes (drops a cut first line), and returns it as an `InstallOutput` payload of the `io::Error` (kind stays `Other`). `with_journalctl` sets the path for tests.
-- `runner/preflight.rs`: `PreflightError::Install(kind, Option<InstallOutput>)`; the warn line now has `unit_output` = fixed prefix `install unit output:\n` + text redacted by the runner's `Redactor`. No env values are read or logged.
-- The job error stays the fixed `tool preflight failed` (see decision entry); the box log ships the fleetd line.
+- The proxy answers every refusal with a complete `HTTP/1.1 403 Forbidden` line (`FORBIDDEN`, `connect_proxy.rs`). A client reports that as an unsuccessful tunnel. `tunnel error: unexpected end of file` means the connection closed with no reply.
+- `install_tools` calls `check_tool_hosts` before the unit starts, and `set_job_hosts` narrows to `tool_hosts`. A unit that started therefore ran with `api.github.com` and `static.rust-lang.org` allowed.
+- Silent closes before the proxy answers: the forwarder cap (`MAX_FORWARDED` = 4, closed unread), the job socket cap (8), a job socket peer or cgroup rejection, a failed `connect()` trust check.
+- Most likely cause (hypothesis): the forwarder cap. rustup opens one download per component (`rustc`, `cargo`, `rust-std`), mise installs `cargo-nextest` in parallel and pools connections, and every tunnel holds a forwarder slot. The fifth connection is closed unread in about 0.2 ms, and its retries fail the same way while the three big tarballs hold the slots. A cgroup rejection would also have failed the earlier rustup download, which the `~/cargo/bin/rustup` path suggests succeeded. Unverified.
+- Box log `PermissionDenied` (13:20:14) and update `download failed` (13:20:33): not related by code. The first is a server answer to a gRPC batch, the second is fleetd's own download. Neither passes the job socket. Hypothesis: they are separate, not proved.
+
+## Host table
+
+Needed for `rust` 1.99.0 and `cargo-nextest` 0.9.150. "Allowed now" lists the repo layers: `tool_hosts` (fleetd ceiling check and install narrowing) and `deploy/box/config.toml` (box `egress_allow`).
+
+| Host | Who needs it | Allowed now | Refused |
+|---|---|---|---|
+| `api.github.com` | mise aqua backend (release asset API, version lookup) | tool_hosts, box config | none in repo |
+| `github.com` | aqua release download | tool_hosts, box config | none in repo |
+| `objects.githubusercontent.com` | asset redirect | tool_hosts, box config | none in repo |
+| `release-assets.githubusercontent.com` | asset redirect | tool_hosts, box config | none in repo |
+| `mise-versions.jdx.dev` | mise version list | tool_hosts, box config | none in repo |
+| `static.rust-lang.org` | rustup manifest, components, `rustup-init` | tool_hosts, box config | none in repo |
+| `sh.rustup.rs` | mise rustup bootstrap | tool_hosts, box config | none in repo |
+| `index.crates.io`, `static.crates.io`, `crates.io` | agent cargo builds, not the install | tool_hosts (rust), box config | none in repo |
+
+Refusal by the first-connection path is by the caps above, not by host. A cluster NetworkPolicy outside this repo is not excluded for later runs, but the draft in `deploy/boxes/ciliumnetworkpolicy.yaml` allows public addresses, and a blocked dial would give a `403`, not an end of file.
+
+No repo layer needed a host change. `the_rust_and_nextest_install_needs_exactly_these_hosts` pins the exact set (no wildcard).
+
+## Changes
+
+- `crates/fleetd/src/agent_exec.rs`: `MAX_FORWARDED` 4 to 16. New `Forwarder::start_on_reporting`, `EgressEvent`, `EgressReport`. The install forwarder reads the `CONNECT` line, then reports once per host: proxy answered non-200, or connection closed before an answer; once for the connection cap. Output goes to the unit stderr (journal), fixed text plus the lowercase host. The agent forwarder is unchanged.
+- `crates/fleetd/src/connect_proxy.rs`: `max_tunnels_per_job` 4 to 16.
+- `crates/fleetd/src/jobsock.rs`: `MAX_CONNECTIONS` 8 to 24.
+- Docs: ADR-0124 amendment, ADR-0031 and ADR-0049 cap text, `docs/decisions.md` entry.
+
+Log lines the next run shows:
+- `fleetd tool-install-exec: egress proxy refused host <host>`
+- `fleetd tool-install-exec: egress connection closed before the proxy replied for host <host>`
+- `fleetd tool-install-exec: egress forwarder at its connection cap`
 
 ## Tests
-- New: `a_failed_unit_carries_the_capped_tail_of_its_journal_and_a_good_one_reads_none` (tool_installer.rs: cap, tail, control-char strip, exact journalctl argv, happy path never calls journalctl); `unit_output_is_redacted_and_prefixed_only_for_an_install_failure` (preflight.rs).
-- Changed: `the_install_env_keeps_only_what_mise_needs_and_pins_the_config_search` now asserts both vars are absent.
-- fleetd it + spawn + lib: passed except 3 environment failures unrelated to this change (`bg_command` x2 and `spawn runner::a_setsid_descendant...` fail with ENOENT, a missing helper binary in this sandbox) and 2 tests needing DATABASE_URL. clippy workspace `-D warnings` and fmt clean.
 
-## Not verified
-- A full `mise install` through the egress proxy: the sandbox refuses outbound connections to mise-versions.jdx.dev / api.github.com, so I only proved mise gets past config parsing and reaches the network step. Tool hosts for rust and cargo-nextest are in the egress set (tools.rs).
-- Whether `rust` and `cargo-nextest` then install into the layout `build_agent_path` expects (ADR-0124 says no live run confirmed it).
-- The journalctl read on the live box (fleetd's access to the unit journal is assumed from the box-log reader; if empty, the log line simply has no `unit_output`).
-- Local mise 2026.11.6 lacks the `cargo-nextest` short name; 2026.11.14 (the image) has it.
-- pueue daemon was not running here, so the one network probe ran as a timeout-bounded background job.
+- `a_refused_host_is_reported_once_with_the_host_only` (refusal, with a `Proxy-Authorization` header that must not appear).
+- `an_established_tunnel_is_not_reported` (happy path).
+- `the_rust_and_nextest_install_needs_exactly_these_hosts` (host set).
+- Existing: `the_box_preset_covers_the_install_hosts_of_the_rust_tools`, `the_cargo_hosts_pass_and_an_outsider_is_refused`.
+- Results: `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` clean. `cargo nextest run -p fleetd`: 2564 passed, 4 failed, 3 skipped. The new tests pass. The failures are environmental: two `bg_command` tests and `runner::a_setsid_descendant_holding_stdout...` die with `kill: NotFound` on this host (no change touches them), and `runner::timing` needs `DATABASE_URL`. Not run: the doc tests, `mise run css:check`, the fleet-server tests.
 
-## Follow-up: review-bugs findings on the diagnostics
-1. Redaction order. `InstallOutput::render(&Redactor)` now redacts the whole raw read first, then cleans it to one line, then redacts again (removing a character can join the halves of a secret), then keeps the last 2048 bytes. Test `a_secret_straddling_the_cap_or_holding_a_tab_leaves_no_fragment` puts a secret across the cut and a secret with a tab.
-2. Rolling tail. The journal read goes to EOF under the 30 s timeout and keeps the last 64 KiB (a cut first line is dropped). The installer test now writes 4000 lines with the error last.
-3. Log injection. A line break becomes ` | `. Control characters (tab, CR, ESC) become spaces. U+200E/200F, 2028/2029, 202A-202E and 2066-2069 are dropped. fleetd logs with the default `tracing_subscriber::fmt()` text formatter (main.rs), which prints a Display field unescaped, so the clean-up is needed. The fixed prefix no longer ends in a newline. Test `line_breaks_become_separators_and_bidi_and_line_separators_are_dropped`.
-4. `InstallOutput` has a hand-written `Debug` (length only) and a fixed-text `Display` (`install unit output`, required by `std::error::Error`; it prints no content). `text()` returns the raw text and `render` is the only way to a loggable string.
-5. A non-absolute journalctl path is never run (the error carries no output; test `a_relative_journalctl_path_is_never_run`). After the read the child gets `start_kill` and a `wait` under the timeout.
+## Cluster-side change
 
-Verified: clippy workspace `-D warnings` clean, fmt clean, 76 fleetd tests in the touched files pass. Still unverified: the live-box journal read.
+None needed from this analysis. If the next run still logs `refused host` for a listed host, check any cluster policy that sits in front of the box pods for those hosts on port 443.
 
-## Follow-up 2: live finding, install unit cannot read `mise.toml` (0.6.30)
-Ownership as built (with `job_group = "fleet-work"` from the image config):
-- `/run/fleet`: 0750 `fleetd:fleet-work` (tmpfiles.d). Job dir `/run/fleet/<id>`: 0750, group `fleet-work` (`set_permissions` + `chown`, explicit, so umask does not matter).
-- Install unit: `User=fleet-job Group=fleet-work`, so it is in the job group.
-- `mise.toml`: created with `openat(.., 0640)`, then `fchown` to the job group. `openat` applies the process umask, and `fleetd.service` sets `UMask=0077`, so the file was 0600 (`-rw-------`) and the group could not read it. The earlier mode test ran under the test umask 022 and hid this.
+## Unverified
 
-Fix (`tools.rs` `write_mise_toml`): `fchmod` on the created fd to the intended mode (0640 with a job gid, 0644 without) before the write. The file stays owned by fleetd, created `O_EXCL|O_NOFOLLOW` under an `O_DIRECTORY|O_NOFOLLOW` dir handle, and is not writable by the job group or others; the install user gets read on exactly that file.
-Test: `mise_toml_belongs_to_the_job_group_with_mode_0640` now sets umask 077 first. Verified red on the old code (`-rw-------` vs `-rw-r-----`), green with the fix.
-
-Unit warning: `RuntimeMaxSec=` has no effect with `Type=oneshot`. Changed `fleet-tool-install@.service` to `TimeoutStartSec=15min` (one line). Updated the two stale spawn tests (`install_unit_keeps_the_agent_hardening_that_fits`, `env_unit_differs_from_the_tool_install_unit_only_where_allowed`), the `with_run_deadline` doc and `deploy/README.md`. Not changed: `deploy/fleet-env@.service` has the same `RuntimeMaxSec=20min` under `Type=oneshot` (same warning, same one-line fix); I left it since the task named the install unit. The same umask issue may apply to other files fleetd writes for the job; I checked `tool-env` (0600 by design, read by systemd as root) only.
-
-Verified: clippy workspace clean, fmt clean, 64 related fleetd tests pass. Unverified: the live read after the fix.
-
+- That the forwarder cap is the cause. The next live run names it: a `connection cap` line confirms it, a `closed before the proxy replied` line with no cap line points at the job socket peer check.
+- A sigstore or other host that mise attestation checks may call.
+- Whether 16 tunnels hold the rust install.

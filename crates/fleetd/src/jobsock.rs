@@ -39,8 +39,9 @@ use tokio::task::JoinHandle;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// Most bytes in the handshake line, newline excluded.
 pub const MAX_HANDSHAKE_BYTES: usize = 32;
-/// Most concurrent connections per Job.
-pub const MAX_CONNECTIONS: usize = 8;
+/// Most concurrent connections per Job. Every egress tunnel holds one, so it exceeds the proxy
+/// tunnel cap by the room the other services need.
+pub const MAX_CONNECTIONS: usize = 24;
 /// How long a client may take to send the handshake line.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// File name of the socket inside the Run dir.

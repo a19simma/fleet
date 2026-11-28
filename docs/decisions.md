@@ -2030,3 +2030,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options for the output: change the job error to carry it; put it in the fleetd log line only. For the config vars: an empty file in the job dir; leave both unset.
 - Answer: the log line only. The job error stays the fixed `tool preflight failed` (the report path takes `&'static str`, and the fixed text keeps stderr off the server's job record); the box log ships the fleetd line, which now carries the last 2 KiB of unit journal after redaction behind a fixed prefix. Leave both vars unset: `MISE_TRUSTED_CONFIG_PATHS` still trusts only the job `mise.toml`, `/etc/mise` is root-owned and absent in the image, and the global config sits under the unit's own `HOME`.
 - By: agent.
+
+### 2026-11-28: Which caps rise for the tool install, and does the agent forwarder log refusals?
+- Why it arose: the live install failed with `unexpected end of file` in under 1 ms on hosts the box allows. Reading the code shows the forwarder closes connection 5 unread, and the proxy, which would answer `403`, never sees it.
+- Options: raise the caps for the install unit only; raise them for every job; leave them and retry in mise. For the log: install forwarder only; both forwarders.
+- Answer: raise `MAX_FORWARDED` and the proxy tunnel cap to 16 and the job socket cap to 24 for every job, since the layers share one constant each and the caps are resource limits, not a host boundary. Log from the install forwarder only, so the agent path keeps its bytes-only relay.
+- By: agent. Record: ADR-0124 amendment 2026-11-28.

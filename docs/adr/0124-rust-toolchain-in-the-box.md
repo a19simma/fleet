@@ -1,6 +1,6 @@
 # Rust toolchain in the box
 
-Status: Proposed 2026-11-24. Install on demand without a pin table built 2026-11-28, not run on a live box (amendment below). Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
+Status: Proposed 2026-11-24. Install on demand without a pin table built 2026-11-28, not run on a live box (amendment below). Install egress caps raised and refusal logging added 2026-11-28 (amendment below), not run on a live box. Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
 
 Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no linker and 2 cores. The maintainer chose to add the toolchain first and to cache it per user, with `target/` cached per user and per repo.
 
@@ -54,6 +54,14 @@ The maintainer steered the box to install the tools a Profile names instead of r
 - **Disk (L3).** `docker-data.sh` already bind-mounts the scratch claim at `/var/lib/fleet/jobs` and `/var/lib/fleet/tools`, so a cold toolchain install and `target/` use the 15 GiB claim. Slice 2 lane 1 is done in the script. Unverified: the claim holds a cold `rust` install (a minimal toolchain is a few hundred MiB; Inferred, not part of the design) plus a cold fleet build.
 - **Still baked.** The baked toolchain stays the default for a job with no tools. A Profile with `rust` installs its own copy through mise.
 - Unverified: a live `mise install` of `rust` and `cargo-nextest` in the install unit, including whether mise needs a host beyond the egress set.
+
+## Amendment 2026-11-28: install egress caps and refusal log
+
+The first live install failed with `tunnel error: unexpected end of file` on `api.github.com` and a failed `rust-std` download, each in under 1 ms. The proxy answers every refusal, host list or otherwise, with a complete `403` line (`FORBIDDEN`), which a client reports as an unsuccessful tunnel. A bare end of file therefore comes from a layer before the proxy answers. The host list is cleared: `install_tools` runs `check_tool_hosts` before the unit starts, and `tool_hosts` and `deploy/box/config.toml` both hold every host in the table in `.workmux/REPORT.md`.
+
+- **Caps.** The forwarder closed a connection unread past `MAX_FORWARDED` (4). A toolchain install holds one tunnel per component download plus pooled connections, so the fifth connection got an end of file. `MAX_FORWARDED` and the proxy `max_tunnels_per_job` are now 16 and the job socket `MAX_CONNECTIONS` is 24, so each layer stays above the one in front of it. Inferred, not part of the design: this cap is the cause. A live run confirms it.
+- **Log.** The install forwarder reads the `CONNECT` line of each connection and writes one line to the unit journal per host: `egress proxy refused host <host>` for a non-`200` answer, `egress connection closed before the proxy replied for host <host>` for a bare close, and `egress forwarder at its connection cap` once. The line holds the lowercase host and nothing else. The agent forwarder does not log.
+- Unverified: that mise or rustup needs no host beyond the table, for example a sigstore host for attestation checks.
 
 ## Slice 2 lanes
 
