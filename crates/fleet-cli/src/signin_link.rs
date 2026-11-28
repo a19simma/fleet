@@ -2,7 +2,7 @@
 //!
 //! `claude auth login` prints a long authorize URL that the terminal wraps, so a click opens
 //! only the first row. The scanner joins rows that carry nothing but URL text, and
-//! [`render`] prints the link again on one line. The URL carries a state value: the scanner
+//! [`render`] prints one clickable hyperlink row, without a second plain copy of the URL. The URL carries a state value: the scanner
 //! never logs or stores it beyond the one render.
 
 const PREFIX: &str = "https://claude.com/cai/oauth/authorize?";
@@ -76,10 +76,10 @@ fn has_inner_space(line: &str) -> bool {
     line.trim_start().contains(' ')
 }
 
-/// The bytes that show the link again: an OSC 8 hyperlink row, then the plain URL on one row.
+/// The bytes that show the link again: one OSC 8 hyperlink row labelled [`LABEL`].
 /// Rows end in CR LF because the shell runs with the terminal in raw mode.
 pub fn render(url: &str) -> Vec<u8> {
-    format!("\r\n\x1b]8;;{url}\x1b\\{LABEL}\x1b]8;;\x1b\\\r\n{url}\r\n").into_bytes()
+    format!("\r\n\x1b]8;;{url}\x1b\\{LABEL}\x1b]8;;\x1b\\\r\n").into_bytes()
 }
 
 #[cfg(test)]
@@ -135,12 +135,13 @@ mod tests {
     }
 
     #[test]
-    fn render_carries_one_hyperlink_and_the_plain_url() {
+    fn render_carries_one_hyperlink_and_no_plain_url() {
         let text = String::from_utf8(render(WHOLE)).expect("utf8");
         assert_eq!(
             text,
-            format!("\r\n\x1b]8;;{WHOLE}\x1b\\Open Claude sign-in\x1b]8;;\x1b\\\r\n{WHOLE}\r\n")
+            format!("\r\n\x1b]8;;{WHOLE}\x1b\\Open Claude sign-in\x1b]8;;\x1b\\\r\n")
         );
+        assert_eq!(text.matches(WHOLE).count(), 1);
         assert_eq!(text.matches("\x1b]8;;http").count(), 1);
     }
 }

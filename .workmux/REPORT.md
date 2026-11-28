@@ -1,37 +1,43 @@
-# Report: tool-rust-layout
+# Report: setup sign-in UX
 
-## Root cause (inferred, not confirmed live)
-mise 2026.11.14 `core/rust.rs` runs `rustup toolchain install <version>` with `RUSTUP_HOME`/`CARGO_HOME` from `MISE_RUSTUP_HOME`/`MISE_CARGO_HOME` (the unit sets both under `/var/lib/fleet/tools`, and `install_env` keeps them, plus `HOME`, `MISE_DATA_DIR`). The toolchain dir is `rustup/toolchains/1.99.0-<host triple>`, a real directory (rustup behaviour, unverified: rustup docs fetch failed). `installs/rust/<v>` is a symlink to `$CARGO_HOME/bin` (rustup proxies). So the path the resolver reads is right.
+Status: done. fleet-cli tests pass (880 passed, 292 DATABASE_URL tests filtered); fmt and clippy clean.
 
-The mismatch is the mode. `fleet-tool-install@.service` has `UMask=0007`, so rustup and mise create `rustup`, `toolchains` and the toolchain dir as 0770. `ToolCache::usable_dir` refuses any dir with group or other write (`mode & 0o022`). Every existing test chmods 0755 by hand, so this was never exercised. Rust is first in the Profile, so it is the one named; cargo-nextest (also created under umask 0007) very likely fails the same check, so the fix covers both.
+## Root cause
+1. Second link: `signin_link::render` printed a hyperlink row and then the plain URL again, after claude's own URL. Fix: render only the hyperlink row.
+2. Stuck shell: the typed command ended after `find ... chmod`, so the interactive shell stayed open. Fix: keep the login status in `s`, run the chmod, then `[ "$s" -eq 0 ] && exit`. A failed login leaves the shell open.
 
-## Commit
-`git rev-parse HEAD` in the worktree: see final message (one commit: `fix(fleetd): seal the tool cache after install and log its layout on refusal`).
+## Changed files
+- crates/fleet-cli/src/signin_link.rs, exec.rs (render and its tests)
+- crates/fleet-cli/src/setup.rs (command, doc, tests: real `sh` with fake claude, exit 0 closes, exit 1 stays)
+- docs/adr/0087-...md, docs/decisions.md
 
-## Changes
-- `deploy/fleet-tool-install@.service`: `UMask=0027` (dirs 0750, group still reads).
-- `tools.rs`: `seal_cache(root)` clears g/o write bits under the cache root, skipping symlinks and top-level `cache`/`state`; `tool-install-exec` (`run_tool_install`) calls it after a zero exit, which also repairs dirs an earlier run left 0770.
-- `tools.rs`: `ToolCache::layout_listing()`; `runner/preflight.rs` logs it as warn `tool cache layout` on `NotCached`/`BinDir` refusals. Format: `<relpath> <kind><octal mode> u<uid>`, breadth first sorted, depth 3, 64 entries, names sanitised to `[A-Za-z0-9._+-]` and 48 chars, `cache`/`state` listed not entered, no symlink target, no contents.
-- ADR-0124 amendment, decisions.md entry.
-- Resolver and `install_env` unchanged: they already match the mise layout; confinement checks unchanged.
+## Not verified
+A live box sign-in with the real `claude auth login`. DATABASE_URL tests.
 
-## On-box layout assumptions (confirm on the next probe)
-- `/var/lib/fleet/tools/rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/{cargo,rustc}`, real dirs, owner fleet-job uid, mode 0750 after seal.
-- `/var/lib/fleet/tools/installs/rust/1.99.0` symlink to `/var/lib/fleet/tools/cargo/bin` (unused).
-- `/var/lib/fleet/tools/installs/aqua-nextest-rs-nextest-cargo-nextest/0.9.150/cargo-nextest`.
-- The probe shows `tool preflight resolved`, or on refusal the `tool cache layout` line with real names, modes and uids. If rust still misses with 0750 dirs, read that line: owner uid vs `tool_cache_uid` is the next suspect.
+## Part 2: faster smoke validation
 
-## Tests
-New in `crates/fleetd/tests/it/tools.rs`: bounded/sanitised/no-symlink-follow listing, entry cap, toolchain symlink outside the cache is a miss (refusal), a 0770 mise-style rust layout misses then resolves after `seal_cache` (idempotent). Spawn test updated for `UMask=0027`.
+### Measured
+No live timing. A live `fleet box setup` creates server state and the lane may not touch the cluster. Before numbers are the user's last runs only (smoke 6 to 10 s); the `timing:` lines were not given to me. Please paste them.
 
-## Verify
-- fmt clean; `cargo clippy --workspace --all-targets -D warnings` clean.
-- `cargo nextest run -p fleetd`: 2576 passed, 5 failed, all pre-existing and unrelated: bg_command kill NotFound x2, spawn setsid NotFound, two tests needing DATABASE_URL.
-- Doc tests, css:check, server tests not run (no Postgres here). No ENOSPC.
-- Private scan: only hit is the pre-existing fixture in fleet-proto tests.
-- Review agents not run; the security-relevant change is the chmod-only seal (never widens modes, skips symlinks).
+### Where the smoke time goes (from code, not measured)
+| Step | Source | Cost |
+|---|---|---|
+| Login ready after sign-in | fleetd fast sweep, `LOGIN_WATCH_PERIOD` 10 s; the 30-min sweep is not waited on | up to 10 s, plus CLI poll 2 s. Already registers the login on the fast path |
+| Submit to claim | fleetd idle claim poll, `POLL_INTERVAL` 5 s with 40% jitter (3 to 7 s), or a server `next_in_s` up to 300 s | avg ~2.5 s of the 6 to 10 s; the largest avoidable part |
+| CLI sees Running and end | `Limits.poll` 2 s | avg ~1 s per transition |
+| Agent start, model call | job unit, `claude -p` | not separable without a live job |
 
-## Decided
-- UMask=0027 plus seal, not relaxing the cache check (decisions.md, By: agent).
-- Listing includes mode and uid beyond "names only", since mode is the suspected cause.
-- Seal skips symlinks via `symlink_metadata`; `set_permissions` still follows, accepted because only the install unit writes the cache.
+### Changed (commit 2)
+- Smoke Job read every 500 ms (`Limits.job_poll`) instead of 2 s. Saves about 1 s on average. Box and login waits keep 2 s.
+
+### Not built, needs a decision
+1. Direct login check on the box (`claude -p` one token, run by fleetd, no queued Job). Removes claim wait, agent start and Job bookkeeping. Needs a new RPC, a fleetd handler and an ADR. It runs claude as the box user outside the job sandbox, a weaker boundary than ADR-0087/0095 jobs; allowed by the pre-alpha stage. Recommend building it after real timings confirm queue wait dominates.
+2. Wake the claim poll on submit (server hint or long poll). Cheaper than 1, removes ~2.5 s, changes the claim wire contract.
+3. Lowering `POLL_INTERVAL` is cheap but raises server load for every idle box; not done.
+
+## Part 3: review fixes
+- The typed line now saves `c=$?` after the `find ... chmod` and exits only when `s` and `c` are both 0. Test: a failing `chmod` on the PATH keeps the shell open.
+- A transient read error in the smoke follow retries at `limits.poll` (2 s); `job_poll` stays on the success path.
+- New test drives `smoke_step` with `poll` 60 s and `job_poll` 10 ms under paused time: a clean run finishes under 1 s, a run with one failed read takes at least 60 s. Reverting either sleep fails it.
+- The sign-in tests use a fake `claude` that creates `$CLAUDE_CONFIG_DIR/.credentials.json` under `umask 077`, then assert the directory keeps mode 2770 and the file gains group read and write.
+- Unverified: the exit code of the real `claude auth login` on a cancelled login. If it exits 0 on cancel, the shell closes and `setup` goes on to the status wait, which then times out with the fixed not-ready message.

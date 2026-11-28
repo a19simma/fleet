@@ -221,10 +221,12 @@ pub(crate) struct Options {
     pub(crate) token: Option<SetupToken>,
 }
 
-/// Every wait of the wizard. Each is a deadline with a fixed message when it runs out.
+/// Every wait of the wizard. Each is a deadline with a fixed message when it runs out. `job_poll`
+/// is the shorter gap between reads of the smoke Job, so its end shows within half a second.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) poll: Duration,
+    pub(crate) job_poll: Duration,
     pub(crate) box_wait: Duration,
     pub(crate) login_wait: Duration,
     pub(crate) login_grace: Duration,
@@ -235,6 +237,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             poll: Duration::from_secs(2),
+            job_poll: Duration::from_millis(500),
             box_wait: Duration::from_mins(10),
             login_wait: Duration::from_mins(20),
             login_grace: Duration::from_mins(1),
@@ -643,7 +646,7 @@ async fn smoke_step<J: JobApi>(
                     };
                 }
             }
-            sleep(limits.poll).await;
+            sleep(limits.job_poll).await;
         }
     };
     if let Ok(result) = timeout(limits.job_wait, following).await {
@@ -840,11 +843,12 @@ impl LoginApi for RealLogins {
 /// directory and its top-level entries that the box user owns to the group with `chmod g+rwX`,
 /// because Claude writes `.credentials.json` with mode 0600. The chmod is not recursive: after a
 /// login has run Jobs, the subdirectories hold files owned by the job user, which the box user
-/// cannot change. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
+/// cannot change. The shell exits when the sign-in and the chmod both succeeded, so the wizard goes on;
+/// after a failure of either the shell stays open and shows the error. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
 /// metacharacter.
 fn sign_in_command(name: &LoginName) -> String {
     format!(
-        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +\n"
+        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
     )
 }
 
@@ -1241,6 +1245,7 @@ mod tests {
     fn limits() -> Limits {
         Limits {
             poll: Duration::from_millis(10),
+            job_poll: Duration::from_millis(10),
             box_wait: Duration::from_secs(10),
             login_wait: Duration::from_secs(10),
             login_grace: Duration::from_secs(1),
@@ -1828,10 +1833,132 @@ mod tests {
             assert_eq!(head, format!("d=~/.claude-logins/{name}"));
             assert_eq!(
                 tail,
-                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +\n"
+                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
             );
         }
         Ok(())
+    }
+
+    struct SignIn {
+        stdout: String,
+        dir_mode: u32,
+        file_mode: u32,
+    }
+
+    fn run_sign_in(
+        claude_exit: i32,
+        chmod_fails: bool,
+    ) -> Result<SignIn, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\ntouch \"$CLAUDE_CONFIG_DIR/.credentials.json\"\nexit {claude_exit}\n"
+            ),
+        )?;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        if chmod_fails {
+            let chmod = bin.join("chmod");
+            std::fs::write(&chmod, "#!/bin/sh\nexit 1\n")?;
+            std::fs::set_permissions(&chmod, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let command = sign_in_command(&LoginName::new("probe")?);
+        let script = format!("umask 077\n{command}echo shell-still-open\n");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", home.path())
+            .env("PATH", path)
+            .output()?;
+        let dir = home.path().join(".claude-logins/probe");
+        Ok(SignIn {
+            stdout: String::from_utf8(out.stdout)?,
+            dir_mode: std::fs::metadata(&dir)?.permissions().mode() & 0o7777,
+            file_mode: std::fs::metadata(dir.join(".credentials.json"))?
+                .permissions()
+                .mode()
+                & 0o7777,
+        })
+    }
+
+    #[test]
+    fn the_shell_closes_after_a_successful_sign_in() -> TestResult {
+        let run = run_sign_in(0, false)?;
+        assert_eq!(run.stdout, "");
+        assert_eq!(run.dir_mode & 0o2770, 0o2770);
+        assert_eq!(run.file_mode & 0o060, 0o060);
+        Ok(())
+    }
+
+    #[test]
+    fn the_shell_stays_open_after_a_failed_sign_in() -> TestResult {
+        let run = run_sign_in(1, false)?;
+        assert_eq!(run.stdout, "shell-still-open\n");
+        assert_eq!(run.dir_mode & 0o2770, 0o2770);
+        assert_eq!(run.file_mode & 0o060, 0o060);
+        Ok(())
+    }
+
+    #[test]
+    fn the_shell_stays_open_when_the_group_fix_fails() -> TestResult {
+        let run = run_sign_in(0, true)?;
+        assert_eq!(run.stdout, "shell-still-open\n");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_smoke_job_is_read_at_the_job_poll_and_a_failed_read_retries_at_the_slow_poll()
+    -> TestResult {
+        let limits = Limits {
+            poll: Duration::from_secs(60),
+            job_poll: Duration::from_millis(10),
+            job_wait: Duration::from_mins(10),
+            ..limits()
+        };
+        let options = options(true, None)?;
+        let login = LoginName::new("personal")?;
+        let scrub = Scrub::default();
+        let run = |fail: Vec<usize>| {
+            let mut jobs = FakeJobs {
+                log: Log::default(),
+                script: VecDeque::from([JobPhase::Queued, JobPhase::Running, JobPhase::Succeeded]),
+                fail,
+                calls: 0,
+                used: Arc::default(),
+                error: String::new(),
+            };
+            let (options, login, scrub) = (&options, &login, &scrub);
+            async move {
+                let mut timer = Timer::new();
+                let mut out = Vec::new();
+                let started = Instant::now();
+                smoke_step(
+                    &mut jobs,
+                    Some(login),
+                    options,
+                    limits,
+                    scrub,
+                    (&mut timer, &mut out),
+                )
+                .await?;
+                Ok::<_, CliError>(started.elapsed())
+            }
+        };
+        assert!(run(vec![]).await? < Duration::from_secs(1));
+        assert!(run(vec![1]).await? >= Duration::from_secs(60));
+        Ok(())
+    }
+
+    #[test]
+    fn the_smoke_job_is_read_more_often_than_the_slow_waits() {
+        let limits = Limits::default();
+        assert!(limits.job_poll <= Duration::from_millis(500));
+        assert!(limits.job_poll < limits.poll);
     }
 
     #[test]

@@ -2054,3 +2054,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: relax the cache check to allow group write; set `UMask=0027`; seal the cache after the install; both of the last two.
 - Answer: `UMask=0027` and a `seal_cache` pass after every exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: How does `fleet box setup` show the sign-in link once and end the shell after a good login?
+- Why it arose: a live run printed the authorize URL three times (claude's own, a hyperlink label, a plain copy) and left the user in the box shell after `Login successful.`.
+- Options: drop the hyperlink and keep the plain copy; keep the hyperlink row and drop the plain copy; have `setup` detect the success line and end the session. For the shell: end the typed line with `exit` only on success; always `exit`.
+- Answer: keep the one hyperlink row, drop the plain copy, since claude's own output already carries the plain URL. The typed line keeps the login status in `s`, runs the chmod step, then `[ "$s" -eq 0 ] && exit`, so a failed login leaves the shell open with its error visible. No output parsing.
+- By: agent. Record: ADR-0087 setup line.
+
+### 2026-11-28: How is the smoke validation made faster?
+- Why it arose: the user asked for a faster login check; smoke runs 6 to 10 s.
+- Options: poll the Job faster in the CLI; lower the fleetd claim interval; wake the claim on submit; a direct box-side login check instead of a Job.
+- Answer: poll the smoke Job every 500 ms now (CLI only, no wire change, no load beyond about 2 requests a second for the Job's life). The claim wake and the direct check change a wire contract or the job-sandbox boundary, so they wait for real timing lines and a user choice. No timing was measured.
+- By: agent.

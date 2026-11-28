@@ -1827,10 +1827,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wrapped_sign_in_url_is_printed_again_as_one_hyperlink_on_a_terminal() {
+    async fn a_wrapped_sign_in_url_is_shown_as_one_hyperlink_row_on_a_terminal() {
         let out = shown(true).await;
-        let link =
-            format!("\x1b]8;;{SIGN_IN}\x1b\\Open Claude sign-in\x1b]8;;\x1b\\\r\n{SIGN_IN}\r\n");
+        let link = format!("\x1b]8;;{SIGN_IN}\x1b\\Open Claude sign-in\x1b]8;;\x1b\\\r\n");
         assert_eq!(out.matches(&link).count(), 1, "{out:?}");
         assert_eq!(out.matches("\x1b]8;;").count(), 2);
     }
