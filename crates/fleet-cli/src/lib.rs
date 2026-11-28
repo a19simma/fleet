@@ -115,7 +115,7 @@ pub struct Cli {
     /// Print one timing line per step and RPC to stderr, and a total. Stdout stays unchanged.
     #[arg(long, global = true)]
     pub timing: bool,
-    /// Like `--timing`, plus the command, server host, RPC path, status codes and retry count.
+    /// Like `--timing`, plus the command, server host, RPC path and HTTP status of each call.
     /// `FLEET_DEBUG=1` does the same. Tokens, headers and bodies are never printed.
     #[arg(long, global = true)]
     pub debug: bool,
@@ -858,6 +858,7 @@ type Client = FleetJobsClient<InterceptedService<TracedChannel, Bearer>>;
 type QueryClient = FleetQueryClient<InterceptedService<TracedChannel, Bearer>>;
 
 struct Session {
+    trace: Trace,
     jobs: Client,
     query: QueryClient,
     profiles: profile::ProfilesClient,
@@ -1112,6 +1113,7 @@ async fn session_with(
     let token = bearer(config)?;
     Ok(Session {
         scrub: resolved.scrub.clone(),
+        trace: resolved.trace.clone(),
         jobs: FleetJobsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         query: FleetQueryClient::with_interceptor(channel.clone(), token.clone())
@@ -2138,15 +2140,35 @@ async fn run_flags(
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let level =
+        trace::Level::from_flags(cli.timing, cli.debug, lookup(trace::DEBUG_VAR).as_deref());
+    let trace = Trace::new(level, sink);
+    if level == trace::Level::Debug {
+        let name: String = format!("{:?}", cli.command)
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        trace.command(&name);
+    }
+    let result = run_traced(cli, lookup, (stores, seams), (flags, &trace), stdin, out).await;
+    trace.finish();
+    result
+}
+
+async fn run_traced(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    (stores, seams): (&StoreSet, &login::LoginSeams),
+    (flags, trace): (Flags, &Trace),
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
     let Cli {
         server,
         insecure,
-        timing,
-        debug,
         command,
+        ..
     } = cli;
-    let level = trace::Level::from_flags(timing, debug, lookup(trace::DEBUG_VAR).as_deref());
-    let trace = Trace::new(level, sink);
     let local = profile::local::LocalEnv::from_lookup(&lookup);
     let snapshot = config::EnvSnapshot::capture(&lookup);
     let setup_token = box_setup_token(&command, &lookup, flags.tty, stdin)?;
@@ -2185,6 +2207,7 @@ async fn run_flags(
             stores,
             seams,
             timeouts: flags.timeouts,
+            trace: trace.clone(),
         };
         match action {
             auth::AuthAction::Login {
@@ -2215,14 +2238,7 @@ async fn run_flags(
     )
     .await;
     trace.step("token load");
-    if level == trace::Level::Debug {
-        let name: String = format!("{command:?}")
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect();
-        trace.command(&name);
-    }
-    let result = Box::pin(dispatch(
+    Box::pin(dispatch(
         command,
         &env,
         (&local, setup_token),
@@ -2231,9 +2247,7 @@ async fn run_flags(
         out,
     ))
     .await
-    .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)));
-    trace.finish();
-    result
+    .map_err(|e| e.scrubbed(env.as_ref().ok().map(|resolved| &resolved.scrub)))
 }
 
 fn box_setup_token(

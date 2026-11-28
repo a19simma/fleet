@@ -142,6 +142,7 @@ pub(crate) struct Context<'a> {
     pub(crate) stores: &'a StoreSet,
     pub(crate) seams: &'a LoginSeams,
     pub(crate) timeouts: bool,
+    pub(crate) trace: Trace,
 }
 
 impl Context<'_> {
@@ -155,7 +156,7 @@ impl Context<'_> {
     }
 
     async fn channel(&self, config: &config::Config) -> Result<TracedChannel, CliError> {
-        match open_channel_with(config, self.timeouts, true, &Trace::off()).await {
+        match open_channel_with(config, self.timeouts, true, &self.trace).await {
             Err(CliError::Connect(_)) => Err(CliError::Refused(auth::UNREACHABLE)),
             other => other,
         }

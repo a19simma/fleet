@@ -10,13 +10,13 @@ A slow `fleet` call showed nothing about where the time went: connect, token loa
 
 ## Decision
 
-- **Flags.** Global `--timing` and `--debug`. `--debug` implies `--timing`. `FLEET_DEBUG` set to `1`, `true` or `yes` turns on `--debug`.
-- **Streams.** Every line goes to stderr. Stdout is byte-identical with and without the flags. `fleet box setup` keeps its own `timing:` lines on stdout from the same shared `Timer`.
-- **Lines.** `timing: <label> <step>s (at <total>s)` for each step, then `timing: total <s>s`. Durations print with three decimals; the wizard used one, which shows `0.0s` for a normal RPC. The steps are `token load`, `connect` and `rpc <path>`. `--debug` adds `debug: command <Variant>` and `debug: rpc <path> host=<host> http=<code> grpc=<code> <s>s retries=0`.
+- **Flags.** Global `--timing` and `--debug`. `--debug` implies `--timing`. `FLEET_DEBUG` set to `1`, `true`, `yes` or `on`, in any case, turns on `--debug`.
+- **Streams.** Every line goes to stderr. Stdout is byte-identical with and without the flags. `fleet box setup` keeps its own `timing:` lines on stdout with one decimal, as before. They run on the same clock as the stderr lines, so both totals match.
+- **Lines.** `timing: <label> <step>s (at <total>s)` for each step, then `timing: total <s>s`. Stderr durations print with three decimals, since one decimal shows `0.0s` for a normal RPC. The steps are `token load`, `connect` and `rpc <path>`. `--debug` adds `debug: command <Variant>` and `debug: rpc <path> host=<host> http=<code> <s>s`.
 - **Where.** One `TracedChannel` wraps the tonic `Channel` under every client, so each command gets the lines without per-command code. A `Trace` handle travels in the resolved configuration.
-- **Duration.** An RPC is timed from the call to the response headers. A streaming reply keeps running after that. `grpc` shows `grpc-status` only when the reply is trailers-only, and `-` otherwise. The CLI never retries a call, so `retries` is always `0`.
-- **Redaction.** A line holds a fixed label, a proto-defined RPC path, the host of the server URL (no scheme, user info, port or path), an HTTP status, a gRPC code, a duration and the enum variant name of the command. It never holds a token, a header value, a cookie, a body, an argument or a file path.
-- **Not covered.** `fleet auth login` and `fleet auth logout` open their channel without a trace. DNS and TLS time sit inside `connect`.
+- **Duration.** An RPC is timed from the call to the response headers. A streaming reply keeps running after that, and a dropped call prints no line. Only the HTTP status is known: the gRPC status is in the trailers, which the trace does not read. A transport failure shows `http=-`. The CLI does not retry a call, so no retry count is printed.
+- **Redaction.** A line holds a fixed label, a proto-defined RPC path, the host of the server URL (no scheme, user info, port or path), an HTTP status, a duration and the enum variant name of the command. It never holds a token, a header value, a cookie, a body, an argument or a file path.
+- **Coverage.** `fleet auth login` and `fleet auth logout` carry the trace too. The total prints from one exit point, so early refusals report it. DNS and TLS time sit inside `connect`.
 
 ## Alternatives rejected
 

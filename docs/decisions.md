@@ -2066,3 +2066,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: keep one decimal; print three for every user of the shared helper.
 - Answer: three decimals, same shape otherwise. `fleet box setup` lines change from `1.2s` to `1.234s`; its test checks prefixes only.
 - By: agent. Record: ADR-0132.
+
+### 2026-11-28: Which precision does the wizard keep, and what do the RPC lines carry?
+- Why it arose: review of the first cut. It changed the wizard's stdout lines to three decimals, ran a second clock under `--timing`, hardcoded `retries=0` and showed `grpc=-` on every success. This entry replaces the precision answer of the entry above.
+- Options: keep three decimals for the wizard; keep its one decimal on the shared clock. For the lines: read the gRPC status from the trailers, or drop it; drop the retry field, or count retries.
+- Answer: the wizard keeps one decimal on stdout and takes its start from the trace clock, so both totals match. Stderr lines use three decimals. The RPC line carries the HTTP status only, since reading trailers needs a body wrapper. The retry field goes, since the CLI does not retry. Record: ADR-0132.
+- By: agent.

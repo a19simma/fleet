@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tonic::codegen::{Service, http};
 use tonic::transport::Channel;
 
-/// Variable that switches `--debug` on when it is `1`, `true` or `yes`.
+/// Variable that switches `--debug` on when it is `1`, `true`, `yes` or `on`, in any case.
 pub const DEBUG_VAR: &str = "FLEET_DEBUG";
 
 /// A buffer standing in for stderr, so a test can read the lines.
@@ -37,7 +37,12 @@ impl Level {
     /// win over `--timing`.
     #[must_use]
     pub fn from_flags(timing: bool, debug: bool, var: Option<&str>) -> Self {
-        let var_on = var.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let var_on = var.is_some_and(|v| {
+            let v = v.trim();
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|on| v.eq_ignore_ascii_case(on))
+        });
         if debug || var_on {
             Self::Debug
         } else if timing {
@@ -54,6 +59,7 @@ impl Level {
 pub struct Timer {
     start: Instant,
     last: Instant,
+    decimals: usize,
 }
 
 impl Timer {
@@ -64,6 +70,17 @@ impl Timer {
         Self {
             start: now,
             last: now,
+            decimals: 3,
+        }
+    }
+
+    /// A timer on the clock that began at `start`, printing one decimal as the setup wizard did.
+    #[must_use]
+    pub fn wizard(start: Instant) -> Self {
+        Self {
+            start,
+            last: Instant::now(),
+            decimals: 1,
         }
     }
 
@@ -91,8 +108,10 @@ impl Timer {
         let total = Instant::now().duration_since(self.start);
         writeln!(
             out,
-            "timing: {label} {:.3}s (at {:.3}s)",
+            "timing: {label} {:.*}s (at {:.*}s)",
+            self.decimals,
             step.as_secs_f64(),
+            self.decimals,
             total.as_secs_f64()
         )
     }
@@ -104,7 +123,8 @@ impl Timer {
     pub fn finish(&self, out: &mut (impl Write + ?Sized)) -> std::io::Result<()> {
         writeln!(
             out,
-            "timing: total {:.3}s",
+            "timing: total {:.*}s",
+            self.decimals,
             Instant::now().duration_since(self.start).as_secs_f64()
         )
     }
@@ -172,6 +192,18 @@ impl Trace {
         }
     }
 
+    /// The instant the run's clock began; now when the handle is off.
+    #[must_use]
+    pub fn start(&self) -> Instant {
+        self.0.as_ref().map_or_else(Instant::now, |inner| {
+            inner
+                .timer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .start
+        })
+    }
+
     /// Prints the `debug:` line for the command. `name` must be a fixed variant name.
     pub fn command(&self, name: &str) {
         if let Some(inner) = self.0.as_ref().filter(|i| i.level == Level::Debug) {
@@ -193,11 +225,10 @@ impl Trace {
             if inner.level == Level::Debug {
                 writeln!(
                     out,
-                    "debug: rpc {} host={} http={} grpc={} {:.3}s retries=0",
+                    "debug: rpc {} host={} http={} {:.3}s",
                     call.path,
                     call.host,
                     call.http,
-                    call.grpc,
                     took.as_secs_f64()
                 )?;
             }
@@ -210,7 +241,6 @@ struct Call {
     path: String,
     host: String,
     http: String,
-    grpc: String,
 }
 
 /// The host of `server`, without scheme, user info, port or path. `-` when it has none.
@@ -230,7 +260,8 @@ pub fn host_of(server: &str) -> String {
 /// A [`Channel`] that times every call and reports it to a [`Trace`].
 ///
 /// The duration runs from the call to the response headers. A reply stream keeps running after
-/// that. The `grpc` field shows `grpc-status` when the reply is trailers-only, `-` otherwise.
+/// that. Only the HTTP status is known then: the gRPC status travels in the trailers, which the
+/// trace does not read. A transport failure shows `http=-`.
 #[derive(Clone)]
 pub struct TracedChannel {
     inner: Channel,
@@ -270,27 +301,11 @@ impl Service<http::Request<tonic::body::Body>> for TracedChannel {
         let host = self.host.to_string();
         Box::pin(async move {
             let result = future.await;
-            let (http, grpc) = result.as_ref().map_or_else(
-                |_| ("-".to_owned(), "transport-error".to_owned()),
-                |reply| {
-                    let grpc = reply
-                        .headers()
-                        .get("grpc-status")
-                        .and_then(|v| v.to_str().ok())
-                        .filter(|v| v.len() <= 2 && v.bytes().all(|b| b.is_ascii_digit()))
-                        .map_or_else(|| "-".to_owned(), str::to_owned);
-                    (reply.status().as_u16().to_string(), grpc)
-                },
+            let http = result.as_ref().map_or_else(
+                |_| "-".to_owned(),
+                |reply| reply.status().as_u16().to_string(),
             );
-            trace.rpc(
-                &Call {
-                    path,
-                    host,
-                    http,
-                    grpc,
-                },
-                started.elapsed(),
-            );
+            trace.rpc(&Call { path, host, http }, started.elapsed());
             result
         })
     }

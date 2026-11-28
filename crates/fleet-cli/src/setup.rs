@@ -634,6 +634,7 @@ pub(crate) async fn run<B, L, S, J, P>(
     options: &Options,
     limits: Limits,
     scrub: &Scrub,
+    mut timer: Timer,
     out: &mut impl Write,
 ) -> Result<(), CliError>
 where
@@ -643,7 +644,6 @@ where
     J: JobApi,
     P: Prompt,
 {
-    let mut timer = Timer::new();
     let result = run_steps(deps, options, limits, scrub, &mut timer, out).await;
     if result.is_err() {
         timer.finish(out)?;
@@ -983,6 +983,7 @@ pub(crate) async fn command(
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let deadline = timeouts.then_some(super::REQUEST_TIMEOUT);
+    let timer = Timer::wizard(session.trace.start());
     let Session {
         jobs,
         my_box,
@@ -1016,7 +1017,7 @@ pub(crate) async fn command(
         },
         prompt: StdinPrompt { tty, input: stdin },
     };
-    run(&mut deps, &options, Limits::default(), &scrub, out).await
+    run(&mut deps, &options, Limits::default(), &scrub, timer, out).await
 }
 
 #[cfg(test)]
@@ -1271,7 +1272,15 @@ mod tests {
         options: &Options,
     ) -> (Result<(), CliError>, String) {
         let mut out = Vec::new();
-        let result = run(deps, options, limits(), &Scrub::default(), &mut out).await;
+        let result = run(
+            deps,
+            options,
+            limits(),
+            &Scrub::default(),
+            Timer::new(),
+            &mut out,
+        )
+        .await;
         (result, String::from_utf8_lossy(&out).into_owned())
     }
 
