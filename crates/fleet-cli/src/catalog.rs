@@ -2,18 +2,19 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_proto::v1::fleet_capability_admin_client::FleetCapabilityAdminClient;
 use fleet_proto::v1::{
     GrantCapabilityRequest, ListCapabilitiesRequest, RevokeCapabilityRequest, UserCapability,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, MAX_DECODE_BYTES, Resolution, Scrub, bearer, open_channel};
 
 /// A `FleetCapabilityAdmin` client carrying the bearer token.
-pub(crate) type CapabilityClient = FleetCapabilityAdminClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type CapabilityClient =
+    FleetCapabilityAdminClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// A `fleet user` area.
 #[derive(Debug, Subcommand)]
@@ -50,13 +51,16 @@ pub enum CapAction {
     },
 }
 
-async fn connect(env: &Resolution, timeouts: bool) -> Result<(Channel, Bearer, Scrub), CliError> {
+async fn connect(
+    env: &Resolution,
+    timeouts: bool,
+) -> Result<(TracedChannel, Bearer, Scrub), CliError> {
     let resolved = env.as_ref().map_err(Clone::clone)?;
     let config = &resolved.config;
     if let Some(warning) = config.token_warning() {
         let _ = writeln!(std::io::stderr(), "fleet: warning: {warning}");
     }
-    let channel = open_channel(config, timeouts).await?;
+    let channel = open_channel(config, timeouts, &resolved.trace).await?;
     Ok((channel, bearer(config)?, resolved.scrub.clone()))
 }
 

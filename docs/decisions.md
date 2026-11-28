@@ -2065,4 +2065,20 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Why it arose: the user asked for a faster login check; smoke runs 6 to 10 s.
 - Options: poll the Job faster in the CLI; lower the fleetd claim interval; wake the claim on submit; a direct box-side login check instead of a Job.
 - Answer: poll the smoke Job every 500 ms now (CLI only, no wire change, no load beyond about 2 requests a second for the Job's life). The claim wake and the direct check change a wire contract or the job-sandbox boundary, so they wait for real timing lines and a user choice. No timing was measured.
+### 2026-11-28: How does the CLI print timings and debug information?
+- Why it arose: a slow `fleet` command showed nothing about where the time went; only `fleet box setup` printed timings.
+- Options: per-command timing code; a tonic interceptor; a wrapper around the `Channel` under every client.
+- Answer: the wrapper (`TracedChannel`) plus a `Trace` handle, behind global `--timing` and `--debug` (and `FLEET_DEBUG`), all on stderr. Interceptors see no RPC path and no reply, and per-command code misses new commands.
+- By: agent. Record: ADR-0132.
+
+### 2026-11-28: May the shared timing line change precision?
+- Why it arose: the handoff says to reuse the `timing:` format of `setup`, which prints one decimal. A normal RPC shows `0.0s` at that precision.
+- Options: keep one decimal; print three for every user of the shared helper.
+- Answer: three decimals, same shape otherwise. `fleet box setup` lines change from `1.2s` to `1.234s`; its test checks prefixes only.
+- By: agent. Record: ADR-0132.
+
+### 2026-11-28: Which precision does the wizard keep, and what do the RPC lines carry?
+- Why it arose: review of the first cut. It changed the wizard's stdout lines to three decimals, ran a second clock under `--timing`, hardcoded `retries=0` and showed `grpc=-` on every success. This entry replaces the precision answer of the entry above.
+- Options: keep three decimals for the wizard; keep its one decimal on the shared clock. For the lines: read the gRPC status from the trailers, or drop it; drop the retry field, or count retries.
+- Answer: the wizard keeps one decimal on stdout and takes its start from the trace clock, so both totals match. Stderr lines use three decimals. The RPC line carries the HTTP status only, since reading trailers needs a body wrapper. The retry field goes, since the CLI does not retry. Record: ADR-0132.
 - By: agent.

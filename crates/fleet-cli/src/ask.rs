@@ -9,6 +9,7 @@
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::trace::TracedChannel;
 use clap::{Args, Subcommand};
 use fleet_core::ask::{AskError, AskKind, AskSpec, AskState, Outcome};
 use fleet_proto::v1::fleet_asks_client::FleetAsksClient;
@@ -18,13 +19,12 @@ use fleet_proto::v1::{
 };
 use serde_json::json;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetAsks` client carrying the bearer token.
-pub(crate) type AsksClient = FleetAsksClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type AsksClient = FleetAsksClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// Printed when an answer names a version that is no longer the open one.
 pub const STALE: &str = "answer is stale, reload";

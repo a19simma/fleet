@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io::Write;
 use std::time::Duration;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::BoxName;
 use fleet_core::box_backup::{BOX_BACKUP_KEY_OFF_TEXT, BOX_BACKUP_TASK_TTL};
@@ -20,14 +21,13 @@ use fleet_proto::v1::{
     PurgeBoxBackupsRequest, RestoreBoxBackupRequest, StartBoxBackupRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::box_cmd::{MyBoxClient, refuse_own};
 use crate::{Bearer, CliError, Scrub};
 
 /// A `FleetBoxBackups` client carrying the bearer token.
-pub(crate) type BackupsClient = FleetBoxBackupsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type BackupsClient = FleetBoxBackupsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const LIST_HEADER: &str = "id\tcreated\tsize";
 

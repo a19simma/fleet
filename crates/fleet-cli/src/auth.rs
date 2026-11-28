@@ -8,18 +8,18 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_proto::v1::fleet_identity_client::FleetIdentityClient;
 use fleet_proto::v1::{AuthKind, WhoAmIReply, WhoAmIRequest};
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 use crate::token_store::TokenSource;
 
 /// A `FleetIdentity` client carrying the bearer token.
-pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// The note `fleet auth status` prints on stderr when the keychain is opted out.
 pub const KEYCHAIN_IGNORED: &str =

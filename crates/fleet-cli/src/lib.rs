@@ -38,6 +38,7 @@ pub mod stats;
 pub mod telemetry;
 pub mod timing;
 pub mod token_store;
+pub mod trace;
 pub mod watch;
 pub mod work;
 
@@ -76,8 +77,9 @@ use fleet_proto::v1::{
 use fleet_proto::{CredentialNotice, MAX_PROFILE_MESSAGE_BYTES};
 use tonic::metadata::MetadataValue;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
+use trace::{Trace, TracedChannel};
 
 pub use config::{Config, ConfigError};
 use token_store::StoreSet;
@@ -110,6 +112,13 @@ pub struct Cli {
     /// Allow sending the token over plain http to a non-loopback host.
     #[arg(long, global = true)]
     pub insecure: bool,
+    /// Print one timing line per step and RPC to stderr, and a total. Stdout stays unchanged.
+    #[arg(long, global = true)]
+    pub timing: bool,
+    /// Like `--timing`, plus the command, server host, RPC path and HTTP status of each call.
+    /// `FLEET_DEBUG=1` does the same. Tokens, headers and bodies are never printed.
+    #[arg(long, global = true)]
+    pub debug: bool,
     /// The subcommand to run.
     #[command(subcommand)]
     pub command: Command,
@@ -845,10 +854,11 @@ impl From<std::io::Error> for CliError {
     }
 }
 
-type Client = FleetJobsClient<InterceptedService<Channel, Bearer>>;
-type QueryClient = FleetQueryClient<InterceptedService<Channel, Bearer>>;
+type Client = FleetJobsClient<InterceptedService<TracedChannel, Bearer>>;
+type QueryClient = FleetQueryClient<InterceptedService<TracedChannel, Bearer>>;
 
 struct Session {
+    trace: Trace,
     jobs: Client,
     query: QueryClient,
     profiles: profile::ProfilesClient,
@@ -889,15 +899,20 @@ impl tonic::service::Interceptor for Bearer {
     }
 }
 
-async fn open_channel(config: &Config, timeouts: bool) -> Result<Channel, CliError> {
-    open_channel_with(config, timeouts, true).await
+async fn open_channel(
+    config: &Config,
+    timeouts: bool,
+    trace: &Trace,
+) -> Result<TracedChannel, CliError> {
+    open_channel_with(config, timeouts, true, trace).await
 }
 
 async fn open_channel_with(
     config: &Config,
     timeouts: bool,
     request_timeout: bool,
-) -> Result<Channel, CliError> {
+    trace: &Trace,
+) -> Result<TracedChannel, CliError> {
     let mut endpoint = Endpoint::from_shared(config.server.clone())
         .map_err(|e| CliError::Connect(e.to_string()))?;
     if timeouts {
@@ -921,10 +936,16 @@ async fn open_channel_with(
             .tls_config(tls)
             .map_err(|e| CliError::Connect(e.to_string()))?;
     }
-    endpoint
+    let channel = endpoint
         .connect()
         .await
-        .map_err(|e| CliError::Connect(e.to_string()))
+        .map_err(|e| CliError::Connect(e.to_string()))?;
+    trace.step("connect");
+    Ok(TracedChannel::new(
+        channel,
+        trace.clone(),
+        &trace::host_of(&config.server),
+    ))
 }
 
 fn bearer(config: &Config) -> Result<Bearer, CliError> {
@@ -1037,6 +1058,7 @@ struct Resolved {
     config: Config,
     scrub: Scrub,
     shadowed_login: bool,
+    trace: Trace,
 }
 
 /// The outcome of resolving the flags and the variable lookup once per run. Every command and
@@ -1049,6 +1071,7 @@ async fn resolve(
     env: &config::EnvSnapshot,
     stores: &StoreSet,
     probe_shadow: bool,
+    trace: Trace,
 ) -> Resolution {
     let lookup = |name: &str| env.get(name);
     let account = config::server_account(server.as_deref(), &lookup);
@@ -1068,6 +1091,7 @@ async fn resolve(
         config,
         scrub,
         shadowed_login,
+        trace,
     })
 }
 
@@ -1085,10 +1109,11 @@ async fn session_with(
     if let Some(warning) = config.token_warning() {
         let _ = writeln!(std::io::stderr(), "fleet: warning: {warning}");
     }
-    let channel = open_channel_with(config, timeouts, request_timeout).await?;
+    let channel = open_channel_with(config, timeouts, request_timeout, &resolved.trace).await?;
     let token = bearer(config)?;
     Ok(Session {
         scrub: resolved.scrub.clone(),
+        trace: resolved.trace.clone(),
         jobs: FleetJobsClient::with_interceptor(channel.clone(), token.clone())
             .max_decoding_message_size(MAX_DECODE_BYTES),
         query: FleetQueryClient::with_interceptor(channel.clone(), token.clone())
@@ -2001,7 +2026,7 @@ pub async fn run_with_tty(
         lookup,
         &stores,
         &login::LoginSeams::system(),
-        flags,
+        (flags, None),
         stdin,
         out,
     )
@@ -2034,7 +2059,7 @@ pub async fn run_with_stores(
         lookup,
         stores,
         &login::LoginSeams::system(),
-        flags,
+        (flags, None),
         stdin,
         out,
     )
@@ -2066,8 +2091,41 @@ pub async fn run_with_seams(
         lookup,
         stores,
         seams,
-        flags,
+        (flags, None),
         &mut std::io::empty(),
+        out,
+    )
+    .await
+}
+
+/// Like [`run_with`], with the `--timing` and `--debug` lines written to `sink` instead of
+/// stderr.
+///
+/// Test seam. Not part of the stable interface.
+///
+/// # Errors
+/// Returns [`CliError`] on the same conditions as [`run`].
+#[doc(hidden)]
+pub async fn run_with_trace(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    sink: trace::Buffer,
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let stores = StoreSet::system(config::token_path(&lookup));
+    let flags = Flags {
+        timeouts: false,
+        color: false,
+        tty: false,
+    };
+    run_flags(
+        cli,
+        lookup,
+        &stores,
+        &login::LoginSeams::system(),
+        (flags, Some(sink)),
+        stdin,
         out,
     )
     .await
@@ -2078,7 +2136,30 @@ async fn run_flags(
     lookup: impl Fn(&str) -> Option<String>,
     stores: &StoreSet,
     seams: &login::LoginSeams,
-    flags: Flags,
+    (flags, sink): (Flags, Option<trace::Buffer>),
+    stdin: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let level =
+        trace::Level::from_flags(cli.timing, cli.debug, lookup(trace::DEBUG_VAR).as_deref());
+    let trace = Trace::new(level, sink);
+    if level == trace::Level::Debug {
+        let name: String = format!("{:?}", cli.command)
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        trace.command(&name);
+    }
+    let result = run_traced(cli, lookup, (stores, seams), (flags, &trace), stdin, out).await;
+    trace.finish();
+    result
+}
+
+async fn run_traced(
+    cli: Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+    (stores, seams): (&StoreSet, &login::LoginSeams),
+    (flags, trace): (Flags, &Trace),
     stdin: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
@@ -2086,6 +2167,7 @@ async fn run_flags(
         server,
         insecure,
         command,
+        ..
     } = cli;
     let local = profile::local::LocalEnv::from_lookup(&lookup);
     let snapshot = config::EnvSnapshot::capture(&lookup);
@@ -2125,6 +2207,7 @@ async fn run_flags(
             stores,
             seams,
             timeouts: flags.timeouts,
+            trace: trace.clone(),
         };
         match action {
             auth::AuthAction::Login {
@@ -2145,7 +2228,16 @@ async fn run_flags(
             auth::AuthAction::Status { .. } => {}
         }
     }
-    let env = resolve(server, insecure, &snapshot, stores, probe_shadow).await;
+    let env = resolve(
+        server,
+        insecure,
+        &snapshot,
+        stores,
+        probe_shadow,
+        trace.clone(),
+    )
+    .await;
+    trace.step("token load");
     Box::pin(dispatch(
         command,
         &env,

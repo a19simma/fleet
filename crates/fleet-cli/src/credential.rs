@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::credential::{CredentialKind, GITHUB_HOST};
 use fleet_core::host::HostName;
@@ -17,13 +18,13 @@ use fleet_proto::v1::{
 use fleet_proto::{CredentialNotice, MAX_CREDENTIAL_VALUE_BYTES};
 use tonic::Status;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use zeroize::Zeroizing;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetCredentials` client carrying the bearer token.
-pub(crate) type CredentialsClient = FleetCredentialsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type CredentialsClient =
+    FleetCredentialsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const STATIC_SECRET: &str = "static_secret";
 const NO_ARGV_SECRET: &str = "the secret is read from stdin, never from arguments";

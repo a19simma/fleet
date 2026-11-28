@@ -40,15 +40,15 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::signin_link::{self, LinkScanner};
+use crate::trace::TracedChannel;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status, Streaming};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetBoxShell` client carrying the bearer token.
-pub(crate) type ShellClient = FleetBoxShellClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type ShellClient = FleetBoxShellClient<InterceptedService<TracedChannel, Bearer>>;
 
 pub(crate) const CLIENT_KIND: &str = "cli";
 const CHANNEL_DEPTH: usize = 8;
@@ -1432,9 +1432,7 @@ mod tests {
             Ok(vec![Ok(opened), Err(Status::internal(LEAKY))]),
         ))
         .await;
-        let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
-        let bearer = Bearer(MetadataValue::from_static("Bearer t"));
-        let mut client = FleetBoxShellClient::with_interceptor(channel, bearer);
+        let mut client = connect(url).await;
         let log = Arc::new(Mutex::new(Vec::new()));
         let console = Console {
             term: Fake {
@@ -1498,6 +1496,7 @@ mod tests {
     async fn connect(url: String) -> ShellClient {
         let channel = Endpoint::from_shared(url).unwrap().connect().await.unwrap();
         let bearer = Bearer(MetadataValue::from_static("Bearer t"));
+        let channel = TracedChannel::new(channel, crate::trace::Trace::off(), "-");
         FleetBoxShellClient::with_interceptor(channel, bearer)
     }
 

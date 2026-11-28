@@ -6,18 +6,18 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::ValueEnum;
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_box_logs_client::FleetBoxLogsClient;
 use fleet_proto::v1::{BoxLogLevel, BoxLogUnit, GetBoxLogsRequest};
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::{Bearer, CliError, Scrub};
 
 /// A `FleetBoxLogs` client carrying the bearer token.
-pub(crate) type LogsClient = FleetBoxLogsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type LogsClient = FleetBoxLogsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const SINCE_USAGE: &str = "invalid --since: use a duration such as 45s, 90m, 24h or 7d";
 

@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::trace::TracedChannel;
 use fleet_core::{
     BoxLayer, BoxLayerMode, BoxName, LayerHash, MAX_LAYER_TEXT_BYTES, PlatformLayer,
     PlatformLayerText,
@@ -20,7 +21,6 @@ use fleet_proto::v1::fleet_layers_client::FleetLayersClient;
 use fleet_proto::v1::{BoxLayerMode as WireMode, GetBoxLayerRequest, GetPlatformLayerRequest};
 use tonic::Code;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use crate::profile::local::{self, LocalEnv};
 use crate::profile_apply::Layers;
@@ -38,7 +38,7 @@ pub struct Pulled {
 }
 
 /// The client for the layer RPCs.
-pub type LayersClient = FleetLayersClient<InterceptedService<Channel, Bearer>>;
+pub type LayersClient = FleetLayersClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// The decode cap on one layer reply: the layer text cap plus room for the other fields.
 pub const MAX_LAYER_REPLY_BYTES: usize = MAX_LAYER_TEXT_BYTES + 1024;

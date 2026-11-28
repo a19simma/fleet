@@ -11,6 +11,7 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::repo::{ForgeKind, RepoRef, ascii_form};
 use fleet_core::stamp::utc_stamp;
@@ -19,12 +20,11 @@ use fleet_proto::v1::fleet_repos_client::FleetReposClient;
 use fleet_proto::v1::{AddRepoRequest, ListReposRequest, RemoveRepoRequest, RepoInfo};
 use tonic::Status;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetRepos` client carrying the bearer token.
-pub(crate) type ReposClient = FleetReposClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type ReposClient = FleetReposClient<InterceptedService<TracedChannel, Bearer>>;
 
 const DEFAULT_HOST: &str = "github.com";
 

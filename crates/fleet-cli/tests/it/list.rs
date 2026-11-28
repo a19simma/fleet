@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use fleet_cli::{Cli, CliError, run_with};
+use fleet_cli::{Cli, CliError, run_with, run_with_trace};
 use fleet_proto::v1::fleet_jobs_server::{FleetJobs, FleetJobsServer};
 use fleet_proto::v1::fleet_query_server::{FleetQuery, FleetQueryServer};
 use fleet_proto::v1::{
@@ -378,5 +378,162 @@ async fn list_accepts_a_jobs_reply_above_the_default_decode_limit() -> TestResul
     let (res, out) = cli(&url, &["list"]).await;
     res?;
     assert!(out.contains(&"u".repeat(5 * 1024 * 1024)), "reply was cut");
+    Ok(())
+}
+
+async fn traced_run(
+    url: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(Result<(), CliError>, String, String), Box<dyn std::error::Error>> {
+    let mut full = vec!["fleet", "--server", url];
+    full.extend_from_slice(args);
+    let parsed = Cli::try_parse_from(full)?;
+    let env: HashMap<String, String> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let mut out = Vec::new();
+    let result = run_with_trace(
+        parsed,
+        move |name| env.get(name).cloned(),
+        sink.clone(),
+        &mut b"".as_slice(),
+        &mut out,
+    )
+    .await;
+    let lines = sink.lock().map_err(|_| "poisoned")?.clone();
+    Ok((
+        result,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&lines).into_owned(),
+    ))
+}
+
+async fn traced(
+    url: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let mut env = vec![("FLEET_CLIENT_TOKEN", TOKEN)];
+    env.extend_from_slice(extra);
+    let (result, out, lines) = traced_run(url, args, &env).await?;
+    result.map_err(|e| e.to_string())?;
+    Ok((out, lines))
+}
+
+async fn traced_stub() -> Result<String, Box<dyn std::error::Error>> {
+    serve(Stub {
+        boxes: vec![box_view(1, BoxStatus::Live, Some(3))],
+        ..Stub::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn timing_prints_step_lines_to_the_sink_and_leaves_stdout_unchanged() -> TestResult {
+    let url = traced_stub().await?;
+    let (plain, quiet) = traced(&url, &["list"], &[]).await?;
+    let (out, lines) = traced(&url, &["--timing", "list"], &[]).await?;
+    assert_eq!(out, plain);
+    assert_eq!(quiet, "");
+    for prefix in [
+        "timing: token load ",
+        "timing: connect ",
+        "timing: rpc /fleet.v1.FleetQuery/ListFleet ",
+        "timing: total ",
+    ] {
+        assert!(
+            lines.lines().any(|l| l.starts_with(prefix)),
+            "{prefix}: {lines}"
+        );
+    }
+    assert!(!lines.contains("debug:"), "{lines}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn debug_prints_command_host_status_and_retries_but_never_the_token() -> TestResult {
+    let url = traced_stub().await?;
+    for (flags, extra) in [
+        (vec!["--debug", "list"], vec![]),
+        (vec!["list"], vec![("FLEET_DEBUG", "1")]),
+    ] {
+        let (_, lines) = traced(&url, &flags, &extra).await?;
+        assert!(lines.lines().any(|l| l == "debug: command List"), "{lines}");
+        assert!(
+            lines.lines().any(|l| l
+                .starts_with("debug: rpc /fleet.v1.FleetQuery/ListFleet host=127.0.0.1 http=200 ")
+                && l.ends_with('s')),
+            "{lines}"
+        );
+        assert!(!lines.contains(TOKEN), "{lines}");
+        assert!(!lines.contains("Bearer"), "{lines}");
+        assert!(!lines.to_lowercase().contains("authorization"), "{lines}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_rpc_error_status_is_traced_without_the_server_message() -> TestResult {
+    let url = traced_stub().await?;
+    let env = [("FLEET_CLIENT_TOKEN", "wrong-token-0123456789")];
+    let (result, out, lines) = traced_run(&url, &["--debug", "list"], &env).await?;
+    assert!(result.is_err());
+    assert_eq!(out, "");
+    assert!(
+        lines.contains("debug: rpc /fleet.v1.FleetQuery/ListFleet host=127.0.0.1 http=200 "),
+        "{lines}"
+    );
+    assert!(
+        lines.lines().any(|l| l.starts_with("timing: total ")),
+        "{lines}"
+    );
+    assert!(!lines.contains("bad token"), "{lines}");
+    assert!(!lines.contains("wrong-token"), "{lines}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_debug_off_values_leave_timing_without_debug_lines() -> TestResult {
+    let url = traced_stub().await?;
+    for value in ["0", "false", ""] {
+        let (_, lines) = traced(&url, &["--timing", "list"], &[("FLEET_DEBUG", value)]).await?;
+        assert!(
+            lines.lines().any(|l| l.starts_with("timing: total ")),
+            "{lines}"
+        );
+        assert!(!lines.contains("debug:"), "{lines}");
+    }
+    let (_, lines) = traced(&url, &["list"], &[("FLEET_DEBUG", "On")]).await?;
+    assert!(lines.contains("debug: command List"), "{lines}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hostile_token_and_url_never_reach_the_trace() -> TestResult {
+    let url = traced_stub().await?;
+    let hostile = url.replacen("http://", "http://user:hunter2@", 1);
+    let env = [("FLEET_CLIENT_TOKEN", "hostile-token-SECRET-9876543210")];
+    let (_, _, lines) = traced_run(&hostile, &["--debug", "list"], &env).await?;
+    assert!(lines.contains("debug: command List"), "{lines}");
+    for secret in ["hostile-token", "SECRET", "hunter2", "user:", "Bearer"] {
+        assert!(!lines.contains(secret), "{secret}: {lines}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_early_refusal_still_prints_the_total() -> TestResult {
+    let url = traced_stub().await?;
+    let env = [("FLEET_CLIENT_TOKEN", TOKEN)];
+    let args = ["--timing", "box", "setup", "--token", "x"];
+    let (result, _, lines) = traced_run(&url, &args, &env).await?;
+    assert!(result.is_err());
+    assert!(
+        lines.lines().any(|l| l.starts_with("timing: total ")),
+        "{lines}"
+    );
     Ok(())
 }

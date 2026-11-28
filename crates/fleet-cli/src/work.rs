@@ -9,6 +9,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::trace::TracedChannel;
 use clap::{Args, Subcommand, ValueEnum};
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_work_client::FleetWorkClient;
@@ -24,12 +25,11 @@ use fleet_proto::{
     MAX_EXPORT_TASKS_BYTES, MAX_IMPORT_SLICES_BYTES, MAX_IMPORT_TASKS_BYTES, MAX_IMPORT_TEXT_BYTES,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetWork` client carrying the bearer token.
-pub(crate) type WorkClient = FleetWorkClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type WorkClient = FleetWorkClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// Most evidence bytes the command reads. The server refuses more than this too.
 const MAX_EVIDENCE_INPUT_BYTES: usize = 262_144;
