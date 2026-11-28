@@ -555,7 +555,7 @@ pub fn render_mise_toml(tools: &[ToolSpec]) -> String {
 /// Writes `run_dir/<id>/mise.toml` for the install unit and returns its path.
 ///
 /// The directory is opened with `O_DIRECTORY | O_NOFOLLOW` and the file is created beneath that
-/// handle with `O_EXCL | O_NOFOLLOW`, mode 0640. With `gid` the file belongs to that group, so
+/// handle with `O_EXCL | O_NOFOLLOW`, mode 0640, set with `fchmod` so the process umask (fleetd runs with 0077) cannot narrow it. With `gid` the file belongs to that group, so
 /// the install uid in the job group can read it; without it the mode is 0644.
 ///
 /// # Errors
@@ -601,12 +601,15 @@ pub fn write_mise_toml(
     )
     .map_err(|errno| ToolsError::Io(errno.into()))?;
     let mut file = File::from(fd);
-    let written = file.write_all(body.as_bytes()).and_then(|()| {
-        gid.map_or(Ok(()), |gid| {
-            rustix::fs::fchown(&file, None, Some(rustix::fs::Gid::from_raw(gid)))
-                .map_err(std::io::Error::from)
-        })
-    });
+    let written = rustix::fs::fchmod(&file, mode)
+        .map_err(std::io::Error::from)
+        .and_then(|()| file.write_all(body.as_bytes()))
+        .and_then(|()| {
+            gid.map_or(Ok(()), |gid| {
+                rustix::fs::fchown(&file, None, Some(rustix::fs::Gid::from_raw(gid)))
+                    .map_err(std::io::Error::from)
+            })
+        });
     if let Err(err) = written {
         let _ = rustix::fs::unlinkat(&job_dir, MISE_TOML_FILE, rustix::fs::AtFlags::empty());
         return Err(ToolsError::Io(err));

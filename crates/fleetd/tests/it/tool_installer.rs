@@ -304,6 +304,7 @@ fn mode_bits_keeps_ten_characters_and_rejects_a_wrong_mode() {
 
 #[tokio::test]
 async fn mise_toml_belongs_to_the_job_group_with_mode_0640() {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let fx = Fx::new();
     let gid = fs::metadata(fx.dir.path()).unwrap().gid();
     let installer = fx.installer().with_job_gid(Some(gid));

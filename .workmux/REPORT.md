@@ -35,3 +35,17 @@ Also found: with either variable set to an empty regular file, mise ignores `MIS
 5. A non-absolute journalctl path is never run (the error carries no output; test `a_relative_journalctl_path_is_never_run`). After the read the child gets `start_kill` and a `wait` under the timeout.
 
 Verified: clippy workspace `-D warnings` clean, fmt clean, 76 fleetd tests in the touched files pass. Still unverified: the live-box journal read.
+
+## Follow-up 2: live finding, install unit cannot read `mise.toml` (0.6.30)
+Ownership as built (with `job_group = "fleet-work"` from the image config):
+- `/run/fleet`: 0750 `fleetd:fleet-work` (tmpfiles.d). Job dir `/run/fleet/<id>`: 0750, group `fleet-work` (`set_permissions` + `chown`, explicit, so umask does not matter).
+- Install unit: `User=fleet-job Group=fleet-work`, so it is in the job group.
+- `mise.toml`: created with `openat(.., 0640)`, then `fchown` to the job group. `openat` applies the process umask, and `fleetd.service` sets `UMask=0077`, so the file was 0600 (`-rw-------`) and the group could not read it. The earlier mode test ran under the test umask 022 and hid this.
+
+Fix (`tools.rs` `write_mise_toml`): `fchmod` on the created fd to the intended mode (0640 with a job gid, 0644 without) before the write. The file stays owned by fleetd, created `O_EXCL|O_NOFOLLOW` under an `O_DIRECTORY|O_NOFOLLOW` dir handle, and is not writable by the job group or others; the install user gets read on exactly that file.
+Test: `mise_toml_belongs_to_the_job_group_with_mode_0640` now sets umask 077 first. Verified red on the old code (`-rw-------` vs `-rw-r-----`), green with the fix.
+
+Unit warning: `RuntimeMaxSec=` has no effect with `Type=oneshot`. Changed `fleet-tool-install@.service` to `TimeoutStartSec=15min` (one line). Updated the two stale spawn tests (`install_unit_keeps_the_agent_hardening_that_fits`, `env_unit_differs_from_the_tool_install_unit_only_where_allowed`), the `with_run_deadline` doc and `deploy/README.md`. Not changed: `deploy/fleet-env@.service` has the same `RuntimeMaxSec=20min` under `Type=oneshot` (same warning, same one-line fix); I left it since the task named the install unit. The same umask issue may apply to other files fleetd writes for the job; I checked `tool-env` (0600 by design, read by systemd as root) only.
+
+Verified: clippy workspace clean, fmt clean, 64 related fleetd tests pass. Unverified: the live read after the fix.
+

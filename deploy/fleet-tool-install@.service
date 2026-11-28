@@ -21,7 +21,7 @@ Environment=MISE_CONFIG_FILE=/run/fleet/%i/mise.toml
 EnvironmentFile=-/run/fleet/%i/tool-env
 ExecStart=/usr/local/bin/fleetd tool-install-exec %i
 Restart=no
-RuntimeMaxSec=15min
+TimeoutStartSec=15min
 TimeoutStopSec=10
 KillMode=control-group
 MemoryMax=1G

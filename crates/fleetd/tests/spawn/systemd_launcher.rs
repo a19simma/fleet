@@ -1672,7 +1672,7 @@ fn install_unit_keeps_the_agent_hardening_that_fits() {
             .iter()
             .any(|l| l.contains("docker") && !l.starts_with("InaccessiblePaths="))
     );
-    assert!(install.iter().any(|l| l.starts_with("RuntimeMaxSec=")));
+    assert!(install.iter().any(|l| l.starts_with("TimeoutStartSec=")));
     assert!(install.iter().any(|l| l.starts_with("MemoryMax=")));
     assert!(install.iter().any(|l| l.starts_with("TasksMax=")));
 }
@@ -2310,7 +2310,7 @@ fn env_unit_differs_from_the_tool_install_unit_only_where_allowed() {
         "EnvironmentFile=-/run/fleet/%i/tool-env",
         "ExecStart=/usr/local/bin/fleetd tool-install-exec %i",
         "ReadWritePaths=/var/lib/fleet/tools",
-        "RuntimeMaxSec=15min",
+        "TimeoutStartSec=15min",
         "UMask=0007",
     ];
     assert_eq!(only_env, want_env);

@@ -1371,7 +1371,7 @@ impl SystemdToolInstaller {
     }
 
     /// Sets how long the unit may run before it is killed. The default is above the unit's own
-    /// `RuntimeMaxSec`.
+    /// `TimeoutStartSec`.
     #[must_use]
     pub fn with_run_deadline(mut self, deadline: Duration) -> Self {
         self.run_deadline = deadline;
