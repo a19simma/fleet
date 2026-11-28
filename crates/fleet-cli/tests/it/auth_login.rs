@@ -687,7 +687,37 @@ async fn no_keychain_writes_the_file_and_never_touches_the_keychain() {
             Vec::<Option<String>>::new()
         );
         assert!(out.contains("token_source\tfile"), "{out}");
+        assert!(
+            out.contains("a keychain token from an earlier login may still exist"),
+            "{out}"
+        );
     }
+}
+
+#[tokio::test]
+async fn logout_under_the_opt_out_ignores_an_unreachable_keychain() {
+    let stub = Stub::new();
+    let url = serve(&stub).await;
+    let set = stores(
+        MemoryStore::new(MemoryMode::Down),
+        MemoryStore::holding(TOKEN),
+    );
+    let browser = FakeBrowser::new(true);
+    let (result, out) = run(
+        &url,
+        &["logout"],
+        &[("FLEET_NO_KEYCHAIN", "yes")],
+        &set,
+        &browser,
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(set.file.held(), None);
+    assert_eq!(
+        stub.with(|s| s.revokes.clone()),
+        vec![Some(format!("Bearer {TOKEN}"))]
+    );
+    assert!(!out.contains("could not remove"), "{out}");
 }
 
 #[tokio::test]

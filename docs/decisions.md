@@ -1998,11 +1998,17 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### How does a user keep the CLI token out of the keychain?
 - Why it arose: on macOS the keychain prompts for the password on every read, and a shell without keychain access falls back silently to a stale shared file token that the server refuses.
 - Options: remove the keychain; a `--no-keychain` flag on login only; the flag plus an environment variable read by every command.
-- Answer: the third. `FLEET_NO_KEYCHAIN` (any non-empty value) applies to every command, so reads skip the keychain; `login --no-keychain` covers a single login. Precedence becomes `FLEET_CLIENT_TOKEN`, then the file. The keychain stays the default.
+- Answer: the third. `FLEET_NO_KEYCHAIN` applies to every command, so reads skip the keychain; `login --no-keychain` covers a single login. Precedence becomes `FLEET_CLIENT_TOKEN`, then the file. The keychain stays the default.
 - By: agent. Record: ADR-0097 amendment 2026-11-28.
 
 ### Does logout still touch the keychain under the opt-out?
 - Why it arose: the handoff says logout removes both stores.
 - Options: delete only the file; read and delete both stores as before.
-- Answer: read, revoke and delete both stores as before, so an earlier keychain login is cleaned up. Login with the opt-out reads and revokes only file tokens.
+- Answer: read, revoke and delete both stores as before, so an earlier keychain login is cleaned up. Under the opt-out a keychain error does not fail logout. Login with the opt-out reads and revokes only file tokens.
+- By: agent. Record: ADR-0097 amendment 2026-11-28.
+
+### How is FLEET_NO_KEYCHAIN parsed, and how does a user learn of a leftover keychain token?
+- Why it arose: review of the first cut. Any non-empty value opted out, so `0` or `false` silently opted out. An opt-out login leaves an older keychain token that outranks the new file token once the opt-out is dropped, and checking for it would prompt the macOS password.
+- Options: keep any non-empty value; parse strictly; for the leftover token, delete it at login (keychain call), warn only, or do nothing.
+- Answer: strict parse (`1`, `true`, `yes` opt out; empty, `0`, `false`, `no` do not; anything else is a fixed config error). An opt-out login makes no keychain call and prints one fixed line naming the leftover risk and the fix, `fleet auth logout` without the opt-out. `fleet auth status` prints a fixed stderr note that the keychain is ignored.
 - By: agent. Record: ADR-0097 amendment 2026-11-28.

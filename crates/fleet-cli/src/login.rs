@@ -48,6 +48,9 @@ pub const DENIED: &str = "the sign-in was denied in the browser";
 pub const EXPIRED: &str =
     "the sign-in request is unknown, expired or used; run `fleet auth login` again";
 
+/// The line a login under the keychain opt-out ends with.
+pub const KEYCHAIN_MAY_REMAIN: &str = "a keychain token from an earlier login may still exist and outrank this one; run `fleet auth logout` without the keychain opt-out to remove it";
+
 /// The text when `logout` could not remove a stored copy of the token.
 pub const LOGOUT_INCOMPLETE: &str =
     "logout incomplete: a stored copy of the token could not be removed";
@@ -329,6 +332,9 @@ async fn finish(
     writeln!(out, "signed in to {account}")?;
     writeln!(out, "token_source\t{source}")?;
     writeln!(out, "token_expires\t{}", utc_minutes(issued.expires_at_ms))?;
+    if !ctx.stores.keychain_enabled() {
+        writeln!(out, "{KEYCHAIN_MAY_REMAIN}")?;
+    }
     if config::non_empty(ctx.env.get(config::TOKEN_VAR)).is_some() && source != TokenSource::Env {
         let _ = writeln!(
             std::io::stderr(),
@@ -688,6 +694,11 @@ pub(crate) async fn logout(ctx: &Context<'_>, out: &mut impl Write) -> Result<()
         revoked.push(revoke(ctx, token).await);
     }
     let (keychain, file) = token_store::delete_stored(ctx.stores, &account).await;
+    let keychain = if ctx.stores.keychain_enabled() {
+        keychain
+    } else {
+        keychain.or(Ok(false))
+    };
     let incomplete = keychain.is_err() || file.is_err();
     let mut lines = Vec::new();
     if !revoked.is_empty() {

@@ -2091,7 +2091,7 @@ async fn run_flags(
     let snapshot = config::EnvSnapshot::capture(&lookup);
     let setup_token = box_setup_token(&command, &lookup, flags.tty, stdin)?;
     drop(lookup);
-    let opted_out = snapshot.no_keychain()
+    let opted_out = snapshot.no_keychain()?
         || matches!(
             command,
             Command::Auth {
@@ -2114,6 +2114,9 @@ async fn run_flags(
             action: auth::AuthAction::Status { .. }
         }
     );
+    if probe_shadow && opted_out {
+        let _ = writeln!(std::io::stderr(), "{}", auth::KEYCHAIN_IGNORED);
+    }
     if let Command::Auth { action } = &command {
         let ctx = login::Context {
             server: server.clone(),

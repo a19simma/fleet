@@ -21,6 +21,10 @@ use crate::token_store::TokenSource;
 /// A `FleetIdentity` client carrying the bearer token.
 pub(crate) type IdentityClient = FleetIdentityClient<InterceptedService<Channel, Bearer>>;
 
+/// The note `fleet auth status` prints on stderr when the keychain is opted out.
+pub const KEYCHAIN_IGNORED: &str =
+    "fleet: note: FLEET_NO_KEYCHAIN is set, so the keychain is ignored";
+
 /// The text for a missing, invalid or revoked token.
 pub const NOT_SIGNED_IN: &str = "the server refused the token: it is invalid or revoked";
 
@@ -41,7 +45,9 @@ pub enum AuthAction {
     },
     /// Sign in through your browser and store the token in the keychain or the token file.
     Login {
-        /// Store the token in the token file only. `FLEET_NO_KEYCHAIN=1` does the same for every command.
+        /// Store the token in the token file only, with no keychain call. The variable
+        /// `FLEET_NO_KEYCHAIN` (1, true or yes; 0, false, no or empty to opt in; any other
+        /// value is an error) also makes every other command skip the keychain on reads.
         #[arg(long)]
         no_keychain: bool,
         /// Print a code to enter in a browser on any machine instead of opening one here.

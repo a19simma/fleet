@@ -10,7 +10,9 @@ use crate::token_store::{StoredToken, TokenSource};
 
 /// Environment variable holding the client bearer token.
 pub const TOKEN_VAR: &str = "FLEET_CLIENT_TOKEN";
-/// Environment variable that, set to any non-empty value, keeps the token out of the OS keychain.
+/// Environment variable that keeps the token out of the OS keychain. `1`, `true` and `yes`
+/// (any case, trimmed) opt out; empty, `0`, `false` and `no` do not; any other value is a
+/// [`ConfigError::BadNoKeychain`].
 pub const NO_KEYCHAIN_VAR: &str = "FLEET_NO_KEYCHAIN";
 /// Environment variable holding the server URL.
 pub const SERVER_VAR: &str = "FLEET_SERVER_URL";
@@ -44,6 +46,8 @@ pub enum ConfigError {
     InvalidServer,
     /// Plain http to a non-loopback host while a token is set, without `--insecure`.
     InsecureHttp,
+    /// `FLEET_NO_KEYCHAIN` holds a value that is neither a yes nor a no.
+    BadNoKeychain,
     /// No token in the environment, the keychain or the token file.
     NotSignedIn,
 }
@@ -52,6 +56,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(name) => write!(f, "{name} is not set"),
+            Self::BadNoKeychain => write!(
+                f,
+                "{NO_KEYCHAIN_VAR} must be 1, true, yes, 0, false, no or empty"
+            ),
             Self::NotSignedIn => write!(f, "not signed in, run `fleet auth login`"),
             Self::InvalidServer => write!(f, "server URL must be an http or https URL"),
             Self::InsecureHttp => write!(
@@ -147,10 +155,17 @@ impl EnvSnapshot {
         )
     }
 
-    /// Whether `FLEET_NO_KEYCHAIN` is set to a non-empty value.
-    #[must_use]
-    pub fn no_keychain(&self) -> bool {
-        non_empty(self.get(NO_KEYCHAIN_VAR)).is_some()
+    /// Whether `FLEET_NO_KEYCHAIN` opts out of the keychain.
+    ///
+    /// # Errors
+    /// [`ConfigError::BadNoKeychain`] for a value that is neither a yes nor a no.
+    pub fn no_keychain(&self) -> Result<bool, ConfigError> {
+        let value = self.get(NO_KEYCHAIN_VAR).unwrap_or_default();
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "" | "0" | "false" | "no" => Ok(false),
+            _ => Err(ConfigError::BadNoKeychain),
+        }
     }
 
     /// The value captured for `name`.
@@ -562,5 +577,27 @@ mod tests {
         )
         .err();
         assert_eq!(err, Some(ConfigError::InvalidServer));
+    }
+
+    #[test]
+    fn the_keychain_opt_out_parses_strictly() {
+        let parse = |value: Option<&str>| {
+            EnvSnapshot::capture(&|name: &str| {
+                (name == NO_KEYCHAIN_VAR)
+                    .then(|| value.map(str::to_owned))
+                    .flatten()
+            })
+            .no_keychain()
+        };
+        for yes in ["1", "true", " YES ", "True"] {
+            assert_eq!(parse(Some(yes)), Ok(true), "{yes}");
+        }
+        for no in ["", "  ", "0", "false", "No"] {
+            assert_eq!(parse(Some(no)), Ok(false), "{no}");
+        }
+        assert_eq!(parse(None), Ok(false));
+        for bad in ["2", "on", "enabled", "tru"] {
+            assert_eq!(parse(Some(bad)), Err(ConfigError::BadNoKeychain), "{bad}");
+        }
     }
 }
