@@ -3,8 +3,9 @@
 //! A job whose Profile carries `tools` must find each tool in the [`ToolCache`] before its agent
 //! starts. A hit is used as is. A miss goes to the [`ToolInstaller`], which stands for the
 //! sandboxed install unit, and the cache is read again afterwards. Any failure ends the job with
-//! [`TOOL_PREFLIGHT_FAILED`]: no tool name, path or stderr reaches that text, and the detail
-//! goes to the log as a closed reason only.
+//! [`TOOL_PREFLIGHT_FAILED`]: no tool name, path or stderr reaches that text. The detail goes to
+//! the log as a closed reason, plus, for a failed install unit, the last 2 KiB of its output
+//! after redaction. The box log ships that line to the server.
 //!
 //! The agent `PATH` is built from the resolved tools by [`build_agent_path`] and replaces
 //! whatever the parent environment held ([`apply_agent_path_env`]). A job without tools never
@@ -22,11 +23,13 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 
+use fleet_core::Redactor;
 use fleet_core::tools::ToolSpec;
 use fleet_proto::v1::Job;
 
 use crate::agent_exec::{AgentPathError, build_agent_path, refuse_path_override};
 use crate::runner::{AgentRunner, Reporter};
+use crate::systemd::InstallOutput;
 use crate::tools::ToolCache;
 
 /// The one error text of a job whose tools could not be resolved. It never names a tool.
@@ -56,6 +59,23 @@ pub struct ToolPreflight {
     installer: Option<Arc<dyn ToolInstaller>>,
 }
 
+/// Fixed prefix of the install unit output in the failure log line.
+const UNIT_OUTPUT_PREFIX: &str = "install unit output:\n";
+
+impl PreflightError {
+    /// The install unit output behind a failed install, redacted and behind a fixed prefix.
+    /// `None` when the failure carries no output.
+    pub(crate) fn unit_output(&self, redactor: &Redactor) -> Option<String> {
+        let Self::Install(_, Some(output)) = self else {
+            return None;
+        };
+        Some(format!(
+            "{UNIT_OUTPUT_PREFIX}{}",
+            redactor.redact_str(output.text())
+        ))
+    }
+}
+
 impl ToolPreflight {
     /// A pre-flight over `cache` with no installer: every miss fails.
     #[must_use]
@@ -82,8 +102,8 @@ pub enum PreflightError {
     NotConfigured,
     /// A tool is missing and no installer is configured.
     NoInstaller,
-    /// The installer failed.
-    Install(io::ErrorKind),
+    /// The installer failed. The output is the tail of the install unit's journal, raw.
+    Install(io::ErrorKind, Option<InstallOutput>),
     /// The cache lookup or the `PATH` build failed.
     Path(AgentPathError),
 }
@@ -93,7 +113,7 @@ impl fmt::Display for PreflightError {
         match self {
             Self::NotConfigured => f.write_str("no mise pins are configured on this box"),
             Self::NoInstaller => f.write_str("a tool is not cached and no installer is wired"),
-            Self::Install(kind) => write!(f, "install failed: {kind}"),
+            Self::Install(kind, _) => write!(f, "install failed: {kind}"),
             Self::Path(err) => write!(f, "agent path refused: {err}"),
         }
     }
@@ -120,10 +140,14 @@ impl ToolPreflight {
         }
         if !missing.is_empty() {
             let installer = self.installer.as_ref().ok_or(PreflightError::NoInstaller)?;
-            installer
-                .install(job_id, &missing)
-                .await
-                .map_err(|err| PreflightError::Install(err.kind()))?;
+            installer.install(job_id, &missing).await.map_err(|err| {
+                let kind = err.kind();
+                let output = err
+                    .into_inner()
+                    .and_then(|inner| inner.downcast::<InstallOutput>().ok())
+                    .map(|boxed| *boxed);
+                PreflightError::Install(kind, output)
+            })?;
         }
         let pairs: Vec<(String, String)> = tools
             .iter()
@@ -180,7 +204,8 @@ impl<R: Reporter> AgentRunner<R> {
                 Ok(())
             }
             Err(err) => {
-                tracing::warn!(reason = %err, "tool preflight failed");
+                let output = err.unit_output(&self.redactor);
+                tracing::warn!(reason = %err, unit_output = output.as_deref(), "tool preflight failed");
                 Err(TOOL_PREFLIGHT_FAILED)
             }
         }
@@ -199,5 +224,28 @@ impl<R: Reporter> AgentRunner<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&Self::carry_key(job));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_output_is_redacted_and_prefixed_only_for_an_install_failure() {
+        let redactor = Redactor::new(["hunter2-hunter2"]);
+        let output = InstallOutput::from_text("mise ERROR token hunter2-hunter2 rejected");
+        let err = PreflightError::Install(io::ErrorKind::Other, Some(output));
+        let text = err.unit_output(&redactor).unwrap_or_default();
+        assert_eq!(
+            text,
+            format!(
+                "{UNIT_OUTPUT_PREFIX}mise ERROR token {} rejected",
+                redactor.redact_str("hunter2-hunter2")
+            )
+        );
+        assert!(!text.contains("hunter2"), "{text}");
+        let bare = PreflightError::Install(io::ErrorKind::Other, None);
+        assert_eq!(bare.unit_output(&redactor), None);
     }
 }

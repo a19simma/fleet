@@ -57,6 +57,11 @@ const DEFAULT_POLL: Duration = Duration::from_millis(500);
 const DEFAULT_START_DEADLINE: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SHOW_CAP: usize = 4096;
+const JOURNAL_LINES: &str = "40";
+const JOURNAL_READ_CAP: u64 = 64 * 1024;
+/// Most bytes of unit output an [`InstallOutput`] keeps.
+pub const INSTALL_OUTPUT_CAP: usize = 2048;
+const JOURNALCTL: &str = "/usr/bin/journalctl";
 /// Mode of the per-job run dir. With no `job_gid` set the job uid is neither owner nor group,
 /// so it cannot read `spec.json` under this mode.
 const DIR_MODE: u32 = 0o750;
@@ -628,6 +633,39 @@ impl Ctl {
         }
     }
 
+    async fn unit_output(&self, journalctl: &Path, unit: &str) -> Option<InstallOutput> {
+        let mut command = tokio::process::Command::new(journalctl);
+        command
+            .args([
+                "-u",
+                unit,
+                "-n",
+                JOURNAL_LINES,
+                "-o",
+                "cat",
+                "--no-pager",
+                "-q",
+            ])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        let mut raw = Vec::new();
+        let read = async {
+            tokio::io::AsyncReadExt::read_to_end(
+                &mut tokio::io::AsyncReadExt::take(stdout, JOURNAL_READ_CAP),
+                &mut raw,
+            )
+            .await
+        };
+        tokio::time::timeout(CALL_TIMEOUT, read).await.ok()?.ok()?;
+        drop(child);
+        InstallOutput::from_journal(&raw)
+    }
+
     async fn kill_unit(&self, unit: &str) {
         let mut command = tokio::process::Command::from(self.command(&[
             "kill",
@@ -1093,6 +1131,54 @@ fn ended(result: &str, code: u32, status: u32, sent: i32) -> io::Result<Show> {
     }
 }
 
+/// The last lines a failed install unit wrote, as the payload of the [`io::Error`] the install
+/// returns.
+///
+/// The text is raw: the caller redacts it before it reaches a log. It is at most
+/// [`INSTALL_OUTPUT_CAP`] bytes, holds no control character and starts at a line boundary when
+/// the cap cut it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOutput(String);
+
+impl InstallOutput {
+    /// The kept text.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_text(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+
+    fn from_journal(raw: &[u8]) -> Option<Self> {
+        let text: String = String::from_utf8_lossy(raw)
+            .chars()
+            .map(|c| if c == '\n' || !c.is_control() { c } else { ' ' })
+            .collect();
+        let text = text.trim();
+        let mut start = text.len().saturating_sub(INSTALL_OUTPUT_CAP);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let kept = text.get(start..).unwrap_or_default();
+        let kept = match kept.split_once('\n') {
+            Some((_, rest)) if start > 0 => rest,
+            _ => kept,
+        };
+        (!kept.is_empty()).then(|| Self(kept.to_owned()))
+    }
+}
+
+impl std::fmt::Display for InstallOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InstallOutput {}
+
 /// Receives the job id and the exact hosts of an install before its unit starts.
 pub type HostsHook = Arc<dyn Fn(&str, &[&str]) + Send + Sync>;
 
@@ -1109,14 +1195,16 @@ fn install_unit_name(id: &str) -> String {
 /// result returns, and a dropped future kills the unit. The run dir is gone before the agent
 /// launch, which makes the same dir.
 ///
-/// Every failure is an [`io::Error`] with a bare kind: a non-zero unit exit is `Other`, an
+/// Every failure is an [`io::Error`] with a bare kind: a non-zero unit exit is `Other`, with
+/// the last lines of the unit's journal as an [`InstallOutput`] payload when they can be read, an
 /// unreadable or malformed state, a start that never ran and a unit past its deadline end the
-/// unit with a kill request and count as ended. No unit output or path leaves this type.
+/// unit with a kill request and count as ended. No path leaves this type.
 ///
 /// Nothing here is verified on a live box.
 #[derive(Clone)]
 pub struct SystemdToolInstaller {
     ctl: Ctl,
+    journalctl: PathBuf,
     run_dir: PathBuf,
     poll: Duration,
     start_deadline: Duration,
@@ -1133,6 +1221,17 @@ impl std::fmt::Debug for SystemdToolInstaller {
             .field("egress_allow", &self.egress_allow.len())
             .field("hosts_hook", &self.hosts.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+enum Failure {
+    Exit,
+    Kind(io::ErrorKind),
+}
+
+impl From<io::ErrorKind> for Failure {
+    fn from(kind: io::ErrorKind) -> Self {
+        Self::Kind(kind)
     }
 }
 
@@ -1164,6 +1263,7 @@ impl SystemdToolInstaller {
             ctl: Ctl {
                 systemctl: systemctl.into(),
             },
+            journalctl: PathBuf::from(JOURNALCTL),
             run_dir: PathBuf::from(DEFAULT_RUN_DIR),
             poll: DEFAULT_POLL,
             start_deadline: DEFAULT_START_DEADLINE,
@@ -1173,6 +1273,13 @@ impl SystemdToolInstaller {
             egress_allow,
             hosts: None,
         }
+    }
+
+    /// Reads the output of a failed install unit through `journalctl`, an absolute path.
+    #[must_use]
+    pub fn with_journalctl(mut self, journalctl: impl Into<PathBuf>) -> Self {
+        self.journalctl = journalctl.into();
+        self
     }
 
     /// Puts the per-job run directories under `run_dir`.
@@ -1261,16 +1368,30 @@ impl SystemdToolInstaller {
         guard.armed = true;
         let outcome = match self.ctl.start(&guard.unit).await {
             Ok(()) => self.wait_for_end(&guard.unit).await,
-            Err(err) => Err(err.kind()),
+            Err(err) => Err(err.kind().into()),
+        };
+        let outcome = match outcome {
+            Err(Failure::Exit) => Err(self.exit_error(&guard.unit).await),
+            other => other.map_err(|failure| match failure {
+                Failure::Kind(kind) => io::Error::from(kind),
+                Failure::Exit => io::Error::from(io::ErrorKind::Other),
+            }),
         };
         drop(guard.socket.take());
         self.ctl.stop(&guard.unit).await;
         self.ctl.reset_failed(&guard.unit).await;
         guard.armed = false;
-        outcome.map_err(io::Error::from)
+        outcome
     }
 
-    async fn wait_for_end(&self, unit: &str) -> Result<(), io::ErrorKind> {
+    async fn exit_error(&self, unit: &str) -> io::Error {
+        self.ctl
+            .unit_output(&self.journalctl, unit)
+            .await
+            .map_or_else(|| io::Error::from(io::ErrorKind::Other), io::Error::other)
+    }
+
+    async fn wait_for_end(&self, unit: &str) -> Result<(), Failure> {
         let started = Instant::now();
         loop {
             let shown = match self.ctl.show(unit).await {
@@ -1280,19 +1401,19 @@ impl SystemdToolInstaller {
             let waited = started.elapsed();
             match shown {
                 Ok(Show::Ended(status)) if status.success() => return Ok(()),
-                Ok(Show::Ended(_)) => return Err(io::ErrorKind::Other),
+                Ok(Show::Ended(_)) => return Err(Failure::Exit),
                 Ok(Show::Idle) if waited >= self.start_deadline => {
                     self.ctl.kill_unit(unit).await;
-                    return Err(io::ErrorKind::TimedOut);
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
                 Ok(Show::Running) if waited >= self.run_deadline => {
                     self.ctl.kill_unit(unit).await;
-                    return Err(io::ErrorKind::TimedOut);
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
                 Ok(Show::Running | Show::Idle) => tokio::time::sleep(self.poll).await,
                 Err(err) => {
                     self.ctl.kill_unit(unit).await;
-                    return Err(err.kind());
+                    return Err(err.kind().into());
                 }
             }
         }
