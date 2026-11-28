@@ -34,3 +34,10 @@ No live timing. A live `fleet box setup` creates server state and the lane may n
 1. Direct login check on the box (`claude -p` one token, run by fleetd, no queued Job). Removes claim wait, agent start and Job bookkeeping. Needs a new RPC, a fleetd handler and an ADR. It runs claude as the box user outside the job sandbox, a weaker boundary than ADR-0087/0095 jobs; allowed by the pre-alpha stage. Recommend building it after real timings confirm queue wait dominates.
 2. Wake the claim poll on submit (server hint or long poll). Cheaper than 1, removes ~2.5 s, changes the claim wire contract.
 3. Lowering `POLL_INTERVAL` is cheap but raises server load for every idle box; not done.
+
+## Part 3: review fixes
+- The typed line now saves `c=$?` after the `find ... chmod` and exits only when `s` and `c` are both 0. Test: a failing `chmod` on the PATH keeps the shell open.
+- A transient read error in the smoke follow retries at `limits.poll` (2 s); `job_poll` stays on the success path.
+- New test drives `smoke_step` with `poll` 60 s and `job_poll` 10 ms under paused time: a clean run finishes under 1 s, a run with one failed read takes at least 60 s. Reverting either sleep fails it.
+- The sign-in tests use a fake `claude` that creates `$CLAUDE_CONFIG_DIR/.credentials.json` under `umask 077`, then assert the directory keeps mode 2770 and the file gains group read and write.
+- Unverified: the exit code of the real `claude auth login` on a cancelled login. If it exits 0 on cancel, the shell closes and `setup` goes on to the status wait, which then times out with the fixed not-ready message.
