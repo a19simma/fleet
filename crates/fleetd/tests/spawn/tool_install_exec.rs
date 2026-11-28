@@ -294,8 +294,8 @@ fn the_install_env_keeps_only_what_mise_needs_and_pins_the_config_search() {
     assert_eq!(get("MISE_SAFE").as_deref(), Some("1"));
     assert_eq!(get("MISE_DATA_DIR").as_deref(), Some("/d"));
     assert_eq!(get("PATH").as_deref(), Some("/usr/local/bin:/usr/bin:/bin"));
-    assert_eq!(get("MISE_GLOBAL_CONFIG_FILE").as_deref(), Some("/dev/null"));
-    assert_eq!(get("MISE_SYSTEM_CONFIG_FILE").as_deref(), Some("/dev/null"));
+    assert_eq!(get("MISE_GLOBAL_CONFIG_FILE"), None);
+    assert_eq!(get("MISE_SYSTEM_CONFIG_FILE"), None);
     assert_eq!(get("MISE_CEILING_PATHS").as_deref(), Some("/run/fleet/j"));
     assert_eq!(
         get("MISE_TRUSTED_CONFIG_PATHS").as_deref(),

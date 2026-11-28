@@ -2024,3 +2024,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: close both now with a pinned hash in config and a generated lockfile with URL and checksum per platform; defer both.
 - Answer: defer both. The closed pre-alpha stage has no real user data. Both must close before beta or any real user data.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: Where does the install unit's output go, and how are the mise config vars isolated?
+- Why it arose: a live install unit exited non-zero with no visible cause (`install failed: other error`). Reproduced with the image's mise 2026.11.14: `MISE_GLOBAL_CONFIG_FILE=/dev/null` and `MISE_SYSTEM_CONFIG_FILE=/dev/null` make mise exit 1 (`unknown config file type: /dev/null`), and any other value of either variable makes mise ignore `MISE_CONFIG_FILE`.
+- Options for the output: change the job error to carry it; put it in the fleetd log line only. For the config vars: an empty file in the job dir; leave both unset.
+- Answer: the log line only. The job error stays the fixed `tool preflight failed` (the report path takes `&'static str`, and the fixed text keeps stderr off the server's job record); the box log ships the fleetd line, which now carries the last 2 KiB of unit journal after redaction behind a fixed prefix. Leave both vars unset: `MISE_TRUSTED_CONFIG_PATHS` still trusts only the job `mise.toml`, `/etc/mise` is root-owned and absent in the image, and the global config sits under the unit's own `HOME`.
+- By: agent.

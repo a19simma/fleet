@@ -8,6 +8,7 @@
 #![expect(clippy::unwrap_used, reason = "test code asserts by panicking")]
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::future::{Future, ready};
 use std::io;
@@ -29,7 +30,8 @@ use fleetd::runner::{
     ToolPreflight,
 };
 use fleetd::systemd::{
-    JobSocketSetup, SystemdToolInstaller, select_launcher, select_tool_installer,
+    INSTALL_OUTPUT_CAP, InstallOutput, JobSocketSetup, SystemdToolInstaller, select_launcher,
+    select_tool_installer,
 };
 use fleetd::tools::{ToolCache, tool_hosts};
 use tempfile::TempDir;
@@ -79,6 +81,8 @@ const AGENT: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.0.0 (Claude Code)'; exit 0; }
 printf '%s' "$PATH" > "$PWD/seen-path"
 "#;
+
+const JOURNALCTL: &str = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/journal-calls\"\ncat \"$(dirname \"$0\")/journal-out\"\n";
 
 const ID: &str = "job1";
 
@@ -166,6 +170,18 @@ impl Fx {
             .with_job_socket(JobSocketSetup::new(Services::new()))
     }
 
+    fn journalctl(&self, out: &str) -> PathBuf {
+        let path = self.dir.path().join("journalctl");
+        fs::write(&path, JOURNALCTL).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(self.dir.path().join("journal-out"), out).unwrap();
+        path
+    }
+
+    fn journal_calls(&self) -> String {
+        fs::read_to_string(self.dir.path().join("journal-calls")).unwrap_or_default()
+    }
+
     fn run_dir_gone(&self) -> bool {
         !self.run.join(ID).exists()
     }
@@ -208,6 +224,38 @@ async fn one_missing_tool_starts_exactly_one_unit_with_the_expected_argv() {
         "sock"
     );
     assert!(fx.run_dir_gone());
+}
+
+#[tokio::test]
+async fn a_failed_unit_carries_the_capped_tail_of_its_journal_and_a_good_one_reads_none() {
+    let fx = Fx::new();
+    let mut out = String::new();
+    for n in 0..400 {
+        writeln!(out, "line {n:03} filler filler filler").unwrap();
+    }
+    out.push_str("\u{1b}[31mmise ERROR: rustup not found\u{1b}[0m\n");
+    let journalctl = fx.journalctl(&out);
+    let installer = fx.installer().with_journalctl(&journalctl);
+    install(&installer, &[jq()]).await.unwrap();
+    assert_eq!(fx.journal_calls(), "");
+    fx.put("show.last", &show("failed", "failed", "exit-code", 1, 1));
+    let err = install(&installer, &[jq()]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    let output = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<InstallOutput>())
+        .unwrap();
+    let text = output.text();
+    assert!(text.len() <= INSTALL_OUTPUT_CAP, "{}", text.len());
+    assert!(text.len() > INSTALL_OUTPUT_CAP / 2, "{}", text.len());
+    assert!(text.ends_with("mise ERROR: rustup not found [0m"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(text.starts_with("line "), "{text}");
+    let unit = format!("fleet-tool-install@{ID}.service");
+    assert_eq!(
+        fx.journal_calls().trim(),
+        format!("-u {unit} -n 40 -o cat --no-pager -q")
+    );
 }
 
 #[tokio::test]

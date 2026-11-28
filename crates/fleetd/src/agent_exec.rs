@@ -679,9 +679,11 @@ const INSTALL_KEEP_ENV: [&str; 8] = [
 
 /// The whole environment of the install child, built from the unit environment `vars`.
 ///
-/// Only [`INSTALL_KEEP_ENV`] survives. `PATH` is [`SYSTEM_PATH_TAIL`]. Global and system mise
-/// config are `/dev/null`, mise stops searching at `job_dir`, and only `job_dir/mise.toml` is
-/// trusted. Proxy variables are added later by [`apply_proxy_env`].
+/// Only [`INSTALL_KEEP_ENV`] survives. `PATH` is [`SYSTEM_PATH_TAIL`]. mise stops searching at
+/// `job_dir` and only `job_dir/mise.toml` is trusted, so a global or system config is never
+/// trusted. `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE` stay unset: mise 2026.11.14
+/// exits 1 on `/dev/null` there, and with any other path it ignores `MISE_CONFIG_FILE`.
+/// Proxy variables are added later by [`apply_proxy_env`].
 #[doc(hidden)]
 pub fn install_env(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -695,8 +697,6 @@ pub fn install_env(
         env.insert(name.into(), value.to_owned());
     };
     set("PATH", SYSTEM_PATH_TAIL.as_ref());
-    set("MISE_GLOBAL_CONFIG_FILE", "/dev/null".as_ref());
-    set("MISE_SYSTEM_CONFIG_FILE", "/dev/null".as_ref());
     set("MISE_CEILING_PATHS", job_dir.as_os_str());
     set(
         "MISE_TRUSTED_CONFIG_PATHS",
