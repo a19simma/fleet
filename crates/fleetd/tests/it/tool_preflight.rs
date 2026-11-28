@@ -38,6 +38,7 @@ const FAKE_MISE: &str = r#"#!/bin/sh
 echo run >> "$FAKE_LOG"
 [ -n "$FAKE_FAIL" ] && { echo "secret-stderr $FAKE_CACHE" >&2; exit 1; }
 mkdir -p "$FAKE_CACHE/installs/jq/1.7.1/bin"
+touch "$FAKE_CACHE/installs/jq/1.7.1/bin/jq"
 chmod 755 "$FAKE_CACHE/installs" "$FAKE_CACHE/installs/jq" "$FAKE_CACHE/installs/jq/1.7.1" "$FAKE_CACHE/installs/jq/1.7.1/bin"
 "#;
 
@@ -207,6 +208,7 @@ fn seed_hit(cache: &Path) {
     let name_dir = cache.join("installs").join("jq");
     let bin = name_dir.join("1.7.1").join("bin");
     fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("jq"), b"").unwrap();
     for dir in [
         cache.join("installs"),
         name_dir.clone(),
@@ -379,6 +381,8 @@ fn seed_rust(cache: &Path) -> (PathBuf, PathBuf) {
     for dir in [&rust_bin, &nextest_bin] {
         fs::create_dir_all(dir).unwrap();
     }
+    fs::write(rust_bin.join("cargo"), b"").unwrap();
+    fs::write(nextest_bin.join("cargo-nextest"), b"").unwrap();
     let mut every: Vec<PathBuf> = [&rust_bin, &nextest_bin]
         .into_iter()
         .flat_map(|dir| dir.ancestors().map(Path::to_path_buf))

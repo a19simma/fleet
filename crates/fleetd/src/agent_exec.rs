@@ -1077,12 +1077,15 @@ impl std::error::Error for AgentPathError {}
 /// Nothing comes from the parent environment or the profile.
 ///
 /// Layout (mise 2026.11.14, `MISE_DATA_DIR` is the cache root): `rust` is the rustup toolchain
-/// directory `rustup/toolchains/<version>-<triple>` with `bin` holding `cargo` and `rustc`;
-/// `cargo-nextest` is `installs/aqua-nextest-rs-nextest-cargo-nextest/<version>` with the binary
-/// at the entry root and no `bin`; every other tool is `installs/<tool>/<version>/bin`. See
-/// [`bin_shape`](crate::tools::bin_shape). Each bin directory must resolve inside the cache.
-/// Unverified: the tarball layout of `cargo-nextest` and the install directory of `jq`, `just`
-/// and `uv`; no live run has confirmed them.
+/// directory `rustup/toolchains/<version>-<triple>` with `bin` holding `cargo` and `rustc`. Every
+/// other tool is `installs/<install dir>/<version>`, where the install dir is probed from
+/// [`install_dirs`](crate::tools::install_dirs). The directory put on the `PATH` is the first of
+/// `bin`, the entry root and (for `uv`) a `uv-*` wrapper directory that holds the tool's binary
+/// ([`ToolCache::bin_dir`](crate::tools::ToolCache)), canonicalized and confined to the cache.
+/// Single-binary aqua installs (`cargo-nextest`, `jq`, `just`) sit at the entry root. Per mise
+/// source, `node`, `python`, `go` and `java` flatten their archive into `bin`. Unverified: every
+/// layout here is read from mise and aqua-registry source; no live run has confirmed any but the
+/// `cargo-nextest` install directory name.
 ///
 /// # Errors
 ///
@@ -1112,20 +1115,12 @@ pub fn build_agent_path(
             return Err(AgentPathError::DuplicateTool);
         }
         seen.push(tool);
-        let bin = if tool == ToolName::CargoNextest {
-            hit.path().to_path_buf()
-        } else {
-            hit.path().join("bin")
-        };
-        let usable = fs::symlink_metadata(&bin)
-            .is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o022 == 0)
-            && cache.confines(&bin);
-        if !usable {
-            return Err(AgentPathError::BinDir {
+        let bin = cache
+            .bin_dir(tool, hit.path())
+            .ok_or_else(|| AgentPathError::BinDir {
                 tool: tool.as_str(),
                 shape: crate::tools::bin_shape(tool),
-            });
-        }
+            })?;
         path.push_str(bin.to_str().ok_or(AgentPathError::Cache)?);
         path.push(':');
     }

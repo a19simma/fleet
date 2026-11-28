@@ -1071,7 +1071,7 @@ fn cache_eviction_ignores_foreign_dirs_and_sweeps_stale_aside_dirs() {
     let cache = ToolCache::new(root, cache_owner(root));
     fs::create_dir_all(root.join("cache/state")).unwrap();
     fs::create_dir_all(root.join("notatool/1.0.0")).unwrap();
-    fs::create_dir_all(root.join("jq/not-a-version")).unwrap();
+    fs::create_dir_all(root.join("installs/jq/not-a-version")).unwrap();
     let stale = root.join(".evicting-jq-1.0.0-0");
     fs::create_dir_all(stale.join("x")).unwrap();
     put_entry(root, "jq", "1.0.0", 5);
@@ -1083,7 +1083,7 @@ fn cache_eviction_ignores_foreign_dirs_and_sweeps_stale_aside_dirs() {
         .unwrap();
     assert!(root.join("cache/state").exists());
     assert!(root.join("notatool/1.0.0").exists());
-    assert!(root.join("jq/not-a-version").exists());
+    assert!(root.join("installs/jq/not-a-version").exists());
     assert!(!stale.exists());
     assert!(!entry_exists(root, "jq", "1.0.0"));
 }
@@ -1264,4 +1264,70 @@ fn rust_installs_with_the_minimal_profile() {
         fleetd::tools::render_mise_toml(&tools),
         "[tools]\nrust = { version = \"1.91.0\", profile = \"minimal\" }\ncargo-nextest = \"0.9.100\"\n"
     );
+}
+
+fn make_rust(root: &Path, dir: &str) -> PathBuf {
+    let path = root.join("rustup/toolchains").join(dir);
+    fs::create_dir_all(path.join("bin")).unwrap();
+    for p in [
+        root.join("rustup"),
+        root.join("rustup/toolchains"),
+        path.clone(),
+    ] {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[test]
+fn a_rust_toolchain_is_leased_and_touched_through_the_same_path_as_lookup() {
+    let tmp = TempDir::new().unwrap();
+    let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
+    let real = make_rust(tmp.path(), "1.99.0-x86_64-unknown-linux-gnu");
+    assert_eq!(
+        cache.lookup("rust", "1.99.0").unwrap().unwrap().path(),
+        real
+    );
+    let _lease = cache.lease("rust", "1.99.0").unwrap();
+    cache.touch("rust", "1.99.0", 5).unwrap();
+    assert!(real.join(".last-used").is_file());
+    let report = cache
+        .evict(CacheLimits {
+            max_bytes: 0,
+            max_entries: 0,
+        })
+        .unwrap();
+    assert_eq!(report.evicted.len(), 0);
+    assert!(real.is_dir());
+}
+
+#[test]
+fn a_prerelease_or_ambiguous_rust_toolchain_is_a_miss() {
+    let tmp = TempDir::new().unwrap();
+    let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
+    make_rust(tmp.path(), "1.99.0-beta.1-x86_64-unknown-linux-gnu");
+    assert!(cache.lookup("rust", "1.99.0").unwrap().is_none());
+    make_rust(tmp.path(), "1.99.0-x86_64-unknown-linux-gnu");
+    assert!(cache.lookup("rust", "1.99.0").unwrap().is_some());
+    make_rust(tmp.path(), "1.99.0-aarch64-unknown-linux-gnu");
+    assert!(cache.lookup("rust", "1.99.0").unwrap().is_none());
+}
+
+#[test]
+fn evict_sweeps_the_legacy_name_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cache = ToolCache::new(root, cache_owner(root));
+    fs::create_dir_all(root.join("jq/1.7.1")).unwrap();
+    fs::write(root.join("jq/1.7.1/payload"), b"x").unwrap();
+    put_entry(root, "jq", "1.7.1", 4);
+    cache
+        .evict(CacheLimits {
+            max_bytes: u64::MAX,
+            max_entries: 64,
+        })
+        .unwrap();
+    assert!(!root.join("jq").exists());
+    assert!(entry_exists(root, "jq", "1.7.1"));
+    assert_eq!(leftovers(root).len(), 0);
 }

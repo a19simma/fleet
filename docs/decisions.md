@@ -2042,3 +2042,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: map only `cargo-nextest`; move every non-rust tool to `installs/<dir>/<version>` with a per-tool dir name; ask mise for a flat layout.
 - Answer: every non-rust tool reads `installs/<install dir>/<version>`, the dir name mapped for nextest and the wire name for the rest, since core tools use their own name. `jq`, `just` and `uv` stay unconfirmed. Every bin dir must also canonicalize inside the cache root. Refusals log a fixed text with the tool and the directory shape; the preflight logs the install result and the resolved bin dirs.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: How does the cache pick an install directory, a bin directory and the rust toolchain?
+- Why it arose: review of af7cf4d3. The wire name was wrong for aqua tools, `bin` was assumed, and `rust` was resolved by lookup only.
+- Options: a hand-written name table; probe a candidate list; for rust, evict it or exempt it.
+- Answer: probe `install_dirs` (aqua-derived, then wire name) and `bin`, entry root, `uv-*` for the binary, all under the owner, mode and confinement checks, with the canonical path on the `PATH`. One resolver for every cache path. `rust` is never evicted. A pre-release or second toolchain match is a miss. Legacy `root/<name>/` dirs are swept by `evict`.
+- By: agent. Record: ADR-0124 amendment 2026-11-28.

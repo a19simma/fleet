@@ -23,6 +23,7 @@ fn entry(root: &Path, name: &str, version: &str) {
     let name_dir = root.join("installs").join(name);
     let bin = name_dir.join(version).join("bin");
     fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join(name), b"").unwrap();
     for dir in [
         root.join("installs"),
         name_dir.clone(),
@@ -101,12 +102,12 @@ fn a_miss_is_an_error_not_a_skip() {
 fn a_missing_bin_dir_is_an_error() {
     let (dir, cache) = setup();
     entry(dir.path(), "node", "22.1.0");
-    fs::remove_dir(dir.path().join("installs/node/22.1.0/bin")).unwrap();
+    fs::remove_dir_all(dir.path().join("installs/node/22.1.0/bin")).unwrap();
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
         Err(AgentPathError::BinDir {
             tool: "node",
-            shape: "installs/<tool>/<version>/bin"
+            shape: "<entry>/{bin,.}"
         })
     );
 }
@@ -121,17 +122,17 @@ fn a_symlinked_or_writable_bin_dir_is_an_error() {
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
         Err(AgentPathError::BinDir {
             tool: "node",
-            shape: "installs/<tool>/<version>/bin"
+            shape: "<entry>/{bin,.}"
         })
     );
-    fs::remove_dir(&bin).unwrap();
+    fs::remove_dir_all(&bin).unwrap();
     fs::create_dir(dir.path().join("elsewhere")).unwrap();
     symlink(dir.path().join("elsewhere"), &bin).unwrap();
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
         Err(AgentPathError::BinDir {
             tool: "node",
-            shape: "installs/<tool>/<version>/bin"
+            shape: "<entry>/{bin,.}"
         })
     );
 }
@@ -293,13 +294,58 @@ fn a_bin_dir_symlinked_outside_the_cache_is_refused() {
     }
     entry(&root, "node", "22.1.0");
     let entry_dir = root.join("installs/node/22.1.0");
-    fs::remove_dir(entry_dir.join("bin")).unwrap();
+    fs::remove_dir_all(entry_dir.join("bin")).unwrap();
     symlink(&outside, entry_dir.join("bin")).unwrap();
     assert_eq!(
         build_agent_path(&cache(&root), &[pair("node", "22.1.0")]),
         Err(AgentPathError::BinDir {
             tool: "node",
-            shape: "installs/<tool>/<version>/bin"
+            shape: "<entry>/{bin,.}"
         })
     );
+}
+
+#[test]
+fn every_probe_shape_resolves_and_the_path_holds_the_canonical_dir() {
+    let shapes = [
+        ("jq", "1.7.1", "aqua-jqlang-jq", "jq"),
+        ("jq", "1.7.1", "jq", "jq"),
+        ("just", "1.40.0", "aqua-casey-just", "just"),
+        (
+            "uv",
+            "0.5.1",
+            "aqua-astral-sh-uv",
+            "uv-x86_64-unknown-linux-musl/uv",
+        ),
+        ("uv", "0.5.1", "uv", "bin/uv"),
+        ("go", "1.23.0", "go", "bin/go"),
+        ("java", "21.0.1", "java", "bin/java"),
+        ("python", "3.12.1", "python", "bin/python3"),
+    ];
+    for (name, version, dir, binary) in shapes {
+        let (tmp, cache) = setup();
+        let entry_dir = tmp.path().join("installs").join(dir).join(version);
+        let bin = entry_dir.join(binary).parent().unwrap().to_path_buf();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(entry_dir.join(binary), b"").unwrap();
+        let mut dirs = vec![
+            tmp.path().join("installs"),
+            entry_dir.parent().unwrap().to_path_buf(),
+        ];
+        dirs.extend(
+            bin.ancestors()
+                .take_while(|a| *a != tmp.path().join("installs"))
+                .map(Path::to_path_buf),
+        );
+        for path in dirs {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = build_agent_path(&cache, &[pair(name, version)]).unwrap();
+        let real = fs::canonicalize(&bin).unwrap();
+        assert_eq!(
+            path,
+            format!("{}:{SYSTEM_PATH_TAIL}", real.display()),
+            "{dir}"
+        );
+    }
 }

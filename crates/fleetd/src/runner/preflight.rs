@@ -161,7 +161,11 @@ impl ToolPreflight {
             .collect();
         let path = build_agent_path(&self.cache, &pairs).map_err(PreflightError::Path)?;
         let bin_dirs = path.strip_suffix(SYSTEM_PATH_TAIL).unwrap_or(&path);
-        tracing::info!(bin_dirs, "tool preflight resolved");
+        let named: Vec<String> = pairs
+            .iter()
+            .map(|(name, version)| format!("{name}@{version}"))
+            .collect();
+        tracing::info!(tools = %named.join(","), bin_dirs, "tool preflight resolved");
         Ok(path)
     }
 }
