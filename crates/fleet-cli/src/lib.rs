@@ -558,6 +558,12 @@ pub enum CliError {
     Refused(&'static str),
     /// A shell opened by `fleet exec` exited with this non-zero status.
     ShellExit(u8),
+    /// A `fleet exec --command` run passed its time limit. Exit status 124.
+    TimedOut,
+    /// A `fleet exec --command` run passed its output limit. Exit status 125.
+    OutputCapped,
+    /// A shell ended without an exit status, for example when it was killed. Exit status 126.
+    ShellKilled,
     /// The user interrupted a running command with SIGINT.
     Interrupted,
     /// A local conflict with fixed text: a held store lock, an existing name, the active ref
@@ -597,6 +603,9 @@ impl CliError {
             Self::Conflict(_) => 4,
             Self::Content(_) => 5,
             Self::ShellExit(code) => *code,
+            Self::TimedOut => 124,
+            Self::OutputCapped => 125,
+            Self::ShellKilled => 126,
             Self::Interrupted => 130,
             Self::Connect(_)
             | Self::Rpc(_)
@@ -814,6 +823,11 @@ impl fmt::Display for CliError {
             Self::Io(e) => write!(f, "{e}"),
             Self::JobEnded(state) => write!(f, "job ended {state}"),
             Self::ShellExit(code) => write!(f, "shell exited with status {code}"),
+            Self::TimedOut => f.write_str("the command did not finish within the time limit"),
+            Self::OutputCapped => {
+                f.write_str("the command output passed the size limit and was cut off")
+            }
+            Self::ShellKilled => f.write_str("the shell ended without an exit code"),
             Self::Interrupted => f.write_str("interrupted"),
             Self::NoTimingReport => write!(f, "no timing report for this job"),
             Self::Credential(notice) => f.write_str(notice.text()),
