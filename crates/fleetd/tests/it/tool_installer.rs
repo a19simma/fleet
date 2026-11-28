@@ -613,6 +613,8 @@ fn the_production_installer_exists_only_for_systemd_with_mise() {
     assert!(pick(&systemd).is_some());
     assert!(pick(&direct).is_none());
     assert!(pick(plain).is_none());
+    let uid_only = format!("tool_cache_uid = 990\n{plain}");
+    assert!(pick(&uid_only).is_some());
 }
 
 #[test]

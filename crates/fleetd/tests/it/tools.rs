@@ -20,7 +20,7 @@ use fleet_proto::MAX_SIGNATURE_BYTES;
 use fleetd::tools::{
     CacheLimits, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MisePins, MisePinsConfig, TOOL_ENV_FILE,
     ToolCache, ToolsError, check_tool_hosts, tool_hosts, verify_mise, verify_mise_capped,
-    write_tool_env,
+    verify_mise_unpinned, write_tool_env,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::{Digest, Sha256};
@@ -469,6 +469,24 @@ fn a_wrong_owner_is_refused() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn an_unpinned_binary_passes_on_owner_and_mode_and_fails_on_a_wrong_owner_or_a_writable_mode() {
+    let fx = Fixture::new();
+    assert_eq!(
+        verify_mise_unpinned(&fx.binary, fx.owner()).unwrap(),
+        fx.binary
+    );
+    assert!(matches!(
+        verify_mise_unpinned(&fx.binary, fx.owner() + 1),
+        Err(ToolsError::Owner { .. })
+    ));
+    fs::set_permissions(&fx.binary, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(matches!(
+        verify_mise_unpinned(&fx.binary, fx.owner()),
+        Err(ToolsError::Writable { .. })
+    ));
 }
 
 #[test]

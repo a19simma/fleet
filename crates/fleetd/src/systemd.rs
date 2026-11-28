@@ -179,7 +179,7 @@ pub fn select_launcher_delivering(
 }
 
 fn tool_install_configured(config: &Config) -> bool {
-    config.mise_pins().is_ok_and(|pins| pins.is_some())
+    config.tool_cache_uid.is_some() || config.mise_pins().is_ok_and(|pins| pins.is_some())
 }
 
 fn exact_egress_hosts(config: &Config) -> Vec<String> {

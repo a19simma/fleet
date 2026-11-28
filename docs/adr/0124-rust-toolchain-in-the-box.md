@@ -1,6 +1,6 @@
 # Rust toolchain in the box
 
-Status: Proposed 2026-11-24. Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
+Status: Proposed 2026-11-24. Install on demand without a pin table built 2026-11-28, not run on a live box (amendment below). Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
 
 Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no linker and 2 cores. The maintainer chose to add the toolchain first and to cache it per user, with `target/` cached per user and per repo.
 
@@ -15,7 +15,7 @@ Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no
 - **Agent environment.** For a job whose Profile carries `rust`, fleetd sets `CARGO_HOME` and `CARGO_TARGET_DIR` under the job home (`cargo-home`, `cargo-target`), plus `BASH_DEFAULT_TIMEOUT_MS` (30 min) and `BASH_MAX_TIMEOUT_MS` (60 min). A cold build exceeds the Claude Code defaults of 2 and 10 minutes. The names and units are from the Claude Code environment variable reference. `PATH` is built by fleetd as before; the Profile and the repo set none of these.
 - **Egress.** `tool_hosts` adds `static.rust-lang.org`, `sh.rustup.rs`, `crates.io`, `index.crates.io` and `static.crates.io` for `rust`. `cargo-nextest` needs the GitHub hosts already in the set. The Box allowlist must list them exactly; `deploy/box/config.toml` gains the two Rust hosts and already listed the crates hosts. The same hosts serve the install and the agent's own cargo builds. The preset also gains `release-assets.githubusercontent.com` and `mise-versions.jdx.dev`, which `check_tool_hosts` requires for `cargo-nextest`; a test pins the preset against both tools.
 - **Permissions.** The default allow list already holds bare `Bash`, which covers `cargo`, `cargo nextest` and `mold`, so a Profile that carries the tools needs no `allow` entry. Any Profile `allow` rule replaces that default and drops bare `Bash`, so a Profile that sets `allow` must list `Bash(cargo *)`, `Bash(cargo nextest *)` and `Bash(mold *)` itself. No Floor deny entry covers them, so `floor::apply` keeps them, and `git push`, `gh` and `curl` stay denied.
-- **Scratch.** The scratch claim cap and default move from 8 GiB to 15 GiB: `MAX_SCRATCH_MIB`, the `scratch_size` default, the claim admission policy and the ResourceQuota (11 claims, 165 GiB). The Proxmox disk is already grown. The scratch claim mounts only at `/var/lib/docker` (`deploy/sandbox/image/docker-data.sh`). `jobs_dir` (`/var/lib/fleet/jobs`) and the tool cache (`/var/lib/fleet/tools`) sit on the guest root filesystem, so the job home and its `cargo-target` do not use the 15 GiB claim today. Slice 2 must move them or mount the claim there.
+- **Scratch.** The scratch claim cap and default move from 8 GiB to 15 GiB: `MAX_SCRATCH_MIB`, the `scratch_size` default, the claim admission policy and the ResourceQuota (11 claims, 165 GiB). The Proxmox disk is already grown. `deploy/sandbox/image/docker-data.sh` mounts the scratch claim at `/var/lib/docker` and bind-mounts `jobs` and `tools` from it at `/var/lib/fleet/jobs` and `/var/lib/fleet/tools`, so the job home and `cargo-target` use the 15 GiB claim.
 
 ### Slice 2 (designed, not built)
 
@@ -42,6 +42,18 @@ The maintainer's coordinator chose to bake the toolchain into the box image and 
 - **Trigger.** fleetd sets `RunConfig::baked_rust` at startup when `/opt/rust/toolchain` is a directory. A job with no tools then gets `rust_env` (`CARGO_HOME`, `CARGO_TARGET_DIR`, the 30 and 60 minute Bash timeouts). The tool preflight stays skipped for a job with no tools. A job whose Profile carries `rust` follows the old path. Chosen over a config key because the image is the only thing that bakes the toolchain.
 - **Egress.** `deploy/box/config.toml` is appended to the managed config at build time and lists `index.crates.io`, `static.crates.io` and `crates.io`. An empty `egress_allow` is deny-all except the model API host (`connect_proxy.rs`, `Config::egress_allow` default `Vec::new()`), so the list is required and already present. The repo clone and the branch push run in fleetd, not through the agent proxy, so the git host needs no entry. Unverified: that fleetd's clone path does not use the agent proxy on a live box.
 - **Status.** Built, not built on a live image: the sandbox host has no private registry access.
+
+## Amendment 2026-11-28: install on demand, no pin table
+
+The maintainer steered the box to install the tools a Profile names instead of requiring pre-configured pins. This weakens the pre-approved pins of ADR-0048 and is allowed by the closed pre-alpha stage. Entry: `docs/decisions.md`, 2026-11-28.
+
+- **Preflight.** `tool_cache_uid` alone turns the tool preflight on. A `[mise]` table is optional. A box with `[mise]` and no `tool_cache_uid` is still refused.
+- **Binary.** The image bakes mise 2026.11.14 at `/usr/local/libexec/fleet/mise`, root-owned, with the per-arch sha256 checked at build, and writes `tool_cache_uid` from `id -u fleet-job`. With no `[mise]` table, `tool-install-exec` checks the binary by owner, mode, directory and size (`verify_mise_unpinned`), not by sha256 or signature. With a table, `verify_mise` runs as before.
+- **Kept.** Registry names with exact versions, the egress ceiling check, the server stamp and the `profile:tools` capability.
+- **Lockfile (L2).** The install passes `--locked` only when `run/<id>/mise.lock` exists. fleetd writes none, so `cargo-nextest` installs unlocked. Slice 2 lane 3 is done by this change.
+- **Disk (L3).** `docker-data.sh` already bind-mounts the scratch claim at `/var/lib/fleet/jobs` and `/var/lib/fleet/tools`, so a cold toolchain install and `target/` use the 15 GiB claim. Slice 2 lane 1 is done in the script. Unverified: the claim holds a cold `rust` install (a minimal toolchain is a few hundred MiB; Inferred, not part of the design) plus a cold fleet build.
+- **Still baked.** The baked toolchain stays the default for a job with no tools. A Profile with `rust` installs its own copy through mise.
+- Unverified: a live `mise install` of `rust` and `cargo-nextest` in the install unit, including whether mise needs a host beyond the egress set.
 
 ## Slice 2 lanes
 

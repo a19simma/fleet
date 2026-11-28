@@ -281,6 +281,41 @@ pub fn verify_mise_capped(
     })
 }
 
+/// Checks the bundled `binary` by owner and mode, with no pin table.
+///
+/// It must be a regular file, not a symlink, owned by `expected_owner`, not writable by group or
+/// other, in a directory with the same owner and mode, and no larger than [`MAX_MISE_BYTES`].
+/// Used when Box config has no `[mise]` section.
+///
+/// # Errors
+///
+/// Returns the [`ToolsError`] of the first failing check.
+pub fn verify_mise_unpinned(binary: &Path, expected_owner: u32) -> Result<PathBuf, ToolsError> {
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(binary)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                ToolsError::NotRegular
+            } else {
+                ToolsError::Io(err)
+            }
+        })?;
+    let meta = file.metadata().map_err(ToolsError::Io)?;
+    if !meta.is_file() {
+        return Err(ToolsError::NotRegular);
+    }
+    check_owner_and_mode(&meta, expected_owner)?;
+    if meta.len() > MAX_MISE_BYTES {
+        return Err(ToolsError::TooLarge);
+    }
+    let parent_meta = fs::metadata(parent_dir(binary)).map_err(ToolsError::Io)?;
+    check_owner_and_mode(&parent_meta, expected_owner)?;
+    Ok(binary.to_path_buf())
+}
+
 fn hex(bytes: &[u8]) -> String {
     use fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {

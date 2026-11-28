@@ -331,10 +331,12 @@ impl Config {
         self.mise.clone().map(MisePins::new).transpose()
     }
 
-    /// The cache owner uid for the tool pre-flight: `None` when `[mise]` is absent.
+    /// The cache owner uid for the tool pre-flight: `None` when neither `[mise]` nor
+    /// `tool_cache_uid` is set.
     ///
-    /// The ADR names no default uid and the `fleet-job` uid differs per box, so a box with
-    /// `[mise]` and no `tool_cache_uid` is refused rather than guessed.
+    /// `tool_cache_uid` alone turns the pre-flight on with the bundled mise checked by owner and
+    /// mode only (ADR-0124). The `fleet-job` uid differs per box, so a box with `[mise]` and no
+    /// `tool_cache_uid` is refused rather than guessed.
     ///
     /// # Errors
     ///
@@ -342,8 +344,8 @@ impl Config {
     /// is not.
     pub fn tool_cache_owner(&self) -> Result<Option<u32>, Error> {
         match (&self.mise, self.tool_cache_uid) {
-            (None, _) => Ok(None),
-            (Some(_), Some(uid)) => Ok(Some(uid)),
+            (None, None) => Ok(None),
+            (_, Some(uid)) => Ok(Some(uid)),
             (Some(_), None) => Err(Error::InvalidValue {
                 name: "tool_cache_uid",
                 value: String::from("required when [mise] is set"),
@@ -1971,11 +1973,11 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_owner_is_required_exactly_when_mise_is_set() {
+    fn the_cache_owner_is_required_when_mise_is_set_and_alone_enables_the_preflight() {
         let plain = Config::resolve(None, &env_of(&[])).unwrap();
         assert_eq!(plain.tool_cache_owner().unwrap(), None);
         let uid_only = Config::resolve(Some("tool_cache_uid = 990\n"), &env_of(&[])).unwrap();
-        assert_eq!(uid_only.tool_cache_owner().unwrap(), None);
+        assert_eq!(uid_only.tool_cache_owner().unwrap(), Some(990));
         let mise_only = Config::resolve(Some(FULL_MISE), &env_of(&[])).unwrap();
         match mise_only.tool_cache_owner() {
             Err(Error::InvalidValue { name, value }) => {

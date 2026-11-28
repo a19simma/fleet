@@ -1994,3 +1994,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: rewrite install around `renameat` on the staging fd; verify device, inode, owner and mode 0700 right before each rename batch.
 - Answer: the cheaper second option. The check and the rename resolve the path separately, so a race remains for an attacker who can already replace a 0700 directory of the same uid. Recorded as a residual in ADR-0131.
 - By: agent. Record: ADR-0131.
+
+### 2026-11-28: May a box install the tools a Profile names without a `[mise]` pin table?
+- Why it arose: a live job with the rust-probe Profile (`rust` 1.99.0, `cargo-nextest` 0.9.150) failed with `tool preflight failed`, reason `no mise pins are configured on this box`. The box image config has no `[mise]` table and no `tool_cache_uid`, and the image carries no mise binary.
+- Options: fill the `[mise]` table with a sha256 and a minisign signature and key at image build; accept only the baked `rust` and `cargo-nextest` versions and skip mise; drop the pin requirement and install what the Profile names.
+- Answer: drop the pin requirement. The image bakes mise (version and per-arch sha256 checked at build) at `/usr/local/libexec/fleet/mise` and writes `tool_cache_uid` from `id -u fleet-job`. The tool preflight turns on with `tool_cache_uid` alone. With no `[mise]` table the binary is checked by owner, mode and size only, with no sha256 or signature check at run time. A `[mise]` table, when present, still gets the full check. Kept: registry names with exact versions, the egress ceiling check, the server stamp and `profile:tools`. The install runs `mise install` with `--locked` only when the job directory holds a `mise.lock`; fleetd writes none, so the install is unlocked.
+- Trade-off: weaker than ADR-0124's pre-approved pins, since the run-time check no longer ties the binary to a hash. The closed pre-alpha stage allows it.
+- By: user steer, applied by agent. Record: ADR-0124 amendment 2026-11-28.

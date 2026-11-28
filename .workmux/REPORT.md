@@ -1,28 +1,37 @@
-# Report: restore fails at step=staging (turn 2 fixes in; verification below)
+# Report: box tool preflight, install on demand
 
-## Home owner and mode on a managed Kata box
-- The home is a PVC mounted at `/home/box`: `crates/fleet-server/src/boxes/spec.rs:369-375` (volume `home` from `home_pvc_name()`), `spec.rs:395` (`mount(VOLUME_HOME, config.home_mount_path(), false)`), `crates/fleet-server/src/boxes/config.rs:268` (`/home/box`).
-- The pod spec sets no `fsGroup`, no pod or container `runAsUser`, no init container: container `security_context` is only `privileged: true` (`spec.rs:382-385`), `PodSpec` is otherwise default (`spec.rs:405-436`).
-- Nothing in the image chowns the mount: `deploy/sandbox/image/box-enroll.sh` and `docker-data.sh` never touch `/home/box`. `useradd --create-home` (`deploy/sandbox/image/Dockerfile:77`) makes `/home/box` box:box 0755 in the image layer, which the PVC mount shadows.
-- Only `.claude-logins` is set up inside the volume, by tmpfiles: `d /home/user/.claude-logins 2775 root fleet-login` (`deploy/tmpfiles.d/fleet.conf:3`, rewritten to `/home/box` at `Dockerfile:78`).
-- Inferred, unverified: a fresh PV filesystem root is root:root 0755, so uid 2000 cannot create entries in the home. The new `dir_uid`/`dir_gid`/`dir_mode` log fields prove it on the next live failure.
+Status: code, tests and docs done. Nothing run on a live box.
 
-## Fix (turn 2: review findings)
-- Staging location (`box_backup.rs` `restore_placed`): in the home when the child can write it (old behaviour, wholesale `.claude-logins` replace, no EXDEV). In `.claude-logins` only when the home is unwritable and `.claude-logins` is a real directory; then logins merge child by child.
-- SEC-001: `Staging` (`archive.rs`) creates the root 0700 and records dev and ino. `adopt` opens it `O_NOFOLLOW|O_DIRECTORY` and requires owner == euid and mode 0700; the set dirs (new, old, ids, discard, added, logins/*) get the same check. A stale staging that fails is skipped by `remove_stale_staging`, never rolled back or removed. Rollback moves by identity only.
-- SEC-002: cheaper fix. `verify()` re-checks dev, ino, owner and mode 0700 before each install and rollback batch. Residual race: the check and the rename resolve the path separately. Recorded in ADR-0131. Installing through the staging fd was not done: it means rewriting every rename as `renameat`.
-- Bug High: a login child that cannot be moved aside (EACCES or EPERM, foreign owner or sticky bit) is skipped and reported as `logins`; the restore goes on.
-- Bug Medium: rollback also moves entries that had no old counterpart (an `added/<name>` marker is written before the rename) to discard by identity.
-- Low: login readers already ignore `.fleet-restore-*` because the dot is outside the login name grammar; `excluded` also refuses the prefix directly under `.claude-logins`. The server takes at most 8 skipped values before dedup (proto comment says 8). The CLI prints `unknown` for an unspecified or unrecognised value. A symlinked `.claude-logins` is unsupported and treated as absent (ADR-0131).
-- Decisions appended to `docs/decisions.md`; the "always merge" entry is corrected.
+## L1 / L2 / L3 on main 3ff2edd8
 
-## Tests (nextest, via test agent)
-fleetd `test(box_backup)`: 46 pass. fleet-cli `test(backup)`: 11 pass. fleet-server broker lib: 3 pass. Clippy `-p fleetd -p fleet-cli -p fleet-server --all-targets -D warnings` clean, fmt clean.
-New in turn 2: planted stale staging not rolled back; foreign-owned login child skipped, restore succeeds; unwritable-home staging choice; added-child rollback; swapped staging root refused; CLI prints `unknown` for unspecified and unrecognised values.
+| Id | Holds on main? | Evidence | Fix |
+| --- | --- | --- | --- |
+| L1 | Yes. No `[mise]` table, no `tool_cache_uid`, no mise binary in the image. `tool_cache_owner` returned `None` without `[mise]`, so no preflight object existed: `NotConfigured`, the live error | `crates/fleetd/src/config.rs:343`, `crates/fleetd/src/runner/preflight.rs:32`, `deploy/sandbox/image/Dockerfile` | Image bakes mise 2026.11.14 (sha256 checked at build) at `/usr/local/libexec/fleet/mise` and writes `tool_cache_uid = $(id -u fleet-job)`. `tool_cache_uid` alone enables the preflight and installer. No `[mise]` table: binary checked by owner, mode, directory and size (`verify_mise_unpinned`). A present table keeps the full sha256 and minisign check |
+| L2 | Yes. `TOOL_INSTALL_ARGS = ["install", "--locked"]` always, fleetd writes no lockfile | `crates/fleetd/src/agent_exec.rs` | `--locked` only when `run/<id>/mise.lock` exists, else `mise install` |
+| L3 | No, already fixed on main. `docker-data.sh` bind-mounts `jobs` and `tools` from the scratch claim. ADR-0124 and the runbook were stale | `deploy/sandbox/image/docker-data.sh` | Docs corrected. Unverified: the claim holds a cold rust install plus a cold fleet build |
+
+Proven by reading code and by tests, not live. The live box is verified by the coordinator after release.
+
+## Design (user steer 2026-11-28)
+Drop the box-side pin requirement; install what the Profile names. Kept: registry names with exact versions, egress ceiling check (`tools.rs` `check_tool_hosts`), server stamp, `profile:tools`. Entry in `docs/decisions.md` (By: user steer, applied by agent); ADR-0124 amendment 2026-11-28; ADR README row; `deploy/README.md` section; runbook blockers L1-L3 removed, L4/L5 kept.
+
+## Tests
+- `tests/it/tools.rs`: `verify_mise_unpinned` accepts, wrong owner, writable mode.
+- `tests/spawn/tool_install_exec.rs`: unlocked install args with no lockfile, `--locked` with one, no-pins path refuses wrong owner and runs nothing, subcommand message with no binary.
+- `config.rs`, `jobs.rs`: `tool_cache_uid` alone enables the preflight with an installer under systemd.
+- `deploy/tests/test_sandbox_image.py`: mise baked with sha256 pins, `tool_cache_uid` written, no `[mise]` in the image, path matches `MISE_BINARY`; sha256sum count 5. Passes.
+- `cargo fmt` and `cargo clippy -p fleetd --all-targets -- -D warnings` clean.
+
+## Decided
+- Removed `ToolInstallError::MissingPins` (no pins is now valid).
+- mise 2026.11.14, the version the ADR researched; sha256 taken from the release `SHASUMS256.txt`.
+- Rust and nextest versions in a Profile are installed as asked; the baked toolchain stays the default for no-tool jobs.
 
 ## Unverified
-- Real owner/mode of the live home (inferred root:root 0755). The next failure's `dir_*` fields show it.
-- Postgres tests in fleet-server (RPC tests updated for the new field, not run here); workspace clippy beyond fleetd; fleet-core had no matching tests.
-- Tests that need a non-root user skip under root.
-- Red-first was not run separately; tests were written against the new API.
-- With a root-owned home, `.claude.json` and `.claude` stay unrestored: the live box still lacks those until the home mode is fixed in provisioning.
+- A live `mise install` of `rust` and `cargo-nextest` in the install unit, hosts beyond the egress set, mise asset layout.
+- Disk fit of a cold install plus build on the 15 GiB claim.
+- The private-pattern scan prints one pre-existing hit (`box-7` in `crates/fleet-proto/tests/it/envelope_convert.rs:9`), not from this change.
+- Full verify (Postgres tests, `mise run css:check`, doc tests) not run in the box.
+
+## Test run
+`cargo nextest run -p fleetd`: 2549 passed, 9 failed. Four failures were in `tool_installer` and came from this change (the installer gate needed `tool_cache_uid` or `[mise]`); fixed and rerun green (82/82 in the `tools` and `tool_installer` filter). The five left are environmental on this agent host, not from this change: two need `DATABASE_URL`, three spawn `kill`/`setsid` and fail with `NotFound` (`bg_command` x2, `a_setsid_descendant...`). Not rerun on main to confirm they fail there too.

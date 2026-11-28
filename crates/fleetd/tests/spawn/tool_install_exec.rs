@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleetd::agent_exec::{
-    TOOL_INSTALL_ARGS, ToolInstallError, apply_proxy_env, exec_tool_install, run_tool_install,
+    TOOL_INSTALL_ARGS, TOOL_INSTALL_ARGS_UNLOCKED, ToolInstallError, apply_proxy_env,
+    exec_tool_install, run_tool_install,
 };
 use fleetd::jobsock::{
     JobContext, JobSocket, Limits, Peer, PeerId, ServeFuture, Service, ServiceName, Services,
@@ -71,7 +72,7 @@ fn ephemeral() -> SocketAddr {
 }
 
 #[test]
-fn the_child_gets_install_locked_and_the_forwarder_proxy_env() {
+fn the_child_gets_install_without_locked_and_the_forwarder_proxy_env() {
     let dir = run_dir();
     let out = dir.path().join("seen");
     let program = script(
@@ -85,12 +86,32 @@ fn the_child_gets_install_locked_and_the_forwarder_proxy_env() {
     assert_eq!(code, 7);
     let seen = fs::read_to_string(&out).unwrap();
     let fields: Vec<&str> = seen.trim_end().split('|').collect();
-    assert_eq!(fields[0], TOOL_INSTALL_ARGS.join(" "));
-    assert_eq!(TOOL_INSTALL_ARGS, ["install", "--locked"]);
+    assert_eq!(fields[0], TOOL_INSTALL_ARGS_UNLOCKED.join(" "));
+    assert_eq!(TOOL_INSTALL_ARGS_UNLOCKED, ["install"]);
     assert!(fields[1].starts_with("http://127.0.0.1:"), "{seen}");
     assert_eq!(fields[1], fields[2]);
     assert_eq!(fields[1], fields[5]);
     assert_eq!(&fields[3..5], ["unset", "unset"]);
+}
+
+#[test]
+fn a_lockfile_in_the_job_directory_turns_locked_on() {
+    let dir = run_dir();
+    fs::write(dir.path().join(ID).join("mise.lock"), "").unwrap();
+    let out = dir.path().join("seen");
+    let program = script(
+        dir.path(),
+        &format!("printf '%s' \"$*\" > {}", out.display()),
+    );
+    assert_eq!(
+        run_tool_install(dir.path(), ID, &program, ephemeral()).unwrap(),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        TOOL_INSTALL_ARGS.join(" ")
+    );
+    assert_eq!(TOOL_INSTALL_ARGS, ["install", "--locked"]);
 }
 
 #[test]
@@ -153,13 +174,12 @@ fn a_bad_id_is_refused_before_any_listener() {
 }
 
 #[test]
-fn missing_pins_exit_with_the_fixed_message_and_start_nothing() {
+fn no_pins_still_refuse_a_binary_owned_by_another_uid_and_start_nothing() {
     let dir = run_dir();
     let ran = dir.path().join("ran");
     let program = script(dir.path(), &format!("touch {}", ran.display()));
-    let err = exec_tool_install(dir.path(), ID, &program, None, 0);
-    assert_eq!(err, ToolInstallError::MissingPins);
-    assert_eq!(err.to_string(), "mise pins are not configured");
+    let err = exec_tool_install(dir.path(), ID, &program, None, u32::MAX - 1);
+    assert_eq!(err, ToolInstallError::Unverified);
     assert!(!ran.exists());
 }
 
@@ -182,7 +202,7 @@ fn an_unverifiable_binary_is_refused_and_never_run() {
 }
 
 #[test]
-fn an_invalid_id_beats_missing_pins() {
+fn an_invalid_id_beats_the_binary_check() {
     let dir = run_dir();
     let program = script(dir.path(), "exit 0");
     assert_eq!(
@@ -246,13 +266,13 @@ fn run_binary(config: &str, id: &str) -> (Option<i32>, String, String) {
 }
 
 #[test]
-fn the_subcommand_exits_2_with_a_fixed_message_when_pins_are_absent() {
+fn the_subcommand_exits_2_with_a_fixed_message_when_the_bundled_mise_is_absent() {
     let (code, stdout, stderr) = run_binary("", ID);
     assert_eq!(code, Some(2), "{stderr}");
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        "fleetd tool-install-exec: mise pins are not configured\n"
+        "fleetd tool-install-exec: bundled mise failed verification\n"
     );
 }
 

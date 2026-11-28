@@ -603,7 +603,7 @@ Warm caches (BOX-7). `/var/lib/fleet/seed` (tmpfiles.d: `fleetd:fleet-work` 0750
 
 ### Bundled mise and the `[mise]` section
 
-A box that installs job tools needs three things: a verified mise binary, the `[mise]` table in `/etc/fleetd/config.toml`, and `tool_cache_uid`.
+A box that installs job tools needs a mise binary and `tool_cache_uid`. The `[mise]` table is optional (ADR-0124, amendment 2026-11-28): without it the binary is checked by owner, mode, directory and size only. The sandbox image bakes mise and writes `tool_cache_uid`. The rest of this section describes the pinned form.
 
 ```toml
 tool_cache_uid = 995
