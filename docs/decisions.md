@@ -2012,3 +2012,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: keep any non-empty value; parse strictly; for the leftover token, delete it at login (keychain call), warn only, or do nothing.
 - Answer: strict parse (`1`, `true`, `yes` opt out; empty, `0`, `false`, `no` do not; anything else is a fixed config error). An opt-out login makes no keychain call and prints one fixed line naming the leftover risk and the fix, `fleet auth logout` without the opt-out. `fleet auth status` prints a fixed stderr note that the keychain is ignored.
 - By: agent. Record: ADR-0097 amendment 2026-11-28.
+### 2026-11-28: May a box install the tools a Profile names without a `[mise]` pin table?
+- Why it arose: a live job with the rust-probe Profile (`rust` 1.99.0, `cargo-nextest` 0.9.150) failed with `tool preflight failed`, reason `no mise pins are configured on this box`. The box image config has no `[mise]` table and no `tool_cache_uid`, and the image carries no mise binary.
+- Options: fill the `[mise]` table with a sha256 and a minisign signature and key at image build; accept only the baked `rust` and `cargo-nextest` versions and skip mise; drop the pin requirement and install what the Profile names.
+- Answer: drop the pin requirement. The image bakes mise (version and per-arch sha256 checked at build) at `/usr/local/libexec/fleet/mise` and writes `tool_cache_uid` from `id -u fleet-job`. The tool preflight turns on with `tool_cache_uid` alone. With no `[mise]` table the binary is checked by owner, mode and size only, with no sha256 or signature check at run time. A `[mise]` table, when present, still gets the full check. Kept: registry names with exact versions, the egress ceiling check, the server stamp and `profile:tools`. The install runs `mise install` with `--locked` only when the job directory holds a `mise.lock`; fleetd writes none, so the install is unlocked.
+- Trade-off: weaker than ADR-0124's pre-approved pins, since the run-time check no longer ties the binary to a hash. The closed pre-alpha stage allows it.
+- By: user steer, applied by agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: Which gaps of the on-demand install stay open in pre-alpha?
+- Why it arose: review of the on-demand install (entry above) found two weaker checks: SEC-001, no run-time hash of the mise binary when `[mise]` is absent, only owner, mode, exec bit and size; SEC-002, unlocked installs with no checksums, since fleetd writes no `mise.lock`.
+- Options: close both now with a pinned hash in config and a generated lockfile with URL and checksum per platform; defer both.
+- Answer: defer both. The closed pre-alpha stage has no real user data. Both must close before beta or any real user data.
+- By: agent. Record: ADR-0124 amendment 2026-11-28.

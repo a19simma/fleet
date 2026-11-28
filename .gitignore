@@ -22,3 +22,4 @@ secrets.*
 *.tfstate
 *.tfstate.*
 *.tfvars
+__pycache__/

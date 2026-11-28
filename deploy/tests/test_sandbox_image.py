@@ -31,7 +31,7 @@ class SandboxImage(unittest.TestCase):
             self.assertIsNotNone(match, arg)
             if "SHA256" in arg:
                 self.assertRegex(match.group(1), r"^[0-9a-f]{64}$")
-        self.assertEqual(dockerfile.count("sha256sum -c"), 4)
+        self.assertEqual(dockerfile.count("sha256sum -c"), 5)
         self.assertIn("RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo", dockerfile)
         self.assertIn("--profile minimal", dockerfile)
         self.assertIn("/opt/rust/toolchain", dockerfile)
@@ -42,6 +42,20 @@ class SandboxImage(unittest.TestCase):
         dockerfile = (IMAGE / "Dockerfile").read_text()
         baked = re.search(r"^ARG RUST_VERSION=(\S+)$", dockerfile, re.M).group(1)
         self.assertEqual(baked, f"{wanted}.0")
+
+    def test_mise_is_baked_with_checksum_pins_and_the_cache_uid_is_written(self):
+        dockerfile = (IMAGE / "Dockerfile").read_text()
+        for arg in ("MISE_VERSION", "MISE_SHA256_AMD64", "MISE_SHA256_ARM64"):
+            self.assertRegex(dockerfile, re.compile(rf"^ARG {arg}=\S+$", re.M))
+        self.assertIn("/usr/local/libexec/fleet/mise", dockerfile)
+        self.assertIn("sha256sum -c", dockerfile)
+        self.assertIn("tool_cache_uid = %s", dockerfile)
+        self.assertIn('"$(id -u fleet-job)"', dockerfile)
+        self.assertNotIn("[mise]", dockerfile)
+        agent = IMAGE.parents[2] / "crates/fleetd/src/agent_exec.rs"
+        self.assertIn(
+            'MISE_BINARY: &str = "/usr/local/libexec/fleet/mise"', agent.read_text()
+        )
 
     def test_baked_toolchain_path_matches_fleetd(self):
         tools = (IMAGE.parents[2] / "crates/fleetd/src/tools.rs").read_text()

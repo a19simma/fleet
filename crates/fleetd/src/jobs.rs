@@ -1109,9 +1109,10 @@ fn ask_wiring(
     )))
 }
 
-/// The tool pre-flight of a box: `None` without a `[mise]` table, so every tool profile fails
-/// with the fixed message. With one it reads the cache `/var/lib/fleet/tools` as
-/// `tool_cache_uid` and installs misses through [`select_tool_installer`], which exists only
+/// The tool pre-flight of a box: `None` without `tool_cache_uid` and without a `[mise]` table, so
+/// every tool profile fails with the fixed message. With `tool_cache_uid` alone, or with the
+/// table and the uid, it reads the cache `/var/lib/fleet/tools` as that uid and installs misses
+/// through [`select_tool_installer`], which exists only
 /// with the systemd launcher.
 ///
 /// # Errors
@@ -1812,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_preflight_exists_only_with_mise_and_needs_the_cache_uid() -> TestResult {
+    fn the_tool_preflight_exists_with_the_cache_uid_and_mise_needs_it() -> TestResult {
         let mise = "[mise]\nversion = \"2024.11.3\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\nsignature_path = \"/etc/mise.minisig\"\npublic_key_path = \"/etc/mise.pub\"\n";
         let make = |text: &str| -> Result<Option<ToolPreflight>, Error> {
             let config = Config::resolve(Some(text), &|_| None)?;
@@ -1822,7 +1823,13 @@ mod tests {
             make("agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n")?
                 .is_none()
         );
-        assert!(make("tool_cache_uid = 990\nagent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n")?.is_none());
+        let uid_only = make(
+            "tool_cache_uid = 990\nagent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n",
+        )?;
+        assert!(
+            format!("{uid_only:?}").contains("installer: Some"),
+            "{uid_only:?}"
+        );
         let refused = make(&format!(
             "agent_launcher = \"systemd\"\nclaude_bin = \"/usr/local/bin/claude-real\"\n{mise}"
         ));

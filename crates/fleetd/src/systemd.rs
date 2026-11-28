@@ -179,7 +179,7 @@ pub fn select_launcher_delivering(
 }
 
 fn tool_install_configured(config: &Config) -> bool {
-    config.mise_pins().is_ok_and(|pins| pins.is_some())
+    config.tool_cache_uid.is_some() || config.mise_pins().is_ok_and(|pins| pins.is_some())
 }
 
 fn exact_egress_hosts(config: &Config) -> Vec<String> {
@@ -194,7 +194,8 @@ fn exact_egress_hosts(config: &Config) -> Vec<String> {
 }
 
 /// The production [`ToolInstaller`]: `Some` only when the config selects the systemd launcher
-/// and holds valid `[mise]` pins, else `None` and every missing tool fails the pre-flight.
+/// and sets `tool_cache_uid` or holds valid `[mise]` pins, else `None` and every missing tool
+/// fails the pre-flight.
 ///
 /// `services` are the job socket services the install unit may select (only the egress proxy is
 /// accepted for it), `hosts` receives the job id and the install hosts before the unit starts.

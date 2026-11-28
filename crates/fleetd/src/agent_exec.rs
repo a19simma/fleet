@@ -27,7 +27,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::jobsock::{ServiceName, connect, socket_path};
 use crate::runner::AgentSpec;
-use crate::tools::{MisePins, verify_mise};
+use crate::tools::{MisePins, verify_mise, verify_mise_unpinned};
 use crate::workspace::validate_job_id;
 
 /// File name of the spec inside a job's run directory.
@@ -590,8 +590,15 @@ pub const MISE_BINARY: &str = "/usr/local/libexec/fleet/mise";
 /// Uid that must own [`MISE_BINARY`] and its directory.
 pub const MISE_OWNER_UID: u32 = 0;
 
-/// Arguments the wrapper passes to the bundled mise.
+/// Arguments the wrapper passes to the bundled mise when the job directory holds a lockfile.
 pub const TOOL_INSTALL_ARGS: [&str; 2] = ["install", "--locked"];
+
+/// Arguments the wrapper passes when there is no lockfile. `--locked` without one fails for an
+/// aqua tool such as `cargo-nextest`, and fleetd writes no lockfile.
+pub const TOOL_INSTALL_ARGS_UNLOCKED: [&str; 1] = ["install"];
+
+/// File name of the lockfile `--locked` reads, beside the per-job `mise.toml`.
+pub const MISE_LOCK_FILE: &str = "mise.lock";
 
 /// Why `tool-install-exec` did not run the install. Display text is fixed and holds no path,
 /// pin or environment value.
@@ -600,8 +607,6 @@ pub const TOOL_INSTALL_ARGS: [&str; 2] = ["install", "--locked"];
 pub enum ToolInstallError {
     /// The job id is not `[A-Za-z0-9_]{1,64}`.
     InvalidId,
-    /// Box config has no complete `[mise]` pin table.
-    MissingPins,
     /// The bundled mise failed its pin, owner, mode or signature checks.
     Unverified,
     /// The egress forwarder could not listen on the loopback.
@@ -614,7 +619,6 @@ impl fmt::Display for ToolInstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidId => f.write_str("job id is not valid"),
-            Self::MissingPins => f.write_str("mise pins are not configured"),
             Self::Unverified => f.write_str("bundled mise failed verification"),
             Self::Listen(kind) => write!(f, "egress forwarder could not listen: {kind}"),
             Self::Exec(kind) => write!(f, "tool install could not be executed: {kind}"),
@@ -624,12 +628,15 @@ impl fmt::Display for ToolInstallError {
 
 impl std::error::Error for ToolInstallError {}
 
-/// Verifies the bundled `mise` against `pins`, then runs `mise install --locked` for job `id`
-/// next to an egress [`Forwarder`], and exits this process with the install's exit code.
+/// Verifies the bundled `mise`, then runs `mise install` for job `id` and exits with its code.
+///
+/// The binary is checked against `pins`, or by owner and mode alone when `pins` is `None` (a box
+/// with no `[mise]` section). `--locked` is passed only when the job directory holds a
+/// `mise.lock`. The install runs next to an egress [`Forwarder`].
 ///
 /// The forwarder binds `127.0.0.1` on [`TOOL_PROXY_PORT`] in the unit's network namespace and
-/// dials only `run_dir/<id>/job.sock`, as `agent-exec` does. Without `pins`, or when the binary
-/// does not verify, nothing is started and the error comes back.
+/// dials only `run_dir/<id>/job.sock`, as `agent-exec` does. When the binary does not verify,
+/// nothing is started and the error comes back.
 ///
 /// Only returns on failure, with the reason.
 pub fn exec_tool_install(
@@ -642,21 +649,66 @@ pub fn exec_tool_install(
     if validate_job_id(id).is_err() {
         return ToolInstallError::InvalidId;
     }
-    let Some(pins) = pins else {
-        return ToolInstallError::MissingPins;
-    };
-    let Ok(verified) = verify_mise(mise, pins, expected_owner) else {
+    let verified = pins.map_or_else(
+        || verify_mise_unpinned(mise, expected_owner),
+        |pins| {
+            verify_mise(mise, pins, expected_owner).map(|verified| verified.path().to_path_buf())
+        },
+    );
+    let Ok(program) = verified else {
         return ToolInstallError::Unverified;
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], TOOL_PROXY_PORT));
-    match run_tool_install(run_dir, id, verified.path(), addr) {
+    match run_tool_install(run_dir, id, &program, addr) {
         Ok(code) => std::process::exit(code),
         Err(err) => err,
     }
 }
 
-/// Runs `program install --locked` with the proxy variables of an egress [`Forwarder`] bound on
-/// `addr`, and returns the exit code. The forwarder is dropped before this returns.
+/// Variables the install child keeps from the unit environment, because mise needs them to run.
+const INSTALL_KEEP_ENV: [&str; 8] = [
+    "MISE_SAFE",
+    "HOME",
+    "MISE_DATA_DIR",
+    "MISE_CACHE_DIR",
+    "MISE_STATE_DIR",
+    "MISE_RUSTUP_HOME",
+    "MISE_CARGO_HOME",
+    "MISE_CONFIG_FILE",
+];
+
+/// The whole environment of the install child, built from the unit environment `vars`.
+///
+/// Only [`INSTALL_KEEP_ENV`] survives. `PATH` is [`SYSTEM_PATH_TAIL`]. Global and system mise
+/// config are `/dev/null`, mise stops searching at `job_dir`, and only `job_dir/mise.toml` is
+/// trusted. Proxy variables are added later by [`apply_proxy_env`].
+#[doc(hidden)]
+pub fn install_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    job_dir: &Path,
+) -> std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let mut env: std::collections::BTreeMap<_, _> = vars
+        .into_iter()
+        .filter(|(name, _)| INSTALL_KEEP_ENV.iter().any(|keep| name == keep))
+        .collect();
+    let mut set = |name: &str, value: &std::ffi::OsStr| {
+        env.insert(name.into(), value.to_owned());
+    };
+    set("PATH", SYSTEM_PATH_TAIL.as_ref());
+    set("MISE_GLOBAL_CONFIG_FILE", "/dev/null".as_ref());
+    set("MISE_SYSTEM_CONFIG_FILE", "/dev/null".as_ref());
+    set("MISE_CEILING_PATHS", job_dir.as_os_str());
+    set(
+        "MISE_TRUSTED_CONFIG_PATHS",
+        job_dir.join(crate::tools::MISE_TOML_FILE).as_os_str(),
+    );
+    env
+}
+
+/// Runs `program install` in the environment of [`install_env`] and returns the exit code.
+///
+/// `--locked` is passed only when `run_dir/<id>/mise.lock` is a regular file. The proxy variables
+/// name an egress [`Forwarder`] bound on `addr`. The forwarder is dropped before this returns.
 ///
 /// # Errors
 ///
@@ -677,8 +729,17 @@ pub fn run_tool_install(
     let forwarder = Forwarder::start_on(addr, socket, uid, ForwardLimits::default())
         .map_err(|err| ToolInstallError::Listen(err.kind()))?;
     let proxy = format!("http://127.0.0.1:{}", forwarder.port());
+    let job_dir = run_dir.join(id);
     let mut command = Command::new(program);
-    command.args(TOOL_INSTALL_ARGS);
+    command.env_clear();
+    command.envs(install_env(std::env::vars_os(), &job_dir));
+    let locked = fs::symlink_metadata(job_dir.join(MISE_LOCK_FILE))
+        .is_ok_and(|meta| meta.file_type().is_file());
+    if locked {
+        command.args(TOOL_INSTALL_ARGS);
+    } else {
+        command.args(TOOL_INSTALL_ARGS_UNLOCKED);
+    }
     apply_proxy_env(&mut command, &proxy);
     let mut child = command
         .spawn()

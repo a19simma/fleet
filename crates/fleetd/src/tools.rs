@@ -1,8 +1,8 @@
 //! Verification of the bundled mise binary before its first run (ADR-0048).
 //!
-//! The pins live in Box config as [`MisePinsConfig`]. [`verify_mise`] checks the sha256 pin and
+//! The pins live in Box config as [`MisePinsConfig`] and are optional. [`verify_mise`] checks the sha256 pin and
 //! the minisign signature of the binary with the key the UPD-2 loader accepts
-//! ([`crate::update::load_trust_root`]), and only then returns a [`VerifiedMise`]. Nothing here
+//! ([`crate::update::load_trust_root`]), and only then returns a [`VerifiedMise`]. A box with no pins uses [`verify_mise_unpinned`], which checks owner and mode. Nothing here
 //! runs mise or installs a tool.
 //!
 //! [`tool_hosts`] derives the exact hosts an install may reach from the closed tool registry,
@@ -73,6 +73,8 @@ pub enum ToolsError {
         /// The uid required.
         expected: u32,
     },
+    /// The binary has no owner execute bit.
+    NotExecutable,
     /// The binary is larger than the cap.
     TooLarge,
     /// The binary hashes to a different sha256 than the pin.
@@ -112,6 +114,7 @@ impl fmt::Display for ToolsError {
             Self::Owner { found, expected } => {
                 write!(f, "mise binary owned by uid {found}, expected {expected}")
             }
+            Self::NotExecutable => f.write_str("mise binary is not executable"),
             Self::TooLarge => f.write_str("mise binary exceeds the size cap"),
             Self::ShaMismatch => f.write_str("mise binary does not match the pinned sha256"),
             Self::Signature(why) => write!(f, "mise signature refused: {why}"),
@@ -279,6 +282,44 @@ pub fn verify_mise_capped(
         path: binary.to_path_buf(),
         version: pins.version.clone(),
     })
+}
+
+/// Checks the bundled `binary` by owner and mode, with no pin table.
+///
+/// It must be a regular file, not a symlink, owned by `expected_owner`, not writable by group or
+/// other, in a directory with the same owner and mode, and no larger than [`MAX_MISE_BYTES`].
+/// Used when Box config has no `[mise]` section.
+///
+/// # Errors
+///
+/// Returns the [`ToolsError`] of the first failing check.
+pub fn verify_mise_unpinned(binary: &Path, expected_owner: u32) -> Result<PathBuf, ToolsError> {
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(binary)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                ToolsError::NotRegular
+            } else {
+                ToolsError::Io(err)
+            }
+        })?;
+    let meta = file.metadata().map_err(ToolsError::Io)?;
+    if !meta.is_file() {
+        return Err(ToolsError::NotRegular);
+    }
+    check_owner_and_mode(&meta, expected_owner)?;
+    if meta.mode() & 0o100 == 0 {
+        return Err(ToolsError::NotExecutable);
+    }
+    if meta.len() > MAX_MISE_BYTES {
+        return Err(ToolsError::TooLarge);
+    }
+    let parent_meta = fs::metadata(parent_dir(binary)).map_err(ToolsError::Io)?;
+    check_owner_and_mode(&parent_meta, expected_owner)?;
+    Ok(binary.to_path_buf())
 }
 
 fn hex(bytes: &[u8]) -> String {
