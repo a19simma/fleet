@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fleet_core::tools::{ToolError, ToolName, ToolSpec, Version};
@@ -796,6 +796,73 @@ impl ToolCache {
         })
     }
 
+    /// A fixed-format listing of the cache root for the refusal log: at most
+    /// [`LAYOUT_MAX_ENTRIES`] entries, [`LAYOUT_MAX_DEPTH`] levels deep, breadth first and sorted,
+    /// `rustup` and `installs` first. A cut-off listing ends with `+N more`, where N counts the
+    /// unlisted entries of the directory being read.
+    ///
+    /// Each entry reads `<relative path> <kind><octal mode> u<uid>` with kind `d`, `f`, `l` or
+    /// `o`. Names are sanitised and capped. Nothing is opened, no symlink is followed or read,
+    /// and the mise `cache` and `state` directories are listed but not entered.
+    #[must_use]
+    pub fn layout_listing(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut level = vec![(self.root.clone(), String::new())];
+        for depth in 1..=LAYOUT_MAX_DEPTH {
+            let mut next = Vec::new();
+            for (dir, prefix) in &level {
+                let Ok(read) = fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut names: Vec<_> = read
+                    .filter_map(Result::ok)
+                    .take(LAYOUT_MAX_ENTRIES + 1)
+                    .map(|e| e.file_name())
+                    .collect();
+                names.sort_by_key(|name| {
+                    let first = depth == 1 && LAYOUT_FIRST.iter().any(|f| name == *f);
+                    (!first, name.clone())
+                });
+                let total = names.len();
+                for (index, name) in names.into_iter().enumerate() {
+                    if lines.len() >= LAYOUT_MAX_ENTRIES {
+                        lines.push(format!("+{} more", total - index));
+                        return lines.join(", ");
+                    }
+                    let path = dir.join(&name);
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    let label: String =
+                        format!("{prefix}{}", sanitise_name(&name.to_string_lossy()))
+                            .chars()
+                            .take(LAYOUT_MAX_LABEL)
+                            .collect();
+                    let kind = if meta.is_dir() {
+                        'd'
+                    } else if meta.is_file() {
+                        'f'
+                    } else if meta.file_type().is_symlink() {
+                        'l'
+                    } else {
+                        'o'
+                    };
+                    lines.push(format!(
+                        "{label} {kind}{:o} u{}",
+                        meta.mode() & 0o7777,
+                        meta.uid()
+                    ));
+                    let skipped = depth == 1 && LAYOUT_SKIPPED.iter().any(|skip| name == *skip);
+                    if meta.is_dir() && !skipped {
+                        next.push((path, format!("{label}/")));
+                    }
+                }
+            }
+            level = next;
+        }
+        lines.join(", ")
+    }
+
     /// Whether `path` resolves, with every symlink followed, to a place inside the cache root.
     pub(crate) fn confines(&self, path: &Path) -> bool {
         match (fs::canonicalize(&self.root), fs::canonicalize(path)) {
@@ -1178,6 +1245,93 @@ pub const fn bin_shape(name: ToolName) -> &'static str {
         ToolName::Uv => "<entry>/{bin,.,uv-*}",
         _ => "<entry>/{bin,.}",
     }
+}
+
+/// Clears group and other write bits under `root`, so the cache checks hold under any umask.
+///
+/// Symlinks are neither followed nor changed, and the mise `cache` and `state` directories are
+/// left alone. A path that cannot be changed is counted as failed. The walk stops after
+/// [`MAX_SEAL_ENTRIES`] entries.
+pub fn seal_cache(root: &Path) -> SealCounts {
+    let mut counts = SealCounts {
+        changed: 0,
+        failed: 0,
+    };
+    let mut visited = 0usize;
+    let mut pending = vec![(root.to_path_buf(), true)];
+    while let Some((dir, top)) = pending.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.filter_map(Result::ok) {
+            if top && LAYOUT_SKIPPED.iter().any(|skip| entry.file_name() == *skip) {
+                continue;
+            }
+            visited += 1;
+            if visited > MAX_SEAL_ENTRIES {
+                return counts;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o022 != 0 {
+                match fs::set_permissions(&path, fs::Permissions::from_mode(mode & !0o022)) {
+                    Ok(()) => counts.changed += 1,
+                    Err(_) => counts.failed += 1,
+                }
+            }
+            if meta.is_dir() {
+                pending.push((path, false));
+            }
+        }
+    }
+    counts
+}
+
+/// Most entries [`ToolCache::layout_listing`] returns.
+pub const LAYOUT_MAX_ENTRIES: usize = 64;
+
+/// Deepest level [`ToolCache::layout_listing`] reads, counted from the cache root.
+pub const LAYOUT_MAX_DEPTH: usize = 4;
+
+/// Longest name, in characters, [`ToolCache::layout_listing`] prints.
+const LAYOUT_MAX_NAME: usize = 48;
+
+const LAYOUT_SKIPPED: [&str; 2] = ["cache", "state"];
+
+const LAYOUT_FIRST: [&str; 2] = ["rustup", "installs"];
+
+/// Longest relative path, in characters, [`ToolCache::layout_listing`] prints per entry.
+const LAYOUT_MAX_LABEL: usize = 160;
+
+/// Most entries [`seal_cache`] visits.
+pub const MAX_SEAL_ENTRIES: usize = 500_000;
+
+/// What [`seal_cache`] did: entries changed and entries it tried and failed to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealCounts {
+    /// Entries whose write bits were cleared.
+    pub changed: usize,
+    /// Entries whose `chmod` failed.
+    pub failed: usize,
+}
+
+fn sanitise_name(name: &str) -> String {
+    name.chars()
+        .take(LAYOUT_MAX_NAME)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Directory under the tool cache root where the install unit puts `RUSTUP_HOME`.

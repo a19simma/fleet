@@ -9,7 +9,7 @@ Type=oneshot
 RemainAfterExit=yes
 User=fleet-job
 Group=fleet-work
-UMask=0007
+UMask=0027
 Environment=MISE_SAFE=1
 Environment=HOME=/var/lib/fleet/tools
 Environment=MISE_DATA_DIR=/var/lib/fleet/tools

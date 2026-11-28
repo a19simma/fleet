@@ -1331,3 +1331,112 @@ fn evict_sweeps_the_legacy_name_dirs() {
     assert!(entry_exists(root, "jq", "1.7.1"));
     assert_eq!(leftovers(root).len(), 0);
 }
+
+#[test]
+fn the_layout_listing_is_bounded_sanitised_and_never_follows_a_symlink() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("tools");
+    let outside = tmp.path().join("outside-secret");
+    fs::create_dir_all(root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin")).unwrap();
+    fs::create_dir_all(root.join("cache/deep")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("inner"), b"x").unwrap();
+    symlink(&outside, root.join("installs-link")).unwrap();
+    fs::create_dir_all(root.join(format!("bad\nname{}", "z".repeat(80)))).unwrap();
+    let cache = ToolCache::new(&root, cache_owner(&root));
+    let listing = cache.layout_listing();
+    assert!(listing.contains("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu d"));
+    assert!(listing.contains("installs-link l"));
+    assert!(!listing.contains("outside"));
+    assert!(!listing.contains("inner"));
+    assert!(!listing.contains("cache/deep"));
+    assert!(!listing.contains('\n'));
+    assert!(listing.contains("bad?name"));
+    assert!(!listing.contains(&"z".repeat(49)));
+}
+
+#[test]
+fn the_layout_listing_stops_at_the_entry_cap() {
+    let tmp = TempDir::new().unwrap();
+    for n in 0..100 {
+        fs::create_dir_all(tmp.path().join(format!("d{n:03}"))).unwrap();
+    }
+    let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
+    let listing = cache.layout_listing();
+    assert_eq!(
+        listing.split(", ").count(),
+        fleetd::tools::LAYOUT_MAX_ENTRIES + 1
+    );
+}
+
+#[test]
+fn a_rust_toolchain_symlinked_outside_the_cache_is_a_miss() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("tools");
+    let outside = tmp.path().join("elsewhere");
+    fs::create_dir_all(root.join("rustup/toolchains")).unwrap();
+    fs::create_dir_all(outside.join("bin")).unwrap();
+    for dir in [
+        tmp.path().to_path_buf(),
+        root.clone(),
+        root.join("rustup"),
+        root.join("rustup/toolchains"),
+        outside.clone(),
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    symlink(
+        &outside,
+        root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu"),
+    )
+    .unwrap();
+    let cache = ToolCache::new(&root, cache_owner(&root));
+    assert!(cache.lookup("rust", "1.99.0").unwrap().is_none());
+}
+
+#[test]
+fn a_cache_laid_out_by_a_umask_0007_install_resolves_once_sealed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let toolchain = root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu");
+    fs::create_dir_all(toolchain.join("bin")).unwrap();
+    fs::create_dir_all(root.join("cargo/bin")).unwrap();
+    fs::write(toolchain.join("bin/cargo"), b"").unwrap();
+    fs::create_dir_all(root.join("installs/rust")).unwrap();
+    symlink(root.join("cargo/bin"), root.join("installs/rust/1.99.0")).unwrap();
+    for dir in [
+        root.join("rustup"),
+        root.join("rustup/toolchains"),
+        toolchain.clone(),
+        toolchain.join("bin"),
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+    }
+    let cache = ToolCache::new(root, cache_owner(root));
+    assert!(cache.lookup("rust", "1.99.0").unwrap().is_none());
+    let counts = fleetd::tools::seal_cache(root);
+    assert_eq!((counts.changed, counts.failed), (4, 0));
+    let hit = cache.lookup("rust", "1.99.0").unwrap().unwrap();
+    assert_eq!(hit.path(), toolchain.as_path());
+    assert_eq!(fs::metadata(&toolchain).unwrap().mode() & 0o777, 0o750);
+    assert_eq!(fleetd::tools::seal_cache(root).changed, 0);
+}
+
+#[test]
+fn the_layout_listing_reaches_bin_dirs_lists_rustup_first_and_marks_a_cut() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin")).unwrap();
+    for n in 0..60 {
+        fs::create_dir_all(root.join(format!(
+            "rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/z{n:03}"
+        )))
+        .unwrap();
+    }
+    fs::create_dir_all(root.join("aaa")).unwrap();
+    let cache = ToolCache::new(root, cache_owner(root));
+    let listing = cache.layout_listing();
+    assert!(listing.starts_with("rustup d"));
+    assert!(listing.contains("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin d"));
+    assert!(listing.ends_with(" more"));
+}

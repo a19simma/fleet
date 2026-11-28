@@ -2311,7 +2311,7 @@ fn env_unit_differs_from_the_tool_install_unit_only_where_allowed() {
         "ExecStart=/usr/local/bin/fleetd tool-install-exec %i",
         "ReadWritePaths=/var/lib/fleet/tools",
         "TimeoutStartSec=15min",
-        "UMask=0007",
+        "UMask=0027",
     ];
     assert_eq!(only_env, want_env);
     assert_eq!(only_install, want_install);
