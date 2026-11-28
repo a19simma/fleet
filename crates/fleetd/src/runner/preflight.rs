@@ -60,7 +60,7 @@ pub struct ToolPreflight {
 }
 
 /// Fixed prefix of the install unit output in the failure log line.
-const UNIT_OUTPUT_PREFIX: &str = "install unit output:\n";
+const UNIT_OUTPUT_PREFIX: &str = "install unit output: ";
 
 impl PreflightError {
     /// The install unit output behind a failed install, redacted and behind a fixed prefix.
@@ -69,10 +69,9 @@ impl PreflightError {
         let Self::Install(_, Some(output)) = self else {
             return None;
         };
-        Some(format!(
-            "{UNIT_OUTPUT_PREFIX}{}",
-            redactor.redact_str(output.text())
-        ))
+        output
+            .render(redactor)
+            .map(|text| format!("{UNIT_OUTPUT_PREFIX}{text}"))
     }
 }
 
@@ -231,6 +230,12 @@ impl<R: Reporter> AgentRunner<R> {
 mod tests {
     use super::*;
 
+    fn render(text: &str, redactor: &Redactor) -> String {
+        InstallOutput::from_text(text)
+            .render(redactor)
+            .unwrap_or_default()
+    }
+
     #[test]
     fn unit_output_is_redacted_and_prefixed_only_for_an_install_failure() {
         let redactor = Redactor::new(["hunter2-hunter2"]);
@@ -247,5 +252,33 @@ mod tests {
         assert!(!text.contains("hunter2"), "{text}");
         let bare = PreflightError::Install(io::ErrorKind::Other, None);
         assert_eq!(bare.unit_output(&redactor), None);
+    }
+
+    #[test]
+    fn a_secret_straddling_the_cap_or_holding_a_tab_leaves_no_fragment() {
+        let redactor = Redactor::new(["hunter2-hunter2", "tab\tsecret-value"]);
+        let tail = "b".repeat(crate::systemd::INSTALL_OUTPUT_CAP - 7);
+        let text = format!(
+            "{}hunter2-hunter2{tail}\ntab\tsecret-value",
+            "a".repeat(100)
+        );
+        let out = render(&text, &redactor);
+        assert!(
+            out.len() <= crate::systemd::INSTALL_OUTPUT_CAP,
+            "{}",
+            out.len()
+        );
+        for fragment in ["hunter2", "ter2-hunter2", "secret-value", "tab"] {
+            assert!(!out.contains(fragment), "{fragment}: {out}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_become_separators_and_bidi_and_line_separators_are_dropped() {
+        let out = render(
+            "a\nb\u{202E}c\u{2028}d\r\n\u{2066}e\u{200F}\u{1b}[0m\n\n",
+            &Redactor::default(),
+        );
+        assert_eq!(out, "a | bcd | e [0m");
     }
 }

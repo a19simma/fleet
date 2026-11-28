@@ -230,7 +230,7 @@ async fn one_missing_tool_starts_exactly_one_unit_with_the_expected_argv() {
 async fn a_failed_unit_carries_the_capped_tail_of_its_journal_and_a_good_one_reads_none() {
     let fx = Fx::new();
     let mut out = String::new();
-    for n in 0..400 {
+    for n in 0..4000 {
         writeln!(out, "line {n:03} filler filler filler").unwrap();
     }
     out.push_str("\u{1b}[31mmise ERROR: rustup not found\u{1b}[0m\n");
@@ -245,17 +245,36 @@ async fn a_failed_unit_carries_the_capped_tail_of_its_journal_and_a_good_one_rea
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<InstallOutput>())
         .unwrap();
-    let text = output.text();
+    assert!(output.text().len() > INSTALL_OUTPUT_CAP);
+    assert!(!format!("{output:?}").contains("rustup"));
+    let text = output.render(&Redactor::default()).unwrap();
+    let text = text.as_str();
     assert!(text.len() <= INSTALL_OUTPUT_CAP, "{}", text.len());
     assert!(text.len() > INSTALL_OUTPUT_CAP / 2, "{}", text.len());
     assert!(text.ends_with("mise ERROR: rustup not found [0m"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text}");
     assert!(text.starts_with("line "), "{text}");
+    assert!(!text.contains('\n'), "{text}");
     let unit = format!("fleet-tool-install@{ID}.service");
     assert_eq!(
         fx.journal_calls().trim(),
         format!("-u {unit} -n 40 -o cat --no-pager -q")
     );
+}
+
+#[tokio::test]
+async fn a_relative_journalctl_path_is_never_run() {
+    let fx = Fx::new();
+    let abs = fx.journalctl("secret output\n");
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    let relative = PathBuf::from(format!("{up}{}", abs.strip_prefix("/").unwrap().display()));
+    fx.put("show.last", &show("failed", "failed", "exit-code", 1, 1));
+    let installer = fx.installer().with_journalctl(relative);
+    let err = install(&installer, &[jq()]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert!(err.get_ref().is_none());
+    assert_eq!(fx.journal_calls(), "");
 }
 
 #[tokio::test]
