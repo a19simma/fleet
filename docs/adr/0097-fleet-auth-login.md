@@ -75,6 +75,10 @@ A login first revokes every distinct token already stored for the server, best e
 
 `claude` is an admin service user with no passkey. It keeps `FLEET_AGENT_TOKEN` in the environment and never runs `fleet auth login`. The environment path is unchanged.
 
+### Amendment 2026-11-28: keychain opt-out
+
+`fleet auth login --no-keychain` and `FLEET_NO_KEYCHAIN` turn the keychain off. The variable takes `1`, `true` or `yes` (any case, trimmed) to opt out and empty, `0`, `false` or `no` to stay on the keychain; any other value is a fixed config error. Login then writes only the token file and makes no keychain call. Token reads skip the keychain too, so the precedence becomes `FLEET_CLIENT_TOKEN`, then the token file, and `fleet auth status` reports `env` or `file`. The flag affects login only; the variable affects every command. `fleet auth login` under the opt-out prints one fixed line that an earlier keychain token may still exist and outrank the new file token once the opt-out is dropped; the login makes no keychain call to check. `fleet auth status` prints a fixed stderr note that the keychain is ignored. `fleet auth logout` still reads, revokes and deletes both stores, and under the opt-out ignores a keychain error so an unreachable keychain does not fail it. Reason: on macOS the keychain prompts for a password on every read, and a shell without keychain access reads nothing from it and falls back to a stale file token. The test seam is the injected store set; no other variable is read.
+
 ## Alternatives rejected
 
 - Keep the manual path: create a token in the UI and paste it. The owner chose to remove that step.
