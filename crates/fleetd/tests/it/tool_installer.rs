@@ -57,8 +57,8 @@ case "$1" in
     if [ -S "$rd/$id/job.sock" ]; then echo sock > "$st/seen-sock"; fi
     if [ -f "$st/cache" ]; then
       cache=$(cat "$st/cache")
-      mkdir -p "$cache/jq/1.7.1/bin"
-      chmod 755 "$cache/jq" "$cache/jq/1.7.1" "$cache/jq/1.7.1/bin"
+      mkdir -p "$cache/installs/jq/1.7.1/bin"
+      chmod 755 "$cache/installs" "$cache/installs/jq" "$cache/installs/jq/1.7.1" "$cache/installs/jq/1.7.1/bin"
     fi
     exit "$(cat "$st/start.rc" 2>/dev/null || echo 0)"
     ;;
@@ -586,7 +586,7 @@ async fn a_missing_tool_installs_through_the_unit_and_the_job_runs_with_it_on_pa
     assert!(matches!(outcome, AgentOutcome::Succeeded), "{outcome:?}");
     assert_eq!(fx.count("start"), 1);
     let path = fs::read_to_string(cwd.join("seen-path")).unwrap();
-    let bin = fx.cache.join("jq").join("1.7.1").join("bin");
+    let bin = fx.cache.join("installs/jq/1.7.1/bin");
     assert_eq!(
         path,
         format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display())
@@ -596,9 +596,14 @@ async fn a_missing_tool_installs_through_the_unit_and_the_job_runs_with_it_on_pa
 #[tokio::test]
 async fn a_cache_hit_starts_no_unit() {
     let fx = Fx::new();
-    let bin = fx.cache.join("jq").join("1.7.1").join("bin");
+    let bin = fx.cache.join("installs/jq/1.7.1/bin");
     fs::create_dir_all(&bin).unwrap();
-    for dir in [fx.cache.join("jq"), fx.cache.join("jq").join("1.7.1"), bin] {
+    for dir in [
+        fx.cache.join("installs"),
+        fx.cache.join("installs/jq"),
+        fx.cache.join("installs/jq/1.7.1"),
+        bin,
+    ] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let (runner, profile) = runner(&fx, fx.installer());

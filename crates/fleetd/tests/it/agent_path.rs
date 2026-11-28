@@ -20,9 +20,15 @@ fn pair(name: &str, version: &str) -> (String, String) {
 }
 
 fn entry(root: &Path, name: &str, version: &str) {
-    let bin = root.join(name).join(version).join("bin");
+    let name_dir = root.join("installs").join(name);
+    let bin = name_dir.join(version).join("bin");
     fs::create_dir_all(&bin).unwrap();
-    for dir in [root.join(name), root.join(name).join(version), bin] {
+    for dir in [
+        root.join("installs"),
+        name_dir.clone(),
+        name_dir.join(version),
+        bin,
+    ] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
@@ -54,20 +60,24 @@ fn bin_dirs_come_in_list_order_before_the_tail() {
     let root = dir.path().display();
     assert_eq!(
         path,
-        format!("{root}/node/22.1.0/bin:{root}/go/1.23.0/bin:{SYSTEM_PATH_TAIL}")
+        format!("{root}/installs/node/22.1.0/bin:{root}/installs/go/1.23.0/bin:{SYSTEM_PATH_TAIL}")
     );
     let flipped =
         build_agent_path(&cache, &[pair("go", "1.23.0"), pair("node", "22.1.0")]).unwrap();
-    assert!(flipped.starts_with(&format!("{root}/go/")));
+    assert!(flipped.starts_with(&format!("{root}/installs/go/")));
 }
 
 #[test]
 fn cargo_nextest_puts_its_entry_directory_on_the_path() {
     let (dir, cache) = setup();
-    let entry = dir.path().join("cargo-nextest").join("0.9.150");
+    let name_dir = dir
+        .path()
+        .join("installs")
+        .join("aqua-nextest-rs-nextest-cargo-nextest");
+    let entry = name_dir.join("0.9.150");
     fs::create_dir_all(&entry).unwrap();
     fs::write(entry.join("cargo-nextest"), b"").unwrap();
-    for path in [dir.path().join("cargo-nextest"), entry.clone()] {
+    for path in [dir.path().join("installs"), name_dir, entry.clone()] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = build_agent_path(&cache, &[pair("cargo-nextest", "0.9.150")]).unwrap();
@@ -80,7 +90,10 @@ fn a_miss_is_an_error_not_a_skip() {
     entry(dir.path(), "node", "22.1.0");
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0"), pair("go", "1.23.0")]),
-        Err(AgentPathError::NotCached)
+        Err(AgentPathError::NotCached {
+            tool: "go",
+            shape: "installs/<tool>/<version>"
+        })
     );
 }
 
@@ -88,10 +101,13 @@ fn a_miss_is_an_error_not_a_skip() {
 fn a_missing_bin_dir_is_an_error() {
     let (dir, cache) = setup();
     entry(dir.path(), "node", "22.1.0");
-    fs::remove_dir(dir.path().join("node/22.1.0/bin")).unwrap();
+    fs::remove_dir(dir.path().join("installs/node/22.1.0/bin")).unwrap();
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
-        Err(AgentPathError::NotCached)
+        Err(AgentPathError::BinDir {
+            tool: "node",
+            shape: "installs/<tool>/<version>/bin"
+        })
     );
 }
 
@@ -99,18 +115,24 @@ fn a_missing_bin_dir_is_an_error() {
 fn a_symlinked_or_writable_bin_dir_is_an_error() {
     let (dir, cache) = setup();
     entry(dir.path(), "node", "22.1.0");
-    let bin = dir.path().join("node/22.1.0/bin");
+    let bin = dir.path().join("installs/node/22.1.0/bin");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
-        Err(AgentPathError::NotCached)
+        Err(AgentPathError::BinDir {
+            tool: "node",
+            shape: "installs/<tool>/<version>/bin"
+        })
     );
     fs::remove_dir(&bin).unwrap();
     fs::create_dir(dir.path().join("elsewhere")).unwrap();
     symlink(dir.path().join("elsewhere"), &bin).unwrap();
     assert_eq!(
         build_agent_path(&cache, &[pair("node", "22.1.0")]),
-        Err(AgentPathError::NotCached)
+        Err(AgentPathError::BinDir {
+            tool: "node",
+            shape: "installs/<tool>/<version>/bin"
+        })
     );
 }
 
@@ -121,7 +143,10 @@ fn a_failed_cache_check_is_an_error() {
     let other = ToolCache::new(dir.path(), fs::metadata(dir.path()).unwrap().uid() + 1);
     assert_eq!(
         build_agent_path(&other, &[pair("node", "22.1.0")]),
-        Err(AgentPathError::NotCached)
+        Err(AgentPathError::NotCached {
+            tool: "node",
+            shape: "installs/<tool>/<version>"
+        })
     );
 }
 
@@ -214,5 +239,67 @@ fn the_command_never_inherits_path() {
             .get_envs()
             .filter(|(key, _)| key.eq_ignore_ascii_case("PATH") && *key != "PATH")
             .all(|(_, value)| value.is_none())
+    );
+}
+
+#[test]
+fn a_real_mise_rust_and_aqua_layout_resolves_both_bin_dirs() {
+    let (dir, cache) = setup();
+    let root = dir.path();
+    let toolchain = root.join("rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu");
+    let nextest = root.join("installs/aqua-nextest-rs-nextest-cargo-nextest/0.9.150");
+    fs::create_dir_all(toolchain.join("bin")).unwrap();
+    fs::create_dir_all(root.join("cargo/bin")).unwrap();
+    fs::create_dir_all(&nextest).unwrap();
+    fs::write(toolchain.join("bin/cargo"), b"").unwrap();
+    fs::write(nextest.join("cargo-nextest"), b"").unwrap();
+    fs::create_dir_all(root.join("installs/rust")).unwrap();
+    symlink(root.join("cargo/bin"), root.join("installs/rust/1.99.0")).unwrap();
+    for path in [
+        root.join("rustup"),
+        root.join("rustup/toolchains"),
+        toolchain.clone(),
+        toolchain.join("bin"),
+        root.join("installs"),
+        root.join("installs/aqua-nextest-rs-nextest-cargo-nextest"),
+        nextest.clone(),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = build_agent_path(
+        &cache,
+        &[pair("rust", "1.99.0"), pair("cargo-nextest", "0.9.150")],
+    )
+    .unwrap();
+    assert_eq!(
+        path,
+        format!(
+            "{}:{}:{SYSTEM_PATH_TAIL}",
+            toolchain.join("bin").display(),
+            nextest.display()
+        )
+    );
+}
+
+#[test]
+fn a_bin_dir_symlinked_outside_the_cache_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("tools");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    for path in [tmp.path(), &root, &outside] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    entry(&root, "node", "22.1.0");
+    let entry_dir = root.join("installs/node/22.1.0");
+    fs::remove_dir(entry_dir.join("bin")).unwrap();
+    symlink(&outside, entry_dir.join("bin")).unwrap();
+    assert_eq!(
+        build_agent_path(&cache(&root), &[pair("node", "22.1.0")]),
+        Err(AgentPathError::BinDir {
+            tool: "node",
+            shape: "installs/<tool>/<version>/bin"
+        })
     );
 }
