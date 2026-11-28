@@ -215,7 +215,8 @@ agent, environment_id, environment_version, claude_login, ",
     ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING job_id"
 );
 
-const LOGIN_STATE: &str = "SELECT login_state FROM credentials \
+const LOGIN_STATE: &str = "SELECT CASE WHEN login_removing_at IS NOT NULL THEN 'removing' \
+ELSE login_state END FROM credentials \
 WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' AND label = $2 \
 AND tombstoned_at IS NULL FOR SHARE";
 
@@ -319,7 +320,7 @@ AND c.label = jobs.claude_login AND c.tombstoned_at IS NULL)))) \
 AND NOT EXISTS ( \
 SELECT 1 FROM credentials l WHERE l.user_id = jobs.user_id AND l.kind = 'claude_login' \
 AND l.host = 'claude' AND l.label = jobs.claude_login AND l.tombstoned_at IS NULL \
-AND (l.limited_until > to_timestamp($4::bigint / 1000.0) OR ( \
+AND (l.login_removing_at IS NOT NULL OR l.limited_until > to_timestamp($4::bigint / 1000.0) OR ( \
 SELECT count(*) FROM jobs r WHERE r.user_id = l.user_id AND r.claude_login = l.label \
 AND r.state = 'RUNNING') >= login_cap(l.login_auth, l.max_jobs))) \
 AND (not_before IS NULL OR not_before <= to_timestamp($4::bigint / 1000.0)) \

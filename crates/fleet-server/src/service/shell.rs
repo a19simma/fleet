@@ -1295,6 +1295,8 @@ impl FleetBoxShell for FleetService {
 
 #[cfg(test)]
 mod tests {
+    use fleet_proto::v1::ShellLoginRemove;
+
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -1415,6 +1417,17 @@ mod tests {
         }
         for target in fanout_targets("work") {
             let refused = Open::parse(login_open(target, true)).unwrap_err();
+            assert_eq!(refused.message(), SHELL_OPEN_INVALID);
+        }
+    }
+
+    #[test]
+    fn a_client_cannot_open_a_login_remove_session() {
+        for as_admin in [false, true] {
+            let target = shell_target::Target::LoginRemove(ShellLoginRemove {
+                login: "work".to_owned(),
+            });
+            let refused = Open::parse(login_open(target, as_admin)).unwrap_err();
             assert_eq!(refused.message(), SHELL_OPEN_INVALID);
         }
     }

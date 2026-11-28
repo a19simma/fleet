@@ -7,7 +7,8 @@ use sqlx::PgPool;
 const UPSERT: &str = "\
 INSERT INTO login_fanout (owner_id, login_name, login_box_id, mode) \
 SELECT $1, $2, id, 'interactive_fanout' FROM managed_box WHERE name = $3 AND owner_user_id = $1 \
-AND state NOT IN ('gone', 'failed_start', 'lost') \
+AND state NOT IN ('gone', 'failed_start', 'lost') AND NOT EXISTS (SELECT 1 FROM credentials rc WHERE rc.user_id = $1 AND rc.kind = 'claude_login' \
+AND rc.host = 'claude' AND rc.label = $2 AND rc.login_removing_at IS NOT NULL) \
 ON CONFLICT (owner_id, login_name) DO UPDATE SET login_box_id = EXCLUDED.login_box_id, \
 mode = 'interactive_fanout', derive_failures = 0, updated_at = now()";
 
@@ -18,7 +19,8 @@ const DUE: &str = "\
 SELECT f.owner_id, f.login_name, f.login_box_id FROM login_fanout f \
 JOIN credentials c ON c.user_id = f.owner_id AND c.kind = 'claude_login' AND c.host = 'claude' \
 AND c.label = f.login_name AND c.tombstoned_at IS NULL \
-WHERE f.mode = 'interactive_fanout' AND c.login_state = 'ready' ORDER BY f.owner_id, f.login_name";
+WHERE f.mode = 'interactive_fanout' AND c.login_state = 'ready' AND c.login_removing_at IS NULL \
+ORDER BY f.owner_id, f.login_name";
 
 const ORPHANS: &str = "\
 DELETE FROM login_fanout f WHERE NOT EXISTS (SELECT 1 FROM credentials c \
@@ -38,7 +40,9 @@ const AUTHORISE: &str = "\
 SELECT f.login_box_id, lb.owner_user_id, lb.state, tb.owner_user_id, tb.state \
 FROM login_fanout f JOIN managed_box lb ON lb.id = f.login_box_id \
 JOIN managed_box tb ON tb.id = $3 \
-WHERE f.owner_id = $1 AND f.login_name = $2 AND f.mode = 'interactive_fanout'";
+WHERE f.owner_id = $1 AND f.login_name = $2 AND f.mode = 'interactive_fanout' \
+AND NOT EXISTS (SELECT 1 FROM credentials rc WHERE rc.user_id = f.owner_id AND rc.kind = 'claude_login' \
+AND rc.host = 'claude' AND rc.label = f.login_name AND rc.login_removing_at IS NOT NULL)";
 
 const RECORD_DERIVED: &str = "\
 UPDATE login_fanout SET expires_at = to_timestamp($3::bigint / 1000.0), derive_failures = 0, \
@@ -81,7 +85,9 @@ const GATED: &str = concat!(
 FROM jobs JOIN login_fanout f ON f.owner_id = jobs.user_id AND f.login_name = jobs.claude_login \
 AND f.mode = 'interactive_fanout' JOIN managed_box lb ON lb.id = f.login_box_id \
 JOIN managed_box tb ON tb.name = $1 AND tb.owner_user_id = jobs.user_id \
-WHERE jobs.state = 'QUEUED' AND jobs.user_id = $2 AND NOT ",
+WHERE jobs.state = 'QUEUED' AND jobs.user_id = $2 AND NOT EXISTS (SELECT 1 FROM credentials rc \
+WHERE rc.user_id = jobs.user_id AND rc.kind = 'claude_login' AND rc.host = 'claude' \
+AND rc.label = jobs.claude_login AND rc.login_removing_at IS NOT NULL) AND NOT ",
     super::fanout_margin_sql!("$1", "$3"),
     " ORDER BY jobs.created_at, jobs.job_id"
 );

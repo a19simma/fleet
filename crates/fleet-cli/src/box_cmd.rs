@@ -44,8 +44,10 @@ const HEADER: &str = "id\tname\tuser\tstate\tcreated\tready\tlast_activity\treti
 pub enum LoginsAction {
     /// Delete one of your Claude logins: its directory on every box that holds it, then the
     /// server row. Lists the boxes and deletes only with `--yes`. A box that is offline, busy or
-    /// an Own Box keeps its files, and then the row stays too. Backups stay; purge them with
-    /// `fleet box backup purge`.
+    /// an Own Box keeps its files, and then the login stays closed to new jobs until a re-run
+    /// succeeds; `--force` removes the row anyway and leaves those files in place. Backups stay;
+    /// purge them with `fleet box backup purge`. Deleting files is not a secure erase: revoke
+    /// the token at the provider.
     Remove {
         /// Login name, as listed.
         #[arg(allow_hyphen_values = true)]
@@ -53,6 +55,9 @@ pub enum LoginsAction {
         /// Confirm the deletion.
         #[arg(long)]
         yes: bool,
+        /// Remove the server row although a box could not delete its files. Needs `--yes`.
+        #[arg(long, requires = "yes")]
+        force: bool,
     },
     /// Set how one of your logins reaches your other boxes: `setup-token`, or
     /// `interactive-fanout` for the interactive sign-in pushed from its box (ADR-0121).
@@ -407,8 +412,20 @@ const BAD_REMOVE_NAME: &str = "login name: a-z, 0-9 and hyphen, at most 32 chara
 
 const NEEDS_YES_REMOVE: &str =
     "remove refused: this deletes the login files on the boxes listed above, run again with --yes";
-const KEPT_BOXES: &str = "login kept: the boxes above could not delete it, delete \
-~/.claude-logins/<name> there or run the command again when they are ready";
+const KEPT_BOXES: &str = "login kept and closed to new jobs: the boxes above could not delete \
+it, run the command again when they are ready, or add --force to remove the row and leave their files";
+const OLD_SERVER: &str = "server too old, upgrade it: it does not plan a login removal and may \
+already have removed the login row; the files on the boxes stay, delete ~/.claude-logins/<name> there";
+const REMOVE_ABORTED: &str = "a job started during the removal: files may already be deleted on \
+some boxes and the login stays, check it with: fleet box logins";
+const REMOVE_STORE_LATE: &str = "the server store failed during the removal: files may already be \
+deleted on some boxes, run the command again";
+const FORCED_LEFTOVER: &str = "the login row is gone but the files stay on the boxes listed \
+above: delete ~/.claude-logins/<name> there, or a sweep that still finds the directory lists the \
+login again";
+const AFTER_REMOVE: &str = "revoke the token at the provider: deleting files is not a secure \
+erase, and per-box backups still hold the login until you purge them (fleet box backup list, \
+fleet box backup purge)";
 
 fn refuse_remove(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
@@ -416,6 +433,8 @@ fn refuse_remove(status: &Status) -> CliError {
         Code::NotFound => "you have no login of that name, list yours with: fleet box logins",
         Code::InvalidArgument => "the server refused the login name",
         Code::FailedPrecondition => "the login has queued or running jobs, remove nothing",
+        Code::Aborted => REMOVE_ABORTED,
+        Code::DataLoss => REMOVE_STORE_LATE,
         Code::Unauthenticated => "the server refused the token",
         Code::Unavailable => "the server is unavailable",
         _ => "the request failed",
@@ -435,22 +454,25 @@ fn box_list(scrub: &Scrub, boxes: &[String]) -> String {
 
 /// Deletes the caller's login `name` on every box that holds it, then on the server.
 ///
-/// A first request with `dry_run` names the boxes; without `yes` the command prints them and
-/// refuses. With `yes` the server deletes the directory on each ready managed box, then the row
-/// and the fan-out state. A box that cannot delete (an Own Box, offline, busy) keeps its files and
-/// the server keeps the row, so the next sweep cannot bring a login back that the user removed.
+/// A first request without `confirm` is a plan: it names the boxes and changes nothing. A server
+/// that answers it without the `planned` marker predates the plan and is refused. Without `yes`
+/// the command prints the plan and refuses. With `yes` it sends `confirm`: the server closes the
+/// login to new Jobs, deletes the directory on each ready managed box, then removes the row and
+/// the fan-out state. A box that cannot delete (an Own Box, offline, busy) keeps its files and
+/// the login stays closed until a re-run succeeds, or until `force` removes the row anyway.
 /// Backups of the box stay.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] for a name that is not a [`LoginName`], [`CliError::Refused`] with
-/// fixed text for a server refusal, a missing `yes` and a login some box kept, and
+/// fixed text for a server refusal, an old server, a missing `yes` and a login some box kept, and
 /// [`CliError::Io`] when writing fails.
 pub(crate) async fn remove_login(
     client: &mut LoginsClient,
     scrub: &Scrub,
     name: &str,
     yes: bool,
+    force: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let name = LoginName::new(name).map_err(|_| CliError::Usage(BAD_REMOVE_NAME.to_owned()))?;
@@ -458,11 +480,15 @@ pub(crate) async fn remove_login(
     let plan = client
         .remove_login(RemoveLoginRequest {
             name: name.as_str().to_owned(),
-            dry_run: true,
+            confirm: false,
+            force: false,
         })
         .await
         .map_err(|s| refuse_remove(&s))?
         .into_inner();
+    if !plan.planned {
+        return Err(CliError::Refused(OLD_SERVER));
+    }
     writeln!(
         out,
         "login {shown}: delete ~/.claude-logins/{shown} on {}",
@@ -474,7 +500,8 @@ pub(crate) async fn remove_login(
     let done = client
         .remove_login(RemoveLoginRequest {
             name: name.as_str().to_owned(),
-            dry_run: false,
+            confirm: true,
+            force,
         })
         .await
         .map_err(|s| refuse_remove(&s))?
@@ -484,13 +511,15 @@ pub(crate) async fn remove_login(
     }
     if !done.kept.is_empty() {
         writeln!(out, "kept the files on {}", box_list(scrub, &done.kept))?;
+    }
+    if !done.removed {
         return Err(CliError::Refused(KEPT_BOXES));
     }
     writeln!(out, "removed login {shown}")?;
-    writeln!(
-        out,
-        "backups of those boxes still hold the login, list them with: fleet box backup list"
-    )?;
+    if !done.kept.is_empty() {
+        writeln!(out, "{FORCED_LEFTOVER}")?;
+    }
+    writeln!(out, "{AFTER_REMOVE}")?;
     Ok(())
 }
 

@@ -2487,18 +2487,28 @@ message SyncLoginsReply {
 }
 
 // `dry_run` removes nothing and returns the boxes that hold the login in `boxes` (ADR-0132).
+// With `confirm` unset the server only plans: it names the boxes that hold the login and changes
+// nothing. Only `confirm = true` deletes files and rows. `force` needs `confirm` and removes the
+// server row although a box could not delete its directory.
 message RemoveLoginRequest {
+  reserved 2;
+  reserved "dry_run";
   string name = 1;
-  bool dry_run = 2;
+  bool confirm = 3;
+  bool force = 4;
 }
 
-// `boxes` are the boxes whose login directory was deleted, or with `dry_run` the boxes that hold
-// it. `kept` are the boxes whose files stay because the box is an Own Box, offline or busy, or the
-// delete failed. `removed` is true once the server row is gone, which needs `kept` empty.
+// `boxes` are the boxes whose login directory was deleted, or in a plan the boxes that hold it.
+// `kept` are the boxes whose files stay because the box is an Own Box, offline or busy, or the
+// delete failed. `removed` is true once the server row is gone, which needs `kept` empty unless
+// the request set `force`. `planned` is true on every reply to a request without `confirm`: a
+// server that predates it leaves it false, so a client treats a plan reply without it as a server
+// too old to plan.
 message RemoveLoginReply {
   repeated string boxes = 1;
   repeated string kept = 2;
   bool removed = 3;
+  bool planned = 4;
 }
 
 message ListLoginsRequest {}

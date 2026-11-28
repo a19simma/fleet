@@ -27,6 +27,8 @@ struct Stub {
     removed: Arc<Mutex<Vec<String>>>,
     planned: Arc<Mutex<Vec<String>>>,
     kept: Vec<String>,
+    old_server: bool,
+    forced: Arc<Mutex<Vec<bool>>>,
     modes: Arc<Mutex<Vec<(String, i32)>>>,
     refuse: Option<tonic::Code>,
 }
@@ -77,25 +79,33 @@ impl FleetLogins for Stub {
             ));
         }
         let request = request.into_inner();
-        if request.dry_run {
+        if !request.confirm {
             self.planned.lock().unwrap().push(request.name);
-            return Ok(Response::new(RemoveLoginReply {
-                boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
-                ..RemoveLoginReply::default()
+            return Ok(Response::new(if self.old_server {
+                RemoveLoginReply::default()
+            } else {
+                RemoveLoginReply {
+                    boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
+                    planned: true,
+                    ..RemoveLoginReply::default()
+                }
             }));
         }
         self.removed.lock().unwrap().push(request.name);
+        self.forced.lock().unwrap().push(request.force);
         Ok(Response::new(if self.kept.is_empty() {
             RemoveLoginReply {
                 boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
                 kept: Vec::new(),
                 removed: true,
+                planned: false,
             }
         } else {
             RemoveLoginReply {
                 boxes: vec!["sbx-1".to_owned()],
                 kept: self.kept.clone(),
-                removed: false,
+                removed: request.force,
+                planned: false,
             }
         }))
     }
@@ -205,6 +215,73 @@ async fn remove_with_yes_deletes_on_every_box_and_names_them()
     assert!(out.contains("on sbx-1, sbx-2"), "{out}");
     assert!(out.contains("removed login work"), "{out}");
     assert!(!out.contains("files stay"), "{out}");
+    assert!(out.contains("revoke the token at the provider"), "{out}");
+    assert!(out.contains("not a secure erase"), "{out}");
+    assert_eq!(*stub.forced.lock().unwrap(), vec![false]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_against_an_old_server_refuses_and_sends_no_confirm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        old_server: true,
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("server too old, upgrade"), "{text}");
+    assert!(!out.contains("removed login"), "{out}");
+    assert_eq!(stub.planned.lock().unwrap().len(), 1);
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_with_force_removes_the_row_and_says_the_files_stay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        kept: vec!["own-1".to_owned()],
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes", "--force"]).await?;
+    result.unwrap();
+    assert!(out.contains("kept the files on own-1"), "{out}");
+    assert!(out.contains("removed login work"), "{out}");
+    assert!(
+        out.contains("the files stay on the boxes listed above"),
+        "{out}"
+    );
+    assert_eq!(*stub.forced.lock().unwrap(), vec![true]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_with_force_but_no_yes_is_a_usage_error_before_any_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub::default();
+    let parsed = run_box(stub.clone(), &["remove", "work", "--force"]).await;
+    assert!(parsed.is_err());
+    assert_eq!(stub.planned.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_maps_a_late_job_and_a_late_store_failure_to_fixed_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (code, needle) in [
+        (tonic::Code::Aborted, "files may already be deleted"),
+        (tonic::Code::DataLoss, "files may already be deleted"),
+    ] {
+        let stub = Stub {
+            refuse: Some(code),
+            ..Stub::default()
+        };
+        let (result, _) = run_box(stub, &["remove", "work", "--yes"]).await?;
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains(needle), "{text}");
+        assert!(!text.contains("client-visible"), "{text}");
+    }
     Ok(())
 }
 

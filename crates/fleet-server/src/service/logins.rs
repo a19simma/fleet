@@ -17,7 +17,7 @@ use fleet_proto::v1::{
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
-use super::login_remove::RemoveError;
+use super::login_remove::{Mode, RemoveError};
 use crate::auth::{BoxCaller, Caller, Credential};
 use crate::cred::logins::{
     LoginAuthKind, LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
@@ -50,6 +50,17 @@ pub const LOGIN_NOT_FOUND: &str = "login not found";
 
 /// `FAILED_PRECONDITION` text when `RemoveLogin` finds a queued or running Job of the login.
 pub const LOGIN_ACTIVE_JOBS: &str = "login has queued or running jobs";
+
+/// `ABORTED` text when a Job of the login started after its files were already deleted on some
+/// boxes. The row stays and the login takes Jobs again.
+pub const LOGIN_ACTIVE_LATE: &str =
+    "a job started during the removal: files may already be deleted, the login stays";
+
+/// `DATA_LOSS` text when the store failed after some boxes deleted their files.
+pub const LOGIN_STORE_LATE: &str = "login store error: files may already be deleted";
+
+/// `INVALID_ARGUMENT` text for `force` without `confirm`.
+pub const LOGIN_FORCE_NEEDS_CONFIRM: &str = "force needs confirm";
 
 /// `INVALID_ARGUMENT` text for a cap outside 1 to `MAX_LOGIN_JOBS`.
 pub const LOGIN_CAP_INVALID: &str = "login job cap must be 1 to 8";
@@ -274,23 +285,27 @@ impl FleetLogins for FleetService {
         let user = user_of(&request)?;
         let name = LoginName::new(&request.get_ref().name)
             .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
-        let outcome = super::login_remove::run(
-            self.store.pool(),
-            self.shell.as_ref(),
-            user,
-            &name,
-            request.get_ref().dry_run,
-        )
-        .await
-        .map_err(|error| match error {
-            RemoveError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
-            RemoveError::Active => Status::failed_precondition(LOGIN_ACTIVE_JOBS),
-            RemoveError::Storage => Status::internal(LOGIN_STORE_FAILED),
-        })?;
+        let message = request.get_ref();
+        let mode = match (message.confirm, message.force) {
+            (true, force) => Mode::Confirm { force },
+            (false, false) => Mode::Plan,
+            (false, true) => return Err(Status::invalid_argument(LOGIN_FORCE_NEEDS_CONFIRM)),
+        };
+        let outcome =
+            super::login_remove::run(self.store.pool(), self.shell.as_ref(), user, &name, mode)
+                .await
+                .map_err(|error| match error {
+                    RemoveError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
+                    RemoveError::Active => Status::failed_precondition(LOGIN_ACTIVE_JOBS),
+                    RemoveError::ActiveLate => Status::aborted(LOGIN_ACTIVE_LATE),
+                    RemoveError::Storage => Status::internal(LOGIN_STORE_FAILED),
+                    RemoveError::StorageLate => Status::data_loss(LOGIN_STORE_LATE),
+                })?;
         Ok(Response::new(RemoveLoginReply {
             boxes: outcome.boxes,
             kept: outcome.kept,
             removed: outcome.removed,
+            planned: mode == Mode::Plan,
         }))
     }
 

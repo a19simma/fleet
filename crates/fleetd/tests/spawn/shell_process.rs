@@ -1639,6 +1639,28 @@ fn the_remove_script_never_follows_a_symlink_out_of_the_login_directory() -> Tes
 }
 
 #[test]
+fn the_remove_script_refuses_a_directory_the_box_user_does_not_own() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let id = bin.path().join("id");
+    fs::write(&id, "#!/bin/sh\necho 4242424\n")?;
+    fs::set_permissions(&id, fs::Permissions::from_mode(0o755))?;
+    let dir = login_dir(home.path(), "work")?;
+    let path = format!("{}:/usr/bin:/bin", bin.path().display());
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", REMOVE_SCRIPT, "sh", "work"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", path)
+        .status()?;
+    assert!(!status.success());
+    assert!(dir.join(".credentials.json").exists());
+    assert!(run_remove_script(home.path(), "work")?.success());
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[test]
 fn the_remove_target_resolves_for_a_valid_name_and_is_refused_for_any_other() -> TestResult {
     let dir = tempfile::tempdir()?;
     let passwd = dir.path().join("passwd");

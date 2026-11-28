@@ -1416,6 +1416,27 @@ async fn run_box_logs(
     .await
 }
 
+async fn run_box_logins(
+    action: Option<box_cmd::LoginsAction>,
+    env: &Resolution,
+    timeouts: bool,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let mut session = session(env, timeouts).await?;
+    match action {
+        None => box_cmd::logins(&mut session.logins, &session.scrub, out).await,
+        Some(box_cmd::LoginsAction::Remove { name, yes, force }) => {
+            box_cmd::remove_login(&mut session.logins, &session.scrub, &name, yes, force, out).await
+        }
+        Some(box_cmd::LoginsAction::SetMode { name, mode }) => {
+            login_fanout::set_mode(&mut session.logins, &session.scrub, &name, mode, out).await
+        }
+        Some(box_cmd::LoginsAction::Fanout {
+            action: login_fanout::FanoutAction::Status,
+        }) => login_fanout::status(&mut session.logins, &session.scrub, out).await,
+    }
+}
+
 async fn run_box_admin(
     action: box_cmd::BoxAction,
     env: &Resolution,
@@ -1463,23 +1484,7 @@ async fn run_box_admin(
             box_cmd::status(&mut session.my_box, &session.scrub, out).await
         }
         box_cmd::BoxAction::Own { action } => run_own_box(action, env, timeouts, out).await,
-        box_cmd::BoxAction::Logins { action } => {
-            let mut session = session(env, timeouts).await?;
-            match action {
-                None => box_cmd::logins(&mut session.logins, &session.scrub, out).await,
-                Some(box_cmd::LoginsAction::Remove { name, yes }) => {
-                    box_cmd::remove_login(&mut session.logins, &session.scrub, &name, yes, out)
-                        .await
-                }
-                Some(box_cmd::LoginsAction::SetMode { name, mode }) => {
-                    login_fanout::set_mode(&mut session.logins, &session.scrub, &name, mode, out)
-                        .await
-                }
-                Some(box_cmd::LoginsAction::Fanout {
-                    action: login_fanout::FanoutAction::Status,
-                }) => login_fanout::status(&mut session.logins, &session.scrub, out).await,
-            }
-        }
+        box_cmd::BoxAction::Logins { action } => run_box_logins(action, env, timeouts, out).await,
         box_cmd::BoxAction::Facts { name, json } => {
             let mut session = session(env, timeouts).await?;
             box_facts::facts(
