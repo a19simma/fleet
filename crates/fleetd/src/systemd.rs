@@ -58,7 +58,9 @@ const DEFAULT_START_DEADLINE: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SHOW_CAP: usize = 4096;
 const JOURNAL_LINES: &str = "40";
-const JOURNAL_READ_CAP: u64 = 64 * 1024;
+const JOURNAL_TAIL_CAP: usize = 64 * 1024;
+const JOURNAL_CHUNK: usize = 8 * 1024;
+const JOURNAL_SEPARATOR: &str = " | ";
 /// Most bytes of unit output an [`InstallOutput`] keeps.
 pub const INSTALL_OUTPUT_CAP: usize = 2048;
 const JOURNALCTL: &str = "/usr/bin/journalctl";
@@ -634,6 +636,9 @@ impl Ctl {
     }
 
     async fn unit_output(&self, journalctl: &Path, unit: &str) -> Option<InstallOutput> {
+        if !journalctl.is_absolute() {
+            return None;
+        }
         let mut command = tokio::process::Command::new(journalctl);
         command
             .args([
@@ -653,17 +658,11 @@ impl Ctl {
             .kill_on_drop(true);
         let mut child = command.spawn().ok()?;
         let stdout = child.stdout.take()?;
-        let mut raw = Vec::new();
-        let read = async {
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::AsyncReadExt::take(stdout, JOURNAL_READ_CAP),
-                &mut raw,
-            )
-            .await
-        };
-        tokio::time::timeout(CALL_TIMEOUT, read).await.ok()?.ok()?;
-        drop(child);
-        InstallOutput::from_journal(&raw)
+        let read = tokio::time::timeout(CALL_TIMEOUT, read_tail(stdout)).await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(CALL_TIMEOUT, child.wait()).await;
+        let (tail, cut) = read.ok()?.ok()?;
+        InstallOutput::from_tail(&tail, cut)
     }
 
     async fn kill_unit(&self, unit: &str) {
@@ -1131,20 +1130,81 @@ fn ended(result: &str, code: u32, status: u32, sent: i32) -> io::Result<Show> {
     }
 }
 
-/// The last lines a failed install unit wrote, as the payload of the [`io::Error`] the install
-/// returns.
+/// Reads `stdout` to EOF and returns its last [`JOURNAL_TAIL_CAP`] bytes, and whether older
+/// bytes were dropped.
+async fn read_tail(mut stdout: tokio::process::ChildStdout) -> io::Result<(Vec<u8>, bool)> {
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; JOURNAL_CHUNK];
+    let mut cut = false;
+    loop {
+        let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        tail.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        if tail.len() > 2 * JOURNAL_TAIL_CAP {
+            tail.drain(..tail.len() - JOURNAL_TAIL_CAP);
+            cut = true;
+        }
+    }
+    if tail.len() > JOURNAL_TAIL_CAP {
+        tail.drain(..tail.len() - JOURNAL_TAIL_CAP);
+        cut = true;
+    }
+    Ok((tail, cut))
+}
+
+/// The tail of the journal of a failed install unit, as the payload of the [`io::Error`] the
+/// install returns.
 ///
-/// The text is raw: the caller redacts it before it reaches a log. It is at most
-/// [`INSTALL_OUTPUT_CAP`] bytes, holds no control character and starts at a line boundary when
-/// the cap cut it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The text is raw, up to 64 KiB, and may hold a secret or control characters. Only
+/// [`InstallOutput::render`] turns it into something a log may carry, and [`Debug`] shows its
+/// length only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct InstallOutput(String);
 
+impl std::fmt::Debug for InstallOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallOutput")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
 impl InstallOutput {
-    /// The kept text.
+    /// The raw kept text. Never log it.
     #[must_use]
     pub fn text(&self) -> &str {
         &self.0
+    }
+
+    /// Redacts the whole raw text with `redactor`, then makes it one log-safe line, then keeps
+    /// its last [`INSTALL_OUTPUT_CAP`] bytes.
+    ///
+    /// The line has no control, line-separator or bidi character, and a line break becomes
+    /// `" | "`. The redactor runs again after the clean-up, because removing a character can
+    /// join the halves of a secret. `None` when nothing is left.
+    #[must_use]
+    pub fn render(&self, redactor: &fleet_core::Redactor) -> Option<String> {
+        let redacted = redactor.redact_str(&self.0);
+        let line = redacted
+            .split('\n')
+            .map(clean_line)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(JOURNAL_SEPARATOR);
+        let line = redactor.redact_str(&line);
+        let mut start = line.len().saturating_sub(INSTALL_OUTPUT_CAP);
+        while !line.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut kept = line.get(start..).unwrap_or_default();
+        if start > 0
+            && let Some((_, rest)) = kept.split_once(JOURNAL_SEPARATOR)
+        {
+            kept = rest;
+        }
+        (!kept.is_empty()).then(|| kept.to_owned())
     }
 
     #[cfg(test)]
@@ -1152,28 +1212,34 @@ impl InstallOutput {
         Self(text.to_owned())
     }
 
-    fn from_journal(raw: &[u8]) -> Option<Self> {
-        let text: String = String::from_utf8_lossy(raw)
-            .chars()
-            .map(|c| if c == '\n' || !c.is_control() { c } else { ' ' })
-            .collect();
-        let text = text.trim();
-        let mut start = text.len().saturating_sub(INSTALL_OUTPUT_CAP);
-        while !text.is_char_boundary(start) {
-            start += 1;
-        }
-        let kept = text.get(start..).unwrap_or_default();
-        let kept = match kept.split_once('\n') {
-            Some((_, rest)) if start > 0 => rest,
-            _ => kept,
+    fn from_tail(raw: &[u8], cut: bool) -> Option<Self> {
+        let text = String::from_utf8_lossy(raw);
+        let text = match text.split_once('\n') {
+            Some((_, rest)) if cut => rest,
+            _ => &text,
         };
-        (!kept.is_empty()).then(|| Self(kept.to_owned()))
+        (!text.trim().is_empty()).then(|| Self(text.to_owned()))
     }
+}
+
+fn clean_line(line: &str) -> String {
+    let kept: String = line
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    kept.trim().to_owned()
 }
 
 impl std::fmt::Display for InstallOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str("install unit output")
     }
 }
 
@@ -1275,7 +1341,8 @@ impl SystemdToolInstaller {
         }
     }
 
-    /// Reads the output of a failed install unit through `journalctl`, an absolute path.
+    /// Reads the output of a failed install unit through `journalctl`. A path that is not absolute
+    /// is never run and the install error then carries no output.
     #[must_use]
     pub fn with_journalctl(mut self, journalctl: impl Into<PathBuf>) -> Self {
         self.journalctl = journalctl.into();
@@ -1304,7 +1371,7 @@ impl SystemdToolInstaller {
     }
 
     /// Sets how long the unit may run before it is killed. The default is above the unit's own
-    /// `RuntimeMaxSec`.
+    /// `TimeoutStartSec`.
     #[must_use]
     pub fn with_run_deadline(mut self, deadline: Duration) -> Self {
         self.run_deadline = deadline;
