@@ -1031,7 +1031,7 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use tokio::time::Instant;
 
     use super::*;
 
