@@ -167,6 +167,21 @@ fn stores(keychain: MemoryStore, file: MemoryStore) -> StoreSet {
     StoreSet::new(Arc::new(keychain), Arc::new(file))
 }
 
+async fn cli_no_keychain(url: &str, stores: &StoreSet) -> (Result<(), CliError>, String) {
+    let parsed = Cli::try_parse_from(["fleet", "--server", url, "auth", "status"]).unwrap();
+    let mut out = Vec::new();
+    let result = run_with_stores(
+        parsed,
+        |name| (name == "FLEET_NO_KEYCHAIN").then(|| "1".to_owned()),
+        stores,
+        false,
+        &mut b"".as_slice(),
+        &mut out,
+    )
+    .await;
+    (result, String::from_utf8_lossy(&out).into_owned())
+}
+
 async fn cli_stored(url: &str, stores: &StoreSet) -> (Result<(), CliError>, String) {
     let parsed = Cli::try_parse_from(["fleet", "--server", url, "auth", "status"]).unwrap();
     let mut out = Vec::new();
@@ -180,6 +195,19 @@ async fn cli_stored(url: &str, stores: &StoreSet) -> (Result<(), CliError>, Stri
     )
     .await;
     (result, String::from_utf8_lossy(&out).into_owned())
+}
+
+#[tokio::test]
+async fn no_keychain_reads_the_file_and_ignores_a_keychain_token() -> TestResult {
+    let url = serve(Ok(reply())).await;
+    let set = stores(
+        MemoryStore::holding("stale-keychain-token"),
+        MemoryStore::holding(TOKEN),
+    );
+    let (res, out) = cli_no_keychain(&url, &set).await;
+    res?;
+    assert!(out.contains("token_source\tfile\n"), "{out}");
+    Ok(())
 }
 
 #[tokio::test]

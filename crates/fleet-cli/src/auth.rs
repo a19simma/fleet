@@ -41,6 +41,9 @@ pub enum AuthAction {
     },
     /// Sign in through your browser and store the token in the keychain or the token file.
     Login {
+        /// Store the token in the token file only. `FLEET_NO_KEYCHAIN=1` does the same for every command.
+        #[arg(long)]
+        no_keychain: bool,
         /// Print a code to enter in a browser on any machine instead of opening one here.
         #[arg(long, conflicts_with = "loopback")]
         device: bool,

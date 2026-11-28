@@ -662,6 +662,35 @@ async fn a_down_keychain_sends_the_token_to_the_file_and_says_so() {
 }
 
 #[tokio::test]
+async fn no_keychain_writes_the_file_and_never_touches_the_keychain() {
+    for (args, env) in [
+        (vec!["login", "--device", "--no-keychain"], vec![]),
+        (vec!["login", "--device"], vec![("FLEET_NO_KEYCHAIN", "1")]),
+    ] {
+        let stub = Stub::new();
+        stub.with(|s| {
+            s.start = vec![Ok(device_reply())];
+            s.poll = VecDeque::from([Ok(approved())]);
+        });
+        let url = serve(&stub).await;
+        let browser = FakeBrowser::new(true);
+        let set = stores(
+            MemoryStore::holding(OTHER),
+            MemoryStore::new(MemoryMode::Works),
+        );
+        let (result, out) = run(&url, &args, &env, &set, &browser).await;
+        result.unwrap();
+        assert_eq!(set.file.held().as_deref(), Some(TOKEN));
+        assert_eq!(set.keychain.held().as_deref(), Some(OTHER));
+        assert_eq!(
+            stub.with(|s| s.revokes.clone()),
+            Vec::<Option<String>>::new()
+        );
+        assert!(out.contains("token_source\tfile"), "{out}");
+    }
+}
+
+#[tokio::test]
 async fn a_token_that_cannot_be_stored_anywhere_is_reported_without_the_token() {
     let stub = Stub::new();
     stub.with(|s| {

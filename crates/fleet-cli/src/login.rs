@@ -317,7 +317,8 @@ async fn finish(
     if !printable(&issued.token, MAX_CODE_BYTES * 2, |c| c.is_ascii_graphic()) {
         return Err(CliError::Refused(BAD_REPLY));
     }
-    for old in token_store::stored_tokens(ctx.stores, account).await {
+    for old in token_store::stored_tokens(ctx.stores, account, ctx.stores.keychain_enabled()).await
+    {
         if old != issued.token {
             let _ = revoke(ctx, &old).await;
         }
@@ -681,7 +682,7 @@ fn removal(what: &str, result: Result<bool, token_store::StoreError>) -> Option<
 pub(crate) async fn logout(ctx: &Context<'_>, out: &mut impl Write) -> Result<(), CliError> {
     config::Config::anonymous(ctx.server.clone(), ctx.insecure, ctx.lookup())?;
     let account = ctx.account()?;
-    let tokens = token_store::stored_tokens(ctx.stores, &account).await;
+    let tokens = token_store::stored_tokens(ctx.stores, &account, true).await;
     let mut revoked = Vec::new();
     for token in &tokens {
         revoked.push(revoke(ctx, token).await);

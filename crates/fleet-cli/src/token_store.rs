@@ -1,6 +1,8 @@
 //! Where the CLI keeps its sign-in token and how it picks one (ADR-0097).
 //!
-//! The precedence is `FLEET_CLIENT_TOKEN`, then the OS keychain, then the token file. A
+//! The precedence is `FLEET_CLIENT_TOKEN`, then the OS keychain, then the token file. With the
+//! keychain opted out (`FLEET_NO_KEYCHAIN` or `fleet auth login --no-keychain`) it is the
+//! variable, then the file, and only `fleet auth logout` still touches the keychain. A
 //! [`TokenStore`] is one place a token can live; [`StoreSet`] holds the keychain and the file
 //! and [`resolve_token`] and [`save_token`] apply the precedence and the fallbacks. Every
 //! failure is a fixed [`StoreError`]: no path, platform detail or token reaches the terminal.
@@ -436,13 +438,29 @@ impl TokenStore for MemoryStore {
 pub struct StoreSet {
     keychain: Arc<dyn TokenStore>,
     file: Arc<dyn TokenStore>,
+    keychain_enabled: bool,
 }
 
 impl StoreSet {
     /// A set of the given stores.
     #[must_use]
     pub fn new(keychain: Arc<dyn TokenStore>, file: Arc<dyn TokenStore>) -> Self {
-        Self { keychain, file }
+        Self {
+            keychain,
+            file,
+            keychain_enabled: true,
+        }
+    }
+
+    pub(crate) fn keychain_enabled(&self) -> bool {
+        self.keychain_enabled
+    }
+
+    /// This set with the keychain left unused: reads and saves go to the file only.
+    #[must_use]
+    pub fn without_keychain(mut self) -> Self {
+        self.keychain_enabled = false;
+        self
     }
 
     /// The OS keychain and the token file at `file_path`.
@@ -492,7 +510,9 @@ pub async fn resolve_token(
 }
 
 async fn stored_token(stores: &StoreSet, account: &str) -> Option<StoredToken> {
-    if let Some(token) = load_from(&stores.keychain, account).await {
+    if stores.keychain_enabled
+        && let Some(token) = load_from(&stores.keychain, account).await
+    {
         return Some(StoredToken::new(token, TokenSource::Keychain, None));
     }
     let token = load_from(&stores.file, account).await?;
@@ -510,10 +530,14 @@ pub async fn has_stored_login(stores: &StoreSet, account: &str) -> bool {
 }
 
 /// Every distinct token held in the keychain or the file, whatever the environment says.
-pub(crate) async fn stored_tokens(stores: &StoreSet, account: &str) -> Vec<String> {
+///
+/// The keychain is read only when `keychain` is true. A login passes
+/// [`StoreSet::keychain_enabled`]; logout passes `true` to find every token it deletes.
+pub(crate) async fn stored_tokens(stores: &StoreSet, account: &str, keychain: bool) -> Vec<String> {
     let mut tokens = Vec::new();
-    for store in [&stores.keychain, &stores.file] {
-        if let Some(token) = load_from(store, account).await
+    for (store, wanted) in [(&stores.keychain, keychain), (&stores.file, true)] {
+        if wanted
+            && let Some(token) = load_from(store, account).await
             && !tokens.contains(&token)
         {
             tokens.push(token);
@@ -557,7 +581,8 @@ async fn keychain_round_trip(
     .await
 }
 
-/// Saves `token` for `account` in the keychain, else in the file.
+/// Saves `token` for `account` in the keychain, else in the file. A set without the keychain
+/// writes the file only.
 ///
 /// The keychain counts only when a write then a read back returns the same value. A keychain
 /// entry that failed the check is deleted so it cannot shadow the file. Returns where the
@@ -570,10 +595,12 @@ pub async fn save_token(
     account: &str,
     token: &str,
 ) -> Result<TokenSource, StoreError> {
-    if keychain_round_trip(stores, account, token).await.is_ok() {
-        return Ok(TokenSource::Keychain);
+    if stores.keychain_enabled {
+        if keychain_round_trip(stores, account, token).await.is_ok() {
+            return Ok(TokenSource::Keychain);
+        }
+        let _ = delete_from(&stores.keychain, account).await;
     }
-    let _ = delete_from(&stores.keychain, account).await;
     let (store, name, value) = (
         Arc::clone(&stores.file),
         account.to_owned(),

@@ -2091,6 +2091,23 @@ async fn run_flags(
     let snapshot = config::EnvSnapshot::capture(&lookup);
     let setup_token = box_setup_token(&command, &lookup, flags.tty, stdin)?;
     drop(lookup);
+    let opted_out = snapshot.no_keychain()
+        || matches!(
+            command,
+            Command::Auth {
+                action: auth::AuthAction::Login {
+                    no_keychain: true,
+                    ..
+                }
+            }
+        );
+    let without_keychain;
+    let stores = if opted_out {
+        without_keychain = stores.clone().without_keychain();
+        &without_keychain
+    } else {
+        stores
+    };
     let probe_shadow = matches!(
         command,
         Command::Auth {
@@ -2107,7 +2124,9 @@ async fn run_flags(
             timeouts: flags.timeouts,
         };
         match action {
-            auth::AuthAction::Login { device, loopback } => {
+            auth::AuthAction::Login {
+                device, loopback, ..
+            } => {
                 let forced = match (device, loopback) {
                     (true, _) => Some(login::Method::Device),
                     (_, true) => Some(login::Method::Loopback),

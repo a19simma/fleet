@@ -10,6 +10,8 @@ use crate::token_store::{StoredToken, TokenSource};
 
 /// Environment variable holding the client bearer token.
 pub const TOKEN_VAR: &str = "FLEET_CLIENT_TOKEN";
+/// Environment variable that, set to any non-empty value, keeps the token out of the OS keychain.
+pub const NO_KEYCHAIN_VAR: &str = "FLEET_NO_KEYCHAIN";
 /// Environment variable holding the server URL.
 pub const SERVER_VAR: &str = "FLEET_SERVER_URL";
 /// Environment variable holding the path of an extra CA certificate in PEM form.
@@ -126,6 +128,7 @@ impl EnvSnapshot {
         Self(
             [
                 TOKEN_VAR,
+                NO_KEYCHAIN_VAR,
                 SERVER_VAR,
                 CA_VAR,
                 INSECURE_VAR,
@@ -142,6 +145,12 @@ impl EnvSnapshot {
             .map(|name| (name, lookup(name)))
             .collect(),
         )
+    }
+
+    /// Whether `FLEET_NO_KEYCHAIN` is set to a non-empty value.
+    #[must_use]
+    pub fn no_keychain(&self) -> bool {
+        non_empty(self.get(NO_KEYCHAIN_VAR)).is_some()
     }
 
     /// The value captured for `name`.

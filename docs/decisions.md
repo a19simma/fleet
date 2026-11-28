@@ -1994,3 +1994,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: rewrite install around `renameat` on the staging fd; verify device, inode, owner and mode 0700 right before each rename batch.
 - Answer: the cheaper second option. The check and the rename resolve the path separately, so a race remains for an attacker who can already replace a 0700 directory of the same uid. Recorded as a residual in ADR-0131.
 - By: agent. Record: ADR-0131.
+
+### How does a user keep the CLI token out of the keychain?
+- Why it arose: on macOS the keychain prompts for the password on every read, and a shell without keychain access falls back silently to a stale shared file token that the server refuses.
+- Options: remove the keychain; a `--no-keychain` flag on login only; the flag plus an environment variable read by every command.
+- Answer: the third. `FLEET_NO_KEYCHAIN` (any non-empty value) applies to every command, so reads skip the keychain; `login --no-keychain` covers a single login. Precedence becomes `FLEET_CLIENT_TOKEN`, then the file. The keychain stays the default.
+- By: agent. Record: ADR-0097 amendment 2026-11-28.
+
+### Does logout still touch the keychain under the opt-out?
+- Why it arose: the handoff says logout removes both stores.
+- Options: delete only the file; read and delete both stores as before.
+- Answer: read, revoke and delete both stores as before, so an earlier keychain login is cleaned up. Login with the opt-out reads and revokes only file tokens.
+- By: agent. Record: ADR-0097 amendment 2026-11-28.
