@@ -2082,3 +2082,14 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: keep three decimals for the wizard; keep its one decimal on the shared clock. For the lines: read the gRPC status from the trailers, or drop it; drop the retry field, or count retries.
 - Answer: the wizard keeps one decimal on stdout and takes its start from the trace clock, so both totals match. Stderr lines use three decimals. The RPC line carries the HTTP status only, since reading trailers needs a body wrapper. The retry field goes, since the CLI does not retry. Record: ADR-0132.
 - By: agent.
+### 2026-11-28: How does `fleet exec` run one command without a terminal?
+- Why it arose: the coordinator and other agents cannot inspect a box, because `fleet exec` refuses without a terminal.
+- Options: a new RPC that runs a command; a new flag on the existing shell session; a new subcommand.
+- Answer: `--command` on the existing session, which sends the line and a bare `exit` as typed-ahead input. No proto or server change, so no new capability and the audit row is identical. Bounds: `--timeout` default 60 s, max 600 s; 1 MiB total output after the filter, then a non-zero exit. `--box` picks the box home when a box has running Jobs too; several targets without `--box` or a job id refuse. The PTY echo and prompts stay in the output.
+- By: agent. Record: ADR-0096 amendment 2026-11-28.
+
+### 2026-11-28: How does a one-shot `fleet exec` get a distinct exit status and a safe command line?
+- Why it arose: review of 956b771a. Timeout, output cap and refusals all exited 1, like a command that exits 1. Typing the raw line broke on control bytes, quotes, heredocs, stdin readers and stopped jobs.
+- Options: new exit codes or keep 1; raw line or one base64 line; filter denylist or allowlist; clap `requires` or a runtime check for `--as-admin -c`.
+- Answer: 124 timeout, 125 output cap, 126 no status; one base64 `eval` line with a start marker that drops the echo; the output filter becomes an allowlist; `--as-admin -c` is a runtime usage error in `run`, since clap cannot require one of two arguments conditionally. The protocol has no close frame, so the CLI drops the stream, which the server already ends as a client close.
+- By: agent. Replaces the bounds answer of the entry above where they differ. Record: ADR-0096 amendment 2026-11-28.

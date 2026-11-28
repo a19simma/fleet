@@ -33,7 +33,7 @@ Fixed in this branch: `fleet submit --profile` and `fleet profile create --toml`
    mise run fleet box facts <box>
    ```
 
-4. Check free space on the box root filesystem before a cold build, on the scratch claim. `fleet exec` opens an interactive shell in your box and takes no command (`crates/fleet-cli/src/exec.rs:90`). Open it and run `df -h /var/lib/fleet/jobs` inside:
+4. Check free space on the box root filesystem before a cold build, on the scratch claim. `fleet exec` opens an interactive shell in your box. Open it and run `df -h /var/lib/fleet/jobs` inside, or run it once with `fleet exec --box <box> -c 'df -h /var/lib/fleet/jobs'` (ADR-0096):
 
    ```nu
    mise run fleet exec --box <box>
