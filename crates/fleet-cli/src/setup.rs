@@ -221,10 +221,12 @@ pub(crate) struct Options {
     pub(crate) token: Option<SetupToken>,
 }
 
-/// Every wait of the wizard. Each is a deadline with a fixed message when it runs out.
+/// Every wait of the wizard. Each is a deadline with a fixed message when it runs out. `job_poll`
+/// is the shorter gap between reads of the smoke Job, so its end shows within half a second.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) poll: Duration,
+    pub(crate) job_poll: Duration,
     pub(crate) box_wait: Duration,
     pub(crate) login_wait: Duration,
     pub(crate) login_grace: Duration,
@@ -235,6 +237,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             poll: Duration::from_secs(2),
+            job_poll: Duration::from_millis(500),
             box_wait: Duration::from_mins(10),
             login_wait: Duration::from_mins(20),
             login_grace: Duration::from_mins(1),
@@ -607,7 +610,7 @@ async fn smoke_step<J: JobApi>(
             let job = match api.get(&id).await {
                 Ok(job) => job,
                 Err(err) if is_transient(&err) => {
-                    sleep(limits.poll).await;
+                    sleep(limits.job_poll).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -643,7 +646,7 @@ async fn smoke_step<J: JobApi>(
                     };
                 }
             }
-            sleep(limits.poll).await;
+            sleep(limits.job_poll).await;
         }
     };
     if let Ok(result) = timeout(limits.job_wait, following).await {
@@ -1242,6 +1245,7 @@ mod tests {
     fn limits() -> Limits {
         Limits {
             poll: Duration::from_millis(10),
+            job_poll: Duration::from_millis(10),
             box_wait: Duration::from_secs(10),
             login_wait: Duration::from_secs(10),
             login_grace: Duration::from_secs(1),
@@ -1865,6 +1869,13 @@ mod tests {
     fn the_shell_stays_open_after_a_failed_sign_in() -> TestResult {
         assert_eq!(run_sign_in(1)?, "shell-still-open\n");
         Ok(())
+    }
+
+    #[test]
+    fn the_smoke_job_is_read_more_often_than_the_slow_waits() {
+        let limits = Limits::default();
+        assert!(limits.job_poll <= Duration::from_millis(500));
+        assert!(limits.job_poll < limits.poll);
     }
 
     #[test]
