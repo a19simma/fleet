@@ -8,6 +8,7 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::{Args, Subcommand, ValueEnum};
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_retro_client::FleetRetroClient;
@@ -18,12 +19,11 @@ use fleet_proto::v1::{
     RetroState,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetRetro` client carrying the bearer token.
-pub(crate) type RetroClient = FleetRetroClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type RetroClient = FleetRetroClient<InterceptedService<TracedChannel, Bearer>>;
 
 const NO_PROJECT: &str = "this action needs --project";
 const EMPTY_KEY: &str = "the idempotency key is empty";

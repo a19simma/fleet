@@ -6,18 +6,18 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_box_facts_client::FleetBoxFactsClient;
 use fleet_proto::v1::{BoxFacts, GetBoxFactsReply, GetBoxFactsRequest, ToolFact, ToolState};
 use serde_json::json;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::{Bearer, CliError, Scrub};
 
 /// A `FleetBoxFacts` client carrying the bearer token.
-pub(crate) type FactsClient = FleetBoxFactsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type FactsClient = FleetBoxFactsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const HEADER: &str = "fact\tvalue\ttaken";
 

@@ -10,6 +10,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::trace::{Trace, TracedChannel};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fleet_core::constant_time_eq;
@@ -22,7 +23,6 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::config::{self, EnvSnapshot};
@@ -154,8 +154,8 @@ impl Context<'_> {
             .ok_or(CliError::Config(config::ConfigError::InvalidServer))
     }
 
-    async fn channel(&self, config: &config::Config) -> Result<Channel, CliError> {
-        match open_channel_with(config, self.timeouts, true).await {
+    async fn channel(&self, config: &config::Config) -> Result<TracedChannel, CliError> {
+        match open_channel_with(config, self.timeouts, true, &Trace::off()).await {
             Err(CliError::Connect(_)) => Err(CliError::Refused(auth::UNREACHABLE)),
             other => other,
         }
@@ -346,7 +346,7 @@ async fn finish(
 }
 
 async fn start(
-    client: &mut FleetCliLoginClient<Channel>,
+    client: &mut FleetCliLoginClient<TracedChannel>,
     request: StartCliLoginRequest,
 ) -> Result<StartCliLoginReply, CliError> {
     client
@@ -357,7 +357,7 @@ async fn start(
 }
 
 async fn loopback(
-    client: &mut FleetCliLoginClient<Channel>,
+    client: &mut FleetCliLoginClient<TracedChannel>,
     ctx: &Context<'_>,
     out: &mut impl Write,
 ) -> Result<Option<Issued>, CliError> {
@@ -561,7 +561,7 @@ fn judge(head: &[u8], port: u16, state: &str) -> Option<String> {
 }
 
 async fn device(
-    client: &mut FleetCliLoginClient<Channel>,
+    client: &mut FleetCliLoginClient<TracedChannel>,
     ctx: &Context<'_>,
     out: &mut impl Write,
 ) -> Result<Issued, CliError> {

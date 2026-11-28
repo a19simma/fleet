@@ -2054,3 +2054,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: relax the cache check to allow group write; set `UMask=0027`; seal the cache after the install; both of the last two.
 - Answer: `UMask=0027` and a `seal_cache` pass after every exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: How does the CLI print timings and debug information?
+- Why it arose: a slow `fleet` command showed nothing about where the time went; only `fleet box setup` printed timings.
+- Options: per-command timing code; a tonic interceptor; a wrapper around the `Channel` under every client.
+- Answer: the wrapper (`TracedChannel`) plus a `Trace` handle, behind global `--timing` and `--debug` (and `FLEET_DEBUG`), all on stderr. Interceptors see no RPC path and no reply, and per-command code misses new commands.
+- By: agent. Record: ADR-0132.
+
+### 2026-11-28: May the shared timing line change precision?
+- Why it arose: the handoff says to reuse the `timing:` format of `setup`, which prints one decimal. A normal RPC shows `0.0s` at that precision.
+- Options: keep one decimal; print three for every user of the shared helper.
+- Answer: three decimals, same shape otherwise. `fleet box setup` lines change from `1.2s` to `1.234s`; its test checks prefixes only.
+- By: agent. Record: ADR-0132.

@@ -20,6 +20,7 @@
 use std::io::Write;
 use std::net::IpAddr;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::host::HostName;
 use fleet_core::repo::ascii_form;
@@ -30,13 +31,12 @@ use fleet_proto::v1::{
 };
 use fleet_proto::{CredentialNotice, MAX_HOST_APPROVED_IPS};
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetHosts` client carrying the bearer token.
-pub(crate) type HostsClient = FleetHostsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type HostsClient = FleetHostsClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// The text printed when a non-admin removes a host.
 pub const ADMIN_ONLY: &str = "Only an admin can remove a host.";

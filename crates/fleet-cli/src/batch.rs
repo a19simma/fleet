@@ -2,18 +2,18 @@
 
 use std::io::{Read, Write};
 
+use crate::trace::TracedChannel;
 use fleet_proto::v1::fleet_batches_client::FleetBatchesClient;
 use fleet_proto::v1::{
     GetBatchReply, GetBatchRequest, Job, JobEvent, JobEventKind, JobSummary, ReadJobEventsRequest,
     SubmitBatchRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, Client, ELLIPSIS, Scrub, or_dash, state_name};
 
 /// A `FleetBatches` client carrying the bearer token.
-pub(crate) type BatchesClient = FleetBatchesClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type BatchesClient = FleetBatchesClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// Most profiles one batch holds. The server enforces the same figure; a test pins the two
 /// together.

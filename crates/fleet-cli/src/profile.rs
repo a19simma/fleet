@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 
+use crate::trace::TracedChannel;
 use fleet_core::{Profile, PromptText};
 use fleet_proto::MAX_PROFILE_JSON_BYTES;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
@@ -10,12 +11,11 @@ use fleet_proto::v1::{
     ProfileVisibility, ShareProfileRequest, UnshareProfileRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetProfiles` client carrying the bearer token.
-pub(crate) type ProfilesClient = FleetProfilesClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type ProfilesClient = FleetProfilesClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// Profiles asked for per `ListProfiles` call. The server honours at most 200.
 const LIST_PAGE: u32 = 200;

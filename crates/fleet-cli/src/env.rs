@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 
+use crate::trace::TracedChannel;
 use clap::{Args, Subcommand, ValueEnum};
 use fleet_core::environment::{
     Delivery, EntryName, EnvironmentName, MAX_NAME_BYTES, MAX_SCRIPT_BYTES, MAX_SECRET_BYTES,
@@ -27,14 +28,14 @@ use fleet_proto::v1::{
     PutEnvironmentSecretRequest, SaveEnvironmentVersionRequest, SetEnvironmentDefaultRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 use zeroize::Zeroizing;
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetEnvironments` client carrying the bearer token.
-pub(crate) type EnvironmentsClient = FleetEnvironmentsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type EnvironmentsClient =
+    FleetEnvironmentsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const NO_ARGV_SECRET: &str =
     "the secret is read from stdin with a trailing -, never from arguments";

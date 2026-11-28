@@ -6,6 +6,7 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::v1::fleet_own_box_client::FleetOwnBoxClient;
@@ -14,13 +15,12 @@ use fleet_proto::v1::{
     RemoveOwnBoxRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetOwnBox` client carrying the bearer token.
-pub(crate) type OwnBoxClient = FleetOwnBoxClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type OwnBoxClient = FleetOwnBoxClient<InterceptedService<TracedChannel, Bearer>>;
 
 const HEADER: &str = "name\tlabel\tstate\tlast_seen\tversion\ttoken_expires";
 

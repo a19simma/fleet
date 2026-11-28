@@ -16,20 +16,20 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use fleet_proto::v1::fleet_profiles_client::FleetProfilesClient;
 use fleet_proto::v1::{
     InlineContentItem, InlineContentKind, InlineProfileContent, ListInlineContentReply,
     ListInlineContentRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use crate::profile_sync::UNAUTHENTICATED;
 use crate::{Bearer, CliError, Scrub};
 
 /// The client for the inline review RPC.
-pub type InlineClient = FleetProfilesClient<InterceptedService<Channel, Bearer>>;
+pub type InlineClient = FleetProfilesClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// Most `ListInlineContent` requests one pass sends.
 pub const MAX_INLINE_PAGES: usize = 64;

@@ -8,6 +8,7 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::LoginName;
 use fleet_core::stamp::utc_stamp;
@@ -20,19 +21,19 @@ use fleet_proto::v1::{
     ManagedBoxInfo, MyBoxInfo, RemoveLoginRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetManagedBoxes` client carrying the bearer token.
-pub(crate) type ManagedBoxesClient = FleetManagedBoxesClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type ManagedBoxesClient =
+    FleetManagedBoxesClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// A `FleetMyBox` client carrying the bearer token.
-pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type MyBoxClient = FleetMyBoxClient<InterceptedService<TracedChannel, Bearer>>;
 
 /// A `FleetLogins` client carrying the bearer token.
-pub(crate) type LoginsClient = FleetLoginsClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type LoginsClient = FleetLoginsClient<InterceptedService<TracedChannel, Bearer>>;
 
 const LOGINS_HEADER: &str =
     "name\tstate\tchecked\texpires\tactive\tjobs_24h\ttokens_24h\tcost_24h_usd";

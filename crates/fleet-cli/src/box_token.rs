@@ -8,6 +8,7 @@
 
 use std::io::Write;
 
+use crate::trace::TracedChannel;
 use clap::Subcommand;
 use fleet_core::box_token::{DEFAULT_DAYS, MAX_DAYS, MAX_LABEL_CHARS, days_are_valid};
 use fleet_core::stamp::utc_stamp;
@@ -16,13 +17,12 @@ use fleet_proto::v1::{
     BoxTokenInfo, IssueBoxTokenRequest, ListBoxTokensRequest, RevokeBoxTokenRequest,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::{Bearer, CliError, Scrub};
 
 /// A `FleetBoxTokens` client carrying the bearer token.
-pub(crate) type BoxTokensClient = FleetBoxTokensClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type BoxTokensClient = FleetBoxTokensClient<InterceptedService<TracedChannel, Bearer>>;
 
 const HEADER: &str = "id\tbox\tlabel\tcreated\texpires\tdays_left\tlast_used\tstatus";
 const SECONDS_PER_DAY: i64 = 86_400;

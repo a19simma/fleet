@@ -23,7 +23,9 @@ use fleet_proto::v1::{
     AddMyBoxRequest, GetJobRequest, GetMyBoxRequest, JobState, ListLoginsRequest, ListReposRequest,
     LoginState, SubmitJobRequest,
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
+
+use crate::trace::Timer;
 use tonic::Code;
 
 use super::box_cmd::{LoginsClient, MyBoxClient, name_required, refuse_logins, refuse_own};
@@ -294,44 +296,6 @@ fn decide_unnamed(logins: &[LoginView]) -> Result<Decision, CliError> {
             .map(Decision::SignIn)
             .map_err(|_| CliError::Refused(LOGIN_RECORD))
     })
-}
-
-/// Per-step stopwatch for the wizard. Each [`Timer::mark`] prints one line with the time since
-/// the previous mark and since the start. A line holds a fixed label and two durations.
-struct Timer {
-    start: Instant,
-    last: Instant,
-}
-
-impl Timer {
-    fn new() -> Self {
-        let now = Instant::now();
-        Self {
-            start: now,
-            last: now,
-        }
-    }
-
-    fn mark(&mut self, label: &str, out: &mut impl Write) -> std::io::Result<()> {
-        let now = Instant::now();
-        let step = now.duration_since(self.last);
-        let total = now.duration_since(self.start);
-        self.last = now;
-        writeln!(
-            out,
-            "timing: {label} {:.1}s (at {:.1}s)",
-            step.as_secs_f64(),
-            total.as_secs_f64()
-        )
-    }
-
-    fn finish(&self, out: &mut impl Write) -> std::io::Result<()> {
-        writeln!(
-            out,
-            "timing: total {:.1}s",
-            Instant::now().duration_since(self.start).as_secs_f64()
-        )
-    }
 }
 
 fn login_count(logins: &[LoginView]) -> String {

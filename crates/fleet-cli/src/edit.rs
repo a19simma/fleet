@@ -7,6 +7,7 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+use crate::trace::TracedChannel;
 use clap::{Args, Subcommand, ValueEnum};
 use fleet_core::stamp::utc_stamp;
 use fleet_proto::MAX_EDIT_PAYLOAD_BYTES;
@@ -16,14 +17,13 @@ use fleet_proto::v1::{
     ListEditsRequest, SuggestedEdit,
 };
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 use super::retro::{Scope, block};
 use super::{Bearer, CliError, Scrub, patch};
 
 /// A `FleetEdit` client carrying the bearer token.
-pub(crate) type EditClient = FleetEditClient<InterceptedService<Channel, Bearer>>;
+pub(crate) type EditClient = FleetEditClient<InterceptedService<TracedChannel, Bearer>>;
 
 const BAD_PAYLOAD: &str = "the payload is larger than the payload limit or is not UTF-8 text";
 const NOT_ACCEPTED: &str = "refused: only an accepted edit can be applied";
