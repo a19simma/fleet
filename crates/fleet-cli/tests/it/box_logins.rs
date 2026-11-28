@@ -25,6 +25,8 @@ const API_TOKEN: &str = "user-api-token-0123456789";
 #[derive(Clone, Default)]
 struct Stub {
     removed: Arc<Mutex<Vec<String>>>,
+    planned: Arc<Mutex<Vec<String>>>,
+    kept: Vec<String>,
     modes: Arc<Mutex<Vec<(String, i32)>>>,
     refuse: Option<tonic::Code>,
 }
@@ -74,8 +76,28 @@ impl FleetLogins for Stub {
                 "client-visible text that must not be echoed",
             ));
         }
-        self.removed.lock().unwrap().push(request.into_inner().name);
-        Ok(Response::new(RemoveLoginReply {}))
+        let request = request.into_inner();
+        if request.dry_run {
+            self.planned.lock().unwrap().push(request.name);
+            return Ok(Response::new(RemoveLoginReply {
+                boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
+                ..RemoveLoginReply::default()
+            }));
+        }
+        self.removed.lock().unwrap().push(request.name);
+        Ok(Response::new(if self.kept.is_empty() {
+            RemoveLoginReply {
+                boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
+                kept: Vec::new(),
+                removed: true,
+            }
+        } else {
+            RemoveLoginReply {
+                boxes: vec!["sbx-1".to_owned()],
+                kept: self.kept.clone(),
+                removed: false,
+            }
+        }))
     }
 
     async fn set_login_cap(
@@ -174,14 +196,59 @@ async fn the_list_keeps_the_four_old_columns_and_adds_the_usage_after_them()
 }
 
 #[tokio::test]
-async fn remove_sends_the_name_and_says_how_to_delete_the_files()
+async fn remove_with_yes_deletes_on_every_box_and_names_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub::default();
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    result.unwrap();
+    assert_eq!(*stub.removed.lock().unwrap(), vec!["work".to_owned()]);
+    assert!(out.contains("on sbx-1, sbx-2"), "{out}");
+    assert!(out.contains("removed login work"), "{out}");
+    assert!(!out.contains("files stay"), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_without_yes_lists_the_boxes_and_deletes_nothing()
 -> Result<(), Box<dyn std::error::Error>> {
     let stub = Stub::default();
     let (result, out) = run_box(stub.clone(), &["remove", "work"]).await?;
-    result.unwrap();
-    assert_eq!(*stub.removed.lock().unwrap(), vec!["work".to_owned()]);
-    assert!(out.contains("removed login work"), "{out}");
-    assert!(out.contains("rm -rf ~/.claude-logins/work"), "{out}");
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("run again with --yes"), "{text}");
+    assert!(out.contains("login work: delete"), "{out}");
+    assert!(out.contains("sbx-1, sbx-2"), "{out}");
+    assert_eq!(stub.planned.lock().unwrap().len(), 1);
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_reports_the_boxes_that_kept_their_files_and_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        kept: vec!["own-1".to_owned()],
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub, &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("login kept"), "{text}");
+    assert!(out.contains("kept the files on own-1"), "{out}");
+    assert!(!out.contains("removed login"), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_of_a_login_with_active_jobs_ends_with_fixed_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        refuse: Some(tonic::Code::FailedPrecondition),
+        ..Stub::default()
+    };
+    let (result, _) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("queued or running jobs"), "{text}");
+    assert!(!text.contains("client-visible"), "{text}");
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
     Ok(())
 }
 

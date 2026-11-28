@@ -17,6 +17,7 @@ use fleet_proto::v1::{
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
+use super::login_remove::RemoveError;
 use crate::auth::{BoxCaller, Caller, Credential};
 use crate::cred::logins::{
     LoginAuthKind, LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
@@ -46,6 +47,9 @@ pub const LOGIN_EXPIRY_INVALID: &str = "login expiry is not valid";
 
 /// `NOT_FOUND` text when the user has no login of the removed name.
 pub const LOGIN_NOT_FOUND: &str = "login not found";
+
+/// `FAILED_PRECONDITION` text when `RemoveLogin` finds a queued or running Job of the login.
+pub const LOGIN_ACTIVE_JOBS: &str = "login has queued or running jobs";
 
 /// `INVALID_ARGUMENT` text for a cap outside 1 to `MAX_LOGIN_JOBS`.
 pub const LOGIN_CAP_INVALID: &str = "login job cap must be 1 to 8";
@@ -270,12 +274,24 @@ impl FleetLogins for FleetService {
         let user = user_of(&request)?;
         let name = LoginName::new(&request.get_ref().name)
             .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
-        Logins::new(self.store.pool().clone())
-            .remove(user, &name)
-            .await
-            .map_err(status_of)?;
-        tracing::info!(login = name.as_str(), "login removed");
-        Ok(Response::new(RemoveLoginReply {}))
+        let outcome = super::login_remove::run(
+            self.store.pool(),
+            self.shell.as_ref(),
+            user,
+            &name,
+            request.get_ref().dry_run,
+        )
+        .await
+        .map_err(|error| match error {
+            RemoveError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
+            RemoveError::Active => Status::failed_precondition(LOGIN_ACTIVE_JOBS),
+            RemoveError::Storage => Status::internal(LOGIN_STORE_FAILED),
+        })?;
+        Ok(Response::new(RemoveLoginReply {
+            boxes: outcome.boxes,
+            kept: outcome.kept,
+            removed: outcome.removed,
+        }))
     }
 
     async fn set_login_cap(

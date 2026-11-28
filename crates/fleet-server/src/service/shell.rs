@@ -316,6 +316,7 @@ impl Open {
                 }
                 TargetKind::LoginDerive(LoginName::new(&derive.login).map_err(|_| invalid())?)
             }
+            Some(shell_target::Target::LoginRemove(_)) => return Err(invalid()),
             Some(shell_target::Target::LoginInstall(install)) => {
                 if open.as_admin {
                     return Err(invalid());

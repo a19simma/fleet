@@ -26,8 +26,8 @@ use fleet_proto::v1::{
 };
 use fleetd::shell::{
     BoxSites, DERIVE_SCRIPT, INSTALL_SCRIPT, JobLiveness, LOGIN_INSTALL_READY, LocalLauncher,
-    ShellEntry, ShellLauncher, ShellLimits, ShellProcess, ShellService, ShellSite, ShellSites,
-    ShellSpec, SystemdJobLiveness, SystemdShellLauncher, TOKEN_SCRIPT,
+    REMOVE_SCRIPT, ShellEntry, ShellLauncher, ShellLimits, ShellProcess, ShellService, ShellSite,
+    ShellSites, ShellSpec, SystemdJobLiveness, SystemdShellLauncher, TOKEN_SCRIPT,
 };
 use fleetd::token::Token;
 use rustix::io::Errno;
@@ -1217,7 +1217,8 @@ fn the_fanout_units_run_their_fixed_script_with_the_name_as_a_separate_argument(
     let login = fleet_core::login::LoginName::new("work")?;
     for (entry, script) in [
         (ShellEntry::DeriveCredential(login.clone()), DERIVE_SCRIPT),
-        (ShellEntry::InstallCredential(login), INSTALL_SCRIPT),
+        (ShellEntry::InstallCredential(login.clone()), INSTALL_SCRIPT),
+        (ShellEntry::RemoveLogin(login), REMOVE_SCRIPT),
     ] {
         let spec = ShellSpec {
             session: "abc123".to_owned(),
@@ -1563,5 +1564,97 @@ fn the_token_unit_runs_the_fixed_script_with_the_name_as_a_separate_argument() -
     assert_eq!(tail, ["/bin/sh", "-c", TOKEN_SCRIPT, "sh", "work"]);
     assert!(TOKEN_SCRIPT.contains(fleet_core::login::LOGIN_TOKEN_READY));
     assert!(!argv.iter().any(|arg| arg.contains(TOKEN_CANARY)));
+    Ok(())
+}
+
+fn run_remove_script(home: &Path, name: &str) -> io::Result<std::process::ExitStatus> {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", REMOVE_SCRIPT, "sh", name])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .status()
+}
+
+fn login_dir(home: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = home.join(".claude-logins").join(name);
+    fs::create_dir_all(dir.join("sub"))?;
+    fs::write(dir.join(".credentials.json"), "{}")?;
+    fs::write(dir.join("sub/oauth-token"), "x")?;
+    Ok(dir)
+}
+
+#[test]
+fn the_remove_script_deletes_the_login_directory_and_only_that_one() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let dir = login_dir(home.path(), "work")?;
+    let other = login_dir(home.path(), "other")?;
+    assert!(run_remove_script(home.path(), "work")?.success());
+    assert!(!dir.exists());
+    assert!(other.join(".credentials.json").exists());
+    assert!(run_remove_script(home.path(), "work")?.success());
+    Ok(())
+}
+
+#[test]
+fn the_remove_script_refuses_a_name_that_is_not_a_plain_login_name() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let victim = login_dir(home.path(), "work")?;
+    fs::create_dir_all(home.path().join("outside"))?;
+    fs::write(home.path().join("outside/keep"), "x")?;
+    for name in [
+        "",
+        "..",
+        ".",
+        ".hidden",
+        "../outside",
+        "work/sub",
+        "a/../../outside",
+    ] {
+        assert!(!run_remove_script(home.path(), name)?.success(), "{name:?}");
+    }
+    assert!(victim.join(".credentials.json").exists());
+    assert!(home.path().join("outside/keep").exists());
+    Ok(())
+}
+
+#[test]
+fn the_remove_script_never_follows_a_symlink_out_of_the_login_directory() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let dir = login_dir(home.path(), "work")?;
+    let outside = home.path().join("outside");
+    fs::create_dir_all(&outside)?;
+    fs::write(outside.join("keep"), "x")?;
+    symlink(&outside, dir.join("escape"))?;
+    assert!(run_remove_script(home.path(), "work")?.success());
+    assert!(!dir.exists());
+    assert!(outside.join("keep").exists());
+
+    let linked = home.path().join(".claude-logins/linked");
+    symlink(&outside, &linked)?;
+    assert!(!run_remove_script(home.path(), "linked")?.success());
+    assert!(outside.join("keep").exists());
+    assert!(fs::symlink_metadata(&linked)?.file_type().is_symlink());
+    Ok(())
+}
+
+#[test]
+fn the_remove_target_resolves_for_a_valid_name_and_is_refused_for_any_other() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let passwd = dir.path().join("passwd");
+    fs::write(&passwd, "user:x:1001:1001:g:/home/user:/bin/bash\n")?;
+    let sites = BoxSites::new(dir.path().join("jobs")).with_passwd(&passwd);
+    let remove = |login: &str| {
+        Target::LoginRemove(fleet_proto::v1::ShellLoginRemove {
+            login: login.to_owned(),
+        })
+    };
+    let name = fleet_core::login::LoginName::new("work")?;
+    assert_eq!(
+        sites.resolve(&remove("work")).map(|site| site.entry),
+        Some(ShellEntry::RemoveLogin(name))
+    );
+    assert_eq!(sites.resolve(&remove("../x")), None);
+    assert_eq!(sites.resolve(&remove("")), None);
     Ok(())
 }

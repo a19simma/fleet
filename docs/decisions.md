@@ -2054,3 +2054,27 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: relax the cache check to allow group write; set `UMask=0027`; seal the cache after the install; both of the last two.
 - Answer: `UMask=0027` and a `seal_cache` pass after every exit, which also repairs old `0770` directories. The cache check stays strict. The listing diagnostic prints the octal mode and uid of each entry, beyond the names the task asked for, because the mode is the suspected cause. Unverified until a live run.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.
+
+### 2026-11-28: Does `fleet box logins remove` delete the login files on the boxes?
+- Why it arose: the user asked for it after a removed login left `~/.claude-logins/<name>` behind, `fleet box setup` found the stale files, skipped the sign-in and its smoke jobs failed with `Not logged in`. This replaces the 2026-11-23 answer to "does `fleet box logins remove` delete the directory through the box shell?" (print the command).
+- Options: type `rm -rf` into a user shell (the 2026-11-23 rejection); a server-initiated shell session that runs a fixed script on the box; a fleetd poll that learns of pending removals.
+- Answer: the server-initiated session, a new `LoginRemove` target next to `LoginDerive` and `LoginInstall` (ADR-0121). It reuses the relay, the session slot and the audit row, needs no terminal, and runs as the box user, who owns the files. A poll would need a new RPC and wait up to 30 minutes.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: What does `RemoveLogin` do when a box cannot delete?
+- Why it arose: an Own Box has no relay, and a managed box can be offline, busy or paused.
+- Options: remove the row anyway and report the boxes; keep the row and report the boxes.
+- Answer: keep the row, the fan-out state and the cached status, and return the boxes in `kept`. A removed row returns with the next sweep while a directory exists, and the user learns which box needs a fix. A repeat run succeeds on the boxes already done. Boxes in `gone` or `failed_start` are skipped.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: What happens to backups of the login?
+- Why it arose: the handoff asked to delete backups unless `--keep-backup` is given.
+- Options: purge every backup of the boxes that held the login; rewrite the archives without the login; leave them and say so.
+- Answer: leave them. A backup is one archive of every login of a box, encrypted to a certificate the server holds no private key for (ADR-0131), so it cannot be edited, and purging it would delete the other logins' backups, which the user did not ask for. The command prints the pointer to `fleet box backup list` and `fleet box backup purge`. No `--keep-backup` flag exists, since nothing is deleted by default.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: How does the command confirm?
+- Why it arose: the handoff asks for a fixed prompt naming the login and the boxes unless `--yes` is given.
+- Options: an interactive y/N prompt; refuse without `--yes` after printing the boxes, as `fleet box backup purge` does.
+- Answer: the purge idiom. It works without a terminal, a prompt answer cannot be piped by accident, and one dry-run RPC names the boxes.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.

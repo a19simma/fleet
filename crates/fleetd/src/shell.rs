@@ -59,7 +59,8 @@ use crate::workspace::validate_job_id;
 /// Account the box target runs as.
 pub const BOX_SHELL_USER: &str = "user";
 
-/// Program that runs [`TOKEN_SCRIPT`], [`DERIVE_SCRIPT`] and [`INSTALL_SCRIPT`].
+/// Program that runs [`TOKEN_SCRIPT`], [`DERIVE_SCRIPT`], [`INSTALL_SCRIPT`] and
+/// [`REMOVE_SCRIPT`].
 pub const TOKEN_SHELL: &str = "/bin/sh";
 
 /// Shell program the systemd launcher starts.
@@ -130,6 +131,8 @@ pub enum ShellEntry {
     DeriveCredential(LoginName),
     /// The fixed [`INSTALL_SCRIPT`] for this login: it reads one frame and installs it.
     InstallCredential(LoginName),
+    /// The fixed [`REMOVE_SCRIPT`] for this login: it deletes the login directory.
+    RemoveLogin(LoginName),
 }
 
 impl ShellEntry {
@@ -139,6 +142,7 @@ impl ShellEntry {
             Self::StoreToken(login) => Some((TOKEN_SCRIPT, login)),
             Self::DeriveCredential(login) => Some((DERIVE_SCRIPT, login)),
             Self::InstallCredential(login) => Some((INSTALL_SCRIPT, login)),
+            Self::RemoveLogin(login) => Some((REMOVE_SCRIPT, login)),
         }
     }
 }
@@ -200,6 +204,23 @@ m=\"$d/.fanout-expires.new\"; \
 rm -f -- \"$m\"; \
 echo \"$e\" > \"$m\" || exit 1; \
 mv -f -- \"$m\" \"$d/fanout-expires\" || { rm -f -- \"$m\"; exit 1; }";
+
+/// The script behind [`ShellEntry::RemoveLogin`], run as `sh -c <script> sh <login>` (ADR-0112).
+///
+/// It deletes `$HOME/.claude-logins/<login>` with `rm -rf`, which unlinks a symlink inside the
+/// directory and never follows it. It refuses an empty name, a name that starts with a dot or
+/// holds a slash, a login directory that is itself a symlink, and a directory the box user does
+/// not own, the owner rule of the status sweep. A missing directory is success, so a repeat run
+/// is harmless. It exits 1 when the directory is still there afterwards. It prints nothing and
+/// holds no `%`, no `${` and no `$$`, which systemd expands in a unit command line.
+pub const REMOVE_SCRIPT: &str = "LC_ALL=C; case \"$1\" in ''|.*|*/*) exit 1;; esac; \
+d=\"$HOME/.claude-logins/$1\"; \
+[ ! -L \"$d\" ] || exit 1; \
+[ -e \"$d\" ] || exit 0; \
+[ -d \"$d\" ] || exit 1; \
+[ -n \"$(find \"$d\" -prune -user \"$(id -u)\")\" ] || exit 1; \
+rm -rf -- \"$d\"; \
+[ ! -e \"$d\" ] && [ ! -L \"$d\" ] || exit 1";
 
 /// Name of the sidecar [`INSTALL_SCRIPT`] writes next to `.credentials.json`.
 pub const FANOUT_EXPIRES_FILE: &str = "fanout-expires";
@@ -879,6 +900,13 @@ impl ShellSites for BoxSites {
                     ..site
                 })
             }
+            Target::LoginRemove(remove) => {
+                let login = LoginName::new(&remove.login).ok()?;
+                self.box_site().map(|site| ShellSite {
+                    entry: ShellEntry::RemoveLogin(login),
+                    ..site
+                })
+            }
         }
     }
 }
@@ -1149,14 +1177,16 @@ impl ShellService {
             Target::BoxHome(_)
             | Target::LoginToken(_)
             | Target::LoginDerive(_)
-            | Target::LoginInstall(_) => None,
+            | Target::LoginInstall(_)
+            | Target::LoginRemove(_) => None,
         };
         let token_login = match &target {
             Target::LoginToken(token) => LoginName::new(&token.login).ok(),
             Target::BoxHome(_)
             | Target::Job(_)
             | Target::LoginDerive(_)
-            | Target::LoginInstall(_) => None,
+            | Target::LoginInstall(_)
+            | Target::LoginRemove(_) => None,
         };
         let Some(site) = self.sites.resolve(&target) else {
             let _ = out.send(ended(ShellEndReason::Refused, None)).await;

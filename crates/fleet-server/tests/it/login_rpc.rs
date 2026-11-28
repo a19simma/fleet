@@ -9,7 +9,8 @@ use fleet_proto::v1::{
 };
 use fleet_server::auth::{BoxCaller, Caller};
 use fleet_server::service::{
-    FleetService, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_NAME_TAKEN, LOGIN_NOT_FOUND,
+    FleetService, LOGIN_ACTIVE_JOBS, LOGIN_BOX_NOT_OWNED, LOGIN_CAP_REACHED, LOGIN_NAME_TAKEN,
+    LOGIN_NOT_FOUND,
 };
 use fleet_server::store::Store;
 use sqlx::PgPool;
@@ -297,6 +298,7 @@ fn sync(user_id: i64, box_name: &str, names: &[&str]) -> Request<SyncLoginsReque
 fn remove(user_id: i64, name: &str) -> Request<RemoveLoginRequest> {
     let mut request = Request::new(RemoveLoginRequest {
         name: name.to_owned(),
+        dry_run: false,
     });
     request.extensions_mut().insert(Caller {
         user_id,
@@ -393,7 +395,17 @@ async fn removing_a_login_deletes_only_the_callers_own_row(pool: PgPool) {
         .unwrap_err();
     assert_eq!(unknown.code(), Code::NotFound);
     assert_eq!(unknown.message(), LOGIN_NOT_FOUND);
-    svc.remove_login(remove(alice, "work")).await.unwrap();
+    sqlx::query("UPDATE managed_box SET state = 'gone' WHERE name = $1")
+        .bind(&sbx)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reply = svc
+        .remove_login(remove(alice, "work"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.removed);
     let owners: Vec<i64> =
         sqlx::query_scalar("SELECT user_id FROM credentials WHERE kind = 'claude_login'")
             .fetch_all(&pool)
@@ -402,9 +414,51 @@ async fn removing_a_login_deletes_only_the_callers_own_row(pool: PgPool) {
     assert_eq!(owners, vec![bob]);
     let again = svc.remove_login(remove(alice, "work")).await.unwrap_err();
     assert_eq!(again.message(), LOGIN_NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn removing_a_login_keeps_the_row_when_the_box_cannot_be_reached(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
     svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
         .await
         .unwrap();
+    let reply = svc
+        .remove_login(remove(alice, "work"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reply.removed);
+    assert_eq!(reply.kept, vec![sbx]);
+    assert_eq!(labels(&pool).await, vec!["work"]);
+}
+
+#[sqlx::test]
+async fn removing_a_login_with_a_running_job_is_refused_and_removes_nothing(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "work", LoginState::Ready))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (job_id, prompt, repo, base_ref, branch, open_pr, state, user_id, \
+         claude_login) VALUES ('j1', 'p', 'r', 'main', 'b', false, 'RUNNING', $1, 'work')",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE managed_box SET state = 'gone' WHERE name = $1")
+        .bind(&sbx)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = svc.remove_login(remove(alice, "work")).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(refused.message(), LOGIN_ACTIVE_JOBS);
+    assert_eq!(labels(&pool).await, vec!["work"]);
 }
 
 #[sqlx::test]

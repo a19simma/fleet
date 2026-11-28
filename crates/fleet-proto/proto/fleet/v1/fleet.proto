@@ -2486,11 +2486,20 @@ message SyncLoginsReply {
   uint32 removed = 1;
 }
 
+// `dry_run` removes nothing and returns the boxes that hold the login in `boxes` (ADR-0132).
 message RemoveLoginRequest {
   string name = 1;
+  bool dry_run = 2;
 }
 
-message RemoveLoginReply {}
+// `boxes` are the boxes whose login directory was deleted, or with `dry_run` the boxes that hold
+// it. `kept` are the boxes whose files stay because the box is an Own Box, offline or busy, or the
+// delete failed. `removed` is true once the server row is gone, which needs `kept` empty.
+message RemoveLoginReply {
+  repeated string boxes = 1;
+  repeated string kept = 2;
+  bool removed = 3;
+}
 
 message ListLoginsRequest {}
 
@@ -2536,6 +2545,12 @@ message ShellLoginInstall {
   string login = 1;
 }
 
+// A script that deletes the login directory `login` from the box home and prints nothing. Only the
+// server opens it, as part of RemoveLogin (ADR-0132). A client open of this target is refused.
+message ShellLoginRemove {
+  string login = 1;
+}
+
 message ShellTarget {
   oneof target {
     ShellBoxHome box_home = 1;
@@ -2543,6 +2558,7 @@ message ShellTarget {
     ShellLoginToken login_token = 3;
     ShellLoginDerive login_derive = 4;
     ShellLoginInstall login_install = 5;
+    ShellLoginRemove login_remove = 6;
   }
 }
 

@@ -1467,8 +1467,9 @@ async fn run_box_admin(
             let mut session = session(env, timeouts).await?;
             match action {
                 None => box_cmd::logins(&mut session.logins, &session.scrub, out).await,
-                Some(box_cmd::LoginsAction::Remove { name }) => {
-                    box_cmd::remove_login(&mut session.logins, &session.scrub, &name, out).await
+                Some(box_cmd::LoginsAction::Remove { name, yes }) => {
+                    box_cmd::remove_login(&mut session.logins, &session.scrub, &name, yes, out)
+                        .await
                 }
                 Some(box_cmd::LoginsAction::SetMode { name, mode }) => {
                     login_fanout::set_mode(&mut session.logins, &session.scrub, &name, mode, out)
