@@ -214,6 +214,18 @@ impl<R: Reporter> AgentRunner<R> {
             Err(err) => {
                 let output = err.unit_output(&self.redactor);
                 tracing::warn!(reason = %err, unit_output = output.as_deref(), "tool preflight failed");
+                if matches!(
+                    err,
+                    PreflightError::Path(
+                        AgentPathError::NotCached { .. } | AgentPathError::BinDir { .. }
+                    )
+                ) && let Some(preflight) = &self.tool_preflight
+                {
+                    tracing::warn!(
+                        layout = %preflight.cache.layout_listing(),
+                        "tool cache layout"
+                    );
+                }
                 Err(TOOL_PREFLIGHT_FAILED)
             }
         }

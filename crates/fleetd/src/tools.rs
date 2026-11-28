@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fleet_core::tools::{ToolError, ToolName, ToolSpec, Version};
@@ -796,6 +796,59 @@ impl ToolCache {
         })
     }
 
+    /// A fixed-format listing of the cache root for the refusal log: at most
+    /// [`LAYOUT_MAX_ENTRIES`] entries, [`LAYOUT_MAX_DEPTH`] levels deep, breadth first and sorted.
+    ///
+    /// Each entry reads `<relative path> <kind><octal mode> u<uid>` with kind `d`, `f`, `l` or
+    /// `o`. Names are sanitised and capped. Nothing is opened, no symlink is followed or read,
+    /// and the mise `cache` and `state` directories are listed but not entered.
+    #[must_use]
+    pub fn layout_listing(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut level = vec![(self.root.clone(), String::new())];
+        for depth in 1..=LAYOUT_MAX_DEPTH {
+            let mut next = Vec::new();
+            for (dir, prefix) in &level {
+                let Ok(read) = fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut names: Vec<_> =
+                    read.filter_map(Result::ok).map(|e| e.file_name()).collect();
+                names.sort();
+                for name in names {
+                    if lines.len() >= LAYOUT_MAX_ENTRIES {
+                        return lines.join(", ");
+                    }
+                    let path = dir.join(&name);
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    let label = format!("{prefix}{}", sanitise_name(&name.to_string_lossy()));
+                    let kind = if meta.is_dir() {
+                        'd'
+                    } else if meta.is_file() {
+                        'f'
+                    } else if meta.file_type().is_symlink() {
+                        'l'
+                    } else {
+                        'o'
+                    };
+                    lines.push(format!(
+                        "{label} {kind}{:o} u{}",
+                        meta.mode() & 0o7777,
+                        meta.uid()
+                    ));
+                    let skipped = depth == 1 && LAYOUT_SKIPPED.iter().any(|skip| name == *skip);
+                    if meta.is_dir() && !skipped {
+                        next.push((path, format!("{label}/")));
+                    }
+                }
+            }
+            level = next;
+        }
+        lines.join(", ")
+    }
+
     /// Whether `path` resolves, with every symlink followed, to a place inside the cache root.
     pub(crate) fn confines(&self, path: &Path) -> bool {
         match (fs::canonicalize(&self.root), fs::canonicalize(path)) {
@@ -1178,6 +1231,66 @@ pub const fn bin_shape(name: ToolName) -> &'static str {
         ToolName::Uv => "<entry>/{bin,.,uv-*}",
         _ => "<entry>/{bin,.}",
     }
+}
+
+/// Clears group and other write bits under `root`, so the cache checks hold under any umask.
+///
+/// Symlinks are neither followed nor changed, and the mise `cache` and `state` directories are
+/// left alone. A path that cannot be changed is skipped. Returns how many entries it changed.
+pub fn seal_cache(root: &Path) -> usize {
+    let mut changed = 0;
+    let mut pending = vec![(root.to_path_buf(), true)];
+    while let Some((dir, top)) = pending.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.filter_map(Result::ok) {
+            if top && LAYOUT_SKIPPED.iter().any(|skip| entry.file_name() == *skip) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o022 != 0
+                && fs::set_permissions(&path, fs::Permissions::from_mode(mode & !0o022)).is_ok()
+            {
+                changed += 1;
+            }
+            if meta.is_dir() {
+                pending.push((path, false));
+            }
+        }
+    }
+    changed
+}
+
+/// Most entries [`ToolCache::layout_listing`] returns.
+pub const LAYOUT_MAX_ENTRIES: usize = 64;
+
+/// Deepest level [`ToolCache::layout_listing`] reads, counted from the cache root.
+pub const LAYOUT_MAX_DEPTH: usize = 3;
+
+/// Longest name, in characters, [`ToolCache::layout_listing`] prints.
+const LAYOUT_MAX_NAME: usize = 48;
+
+const LAYOUT_SKIPPED: [&str; 2] = ["cache", "state"];
+
+fn sanitise_name(name: &str) -> String {
+    name.chars()
+        .take(LAYOUT_MAX_NAME)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Directory under the tool cache root where the install unit puts `RUSTUP_HOME`.

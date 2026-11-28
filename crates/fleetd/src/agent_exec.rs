@@ -958,6 +958,9 @@ fn report_egress(event: EgressEvent<'_>) {
 
 /// Runs `program install` in the environment of [`install_env`] and returns the exit code.
 ///
+/// After a zero exit the cache under `MISE_DATA_DIR` is sealed ([`crate::tools::seal_cache`]), so a
+/// umask or a toolchain installer that leaves group write on a directory cannot fail the cache checks.
+///
 /// `--locked` is passed only when `run_dir/<id>/mise.lock` is a regular file. The proxy variables
 /// name an egress [`Forwarder`] bound on `addr`. The forwarder is dropped before this returns.
 ///
@@ -1003,6 +1006,11 @@ pub fn run_tool_install(
         .map_err(|err| ToolInstallError::Exec(err.kind()))?;
     let code = child.wait().map_or(1, exit_code);
     drop(forwarder);
+    if code == 0
+        && let Some(root) = std::env::var_os("MISE_DATA_DIR")
+    {
+        crate::tools::seal_cache(Path::new(&root));
+    }
     Ok(code)
 }
 

@@ -1,6 +1,6 @@
 # Rust toolchain in the box
 
-Status: Proposed 2026-11-24. Install on demand without a pin table built 2026-11-28, not run on a live box (amendment below). Install egress caps raised and refusal logging added 2026-11-28 (amendment below), not run on a live box. Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
+Status: Proposed 2026-11-24. Install on demand without a pin table built 2026-11-28, not run on a live box (amendment below). Install egress caps raised and refusal logging added 2026-11-28 (amendment below), not run on a live box. Install unit umask and cache seal added 2026-11-28, not run on a live box. Slice 1 built and wired, not run on a live box. Baked toolchain route (amendment 2026-11-26) written, image not built. Slices 2 and 3 designed, not built. Amends 0048 (registry gains `rust` and `cargo-nextest`), 0113 (base image gains build packages) and 0049 (egress hosts for the Rust toolchain). Builds on 0091, 0111 and 0119.
 
 Fleet cannot develop fleet from a box. A hosted box has no cargo, no nextest, no linker and 2 cores. The maintainer chose to add the toolchain first and to cache it per user, with `target/` cached per user and per repo.
 
@@ -74,6 +74,17 @@ The probe on 0.6.32 failed with `agent path refused: tool is not in the cache`. 
 - **Bin dir.** The agent `PATH` takes the first of `bin`, the entry root and, for `uv`, a `uv-*` wrapper directory that holds the tool's probe binary, canonicalized, owner-checked and confined to the cache. Single-binary installs (`cargo-nextest`, `jq`, `just`) sit at the entry root. Unverified: `go`, `java`, `node` and `python` flatten into `bin` per mise source only.
 - **rust.** One resolver serves lookup, lease and touch, so `rust` is the rustup toolchain everywhere. The toolchain directory name must be `<version>-<host triple>` with no pre-release tag, and two matches refuse. `rust` is never evicted and its bytes are outside the cache budget, since `rustup/` is shared with `cargo/`.
 - **Legacy.** `evict` moves the old `root/<name>/` directories aside and deletes them. No daemon code calls `evict` yet.
+
+## Amendment 2026-11-28: install unit seals the cache
+
+Probe 0.6.33 failed with `tool rust is not in the cache, checked rustup/toolchains/<version>-<triple>` after the install unit exited 0. mise 2026.11.14 runs `rustup toolchain install 1.99.0` with `RUSTUP_HOME` and `CARGO_HOME` taken from `MISE_RUSTUP_HOME` and `MISE_CARGO_HOME`, so the toolchain lands in `rustup/toolchains/1.99.0-<host triple>`, a real directory, as the cache expects. The install unit ran with `UMask=0007`, so rustup and mise created `rustup`, `toolchains` and the toolchain directory as `0770`. The cache refuses a group-writable directory, so every entry the unit made missed.
+
+Inferred, not part of the design: the mode is the cause. No live listing exists yet.
+
+- **Umask.** The install unit runs with `UMask=0027`.
+- **Seal.** After a zero exit, `tool-install-exec` clears group and other write bits under `MISE_DATA_DIR` (`seal_cache`), skipping symlinks and the `cache` and `state` directories. This also repairs directories an earlier run left at `0770`.
+- **Diagnostic.** A `NotCached` or `BinDir` refusal logs a second warning, `tool cache layout`: at most 64 entries to depth 3, breadth first, `<path> <kind><octal mode> u<uid>`, names sanitised to `[A-Za-z0-9._+-]` and 48 characters, no symlink target, no contents. The probe shows the real layout and modes.
+- **Confinement.** Unchanged: real directories, owner, no group or other write, canonical path inside the cache root. A toolchain directory that is a symlink out of the cache is a miss.
 
 ## Slice 2 lanes
 
