@@ -92,7 +92,7 @@ impl Default for ProxyLimits {
             idle_timeout: Duration::from_secs(120),
             total_timeout: Duration::from_secs(3600),
             max_tunnel_bytes: 1 << 30,
-            max_tunnels_per_job: 4,
+            max_tunnels_per_job: 16,
         }
     }
 }

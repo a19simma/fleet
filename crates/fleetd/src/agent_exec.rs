@@ -6,6 +6,7 @@
 //! agent's proxy traffic to the Job socket. The environment comes from the unit's
 //! `EnvironmentFile`, so the spec file never holds it.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,7 +16,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -165,9 +167,141 @@ fn read_spec(path: &Path) -> Result<SpecFile, AgentExecError> {
     Ok(spec)
 }
 
-/// Most connections the forwarder serves at once. It equals the default tunnel cap of the
-/// proxy, so the forwarder never holds more Job socket slots than the proxy will serve.
+/// Most connections the agent forwarder serves at once. It equals the tunnel cap the proxy
+/// held before the install needed more.
 pub const MAX_FORWARDED: usize = 4;
+
+/// Most connections the install forwarder serves at once.
+///
+/// A tool install opens a download per toolchain component and keeps pooled connections open, so
+/// a cap of four closed the fifth connection unread. It equals the proxy tunnel cap.
+pub const MAX_INSTALL_FORWARDED: usize = 16;
+
+/// Most bytes a reporting forwarder buffers while it waits for the end of the `CONNECT` line.
+const MAX_HEAD_BYTES: usize = 8 * 1024;
+
+/// Fewest reply bytes that decide whether the proxy said `200`: the length of `HTTP/1.1 200`.
+const REPLY_PREFIX_BYTES: usize = 12;
+
+/// Most distinct (kind, host) pairs one reporting forwarder remembers. Later pairs are neither
+/// stored nor reported, after one [`EgressEvent::Suppressed`].
+const MAX_REPORTED_HOSTS: usize = 64;
+
+/// What a reporting [`Forwarder`] saw of a connection the proxy did not carry.
+///
+/// The host is a lowercase DNS name taken from the `CONNECT` line, with no port, path or
+/// credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressEvent<'a> {
+    /// The proxy answered the `CONNECT` for this host with something other than `200`.
+    Refused(&'a str),
+    /// The connection closed before the proxy answered the `CONNECT` for this host.
+    Dropped(&'a str),
+    /// The forwarder held its connection cap and closed a connection unread.
+    AtCap,
+    /// The host budget is spent, so further hosts go unreported.
+    Suppressed,
+}
+
+/// Receives an [`EgressEvent`] once per host and forwarder.
+pub type EgressReport = Arc<dyn Fn(EgressEvent<'_>) + Send + Sync>;
+
+struct Reporter {
+    seen: Mutex<HashSet<(bool, String)>>,
+    at_cap: AtomicBool,
+    suppressed: AtomicBool,
+    sink: EgressReport,
+}
+
+impl Reporter {
+    fn note(&self, event: EgressEvent<'_>) {
+        let (refused, host) = match event {
+            EgressEvent::Refused(host) => (true, host),
+            EgressEvent::Dropped(host) => (false, host),
+            EgressEvent::AtCap => {
+                if !self.at_cap.swap(true, Ordering::Relaxed) {
+                    (self.sink)(event);
+                }
+                return;
+            }
+            EgressEvent::Suppressed => return,
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= MAX_REPORTED_HOSTS {
+            drop(seen);
+            if !self.suppressed.swap(true, Ordering::Relaxed) {
+                (self.sink)(EgressEvent::Suppressed);
+            }
+            return;
+        }
+        if !seen.insert((refused, host.to_owned())) {
+            return;
+        }
+        drop(seen);
+        (self.sink)(event);
+    }
+}
+
+struct Watch<'a> {
+    reporter: &'a Reporter,
+    host: String,
+    reply: Vec<u8>,
+    armed: bool,
+}
+
+impl<'a> Watch<'a> {
+    const fn new(reporter: &'a Reporter, host: String) -> Self {
+        Self {
+            reporter,
+            host,
+            reply: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn first_reply(&mut self, bytes: &[u8]) {
+        if !self.armed {
+            return;
+        }
+        let room = REPLY_PREFIX_BYTES.saturating_sub(self.reply.len());
+        self.reply
+            .extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
+        if self.reply.len() < REPLY_PREFIX_BYTES {
+            return;
+        }
+        self.armed = false;
+        if !(self.reply.starts_with(b"HTTP/1.1 200") || self.reply.starts_with(b"HTTP/1.0 200")) {
+            self.reporter.note(EgressEvent::Refused(&self.host));
+        }
+    }
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.reporter.note(EgressEvent::Dropped(&self.host));
+        }
+    }
+}
+
+fn connect_host(head: &[u8]) -> Option<String> {
+    let line = head.split(|byte| matches!(byte, b'\r' | b'\n')).next()?;
+    let mut words = std::str::from_utf8(line).ok()?.split(' ');
+    if words.next()? != "CONNECT" {
+        return None;
+    }
+    let authority = words.next()?;
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
+        .to_ascii_lowercase();
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    plain.then_some(host)
+}
 
 /// Idle time after which the forwarder closes a connection.
 pub const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -203,6 +337,16 @@ pub const TELEMETRY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_TELEMETRY_CONNECTION_BYTES: u64 = 16 * 1024 * 1024;
 
 impl ForwardLimits {
+    /// The bounds of the install forwarder: [`MAX_INSTALL_FORWARDED`] connections.
+    #[must_use]
+    pub const fn install() -> Self {
+        Self {
+            max_connections: MAX_INSTALL_FORWARDED,
+            idle_timeout: FORWARD_IDLE_TIMEOUT,
+            max_bytes: None,
+        }
+    }
+
     /// The bounds of the telemetry forwarder.
     #[must_use]
     pub const fn telemetry() -> Self {
@@ -247,6 +391,7 @@ struct Dial {
     target: Target,
     idle: Duration,
     max_bytes: Option<u64>,
+    report: Option<Reporter>,
 }
 
 impl Forwarder {
@@ -272,7 +417,7 @@ impl Forwarder {
         if !addr.ip().is_loopback() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        Self::spawn(addr, socket, Target::Raw, limits)
+        Self::spawn(addr, socket, Target::Raw, limits, None)
     }
 
     /// Binds `addr`.
@@ -286,7 +431,30 @@ impl Forwarder {
         uid: u32,
         limits: ForwardLimits,
     ) -> io::Result<Self> {
-        Self::spawn(addr, socket, Target::Handshake { uid }, limits)
+        Self::spawn(addr, socket, Target::Handshake { uid }, limits, None)
+    }
+
+    /// Binds `addr` like [`Forwarder::start_on`] and reads the `CONNECT` line of each connection
+    /// to name the host in `report`: once per host when the proxy refuses it or the connection
+    /// closes before the proxy answers, and once when the connection cap closes one unread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bind fails.
+    pub fn start_on_reporting(
+        addr: SocketAddr,
+        socket: PathBuf,
+        uid: u32,
+        limits: ForwardLimits,
+        report: EgressReport,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            addr,
+            socket,
+            Target::Handshake { uid },
+            limits,
+            Some(report),
+        )
     }
 
     fn spawn(
@@ -294,6 +462,7 @@ impl Forwarder {
         socket: PathBuf,
         target: Target,
         limits: ForwardLimits,
+        report: Option<EgressReport>,
     ) -> io::Result<Self> {
         let listener = std::net::TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
@@ -307,6 +476,12 @@ impl Forwarder {
             target,
             idle: limits.idle_timeout,
             max_bytes: limits.max_bytes,
+            report: report.map(|sink| Reporter {
+                seen: Mutex::default(),
+                at_cap: AtomicBool::new(false),
+                suppressed: AtomicBool::new(false),
+                sink,
+            }),
         });
         let permits = Arc::new(Semaphore::new(limits.max_connections));
         let thread = std::thread::Builder::new()
@@ -353,40 +528,90 @@ async fn accept_loop(
         tokio::select! {
             _ = &mut stopped => return,
             accepted = listener.accept() => match accepted {
-                Ok((client, _)) => match Arc::clone(&permits).try_acquire_owned() {
-                    Ok(permit) => {
+                Ok((client, _)) => {
+                    if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
                         let dial = Arc::clone(&dial);
                         tokio::spawn(async move {
                             relay(client, &dial).await;
                             drop(permit);
                         });
+                    } else {
+                        if let Some(reporter) = &dial.report {
+                            reporter.note(EgressEvent::AtCap);
+                        }
+                        drop(client);
                     }
-                    Err(_) => drop(client),
-                },
+                }
                 Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
             },
         }
     }
 }
 
-async fn relay(client: TcpStream, dial: &Dial) {
+async fn read_head(
+    client: &mut TcpStream,
+    head: &mut Vec<u8>,
+    idle: Duration,
+) -> Option<Option<String>> {
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let Ok(Ok(n @ 1..)) = timeout(idle, client.read(&mut chunk)).await else {
+            return None;
+        };
+        head.extend_from_slice(chunk.get(..n)?);
+        if head.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            return Some(connect_host(head));
+        }
+        if head.len() >= MAX_HEAD_BYTES {
+            return Some(None);
+        }
+    }
+}
+
+async fn relay(mut client: TcpStream, dial: &Dial) {
+    let mut head = Vec::new();
+    let watch = match &dial.report {
+        Some(reporter) => {
+            let Some(host) = read_head(&mut client, &mut head, dial.idle).await else {
+                return;
+            };
+            host.map(|host| Watch::new(reporter, host))
+        }
+        None => None,
+    };
     let upstream = match dial.target {
         Target::Handshake { uid } => connect(&dial.socket, ServiceName::EgressProxy, uid).await,
         Target::Raw => UnixStream::connect(&dial.socket).await,
     };
-    let Ok(upstream) = upstream else {
+    let Ok(mut upstream) = upstream else {
         return;
     };
-    pump(client, upstream, dial.idle, dial.max_bytes).await;
+    if !head.is_empty() && upstream.write_all(&head).await.is_err() {
+        return;
+    }
+    let carried = u64::try_from(head.len()).unwrap_or(u64::MAX);
+    pump(
+        client,
+        upstream,
+        dial.idle,
+        (dial.max_bytes, carried),
+        watch,
+    )
+    .await;
 }
 
-async fn pump(client: TcpStream, upstream: UnixStream, idle: Duration, max_bytes: Option<u64>) {
+async fn pump(
+    client: TcpStream,
+    upstream: UnixStream,
+    idle: Duration,
+    (max_bytes, mut carried): (Option<u64>, u64),
+    mut watch: Option<Watch<'_>>,
+) {
     let (mut client_rd, mut client_wr) = client.into_split();
     let (mut up_rd, mut up_wr) = upstream.into_split();
     let mut from_client = vec![0_u8; COPY_CHUNK];
     let mut from_upstream = vec![0_u8; COPY_CHUNK];
     let mut deadline = Instant::now() + idle;
-    let mut carried: u64 = 0;
     loop {
         tokio::select! {
             () = sleep_until(deadline) => return,
@@ -402,7 +627,13 @@ async fn pump(client: TcpStream, upstream: UnixStream, idle: Duration, max_bytes
                 deadline = Instant::now() + idle;
             }
             read = up_rd.read(&mut from_upstream) => {
-                let Ok(n @ 1..) = read else { return };
+                let n = read.unwrap_or(0);
+                if let Some(watch) = &mut watch {
+                    watch.first_reply(from_upstream.get(..n).unwrap_or_default());
+                }
+                if n == 0 {
+                    return;
+                }
                 if over_cap(&mut carried, n, max_bytes) {
                     return;
                 }
@@ -705,6 +936,25 @@ pub fn install_env(
     env
 }
 
+fn report_egress(event: EgressEvent<'_>) {
+    match event {
+        EgressEvent::Refused(host) => {
+            eprintln!("fleetd tool-install-exec: egress proxy refused host {host}");
+        }
+        EgressEvent::Dropped(host) => {
+            eprintln!(
+                "fleetd tool-install-exec: egress connection closed before the proxy replied for host {host}"
+            );
+        }
+        EgressEvent::AtCap => {
+            eprintln!("fleetd tool-install-exec: egress forwarder at its connection cap");
+        }
+        EgressEvent::Suppressed => {
+            eprintln!("fleetd tool-install-exec: egress further hosts suppressed");
+        }
+    }
+}
+
 /// Runs `program install` in the environment of [`install_env`] and returns the exit code.
 ///
 /// `--locked` is passed only when `run_dir/<id>/mise.lock` is a regular file. The proxy variables
@@ -726,8 +976,14 @@ pub fn run_tool_install(
     }
     let socket = socket_path(run_dir, id).ok_or(ToolInstallError::InvalidId)?;
     let uid = fs::metadata(run_dir.join(id)).map_or(u32::MAX, |meta| meta.uid());
-    let forwarder = Forwarder::start_on(addr, socket, uid, ForwardLimits::default())
-        .map_err(|err| ToolInstallError::Listen(err.kind()))?;
+    let forwarder = Forwarder::start_on_reporting(
+        addr,
+        socket,
+        uid,
+        ForwardLimits::install(),
+        Arc::new(report_egress),
+    )
+    .map_err(|err| ToolInstallError::Listen(err.kind()))?;
     let proxy = format!("http://127.0.0.1:{}", forwarder.port());
     let job_dir = run_dir.join(id);
     let mut command = Command::new(program);
@@ -880,7 +1136,7 @@ mod tests {
 
     use std::net::SocketAddr;
 
-    use super::{ForwardLimits, Forwarder, read_spec, telemetry_addr};
+    use super::{EgressEvent, ForwardLimits, Forwarder, read_spec, telemetry_addr};
     use crate::jobsock::{
         AGENT_SLICE, JobContext, JobSocket, Limits, Peer, PeerId, ServeFuture, Service,
         ServiceName, Services,
@@ -930,6 +1186,20 @@ mod tests {
                 let mut buf = [0_u8; 256];
                 let _ = stream.read(&mut buf).await;
                 let _ = stream.write_all(REFUSAL).await;
+            })
+        }
+    }
+
+    struct Open;
+
+    impl Service for Open {
+        fn serve(&self, _: JobContext, mut stream: UnixStream) -> ServeFuture<'_> {
+            Box::pin(async move {
+                let mut buf = [0_u8; 256];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
             })
         }
     }
@@ -1017,6 +1287,100 @@ mod tests {
         timeout(OUTER, client.read_exact(&mut back)).await??;
         assert_eq!(&back, b"hello tunnel");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    fn reported_rig(
+        service: impl Service + 'static,
+    ) -> TestResult2<(Rig, Arc<std::sync::Mutex<Vec<String>>>)> {
+        let dir = TempDir::new()?;
+        let mut services = Services::new();
+        services.insert(ServiceName::EgressProxy, Arc::new(service));
+        let socket = JobSocket::bind(
+            &dir.path().join("job.sock"),
+            "job1",
+            services,
+            Arc::new(AgentPeer),
+            Limits::default(),
+        )?;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let forwarder = Forwarder::start_on_reporting(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            socket.path().to_path_buf(),
+            rustix::process::geteuid().as_raw(),
+            ForwardLimits::default(),
+            Arc::new(move |event: EgressEvent<'_>| {
+                sink.lock().unwrap().push(format!("{event:?}"));
+            }),
+        )?;
+        let rig = Rig {
+            _dir: dir,
+            _socket: socket,
+            forwarder,
+        };
+        Ok((rig, events))
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_is_reported_once_with_the_host_only() -> TestResult {
+        let (rig, events) = reported_rig(Refuse)?;
+        for _ in 0..2 {
+            let mut client = rig.client().await?;
+            client
+                .write_all(
+                    b"CONNECT Blocked.Example:443 HTTP/1.1\r\nProxy-Authorization: secret\r\n\r\n",
+                )
+                .await?;
+            assert_eq!(reads_eof(&mut client).await?, REFUSAL);
+        }
+        assert_eq!(*events.lock().unwrap(), ["Refused(\"blocked.example\")"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connect_written_in_two_parts_names_the_whole_host() -> TestResult {
+        let (rig, events) = reported_rig(Refuse)?;
+        let mut client = rig.client().await?;
+        client.write_all(b"CONNECT static.rust-lang.o").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.write_all(b"rg:443 HTTP/1.1\r\n\r\n").await?;
+        reads_eof(&mut client).await?;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["Refused(\"static.rust-lang.org\")"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_closes_before_the_reply_is_reported_dropped() -> TestResult {
+        let (rig, events) = reported_rig(Hold)?;
+        let mut client = rig.client().await?;
+        client
+            .write_all(b"CONNECT api.github.com:443 HTTP/1.1\r\n\r\n")
+            .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+        timeout(OUTER, async {
+            while events.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(*events.lock().unwrap(), ["Dropped(\"api.github.com\")"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_established_tunnel_is_not_reported() -> TestResult {
+        let (rig, events) = reported_rig(Open)?;
+        let mut client = rig.client().await?;
+        client
+            .write_all(b"CONNECT api.github.com:443 HTTP/1.1\r\n\r\n")
+            .await?;
+        assert!(reads_eof(&mut client).await?.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(events.lock().unwrap().len(), 0);
         Ok(())
     }
 

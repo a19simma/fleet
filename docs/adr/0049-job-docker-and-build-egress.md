@@ -48,7 +48,7 @@ The list stays under the Box `egress_allow` ceiling. The Box owner adds hosts to
 - `dockerd` honours `HTTPS_PROXY` for registry pulls.
 - `JoinsNamespaceOf=` between the docker unit and the agent unit gives the shared loopback forwarder.
 - `fleet-job` has a usable subuid and subgid range.
-- The forwarder limits of ADR-0031 (`MAX_FORWARDED` of 4 connections, `FORWARD_IDLE_TIMEOUT` of 120 s) leave room for the parallel layer pulls of one image. Unverified: a pull that opens more connections or stalls past the idle time can fail.
+- The forwarder limits of ADR-0031 (`MAX_FORWARDED` of 4 connections, unchanged for the agent forwarder; the install forwarder serves 16 (`MAX_INSTALL_FORWARDED`), so the per-job proxy cap of 16 tunnels at up to 1 GiB each bounds a box at jobs x 16 GiB of tunnel traffic, `FORWARD_IDLE_TIMEOUT` of 120 s) leave room for the parallel layer pulls of one image. Unverified: a pull that opens more connections or stalls past the idle time can fail.
 - `JoinsNamespaceOf=` also shares the docker unit's loopback listeners with the agent unit. Inferred, not part of the design: the agent could then reach any port the daemon opens on loopback. Unverified.
 - `rootless-extras` is installed on the box.
 

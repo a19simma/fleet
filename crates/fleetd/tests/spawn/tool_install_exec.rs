@@ -228,7 +228,7 @@ async fn the_install_child_reaches_the_egress_proxy_through_the_forwarder() {
     let program = script(
         dir.path(),
         &format!(
-            "hp=${{HTTPS_PROXY#http://}}\nexec 3<>/dev/tcp/${{hp%:*}}/${{hp##*:}}\nprintf ping >&3\nread -r -n 4 -t 10 reply <&3\nprintf '%s' \"$reply\" > {}",
+            "hp=${{HTTPS_PROXY#http://}}\nexec 3<>/dev/tcp/${{hp%:*}}/${{hp##*:}}\nprintf 'CONNECT a.example:443 HTTP/1.1\\r\\n\\r\\n' >&3\nread -r -n 4 -t 10 reply <&3\nprintf '%s' \"$reply\" > {}",
             out.display()
         ),
     );
@@ -242,7 +242,7 @@ async fn the_install_child_reaches_the_egress_proxy_through_the_forwarder() {
     .unwrap()
     .unwrap();
     assert_eq!(code, 0);
-    assert_eq!(fs::read_to_string(&out).unwrap(), "ping");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "CONN");
     assert_eq!(socket.rejected(), 0);
 }
 

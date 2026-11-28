@@ -1190,6 +1190,25 @@ fn rust_hosts_cover_the_installer_and_the_crate_registry() {
 }
 
 #[test]
+fn the_rust_and_nextest_install_needs_exactly_these_hosts() {
+    assert_eq!(
+        tool_hosts(&[ToolName::Rust, ToolName::CargoNextest]),
+        [
+            "api.github.com",
+            "crates.io",
+            "github.com",
+            "index.crates.io",
+            "mise-versions.jdx.dev",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "sh.rustup.rs",
+            "static.crates.io",
+            "static.rust-lang.org",
+        ]
+    );
+}
+
+#[test]
 fn a_rust_lookup_finds_the_toolchain_dir_not_the_mise_symlink() {
     let tmp = TempDir::new().unwrap();
     let cache = ToolCache::new(tmp.path(), cache_owner(tmp.path()));
