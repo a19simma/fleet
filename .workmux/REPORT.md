@@ -31,7 +31,7 @@ No repo layer needed a host change. `the_rust_and_nextest_install_needs_exactly_
 
 ## Changes
 
-- `crates/fleetd/src/agent_exec.rs`: `MAX_FORWARDED` 4 to 16. New `Forwarder::start_on_reporting`, `EgressEvent`, `EgressReport`. The install forwarder reads the `CONNECT` line, then reports once per host: proxy answered non-200, or connection closed before an answer; once for the connection cap. Output goes to the unit stderr (journal), fixed text plus the lowercase host. The agent forwarder is unchanged.
+- `crates/fleetd/src/agent_exec.rs`: New `MAX_INSTALL_FORWARDED` (16) and `ForwardLimits::install()`; the agent `MAX_FORWARDED` stays 4. New `Forwarder::start_on_reporting`, `EgressEvent`, `EgressReport`. The install forwarder reads the `CONNECT` line, then reports once per host: proxy answered non-200, or connection closed before an answer; once for the connection cap. Output goes to the unit stderr (journal), fixed text plus the lowercase host. The agent forwarder is unchanged.
 - `crates/fleetd/src/connect_proxy.rs`: `max_tunnels_per_job` 4 to 16.
 - `crates/fleetd/src/jobsock.rs`: `MAX_CONNECTIONS` 8 to 24.
 - Docs: ADR-0124 amendment, ADR-0031 and ADR-0049 cap text, `docs/decisions.md` entry.
@@ -58,3 +58,14 @@ None needed from this analysis. If the next run still logs `refused host` for a 
 - That the forwarder cap is the cause. The next live run names it: a `connection cap` line confirms it, a `closed before the proxy replied` line with no cap line points at the job socket peer check.
 - A sigstore or other host that mise attestation checks may call.
 - Whether 16 tunnels hold the rust install.
+
+## Review round 1 (fixes)
+
+1. The reporting forwarder buffers the head (cap 8 KiB, idle timeout per read) until a line end, so a split `CONNECT` names the whole host. Test: `a_connect_written_in_two_parts_names_the_whole_host`.
+2. `Watch` reports `Dropped` from `Drop` while armed, so a client close, an idle timeout, a failed job socket connect or a short reply before the proxy answers is reported. Test: `a_client_that_closes_before_the_reply_is_reported_dropped`.
+3. Dedupe keys on (kind, host). `AtCap` is a once-flag outside the 64-pair budget. One `further hosts suppressed` line when the budget is spent.
+4. The reply is judged after 12 bytes; `HTTP/1.0 200` passes.
+5. Agent forwarder cap back to 4; only the install forwarder gets 16. Per-box worst case noted in ADR-0031, 0049 and 0124.
+6. The buffered head counts toward `max_bytes`.
+
+Round 1 tests: `cargo nextest run -p fleetd` filtered to agent_exec, jobsock, connect_proxy, tool_hosts, install and tool_install_exec: all pass. The spawn test `the_install_child_reaches_the_egress_proxy_through_the_forwarder` sent a bare `ping` with no line end; it now sends a real `CONNECT` line, because the reporting forwarder waits for the line end. fmt and clippy `-D warnings` clean.

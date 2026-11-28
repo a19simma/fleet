@@ -2034,5 +2034,5 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 ### 2026-11-28: Which caps rise for the tool install, and does the agent forwarder log refusals?
 - Why it arose: the live install failed with `unexpected end of file` in under 1 ms on hosts the box allows. Reading the code shows the forwarder closes connection 5 unread, and the proxy, which would answer `403`, never sees it.
 - Options: raise the caps for the install unit only; raise them for every job; leave them and retry in mise. For the log: install forwarder only; both forwarders.
-- Answer: raise `MAX_FORWARDED` and the proxy tunnel cap to 16 and the job socket cap to 24 for every job, since the layers share one constant each and the caps are resource limits, not a host boundary. Log from the install forwarder only, so the agent path keeps its bytes-only relay.
+- Answer: raise the install forwarder and the proxy tunnel cap to 16 and the job socket cap to 24; the agent forwarder keeps 4. The caps are resource limits, not a host boundary. Log from the install forwarder only, so the agent path keeps its bytes-only relay.
 - By: agent. Record: ADR-0124 amendment 2026-11-28.

@@ -16,6 +16,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -166,15 +167,24 @@ fn read_spec(path: &Path) -> Result<SpecFile, AgentExecError> {
     Ok(spec)
 }
 
-/// Most connections the forwarder serves at once.
-///
-/// It equals the default tunnel cap of the proxy, so the forwarder never holds more Job socket
-/// slots than the proxy will serve. A tool install opens a download per toolchain component and
-/// keeps pooled connections open, so a cap of four closed the fifth connection unread.
-pub const MAX_FORWARDED: usize = 16;
+/// Most connections the agent forwarder serves at once. It equals the tunnel cap the proxy
+/// held before the install needed more.
+pub const MAX_FORWARDED: usize = 4;
 
-/// Most distinct hosts one reporting forwarder remembers. Later hosts are neither stored nor
-/// reported.
+/// Most connections the install forwarder serves at once.
+///
+/// A tool install opens a download per toolchain component and keeps pooled connections open, so
+/// a cap of four closed the fifth connection unread. It equals the proxy tunnel cap.
+pub const MAX_INSTALL_FORWARDED: usize = 16;
+
+/// Most bytes a reporting forwarder buffers while it waits for the end of the `CONNECT` line.
+const MAX_HEAD_BYTES: usize = 8 * 1024;
+
+/// Fewest reply bytes that decide whether the proxy said `200`: the length of `HTTP/1.1 200`.
+const REPLY_PREFIX_BYTES: usize = 12;
+
+/// Most distinct (kind, host) pairs one reporting forwarder remembers. Later pairs are neither
+/// stored nor reported, after one [`EgressEvent::Suppressed`].
 const MAX_REPORTED_HOSTS: usize = 64;
 
 /// What a reporting [`Forwarder`] saw of a connection the proxy did not carry.
@@ -189,24 +199,42 @@ pub enum EgressEvent<'a> {
     Dropped(&'a str),
     /// The forwarder held its connection cap and closed a connection unread.
     AtCap,
+    /// The host budget is spent, so further hosts go unreported.
+    Suppressed,
 }
 
 /// Receives an [`EgressEvent`] once per host and forwarder.
 pub type EgressReport = Arc<dyn Fn(EgressEvent<'_>) + Send + Sync>;
 
 struct Reporter {
-    seen: Mutex<HashSet<String>>,
+    seen: Mutex<HashSet<(bool, String)>>,
+    at_cap: AtomicBool,
+    suppressed: AtomicBool,
     sink: EgressReport,
 }
 
 impl Reporter {
     fn note(&self, event: EgressEvent<'_>) {
-        let key = match event {
-            EgressEvent::Refused(host) | EgressEvent::Dropped(host) => host,
-            EgressEvent::AtCap => "",
+        let (refused, host) = match event {
+            EgressEvent::Refused(host) => (true, host),
+            EgressEvent::Dropped(host) => (false, host),
+            EgressEvent::AtCap => {
+                if !self.at_cap.swap(true, Ordering::Relaxed) {
+                    (self.sink)(event);
+                }
+                return;
+            }
+            EgressEvent::Suppressed => return,
         };
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.len() >= MAX_REPORTED_HOSTS || !seen.insert(key.to_owned()) {
+        if seen.len() >= MAX_REPORTED_HOSTS {
+            drop(seen);
+            if !self.suppressed.swap(true, Ordering::Relaxed) {
+                (self.sink)(EgressEvent::Suppressed);
+            }
+            return;
+        }
+        if !seen.insert((refused, host.to_owned())) {
             return;
         }
         drop(seen);
@@ -217,20 +245,47 @@ impl Reporter {
 struct Watch<'a> {
     reporter: &'a Reporter,
     host: String,
+    reply: Vec<u8>,
+    armed: bool,
 }
 
-impl Watch<'_> {
-    fn first_reply(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            self.reporter.note(EgressEvent::Dropped(&self.host));
-        } else if !bytes.starts_with(b"HTTP/1.1 200") {
+impl<'a> Watch<'a> {
+    const fn new(reporter: &'a Reporter, host: String) -> Self {
+        Self {
+            reporter,
+            host,
+            reply: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn first_reply(&mut self, bytes: &[u8]) {
+        if !self.armed {
+            return;
+        }
+        let room = REPLY_PREFIX_BYTES.saturating_sub(self.reply.len());
+        self.reply
+            .extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
+        if self.reply.len() < REPLY_PREFIX_BYTES {
+            return;
+        }
+        self.armed = false;
+        if !(self.reply.starts_with(b"HTTP/1.1 200") || self.reply.starts_with(b"HTTP/1.0 200")) {
             self.reporter.note(EgressEvent::Refused(&self.host));
         }
     }
 }
 
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.reporter.note(EgressEvent::Dropped(&self.host));
+        }
+    }
+}
+
 fn connect_host(head: &[u8]) -> Option<String> {
-    let line = head.split(|byte| *byte == b'\r').next()?;
+    let line = head.split(|byte| matches!(byte, b'\r' | b'\n')).next()?;
     let mut words = std::str::from_utf8(line).ok()?.split(' ');
     if words.next()? != "CONNECT" {
         return None;
@@ -282,6 +337,16 @@ pub const TELEMETRY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_TELEMETRY_CONNECTION_BYTES: u64 = 16 * 1024 * 1024;
 
 impl ForwardLimits {
+    /// The bounds of the install forwarder: [`MAX_INSTALL_FORWARDED`] connections.
+    #[must_use]
+    pub const fn install() -> Self {
+        Self {
+            max_connections: MAX_INSTALL_FORWARDED,
+            idle_timeout: FORWARD_IDLE_TIMEOUT,
+            max_bytes: None,
+        }
+    }
+
     /// The bounds of the telemetry forwarder.
     #[must_use]
     pub const fn telemetry() -> Self {
@@ -413,6 +478,8 @@ impl Forwarder {
             max_bytes: limits.max_bytes,
             report: report.map(|sink| Reporter {
                 seen: Mutex::default(),
+                at_cap: AtomicBool::new(false),
+                suppressed: AtomicBool::new(false),
                 sink,
             }),
         });
@@ -481,44 +548,63 @@ async fn accept_loop(
     }
 }
 
+async fn read_head(
+    client: &mut TcpStream,
+    head: &mut Vec<u8>,
+    idle: Duration,
+) -> Option<Option<String>> {
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let Ok(Ok(n @ 1..)) = timeout(idle, client.read(&mut chunk)).await else {
+            return None;
+        };
+        head.extend_from_slice(chunk.get(..n)?);
+        if head.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            return Some(connect_host(head));
+        }
+        if head.len() >= MAX_HEAD_BYTES {
+            return Some(None);
+        }
+    }
+}
+
 async fn relay(mut client: TcpStream, dial: &Dial) {
-    let mut head = vec![0_u8; COPY_CHUNK];
-    let (first, watch) = match &dial.report {
+    let mut head = Vec::new();
+    let watch = match &dial.report {
         Some(reporter) => {
-            let Ok(Ok(n @ 1..)) = timeout(dial.idle, client.read(&mut head)).await else {
+            let Some(host) = read_head(&mut client, &mut head, dial.idle).await else {
                 return;
             };
-            let host = connect_host(head.get(..n).unwrap_or_default());
-            (n, host.map(|host| Watch { reporter, host }))
+            host.map(|host| Watch::new(reporter, host))
         }
-        None => (0, None),
+        None => None,
     };
     let upstream = match dial.target {
         Target::Handshake { uid } => connect(&dial.socket, ServiceName::EgressProxy, uid).await,
         Target::Raw => UnixStream::connect(&dial.socket).await,
     };
     let Ok(mut upstream) = upstream else {
-        if let Some(watch) = &watch {
-            watch.first_reply(&[]);
-        }
         return;
     };
-    if first > 0
-        && upstream
-            .write_all(head.get(..first).unwrap_or_default())
-            .await
-            .is_err()
-    {
+    if !head.is_empty() && upstream.write_all(&head).await.is_err() {
         return;
     }
-    pump(client, upstream, dial.idle, dial.max_bytes, watch).await;
+    let carried = u64::try_from(head.len()).unwrap_or(u64::MAX);
+    pump(
+        client,
+        upstream,
+        dial.idle,
+        (dial.max_bytes, carried),
+        watch,
+    )
+    .await;
 }
 
 async fn pump(
     client: TcpStream,
     upstream: UnixStream,
     idle: Duration,
-    max_bytes: Option<u64>,
+    (max_bytes, mut carried): (Option<u64>, u64),
     mut watch: Option<Watch<'_>>,
 ) {
     let (mut client_rd, mut client_wr) = client.into_split();
@@ -526,7 +612,6 @@ async fn pump(
     let mut from_client = vec![0_u8; COPY_CHUNK];
     let mut from_upstream = vec![0_u8; COPY_CHUNK];
     let mut deadline = Instant::now() + idle;
-    let mut carried: u64 = 0;
     loop {
         tokio::select! {
             () = sleep_until(deadline) => return,
@@ -543,7 +628,7 @@ async fn pump(
             }
             read = up_rd.read(&mut from_upstream) => {
                 let n = read.unwrap_or(0);
-                if let Some(watch) = watch.take() {
+                if let Some(watch) = &mut watch {
                     watch.first_reply(from_upstream.get(..n).unwrap_or_default());
                 }
                 if n == 0 {
@@ -864,6 +949,9 @@ fn report_egress(event: EgressEvent<'_>) {
         EgressEvent::AtCap => {
             eprintln!("fleetd tool-install-exec: egress forwarder at its connection cap");
         }
+        EgressEvent::Suppressed => {
+            eprintln!("fleetd tool-install-exec: egress further hosts suppressed");
+        }
     }
 }
 
@@ -892,7 +980,7 @@ pub fn run_tool_install(
         addr,
         socket,
         uid,
-        ForwardLimits::default(),
+        ForwardLimits::install(),
         Arc::new(report_egress),
     )
     .map_err(|err| ToolInstallError::Listen(err.kind()))?;
@@ -1247,6 +1335,40 @@ mod tests {
             assert_eq!(reads_eof(&mut client).await?, REFUSAL);
         }
         assert_eq!(*events.lock().unwrap(), ["Refused(\"blocked.example\")"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connect_written_in_two_parts_names_the_whole_host() -> TestResult {
+        let (rig, events) = reported_rig(Refuse)?;
+        let mut client = rig.client().await?;
+        client.write_all(b"CONNECT static.rust-lang.o").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.write_all(b"rg:443 HTTP/1.1\r\n\r\n").await?;
+        reads_eof(&mut client).await?;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["Refused(\"static.rust-lang.org\")"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_closes_before_the_reply_is_reported_dropped() -> TestResult {
+        let (rig, events) = reported_rig(Hold)?;
+        let mut client = rig.client().await?;
+        client
+            .write_all(b"CONNECT api.github.com:443 HTTP/1.1\r\n\r\n")
+            .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(client);
+        timeout(OUTER, async {
+            while events.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(*events.lock().unwrap(), ["Dropped(\"api.github.com\")"]);
         Ok(())
     }
 
