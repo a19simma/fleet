@@ -840,11 +840,12 @@ impl LoginApi for RealLogins {
 /// directory and its top-level entries that the box user owns to the group with `chmod g+rwX`,
 /// because Claude writes `.credentials.json` with mode 0600. The chmod is not recursive: after a
 /// login has run Jobs, the subdirectories hold files owned by the job user, which the box user
-/// cannot change. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
+/// cannot change. The shell exits when the sign-in succeeded, so the wizard goes on; after a
+/// failed sign-in the shell stays open and shows the error. A [`LoginName`] holds only `a-z`, `0-9` and hyphen, so the name adds no shell
 /// metacharacter.
 fn sign_in_command(name: &LoginName) -> String {
     format!(
-        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +\n"
+        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +; [ \"$s\" -eq 0 ] && exit\n"
     )
 }
 
@@ -1828,9 +1829,41 @@ mod tests {
             assert_eq!(head, format!("d=~/.claude-logins/{name}"));
             assert_eq!(
                 tail,
-                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +\n"
+                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +; [ \"$s\" -eq 0 ] && exit\n"
             );
         }
+        Ok(())
+    }
+
+    fn run_sign_in(claude_exit: i32) -> Result<String, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let claude = bin.join("claude");
+        std::fs::write(&claude, format!("#!/bin/sh\nexit {claude_exit}\n"))?;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        let command = sign_in_command(&LoginName::new("probe")?);
+        let script = format!("{command}echo shell-still-open\n");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", home.path())
+            .env("PATH", path)
+            .output()?;
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    #[test]
+    fn the_shell_closes_after_a_successful_sign_in() -> TestResult {
+        assert_eq!(run_sign_in(0)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn the_shell_stays_open_after_a_failed_sign_in() -> TestResult {
+        assert_eq!(run_sign_in(1)?, "shell-still-open\n");
         Ok(())
     }
 
