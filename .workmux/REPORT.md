@@ -1,4 +1,4 @@
-# Report: fleet box logins remove deletes login files (round 3: review round 2)
+# Report: fleet box logins remove deletes login files (round 4: verify fix)
 
 ## Design
 - `RemoveLoginRequest { name, confirm, force }`. Without `confirm` the server refuses with `INVALID_ARGUMENT`. `dry_run` and `planned` are reserved.
@@ -10,6 +10,12 @@
 - `--force` (needs `--yes`; server rejects force without confirm) removes the row and prints that files stay on unreachable boxes. A sweep may re-list a login whose files still exist.
 - Errors: late Active is ABORTED, storage error after deletes is DATA_LOSS; the CLI text says files may already be deleted.
 - After removal the CLI prints: revoke the token at the provider; deleting files is not a secure erase; per-box backups remain until purged.
+
+## Verify fix (round 4)
+- 12 `login_remove` sqlx tests failed on `fingerprint` NOT NULL: the test fixture `login` inserted a `credentials` row without it. The fixture now sets `fingerprint = ''`, the value `Logins` writes.
+- `every_rpc_in_the_proto_is_classified` failed: `("FleetLogins", "PlanLoginRemoval:scoped")` is now in `CLASSIFIED` and the RPC has a row in ADR-0042.
+- Ran against a throwaway Postgres 17 container (removed afterwards): all 2965 fleet-server tests pass, including the 12 fixed tests, `the_box_limit_outlasts_the_session_limit` and the classification test. fmt and clippy `-D warnings` are clean.
+- The sqlx tests of round 3 therefore now ran for the first time; the migration, advisory lock and `MARK` merge SQL are exercised by them. Still unverified: a live box, and the fleet-cli and fleetd Postgres-backed tests (`mise run verify` was not run).
 
 ## Review round 2 fixes
 | # | Finding | Fix | Test |
@@ -45,7 +51,7 @@ No audit table fits per-box outcomes (`credential_audit` has only put/delete). E
 ## Known limits
 - SEC-003 (plan hash binding plan to confirm): skipped.
 - SEC-004 (busybox `rm` behaviour): skipped.
-- No `DATABASE_URL` and no Postgres binary in this sandbox: every sqlx test of this round (11 `login_remove`, `login_rpc`, `login_jobs`) is unrun. The migration, the advisory lock and the `MARK` array merge SQL are unexecuted. A live box is unverified.
+- A live box is unverified. The Postgres-backed fleet-cli and fleetd tests did not run here.
 - The private-pattern scan has one hit that predates this work, in the fleet-proto envelope_convert test.
 
 ## Decided

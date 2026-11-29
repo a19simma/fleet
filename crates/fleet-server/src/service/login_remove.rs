@@ -554,8 +554,9 @@ mod tests {
 
     async fn login(pool: &PgPool, owner: i64, name: &str, login_box: &str) {
         sqlx::query(
-            "INSERT INTO credentials (user_id, kind, host, label, shape, login_state, login_box, \
-             login_auth) VALUES ($1, 'claude_login', 'claude', $2, 'resident', 'ready', $3, 'token')",
+            "INSERT INTO credentials (user_id, kind, host, label, shape, fingerprint, login_state, \
+             login_box, login_auth) \
+             VALUES ($1, 'claude_login', 'claude', $2, 'resident', '', 'ready', $3, 'token')",
         )
         .bind(owner)
         .bind(name)
