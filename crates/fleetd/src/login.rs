@@ -1113,6 +1113,13 @@ mod tests {
         ) -> Result<tonic::Response<fleet_proto::v1::RemoveLoginReply>, tonic::Status> {
             Err(tonic::Status::unimplemented("test"))
         }
+        async fn plan_login_removal(
+            &self,
+            _: Request<fleet_proto::v1::PlanLoginRemovalRequest>,
+        ) -> Result<tonic::Response<fleet_proto::v1::PlanLoginRemovalReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test"))
+        }
         async fn set_login_cap(
             &self,
             _: Request<fleet_proto::v1::SetLoginCapRequest>,

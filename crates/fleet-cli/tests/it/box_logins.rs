@@ -12,9 +12,9 @@ use fleet_cli::{Cli, CliError, run_with};
 use fleet_proto::v1::fleet_logins_server::{FleetLogins, FleetLoginsServer};
 use fleet_proto::v1::{
     ClaudeLoginInfo, FanoutMode, FanoutTargetInfo, ListLoginFanoutReply, ListLoginFanoutRequest,
-    ListLoginsReply, ListLoginsRequest, LoginFanoutInfo, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SetLoginModeRequest, SyncLoginsReply,
-    SyncLoginsRequest,
+    ListLoginsReply, ListLoginsRequest, LoginFanoutInfo, LoginState, PlanLoginRemovalReply,
+    PlanLoginRemovalRequest, RemoveLoginReply, RemoveLoginRequest, ReportLoginRequest,
+    SetLoginModeRequest, SyncLoginsReply, SyncLoginsRequest,
 };
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -25,6 +25,10 @@ const API_TOKEN: &str = "user-api-token-0123456789";
 #[derive(Clone, Default)]
 struct Stub {
     removed: Arc<Mutex<Vec<String>>>,
+    planned: Arc<Mutex<Vec<String>>>,
+    kept: Vec<String>,
+    old_server: bool,
+    forced: Arc<Mutex<Vec<bool>>>,
     modes: Arc<Mutex<Vec<(String, i32)>>>,
     refuse: Option<tonic::Code>,
 }
@@ -74,8 +78,42 @@ impl FleetLogins for Stub {
                 "client-visible text that must not be echoed",
             ));
         }
-        self.removed.lock().unwrap().push(request.into_inner().name);
-        Ok(Response::new(RemoveLoginReply {}))
+        let request = request.into_inner();
+        assert!(request.confirm, "the CLI never removes without confirm");
+        self.removed.lock().unwrap().push(request.name);
+        self.forced.lock().unwrap().push(request.force);
+        Ok(Response::new(if self.kept.is_empty() {
+            RemoveLoginReply {
+                boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
+                kept: Vec::new(),
+                removed: true,
+            }
+        } else {
+            RemoveLoginReply {
+                boxes: vec!["sbx-1".to_owned()],
+                kept: self.kept.clone(),
+                removed: request.force,
+            }
+        }))
+    }
+
+    async fn plan_login_removal(
+        &self,
+        request: Request<PlanLoginRemovalRequest>,
+    ) -> Result<Response<PlanLoginRemovalReply>, Status> {
+        if self.old_server {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        if let Some(code) = self.refuse {
+            return Err(Status::new(
+                code,
+                "client-visible text that must not be echoed",
+            ));
+        }
+        self.planned.lock().unwrap().push(request.into_inner().name);
+        Ok(Response::new(PlanLoginRemovalReply {
+            boxes: vec!["sbx-1".to_owned(), "sbx-2".to_owned()],
+        }))
     }
 
     async fn set_login_cap(
@@ -174,14 +212,126 @@ async fn the_list_keeps_the_four_old_columns_and_adds_the_usage_after_them()
 }
 
 #[tokio::test]
-async fn remove_sends_the_name_and_says_how_to_delete_the_files()
+async fn remove_with_yes_deletes_on_every_box_and_names_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub::default();
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    result.unwrap();
+    assert_eq!(*stub.removed.lock().unwrap(), vec!["work".to_owned()]);
+    assert!(out.contains("on sbx-1, sbx-2"), "{out}");
+    assert!(out.contains("removed login work"), "{out}");
+    assert!(!out.contains("files stay"), "{out}");
+    assert!(out.contains("revoke the token at the provider"), "{out}");
+    assert!(out.contains("not a secure erase"), "{out}");
+    assert_eq!(*stub.forced.lock().unwrap(), vec![false]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_against_an_old_server_refuses_before_any_removal_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        old_server: true,
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("server too old, upgrade"), "{text}");
+    assert!(!out.contains("removed login"), "{out}");
+    assert_eq!(stub.planned.lock().unwrap().len(), 0);
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_with_force_removes_the_row_and_says_the_files_stay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        kept: vec!["own-1".to_owned()],
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub.clone(), &["remove", "work", "--yes", "--force"]).await?;
+    result.unwrap();
+    assert!(out.contains("kept the files on own-1"), "{out}");
+    assert!(out.contains("removed login work"), "{out}");
+    assert!(
+        out.contains("the files stay on the boxes listed above"),
+        "{out}"
+    );
+    assert_eq!(*stub.forced.lock().unwrap(), vec![true]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_with_force_but_no_yes_is_a_usage_error_before_any_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub::default();
+    let parsed = run_box(stub.clone(), &["remove", "work", "--force"]).await;
+    assert!(parsed.is_err());
+    assert_eq!(stub.planned.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_maps_a_late_job_and_a_late_store_failure_to_fixed_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (code, needle) in [
+        (tonic::Code::Aborted, "files may already be deleted"),
+        (tonic::Code::DataLoss, "files may already be deleted"),
+    ] {
+        let stub = Stub {
+            refuse: Some(code),
+            ..Stub::default()
+        };
+        let (result, _) = run_box(stub, &["remove", "work", "--yes"]).await?;
+        let text = result.unwrap_err().to_string();
+        assert!(text.contains(needle), "{text}");
+        assert!(!text.contains("client-visible"), "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_without_yes_lists_the_boxes_and_deletes_nothing()
 -> Result<(), Box<dyn std::error::Error>> {
     let stub = Stub::default();
     let (result, out) = run_box(stub.clone(), &["remove", "work"]).await?;
-    result.unwrap();
-    assert_eq!(*stub.removed.lock().unwrap(), vec!["work".to_owned()]);
-    assert!(out.contains("removed login work"), "{out}");
-    assert!(out.contains("rm -rf ~/.claude-logins/work"), "{out}");
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("run again with --yes"), "{text}");
+    assert!(out.contains("login work: delete"), "{out}");
+    assert!(out.contains("sbx-1, sbx-2"), "{out}");
+    assert_eq!(stub.planned.lock().unwrap().len(), 1);
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_reports_the_boxes_that_kept_their_files_and_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        kept: vec!["own-1".to_owned()],
+        ..Stub::default()
+    };
+    let (result, out) = run_box(stub, &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("login kept"), "{text}");
+    assert!(out.contains("kept the files on own-1"), "{out}");
+    assert!(!out.contains("removed login"), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_of_a_login_with_active_jobs_ends_with_fixed_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        refuse: Some(tonic::Code::FailedPrecondition),
+        ..Stub::default()
+    };
+    let (result, _) = run_box(stub.clone(), &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("queued or running jobs"), "{text}");
+    assert!(!text.contains("client-visible"), "{text}");
+    assert_eq!(stub.removed.lock().unwrap().len(), 0);
     Ok(())
 }
 

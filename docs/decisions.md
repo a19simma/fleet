@@ -2093,3 +2093,44 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: new exit codes or keep 1; raw line or one base64 line; filter denylist or allowlist; clap `requires` or a runtime check for `--as-admin -c`.
 - Answer: 124 timeout, 125 output cap, 126 no status; one base64 `eval` line with a start marker that drops the echo; the output filter becomes an allowlist; `--as-admin -c` is a runtime usage error in `run`, since clap cannot require one of two arguments conditionally. The protocol has no close frame, so the CLI drops the stream, which the server already ends as a client close.
 - By: agent. Replaces the bounds answer of the entry above where they differ. Record: ADR-0096 amendment 2026-11-28.
+### 2026-11-28: Does `fleet box logins remove` delete the login files on the boxes?
+- Why it arose: the user asked for it after a removed login left `~/.claude-logins/<name>` behind, `fleet box setup` found the stale files, skipped the sign-in and its smoke jobs failed with `Not logged in`. This replaces the 2026-11-23 answer to "does `fleet box logins remove` delete the directory through the box shell?" (print the command).
+- Options: type `rm -rf` into a user shell (the 2026-11-23 rejection); a server-initiated shell session that runs a fixed script on the box; a fleetd poll that learns of pending removals.
+- Answer: the server-initiated session, a new `LoginRemove` target next to `LoginDerive` and `LoginInstall` (ADR-0121). It reuses the relay, the session slot and the audit row, needs no terminal, and runs as the box user, who owns the files. A poll would need a new RPC and wait up to 30 minutes.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: What does `RemoveLogin` do when a box cannot delete?
+- Why it arose: an Own Box has no relay, and a managed box can be offline, busy or paused.
+- Options: remove the row anyway and report the boxes; keep the row and report the boxes.
+- Answer: keep the row, the fan-out state and the cached status, and return the boxes in `kept`. A removed row returns with the next sweep while a directory exists, and the user learns which box needs a fix. A repeat run succeeds on the boxes already done. Boxes in `gone` or `failed_start` are skipped.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: What happens to backups of the login?
+- Why it arose: the handoff asked to delete backups unless `--keep-backup` is given.
+- Options: purge every backup of the boxes that held the login; rewrite the archives without the login; leave them and say so.
+- Answer: leave them. A backup is one archive of every login of a box, encrypted to a certificate the server holds no private key for (ADR-0131), so it cannot be edited, and purging it would delete the other logins' backups, which the user did not ask for. The command prints the pointer to `fleet box backup list` and `fleet box backup purge`. No `--keep-backup` flag exists, since nothing is deleted by default.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: How does the command confirm?
+- Why it arose: the handoff asks for a fixed prompt naming the login and the boxes unless `--yes` is given.
+- Options: an interactive y/N prompt; refuse without `--yes` after printing the boxes, as `fleet box backup purge` does.
+- Answer: the purge idiom. It works without a terminal, a prompt answer cannot be piped by accident, and one dry-run RPC names the boxes.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: How does `RemoveLogin` stay safe against old clients, old servers and a Job that starts mid-removal?
+- Why it arose: review found that a `dry_run` flag defaults to execute, so an old server ignores it and deletes the row, an old client skips the plan, and a Job could enqueue between the active check and the row delete.
+- Options: keep `dry_run`; invert it into `confirm`; a durable `removing` state on the row.
+- Answer: `confirm` (default plan only) and a separate read-only `PlanLoginRemoval` RPC. A plan sent as a `RemoveLogin` is a real removal on an old server, so an old server answers the new RPC `UNIMPLEMENTED` and the new CLI refuses before any removal call. A `RemoveLogin` without `confirm` is `INVALID_ARGUMENT`. The row carries `login_removing_at`, set under a row lock with the active check inside; enqueue, claim, the fan-out scheduler and `ReportLogin` upserts refuse or skip a removing login. A late Job or store failure clears the state and says files may already be deleted. Known limits: an old CLI against a new server sees a plan and prints "removed" (it deletes nothing); the plan hash and a busybox `rm` hardening are not built.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: What can finish a removal that a box cannot complete?
+- Why it arose: an Own Box can never delete through the relay, so a removal that needs every box could never finish.
+- Options: no way out; a re-run only; `--force` that removes the row and reports the boxes that keep files.
+- Answer: a re-run deletes on the pending boxes; `--force` (with `--yes`) removes the row and states which boxes keep files. A sweep may list the login again while such a directory exists. Boxes that are not `ready` count as unreachable for `--force`.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-28: How do two removals of one login, an Own Box name and a lost box behave?
+- Why it arose: round 2 of review found that two confirms overwrote each other's pending list, `own-` names were told from managed boxes by prefix, a `lost` box pended forever, and a sweep could drop a removing row.
+- Options: a lease on `login_removing_at`; a transaction-scoped advisory lock per user and login for the whole run; keep as is.
+- Answer: the advisory lock, since a lease cannot tell a live run from a finished one and a re-run must not wait. The lock lives in a transaction, so it goes when the server dies. Own Boxes resolve through `own_box` of the same owner. `lost` is dropped like `gone`. `SyncLogins` skips a removing row. A failed run clears the pending list with the state.
+- By: agent. Record: ADR-0112 amendment 2026-11-28.

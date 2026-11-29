@@ -1,46 +1,54 @@
-# Report: `fleet exec --command`
+# Report: fleet box logins remove deletes login files (round 3: review round 2)
 
-Status: built, verified locally (fmt, clippy, fleet-cli tests without DATABASE_URL). Not run against a live box.
+## Design
+- `RemoveLoginRequest { name, confirm, force }`. Without `confirm` the server refuses with `INVALID_ARGUMENT`. `dry_run` and `planned` are reserved.
+- The plan is its own read-only RPC `PlanLoginRemoval(name)`, listed in `READ_RPCS`. The CLI calls it first. An old server answers `UNIMPLEMENTED` and the CLI refuses with "server too old, upgrade" before any `RemoveLogin` call, so nothing changes. The CLI sends `confirm = true` only with `--yes`.
+- Durable `removing` state: `credentials.login_removing_at` and `login_removing_boxes` (migration 0084). Set in one transaction (row `FOR UPDATE`, active-job check inside) before any box is touched; fan-out rows deleted in the same transaction.
+- While removing: enqueue returns `LoginNotReady`, claim skips the login, fan-out upsert/due/authorise/gated skip it, `report_login` leaves the row unchanged.
+- Per-box deletes run concurrently (4 at a time), 30 s limit each.
+- Kept boxes (unreachable, shell off, Own Box, lost/stopped): row stays in `removing`, pending boxes persisted; a re-run retries only those. Failure with the row kept clears the state.
+- `--force` (needs `--yes`; server rejects force without confirm) removes the row and prints that files stay on unreachable boxes. A sweep may re-list a login whose files still exist.
+- Errors: late Active is ABORTED, storage error after deletes is DATA_LOSS; the CLI text says files may already be deleted.
+- After removal the CLI prints: revoke the token at the provider; deleting files is not a secure erase; per-box backups remain until purged.
 
-## Flag design
-- `-c, --command <CMD>`: runs one line in the existing shell session. The CLI sends `<CMD>\nexit\n` as the typed-ahead input (bare `exit` keeps the last status) and exits with the shell's status.
-- `--timeout <SECS>`: needs `--command`, default 60, range 1 to 600.
-- Needs no terminal, never starts the picker. Several targets without `--box` or a job id refuse with fixed text. `--box <name>` selects that box's home even when Jobs run in it.
-- Command must be non-empty, at most 16 KiB, no NUL (fixed texts).
-- `--as-admin`, `--raw-output`, the filter and the audit row are unchanged. No proto or server change.
-- Terminal reset sequence is not written in command mode.
+## Review round 2 fixes
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | new CLI plans through `RemoveLogin`, a real removal on an old server | `PlanLoginRemoval` RPC, `UNIMPLEMENTED` refuses | cli `remove_against_an_old_server_refuses_before_any_removal_call`; server `planning_a_removal_lists_the_boxes_and_changes_nothing`, `a_removal_without_confirm_is_refused_and_changes_nothing` |
+| 2 | `BOX_LIMIT` = `SESSION_LIMIT` cancels `run_internal` early | `BOX_LIMIT` = `SESSION_LIMIT` + 5 s | `the_box_limit_outlasts_the_session_limit` |
+| 3 | `lost` box pends forever | `lost` dropped like `gone`, `failed_start` | `a_lost_box_is_dropped_and_does_not_pend` |
+| 4 | `SyncLogins` deletes a removing row | `login_removing_at IS NULL` guard in `SYNC` | `a_sync_keeps_a_removing_login_and_its_pending_boxes` |
+| 5 | concurrent confirms | transaction-scoped advisory lock per user and login for the whole run, `ABORTED` when held; `MARK` merges pending lists in SQL | `a_second_removal_of_the_same_login_is_refused_while_one_runs` |
+| 6 | `CLEAR` leaves pending boxes | `CLEAR` also sets `login_removing_boxes = '{}'` | assertion in the late-job test |
+| 7 | pend error fails a forced removal | the error is logged and the row delete follows when it will run | none: needs a store fault injected between two statements |
+| 8 | SEC-005 claim race | `begin` recounts active jobs after the mark commits and clears on a hit. Claim code read: it takes no row lock, but a claim only turns a QUEUED Job into RUNNING, and the first count already refuses any QUEUED or RUNNING Job; submit takes `FOR SHARE`. The recount covers a Job requeued between the count and the commit | none: needs a Job injected between commit and recount |
+| 9 | SEC-006 own-prefix by name | Own Box resolved through `own_box` of the same owner; an `own-` name without a row is dropped | `an_own_box_keeps_its_files_until_force_removes_the_row`, `an_own_prefixed_name_without_an_own_box_row_is_dropped` |
 
-## Bounds
-- Wall clock: `tokio::time::timeout` around the relay loop; ends the session, exit 1, fixed text.
-- Output: `SHELL_FRAME_MAX` per frame (existing), 1 MiB total after the filter; the cut part is written, then exit 1 with fixed text on stderr.
+Other deleters of a login row: `Logins::remove` has no caller outside tests and stays unguarded. The generic `DeleteCredential` tombstones or deletes only kinds that `CredentialKind` knows, which excludes `claude_login`; tombstoning applies to GitHub App rows only.
 
-## Tests (`crates/fleet-cli/src/exec.rs`)
-- happy path: output streamed, command and `exit` sent, exit status 3 returned.
-- timeout refusal, output cap refusal, several-targets refusal (and `--box` picks the home).
+An old CLI against this server is now refused with `INVALID_ARGUMENT` instead of printing "removed" with nothing deleted. The earlier known limit is gone.
 
-## Docs
-ADR-0096 amended (status line, one bullet), `docs/adr/README.md` row, `docs/decisions.md` entry, `docs/rust-probe-runbook.md`.
+## Audit
+No audit table fits per-box outcomes (`credential_audit` has only put/delete). Each box outcome is logged at warn with user id, login, box name and error class.
 
-## Call for a box named `sbx-f2aa54`
-```nu
-fleet exec --box sbx-f2aa54 -c 'claude auth status' --timeout 30
-fleet exec --box sbx-f2aa54 -c 'ls ~/.claude-logins'
-```
-Add `--as-admin` for another user's box. In this repo, `mise run fleet exec --box sbx-f2aa54 -c '...'`.
+## Tests
+| Test | Result |
+|---|---|
+| fleet-cli `box_logins`, `submit_platform` (24, incl. old-server refusal before any removal call) | pass |
+| fleet-server lib, non-DB filter (6: box limit, client-open refusal, RPC classification) | pass |
+| fleetd (2582 pass, 2 skipped, 5 fail) | 2 fail on `DATABASE_URL`; 3 fail because this sandbox has no `kill` binary (`bg_command` x2, `runner::a_setsid_descendant...`); fleetd changed only by a trait stub |
+| doc tests | 0 tests, pass |
+| fleet-server `login_remove` (10 sqlx: happy, active job, late job, partial then re-run, remover None, Own Box force, lost box, hung box, plan, unreachable) | not run, needs DATABASE_URL |
+| fleet-server `login_rpc`, `login_jobs` (plan without confirm, force without confirm, force with kept box, submit refused, claim skipped) | not run, needs DATABASE_URL |
+| fmt, clippy `-D warnings` | clean |
 
-## Not verified
-- Live box: the output includes the PTY echo of the command, the prompt and the `exit` line. Whether the box shell prints anything else (a banner, a motd) is unknown.
-- Command and `exit` go out after the shell's first output or after 5 s of silence (existing typed-ahead rule).
-- A bare `exit` keeping the status holds for bash and POSIX shells; not tried on the box shell.
-- Windows: `fleet exec` stays unix only.
+## Known limits
+- SEC-003 (plan hash binding plan to confirm): skipped.
+- SEC-004 (busybox `rm` behaviour): skipped.
+- No `DATABASE_URL` and no Postgres binary in this sandbox: every sqlx test of this round (11 `login_remove`, `login_rpc`, `login_jobs`) is unrun. The migration, the advisory lock and the `MARK` array merge SQL are unexecuted. A live box is unverified.
+- The private-pattern scan has one hit that predates this work, in the fleet-proto envelope_convert test.
 
-## Review round 2 (all seven findings fixed)
-1. Exit codes: `CliError::TimedOut` 124, `OutputCapped` 125, `ShellKilled` 126 (no status); `ShellExit(n)` is the command's status. In `--help`. Test through `exit_code()`.
-2. Command line: `stty -echo; printf '%s%s' FLEET START; eval "$(printf %s <b64> | base64 -d)" </dev/null; s=$?; exit $s; exit $s`. Checked locally with bash and dash against quotes, heredoc and a non-zero status. Control bytes other than tab and newline refused; max 2400 bytes, line under 3500 (tested).
-3. Timeout and cap drop the stream. The proto has no close frame; the server ends a dropped stream as `ClientClosed` (`service/shell.rs`). Tests assert the stub server saw the stream end. The clock starts at the open call and the relay gets the remainder.
-4. `--as-admin -c` needs `--box` or a job id (runtime usage error: clap cannot express either-or). `--box` conflicts with a job id. `--box` with no home entry refuses with "box not found or not ready".
-5. Echo before the start marker is dropped. `--help` says stderr is merged and lines end in CRLF.
-6. Reset written when stdout is a terminal. Cap cuts on a char and escape boundary. Output filter is an allowlist.
-7. Tests added for each listed case; the command tests use a stub that replies after it receives the command line, with no sleep offsets. `--help` warns about secrets.
-
-Not verified: a live box (start marker, `base64` and `stty` present on the box image, PTY line length). The open-call clock has no test.
+## Decided
+- Warn log in place of an audit row.
+- Pending boxes stored on the row so a re-run survives the fan-out delete.
+- `clear` keeps the pending list; deletes are idempotent.

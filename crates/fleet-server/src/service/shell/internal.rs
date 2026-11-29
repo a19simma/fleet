@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use fleet_core::{DERIVED_CREDENTIAL_MAX, DerivedCredential, LoginName};
 use fleet_proto::v1::{
-    ShellEnded, ShellLoginDerive, ShellLoginInstall, ShellRelayFrame, ShellStart, ShellTarget,
-    shell_relay_frame, shell_target,
+    ShellEnded, ShellLoginDerive, ShellLoginInstall, ShellLoginRemove, ShellRelayFrame, ShellStart,
+    ShellTarget, shell_relay_frame, shell_target,
 };
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -29,6 +29,7 @@ const ROWS: u32 = 24;
 enum Role<'a> {
     Derive,
     Install(&'a DerivedCredential),
+    Remove,
 }
 
 impl ShellRelay {
@@ -85,7 +86,7 @@ impl ShellRelay {
                     let clean = ended.exit_code == Some(0);
                     let reason = EndReason::of_box(ended.reason);
                     return match (clean, role, frame) {
-                        (true, Role::Install(_), None) => (reason, Ok(None)),
+                        (true, Role::Install(_) | Role::Remove, None) => (reason, Ok(None)),
                         (true, Role::Derive, Some(mut data)) => {
                             (reason, Ok(Some(std::mem::take(&mut *data))))
                         }
@@ -144,6 +145,9 @@ impl ShellRelay {
                             login: login.as_str().to_owned(),
                         }),
                         Role::Install(_) => shell_target::Target::LoginInstall(ShellLoginInstall {
+                            login: login.as_str().to_owned(),
+                        }),
+                        Role::Remove => shell_target::Target::LoginRemove(ShellLoginRemove {
                             login: login.as_str().to_owned(),
                         }),
                     }),
@@ -231,6 +235,28 @@ pub struct Scheduler {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+impl super::super::login_remove::LoginRemover for ShellRelay {
+    fn remove(
+        &self,
+        owner_id: i64,
+        box_id: i64,
+        login: &LoginName,
+    ) -> impl Future<Output = Result<(), SessionError>> + Send {
+        let login = login.clone();
+        async move {
+            self.run_internal(
+                owner_id,
+                box_id,
+                &login,
+                Role::Remove,
+                crate::fanout::SESSION_LIMIT,
+            )
+            .await
+            .map(|_| ())
+        }
     }
 }
 

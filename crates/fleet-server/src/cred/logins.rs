@@ -33,8 +33,10 @@ const OWNED_OWN_BOX: &str = "\
 SELECT id FROM own_box WHERE name = $1 AND owner_user_id = $2 AND state = 'enrolled' FOR SHARE";
 
 const EXISTING: &str = "\
-SELECT id, tombstoned_at IS NOT NULL FROM credentials \
+SELECT id, tombstoned_at IS NOT NULL, login_removing_at IS NOT NULL FROM credentials \
 WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' AND label = $2 FOR UPDATE";
+
+const BY_ID: &str = concat!("SELECT ", row_columns!(), " FROM credentials WHERE id = $1");
 
 const COUNT: &str = "\
 SELECT count(*) FROM credentials \
@@ -89,8 +91,8 @@ AND label = $2";
 
 const SYNC: &str = "\
 DELETE FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
-AND tombstoned_at IS NULL AND login_state IN ('ready', 'auth_failed') AND label <> ALL($2) \
-AND login_box = $3";
+AND tombstoned_at IS NULL AND login_removing_at IS NULL \
+AND login_state IN ('ready', 'auth_failed') AND label <> ALL($2) AND login_box = $3";
 
 const USAGE: &str = "\
 SELECT j.claude_login, \
@@ -536,16 +538,21 @@ async fn write(
     expires: Option<i64>,
     auth: Option<LoginAuthKind>,
 ) -> Result<Fields, LoginError> {
-    let existing: Option<(i64, bool)> = sqlx::query_as(EXISTING)
+    let existing: Option<(i64, bool, bool)> = sqlx::query_as(EXISTING)
         .bind(user_id)
         .bind(name.as_str())
         .fetch_optional(&mut **tx)
         .await
         .map_err(storage)?;
     match existing {
-        Some((_, true)) => Err(LoginError::NameTaken),
+        Some((_, true, _)) => Err(LoginError::NameTaken),
+        Some((id, false, true)) => sqlx::query_as(BY_ID)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(storage),
         Some(_) if state == LoginStateKind::Pending => Err(LoginError::NameTaken),
-        Some((id, false)) => sqlx::query_as(UPDATE)
+        Some((id, false, false)) => sqlx::query_as(UPDATE)
             .bind(id)
             .bind(state.as_str())
             .bind(expires)

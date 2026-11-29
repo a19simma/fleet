@@ -104,6 +104,48 @@ async fn submit_refuses_a_login_that_is_not_ready(pool: PgPool) {
     assert_eq!(job_count(&pool).await, 0);
 }
 
+async fn mark_removing(pool: &PgPool, name: &str) {
+    sqlx::query("UPDATE credentials SET login_removing_at = now() WHERE label = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test]
+async fn submit_refuses_a_login_that_is_being_removed(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    login(&pool, alice, "work", "ready").await;
+    mark_removing(&pool, "work").await;
+    let err = store
+        .submit_job_for(Some(alice), &submit("a", "work"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::LoginNotReady), "{err:?}");
+    assert_eq!(job_count(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_login_that_is_being_removed_is_not_claimed(pool: PgPool) {
+    let store = store(&pool).await;
+    let alice = user(&pool, "alice").await;
+    login(&pool, alice, "work", "ready").await;
+    store
+        .submit_job_for(Some(alice), &submit("a", "work"))
+        .await
+        .unwrap();
+    let alices = managed_box(&pool, alice).await;
+    mark_removing(&pool, "work").await;
+    assert!(
+        store
+            .claim_job_for(&alices, Some(alice))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[sqlx::test]
 async fn only_the_owners_managed_box_claims_a_login_job(pool: PgPool) {
     let store = store(&pool).await;

@@ -17,7 +17,7 @@ ADR-0087 puts each Claude login in `~/.claude-logins/<name>/` on the User's home
 - **Owner binding.** `ReportLogin` accepts only the box token of the box's owner. A token of another User's box is refused and the row stays unchanged.
 - **Listing.** `ListLogins` and `fleet box logins` print name, state, expiry and, after ADR-0112, the Jobs running now and the Jobs, tokens and estimated cost of the last 24 hours. Every printed server field goes through `Scrub`.
 - **Report rules.** Inferred, not part of the design: a report for an existing name updates state, check time and expiry. A `pending` report for an existing name is refused as a name collision. A `ready` or `auth_failed` report for a new name creates the row, subject to the cap. The row lives in `credentials` with `host = 'claude'` and the name in `label`. `ListCredentials` skips `claude_login` rows. Pool membership of a login (ADR-0086) is not built.
-- **Removal.** Removing a login removes the row. Removing the directory is a Box shell action by the User. `fleet box logins remove` deletes the row and prints the command that removes the directory (ADR-0112). A sweep also removes a row whose directory is gone (ADR-0112).
+- **Removal.** Removing a login removes the row. `fleet box logins remove` deletes the directory on every ready managed box that holds the login, then the row, and keeps the row when a box cannot delete (ADR-0112, amended 2026-11-28). A sweep also removes a row whose directory is gone (ADR-0112).
 
 ## Alternatives rejected
 
@@ -38,4 +38,4 @@ Own boxes report logins the same way. Whether the registry gates on the `sbx-` c
 
 ## Amendment 2026-11-23 (ADR-0112)
 
-`SyncLogins` removes a `ready` or `auth_failed` row whose directory fleetd did not find. `RemoveLogin` and `fleet box logins remove` delete a row on request. `ListLogins` carries usage figures per login.
+`SyncLogins` removes a `ready` or `auth_failed` row whose directory fleetd did not find. `RemoveLogin` and `fleet box logins remove` delete the login directory on its boxes and then the row on request. `ListLogins` carries usage figures per login.

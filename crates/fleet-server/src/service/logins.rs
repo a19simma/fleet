@@ -10,13 +10,15 @@ use fleet_core::{LoginName, MAX_LOGIN_SYNC_NAMES};
 use fleet_proto::v1::fleet_logins_server::FleetLogins;
 use fleet_proto::v1::{
     ClaudeLoginInfo, FanoutMode, FanoutTargetInfo, ListLoginFanoutReply, ListLoginFanoutRequest,
-    ListLoginsReply, ListLoginsRequest, LoginAuth, LoginFanoutInfo, LoginState, RemoveLoginReply,
-    RemoveLoginRequest, ReportLoginRequest, SetLoginCapRequest, SetLoginModeRequest,
-    SyncLoginsReply, SyncLoginsRequest,
+    ListLoginsReply, ListLoginsRequest, LoginAuth, LoginFanoutInfo, LoginState,
+    PlanLoginRemovalReply, PlanLoginRemovalRequest, RemoveLoginReply, RemoveLoginRequest,
+    ReportLoginRequest, SetLoginCapRequest, SetLoginModeRequest, SyncLoginsReply,
+    SyncLoginsRequest,
 };
 use tonic::{Request, Response, Status};
 
 use super::FleetService;
+use super::login_remove::RemoveError;
 use crate::auth::{BoxCaller, Caller, Credential};
 use crate::cred::logins::{
     LoginAuthKind, LoginError, LoginRow, LoginStateKind, LoginUsage, Logins, MAX_EXPIRES_MS,
@@ -47,6 +49,23 @@ pub const LOGIN_EXPIRY_INVALID: &str = "login expiry is not valid";
 /// `NOT_FOUND` text when the user has no login of the removed name.
 pub const LOGIN_NOT_FOUND: &str = "login not found";
 
+/// `FAILED_PRECONDITION` text when `RemoveLogin` finds a queued or running Job of the login.
+pub const LOGIN_ACTIVE_JOBS: &str = "login has queued or running jobs";
+
+/// `ABORTED` text when a Job of the login started after its files were already deleted on some
+/// boxes. The row stays and the login takes Jobs again.
+pub const LOGIN_ACTIVE_LATE: &str =
+    "a job started during the removal: files may already be deleted, the login stays";
+
+/// `DATA_LOSS` text when the store failed after some boxes deleted their files.
+pub const LOGIN_STORE_LATE: &str = "login store error: files may already be deleted";
+
+/// `INVALID_ARGUMENT` text for a `RemoveLogin` without `confirm`.
+pub const LOGIN_CONFIRM_NEEDED: &str = "removing a login needs confirm";
+
+/// `ABORTED` text when another removal of the same login is running.
+pub const LOGIN_REMOVAL_RUNNING: &str = "another removal of this login is running";
+
 /// `INVALID_ARGUMENT` text for a cap outside 1 to `MAX_LOGIN_JOBS`.
 pub const LOGIN_CAP_INVALID: &str = "login job cap must be 1 to 8";
 
@@ -56,6 +75,17 @@ pub const LOGIN_OAUTH_CAP: &str =
 
 /// `INTERNAL` text when the login store fails.
 pub const LOGIN_STORE_FAILED: &str = "login store error";
+
+fn remove_status(error: RemoveError) -> Status {
+    match error {
+        RemoveError::NotFound => Status::not_found(LOGIN_NOT_FOUND),
+        RemoveError::Active => Status::failed_precondition(LOGIN_ACTIVE_JOBS),
+        RemoveError::ActiveLate => Status::aborted(LOGIN_ACTIVE_LATE),
+        RemoveError::Running => Status::aborted(LOGIN_REMOVAL_RUNNING),
+        RemoveError::Storage => Status::internal(LOGIN_STORE_FAILED),
+        RemoveError::StorageLate => Status::data_loss(LOGIN_STORE_LATE),
+    }
+}
 
 fn status_of(err: LoginError) -> Status {
     match err {
@@ -270,12 +300,37 @@ impl FleetLogins for FleetService {
         let user = user_of(&request)?;
         let name = LoginName::new(&request.get_ref().name)
             .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
-        Logins::new(self.store.pool().clone())
-            .remove(user, &name)
+        let message = request.get_ref();
+        if !message.confirm {
+            return Err(Status::invalid_argument(LOGIN_CONFIRM_NEEDED));
+        }
+        let outcome = super::login_remove::run(
+            self.store.pool(),
+            self.shell.as_ref(),
+            user,
+            &name,
+            message.force,
+        )
+        .await
+        .map_err(remove_status)?;
+        Ok(Response::new(RemoveLoginReply {
+            boxes: outcome.boxes,
+            kept: outcome.kept,
+            removed: outcome.removed,
+        }))
+    }
+
+    async fn plan_login_removal(
+        &self,
+        request: Request<PlanLoginRemovalRequest>,
+    ) -> Result<Response<PlanLoginRemovalReply>, Status> {
+        let user = user_of(&request)?;
+        let name = LoginName::new(&request.get_ref().name)
+            .map_err(|_| Status::invalid_argument(LOGIN_NAME_INVALID))?;
+        let boxes = super::login_remove::plan(self.store.pool(), user, &name)
             .await
-            .map_err(status_of)?;
-        tracing::info!(login = name.as_str(), "login removed");
-        Ok(Response::new(RemoveLoginReply {}))
+            .map_err(remove_status)?;
+        Ok(Response::new(PlanLoginRemovalReply { boxes }))
     }
 
     async fn set_login_cap(
