@@ -106,6 +106,7 @@ impl StatusRunner {
 pub(crate) struct SystemdStatus {
     pub(crate) systemd_run: PathBuf,
     pub(crate) systemctl: PathBuf,
+    pub(crate) exe: PathBuf,
     pub(crate) claude_bin: PathBuf,
     pub(crate) root: PathBuf,
     pub(crate) account: StatusAccount,
@@ -138,6 +139,10 @@ impl SystemdStatus {
             format!("--property=RuntimeMaxSec={}", STATUS_UNIT_MAX.as_secs()),
             format!("--setenv=CLAUDE_CONFIG_DIR={}", config_dir.display()),
             "--".to_owned(),
+            self.exe.display().to_string(),
+            "login-check".to_owned(),
+            format!("--dir={}", config_dir.display()),
+            "--".to_owned(),
         ]
         .into_iter()
         .chain(crate::login::PICKUP.map(str::to_owned))
@@ -156,7 +161,7 @@ impl SystemdStatus {
         limit: Duration,
     ) -> Option<(Option<i32>, Vec<u8>)> {
         let ctl = Ctl::new(&self.systemctl);
-        if !ctl.is_absolute() || !self.systemd_run.is_absolute() {
+        if !ctl.is_absolute() || !self.systemd_run.is_absolute() || !self.exe.is_absolute() {
             return None;
         }
         let mut command = Command::new(&self.systemd_run);
@@ -190,6 +195,7 @@ mod tests {
         SystemdStatus {
             systemd_run: dir.join("systemd-run"),
             systemctl: dir.join("systemctl"),
+            exe: PathBuf::from("/usr/local/bin/fleetd"),
             claude_bin: PathBuf::from("/usr/local/bin/claude-real"),
             root: PathBuf::from("/home/user/.claude-logins"),
             account: StatusAccount {
@@ -234,6 +240,10 @@ mod tests {
                 "--property=KillMode=control-group",
                 "--property=RuntimeMaxSec=60",
                 "--setenv=CLAUDE_CONFIG_DIR=/home/user/.claude-logins/personal",
+                "--",
+                "/usr/local/bin/fleetd",
+                "login-check",
+                "--dir=/home/user/.claude-logins/personal",
                 "--",
                 "/bin/sh",
                 "-c",

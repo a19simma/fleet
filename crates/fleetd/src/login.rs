@@ -127,6 +127,9 @@ pub enum Check {
     },
     /// The login needs a new sign-in.
     AuthFailed,
+    /// The credentials file cannot be made readable by the job group, so every Job of the login
+    /// would end with `Not logged in`.
+    Unreadable,
     /// The run says nothing about the login.
     Unknown,
 }
@@ -183,7 +186,8 @@ fn parse_expiry(stdout: &[u8]) -> Option<u64> {
 /// Turns an exit code and the status output into a [`Check`].
 ///
 /// Exit 0 is `Ready`, unless the output carries an expiry at or before `now_ms`, which is
-/// `AuthFailed`. Exit 1 is `AuthFailed`. Anything else is `Unknown`.
+/// `AuthFailed`. Exit 1 is `AuthFailed`. [`crate::login_refresh::UNREADABLE_EXIT`] is `Unreadable`.
+/// Anything else is `Unknown`.
 pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
     match code {
         Some(0) => {
@@ -195,6 +199,7 @@ pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
             }
         }
         Some(1) => Check::AuthFailed,
+        Some(code) if code == i32::from(crate::login_refresh::UNREADABLE_EXIT) => Check::Unreadable,
         _ => Check::Unknown,
     }
 }
@@ -647,6 +652,7 @@ impl LoginReporter {
                 result = match checked {
                     Check::Ready { .. } => "ready",
                     Check::AuthFailed => "auth_failed",
+                    Check::Unreadable => "unreadable",
                     Check::Unknown => "unknown",
                 },
                 duration_ms =
@@ -659,6 +665,7 @@ impl LoginReporter {
             let (state, expires_at_ms) = match checked {
                 Check::Ready { expires_at_ms } => (LoginState::Ready, expires_at_ms),
                 Check::AuthFailed => (LoginState::AuthFailed, None),
+                Check::Unreadable => (LoginState::Unreadable, None),
                 Check::Unknown => continue,
             };
             watch.settle(&name, state == LoginState::Ready);
@@ -868,6 +875,12 @@ mod tests {
         );
         assert_eq!(classify(Some(0), out.as_bytes(), ms), Check::AuthFailed);
         assert_eq!(parse_expiry(b"{\"loginExpiresAt\": \"soon\"}"), None);
+    }
+
+    #[test]
+    fn the_unreadable_exit_is_its_own_check_and_a_foreign_exit_is_unknown() {
+        assert_eq!(classify(Some(78), b"", 0), Check::Unreadable);
+        assert_eq!(classify(Some(77), b"", 0), Check::Unknown);
     }
 
     #[tokio::test]

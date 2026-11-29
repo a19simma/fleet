@@ -205,6 +205,25 @@ async fn concurrent_reports_at_four_logins_end_at_the_cap(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn an_unreadable_login_is_stored_listed_and_never_the_default(pool: PgPool) {
+    let svc = service(&pool).await;
+    let alice = user(&pool, "alice").await;
+    let sbx = managed_box(&pool, alice).await;
+    svc.report_login(report(alice, &sbx, "vp", LoginState::Unreadable))
+        .await
+        .unwrap();
+    let mut list = Request::new(ListLoginsRequest {});
+    list.extensions_mut().insert(Caller {
+        user_id: alice,
+        is_admin: false,
+    });
+    let reply = svc.list_logins(list).await.unwrap().into_inner();
+    assert_eq!(reply.logins.len(), 1);
+    assert_eq!(reply.logins[0].state, LoginState::Unreadable as i32);
+    assert_eq!(reply.default_login, "");
+}
+
+#[sqlx::test]
 async fn the_default_login_is_the_ready_one_with_the_fewest_active_jobs(pool: PgPool) {
     let svc = service(&pool).await;
     let alice = user(&pool, "alice").await;

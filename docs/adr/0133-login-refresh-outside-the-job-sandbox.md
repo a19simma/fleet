@@ -1,6 +1,6 @@
 # Login refresh outside the job sandbox
 
-Status: Proposed 2026-11-29, revised after review rounds 1 to 4. Built in fleetd: the `login-refresh` child, the per-login slot with its windows, the hardened unit, the pre-start refresh that fails closed on a rejected login. Not run on a live box: the root cause rests on code reading, see Unverified. Amends 0123 (the refresh action and its acceptance rule). Builds on 0094, 0095 and 0116.
+Status: Proposed 2026-11-29, revised after review rounds 1 to 4. Built in fleetd: the `login-refresh` child, the per-login slot with its windows, the hardened unit, the pre-start refresh that fails closed on a rejected login. Not run on a live box: the root cause rests on code reading, see Unverified. Amends 0123 (the refresh action and its acceptance rule). Builds on 0094, 0095 and 0116. Amended 2026-11-29: the credentials file group and the `unreadable` login state, built in fleetd and the server, not run on a live box.
 
 ## Context
 
@@ -33,6 +33,15 @@ The login directory is `box:fleet-login` 3770, so a Job writes new files in it b
 
 All logins carry the same group, `fleet-login`. Per-login separation is the mount view of each Job (0095), which binds only that Job's login. A process that escapes the mount view can read every login the box holds. A per-login group would close this: one group per login, the Job unit gets only its own. Not built: it changes the wizard, `install.sh` and the group lookup of `login_access`.
 
+## Credentials file group and the `unreadable` state
+
+Amended 2026-11-29 after a live finding on a static box. After a sign-in of the login `vp`, `.credentials.json` was `box:box` mode 640, so Jobs in `fleet-login` ended with `Not logged in` after 0.1 s, while the status check still reported `ready`. The 0.6.36 fix set the mode of the refresh copy-back only. The cause of the wrong group is not known: a file created in the setgid login directory takes the directory's group, and no source in this repository explains a `box` group. Inferred, not part of the design: a sign-in that ran outside the wizard, or a file moved in from another directory, kept the creator's group.
+
+- **One repair.** `login_refresh::check_access` opens the login directory with `O_NOFOLLOW`, opens `.credentials.json` through that descriptor with `O_NOFOLLOW`, `fstat`s a regular file owned by the caller, and then calls `fchown` to the group of the directory and `fchmod` to 0640 on the open descriptor, and reads both back. A link, a non-regular file or another user's file is `Access::Unreadable` and is never touched. A missing file is `Access::Absent`. The box user may change the group of its own file to a group it belongs to, so the child needs no capability.
+- **Every route goes through it.** A sign-in in the wizard, `fleet box setup`, a fan-out install, a restore and a sign-in typed by hand all leave the file for the next status sweep, which runs `fleetd login-check --dir <login> -- <status command>` as the box user in the status unit. `login-check` runs the repair and then `exec`s the status command, or exits 78 without running it when the result is `Unreadable`. The refresh child runs the same repair after every outcome, so a rotated token is group readable too. The wizard one-liner and `install.sh` stay as they are: the sweep repairs what they leave, and a shell one-liner cannot work through descriptors.
+- **The new state.** Exit 78 is `Check::Unreadable`, reported as `LOGIN_STATE_UNREADABLE` and stored as `unreadable` (migration `0085`). `fleet box logins` lists it in the state column. A login that is not `ready` takes no Job, so a login that stays `unreadable` fails at submit with the not ready refusal and never in a launched Job. The next sweep after a successful repair reports `ready`.
+- **Local runner.** A host without systemd runs the status check as fleetd itself, which owns no login directory, so it neither repairs nor judges the file. The `unreadable` state needs the systemd runner.
+
 ## Alternatives rejected
 
 - **Allow the OAuth host in the job proxy.** Jobs would rotate the refresh token. Two jobs on one login, or a job and the sweep, then race for a single-use token, and the loser clears the login. It also weakens the egress boundary of 0095.
@@ -64,6 +73,9 @@ Inferred, not part of the design: each item needs a probe on a live box.
 16. `install -d -m 3770` leaves an existing directory's mode alone, which is why the wizard runs an explicit `chmod 3770`.
 17. `fchmod` on a directory descriptor opened read-only succeeds for the owner and keeps setgid.
 18. The migrated mode works on a live box, and a forced run without `--if-stale` renews a revoked-looking login.
+19. `fleetd login-check` runs in the status unit as the box user under `ProtectSystem=strict` and an empty capability set, and `fchown` to `fleet-login` succeeds there because the unit carries `SupplementaryGroups=fleet-login`.
+20. The cause of the `box` group on the file of `vp` is not found. The repair does not depend on it.
+21. The group test of the unit covers the case where the box user is not a member of the group of the directory: `fchown` then fails and the login reports `unreadable`. The unit tests change a group only when the test user is root or has a second group.
 
 ## Consequences
 

@@ -6,7 +6,7 @@
 //! credentials back through a temporary file and a rename. A planted `settings.json`, `.claude.json`
 //! or plugin in the login directory is never read. Every access to the login directory goes
 //! through one directory fd with `O_NOFOLLOW`, an `fstat` for a regular file owned by the caller,
-//! and `fchmod` on the open fd.
+//! and `fchown` and `fchmod` on the open fd.
 //!
 //! Inferred, not part of the design: the result shape of `claude -p --output-format json` on an
 //! auth failure and the `claudeAiOauth.expiresAt` field name, both taken from issue reports and
@@ -22,7 +22,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RawMode, fchmod, fstat, openat, renameat, unlinkat,
+    AtFlags, FileType, Gid, Mode, OFlags, RawMode, fchmod, fchown, fstat, openat, renameat,
+    unlinkat,
 };
 use serde_json::Value;
 
@@ -202,7 +203,7 @@ pub fn refresh(args: &Args) -> Report {
     }
     sweep(&args.scratch_root, SWEEP_AGE);
     let verdict = attempt(args, &dir);
-    group_readable(&dir);
+    repair_credentials(&dir);
     let expires_at = if verdict == Verdict::Refreshed {
         read_credentials(&dir)
             .ok()
@@ -503,10 +504,57 @@ fn is_login(credentials: &[u8]) -> bool {
         .is_ok_and(|value| value.get("claudeAiOauth").is_some_and(Value::is_object))
 }
 
-fn group_readable(dir: &OwnedFd) {
-    if let Ok(file) = open_regular(dir, CREDENTIALS) {
-        let _ = fchmod(&file, Mode::from_raw_mode(GROUP_READABLE));
+/// The exit status `fleetd login-check` returns when the credentials file cannot be made
+/// readable by the login directory's group. `claude auth status` never exits with it.
+pub const UNREADABLE_EXIT: u8 = 78;
+
+/// Whether the job group can read the credentials file of a login directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// There is no credentials file, so there is nothing to read or repair.
+    Absent,
+    /// The file already has the directory's group and mode 0640.
+    Readable,
+    /// The file had another group or mode and now has the directory's group and mode 0640.
+    Repaired,
+    /// The file is not a regular file of the caller, or its group or mode could not be set.
+    Unreadable,
+}
+
+/// Gives the credentials file the group of the login directory and mode 0640, through the open
+/// descriptors only. A file that is a link, a non-regular file or another user's is
+/// [`Access::Unreadable`] and is never touched.
+fn repair_credentials(dir: &OwnedFd) -> Access {
+    let file = match open_regular(dir, CREDENTIALS) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Access::Absent,
+        Err(_) => return Access::Unreadable,
+    };
+    let (Ok(want), Ok(have)) = (fstat(dir), fstat(&file)) else {
+        return Access::Unreadable;
+    };
+    if have.st_gid == want.st_gid && have.st_mode & 0o7777 == GROUP_READABLE {
+        return Access::Readable;
     }
+    let chowned =
+        have.st_gid == want.st_gid || fchown(&file, None, Some(Gid::from_raw(want.st_gid))).is_ok();
+    let chmodded = fchmod(&file, Mode::from_raw_mode(GROUP_READABLE)).is_ok();
+    let fixed = fstat(&file)
+        .is_ok_and(|now| now.st_gid == want.st_gid && now.st_mode & 0o7777 == GROUP_READABLE);
+    if chowned && chmodded && fixed {
+        Access::Repaired
+    } else {
+        Access::Unreadable
+    }
+}
+
+/// Repairs and judges the credentials file of the login directory `dir`, as the box user.
+///
+/// A directory that is not a directory or cannot be opened without following a link is
+/// [`Access::Unreadable`].
+#[must_use]
+pub fn check_access(dir: &Path) -> Access {
+    open_dir(dir).map_or(Access::Unreadable, |fd| repair_credentials(&fd))
 }
 
 fn publish(dir: &OwnedFd, credentials: &[u8]) -> io::Result<()> {
@@ -836,6 +884,59 @@ esac
         fn seen(&self) -> Result<String, Box<dyn std::error::Error>> {
             Ok(std::fs::read_to_string(self.record.path().join("seen"))?)
         }
+    }
+
+    fn other_group() -> Option<u32> {
+        let own = rustix::process::getegid();
+        if rustix::process::geteuid().is_root() {
+            return Some(own.as_raw().wrapping_add(4242));
+        }
+        rustix::process::getgroups()
+            .ok()?
+            .into_iter()
+            .find(|gid| *gid != own)
+            .map(Gid::as_raw)
+    }
+
+    #[test]
+    fn a_private_or_foreign_group_credentials_file_ends_group_readable() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        let file = login.dir.path().join(CREDENTIALS);
+        assert_eq!(check_access(login.dir.path()), Access::Repaired);
+        assert_eq!(login.mode()?, 0o640);
+        assert_eq!(check_access(login.dir.path()), Access::Readable);
+        if let Some(gid) = other_group() {
+            std::os::unix::fs::chown(&file, None, Some(gid))?;
+            assert_eq!(check_access(login.dir.path()), Access::Repaired);
+            assert_eq!(
+                std::fs::metadata(&file)?.gid(),
+                std::fs::metadata(login.dir.path())?.gid()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_credentials_file_is_unreadable_and_its_target_is_untouched() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        let file = login.dir.path().join(CREDENTIALS);
+        let target = login.dir.path().join("target");
+        std::fs::rename(&file, &target)?;
+        symlink(&target, &file)?;
+        assert_eq!(check_access(login.dir.path()), Access::Unreadable);
+        assert_eq!(std::fs::metadata(&target)?.mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_without_credentials_is_absent_and_a_linked_directory_is_unreadable() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        std::fs::remove_file(login.dir.path().join(CREDENTIALS))?;
+        assert_eq!(check_access(login.dir.path()), Access::Absent);
+        let link = login.scratch.path().join("link");
+        symlink(login.dir.path(), &link)?;
+        assert_eq!(check_access(&link), Access::Unreadable);
+        Ok(())
     }
 
     #[test]

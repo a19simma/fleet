@@ -829,6 +829,7 @@ pub(crate) fn login_status_runner(
     Ok(StatusRunner::Systemd(SystemdStatus {
         systemd_run: PathBuf::from(crate::login_status::SYSTEMD_RUN_BIN),
         systemctl: config.systemctl_path.clone(),
+        exe: PathBuf::from(crate::refresher::FLEETD_BIN),
         claude_bin: config.claude_bin.clone(),
         root: root.to_path_buf(),
         account,
