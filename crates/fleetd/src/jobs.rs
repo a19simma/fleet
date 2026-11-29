@@ -865,7 +865,7 @@ fn login_refresh(
         })
     } else {
         let scratch_root = local_scratch_root(config);
-        crate::login_refresh::sweep(&scratch_root, crate::login_refresh::SWEEP_AGE);
+        crate::login_refresh::sweep_private(&scratch_root);
         ChildRunner::Local {
             exe: std::env::current_exe().map_err(|_| Error::InvalidValue {
                 name: "login_refresh_exe",

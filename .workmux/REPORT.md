@@ -1,4 +1,4 @@
-# Report: login-job-auth, review round 3
+# Report: login-job-auth, review round 4
 
 Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 54a254a8. This report replaces the round 0 version. ADR: `docs/adr/0133-login-refresh-outside-the-job-sandbox.md`.
 
@@ -10,6 +10,18 @@ Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 
 - Hypothesis B (0.6.35 broke job home creation) is not the cause. The chmod lines come from the unit's `ExecStopPost` on a home the job user owns, and the first job's 401 shows the login was read. Not reproduced on a live box.
 - Hypothesis C held: 0123 relied on `claude auth status` to refresh, and no source says it does. Its `loginExpiresAt` rule could not tell a refresh from none.
 - Evidence is code and logs only. No live box access in this session (no age identity for fnox, macOS-only `fleet` binary).
+
+## Review round 4: what changed
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | Medium: `prune_kept` removed other logins' kept tokens | Kept dirs are `fleet-kept-<login>-<random>`; a keep prunes only the same login's | `another_logins_kept_dir_survives_a_keep`, `only_the_newest_kept_dir_stays_and_it_holds_only_the_credentials` |
+| 2 | Medium: any sticky dir counted as sealed | The mode must equal 3770, else `fchmod` and a second `fstat` that must equal 3770, else `transient` | `a_sticky_or_group_only_login_dir_is_repaired_to_3770` (1777, 1770, 3777) |
+| 3 | Low: startup sweep ran on an unchecked root | `sweep_private` sweeps only a private root | `the_startup_sweep_skips_a_root_that_is_not_private` |
+
+`a_failed_copy_back_keeps_the_rotated_token_in_the_scratch_root` now makes the dir read-only from inside the fake `claude`, since the child repairs a read-only mode before the run.
+
+Not verified in round 4: the refusal path of item 2 (an owner outside the dir's group, where the kernel clears setgid) needs a second group and is untested.
 
 ## Review round 3: what changed
 

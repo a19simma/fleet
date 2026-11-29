@@ -2213,3 +2213,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: keep every kept dir; newest only with a 7 day sweep. A temp-dir fallback; the jobs dir; fail closed. A detached stop; an awaited stop with a pending set.
 - Answer: newest kept dir only, credentials only, 7 day sweep; scratch root under the jobs directory when `STATE_DIRECTORY` is unset, validated as private to the box user; an awaited stop with a pending set that makes a call for that unit answer `transient`. This supersedes "Login directory mode and a missing credentials file" where it said fleetd never changes the mode: the child now migrates a box-owned 2770 dir.
 - By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 4 of review: kept dir names and the sealed check
+- Why it arose: the scratch root is shared by all logins, so pruning by prefix removed other logins' tokens, and a sticky dir of any other mode counted as sealed.
+- Options: one root per login; the login in the kept name; compare the exact mode and verify after `fchmod`.
+- Answer: the login in the kept name, an exact 3770 comparison with a second `fstat`, and a startup sweep only on a private root. This supersedes the kept-dir naming of "Round 3 of review: kept directories, scratch root and unit stop".
+- By: agent. Record: ADR-0133.

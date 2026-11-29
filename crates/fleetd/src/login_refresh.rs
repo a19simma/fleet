@@ -237,6 +237,13 @@ pub fn sweep(root: &Path, min_age: Duration) {
     }
 }
 
+/// Sweeps `root` with [`SWEEP_AGE`] when it is private to the caller, and does nothing otherwise.
+pub fn sweep_private(root: &Path) {
+    if private_dir(root) {
+        sweep(root, SWEEP_AGE);
+    }
+}
+
 fn private_dir(path: &Path) -> bool {
     let Ok(fd) = open_dir(path) else {
         return false;
@@ -255,7 +262,11 @@ fn login_dir_sealed(dir: &OwnedFd) -> bool {
     if stat.st_uid != rustix::process::geteuid().as_raw() {
         return false;
     }
-    stat.st_mode & 0o1000 != 0 || fchmod(dir, Mode::from_raw_mode(LOGIN_DIR_MODE)).is_ok()
+    if stat.st_mode & 0o7777 == LOGIN_DIR_MODE {
+        return true;
+    }
+    fchmod(dir, Mode::from_raw_mode(LOGIN_DIR_MODE)).is_ok()
+        && fstat(dir).is_ok_and(|after| after.st_mode & 0o7777 == LOGIN_DIR_MODE)
 }
 
 fn note(message: &str) {
@@ -269,7 +280,7 @@ fn attempt(args: &Args, dir: &OwnedFd) -> Verdict {
     if args.if_stale && !stale(&held) {
         return Verdict::Refreshed;
     }
-    let Ok(mut scratch) = Scratch::create(&args.scratch_root) else {
+    let Ok(mut scratch) = Scratch::create(&args.scratch_root, &login_name(&args.dir)) else {
         return Verdict::Transient;
     };
     if scratch.put_credentials(&held).is_err() {
@@ -542,14 +553,19 @@ fn write_temp(dir: &OwnedFd, temp: &str, credentials: &[u8]) -> io::Result<()> {
 
 struct Scratch {
     path: PathBuf,
+    login: String,
     kept: bool,
 }
 
 impl Scratch {
-    fn create(root: &Path) -> io::Result<Self> {
+    fn create(root: &Path, login: &str) -> io::Result<Self> {
         let path = root.join(format!("{SCRATCH_PREFIX}{}", random_suffix()?));
         DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self { path, kept: false })
+        Ok(Self {
+            path,
+            login: login.to_owned(),
+            kept: false,
+        })
     }
 
     fn path(&self) -> &Path {
@@ -572,7 +588,8 @@ impl Scratch {
 
     fn keep(&mut self) -> Option<PathBuf> {
         let parent = self.path.parent()?.to_path_buf();
-        let kept = parent.join(format!("{KEPT_PREFIX}{}", random_suffix().ok()?));
+        let prefix = kept_prefix(&self.login);
+        let kept = parent.join(format!("{prefix}{}", random_suffix().ok()?));
         for entry in std::fs::read_dir(&self.path).ok()?.flatten() {
             if entry.file_name() != CREDENTIALS {
                 let _ = std::fs::remove_file(entry.path())
@@ -582,7 +599,7 @@ impl Scratch {
         std::fs::rename(&self.path, &kept).ok()?;
         self.path.clone_from(&kept);
         self.kept = true;
-        prune_kept(&parent, &kept);
+        prune_kept(&parent, &prefix, &kept);
         Some(kept)
     }
 }
@@ -595,15 +612,26 @@ impl Drop for Scratch {
     }
 }
 
-fn prune_kept(root: &Path, newest: &Path) {
+fn login_name(dir: &Path) -> String {
+    dir.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+fn kept_prefix(login: &str) -> String {
+    format!("{KEPT_PREFIX}{login}-")
+}
+
+fn prune_kept(root: &Path, prefix: &str, newest: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
-        let older = entry.path() != newest
-            && entry.file_name().to_string_lossy().starts_with(KEPT_PREFIX)
-            && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if older {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let same_login = name.strip_prefix(prefix).is_some_and(|rest| {
+            rest.len() == 16 && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if same_login && entry.path() != newest && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -708,6 +736,11 @@ rec=$(sed -n 's/.*"record":"\([^"]*\)".*/\1/p' "$creds")
 case "$mode" in
 rotate)
   printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"rotate","record":"%s"}}' "$rec" > "$creds"
+  echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ok"}'
+  ;;
+rotate_locked)
+  chmod 1500 "$login"
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"rotate_locked","record":"%s"}}' "$rec" > "$creds"
   echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ok"}'
   ;;
 expired)
@@ -990,8 +1023,7 @@ esac
         if rustix::process::geteuid().is_root() {
             return Ok(());
         }
-        let login = Login::new("rotate", 1)?;
-        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o1500))?;
+        let login = Login::new("rotate_locked", 1)?;
         let verdict = refresh(&login.args(false)).verdict;
         std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o700))?;
         assert_eq!(verdict, Verdict::Transient);
@@ -1032,7 +1064,11 @@ esac
     #[test]
     fn only_the_newest_kept_dir_stays_and_it_holds_only_the_credentials() -> TestResult {
         let login = Login::new("touched", 1)?;
-        let older = login.scratch.path().join("fleet-kept-older");
+        let name = login_name(login.dir.path());
+        let older = login
+            .scratch
+            .path()
+            .join(format!("fleet-kept-{name}-0000000000000000"));
         std::fs::create_dir(&older)?;
         assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
         assert!(!older.exists());
@@ -1042,6 +1078,45 @@ esac
             .map(|entry| entry.map(|e| e.file_name()))
             .collect::<Result<_, _>>()?;
         assert_eq!(files, [CREDENTIALS]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_startup_sweep_skips_a_root_that_is_not_private() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let stale = root.path().join("fleet-refresh-a");
+        std::fs::create_dir(&stale)?;
+        File::open(&stale)?.set_modified(SystemTime::now() - SWEEP_AGE - Duration::from_mins(1))?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))?;
+        sweep_private(root.path());
+        assert!(stale.exists());
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+        sweep_private(root.path());
+        assert!(!stale.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn another_logins_kept_dir_survives_a_keep() -> TestResult {
+        let login = Login::new("touched", 1)?;
+        let other = login
+            .scratch
+            .path()
+            .join("fleet-kept-other-0000000000000000");
+        std::fs::create_dir(&other)?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
+        assert!(other.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sticky_or_group_only_login_dir_is_repaired_to_3770() -> TestResult {
+        for mode in [0o1777, 0o1770, 0o3777] {
+            let login = Login::new("rotate", 1)?;
+            std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(mode))?;
+            assert_eq!(refresh(&login.args(false)).verdict, Verdict::Refreshed);
+            assert_eq!(std::fs::metadata(login.dir.path())?.mode() & 0o7777, 0o3770);
+        }
         Ok(())
     }
 
