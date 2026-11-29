@@ -2225,3 +2225,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: one root per login; the login in the kept name; compare the exact mode and verify after `fchmod`.
 - Answer: the login in the kept name, an exact 3770 comparison with a second `fstat`, and a startup sweep only on a private root. This supersedes the kept-dir naming of "Round 3 of review: kept directories, scratch root and unit stop".
 - By: agent. Record: ADR-0133.
+
+### 2026-11-29: Box image build cache
+- Why it arose: a release rebuilt the box image from nothing and `build-box` plus the two other image jobs took 23 minutes (run 298).
+- Options: move the pinned downloads into `base.Dockerfile`, which needs a base build and a new pin before the commit can land; inline cache from a `buildcache` tag, which needs no pin; a registry cache export, which needs a `docker-container` builder (ADR-0114).
+- Answer: inline cache from `fleet-box:buildcache`, pushed after the release tag. A layer is reused only when its instruction text, build args and parent match, so a changed version or checksum rebuilds it. The `cargo` layer is not covered, because cache mounts and intermediate stages stay out of an inline cache.
+- By: agent. Record: `deploy/sandbox/build-image.sh`.

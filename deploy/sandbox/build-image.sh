@@ -16,12 +16,15 @@ fi
 BUILD_ARGS=(--build-arg "TARGETARCH=$ARCH")
 [ -n "${BASE_IMAGE:-}" ] && BUILD_ARGS+=(--build-arg "BASE_IMAGE=$BASE_IMAGE")
 [ -n "${DOCKER_SHA256_ARM64:-}" ] && BUILD_ARGS+=(--build-arg "DOCKER_SHA256_ARM64=$DOCKER_SHA256_ARM64")
+CACHE_IMAGE=${BOX_CACHE_IMAGE:-harbor.simonmalm.com/fleet/fleet-box:buildcache}
+phase() { echo "build-image: $1 finished at ${SECONDS}s"; }
 STAMP=$(date +%Y%m%d-%H%M%S)
 CTX=$(mktemp -d "${TMPDIR:-/tmp}/fleet-box-ctx-$STAMP.XXXXXX")
 META=$CTX/metadata.json
 
 mkdir -p "$CTX/deploy"
 DOCKER_BUILDKIT=1 docker build --build-arg "TARGETARCH=$ARCH" -f "$ROOT/deploy/sandbox/Dockerfile.fleetd" --output "type=local,dest=$CTX" "$ROOT"
+phase "fleetd build"
 
 cp -R "$ROOT/deploy/sysusers.d" "$ROOT/deploy/tmpfiles.d" "$ROOT/deploy/polkit" "$CTX/deploy/"
 cp "$ROOT"/deploy/fleet-agent@.service "$ROOT"/deploy/fleet-env@.service "$ROOT"/deploy/fleet-tool-install@.service \
@@ -30,11 +33,17 @@ cp "$ROOT/deploy/box/config.toml" "$CTX/deploy/box-config.toml"
 cp "$ROOT"/deploy/sandbox/image/* "$CTX/"
 
 if [ "${2:-}" = "--push" ]; then
-  DOCKER_BUILDKIT=1 docker build --platform "linux/$ARCH" "${BUILD_ARGS[@]}" -t "$IMAGE" -f "$CTX/Dockerfile" "$CTX"
+  DOCKER_BUILDKIT=1 docker build --platform "linux/$ARCH" "${BUILD_ARGS[@]}" \
+    --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "$CACHE_IMAGE" \
+    -t "$IMAGE" -t "$CACHE_IMAGE" -f "$CTX/Dockerfile" "$CTX"
+  phase "image build"
   docker push "$IMAGE" | tee "$META"
+  phase "image push"
   digest=$(sed -n 's/.*digest: *\(sha256:[0-9a-f]\{64\}\).*/\1/p' "$META" | tail -n 1)
   [ -n "$digest" ] || { echo "no image digest in $META" >&2; exit 1; }
   ref="harbor.simonmalm.com/fleet/fleet-box@$digest"
+  docker push "$CACHE_IMAGE" >/dev/null || echo "build-image: cache tag not pushed" >&2
+  phase "cache push"
   echo "pushed $IMAGE"
   echo "$ref"
   if [ -n "${BOX_IMAGE_REF_FILE:-}" ]; then
