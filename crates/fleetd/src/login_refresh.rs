@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, openat, renameat, unlinkat};
-use rustix::rand::{GetRandomFlags, getrandom};
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, RawMode, fchmod, fstat, openat, renameat, unlinkat,
+};
 use serde_json::Value;
 
 /// The credentials file in a login directory.
@@ -40,7 +41,7 @@ pub const OUTPUT_CAP: u64 = 16 * 1024;
 /// An access token that expires within this long counts as stale.
 pub const STALE_MARGIN: Duration = Duration::from_mins(10);
 
-const GROUP_READABLE: u32 = 0o640;
+const GROUP_READABLE: RawMode = 0o640;
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -59,7 +60,7 @@ pub const KEPT_PREFIX: &str = "fleet-kept-";
 /// Kept scratch directories older than this are removed by [`sweep`].
 pub const KEPT_MAX_AGE: Duration = Duration::from_hours(7 * 24);
 
-const LOGIN_DIR_MODE: u32 = 0o3770;
+const LOGIN_DIR_MODE: RawMode = 0o3770;
 
 const DEAD_TEXTS: [&str; 5] = [
     "Login expired",
@@ -534,7 +535,7 @@ fn publish(dir: &OwnedFd, credentials: &[u8]) -> io::Result<()> {
 
 fn random_suffix() -> io::Result<String> {
     let mut bytes = [0_u8; 8];
-    getrandom(&mut bytes, GetRandomFlags::empty())?;
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(format!("{:016x}", u64::from_le_bytes(bytes)))
 }
 
