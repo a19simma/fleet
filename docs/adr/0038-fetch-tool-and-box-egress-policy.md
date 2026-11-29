@@ -115,3 +115,7 @@ See ADR-0067.
 The per-job host list receives the Job's repository host from the server and admits it beyond the operator `egress_allow` ceiling, that host only. For an `allow_private` host the fetch address check admits the `approved_ips` for that Job only. A job end clears both. This is an exfiltration path to a User-chosen public host, of the same class as allow-all fetch above.
 
 See ADR-0068.
+
+## Amendment (ADR-0124, 2026-11-29)
+
+The narrowing to the runner's model hosts gains one fixed addition: a job whose Profile carries the `rust` tool also gets `crates.io`, `index.crates.io` and `static.crates.io`, inside the ceiling. A Profile still has no egress field. See ADR-0124.

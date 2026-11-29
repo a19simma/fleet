@@ -13,6 +13,57 @@ env:
   REGISTRY: harbor.simonmalm.com/fleet
 
 jobs:
+  build-box:
+    runs-on: docker
+    env:
+      DOCKER_BUILDKIT: '1'
+      REF: ${{ inputs.tag || github.ref_name }}
+      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: checkout
+        run: |
+          if [ "$REF_TYPE" = tag ] && ! printf '%s\n' "$REF" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
+            echo "tag does not match vX.Y.Z[-pre]" >&2
+            exit 1
+          fi
+          git clone --depth 1 --branch "$REF" "${{ github.server_url }}/${{ github.repository }}.git" src
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.extraheader
+          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
+      - name: tooling
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq docker.io curl >/dev/null
+          docker info >/dev/null
+      - name: login
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
+      - name: build and push
+        working-directory: src
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            version="${REF#v}"
+          else
+            version="ci-${SHA%"${SHA#???????}"}"
+          fi
+          BOX_IMAGE_REF_FILE="$PWD/../box-image.ref" deploy/sandbox/build-image.sh "$version-amd64" --push
+          ref="$(cat ../box-image.ref)"
+          if ! printf '%s\n' "$ref" | grep -Eqx '[^@[:space:]]+@sha256:[0-9a-f]{64}'; then
+            echo "image reference is not digest-pinned" >&2
+            exit 1
+          fi
+          echo "box image: $ref"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf 'Box image digest: `%s`\n' "$ref" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: logout
+        if: always()
+        run: docker logout harbor.simonmalm.com || true
+
   build-server:
     strategy:
       fail-fast: false
@@ -115,57 +166,6 @@ jobs:
             --build-arg REVISION="$(git rev-parse HEAD)" \
             -t "$REGISTRY/$NAME:$version-$ARCH" .
           docker push "$REGISTRY/$NAME:$version-$ARCH"
-      - name: logout
-        if: always()
-        run: docker logout harbor.simonmalm.com || true
-
-  build-box:
-    runs-on: docker
-    env:
-      DOCKER_BUILDKIT: '1'
-      REF: ${{ inputs.tag || github.ref_name }}
-      REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
-      SHA: ${{ github.sha }}
-    steps:
-      - name: checkout
-        run: |
-          if [ "$REF_TYPE" = tag ] && ! printf '%s\n' "$REF" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?'; then
-            echo "tag does not match vX.Y.Z[-pre]" >&2
-            exit 1
-          fi
-          git clone --depth 1 --branch "$REF" "${{ github.server_url }}/${{ github.repository }}.git" src
-        env:
-          GIT_CONFIG_COUNT: '1'
-          GIT_CONFIG_KEY_0: http.extraheader
-          GIT_CONFIG_VALUE_0: 'Authorization: token ${{ github.token }}'
-      - name: tooling
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq docker.io curl >/dev/null
-          docker info >/dev/null
-      - name: login
-        env:
-          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
-        run: printf '%s' "$HARBOR_PASSWORD" | docker login harbor.simonmalm.com -u "$HARBOR_USERNAME" --password-stdin
-      - name: build and push
-        working-directory: src
-        run: |
-          if [ "$REF_TYPE" = tag ]; then
-            version="${REF#v}"
-          else
-            version="ci-${SHA%"${SHA#???????}"}"
-          fi
-          BOX_IMAGE_REF_FILE="$PWD/../box-image.ref" deploy/sandbox/build-image.sh "$version-amd64" --push
-          ref="$(cat ../box-image.ref)"
-          if ! printf '%s\n' "$ref" | grep -Eqx '[^@[:space:]]+@sha256:[0-9a-f]{64}'; then
-            echo "image reference is not digest-pinned" >&2
-            exit 1
-          fi
-          echo "box image: $ref"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            printf 'Box image digest: `%s`\n' "$ref" >>"$GITHUB_STEP_SUMMARY"
-          fi
       - name: logout
         if: always()
         run: docker logout harbor.simonmalm.com || true

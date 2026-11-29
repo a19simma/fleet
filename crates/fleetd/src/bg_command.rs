@@ -371,7 +371,12 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::fs::read_to_string(&pid_file).map_or(true, |t| !t.ends_with('\n')) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never wrote its pid"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let started = std::time::Instant::now();

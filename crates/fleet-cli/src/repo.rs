@@ -126,6 +126,26 @@ pub(crate) fn expand_short(text: &str) -> Result<String, CliError> {
     Ok(format!("https://{}/{}", repo.host(), repo.display_path()))
 }
 
+/// Adds the expansion to a refused submit when `given` was a short form.
+///
+/// A server error for a short `owner/name` names neither the host the CLI chose nor a way to
+/// pick another one. This returns [`CliError::Usage`] that holds the server's code and message,
+/// the expanded URL and the two ways out. `given` is the argument as typed, `expanded` the
+/// result of [`expand_short`]. Every other error, and any error for a full reference, passes
+/// through unchanged.
+pub(crate) fn explain_short(given: &str, expanded: &str, err: CliError) -> CliError {
+    match err {
+        CliError::Rpc(_) if given != expanded && expanded.starts_with("https://") => {
+            CliError::Usage(format!(
+                "{err}\nthe short form {given} expands to {expanded}, which is always a GitHub \
+                 repository: pass an https URL to use another host, or the full GitHub slug \
+                 as owner/name when the owner differs"
+            ))
+        }
+        other => other,
+    }
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -322,6 +342,21 @@ mod tests {
         ] {
             assert_eq!(expand_short(full).ok().as_deref(), Some(full));
         }
+    }
+
+    #[test]
+    fn a_refused_short_form_names_the_expanded_url_and_the_way_out() {
+        let refused = || CliError::Rpc(Status::invalid_argument("invalid job request"));
+        let text =
+            explain_short("simon/fleet", "https://github.com/simon/fleet", refused()).to_string();
+        assert!(text.contains("invalid job request"), "{text}");
+        assert!(text.contains("https://github.com/simon/fleet"), "{text}");
+        assert!(text.contains("https URL"), "{text}");
+        let full = "https://git.example.com/o/r";
+        assert!(matches!(
+            explain_short(full, full, refused()),
+            CliError::Rpc(_)
+        ));
     }
 
     #[test]

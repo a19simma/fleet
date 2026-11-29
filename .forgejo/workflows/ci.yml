@@ -45,6 +45,8 @@ jobs:
       - run: src/deploy/builder/test-builder.sh
       - run: src/deploy/sandbox/image/test-docker-data.sh
       - run: src/deploy/sandbox/image/test-box-bootlog.sh
+      - run: src/infra/test-check-poll-loops.sh
+      - run: src/infra/test-check-doc-links.sh
 
   ui:
     runs-on: docker

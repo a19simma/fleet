@@ -163,6 +163,9 @@ const AGENT_ENV: [&str; 13] = [
     "DISABLE_TELEMETRY",
 ];
 const AGENT_ENV_PREFIX: &str = "LC_";
+
+/// The hosts cargo reaches in a Job whose Profile carries the `rust` tool.
+const RUST_AGENT_HOSTS: &[&str] = &["crates.io", "index.crates.io", "static.crates.io"];
 pub(crate) const DENIED_TOOLS: [&str; 6] = [
     "Bash(git push *)",
     "Bash(gh *)",
@@ -1150,6 +1153,35 @@ impl<R: Reporter> AgentRunner<R> {
             .cloned()
     }
 
+    /// Hands the proxy the hosts of [`Self::agent_hosts`] for `job`. A job whose agent no runner
+    /// claims declares nothing.
+    fn declare_agent_hosts(&self, job: &Job) {
+        if let Some(runner) = crate::agent::resolve(&job.agent) {
+            self.end
+                .set_hosts(&job.job_id, &self.agent_hosts(job, runner.model_hosts()));
+        }
+    }
+
+    /// The hosts the proxy admits to the agent of `job`: its runner's `model_hosts` and, for a
+    /// Job whose Profile carries the `rust` tool, [`RUST_AGENT_HOSTS`] for cargo.
+    ///
+    /// The proxy keeps only the hosts inside the Box `egress_allow` ceiling, so a Box that does
+    /// not list the crates hosts still refuses them. No other tool and no Profile field adds a
+    /// host (ADR-0038, ADR-0124).
+    fn agent_hosts(&self, job: &Job, model_hosts: &[&'static str]) -> Vec<&'static str> {
+        let mut hosts = model_hosts.to_vec();
+        let rust = self.profile_for(job).is_some_and(|applied| {
+            applied
+                .tools
+                .iter()
+                .any(|tool| tool.name() == fleet_core::tools::ToolName::Rust)
+        });
+        if rust {
+            hosts.extend_from_slice(RUST_AGENT_HOSTS);
+        }
+        hosts
+    }
+
     fn profile_for(&self, job: &Job) -> Option<Arc<Applied>> {
         self.loaded_for(job)
             .filter(|loaded| loaded.from_profile)
@@ -1775,9 +1807,7 @@ impl<R: Reporter> AgentRunner<R> {
         self.stamp_claude_version(cwd, &job_dir.home(), &mut spec)
             .await;
         stream.feed().set_stamp(spec.stamp.clone());
-        if let Some(runner) = crate::agent::resolve(&job.agent) {
-            self.end.set_hosts(&job.job_id, runner.model_hosts());
-        }
+        self.declare_agent_hosts(job);
         let program = spec.argv.first().cloned().unwrap_or_default();
         let t0 = Instant::now();
         if let Some(stop) = self.run_setup(job, shutdown.clone(), stream).await {
@@ -1956,8 +1986,8 @@ impl<R: Reporter> AgentRunner<R> {
             .setup
             .as_ref()
             .is_some_and(|setup| setup.has_scripts(&job.job_id));
-        if ran && let Some(runner) = crate::agent::resolve(&job.agent) {
-            self.end.set_hosts(&job.job_id, runner.model_hosts());
+        if ran {
+            self.declare_agent_hosts(job);
         }
         stop
     }
@@ -4261,6 +4291,51 @@ mod tests {
         job.profile_tools_granted = true;
         assert_eq!(runner.load_profile(&job, "b").await, Ok(()));
         assert!(runner.has_profile(&job));
+    }
+
+    #[tokio::test]
+    async fn only_a_rust_profile_adds_the_crates_hosts_to_the_agent_hosts() {
+        let rust = Profile {
+            tools: vec![fleet_core::tools::ToolSpec::new("rust", "1.99.0").unwrap()],
+            ..Profile::default()
+        };
+        let (mut job, reply) = profile_job(&rust);
+        job.profile_tools_granted = true;
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(runner.load_profile(&job, "b").await, Ok(()));
+        assert_eq!(
+            runner.agent_hosts(&job, &["api.anthropic.com"]),
+            [
+                "api.anthropic.com",
+                "crates.io",
+                "index.crates.io",
+                "static.crates.io"
+            ]
+        );
+        let unloaded = Job {
+            job_id: "j-other".into(),
+            ..test_job()
+        };
+        assert_eq!(
+            runner.agent_hosts(&unloaded, &["api.anthropic.com"]),
+            ["api.anthropic.com"]
+        );
+        let (mut other, reply) = profile_job(&tool_profile());
+        other.profile_tools_granted = true;
+        let runner = AgentRunner::new(
+            test_config(Path::new("/jobs")),
+            Served(reply),
+            Redactor::default(),
+        );
+        assert_eq!(runner.load_profile(&other, "b").await, Ok(()));
+        assert_eq!(
+            runner.agent_hosts(&other, &["api.anthropic.com"]),
+            ["api.anthropic.com"]
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,24 @@
+# Polling loops allowed to run without a deadline, attempt cap or timeout in their own body.
+# Columns, tab separated: path, loop header as written, reason. A line that matches no loop fails the check.
+crates/fleet-cli/src/setup.rs	loop {	the caller wraps wait_for_login in timeout(limits.login_wait)
+crates/fleet-cli/src/watch.rs	loop {	fleet watch follows a job until it ends; the user stops it with ctrl-c
+crates/fleet-server/src/fanout/broker.rs	loop {	periodic server task that lives as long as the process
+crates/fleet-server/src/update_feed.rs	loop {	periodic server task that exits on the stop channel in its select
+crates/fleet-server/tests/it/shell_relay.rs	loop {	spawned test task that exits when the send fails and dies with the test runtime
+crates/fleetd/src/ask_mcp.rs	loop {	progress ticker that ends when the awaited call completes
+crates/fleetd/src/connect_proxy.rs	loop {	test pump inside the timeout(OUTER) that joins it
+crates/fleetd/src/jobsock.rs	loop {	accept loop that lives as long as the daemon, backoff only on accept errors
+crates/fleetd/src/otel.rs	loop {	accept loop that lives as long as the daemon, backoff only on accept errors
+crates/fleetd/src/runner.rs	while self.hold && !self.stopped.load(Ordering::SeqCst) {	test fake whose wait ends on the stopped flag and is bounded by the calling test timeout
+crates/fleetd/src/shell.rs	loop {	liveness watcher task that ends when the job is no longer live
+crates/fleetd/src/update/drain.rs	while !idle() || gate.claim_in_flight() {	the future is passed to tokio::time::timeout(self.control.cap, settled) at the call site
+crates/fleetd/tests/it/cred.rs	while calls(&lifter) < 3 {	spawned helper; the test awaits book.fetch under timeout(20 s)
+crates/fleetd/tests/it/env_setup.rs	while !seen.load(Ordering::SeqCst) {	spawned helper that dies with the test runtime
+crates/fleetd/tests/it/finish.rs	while !calls.exists() {	spawned helper or joined future that dies with the test runtime
+crates/fleetd/tests/it/finish.rs	while !started.exists() {	spawned helper or joined future that dies with the test runtime
+crates/fleetd/tests/it/finish.rs	while !watched.join("checks.calls").exists() {	spawned helper or joined future that dies with the test runtime
+crates/fleetd/tests/it/hook.rs	while let Ok((stream, _)) = sock.accept().await {	spawned accept loop that dies with the test runtime
+crates/fleetd/tests/it/otel.rs	while !flag.load(std::sync::atomic::Ordering::Relaxed) {	spawned poster that exits on the stop flag set by the test
+crates/fleetd/tests/it/update_drain.rs	loop {	spawned fake claimer that dies with the test runtime
+crates/fleetd/tests/spawn/journey_box_setup.rs	loop {	test helper bounded by the journey timeout or by the test runtime
+crates/fleetd/tests/spawn/journey_box_setup.rs	while !rest.is_empty() {	test helper bounded by the journey timeout or by the test runtime

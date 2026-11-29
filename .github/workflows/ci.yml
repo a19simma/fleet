@@ -97,6 +97,8 @@ jobs:
       - run: infra/check-kinds.sh
       - run: infra/test-check-kinds.sh
       - run: sh deploy/box/test-install.sh
+      - run: infra/test-check-poll-loops.sh
+      - run: infra/test-check-doc-links.sh
 
   scan:
     runs-on: ubuntu-latest
