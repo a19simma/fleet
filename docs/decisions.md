@@ -2153,3 +2153,27 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: one hour per login per fleetd process. `loginExpiresAt` is the end of the sign-in and does not show the access token expiry.
 - By: agent. Record: ADR-0133.
 
+
+### 2026-11-29: Round 1 of review: where does the refresh run `claude`, and as what?
+- Why it arose: the security gate found that `claude -p` ran as the box user over a login directory the job group writes, so a planted `settings.json` hook ran unsandboxed with open network and the logins root bound.
+- Options: harden the unit only; run in a scratch config dir with only the credentials copied in; run in the login dir with `--bare`.
+- Answer: a scratch config dir, driven by a new `fleetd login-refresh` child inside a hardened unit that binds the one login dir. `--bare` never reads OAuth. This supersedes the entry "Why do Login Jobs fail on an expired access token" on where the call runs: the call no longer reads the login dir config.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Which exit does a failed refresh take?
+- Why it arose: round 1 found every failure was `Dead`, so a timeout or a 5xx told the Job its login had expired.
+- Options: keep one failure class; add `Transient` for failures that say nothing about the login.
+- Answer: three classes. `Dead` only for a 401 or `invalid_grant` text. A `Dead` login fails the job closed before launch with `ERR_LOGIN_EXPIRED`, which supersedes the entry "Does a failed refresh before launch stop the job?". A `Transient` one launches, and after a 401 is retried once and then fails with `login refresh unavailable, retry`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: How is freshness judged and how often may a login be refreshed?
+- Why it arose: a one-hour memo ignores suspend and restarts, and a queue of jobs on a dead login hit the endpoint once each.
+- Options: the memo only; the access `expiresAt` plus the file mtime; add failure backoff and a forced cap.
+- Answer: the child reads `claudeAiOauth.expiresAt` and skips while 10 minutes remain, the parent voids its 5-minute memo when the file mtime changes, failures answer for 60 seconds, a forced refresh coalesces for 30 seconds, and 3 forced refreshes per login per 10 minutes is the cap. This supersedes the entry "How long does a refresh count as current?". The field name is unverified.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Group mode of the credentials file
+- Why it arose: round 1 asked for g+r only, with one writer, and a note on the shared gid.
+- Options: 0660 as the wizard does; 0640 and only the refresh writes; a per-login group.
+- Answer: 0640. The shared `fleet-login` gid stays, and a per-login group is written up in ADR-0133 and not built, since it changes the wizard and `install.sh`.
+- By: agent. Record: ADR-0133.

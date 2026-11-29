@@ -144,6 +144,9 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RUN_DIR)]
         run_dir: PathBuf,
     },
+    /// Refresh one Claude login as the box user, in a scratch config dir, and print `refreshed`,
+    /// `dead` or `transient`. Run by the daemon, never by a job.
+    LoginRefresh(LoginRefreshArgs),
     /// Verify the bundled mise and run `mise install --locked` for a job next to the egress
     /// forwarder, as the install unit does. Exits 2 when the pins are missing, the binary does
     /// not verify or the install cannot start.
@@ -264,6 +267,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
             eprintln!("fleetd agent-exec: {}", exec_job(&run_dir, &id));
             Ok(ExitCode::from(2))
         }
+        Command::LoginRefresh(args) => Ok(run_login_refresh(args)),
         Command::ToolInstallExec { id, run_dir } => {
             let pins = Config::load(cli.config.as_deref())
                 .map_err(|_| "config could not be loaded".to_owned())
@@ -290,6 +294,30 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
             eprintln!("fleetd: pueue-callback is not implemented (task {id}, group {group})");
             Ok(ExitCode::from(2))
         }
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct LoginRefreshArgs {
+    /// The login directory.
+    #[arg(long)]
+    dir: PathBuf,
+    /// The `claude` binary.
+    #[arg(long)]
+    claude_bin: PathBuf,
+    /// Skip the request while the access token has time left.
+    #[arg(long)]
+    if_stale: bool,
+}
+
+fn run_login_refresh(args: LoginRefreshArgs) -> ExitCode {
+    use std::io::Write as _;
+    let args = fleetd::login_refresh::Args::new(args.dir, args.claude_bin, args.if_stale);
+    let word = fleetd::login_refresh::refresh(&args).word();
+    if writeln!(std::io::stdout(), "{word}").is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

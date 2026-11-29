@@ -23,8 +23,8 @@ use super::{
     Reporter, RunConfig, Shutdown, Stream,
 };
 use crate::auth_signal::{
-    ERR_LOGIN_EXPIRED, ERR_REFRESH_LIMIT, ERR_TOKEN_EXPIRED, LoginRefresh, Refresh, RefreshFuture,
-    TOKEN_FILE,
+    ERR_LOGIN_EXPIRED, ERR_REFRESH_LIMIT, ERR_REFRESH_UNAVAILABLE, ERR_TOKEN_EXPIRED, LoginRefresh,
+    Refresh, RefreshFuture, TOKEN_FILE,
 };
 use crate::login::LoginAccess;
 
@@ -74,6 +74,7 @@ impl AgentProc for Exits {
 #[derive(Debug)]
 struct Scripted {
     outcome: Refresh,
+    ensure_outcome: Refresh,
     calls: AtomicU32,
     ensures: AtomicU32,
 }
@@ -86,7 +87,7 @@ impl LoginRefresh for Scripted {
 
     fn ensure<'a>(&'a self, _name: &'a LoginName, _dir: &'a Path) -> RefreshFuture<'a> {
         self.ensures.fetch_add(1, Ordering::SeqCst);
-        Box::pin(std::future::ready(self.outcome))
+        Box::pin(std::future::ready(self.ensure_outcome))
     }
 }
 
@@ -114,6 +115,15 @@ async fn run(
     outcome: Refresh,
     token_login: bool,
 ) -> Result<Ran, Box<dyn std::error::Error>> {
+    run_with(attempts, Refresh::Refreshed, outcome, token_login).await
+}
+
+async fn run_with(
+    attempts: Vec<(Vec<u8>, i32)>,
+    ensure_outcome: Refresh,
+    outcome: Refresh,
+    token_login: bool,
+) -> Result<Ran, Box<dyn std::error::Error>> {
     let jobs = tempfile::tempdir()?;
     let logins = tempfile::tempdir()?;
     let login = logins.path().join("work");
@@ -137,6 +147,7 @@ async fn run(
     let seen = Seen::default();
     let refresher = Arc::new(Scripted {
         outcome,
+        ensure_outcome,
         calls: AtomicU32::new(0),
         ensures: AtomicU32::new(0),
     });
@@ -259,7 +270,7 @@ async fn a_third_expiry_is_refused_after_two_refreshes() -> Result<(), Box<dyn s
 }
 
 #[tokio::test]
-async fn a_dead_login_fails_the_job_and_keeps_the_auth_failed_observation()
+async fn a_login_that_dies_mid_job_fails_the_job_and_keeps_the_auth_failed_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     let ran = run(vec![expired()], Refresh::Dead, false).await?;
     assert_eq!(ran.outcome, Some(failed(ERR_LOGIN_EXPIRED)));
@@ -273,6 +284,42 @@ async fn a_dead_login_fails_the_job_and_keeps_the_auth_failed_observation()
         .ok_or("no terminal report")?;
     assert_eq!(terminal.error.as_deref(), Some(ERR_LOGIN_EXPIRED));
     assert_eq!(terminal.limits.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_the_auth_server_rejects_fails_the_job_before_the_launch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ran = run_with(vec![], Refresh::Dead, Refresh::Refreshed, false).await?;
+    assert!(matches!(
+        ran.outcome,
+        Some(AgentOutcome::Failed {
+            error: ERR_LOGIN_EXPIRED,
+            ..
+        })
+    ));
+    assert_eq!(ran.argvs.len(), 0);
+    assert_eq!(ran.refreshes, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_transient_failure_before_the_start_still_launches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let attempts = vec![(run_lines(&[R_OK]), 0)];
+    let ran = run_with(attempts, Refresh::Transient, Refresh::Refreshed, false).await?;
+    assert_eq!(ran.outcome, Some(AgentOutcome::Succeeded));
+    assert_eq!(ran.argvs.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_transient_refresh_after_a_401_is_tried_twice_and_fails_with_its_own_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ran = run(vec![expired()], Refresh::Transient, false).await?;
+    assert_eq!(ran.outcome, Some(failed(ERR_REFRESH_UNAVAILABLE)));
+    assert_eq!(ran.refreshes, 2);
+    assert_eq!(ran.argvs.len(), 1);
     Ok(())
 }
 

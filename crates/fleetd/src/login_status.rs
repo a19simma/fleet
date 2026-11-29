@@ -11,20 +11,17 @@ use std::time::Duration;
 use fleet_core::LoginName;
 use tokio::process::Command;
 
-use crate::login::{AccessError, LoginAccess, StatusCall, collect, local_status};
+use crate::login::{AccessError, LoginAccess, collect, local_status};
 use crate::systemd::Ctl;
 
 /// Absolute path of `systemd-run`.
 pub const SYSTEMD_RUN_BIN: &str = "/usr/bin/systemd-run";
 
 /// Longest a status unit may live, the backstop behind the client-side timeout.
-pub const STATUS_UNIT_MAX: Duration = Duration::from_secs(120);
+pub const STATUS_UNIT_MAX: Duration = Duration::from_secs(60);
 
 /// Prefix of the transient unit name, followed by the login name.
 pub const STATUS_UNIT_PREFIX: &str = "fleet-login-status@";
-
-/// Prefix of the transient unit of a refresh call, which never collides with a status unit.
-pub const REFRESH_UNIT_PREFIX: &str = "fleet-login-refresh@";
 
 /// The account a status unit runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +80,10 @@ impl StatusRunner {
         name: &LoginName,
         config_dir: &Path,
         limit: Duration,
-        call: StatusCall,
     ) -> Option<(Option<i32>, Vec<u8>)> {
         match self {
-            Self::Local { claude_bin } => local_status(claude_bin, config_dir, limit, call).await,
-            Self::Systemd(status) => status.run(name, config_dir, limit, call).await,
+            Self::Local { claude_bin } => local_status(claude_bin, config_dir, limit).await,
+            Self::Systemd(status) => status.run(name, config_dir, limit).await,
             #[cfg(test)]
             Self::Probe(probe) => {
                 probe
@@ -117,27 +113,18 @@ pub(crate) struct SystemdStatus {
 }
 
 impl SystemdStatus {
-    fn unit(name: &LoginName, call: StatusCall) -> String {
-        let prefix = match call {
-            StatusCall::Status => STATUS_UNIT_PREFIX,
-            StatusCall::Refresh => REFRESH_UNIT_PREFIX,
-        };
-        format!("{prefix}{}.service", name.as_str())
+    fn unit(name: &LoginName) -> String {
+        format!("{STATUS_UNIT_PREFIX}{}.service", name.as_str())
     }
 
     /// The `systemd-run` argument list for the login `name` whose directory is `config_dir`.
-    pub(crate) fn argv(
-        &self,
-        name: &LoginName,
-        config_dir: &Path,
-        call: StatusCall,
-    ) -> Vec<String> {
+    pub(crate) fn argv(&self, name: &LoginName, config_dir: &Path) -> Vec<String> {
         vec![
             "--wait".to_owned(),
             "--pipe".to_owned(),
             "--quiet".to_owned(),
             "--collect".to_owned(),
-            format!("--unit={}", Self::unit(name, call)),
+            format!("--unit={}", Self::unit(name)),
             format!("--uid={}", self.account.uid),
             format!("--gid={}", self.account.gid),
             format!("--property=SupplementaryGroups={}", self.access.gid),
@@ -153,9 +140,12 @@ impl SystemdStatus {
             "--".to_owned(),
         ]
         .into_iter()
-        .chain(crate::login::SHARED.map(str::to_owned))
-        .chain([self.claude_bin.display().to_string()])
-        .chain(call.args().iter().map(|arg| (*arg).to_owned()))
+        .chain(crate::login::PICKUP.map(str::to_owned))
+        .chain([
+            self.claude_bin.display().to_string(),
+            "auth".to_owned(),
+            "status".to_owned(),
+        ])
         .collect()
     }
 
@@ -164,17 +154,16 @@ impl SystemdStatus {
         name: &LoginName,
         config_dir: &Path,
         limit: Duration,
-        call: StatusCall,
     ) -> Option<(Option<i32>, Vec<u8>)> {
         let ctl = Ctl::new(&self.systemctl);
         if !ctl.is_absolute() || !self.systemd_run.is_absolute() {
             return None;
         }
         let mut command = Command::new(&self.systemd_run);
-        command.args(self.argv(name, config_dir, call)).env_clear();
+        command.args(self.argv(name, config_dir)).env_clear();
         let outcome = collect(command, limit).await;
         if outcome.is_none() {
-            let unit = Self::unit(name, call);
+            let unit = Self::unit(name);
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = ctl.run(&["kill", "--kill-whom=all", "--signal=SIGKILL", &unit]);
                 let _ = ctl.run(&["stop", &unit]);
@@ -224,11 +213,7 @@ mod tests {
     #[test]
     fn the_argv_carries_the_status_uid_the_login_group_and_absolute_paths() {
         let status = status(Path::new("/x"));
-        let argv = status.argv(
-            &name(),
-            Path::new("/home/user/.claude-logins/personal"),
-            StatusCall::Status,
-        );
+        let argv = status.argv(&name(), Path::new("/home/user/.claude-logins/personal"));
         assert_eq!(
             argv,
             [
@@ -247,12 +232,12 @@ mod tests {
                 "--property=NoNewPrivileges=yes",
                 "--property=CapabilityBoundingSet=",
                 "--property=KillMode=control-group",
-                "--property=RuntimeMaxSec=120",
+                "--property=RuntimeMaxSec=60",
                 "--setenv=CLAUDE_CONFIG_DIR=/home/user/.claude-logins/personal",
                 "--",
                 "/bin/sh",
                 "-c",
-                crate::login::SHARED[2],
+                crate::login::PICKUP[2],
                 "sh",
                 "/usr/local/bin/claude-real",
                 "auth",
@@ -295,7 +280,6 @@ mod tests {
                 &name(),
                 Path::new("/home/user/.claude-logins/personal"),
                 Duration::from_secs(20),
-                StatusCall::Status,
             )
             .await;
         assert_eq!(
@@ -323,7 +307,6 @@ mod tests {
                 &name(),
                 Path::new("/home/user/.claude-logins/personal"),
                 Duration::from_secs(1),
-                StatusCall::Status,
             )
             .await;
         assert_eq!(outcome, None);

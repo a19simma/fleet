@@ -7,33 +7,24 @@
 //! sit inside other line types or inside string values, so they never match.
 //!
 //! The refresh itself runs on the box as the login user, outside the job sandbox, because a job
-//! has no route to the OAuth endpoint (ADR-0133). [`StatusRefresh`] holds one lock per login, so
-//! one process at a time rotates the refresh token.
+//! has no route to the OAuth endpoint (ADR-0133). The implementation is `refresher::Refresher`,
+//! which runs one refresh per login at a time.
 //!
 //! Inferred, not part of the design: the `error` field name of the `api_retry` line and the exit
 //! status 1 of a run that ends on a 401. Neither is verified against a real `claude`.
 
-use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
 use fleet_core::LoginName;
 use serde_json::{Map, Value};
 
-use crate::login::{REFRESH_TIMEOUT, StatusCall};
-use crate::login_status::StatusRunner;
 use crate::runner::{AgentSpec, MAX_CHUNK_BYTES};
 
 /// Most refreshes one job gets.
 pub const MAX_LOGIN_REFRESHES: u32 = 2;
-
-/// How long a refresh counts as current. A job that starts inside this window skips the refresh
-/// before launch. Access tokens last longer than this.
-pub const FRESH_FOR: Duration = Duration::from_hours(1);
 
 /// Whether a resumed `claude -p` run counts turns and cost across the resume. Unverified. When
 /// true the caps pass on unchanged, when false the spend of earlier runs is subtracted.
@@ -44,6 +35,9 @@ pub const TOKEN_FILE: &str = "oauth-token";
 
 /// Failure of a job whose login could not be refreshed.
 pub const ERR_LOGIN_EXPIRED: &str = "login expired and could not be refreshed";
+
+/// Failure of a job whose login refresh could not run or got no answer.
+pub const ERR_REFRESH_UNAVAILABLE: &str = "login refresh unavailable, retry";
 
 /// Failure of a job whose setup-token login got a 401.
 pub const ERR_TOKEN_EXPIRED: &str = "login token expired, store a new token";
@@ -263,10 +257,13 @@ pub fn is_token_login(dir: &Path) -> bool {
 /// The result of one refresh attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
-    /// The login is signed in with an access expiry far enough ahead and later than before.
+    /// The login holds an access token that works.
     Refreshed,
-    /// The login did not refresh.
+    /// The auth server rejected the login: it needs a new sign-in.
     Dead,
+    /// The attempt failed for a reason that says nothing about the login: a timeout, a spawn
+    /// failure, a network error, a server error or a killed child.
+    Transient,
 }
 
 /// The boxed future of [`LoginRefresh::refresh`].
@@ -277,77 +274,10 @@ pub trait LoginRefresh: Send + Sync + Debug {
     /// Refreshes the login `name` whose directory is `dir` now, after a 401.
     fn refresh<'a>(&'a self, name: &'a LoginName, dir: &'a Path) -> RefreshFuture<'a>;
 
-    /// Refreshes the login before a job starts, unless a refresh is still current. A box with no
-    /// pre-launch refresh answers [`Refresh::Refreshed`].
+    /// Refreshes the login before a job starts, unless the access token has time left. A box with
+    /// no pre-launch refresh answers [`Refresh::Refreshed`].
     fn ensure<'a>(&'a self, _name: &'a LoginName, _dir: &'a Path) -> RefreshFuture<'a> {
         Box::pin(std::future::ready(Refresh::Refreshed))
-    }
-}
-
-/// Whether the stdout of a [`StatusCall::Refresh`] is a model answer rather than an error result.
-fn answered(stdout: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(stdout)
-        .ok()
-        .and_then(|value| value.get("is_error")?.as_bool())
-        .is_some_and(|errored| !errored)
-}
-
-type Slot = Arc<tokio::sync::Mutex<Option<Instant>>>;
-
-/// Refreshes through one `claude -p` request as the login user, under one lock per login.
-///
-/// The request makes Claude renew an expired access token and write the rotated refresh token
-/// back. `claude auth status` is not known to do that. The lock holds the time of the last good
-/// refresh, so two callers on one login never run two refreshes at once.
-#[derive(Debug)]
-pub(crate) struct StatusRefresh {
-    runner: StatusRunner,
-    slots: Mutex<BTreeMap<LoginName, Slot>>,
-}
-
-impl StatusRefresh {
-    pub(crate) const fn new(runner: StatusRunner) -> Self {
-        Self {
-            runner,
-            slots: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    async fn run(&self, name: &LoginName, dir: &Path, force: bool) -> Refresh {
-        let slot = Arc::clone(
-            self.slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(name.clone())
-                .or_default(),
-        );
-        let mut last = slot.lock().await;
-        if !force && last.is_some_and(|at| at.elapsed() < FRESH_FOR) {
-            return Refresh::Refreshed;
-        }
-        let outcome = self
-            .runner
-            .run(name, dir, REFRESH_TIMEOUT, StatusCall::Refresh)
-            .await;
-        if let Some((Some(0), stdout)) = outcome
-            && answered(&stdout)
-        {
-            *last = Some(Instant::now());
-            Refresh::Refreshed
-        } else {
-            *last = None;
-            Refresh::Dead
-        }
-    }
-}
-
-impl LoginRefresh for StatusRefresh {
-    fn refresh<'a>(&'a self, name: &'a LoginName, dir: &'a Path) -> RefreshFuture<'a> {
-        Box::pin(self.run(name, dir, true))
-    }
-
-    fn ensure<'a>(&'a self, name: &'a LoginName, dir: &'a Path) -> RefreshFuture<'a> {
-        Box::pin(self.run(name, dir, false))
     }
 }
 
@@ -483,62 +413,6 @@ mod tests {
             resume_spec(&spec(), "s", budget).err(),
             Some(Capped::Budget)
         );
-    }
-
-    fn fake_claude(dir: &Path, result: &str) -> StatusRefresh {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = dir.join("claude");
-        let body = format!(
-            "#!/bin/sh\necho \"$@\" >> \"$CLAUDE_CONFIG_DIR/../calls\"\nsleep 0.2\numask 077\necho x > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\necho '{result}'\n"
-        );
-        std::fs::write(&bin, body).expect("write");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        StatusRefresh::new(StatusRunner::Local { claude_bin: bin })
-    }
-
-    fn login(dir: &Path) -> (LoginName, std::path::PathBuf) {
-        let config = dir.join("work");
-        std::fs::create_dir(&config).expect("mkdir");
-        (LoginName::new("work").expect("name"), config)
-    }
-
-    #[tokio::test]
-    async fn one_refresh_runs_for_concurrent_starts_and_leaves_the_file_to_the_group() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let refresh = fake_claude(dir.path(), r#"{"type":"result","is_error":false}"#);
-        let (name, config) = login(dir.path());
-        let (a, b) = tokio::join!(
-            refresh.ensure(&name, &config),
-            refresh.ensure(&name, &config)
-        );
-        assert_eq!((a, b), (Refresh::Refreshed, Refresh::Refreshed));
-        assert_eq!(refresh.ensure(&name, &config).await, Refresh::Refreshed);
-        let calls = std::fs::read_to_string(dir.path().join("calls")).expect("calls");
-        assert_eq!(calls.lines().count(), 1);
-        assert!(calls.starts_with("-p ok --model haiku"));
-        let mode = std::fs::metadata(config.join(".credentials.json"))
-            .expect("meta")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o770, 0o660);
-        assert_eq!(refresh.refresh(&name, &config).await, Refresh::Refreshed);
-        let calls = std::fs::read_to_string(dir.path().join("calls")).expect("calls");
-        assert_eq!(calls.lines().count(), 2);
-    }
-
-    #[tokio::test]
-    async fn an_error_result_is_a_dead_login_and_the_next_start_tries_again() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let refresh = fake_claude(
-            dir.path(),
-            r#"{"type":"result","is_error":true,"result":"Invalid grant"}"#,
-        );
-        let (name, config) = login(dir.path());
-        assert_eq!(refresh.ensure(&name, &config).await, Refresh::Dead);
-        assert_eq!(refresh.ensure(&name, &config).await, Refresh::Dead);
-        let calls = std::fs::read_to_string(dir.path().join("calls")).expect("calls");
-        assert_eq!(calls.lines().count(), 2);
     }
 
     #[test]
