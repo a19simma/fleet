@@ -92,7 +92,7 @@ AND label = $2";
 const SYNC: &str = "\
 DELETE FROM credentials WHERE user_id = $1 AND kind = 'claude_login' AND host = 'claude' \
 AND tombstoned_at IS NULL AND login_removing_at IS NULL \
-AND login_state IN ('ready', 'auth_failed') AND label <> ALL($2) AND login_box = $3";
+AND login_state IN ('ready', 'auth_failed', 'unreadable') AND label <> ALL($2) AND login_box = $3";
 
 const USAGE: &str = "\
 SELECT j.claude_login, \
@@ -141,6 +141,8 @@ pub enum LoginStateKind {
     Ready,
     /// The status check failed: the User signs in again.
     AuthFailed,
+    /// The credentials file is not readable by the job group and fleetd could not repair it.
+    Unreadable,
 }
 
 impl LoginStateKind {
@@ -150,6 +152,7 @@ impl LoginStateKind {
             Self::Pending => "pending",
             Self::Ready => "ready",
             Self::AuthFailed => "auth_failed",
+            Self::Unreadable => "unreadable",
         }
     }
 
@@ -158,6 +161,7 @@ impl LoginStateKind {
             "pending" => Some(Self::Pending),
             "ready" => Some(Self::Ready),
             "auth_failed" => Some(Self::AuthFailed),
+            "unreadable" => Some(Self::Unreadable),
             _ => None,
         }
     }

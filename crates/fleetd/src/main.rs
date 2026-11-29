@@ -147,6 +147,10 @@ enum Command {
     /// Refresh one Claude login as the box user, in a scratch config dir, and print `refreshed`,
     /// `dead` or `transient`. Run by the daemon, never by a job.
     LoginRefresh(LoginRefreshArgs),
+    /// Give a login's credentials file the login directory's group and mode 0640 as the box user,
+    /// then run the command after `--`. Exits 78 without running it when the file cannot be made
+    /// readable by that group. Run by the daemon in the status unit, never by a job.
+    LoginCheck(LoginCheckArgs),
     /// Verify the bundled mise and run `mise install --locked` for a job next to the egress
     /// forwarder, as the install unit does. Exits 2 when the pins are missing, the binary does
     /// not verify or the install cannot start.
@@ -268,6 +272,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
             Ok(ExitCode::from(2))
         }
         Command::LoginRefresh(args) => Ok(run_login_refresh(args)),
+        Command::LoginCheck(args) => Ok(run_login_check(&args)),
         Command::ToolInstallExec { id, run_dir } => {
             let pins = Config::load(cli.config.as_deref())
                 .map_err(|_| "config could not be loaded".to_owned())
@@ -311,6 +316,32 @@ struct LoginRefreshArgs {
     /// The box-private directory for scratch config directories.
     #[arg(long)]
     scratch_root: PathBuf,
+}
+
+#[derive(clap::Args, Debug)]
+struct LoginCheckArgs {
+    /// The login directory.
+    #[arg(long)]
+    dir: PathBuf,
+    /// The program and arguments to run when the credentials file is readable by the group.
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
+fn run_login_check(args: &LoginCheckArgs) -> ExitCode {
+    use std::os::unix::process::CommandExt as _;
+    if fleetd::login_refresh::check_access(&args.dir) == fleetd::login_refresh::Access::Unreadable {
+        return ExitCode::from(fleetd::login_refresh::UNREADABLE_EXIT);
+    }
+    let Some((program, rest)) = args.command.split_first() else {
+        return ExitCode::from(2);
+    };
+    let failed = std::process::Command::new(program).args(rest).exec();
+    eprintln!(
+        "fleetd login-check: the command could not start: {}",
+        failed.kind()
+    );
+    ExitCode::from(127)
 }
 
 fn run_login_refresh(args: LoginRefreshArgs) -> ExitCode {

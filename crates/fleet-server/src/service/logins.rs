@@ -61,7 +61,7 @@ pub const LOGIN_ACTIVE_LATE: &str =
 pub const LOGIN_STORE_LATE: &str = "login store error: files may already be deleted";
 
 /// `INVALID_ARGUMENT` text for a `RemoveLogin` without `confirm`.
-pub const LOGIN_CONFIRM_NEEDED: &str = "removing a login needs confirm";
+pub const LOGIN_CONFIRM_NEEDED: &str = fleet_proto::ERR_LOGIN_CONFIRM_NEEDED;
 
 /// `ABORTED` text when another removal of the same login is running.
 pub const LOGIN_REMOVAL_RUNNING: &str = "another removal of this login is running";
@@ -104,6 +104,7 @@ fn state_of(state: i32) -> Result<LoginStateKind, Status> {
         Ok(LoginState::Pending) => Ok(LoginStateKind::Pending),
         Ok(LoginState::Ready) => Ok(LoginStateKind::Ready),
         Ok(LoginState::AuthFailed) => Ok(LoginStateKind::AuthFailed),
+        Ok(LoginState::Unreadable) => Ok(LoginStateKind::Unreadable),
         _ => Err(Status::invalid_argument(LOGIN_STATE_INVALID)),
     }
 }
@@ -113,6 +114,7 @@ const fn wire_state(state: LoginStateKind) -> LoginState {
         LoginStateKind::Pending => LoginState::Pending,
         LoginStateKind::Ready => LoginState::Ready,
         LoginStateKind::AuthFailed => LoginState::AuthFailed,
+        LoginStateKind::Unreadable => LoginState::Unreadable,
     }
 }
 

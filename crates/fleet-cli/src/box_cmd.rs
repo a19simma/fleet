@@ -367,6 +367,7 @@ fn state_name(info: &ClaudeLoginInfo) -> &'static str {
         Ok(LoginState::Pending) => "pending",
         Ok(LoginState::Ready) => "ready",
         Ok(LoginState::AuthFailed) => "auth_failed",
+        Ok(LoginState::Unreadable) => "unreadable",
         _ => "unknown",
     }
 }
@@ -385,8 +386,8 @@ fn login_row(scrub: &Scrub, info: &ClaudeLoginInfo) -> String {
     )
 }
 
-/// Prints the header and one line per Claude login of the caller. A login that is `auth_failed`
-/// or past its expiry needs a new sign-in in the box shell.
+/// Prints the header and one line per Claude login of the caller. A login that is `auth_failed`,
+/// `unreadable` or past its expiry needs a new sign-in in the box shell.
 ///
 /// # Errors
 ///
@@ -411,6 +412,9 @@ pub(crate) async fn logins(
 
 const BAD_REMOVE_NAME: &str = "login name: a-z, 0-9 and hyphen, at most 32 characters";
 
+const OLD_CLI: &str = "this CLI is older than the server and sent no confirmation: upgrade the \
+CLI, nothing was changed";
+
 const NEEDS_YES_REMOVE: &str =
     "remove refused: this deletes the login files on the boxes listed above, run again with --yes";
 const KEPT_BOXES: &str = "login kept and closed to new jobs: the boxes above could not delete \
@@ -433,6 +437,9 @@ fn refuse_remove(status: &Status) -> CliError {
     CliError::Refused(match status.code() {
         Code::PermissionDenied => "a per-user API token is required to remove a login",
         Code::NotFound => "you have no login of that name, list yours with: fleet box logins",
+        Code::InvalidArgument if status.message() == fleet_proto::ERR_LOGIN_CONFIRM_NEEDED => {
+            OLD_CLI
+        }
         Code::InvalidArgument => "the server refused the login name",
         Code::FailedPrecondition => "the login has queued or running jobs, remove nothing",
         Code::Aborted => REMOVE_ABORTED,
@@ -740,6 +747,14 @@ mod login_choice_tests {
             default_login(&reply("", vec![info("work", LoginState::Pending)])),
             Err(CliError::Refused(NO_READY_LOGIN))
         ));
+    }
+
+    #[test]
+    fn an_unreadable_login_is_listed_as_unreadable() {
+        assert_eq!(
+            state_name(&info("work", LoginState::Unreadable)),
+            "unreadable"
+        );
     }
 
     #[test]

@@ -2225,3 +2225,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: one root per login; the login in the kept name; compare the exact mode and verify after `fchmod`.
 - Answer: the login in the kept name, an exact 3770 comparison with a second `fstat`, and a startup sweep only on a private root. This supersedes the kept-dir naming of "Round 3 of review: kept directories, scratch root and unit stop".
 - By: agent. Record: ADR-0133.
+
+### 2026-11-29: Where is the group of a login's credentials file repaired, and how is it judged?
+- Why it arose: a sign-in left `.credentials.json` as `box:box` 640, Jobs in `fleet-login` could not read it, and the login stayed `ready`.
+- Options: repair in the wizard one-liner and `install.sh` by path; repair in the refresh child only; repair and judge in the status sweep through the box-side child.
+- Answer: the third. `fleetd login-check` runs in the status unit as the box user, repairs the file by `fchown` and `fchmod` on open descriptors, and exits 78 when it cannot. The refresh child runs the same repair. The wizard one-liner stays unchanged.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: How is a login whose file the job group cannot read shown?
+- Why it arose: the listing showed `ready` for a login every Job failed on, and a login that is not `ready` takes no Job.
+- Options: report `auth_failed`; add a state `unreadable` with a migration; add a reason column.
+- Answer: a new state `unreadable` (`LOGIN_STATE_UNREADABLE`, migration `0085`), listed by `fleet box logins`. It is not `ready`, so a Job on it is refused at submit.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Why does `fleet box logins remove vp` answer "the server refused the login name"?
+- Why it arose: the name passes the name rules on both sides.
+- Options: a name rule that differs between CLI and server; a transport layer that rewrites the request; an older CLI that sends no `confirm`.
+- Answer: the only `INVALID_ARGUMENT` texts of the remove path are a bad name, which the CLI checks first with the same type, and a missing `confirm`, which the CLI printed as the name text. The CLI now says "upgrade the CLI" for the confirm text, through a shared constant. Not reproduced: the maintainer's CLI version is unknown.
+- By: agent. Record: ADR-0133.

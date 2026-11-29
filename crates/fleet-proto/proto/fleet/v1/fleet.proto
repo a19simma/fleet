@@ -2392,6 +2392,9 @@ enum LoginState {
   LOGIN_STATE_PENDING = 1;
   LOGIN_STATE_READY = 2;
   LOGIN_STATE_AUTH_FAILED = 3;
+  // The credentials file cannot be made readable by the job group, so every Job of the login
+  // would end with "Not logged in". Sign in again.
+  LOGIN_STATE_UNREADABLE = 4;
 }
 
 // `name` must pass LoginName in fleet-core. `state` is the result of `claude auth status`.

@@ -367,6 +367,9 @@ pub const MAX_HOSTS_TOTAL: usize = 500;
 /// Most addresses one `approved_ips` list holds.
 pub const MAX_HOST_APPROVED_IPS: usize = 16;
 
+/// `INVALID_ARGUMENT` text of `RemoveLogin` without `confirm`. An older CLI never sends the field.
+pub const ERR_LOGIN_CONFIRM_NEEDED: &str = "removing a login needs confirm";
+
 /// `RESOURCE_EXHAUSTED` message: the User added [`MAX_HOSTS_PER_USER`] hosts or the table holds
 /// [`MAX_HOSTS_TOTAL`].
 pub const ERR_HOST_LIMIT: &str = "too many hosts";

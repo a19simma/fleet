@@ -31,6 +31,7 @@ struct Stub {
     forced: Arc<Mutex<Vec<bool>>>,
     modes: Arc<Mutex<Vec<(String, i32)>>>,
     refuse: Option<tonic::Code>,
+    refuse_text: Option<&'static str>,
 }
 
 #[tonic::async_trait]
@@ -75,7 +76,8 @@ impl FleetLogins for Stub {
         if let Some(code) = self.refuse {
             return Err(Status::new(
                 code,
-                "client-visible text that must not be echoed",
+                self.refuse_text
+                    .unwrap_or("client-visible text that must not be echoed"),
             ));
         }
         let request = request.into_inner();
@@ -107,7 +109,8 @@ impl FleetLogins for Stub {
         if let Some(code) = self.refuse {
             return Err(Status::new(
                 code,
-                "client-visible text that must not be echoed",
+                self.refuse_text
+                    .unwrap_or("client-visible text that must not be echoed"),
             ));
         }
         self.planned.lock().unwrap().push(request.into_inner().name);
@@ -130,7 +133,8 @@ impl FleetLogins for Stub {
         if let Some(code) = self.refuse {
             return Err(Status::new(
                 code,
-                "client-visible text that must not be echoed",
+                self.refuse_text
+                    .unwrap_or("client-visible text that must not be echoed"),
             ));
         }
         let request = request.into_inner();
@@ -410,5 +414,33 @@ async fn fanout_status_prints_mode_expiry_last_push_and_failures_per_login()
     assert_eq!(lines[2], "  box\texpires\tlast_push");
     assert!(lines[3].starts_with("  sbx-bbbbbb\t2023-11-14"), "{out}");
     assert_eq!(lines[4], "plain\tsetup-token\t-\t-\t0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_names_an_old_cli_when_the_server_wants_confirm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        refuse: Some(tonic::Code::InvalidArgument),
+        refuse_text: Some(fleet_proto::ERR_LOGIN_CONFIRM_NEEDED),
+        ..Stub::default()
+    };
+    let (result, _) = run_box(stub, &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("upgrade the CLI"), "{text}");
+    assert!(!text.contains("login name"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_keeps_the_login_name_text_for_any_other_invalid_argument()
+-> Result<(), Box<dyn std::error::Error>> {
+    let stub = Stub {
+        refuse: Some(tonic::Code::InvalidArgument),
+        ..Stub::default()
+    };
+    let (result, _) = run_box(stub, &["remove", "work", "--yes"]).await?;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("refused the login name"), "{text}");
     Ok(())
 }
