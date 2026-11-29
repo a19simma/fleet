@@ -74,7 +74,7 @@ spec:
             - name: FLEET_INTERNAL_LISTEN
               value: "0.0.0.0:7071"
             - name: FLEET_INTERNAL_CLIENTS
-              value: system:serviceaccount:fleet-server:fleet-poc,system:serviceaccount:fleet-server:fleet-poc-kit
+              value: system:serviceaccount:fleet-server:fleet-ui,system:serviceaccount:fleet-server:fleet-poc,system:serviceaccount:fleet-server:fleet-poc-kit
             - name: FLEET_ENROL_LISTEN
               value: "0.0.0.0:7073"
             - name: FLEET_BOX_SHELL

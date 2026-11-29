@@ -1,17 +1,17 @@
 # infra
 
-Kubernetes manifests for fleet-server. fleet-ui is not deployed: `deployment-ui.yaml` and `service-ui.yaml` stay in this directory for later, and `kustomization.yaml` does not list them. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
+Kubernetes manifests for fleet-server. fleet-ui is deployed from `deployment-ui.yaml` and `service-ui.yaml`, and `kustomization.yaml` lists them and pins the fleet-ui image. An Argo CD Application in the cluster operator's own repo tracks this directory on `main` and applies it. See [ADR-0025](../docs/adr/0025-fleet-infra-directory-and-scoped-deploy.md).
 
 ## Contents
 
 - `deployment.yaml`: the fleet-server Deployment in namespace `fleet-server`.
 - `service.yaml`: a ClusterIP Service for the gRPC port (7070), the internal gRPC port (7071, `FLEET_INTERNAL_LISTEN`, the only listener that accepts a browser session; callers listed under NetworkPolicy below) the enrolment port (7073, `FLEET_ENROL_LISTEN`) and the health port (7072).
-- `deployment-ui.yaml`: not deployed, kept for later. The fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
-- `service-ui.yaml`: not deployed, kept for later. A ClusterIP Service `fleet-ui` on port 3000, named `http`.
+- `deployment-ui.yaml`: the fleet-ui Deployment (SvelteKit on Node) in namespace `fleet-server`, port 3000, liveness `GET /healthz`, readiness `GET /readyz`. It holds no secret. See fleet-ui below.
+- `service-ui.yaml`: a ClusterIP Service `fleet-ui` on port 3000, named `http`.
 - `deployment-poc.yaml`: ServiceAccount, Deployment and ClusterIP Service `fleet-poc` for PoC s4, port 8080. The image is pinned by digest. The pod mounts a projected token with audience `fleet-server` at `/var/run/fleet-client/token` and sends it to 7071 in `x-fleet-client`. `FLEET_POC_ORIGIN` holds the placeholder `https://poc.example.com`; the operator patches the real origin.
 - `deployment-poc-kit.yaml`: the same for PoC s5 `fleet-poc-kit` (SvelteKit BFF, no sidecar), port 8080. `ORIGIN` holds the placeholder `https://poc-kit.example.com`; the operator patches it. Neither PoC sets `imagePullSecrets`; the operator patches them like fleet-server.
 - `networkpolicy.yaml`: two NetworkPolicies. On fleet-server, port 7071 admits ingress only from pods labelled `app: fleet-ui`, `app: fleet-poc` or `app: fleet-poc-kit`; ports 7070, 7072 and 7073 stay open (7073 is reached through the private gateway, and enrol needs a one-time code). On fleet-ui, port 3000 stays open. With fleet-ui not deployed, the two PoC pods are the only 7071 callers. See NetworkPolicy below.
-- `kustomization.yaml`: lists the deployed manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag `0.5.0`. That tag is a baseline floor. It lists neither the fleet-ui manifests nor the fleet-ui image.
+- `kustomization.yaml`: lists the deployed manifests and pins the image `harbor.simonmalm.com/fleet/fleet-server` to tag `0.5.0`. That tag is a baseline floor. It lists the fleet-ui manifests and pins the fleet-ui image to `0.6.36`.
 - `master-key-generator.yaml` and `master-key-externalsecret.yaml`: an external-secrets Password generator and an ExternalSecret that create Secret `fleet-master-key` once. See Master key. `bootstrap-password-generator.yaml` and `bootstrap-password-externalsecret.yaml` do the same for the bootstrap password. See Bootstrap password.
 - `check-master-key-kind.sh`: creates a uniquely named kind cluster, installs external-secrets, applies both objects, and proves a restricted pod reads the key ring file, the mount is read-only, and the key survives a forced sync, a controller restart and an ExternalSecret recreate. It deletes only its own cluster. Needs `kind`, `kubectl`, `helm` and network access.
 - `check-kinds.sh`: renders the kustomization and fails on any kind outside Deployment, Service, ExternalSecret, Password, NetworkPolicy, ServiceAccount, and on any container or initContainer in a Deployment that lacks requests for cpu, memory and ephemeral-storage or limits for memory and ephemeral-storage. A cpu limit is allowed but not required.
@@ -144,7 +144,7 @@ The ADR-0048 server switch for Profile `tools` is removed. The server stops star
 
 ## fleet-ui
 
-fleet-ui is not deployed. Its manifests stay here for later and the kustomization does not list them. When it returns, the notes below apply.
+fleet-ui is deployed (ADR-0134). The notes below apply.
 
 The environment is in [deployment-ui.yaml](deployment-ui.yaml) and the [Deploy contract](../docs/design/ui-rewrite.md#deploy-contract). The operator patches one value:
 
