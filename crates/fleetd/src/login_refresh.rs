@@ -56,6 +56,11 @@ pub const SCRATCH_PREFIX: &str = "fleet-refresh-";
 /// Prefix of a scratch directory that holds a rotated token the copy-back could not publish.
 pub const KEPT_PREFIX: &str = "fleet-kept-";
 
+/// Kept scratch directories older than this are removed by [`sweep`].
+pub const KEPT_MAX_AGE: Duration = Duration::from_hours(7 * 24);
+
+const LOGIN_DIR_MODE: u32 = 0o3770;
+
 const DEAD_TEXTS: [&str; 5] = [
     "Login expired",
     "OAuth token has expired",
@@ -182,11 +187,15 @@ pub fn refresh(args: &Args) -> Report {
     let Ok(dir) = open_dir(&args.dir) else {
         return transient;
     };
+    if !login_dir_sealed(&dir) {
+        return transient;
+    }
     if DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&args.scratch_root)
         .is_err()
+        || !private_dir(&args.scratch_root)
     {
         return transient;
     }
@@ -206,28 +215,47 @@ pub fn refresh(args: &Args) -> Report {
     }
 }
 
-/// Removes the live scratch directories under `root` that are at least `min_age` old. A kept
-/// directory is never touched.
+/// Removes the live scratch directories under `root` that are at least `min_age` old, and the
+/// kept ones that are at least [`KEPT_MAX_AGE`] old.
 pub fn sweep(root: &Path, min_age: Duration) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
-        let old = entry
+        let age = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= min_age);
-        let live = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(SCRATCH_PREFIX)
-            && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if live && old {
+            .and_then(|modified| modified.elapsed().ok());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let live = name.starts_with(SCRATCH_PREFIX) && age.is_some_and(|age| age >= min_age);
+        let kept = name.starts_with(KEPT_PREFIX) && age.is_some_and(|age| age >= KEPT_MAX_AGE);
+        if is_dir && (live || kept) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+fn private_dir(path: &Path) -> bool {
+    let Ok(fd) = open_dir(path) else {
+        return false;
+    };
+    fstat(&fd).is_ok_and(|stat| {
+        stat.st_uid == rustix::process::geteuid().as_raw() && stat.st_mode.trailing_zeros() >= 6
+    })
+}
+
+/// Makes the login directory setgid and sticky (3770) when the caller owns it. A directory of
+/// another owner is refused.
+fn login_dir_sealed(dir: &OwnedFd) -> bool {
+    let Ok(stat) = fstat(dir) else {
+        return false;
+    };
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return false;
+    }
+    stat.st_mode & 0o1000 != 0 || fchmod(dir, Mode::from_raw_mode(LOGIN_DIR_MODE)).is_ok()
 }
 
 fn note(message: &str) {
@@ -256,34 +284,77 @@ fn attempt(args: &Args, dir: &OwnedFd) -> Verdict {
         .credentials()
         .filter(|now| *now != held && is_login(now));
     rotated.map_or(verdict, |now| {
-        copy_back(dir, &mut scratch, &now, identity, verdict)
+        copy_back(
+            dir,
+            &mut scratch,
+            &Rotation {
+                held: &held,
+                now: &now,
+            },
+            identity,
+            verdict,
+        )
     })
+}
+
+struct Rotation<'a> {
+    held: &'a [u8],
+    now: &'a [u8],
 }
 
 fn copy_back(
     dir: &OwnedFd,
     scratch: &mut Scratch,
-    rotated: &[u8],
+    rotation: &Rotation<'_>,
     identity: Identity,
     verdict: Verdict,
 ) -> Verdict {
-    if !unchanged(dir, identity) {
-        note(
-            "the credentials changed during the refresh, so the rotated token was not copied back",
-        );
+    if unchanged(dir, identity) {
+        if publish(dir, rotation.now).is_ok() {
+            return verdict;
+        }
+        keep_and_note(scratch, "the rotated token could not be copied back");
+        return Verdict::Transient;
+    }
+    if fresh_sign_in(dir, rotation.held, identity) {
+        note("a new sign-in landed during the refresh, so the rotated token was not copied back");
         return verdict;
     }
-    if publish(dir, rotated).is_ok() {
-        return verdict;
-    }
+    keep_and_note(scratch, "the credentials changed during the refresh");
+    Verdict::Transient
+}
+
+fn keep_and_note(scratch: &mut Scratch, reason: &str) {
     match scratch.keep() {
         Some(kept) => note(&format!(
-            "the rotated token could not be copied back and is kept in {}",
+            "{reason}, and the rotated token is kept in {}",
             kept.display()
         )),
-        None => note("the rotated token could not be copied back and could not be kept"),
+        None => note(&format!(
+            "{reason}, and the rotated token could not be kept"
+        )),
     }
-    Verdict::Transient
+}
+
+fn refresh_token(credentials: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(credentials)
+        .ok()?
+        .get("claudeAiOauth")?
+        .get("refreshToken")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn fresh_sign_in(dir: &OwnedFd, held: &[u8], identity: Identity) -> bool {
+    let Ok((now, seen)) = read_credentials(dir) else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (refresh_token(held), refresh_token(&now)) else {
+        return false;
+    };
+    let later = seen.mtime > identity.mtime
+        || (seen.mtime == identity.mtime && seen.mtime_nsec > identity.mtime_nsec);
+    before != after && later
 }
 
 /// Reads the result of a `claude -p --output-format json` run.
@@ -500,12 +571,18 @@ impl Scratch {
     }
 
     fn keep(&mut self) -> Option<PathBuf> {
-        let parent = self.path.parent()?;
+        let parent = self.path.parent()?.to_path_buf();
         let kept = parent.join(format!("{KEPT_PREFIX}{}", random_suffix().ok()?));
-        let _ = std::fs::remove_file(self.path.join("out"));
+        for entry in std::fs::read_dir(&self.path).ok()?.flatten() {
+            if entry.file_name() != CREDENTIALS {
+                let _ = std::fs::remove_file(entry.path())
+                    .or_else(|_| std::fs::remove_dir_all(entry.path()));
+            }
+        }
         std::fs::rename(&self.path, &kept).ok()?;
         self.path.clone_from(&kept);
         self.kept = true;
+        prune_kept(&parent, &kept);
         Some(kept)
     }
 }
@@ -514,6 +591,20 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         if !self.kept {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn prune_kept(root: &Path, newest: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let older = entry.path() != newest
+            && entry.file_name().to_string_lossy().starts_with(KEPT_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if older {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -638,10 +729,17 @@ rotate_flood)
   printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"rotate_flood","record":"%s"}}' "$rec" > "$creds"
   head -c 40000 /dev/zero | tr '\0' x
   ;;
+touched)
+  sleep 0.1
+  touch "$login/.credentials.json"
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"touched","refreshToken":"rot","record":"%s"}}' "$rec" > "$creds"
+  echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ok"}'
+  ;;
 relogin)
-  printf '{"claudeAiOauth":{"expiresAt":1,"mode":"rotate","who":"user","record":"%s"}}' "$rec" > "$login/relogin.tmp"
+  sleep 0.1
+  printf '{"claudeAiOauth":{"expiresAt":1,"mode":"rotate","who":"user","refreshToken":"new","record":"%s"}}' "$rec" > "$login/relogin.tmp"
   mv "$login/relogin.tmp" "$login/.credentials.json"
-  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"relogin","record":"%s"}}' "$rec" > "$creds"
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"relogin","refreshToken":"rot","record":"%s"}}' "$rec" > "$creds"
   echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ok"}'
   ;;
 esac
@@ -674,10 +772,11 @@ esac
                 record: tempfile::tempdir()?,
             };
             let body = format!(
-                r#"{{"claudeAiOauth":{{"expiresAt":{expires},"mode":"{mode}","record":"{}","login":"{}"}}}}"#,
+                r#"{{"claudeAiOauth":{{"expiresAt":{expires},"mode":"{mode}","refreshToken":"old","record":"{}","login":"{}"}}}}"#,
                 login.record.path().display(),
                 login.dir.path().display()
             );
+            std::fs::set_permissions(login.scratch.path(), std::fs::Permissions::from_mode(0o700))?;
             std::fs::write(login.dir.path().join(CREDENTIALS), body)?;
             std::fs::set_permissions(
                 login.dir.path().join(CREDENTIALS),
@@ -892,7 +991,7 @@ esac
             return Ok(());
         }
         let login = Login::new("rotate", 1)?;
-        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o500))?;
+        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o1500))?;
         let verdict = refresh(&login.args(false)).verdict;
         std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o700))?;
         assert_eq!(verdict, Verdict::Transient);
@@ -918,6 +1017,48 @@ esac
     }
 
     #[test]
+    fn a_touched_credentials_file_keeps_the_rotated_token_in_the_scratch_root() -> TestResult {
+        let login = Login::new("touched", 1)?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
+        let live = std::fs::read_to_string(login.dir.path().join(CREDENTIALS))?;
+        assert!(live.contains(r#""refreshToken":"old""#));
+        let kept: Vec<_> = std::fs::read_dir(login.scratch.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(kept.len(), 1);
+        let saved = std::fs::read_to_string(kept[0].path().join(CREDENTIALS))?;
+        assert!(saved.contains(r#""refreshToken":"rot""#));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_newest_kept_dir_stays_and_it_holds_only_the_credentials() -> TestResult {
+        let login = Login::new("touched", 1)?;
+        let older = login.scratch.path().join("fleet-kept-older");
+        std::fs::create_dir(&older)?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
+        assert!(!older.exists());
+        let kept: Vec<_> = std::fs::read_dir(login.scratch.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(kept.len(), 1);
+        let files: Vec<_> = std::fs::read_dir(kept[0].path())?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(files, [CREDENTIALS]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_2770_login_dir_is_migrated_to_3770_and_a_loose_scratch_root_is_refused() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o2770))?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Refreshed);
+        assert_eq!(std::fs::metadata(login.dir.path())?.mode() & 0o7777, 0o3770);
+        let loose = Login::new("rotate", 1)?;
+        std::fs::set_permissions(loose.scratch.path(), std::fs::Permissions::from_mode(0o755))?;
+        assert_eq!(refresh(&loose.args(false)).verdict, Verdict::Transient);
+        assert!(!loose.record.path().join("seen").exists());
+        Ok(())
+    }
+
+    #[test]
     fn the_sweep_removes_old_live_scratch_dirs_and_keeps_the_rest() -> TestResult {
         let root = tempfile::tempdir()?;
         for name in ["fleet-refresh-a", "fleet-kept-a", "other"] {
@@ -925,12 +1066,14 @@ esac
         }
         sweep(root.path(), Duration::from_mins(1));
         assert_eq!(std::fs::read_dir(root.path())?.count(), 3);
+        let old = SystemTime::now() - KEPT_MAX_AGE - Duration::from_mins(1);
+        File::open(root.path().join("fleet-kept-a"))?.set_modified(old)?;
         sweep(root.path(), Duration::ZERO);
         let mut left: Vec<String> = std::fs::read_dir(root.path())?
             .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_, _>>()?;
         left.sort();
-        assert_eq!(left, ["fleet-kept-a", "other"]);
+        assert_eq!(left, ["other"]);
         Ok(())
     }
 }

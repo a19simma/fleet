@@ -2201,3 +2201,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: temp dir; the fleetd state dir; the unit's own `StateDirectory`. For the unit: add `SystemCallFilter=@system-service` or leave it out.
 - Answer: `StateDirectory=fleet-login-refresh` for the unit and `login-refresh` under `STATE_DIRECTORY` for the local runner, a sweep of old `fleet-refresh-*` directories, and `ProtectProc=invisible`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `UMask=0077`. `SystemCallFilter` stays out because no source shows `claude` runs under it. `PR_SET_PDEATHSIG` is not set because it needs `unsafe`.
 - By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 3 of review: forced runs and the caching of failures
+- Why it arose: a forced run with `--if-stale` is a no-op on a revoked login whose `expiresAt` is fresh, and a forced `transient` started a unit per call.
+- Options: keep `--if-stale` on forced runs; drop it for forced runs and rely on the cap; cache forced failures by credentials mtime.
+- Answer: forced runs omit `--if-stale`, forced `transient` and `dead` answer for 60 seconds while the mtime is unchanged, and a result near expiry answers pre-start calls for 60 seconds. This supersedes the answer of "What does the forced-refresh cap count and answer?" on `--if-stale`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 3 of review: kept directories, scratch root and unit stop
+- Why it arose: `fleet-kept-*` grew without bound, the local scratch root fell back to the shared temp dir, and a detached kill thread could hit the next run's unit.
+- Options: keep every kept dir; newest only with a 7 day sweep. A temp-dir fallback; the jobs dir; fail closed. A detached stop; an awaited stop with a pending set.
+- Answer: newest kept dir only, credentials only, 7 day sweep; scratch root under the jobs directory when `STATE_DIRECTORY` is unset, validated as private to the box user; an awaited stop with a pending set that makes a call for that unit answer `transient`. This supersedes "Login directory mode and a missing credentials file" where it said fleetd never changes the mode: the child now migrates a box-owned 2770 dir.
+- By: agent. Record: ADR-0133.

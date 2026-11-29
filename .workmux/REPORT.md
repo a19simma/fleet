@@ -1,4 +1,4 @@
-# Report: login-job-auth, review round 2
+# Report: login-job-auth, review round 3
 
 Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 54a254a8. This report replaces the round 0 version. ADR: `docs/adr/0133-login-refresh-outside-the-job-sandbox.md`.
 
@@ -10,6 +10,23 @@ Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 
 - Hypothesis B (0.6.35 broke job home creation) is not the cause. The chmod lines come from the unit's `ExecStopPost` on a home the job user owns, and the first job's 401 shows the login was read. Not reproduced on a live box.
 - Hypothesis C held: 0123 relied on `claude auth status` to refresh, and no source says it does. Its `loginExpiresAt` rule could not tell a refresh from none.
 - Evidence is code and logs only. No live box access in this session (no age identity for fnox, macOS-only `fleet` binary).
+
+## Review round 3: what changed
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | High: every run passed `--if-stale` | Forced runs omit it, pre-start runs keep it. The cap and the 60 s window bound a spoofed 401. | `a_forced_run_asks_for_a_request_and_a_pre_start_run_only_when_stale` |
+| 2 | Medium: existing dirs stay 2770 | The child `fstat`s the login dir: box-owned without the sticky bit gets `fchmod` 3770, foreign-owned is `transient`. The wizard runs `chmod 3770`. | `a_2770_login_dir_is_migrated_to_3770_and_a_loose_scratch_root_is_refused`, wizard string test |
+| 3 | Medium: wizard `g+rwX` on files | Directories `g+rwX`, files `g+rX` | `run_sign_in` file mode assertion |
+| 4 | Medium: copy-back dropped a rotated token | A changed file keeps the scratch unless it is a verified new sign-in (different refresh token, later mtime) | `a_touched_credentials_file_keeps_the_rotated_token_in_the_scratch_root` |
+| 5 | Medium: forced `transient` uncached | Forced `transient` and `dead` answer for 60 s while the credentials mtime is unchanged | `a_forced_transient_is_memoized_by_mtime_and_never_uses_the_cap` |
+| 6 | Medium: detached kill hit the next unit | Normal end awaits kill and stop; a dropped call keeps the unit in a pending set until the stop ends; a call for it answers `transient` | `a_call_during_a_pending_stop_never_starts_or_kills_a_unit` |
+| 7 | Medium: `fleet-kept-*` never removed | Newest only, only `.credentials.json`, 7 day sweep | `only_the_newest_kept_dir_stays_and_it_holds_only_the_credentials`, the sweep test |
+| 8 | Low: scratch root | Opened with `O_NOFOLLOW`, owner and no group or other bit required, no temp-dir fallback (jobs dir instead) | the migration test |
+| 9 | Low: start sweep removed everything | `SWEEP_AGE` | none |
+| 10 | Low: near-expiry result not memoized | A result near expiry answers pre-start calls for 60 s | `a_token_near_its_expiry_is_memoized_briefly_and_never_for_the_long_memo` |
+
+The run deadline is 120 s, so the 60 s child timeout plus the unit stop fit inside it.
 
 ## Review round 2: what changed
 
@@ -64,10 +81,17 @@ Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 
 - The sticky bit leaves the sign-in, the box user's refresh and a job's own writes working, and `chmod g+rwX` keeps the sticky bit.
 - `a_failed_copy_back_keeps_the_rotated_token_in_the_scratch_root` returns early when run as root, since root ignores a 0500 directory.
 
+## Round 3 not verified
+
+- The wizard's `find ... \( -type d ... -o -type f ... \)` on the box shell, and `claude` as a Job with box-owned files readable by the group only.
+- `install -d -m 3770` on an existing dir (an explicit `chmod` covers it), `fchmod` on a read-only directory fd, the migrated mode on a live box.
+- That a forced run without `--if-stale` renews a login that the server revoked.
+- Everything in the earlier lists.
+
 ## What the coordinator must do
 
 1. Review and merge, release, deploy the new fleetd and box image to the dev instance.
-2. Existing login dirs stay 2770 until someone runs `chmod 3770` on each (as the box user), since fleetd never changes the mode. New sign-ins and `install.sh` boxes get 3770.
+2. Existing login dirs owned by the box user migrate to 3770 on the next refresh. A dir owned by anyone else makes the refresh `transient` until its owner is fixed. New sign-ins and `install.sh` boxes get 3770.
 3. Run one trivial job per login (`fleet submit ... --login studet`, then `vp`). Check the unit started (`journalctl -u fleet-login-refresh@studet`), and look for `fleet-kept-*` under `/var/lib/fleet-login-refresh`.
 4. `studet` and `vp` may need a fresh sign-in if a direct `claude` run consumed their refresh token. A `dead` result fails the job fast with `login expired and could not be refreshed`.
 5. Check that the unit can run `/usr/local/bin/fleetd`. If not, point `FLEETD_BIN` at a readable path.

@@ -864,8 +864,8 @@ fn login_refresh(
             access,
         })
     } else {
-        let scratch_root = local_scratch_root();
-        crate::login_refresh::sweep(&scratch_root, std::time::Duration::ZERO);
+        let scratch_root = local_scratch_root(config);
+        crate::login_refresh::sweep(&scratch_root, crate::login_refresh::SWEEP_AGE);
         ChildRunner::Local {
             exe: std::env::current_exe().map_err(|_| Error::InvalidValue {
                 name: "login_refresh_exe",
@@ -879,8 +879,9 @@ fn login_refresh(
 }
 
 /// The scratch root of the local refresh runner: `login-refresh` under the first
-/// `STATE_DIRECTORY` entry, else under the temp dir.
-fn local_scratch_root() -> PathBuf {
+/// `STATE_DIRECTORY` entry, else under the jobs directory. The child refuses a root that is not
+/// private to the box user.
+fn local_scratch_root(config: &Config) -> PathBuf {
     std::env::var("STATE_DIRECTORY")
         .ok()
         .and_then(|raw| {
@@ -889,7 +890,7 @@ fn local_scratch_root() -> PathBuf {
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(|| PathBuf::from(&config.jobs_dir))
         .join("login-refresh")
 }
 
