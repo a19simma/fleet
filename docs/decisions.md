@@ -2134,3 +2134,22 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: a lease on `login_removing_at`; a transaction-scoped advisory lock per user and login for the whole run; keep as is.
 - Answer: the advisory lock, since a lease cannot tell a live run from a finished one and a re-run must not wait. The lock lives in a transaction, so it goes when the server dies. Own Boxes resolve through `own_box` of the same owner. `lost` is dropped like `gone`. `SyncLogins` skips a removing row. A failed run clears the pending list with the state.
 - By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-29: Why do Login Jobs fail on an expired access token, and where does the refresh run?
+- Why it arose: a Login Job ended on `401 OAuth access token has expired` and two more on `Not logged in` while `claude` run directly on the box worked.
+- Options: allow the OAuth host in the job proxy; copy the login per job; refresh outside the sandbox as the box user under a lock, before launch and after a 401.
+- Answer: refresh outside the sandbox. The job proxy allows `api.anthropic.com` only, so a job cannot refresh, and the sandboxed job shares the login directory with the box user, whose 0600 rewrite hides the file from the Job account. The box user runs one `claude -p` request per login under a lock and opens the file to the group. Opening the proxy would let jobs rotate the single-use refresh token, and copies were ruled out on 2026-11-21.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Does a failed refresh before launch stop the job?
+- Why it arose: a refresh can fail on a network error while the access token is still valid.
+- Options: fail the job with `ERR_LOGIN_EXPIRED`; log and launch.
+- Answer: log and launch. The 401 path of ADR-0123 still catches a truly dead login.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: How long does a refresh count as current?
+- Why it arose: a refresh before every job costs a request.
+- Options: every job; a fixed window; read the expiry.
+- Answer: one hour per login per fleetd process. `loginExpiresAt` is the end of the sign-in and does not show the access token expiry.
+- By: agent. Record: ADR-0133.
+

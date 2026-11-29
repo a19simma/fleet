@@ -75,11 +75,17 @@ impl AgentProc for Exits {
 struct Scripted {
     outcome: Refresh,
     calls: AtomicU32,
+    ensures: AtomicU32,
 }
 
 impl LoginRefresh for Scripted {
     fn refresh<'a>(&'a self, _name: &'a LoginName, _dir: &'a Path) -> RefreshFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(self.outcome))
+    }
+
+    fn ensure<'a>(&'a self, _name: &'a LoginName, _dir: &'a Path) -> RefreshFuture<'a> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(self.outcome))
     }
 }
@@ -99,6 +105,7 @@ struct Ran {
     outcome: Option<AgentOutcome>,
     argvs: Vec<Vec<String>>,
     refreshes: u32,
+    ensures: u32,
     reports: Vec<ReportJobRequest>,
 }
 
@@ -131,6 +138,7 @@ async fn run(
     let refresher = Arc::new(Scripted {
         outcome,
         calls: AtomicU32::new(0),
+        ensures: AtomicU32::new(0),
     });
     let runner = AgentRunner::new(config, seen.clone(), Redactor::default())
         .with_login_refresh_opt(Some(refresher.clone()));
@@ -182,6 +190,7 @@ async fn run(
         outcome,
         argvs,
         refreshes: refresher.calls.load(Ordering::SeqCst),
+        ensures: refresher.ensures.load(Ordering::SeqCst),
         reports,
     })
 }
@@ -204,6 +213,7 @@ async fn a_refreshed_login_relaunches_once_with_resume_and_shrunk_caps()
     let ran = run(attempts, Refresh::Refreshed, false).await?;
     assert_eq!(ran.outcome, Some(AgentOutcome::Succeeded));
     assert_eq!(ran.refreshes, 1);
+    assert_eq!(ran.ensures, 1);
     assert_eq!(ran.argvs.len(), 2);
     let second = ran.argvs.get(1).ok_or("no relaunch")?;
     let at = |flag: &str| second.iter().position(|arg| arg == flag);
@@ -229,6 +239,7 @@ async fn a_setup_token_login_is_never_refreshed() -> Result<(), Box<dyn std::err
     let ran = run(vec![expired()], Refresh::Refreshed, true).await?;
     assert_eq!(ran.outcome, Some(failed(ERR_TOKEN_EXPIRED)));
     assert_eq!(ran.refreshes, 0);
+    assert_eq!(ran.ensures, 0);
     assert_eq!(ran.argvs.len(), 1);
     Ok(())
 }
@@ -252,6 +263,7 @@ async fn a_dead_login_fails_the_job_and_keeps_the_auth_failed_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     let ran = run(vec![expired()], Refresh::Dead, false).await?;
     assert_eq!(ran.outcome, Some(failed(ERR_LOGIN_EXPIRED)));
+    assert_eq!(ran.ensures, 1);
     assert_eq!(ran.argvs.len(), 1);
     let terminal = ran
         .reports

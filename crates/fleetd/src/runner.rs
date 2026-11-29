@@ -1755,11 +1755,10 @@ impl<R: Reporter> AgentRunner<R> {
         if let Some(refusal) = self.agent_refusal(job) {
             return Ok(stream.fail(None, refusal).await);
         }
-        let Ok(verified) = self.verify_login(job) else {
-            tracing::warn!("login directory is not available");
-            return Ok(stream.fail(None, ERR_LOGIN).await);
+        let _busy = match self.hold_login(job, stream, &shutdown).await {
+            Ok(busy) => busy,
+            Err(end) => return end,
         };
-        let _busy = verified.map(|name| self.config.busy_logins.hold(name));
         let root = self.jobs_root(cwd);
         let created = self.with_bundle(job, |bundle| {
             JobDir::create_shared(root, &job.job_id, bundle, self.config.job_gid, Some(cwd))
@@ -1869,6 +1868,71 @@ impl<R: Reporter> AgentRunner<R> {
         proc.kill();
         let _ = proc.wait().await;
         self.stop_capture(job, capture).await;
+    }
+
+    /// Verifies the login of `job`, holds it busy and refreshes it before the agent starts.
+    ///
+    /// `Ok(None)` is a job with no login. `Err` is the end of the run.
+    async fn hold_login(
+        &self,
+        job: &Job,
+        stream: &mut Stream<'_, R>,
+        shutdown: &Shutdown,
+    ) -> Result<Option<crate::login::BusyGuard>, Result<AgentOutcome, RunError>> {
+        let Ok(verified) = self.verify_login(job) else {
+            tracing::warn!("login directory is not available");
+            return Err(Ok(stream.fail(None, ERR_LOGIN).await));
+        };
+        let Some(name) = verified else {
+            return Ok(None);
+        };
+        let busy = self.config.busy_logins.hold(name.clone());
+        self.ensure_login(job, &name, stream, &mut shutdown.clone())
+            .await
+            .map_or(Ok(Some(busy)), Err)
+    }
+
+    /// Refreshes the login of `job` before the agent starts (ADR-0133).
+    ///
+    /// The agent has no route to the OAuth endpoint, so an expired access token ends its run on a
+    /// 401. The refresh runs here, on the box as the login user, and is skipped while the last one
+    /// is current. A failed refresh does not stop the job: the token may still be valid, and a 401
+    /// takes the path of [`Self::after_auth`]. Returns the end of the run when the lease is lost,
+    /// the job is cancelled or the box shuts down meanwhile.
+    async fn ensure_login(
+        &self,
+        job: &Job,
+        name: &LoginName,
+        stream: &mut Stream<'_, R>,
+        shutdown: &mut Shutdown,
+    ) -> Option<Result<AgentOutcome, RunError>> {
+        let (Some(login_refresh), Ok(Some(dir))) = (self.refresher.as_ref(), self.login_dir(job))
+        else {
+            return None;
+        };
+        if is_token_login(&dir) {
+            return None;
+        }
+        let work = self.keep_alive(job, login_refresh.ensure(name, &dir));
+        let guarded = tokio::select! {
+            guarded = work => guarded,
+            () = shutdown.requested() => {
+                stream.fail(None, ERR_SHUTDOWN).await;
+                return Some(Err(RunError));
+            }
+        };
+        match guarded {
+            Err(Interrupt::Lost) => Some(Ok(AgentOutcome::Lost)),
+            Err(Interrupt::Cancelled) => {
+                stream.cancelled().await;
+                Some(Ok(AgentOutcome::Cancelled))
+            }
+            Ok(Refresh::Dead) => {
+                tracing::warn!("login refresh before the start failed");
+                None
+            }
+            Ok(Refresh::Refreshed) => None,
+        }
     }
 
     /// Decides what a run that ended with `status` means for the login (ADR-0123).

@@ -51,6 +51,48 @@ pub(crate) const PICKUP: [&str; 4] = [
     "sh",
 ];
 
+/// The program and script of the box-user calls: [`PICKUP`], then the call as a child, then the
+/// group fix.
+///
+/// Claude writes `.credentials.json` with mode 0600, so a file the box user rewrote is unreadable to
+/// the Job account in the login group. The script opens the regular files and directories the
+/// caller owns at the top of the login directory to the group, as the setup wizard does. `find`
+/// does not follow a symlink for `-type`, so a link a Job planted is skipped.
+pub(crate) const SHARED: [&str; 4] = [
+    "/bin/sh",
+    "-c",
+    "[ -r \"$CLAUDE_CONFIG_DIR/oauth-token\" ] && CLAUDE_CODE_OAUTH_TOKEN=$(cat \"$CLAUDE_CONFIG_DIR/oauth-token\") && export CLAUDE_CODE_OAUTH_TOKEN; \"$@\"; s=$?; find \"$CLAUDE_CONFIG_DIR\" -maxdepth 1 -user \"$(id -u)\" \\( -type f -o -type d \\) -exec chmod g+rwX {} +; exit $s",
+    "sh",
+];
+
+/// What the box user runs against a login directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusCall {
+    /// `claude auth status`.
+    Status,
+    /// One `claude -p` request on the cheapest model, which makes Claude renew an expired access
+    /// token and write the rotated refresh token back. The only call known to refresh.
+    Refresh,
+}
+
+impl StatusCall {
+    pub(crate) const fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Status => &["auth", "status"],
+            Self::Refresh => &[
+                "-p",
+                "ok",
+                "--model",
+                "haiku",
+                "--max-turns",
+                "1",
+                "--output-format",
+                "json",
+            ],
+        }
+    }
+}
+
 /// The uid that must own a login directory and the gid it must carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoginAccess {
@@ -107,6 +149,9 @@ pub const LOGIN_WATCH_WINDOW: Duration = Duration::from_mins(30);
 
 /// Longest a `claude auth status` run may take.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Longest a refresh call may run: one model request.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Most bytes of status output that are parsed. Longer output is ignored.
 pub const STATUS_OUTPUT_CAP: usize = 16 * 1024;
@@ -240,13 +285,14 @@ async fn run_status(
     claude_bin: &Path,
     config_dir: &Path,
     limit: Duration,
+    call: StatusCall,
 ) -> Option<(Option<i32>, Vec<u8>)> {
-    let [shell, flag, script, name] = PICKUP;
+    let [shell, flag, script, name] = SHARED;
     let mut command = Command::new(shell);
     command
         .args([flag, script, name])
         .arg(claude_bin)
-        .args(["auth", "status"])
+        .args(call.args())
         .env_clear()
         .env("CLAUDE_CONFIG_DIR", config_dir);
     for name in ["PATH", "HOME"] {
@@ -261,14 +307,18 @@ pub(crate) async fn local_status(
     claude_bin: &Path,
     config_dir: &Path,
     limit: Duration,
+    call: StatusCall,
 ) -> Option<(Option<i32>, Vec<u8>)> {
-    run_status(claude_bin, config_dir, limit).await
+    run_status(claude_bin, config_dir, limit, call).await
 }
 
 /// Runs `claude auth status` for the login directory `name` at `config_dir` through `runner` and
 /// classifies the result.
 pub(crate) async fn check(runner: &StatusRunner, name: &LoginName, config_dir: &Path) -> Check {
-    match runner.run(name, config_dir, STATUS_TIMEOUT).await {
+    match runner
+        .run(name, config_dir, STATUS_TIMEOUT, StatusCall::Status)
+        .await
+    {
         Some((code, stdout)) => classify(code, &stdout, now_ms()),
         None => Check::Unknown,
     }
@@ -867,7 +917,13 @@ mod tests {
     async fn a_status_run_that_floods_stdout_ends_without_waiting_for_the_timeout() -> TestResult {
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("mode"), "flood")?;
-        let outcome = run_status(fake_claude(), dir.path(), Duration::from_secs(8)).await;
+        let outcome = run_status(
+            fake_claude(),
+            dir.path(),
+            Duration::from_secs(8),
+            StatusCall::Status,
+        )
+        .await;
         assert!(outcome.is_some());
         Ok(())
     }
@@ -876,7 +932,13 @@ mod tests {
     async fn a_timed_out_status_run_kills_its_whole_process_group() -> TestResult {
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("mode"), "orphan")?;
-        let outcome = run_status(fake_claude(), dir.path(), Duration::from_secs(3)).await;
+        let outcome = run_status(
+            fake_claude(),
+            dir.path(),
+            Duration::from_secs(3),
+            StatusCall::Status,
+        )
+        .await;
         assert!(outcome.is_none());
         let pid: u32 = std::fs::read_to_string(dir.path().join("pid"))?
             .trim()
