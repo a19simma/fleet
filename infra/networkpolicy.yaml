@@ -24,8 +24,6 @@ spec:
                 operator: In
                 values:
                   - fleet-ui
-                  - fleet-poc
-                  - fleet-poc-kit
       ports:
         - port: 7071
           protocol: TCP

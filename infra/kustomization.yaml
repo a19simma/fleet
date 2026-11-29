@@ -5,8 +5,6 @@ resources:
   - deployment.yaml
   - service.yaml
   - networkpolicy.yaml
-  - deployment-poc.yaml
-  - deployment-poc-kit.yaml
   - deployment-ui.yaml
   - service-ui.yaml
   - master-key-generator.yaml
