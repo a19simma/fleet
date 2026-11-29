@@ -140,7 +140,8 @@ pub enum Command {
     Exec(exec::ExecArgs),
     /// Submit a job and print its id.
     Submit {
-        /// Repository the job works in: an https URL, or `owner/name` for GitHub.
+        /// Repository the job works in: an https URL, or `owner/name`, which always means
+        /// `https://github.com/owner/name`. Pass the https URL for any other host.
         #[arg(long)]
         repo: String,
         /// Ref the job branches from.
@@ -2372,7 +2373,8 @@ async fn dispatch(
             prompt,
         } => {
             let environment = environment_field(environment.as_deref(), no_env)?;
-            let repo = repo::expand_short(&repo)?;
+            let given = repo;
+            let repo = repo::expand_short(&given)?;
             let choice = box_cmd::LoginChoice::from_flags(login.as_deref(), agent.as_deref())?;
             let prompt = read_prompt(prompt, stdin)?;
             let session = session(env, timeouts).await?;
@@ -2386,7 +2388,7 @@ async fn dispatch(
                 .submit_job(SubmitJobRequest {
                     idempotency_key: idempotency_key.unwrap_or_else(batch::fresh_key),
                     prompt,
-                    repo,
+                    repo: repo.clone(),
                     base_ref: base,
                     open_pr: !no_pr,
                     agent: agent.unwrap_or_default(),
@@ -2395,7 +2397,8 @@ async fn dispatch(
                     platform_off: no_platform_layer,
                     claude_login,
                 })
-                .await?
+                .await
+                .map_err(|status| repo::explain_short(&given, &repo, status.into()))?
                 .into_inner();
             if no_platform_layer {
                 let _ = writeln!(std::io::stderr(), "{PLATFORM_OFF_WARNING}");

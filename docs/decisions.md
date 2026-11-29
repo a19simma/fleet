@@ -395,7 +395,7 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 
 **Question:** what does `fleet submit --repo owner/name` mean, and which forms does submit accept?
 **Options:** (A) expand to `https://github.com/owner/name` in the CLI; (B) add a server-side short form.
-**Answer:** A. The server takes only an `https://` URL at submit (`https_url` in `jobs.rs`), and `host/owner/name` is refused there too. A reference with exactly one `/` and no `://` is short, and no full form has one slash. The CLI checks it with the GitHub grammar and refuses a bad one with the fixed `RepoInvalid` notice before any RPC. Every other form goes to the server unchanged. A non-GitHub host needs the full URL.
+**Answer:** A. The server takes only an `https://` URL at submit (`https_url` in `jobs.rs`), and `host/owner/name` is refused there too. A reference with exactly one `/` and no `://` is short, and no full form has one slash. The CLI checks it with the GitHub grammar and refuses a bad one with the fixed `RepoInvalid` notice before any RPC. Every other form goes to the server unchanged. A non-GitHub host needs the full URL. A server refusal of a short form now prints the expanded URL and says to pass an `https://` URL for another host.
 **By:** agent. **Record:** none.
 
 ## 2026-11-21: job sandbox hides /proc/meminfo
