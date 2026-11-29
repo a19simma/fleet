@@ -132,7 +132,7 @@ install -m 0644 -o root -g root "$d/managed-settings.json" "$root/etc/claude-cod
 
 if [ "$own" -eq 1 ]; then
   printf 'u fleet-owner - "Fleet own box login" /var/lib/fleet-owner /usr/sbin/nologin\nm fleet-owner fleet-login\n' > "$work/fleet-own-sysusers.conf"
-  printf 'd /var/lib/fleet-owner 0700 fleet-owner fleet-owner -\nd /home/user/.claude-logins/main 2770 fleet-owner fleet-login -\n' > "$work/fleet-own-tmpfiles.conf"
+  printf 'd /var/lib/fleet-owner 0700 fleet-owner fleet-owner -\nd /home/user/.claude-logins/main 3770 fleet-owner fleet-login -\n' > "$work/fleet-own-tmpfiles.conf"
   install -m 0644 "$work/fleet-own-sysusers.conf" "$root/etc/sysusers.d/fleet-own.conf"
   install -m 0644 "$work/fleet-own-tmpfiles.conf" "$root/etc/tmpfiles.d/fleet-own.conf"
 fi

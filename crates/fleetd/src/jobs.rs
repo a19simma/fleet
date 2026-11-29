@@ -864,15 +864,33 @@ fn login_refresh(
             access,
         })
     } else {
+        let scratch_root = local_scratch_root();
+        crate::login_refresh::sweep(&scratch_root, std::time::Duration::ZERO);
         ChildRunner::Local {
             exe: std::env::current_exe().map_err(|_| Error::InvalidValue {
                 name: "login_refresh_exe",
                 value: String::new(),
             })?,
             claude_bin: config.claude_bin.clone(),
+            scratch_root,
         }
     };
     Ok(Some(Arc::new(Refresher::new(runner))))
+}
+
+/// The scratch root of the local refresh runner: `login-refresh` under the first
+/// `STATE_DIRECTORY` entry, else under the temp dir.
+fn local_scratch_root() -> PathBuf {
+    std::env::var("STATE_DIRECTORY")
+        .ok()
+        .and_then(|raw| {
+            raw.split(':')
+                .next()
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(std::env::temp_dir)
+        .join("login-refresh")
 }
 
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {

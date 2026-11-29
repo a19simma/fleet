@@ -1,4 +1,4 @@
-# Report: login-job-auth, review round 1
+# Report: login-job-auth, review round 2
 
 Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 54a254a8. This report replaces the round 0 version. ADR: `docs/adr/0133-login-refresh-outside-the-job-sandbox.md`.
 
@@ -11,7 +11,22 @@ Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 
 - Hypothesis C held: 0123 relied on `claude auth status` to refresh, and no source says it does. Its `loginExpiresAt` rule could not tell a refresh from none.
 - Evidence is code and logs only. No live box access in this session (no age identity for fnox, macOS-only `fleet` binary).
 
-## Review round 1: what changed
+## Review round 2: what changed
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| 1 | High: a rotated token dropped on timeout, signal or oversize | `run_claude` always returns what it left; the copy-back runs whenever the scratch credentials differ from the copy-in and parse as a login, unless the verdict is `dead` | `login_refresh::a_rotated_token_survives_a_timeout_and_oversized_output` |
+| 2 | High: forced cap answered `dead` | Only forced runs that ended `refreshed` count. Past the cap a forced call gets `transient`. A transient run and the runner's retry never use it | `refresher::only_successful_forced_refreshes_count_and_the_cap_answers_transient`, `transient_forced_refreshes_and_their_retries_never_use_the_cap` |
+| 3 | Medium: predictable temp name | 64 random bits from `getrandom`, 8 tries on a name clash. A failed publish keeps the scratch dir as `fleet-kept-*` in the private root and logs a distinct line | `a_planted_temp_name_cannot_block_the_copy_back`, `a_failed_copy_back_keeps_the_rotated_token_in_the_scratch_root` |
+| 4 | Medium: sticky bit | Login dirs are 3770 in the wizard, `install.sh`, `test-install.sh` and the docs. A missing `.credentials.json` is `transient` | `fleet-cli` `sign_in` tests (`& 0o3770`), `a_missing_credentials_file_is_transient_and_never_dead` |
+| 5 | Medium: blocking `UnitGuard::drop` | Drop hands the `systemctl` calls to a detached thread, each bounded to 10 s. The task runs under a 100 s deadline and `outcome_of` waits 5 s longer, so a wedged run frees the slot | `a_hanging_systemctl_never_blocks_a_dropped_run`, `a_run_past_the_deadline_is_dropped_and_frees_the_slot` |
+| 6 | Medium: copy-back race | The child compares inode and mtime of `.credentials.json` through the dir fd with what it read; a change skips the copy-back and logs | `a_login_replaced_during_the_refresh_is_not_overwritten` |
+| 7 | Low: spoofed 401 | A forced refresh runs the child with `--if-stale`, so it costs no request while the token has more than 10 minutes left | `a_forced_refresh_runs_the_child_with_if_stale_so_a_spoofed_401_costs_no_request` |
+| 8 | Low: local runner | Scratch under `login-refresh` in `STATE_DIRECTORY`, a sweep of old `fleet-refresh-*` dirs at fleetd start and at each child start. `PR_SET_PDEATHSIG` is not set (needs `unsafe`), the doc claim is narrowed | `the_sweep_removes_old_live_scratch_dirs_and_keeps_the_rest` |
+| 9 | Low: memo vs margin | The child prints `refreshed <expiresAt>`; the slot stores it and stops answering from the memo within 10 minutes of expiry | `a_memo_ends_when_the_reported_token_nears_its_expiry`, `a_report_round_trips_through_its_line`, `a_refresh_reports_the_expiry_of_the_token_it_leaves` |
+| 10 | Low: unit hardening | Added `ProtectProc=invisible`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `UMask=0077` and a `StateDirectory`. `SystemCallFilter` left out: nothing shows `claude` runs under it | `the_unit_binds_one_login_dir_and_carries_the_hardening` |
+
+## Review round 1: what changed (commit 979f210a)
 
 | # | Finding | Fix | Where |
 |---|---|---|---|
@@ -30,46 +45,30 @@ Branch `login-job-auth`, base main 9054530e (release 0.6.35). Round 0 is commit 
 
 ## Files
 
-- New: `crates/fleetd/src/login_refresh.rs` (child), `crates/fleetd/src/refresher.rs` (slot, runner, unit argv).
-- Changed: `auth_signal.rs` (`Transient`, `ERR_REFRESH_UNAVAILABLE`, `StatusRefresh` removed), `login.rs`, `runner.rs`, `runner/auth_refresh_tests.rs`, `jobs.rs` (wiring), `main.rs` (`login-refresh` subcommand), `lib.rs`.
-- Docs: ADR-0133 rewritten, ADR-0123 and `docs/adr/README.md` updated, four entries appended to `docs/decisions.md` (they supersede three round 0 entries and say so).
-
-## Tests (one per fix)
-
-| Fix | Test |
-|---|---|
-| 1, happy path | `login_refresh::a_refresh_runs_in_an_isolated_scratch_dir_and_copies_back_group_readable` (planted `settings.json` and `.claude.json` never reach claude, flags present, mode 0640) |
-| 1, unit | `refresher::the_unit_binds_one_login_dir_and_carries_the_hardening` |
-| 2 | `login_refresh::a_symlinked_credentials_file_is_refused_and_claude_never_runs` |
-| 4 | `concurrent_starts_share_one_child`, `a_dead_login_is_answered_from_the_cache_for_every_caller`, `a_transient_failure_backs_off_pre_start_calls_but_not_a_forced_one`, `a_forced_refresh_right_after_another_coalesces_with_it`, `forced_refreshes_of_one_login_are_capped_per_window` |
-| 5 | `runner::auth_refresh_tests::a_login_the_auth_server_rejects_fails_the_job_before_the_launch`, `a_transient_failure_before_the_start_still_launches` |
-| 6 | `login_refresh::an_access_token_with_time_left_skips_the_request_only_when_asked`, `refresher::a_changed_credentials_file_voids_the_memo` |
-| 7 | `refresher::a_cancelled_caller_leaves_the_run_going_for_the_next_one`, `a_dropped_run_stops_the_unit_and_kills_the_group` |
-| 8 | `login_refresh::the_result_table_separates_dead_from_transient`, `a_401_is_dead_and_a_server_error_is_transient_and_neither_copies_back`, `refresher::a_child_that_fails_or_prints_nothing_known_is_transient`, `a_transient_refresh_after_a_401_is_tried_twice_and_fails_with_its_own_text` |
-| 9 | `login_refresh::a_timeout_kills_the_group_and_still_fixes_the_mode` |
+- New in round 1: `crates/fleetd/src/login_refresh.rs` (child), `crates/fleetd/src/refresher.rs` (slot, runner, unit argv).
+- Round 2 changed: both of those, `main.rs` (`--scratch-root`), `jobs.rs` (local scratch root and sweep), `Cargo.toml` of fleetd (rustix `rand`), `crates/fleet-cli/src/setup.rs` (3770), `deploy/box/install.sh`, `deploy/box/test-install.sh`, `deploy/README.md`.
+- Docs: ADR-0133 (design points, Unverified items 11 to 14), ADR-0095 and ADR-0087 (directory mode), `docs/adr/README.md`, `docs/journeys/boxes/setup-and-run-job.md`, four entries appended to `docs/decisions.md`.
 
 ## Results
 
 - `cargo fmt`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
-- `cargo nextest run -p fleetd` (without `journey_box_setup`): 2606 run, 2602 passed, 4 failed, 3 skipped. The 56 tests matching login_refresh, refresher, auth_signal, auth_refresh, login_status and `login::` all passed.
-- The 4 failures are the sandbox traps in `crates/fleetd/CLAUDE.md`, not this change: `bg_command` x2 and the `setsid` runner test need a `kill` binary, and `runner::timing::tests::a_producer_report_...` needs `DATABASE_URL`. Not re-run on base.
-- Not run: `cargo test --workspace --doc`, `mise run css:check`, fleet-server tests (no Postgres in the box).
-- Private-pattern scan: one hit, `box_name: "box-7"` in `crates/fleet-proto/tests/it/envelope_convert.rs`, an untouched file. Nothing from this diff.
+- Tests: fleetd nextest with the box-job filter, 2612 passed after the first run; 4 known sandbox failures (2 `bg_command`, the `setsid` runner test, one `DATABASE_URL` timing test). The first run also failed the new deadline test on a wait race, fixed with a 5 s grace, rerun: 37 refresher, login_refresh and auth_refresh tests passed three times in a row. fleet-cli sign-in tests: 7 passed. Doc tests: none exist.
+- Private-pattern scan: one hit, a fixture box name in `crates/fleet-proto/tests/it/envelope_convert.rs`, an untouched file.
+- Not run: fleet-server tests (no Postgres), `mise run css:check`.
 
 ## Not verified
 
-The ADR lists ten items. The ones that decide whether the fix works on a live box:
-
-- The job proxy blocks the OAuth host (from code and logs only).
-- `claude -p` renews an expired token, and its JSON on an auth failure (401, exit code, `invalid_grant` text).
-- `claudeAiOauth.expiresAt` as the field name. A wrong name makes each call stale and costs one request.
-- `--setting-sources ""` is not passed (undocumented). `{"mcpServers":{}}` and `disableAllHooks` as accepted values.
-- The box user can run `/usr/local/bin/fleetd`, and the one-dir bind under `ProtectHome=tmpfs` mounts.
+- Everything in round 1's list (OAuth host blocked by the proxy, `claude -p` renewing a token, the JSON on an auth failure, `expiresAt`, the one-dir bind, the box user running fleetd).
+- The transient unit accepts `StateDirectory=` and makes it writable under `ProtectSystem=strict`.
+- `claude` works under `ProtectProc=invisible`, `PrivateDevices=yes`, `RestrictNamespaces=yes` and `UMask=0077`.
+- The sticky bit leaves the sign-in, the box user's refresh and a job's own writes working, and `chmod g+rwX` keeps the sticky bit.
+- `a_failed_copy_back_keeps_the_rotated_token_in_the_scratch_root` returns early when run as root, since root ignores a 0500 directory.
 
 ## What the coordinator must do
 
 1. Review and merge, release, deploy the new fleetd and box image to the dev instance.
-2. Run one trivial job per login (`fleet submit ... --login studet`, then `vp`). Check the unit started (`journalctl -u fleet-login-refresh@studet`) and the job read the file.
-3. `studet` and `vp` may need a fresh sign-in if a direct `claude` run consumed their refresh token. A `dead` result fails the job fast with `login expired and could not be refreshed`. This session did not attempt a sign-in.
-4. Check item 9 above (the unit can run fleetd). If it cannot, point `FLEETD_BIN` at a readable path.
-5. Decide whether to build the per-login group (ADR-0133, Shared group).
+2. Existing login dirs stay 2770 until someone runs `chmod 3770` on each (as the box user), since fleetd never changes the mode. New sign-ins and `install.sh` boxes get 3770.
+3. Run one trivial job per login (`fleet submit ... --login studet`, then `vp`). Check the unit started (`journalctl -u fleet-login-refresh@studet`), and look for `fleet-kept-*` under `/var/lib/fleet-login-refresh`.
+4. `studet` and `vp` may need a fresh sign-in if a direct `claude` run consumed their refresh token. A `dead` result fails the job fast with `login expired and could not be refreshed`.
+5. Check that the unit can run `/usr/local/bin/fleetd`. If not, point `FLEETD_BIN` at a readable path.
+6. Decide whether to build the per-login group (ADR-0133, Shared group).

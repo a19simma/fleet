@@ -416,7 +416,7 @@ if run_install "$root" "$calls" $own_args && run_install "$root" "$calls" $own_a
     && grep -qx 'FLEETD_LOGINS_DIR=/home/user/.claude-logins' "$root/etc/swarm/box.env" \
     && grep -qx 'FLEETD_PORT=7071' "$root/etc/swarm/box.env" \
     && grep -q '^u fleet-owner ' "$root/etc/sysusers.d/fleet-own.conf" \
-    && grep -q '^d /home/user/.claude-logins/main 2770 fleet-owner fleet-login' "$root/etc/tmpfiles.d/fleet-own.conf" \
+    && grep -q '^d /home/user/.claude-logins/main 3770 fleet-owner fleet-login' "$root/etc/tmpfiles.d/fleet-own.conf" \
     && grep -qx 'systemctl restart fleetd.service' "$calls" \
     && grep -q 'claude-real auth login' "$root.log" \
     && grep -q 'fleet box logins' "$root.log"; then

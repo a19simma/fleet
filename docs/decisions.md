@@ -2177,3 +2177,27 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: 0660 as the wizard does; 0640 and only the refresh writes; a per-login group.
 - Answer: 0640. The shared `fleet-login` gid stays, and a per-login group is written up in ADR-0133 and not built, since it changes the wizard and `install.sh`.
 - By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 2 of review: when is a rotated token copied back?
+- Why it arose: a timeout or oversized output returned before the copy-back, and the consumed refresh token was lost with the scratch directory.
+- Options: copy back only after a clean exit; copy back whenever the scratch credentials differ and parse as a login, unless the verdict is `dead`.
+- Answer: the second. A failed publish keeps the scratch directory as `fleet-kept-*` in the box-private root, and a changed inode or mtime of the live file (a new sign-in) skips the copy back. This supersedes the 2026-11-29 entry "Round 1 of review: where does the refresh run `claude`, and as what?" on the copy-back rule only.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: What does the forced-refresh cap count and answer?
+- Why it arose: the cap counted starts and answered `dead`, so a transient failure and the runner's retry could fail a healthy login closed.
+- Options: keep the cap; count only runs that ended `refreshed` and answer `transient`; drop the cap.
+- Answer: count only forced runs that ended `refreshed`, answer `transient` past 3 in 10 minutes. A forced run also passes `--if-stale`, so a spoofed 401 costs no request while the token has more than 10 minutes left. This supersedes the 2026-11-29 entry "How is freshness judged and how often may a login be refreshed?" on the cap and on forced requests.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Login directory mode and a missing credentials file
+- Why it arose: without the sticky bit a Job in the login group can unlink or rename the box user's files in the login directory, and a missing file read as `dead`.
+- Options: keep 2770; 3770; a per-login group.
+- Answer: 3770 in the wizard, `install.sh` and the docs, and a missing `.credentials.json` is `transient`. The per-login group stays unbuilt. This supersedes the 2026-11-29 entry "Group mode of the credentials file" on the directory mode only.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Where do refresh scratch directories live, and what hardening is added?
+- Why it arose: the local runner used the shared temp dir, a failed copy-back needs a place that outlives the unit, and the unit lacked four properties.
+- Options: temp dir; the fleetd state dir; the unit's own `StateDirectory`. For the unit: add `SystemCallFilter=@system-service` or leave it out.
+- Answer: `StateDirectory=fleet-login-refresh` for the unit and `login-refresh` under `STATE_DIRECTORY` for the local runner, a sweep of old `fleet-refresh-*` directories, and `ProtectProc=invisible`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `UMask=0077`. `SystemCallFilter` stays out because no source shows `claude` runs under it. `PR_SET_PDEATHSIG` is not set because it needs `unsafe`.
+- By: agent. Record: ADR-0133.

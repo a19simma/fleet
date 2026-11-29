@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fleet_core::LoginName;
 use tokio::process::Command;
@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use crate::auth_signal::{LoginRefresh, Refresh, RefreshFuture};
 use crate::login::{LoginAccess, collect};
-use crate::login_refresh::{CREDENTIALS, Verdict};
+use crate::login_refresh::{CREDENTIALS, Report, STALE_MARGIN, Verdict};
 use crate::login_status::StatusAccount;
 use crate::systemd::Ctl;
 
@@ -33,6 +33,16 @@ pub const REFRESH_UNIT_MAX: Duration = Duration::from_secs(90);
 /// Longest the parent waits for one refresh.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(80);
 
+/// The scratch root of the refresh unit: the unit's own `StateDirectory`, private to the box
+/// user and kept across runs.
+pub const UNIT_SCRATCH_ROOT: &str = "/var/lib/fleet-login-refresh";
+
+const UNIT_STATE_DIRECTORY: &str = "fleet-login-refresh";
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const WAIT_GRACE: Duration = Duration::from_secs(5);
+
 const MEMORY_MAX: &str = "512M";
 
 const TASKS_MAX: u32 = 64;
@@ -40,16 +50,20 @@ const TASKS_MAX: u32 = 64;
 /// The windows of the per-login slot.
 #[derive(Debug, Clone, Copy)]
 pub struct Windows {
-    /// A good result answers a pre-start call for this long.
+    /// A good result answers a pre-start call for this long, and never past the point where the
+    /// access token it reported is within [`STALE_MARGIN`] of its expiry.
     pub(crate) memo: Duration,
     /// A failed result answers a pre-start call, and a dead one any call, for this long.
     pub(crate) negative: Duration,
     /// A forced refresh that finished this recently answers a forced call.
     pub(crate) coalesce: Duration,
-    /// The period over which forced refreshes are counted.
+    /// The period over which successful forced refreshes are counted.
     pub(crate) forced_window: Duration,
-    /// Most forced refreshes of one login in `forced_window`.
+    /// Most forced refreshes of one login that ended [`Refresh::Refreshed`] in `forced_window`.
+    /// Past it a forced call answers [`Refresh::Transient`] and starts nothing.
     pub(crate) max_forced: usize,
+    /// Longest one run may hold the slot before the run is dropped and answered transient.
+    pub(crate) deadline: Duration,
 }
 
 impl Default for Windows {
@@ -60,6 +74,7 @@ impl Default for Windows {
             coalesce: Duration::from_secs(30),
             forced_window: Duration::from_mins(10),
             max_forced: 3,
+            deadline: REFRESH_TIMEOUT + Duration::from_secs(20),
         }
     }
 }
@@ -73,6 +88,8 @@ pub enum ChildRunner {
         exe: PathBuf,
         /// The `claude` binary.
         claude_bin: PathBuf,
+        /// The box-private directory for scratch config directories.
+        scratch_root: PathBuf,
     },
     /// A hardened transient systemd unit.
     Systemd(SystemdRefresh),
@@ -89,13 +106,15 @@ pub struct SystemdRefresh {
     pub(crate) access: LoginAccess,
 }
 
-fn child_args(dir: &Path, claude_bin: &Path, if_stale: bool) -> Vec<String> {
+fn child_args(dir: &Path, claude_bin: &Path, scratch_root: &Path, if_stale: bool) -> Vec<String> {
     let mut args = vec![
         "login-refresh".to_owned(),
         "--dir".to_owned(),
         dir.display().to_string(),
         "--claude-bin".to_owned(),
         claude_bin.display().to_string(),
+        "--scratch-root".to_owned(),
+        scratch_root.display().to_string(),
     ];
     if if_stale {
         args.push("--if-stale".to_owned());
@@ -111,13 +130,35 @@ struct UnitGuard {
 
 impl Drop for UnitGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self
-                .ctl
-                .run(&["kill", "--kill-whom=all", "--signal=SIGKILL", &self.unit]);
-            let _ = self.ctl.run(&["stop", &self.unit]);
+        if !self.armed {
+            return;
         }
+        let (ctl, unit) = (self.ctl.clone(), self.unit.clone());
+        let _ = std::thread::Builder::new()
+            .name("login-refresh-stop".to_owned())
+            .spawn(move || {
+                run_bounded(
+                    &ctl,
+                    &["kill", "--kill-whom=all", "--signal=SIGKILL", &unit],
+                );
+                run_bounded(&ctl, &["stop", &unit]);
+            });
     }
+}
+
+fn run_bounded(ctl: &Ctl, args: &[&str]) {
+    let Ok(mut child) = ctl.command(args).spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl SystemdRefresh {
@@ -151,6 +192,12 @@ impl SystemdRefresh {
             format!("--property=MemoryMax={MEMORY_MAX}"),
             format!("--property=TasksMax={TASKS_MAX}"),
             "--property=NoNewPrivileges=yes".to_owned(),
+            "--property=ProtectProc=invisible".to_owned(),
+            "--property=PrivateDevices=yes".to_owned(),
+            "--property=RestrictNamespaces=yes".to_owned(),
+            "--property=UMask=0077".to_owned(),
+            format!("--property=StateDirectory={UNIT_STATE_DIRECTORY}"),
+            "--property=StateDirectoryMode=0700".to_owned(),
             "--property=CapabilityBoundingSet=".to_owned(),
             "--property=KillMode=control-group".to_owned(),
             format!("--property=RuntimeMaxSec={}", REFRESH_UNIT_MAX.as_secs()),
@@ -158,7 +205,12 @@ impl SystemdRefresh {
             self.exe.display().to_string(),
         ]
         .into_iter()
-        .chain(child_args(dir, &self.claude_bin, if_stale))
+        .chain(child_args(
+            dir,
+            &self.claude_bin,
+            Path::new(UNIT_SCRATCH_ROOT),
+            if_stale,
+        ))
         .collect()
     }
 
@@ -180,22 +232,22 @@ impl SystemdRefresh {
             armed: true,
         };
         let outcome = collect(command, REFRESH_TIMEOUT).await;
-        if outcome.is_some() {
-            guard.armed = false;
-            return outcome;
-        }
-        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
-        None
+        guard.armed = outcome.is_none();
+        outcome
     }
 }
 
 impl ChildRunner {
-    async fn run(&self, name: &LoginName, dir: &Path, if_stale: bool) -> Refresh {
+    async fn run(&self, name: &LoginName, dir: &Path, if_stale: bool) -> Reported {
         let outcome = match self {
-            Self::Local { exe, claude_bin } => {
+            Self::Local {
+                exe,
+                claude_bin,
+                scratch_root,
+            } => {
                 let mut command = Command::new(exe);
                 command
-                    .args(child_args(dir, claude_bin, if_stale))
+                    .args(child_args(dir, claude_bin, scratch_root, if_stale))
                     .env_clear();
                 collect(command, REFRESH_TIMEOUT).await
             }
@@ -205,19 +257,33 @@ impl ChildRunner {
     }
 }
 
-fn interpret(outcome: Option<&(Option<i32>, Vec<u8>)>) -> Refresh {
+type Reported = (Refresh, Option<u64>);
+
+fn interpret(outcome: Option<&(Option<i32>, Vec<u8>)>) -> Reported {
     let Some((Some(0), stdout)) = outcome else {
-        return Refresh::Transient;
+        return (Refresh::Transient, None);
     };
-    match std::str::from_utf8(stdout)
+    let report = std::str::from_utf8(stdout)
         .ok()
         .map(str::trim)
-        .and_then(Verdict::from_word)
-    {
-        Some(Verdict::Refreshed) => Refresh::Refreshed,
-        Some(Verdict::Dead) => Refresh::Dead,
-        Some(Verdict::Transient) | None => Refresh::Transient,
+        .and_then(Report::parse);
+    match report {
+        Some(Report {
+            verdict: Verdict::Refreshed,
+            expires_at,
+        }) => (Refresh::Refreshed, expires_at),
+        Some(Report {
+            verdict: Verdict::Dead,
+            ..
+        }) => (Refresh::Dead, None),
+        _ => (Refresh::Transient, None),
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +292,15 @@ struct Done {
     result: Refresh,
     forced: bool,
     mtime: Option<SystemTime>,
+    expires_at: Option<u64>,
+}
+
+impl Done {
+    fn token_has_time(&self) -> bool {
+        let margin = u64::try_from(STALE_MARGIN.as_millis()).unwrap_or(u64::MAX);
+        self.expires_at
+            .is_none_or(|expires| expires > now_ms().saturating_add(margin))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,20 +333,24 @@ struct Finish {
     tx: watch::Sender<Option<Refresh>>,
     forced: bool,
     dir: PathBuf,
-    result: Option<Refresh>,
+    result: Option<Reported>,
 }
 
 impl Drop for Finish {
     fn drop(&mut self) {
-        let result = self.result.unwrap_or(Refresh::Transient);
+        let (result, expires_at) = self.result.unwrap_or((Refresh::Transient, None));
         {
             let mut state = locked(&self.slot);
             state.inflight = None;
+            if self.forced && result == Refresh::Refreshed {
+                state.forced.push(Instant::now());
+            }
             state.done = Some(Done {
                 at: Instant::now(),
                 result,
                 forced: self.forced,
                 mtime: mtime_of(&self.dir),
+                expires_at,
             });
         }
         let _ = self.tx.send(Some(result));
@@ -292,7 +371,13 @@ enum Step {
     Run(watch::Receiver<Option<Refresh>>),
 }
 
-async fn outcome_of(mut rx: watch::Receiver<Option<Refresh>>) -> Refresh {
+async fn outcome_of(rx: watch::Receiver<Option<Refresh>>, limit: Duration) -> Refresh {
+    tokio::time::timeout(limit, wait_for(rx))
+        .await
+        .unwrap_or(Refresh::Transient)
+}
+
+async fn wait_for(mut rx: watch::Receiver<Option<Refresh>>) -> Refresh {
     loop {
         let current = *rx.borrow_and_update();
         if let Some(result) = current {
@@ -356,7 +441,7 @@ impl Refresher {
             };
         }
         let fresh = match done.result {
-            Refresh::Refreshed => age < self.windows.memo,
+            Refresh::Refreshed => age < self.windows.memo && done.token_has_time(),
             Refresh::Dead | Refresh::Transient => age < self.windows.negative,
         };
         ((fresh && same) || done.at >= asked).then_some(done.result)
@@ -383,9 +468,8 @@ impl Refresher {
             let window = self.windows.forced_window;
             state.forced.retain(|at| at.elapsed() < window);
             if state.forced.len() >= self.windows.max_forced {
-                return Decision::Now(Step::Return(Refresh::Dead));
+                return Decision::Now(Step::Return(Refresh::Transient));
             }
-            state.forced.push(Instant::now());
         }
         let (tx, rx) = watch::channel(None);
         state.inflight = Some(Inflight {
@@ -412,9 +496,14 @@ impl Refresher {
             Decision::Start(rx, finish) => {
                 let runner = Arc::clone(&self.runner);
                 let (name, dir) = (name.clone(), dir.to_path_buf());
+                let limit = self.windows.deadline;
                 tokio::spawn(async move {
                     let mut finish = finish;
-                    finish.result = Some(runner.run(&name, &dir, !force).await);
+                    finish.result = Some(
+                        tokio::time::timeout(limit, runner.run(&name, &dir, true))
+                            .await
+                            .unwrap_or((Refresh::Transient, None)),
+                    );
                 });
                 Step::Run(rx)
             }
@@ -427,9 +516,9 @@ impl Refresher {
         loop {
             match self.step(&slot, name, dir, force, asked) {
                 Step::Return(result) => return result,
-                Step::Run(rx) => return outcome_of(rx).await,
+                Step::Run(rx) => return outcome_of(rx, self.windows.deadline + WAIT_GRACE).await,
                 Step::Wait { rx, join } => {
-                    let result = outcome_of(rx).await;
+                    let result = outcome_of(rx, self.windows.deadline + WAIT_GRACE).await;
                     if join {
                         return result;
                     }
@@ -471,6 +560,7 @@ mod tests {
                     "systemctl",
                     "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/calls\"\n",
                 ),
+                ("systemctl-hang", "#!/bin/sh\nexec sleep 30\n"),
             ] {
                 let path = dir.path().join(file);
                 std::fs::write(&path, body).expect("write script");
@@ -491,6 +581,7 @@ mod tests {
         ChildRunner::Local {
             exe: scripts().join("exe"),
             claude_bin: PathBuf::from("/x/claude"),
+            scratch_root: PathBuf::from("/x/scratch"),
         }
     }
 
@@ -539,7 +630,6 @@ mod tests {
         assert!(cancelled.is_err());
         assert_eq!(refresher.refresh(&name, path).await, Refresh::Refreshed);
         assert_eq!(runs(path), 1);
-        assert!(!std::fs::read_to_string(path.join("runs"))?.contains("--if-stale"));
         Ok(())
     }
 
@@ -580,7 +670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_refreshes_of_one_login_are_capped_per_window() -> TestResult {
+    async fn only_successful_forced_refreshes_count_and_the_cap_answers_transient() -> TestResult {
         let dir = login("refreshed", None)?;
         let windows = Windows {
             coalesce: Duration::ZERO,
@@ -591,7 +681,77 @@ mod tests {
         let (name, path) = (name(), dir.path());
         assert_eq!(refresher.refresh(&name, path).await, Refresh::Refreshed);
         assert_eq!(refresher.refresh(&name, path).await, Refresh::Refreshed);
-        assert_eq!(refresher.refresh(&name, path).await, Refresh::Dead);
+        assert_eq!(refresher.refresh(&name, path).await, Refresh::Transient);
+        assert_eq!(runs(path), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_forced_refreshes_and_their_retries_never_use_the_cap() -> TestResult {
+        let dir = login("transient", None)?;
+        let windows = Windows {
+            max_forced: 1,
+            ..Windows::default()
+        };
+        let refresher = Refresher::with_windows(local(), windows);
+        let (name, path) = (name(), dir.path());
+        for _ in 0..3 {
+            assert_eq!(refresher.refresh(&name, path).await, Refresh::Transient);
+        }
+        assert_eq!(runs(path), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_forced_refresh_runs_the_child_with_if_stale_so_a_spoofed_401_costs_no_request()
+    -> TestResult {
+        let dir = login("refreshed", None)?;
+        let refresher = Refresher::new(local());
+        assert_eq!(
+            refresher.refresh(&name(), dir.path()).await,
+            Refresh::Refreshed
+        );
+        let text = std::fs::read_to_string(dir.path().join("runs"))?;
+        assert!(text.contains("--if-stale"));
+        assert!(text.contains("--scratch-root /x/scratch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_memo_ends_when_the_reported_token_nears_its_expiry() -> TestResult {
+        let near = login("refreshed 1", None)?;
+        let refresher = Refresher::new(local());
+        let (name, path) = (name(), near.path());
+        assert_eq!(refresher.ensure(&name, path).await, Refresh::Refreshed);
+        assert_eq!(refresher.ensure(&name, path).await, Refresh::Refreshed);
+        assert_eq!(runs(path), 2);
+        let far = login(&format!("refreshed {}", now_ms() + 3_600_000), None)?;
+        assert_eq!(
+            refresher.ensure(&name, far.path()).await,
+            Refresh::Refreshed
+        );
+        assert_eq!(
+            refresher.ensure(&name, far.path()).await,
+            Refresh::Refreshed
+        );
+        assert_eq!(runs(far.path()), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_past_the_deadline_is_dropped_and_frees_the_slot() -> TestResult {
+        let dir = login("refreshed", Some("5"))?;
+        let windows = Windows {
+            deadline: Duration::from_millis(300),
+            ..Windows::default()
+        };
+        let refresher = Refresher::with_windows(local(), windows);
+        let (name, path) = (name(), dir.path());
+        let started = Instant::now();
+        assert_eq!(refresher.refresh(&name, path).await, Refresh::Transient);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::fs::remove_file(path.join("delay"))?;
+        assert_eq!(refresher.refresh(&name, path).await, Refresh::Refreshed);
         assert_eq!(runs(path), 2);
         Ok(())
     }
@@ -621,6 +781,7 @@ mod tests {
         let missing = Refresher::new(ChildRunner::Local {
             exe: PathBuf::from("/nonexistent/fleetd"),
             claude_bin: PathBuf::from("/x/claude"),
+            scratch_root: PathBuf::from("/x/scratch"),
         });
         assert_eq!(
             missing.refresh(&name(), dir.path()).await,
@@ -663,11 +824,18 @@ mod tests {
             "--property=MemoryMax=512M",
             "--property=TasksMax=64",
             "--property=NoNewPrivileges=yes",
+            "--property=ProtectProc=invisible",
+            "--property=PrivateDevices=yes",
+            "--property=RestrictNamespaces=yes",
+            "--property=UMask=0077",
+            "--property=StateDirectory=fleet-login-refresh",
+            "--property=StateDirectoryMode=0700",
         ];
         for item in expected {
             assert!(argv.iter().any(|arg| arg == item), "missing {item}");
         }
         assert!(!argv.iter().any(|arg| arg.ends_with(".claude-logins")));
+        assert!(!argv.iter().any(|arg| arg.contains("SystemCallFilter")));
         let at = argv.iter().position(|arg| arg == "--").expect("separator");
         assert_eq!(
             argv[at + 1..],
@@ -678,6 +846,8 @@ mod tests {
                 "/home/box/.claude-logins/work",
                 "--claude-bin",
                 "/usr/local/bin/claude-real",
+                "--scratch-root",
+                "/var/lib/fleet-login-refresh",
                 "--if-stale"
             ]
         );
@@ -695,11 +865,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         handle.abort();
         let _ = handle.await;
-        let text = std::fs::read_to_string(calls)?;
-        assert_eq!(
-            text,
-            "kill --kill-whom=all --signal=SIGKILL fleet-login-refresh@work.service\nstop fleet-login-refresh@work.service\n"
-        );
+        let want = "kill --kill-whom=all --signal=SIGKILL fleet-login-refresh@work.service\nstop fleet-login-refresh@work.service\n";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&calls).map_or(true, |text| text != want) {
+            assert!(Instant::now() < deadline, "the unit was not stopped");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hanging_systemctl_never_blocks_a_dropped_run() -> TestResult {
+        let mut hung = unit();
+        hung.systemctl = scripts().join("systemctl-hang");
+        let runner = ChildRunner::Systemd(hung);
+        let handle = tokio::spawn(async move {
+            runner
+                .run(&name(), Path::new("/home/box/.claude-logins/hang"), false)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        handle.abort();
+        let _ = handle.await;
+        assert!(started.elapsed() < Duration::from_secs(2));
         Ok(())
     }
 }

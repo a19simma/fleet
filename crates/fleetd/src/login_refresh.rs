@@ -15,13 +15,14 @@
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, openat, renameat, unlinkat};
+use rustix::rand::{GetRandomFlags, getrandom};
 use serde_json::Value;
 
 /// The credentials file in a login directory.
@@ -42,6 +43,18 @@ pub const STALE_MARGIN: Duration = Duration::from_mins(10);
 const GROUP_READABLE: u32 = 0o640;
 
 const POLL: Duration = Duration::from_millis(100);
+
+const TEMP_TRIES: usize = 8;
+
+/// Scratch directories older than this are removed at the start of a refresh. A refresh lives
+/// at most 90 s, so an older directory belongs to a run that died.
+pub const SWEEP_AGE: Duration = Duration::from_mins(10);
+
+/// Prefix of a live scratch directory. [`sweep`] removes these and nothing else.
+pub const SCRATCH_PREFIX: &str = "fleet-refresh-";
+
+/// Prefix of a scratch directory that holds a rotated token the copy-back could not publish.
+pub const KEPT_PREFIX: &str = "fleet-kept-";
 
 const DEAD_TEXTS: [&str; 5] = [
     "Login expired",
@@ -91,6 +104,44 @@ impl Verdict {
     }
 }
 
+/// What `fleetd login-refresh` prints.
+///
+/// The verdict word, then the access token expiry in milliseconds when the verdict is
+/// [`Verdict::Refreshed`] and the expiry is known. The expiry is a timestamp and never a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    /// What the attempt found.
+    pub verdict: Verdict,
+    /// Expiry of the access token now in the login, in milliseconds since the epoch.
+    pub expires_at: Option<u64>,
+}
+
+impl Report {
+    /// The line the child prints.
+    #[must_use]
+    pub fn line(&self) -> String {
+        self.expires_at.map_or_else(
+            || self.verdict.word().to_owned(),
+            |expires| format!("{} {expires}", self.verdict.word()),
+        )
+    }
+
+    /// The report a printed line names.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut parts = line.split(' ');
+        let verdict = Verdict::from_word(parts.next()?)?;
+        let expires_at = match parts.next() {
+            Some(raw) => Some(raw.parse().ok()?),
+            None => None,
+        };
+        parts.next().is_none().then_some(Self {
+            verdict,
+            expires_at,
+        })
+    }
+}
+
 /// The inputs of one refresh.
 #[derive(Debug, Clone)]
 pub struct Args {
@@ -100,21 +151,21 @@ pub struct Args {
     pub claude_bin: PathBuf,
     /// Skip the request when the access token is not stale.
     pub if_stale: bool,
-    /// Where the scratch directory is made.
+    /// The box-private directory where scratch directories are made.
     pub scratch_root: PathBuf,
     /// Longest the request may run.
     pub timeout: Duration,
 }
 
 impl Args {
-    /// The arguments of a refresh of `dir` with `claude_bin`, scratch in the temp dir.
+    /// The arguments of a refresh of `dir` with `claude_bin`, scratch under `scratch_root`.
     #[must_use]
-    pub fn new(dir: PathBuf, claude_bin: PathBuf, if_stale: bool) -> Self {
+    pub fn new(dir: PathBuf, claude_bin: PathBuf, if_stale: bool, scratch_root: PathBuf) -> Self {
         Self {
             dir,
             claude_bin,
             if_stale,
-            scratch_root: std::env::temp_dir(),
+            scratch_root,
             timeout: CLAUDE_TIMEOUT,
         }
     }
@@ -123,42 +174,116 @@ impl Args {
 /// Refreshes the login in `args.dir`. The credentials file ends group readable after every
 /// outcome, a kill included.
 #[must_use]
-pub fn refresh(args: &Args) -> Verdict {
-    let Ok(dir) = open_dir(&args.dir) else {
-        return Verdict::Transient;
+pub fn refresh(args: &Args) -> Report {
+    let transient = Report {
+        verdict: Verdict::Transient,
+        expires_at: None,
     };
+    let Ok(dir) = open_dir(&args.dir) else {
+        return transient;
+    };
+    if DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&args.scratch_root)
+        .is_err()
+    {
+        return transient;
+    }
+    sweep(&args.scratch_root, SWEEP_AGE);
     let verdict = attempt(args, &dir);
     group_readable(&dir);
-    verdict
+    let expires_at = if verdict == Verdict::Refreshed {
+        read_credentials(&dir)
+            .ok()
+            .and_then(|(bytes, _)| expires_at(&bytes))
+    } else {
+        None
+    };
+    Report {
+        verdict,
+        expires_at,
+    }
+}
+
+/// Removes the live scratch directories under `root` that are at least `min_age` old. A kept
+/// directory is never touched.
+pub fn sweep(root: &Path, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        let live = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SCRATCH_PREFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if live && old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn note(message: &str) {
+    let _ = writeln!(io::stderr(), "fleetd login-refresh: {message}");
 }
 
 fn attempt(args: &Args, dir: &OwnedFd) -> Verdict {
-    let held = match read_credentials(dir) {
-        Ok(held) => held,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Verdict::Dead,
-        Err(_) => return Verdict::Transient,
+    let Ok((held, identity)) = read_credentials(dir) else {
+        return Verdict::Transient;
     };
     if args.if_stale && !stale(&held) {
         return Verdict::Refreshed;
     }
-    let Ok(scratch) = Scratch::create(&args.scratch_root) else {
+    let Ok(mut scratch) = Scratch::create(&args.scratch_root) else {
         return Verdict::Transient;
     };
     if scratch.put_credentials(&held).is_err() {
         return Verdict::Transient;
     }
-    let Some((code, output)) = run_claude(args, scratch.path()) else {
-        return Verdict::Transient;
-    };
-    let verdict = classify(code, &output);
+    let verdict = run_claude(args, scratch.path())
+        .map_or(Verdict::Transient, |ran| classify(ran.code, &ran.output));
     if verdict == Verdict::Dead {
         return verdict;
     }
-    let rotated = scratch.credentials().filter(|now| *now != held);
-    match rotated {
-        Some(now) if publish(dir, &now).is_err() => Verdict::Transient,
-        _ => verdict,
+    let rotated = scratch
+        .credentials()
+        .filter(|now| *now != held && is_login(now));
+    rotated.map_or(verdict, |now| {
+        copy_back(dir, &mut scratch, &now, identity, verdict)
+    })
+}
+
+fn copy_back(
+    dir: &OwnedFd,
+    scratch: &mut Scratch,
+    rotated: &[u8],
+    identity: Identity,
+    verdict: Verdict,
+) -> Verdict {
+    if !unchanged(dir, identity) {
+        note(
+            "the credentials changed during the refresh, so the rotated token was not copied back",
+        );
+        return verdict;
     }
+    if publish(dir, rotated).is_ok() {
+        return verdict;
+    }
+    match scratch.keep() {
+        Some(kept) => note(&format!(
+            "the rotated token could not be copied back and is kept in {}",
+            kept.display()
+        )),
+        None => note("the rotated token could not be copied back and could not be kept"),
+    }
+    Verdict::Transient
 }
 
 /// Reads the result of a `claude -p --output-format json` run.
@@ -260,8 +385,39 @@ fn read_capped(file: File, cap: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_credentials(dir: &OwnedFd) -> io::Result<Vec<u8>> {
-    read_capped(open_regular(dir, CREDENTIALS)?, CREDENTIALS_CAP)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl Identity {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
+fn read_credentials(dir: &OwnedFd) -> io::Result<(Vec<u8>, Identity)> {
+    let file = open_regular(dir, CREDENTIALS)?;
+    let identity = Identity::of(&file)?;
+    Ok((read_capped(file, CREDENTIALS_CAP)?, identity))
+}
+
+fn unchanged(dir: &OwnedFd, identity: Identity) -> bool {
+    open_regular(dir, CREDENTIALS)
+        .and_then(|file| Identity::of(&file))
+        .is_ok_and(|now| now == identity)
+}
+
+fn is_login(credentials: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(credentials)
+        .is_ok_and(|value| value.get("claudeAiOauth").is_some_and(Value::is_object))
 }
 
 fn group_readable(dir: &OwnedFd) {
@@ -271,18 +427,33 @@ fn group_readable(dir: &OwnedFd) {
 }
 
 fn publish(dir: &OwnedFd, credentials: &[u8]) -> io::Result<()> {
-    let valid = serde_json::from_slice::<Value>(credentials)
-        .is_ok_and(|value| value.get("claudeAiOauth").is_some_and(Value::is_object));
-    if !valid {
+    if !is_login(credentials) {
         return Err(io::Error::other("credentials are not a login"));
     }
-    let temp = format!("{CREDENTIALS}.{}.tmp", std::process::id());
-    let result = write_temp(dir, &temp, credentials)
-        .and_then(|()| Ok(renameat(dir, temp.as_str(), dir, CREDENTIALS)?));
-    if result.is_err() {
-        let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
+    for _ in 0..TEMP_TRIES {
+        let temp = format!("{CREDENTIALS}.{}.tmp", random_suffix()?);
+        match write_temp(dir, &temp, credentials) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
+                return Err(err);
+            }
+            Ok(()) => {
+                let renamed = renameat(dir, temp.as_str(), dir, CREDENTIALS);
+                if renamed.is_err() {
+                    let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
+                }
+                return Ok(renamed?);
+            }
+        }
     }
-    result
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn random_suffix() -> io::Result<String> {
+    let mut bytes = [0_u8; 8];
+    getrandom(&mut bytes, GetRandomFlags::empty())?;
+    Ok(format!("{:016x}", u64::from_le_bytes(bytes)))
 }
 
 fn write_temp(dir: &OwnedFd, temp: &str, credentials: &[u8]) -> io::Result<()> {
@@ -298,20 +469,20 @@ fn write_temp(dir: &OwnedFd, temp: &str, credentials: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    kept: bool,
+}
 
 impl Scratch {
     fn create(root: &Path) -> io::Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let path = root.join(format!("fleet-refresh-{}-{nanos}", std::process::id()));
+        let path = root.join(format!("{SCRATCH_PREFIX}{}", random_suffix()?));
         DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+        Ok(Self { path, kept: false })
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     fn put_credentials(&self, bytes: &[u8]) -> io::Result<()> {
@@ -319,19 +490,31 @@ impl Scratch {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.0.join(CREDENTIALS))?;
+            .open(self.path.join(CREDENTIALS))?;
         file.write_all(bytes)
     }
 
     fn credentials(&self) -> Option<Vec<u8>> {
-        let dir = open_dir(&self.0).ok()?;
-        read_credentials(&dir).ok()
+        let dir = open_dir(&self.path).ok()?;
+        read_credentials(&dir).ok().map(|(bytes, _)| bytes)
+    }
+
+    fn keep(&mut self) -> Option<PathBuf> {
+        let parent = self.path.parent()?;
+        let kept = parent.join(format!("{KEPT_PREFIX}{}", random_suffix().ok()?));
+        let _ = std::fs::remove_file(self.path.join("out"));
+        std::fs::rename(&self.path, &kept).ok()?;
+        self.path.clone_from(&kept);
+        self.kept = true;
+        Some(kept)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.kept {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -369,7 +552,15 @@ fn claude_command(args: &Args, scratch: &Path, out: File) -> Command {
     command
 }
 
-fn run_claude(args: &Args, scratch: &Path) -> Option<(Option<i32>, Vec<u8>)> {
+struct Ran {
+    code: Option<i32>,
+    output: Vec<u8>,
+}
+
+/// Runs `claude` and returns what it left, or `None` when it could not start. A timeout, a
+/// signal death and unreadable or oversized output leave an empty output, so the caller still
+/// reads the scratch credentials.
+fn run_claude(args: &Args, scratch: &Path) -> Option<Ran> {
     let out_path = scratch.join("out");
     let out = OpenOptions::new()
         .write(true)
@@ -395,9 +586,16 @@ fn run_claude(args: &Args, scratch: &Path) -> Option<(Option<i32>, Vec<u8>)> {
     if status.is_none() {
         let _ = child.wait();
     }
-    let code = status?.code()?;
-    let output = read_capped(File::open(&out_path).ok()?, OUTPUT_CAP).ok()?;
-    Some((Some(code), output))
+    let code = status.and_then(|status| status.code());
+    let output = if code.is_some() {
+        File::open(&out_path)
+            .ok()
+            .and_then(|file| read_capped(file, OUTPUT_CAP).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(Ran { code, output })
 }
 
 #[cfg(test)]
@@ -412,6 +610,7 @@ mod tests {
     const FAKE: &str = r#"#!/bin/sh
 d="$CLAUDE_CONFIG_DIR"
 creds="$d/.credentials.json"
+login=$(sed -n 's/.*"login":"\([^"]*\)".*/\1/p' "$creds")
 mode=$(sed -n 's/.*"mode":"\([a-z0-9_]*\)".*/\1/p' "$creds")
 rec=$(sed -n 's/.*"record":"\([^"]*\)".*/\1/p' "$creds")
 { ls -A "$d"; echo "HOME=$HOME"; echo "CFG=$CLAUDE_CONFIG_DIR"; echo "ARGS=$*"; env | wc -l; } > "$rec/seen"
@@ -430,6 +629,20 @@ server)
   ;;
 hang)
   exec sleep 30
+  ;;
+rotate_hang)
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"rotate_hang","record":"%s"}}' "$rec" > "$creds"
+  exec sleep 30
+  ;;
+rotate_flood)
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"rotate_flood","record":"%s"}}' "$rec" > "$creds"
+  head -c 40000 /dev/zero | tr '\0' x
+  ;;
+relogin)
+  printf '{"claudeAiOauth":{"expiresAt":1,"mode":"rotate","who":"user","record":"%s"}}' "$rec" > "$login/relogin.tmp"
+  mv "$login/relogin.tmp" "$login/.credentials.json"
+  printf '{"claudeAiOauth":{"expiresAt":99999999999999,"mode":"relogin","record":"%s"}}' "$rec" > "$creds"
+  echo '{"type":"result","subtype":"success","is_error":false,"api_error_status":null,"result":"ok"}'
   ;;
 esac
 "#;
@@ -461,8 +674,9 @@ esac
                 record: tempfile::tempdir()?,
             };
             let body = format!(
-                r#"{{"claudeAiOauth":{{"expiresAt":{expires},"mode":"{mode}","record":"{}"}}}}"#,
-                login.record.path().display()
+                r#"{{"claudeAiOauth":{{"expiresAt":{expires},"mode":"{mode}","record":"{}","login":"{}"}}}}"#,
+                login.record.path().display(),
+                login.dir.path().display()
             );
             std::fs::write(login.dir.path().join(CREDENTIALS), body)?;
             std::fs::set_permissions(
@@ -496,7 +710,7 @@ esac
         let login = Login::new("rotate", 1)?;
         std::fs::write(login.dir.path().join("settings.json"), r#"{"hooks":{}}"#)?;
         std::fs::write(login.dir.path().join(".claude.json"), "{}")?;
-        let verdict = refresh(&login.args(false));
+        let verdict = refresh(&login.args(false)).verdict;
         assert_eq!(verdict, Verdict::Refreshed);
         let seen = login.seen()?;
         let listed: Vec<&str> = seen
@@ -532,25 +746,26 @@ esac
         let target = login.record.path().join("elsewhere");
         std::fs::rename(login.dir.path().join(CREDENTIALS), &target)?;
         symlink(&target, login.dir.path().join(CREDENTIALS))?;
-        assert_eq!(refresh(&login.args(false)), Verdict::Transient);
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
         assert!(!login.record.path().join("seen").exists());
         Ok(())
     }
 
     #[test]
-    fn a_missing_credentials_file_is_a_dead_login() -> TestResult {
+    fn a_missing_credentials_file_is_transient_and_never_dead() -> TestResult {
         let login = Login::new("rotate", 1)?;
         std::fs::remove_file(login.dir.path().join(CREDENTIALS))?;
-        assert_eq!(refresh(&login.args(false)), Verdict::Dead);
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Transient);
+        assert!(!login.record.path().join("seen").exists());
         Ok(())
     }
 
     #[test]
     fn an_access_token_with_time_left_skips_the_request_only_when_asked() -> TestResult {
         let login = Login::new("rotate", 99_999_999_999_999)?;
-        assert_eq!(refresh(&login.args(true)), Verdict::Refreshed);
+        assert_eq!(refresh(&login.args(true)).verdict, Verdict::Refreshed);
         assert!(!login.record.path().join("seen").exists());
-        assert_eq!(refresh(&login.args(false)), Verdict::Refreshed);
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Refreshed);
         assert!(login.record.path().join("seen").exists());
         Ok(())
     }
@@ -559,11 +774,11 @@ esac
     fn a_401_is_dead_and_a_server_error_is_transient_and_neither_copies_back() -> TestResult {
         let dead = Login::new("expired", 1)?;
         let before = std::fs::read(dead.dir.path().join(CREDENTIALS))?;
-        assert_eq!(refresh(&dead.args(false)), Verdict::Dead);
+        assert_eq!(refresh(&dead.args(false)).verdict, Verdict::Dead);
         assert_eq!(std::fs::read(dead.dir.path().join(CREDENTIALS))?, before);
         assert_eq!(dead.mode()?, 0o640);
         let transient = Login::new("server", 1)?;
-        assert_eq!(refresh(&transient.args(false)), Verdict::Transient);
+        assert_eq!(refresh(&transient.args(false)).verdict, Verdict::Transient);
         Ok(())
     }
 
@@ -572,7 +787,7 @@ esac
         let login = Login::new("hang", 1)?;
         let mut args = login.args(false);
         args.timeout = Duration::from_millis(500);
-        assert_eq!(refresh(&args), Verdict::Transient);
+        assert_eq!(refresh(&args).verdict, Verdict::Transient);
         assert_eq!(login.mode()?, 0o640);
         assert_eq!(std::fs::read_dir(login.scratch.path())?.count(), 0);
         Ok(())
@@ -619,10 +834,103 @@ esac
     }
 
     #[test]
-    fn a_verdict_round_trips_through_its_word() {
+    fn a_report_round_trips_through_its_line() {
         for verdict in [Verdict::Refreshed, Verdict::Dead, Verdict::Transient] {
-            assert_eq!(Verdict::from_word(verdict.word()), Some(verdict));
+            for expires_at in [None, Some(1_700_000_000_000)] {
+                let report = Report {
+                    verdict,
+                    expires_at,
+                };
+                assert_eq!(Report::parse(&report.line()), Some(report));
+            }
         }
-        assert_eq!(Verdict::from_word("refreshed\n"), None);
+        for bad in ["refreshed\n", "refreshed x", "refreshed 1 2", "", "other 1"] {
+            assert_eq!(Report::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_reports_the_expiry_of_the_token_it_leaves() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        let report = refresh(&login.args(false));
+        assert_eq!(report.expires_at, Some(99_999_999_999_999));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rotated_token_survives_a_timeout_and_oversized_output() -> TestResult {
+        for mode in ["rotate_hang", "rotate_flood"] {
+            let login = Login::new(mode, 1)?;
+            let mut args = login.args(false);
+            args.timeout = Duration::from_millis(800);
+            assert_eq!(refresh(&args).verdict, Verdict::Transient, "{mode}");
+            let kept = std::fs::read_to_string(login.dir.path().join(CREDENTIALS))?;
+            assert!(kept.contains("99999999999999"), "{mode}");
+            assert_eq!(login.mode()?, 0o640);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_planted_temp_name_cannot_block_the_copy_back() -> TestResult {
+        let login = Login::new("rotate", 1)?;
+        let planted = login
+            .dir
+            .path()
+            .join(format!("{CREDENTIALS}.{}.tmp", std::process::id()));
+        std::fs::write(&planted, "planted")?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Refreshed);
+        let kept = std::fs::read_to_string(login.dir.path().join(CREDENTIALS))?;
+        assert!(kept.contains("99999999999999"));
+        assert_eq!(std::fs::read_to_string(planted)?, "planted");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_copy_back_keeps_the_rotated_token_in_the_scratch_root() -> TestResult {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let login = Login::new("rotate", 1)?;
+        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o500))?;
+        let verdict = refresh(&login.args(false)).verdict;
+        std::fs::set_permissions(login.dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        assert_eq!(verdict, Verdict::Transient);
+        let kept: Vec<_> = std::fs::read_dir(login.scratch.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(kept.len(), 1);
+        let name = kept[0].file_name().to_string_lossy().into_owned();
+        assert!(name.starts_with(KEPT_PREFIX), "{name}");
+        let saved = std::fs::read_to_string(kept[0].path().join(CREDENTIALS))?;
+        assert!(saved.contains("99999999999999"));
+        assert_eq!(std::fs::metadata(kept[0].path())?.mode() & 0o777, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_replaced_during_the_refresh_is_not_overwritten() -> TestResult {
+        let login = Login::new("relogin", 1)?;
+        assert_eq!(refresh(&login.args(false)).verdict, Verdict::Refreshed);
+        let now = std::fs::read_to_string(login.dir.path().join(CREDENTIALS))?;
+        assert!(now.contains(r#""who":"user""#));
+        assert!(!now.contains("99999999999999"));
+        assert_eq!(std::fs::read_dir(login.scratch.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_sweep_removes_old_live_scratch_dirs_and_keeps_the_rest() -> TestResult {
+        let root = tempfile::tempdir()?;
+        for name in ["fleet-refresh-a", "fleet-kept-a", "other"] {
+            std::fs::create_dir(root.path().join(name))?;
+        }
+        sweep(root.path(), Duration::from_mins(1));
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 3);
+        sweep(root.path(), Duration::ZERO);
+        let mut left: Vec<String> = std::fs::read_dir(root.path())?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(left, ["fleet-kept-a", "other"]);
+        Ok(())
     }
 }

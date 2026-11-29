@@ -308,13 +308,21 @@ struct LoginRefreshArgs {
     /// Skip the request while the access token has time left.
     #[arg(long)]
     if_stale: bool,
+    /// The box-private directory for scratch config directories.
+    #[arg(long)]
+    scratch_root: PathBuf,
 }
 
 fn run_login_refresh(args: LoginRefreshArgs) -> ExitCode {
     use std::io::Write as _;
-    let args = fleetd::login_refresh::Args::new(args.dir, args.claude_bin, args.if_stale);
-    let word = fleetd::login_refresh::refresh(&args).word();
-    if writeln!(std::io::stdout(), "{word}").is_ok() {
+    let args = fleetd::login_refresh::Args::new(
+        args.dir,
+        args.claude_bin,
+        args.if_stale,
+        args.scratch_root,
+    );
+    let line = fleetd::login_refresh::refresh(&args).line();
+    if writeln!(std::io::stdout(), "{line}").is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

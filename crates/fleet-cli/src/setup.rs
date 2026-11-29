@@ -802,7 +802,7 @@ impl LoginApi for RealLogins {
     }
 }
 
-/// The one line typed into the box shell (ADR-0095). It makes the login directory with mode 2770,
+/// The one line typed into the box shell (ADR-0095). It makes the login directory with mode 3770 (setgid and sticky),
 /// so it takes the group `fleet-login` from the setgid logins root, signs in, then opens the
 /// directory and its top-level entries that the box user owns to the group with `chmod g+rwX`,
 /// because Claude writes `.credentials.json` with mode 0600. The chmod is not recursive: after a
@@ -812,7 +812,7 @@ impl LoginApi for RealLogins {
 /// metacharacter.
 fn sign_in_command(name: &LoginName) -> String {
     format!(
-        "d=~/.claude-logins/{name}; install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
+        "d=~/.claude-logins/{name}; install -d -m 3770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {{}} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
     )
 }
 
@@ -1807,7 +1807,7 @@ mod tests {
             assert_eq!(head, format!("d=~/.claude-logins/{name}"));
             assert_eq!(
                 tail,
-                "install -d -m 2770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
+                "install -d -m 3770 \"$d\" && CLAUDE_CONFIG_DIR=\"$d\" claude auth login; s=$?; find \"$d\" -maxdepth 1 -user \"$(id -u)\" -exec chmod g+rwX {} +; c=$?; [ \"$s\" -eq 0 ] && [ \"$c\" -eq 0 ] && exit\n"
             );
         }
         Ok(())
@@ -1864,7 +1864,7 @@ mod tests {
     fn the_shell_closes_after_a_successful_sign_in() -> TestResult {
         let run = run_sign_in(0, false)?;
         assert_eq!(run.stdout, "");
-        assert_eq!(run.dir_mode & 0o2770, 0o2770);
+        assert_eq!(run.dir_mode & 0o3770, 0o3770);
         assert_eq!(run.file_mode & 0o060, 0o060);
         Ok(())
     }
@@ -1873,7 +1873,7 @@ mod tests {
     fn the_shell_stays_open_after_a_failed_sign_in() -> TestResult {
         let run = run_sign_in(1, false)?;
         assert_eq!(run.stdout, "shell-still-open\n");
-        assert_eq!(run.dir_mode & 0o2770, 0o2770);
+        assert_eq!(run.dir_mode & 0o3770, 0o3770);
         assert_eq!(run.file_mode & 0o060, 0o060);
         Ok(())
     }

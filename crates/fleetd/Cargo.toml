@@ -23,7 +23,7 @@ hyper = { version = "1.12.0", default-features = false, features = ["client", "h
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 prost.workspace = true
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-rustix = { workspace = true, features = ["pty", "termios"] }
+rustix = { workspace = true, features = ["pty", "termios", "rand"] }
 sd-notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
