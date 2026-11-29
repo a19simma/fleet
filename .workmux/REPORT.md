@@ -1,17 +1,23 @@
 # Report: perf/ci-image-build
 
-Status: first milestone. Per-step timings are not available from the repo, so the time split is unmeasured.
+Status: final. `mise run verify` passed.
 
-## Where the time goes
+## Where the time went
 
-| Question | Finding |
-|---|---|
-| `needs:` between `build-box`, `build-server`, `build-ui` | None. They are parallel by design. Only `publish-server` needs `build-server` and `publish-ui` needs `build-ui`. |
-| One job or several | Three build jobs, all `runs-on: docker`. No `concurrency:` key, no matrix limit. |
-| Why one runner | Not in the repo. Candidates: runner `capacity` above 1, or one warm pod taking every queued job before KEDA scales out. Needs the cluster config. |
-| Per-step timings (run 298, task 282) | Not read. Needs `fj -H git.simonmalm.com actions logs -r simon/fleet --job <id>` for each job. |
-| Work every job repeats | `apt-get install docker.io`, a pull of the builder image, a cold `/src/target` cache mount (lost with an ephemeral runner), and a cold crates compile. |
-| Work `build-box` repeats | `cargo zigbuild -p fleetd` from scratch, then downloads of Docker, claude, rustup with the 1.99 toolchain, nextest and mise, then the image push. |
+Run 298 (from `.workmux/log-659.txt`, `log-660.txt`, `log-661.txt`, first and last line only):
+
+| Job | Runner | Start | Duration |
+|---|---|---|---|
+| build-box | 2b75c69a | 19:51:43 | 23m06s |
+| build-server | 3d063a0c | 19:51:43 | 20m58s |
+| build-ui | 84bd06d1 | 19:51:43 | 22m47s |
+
+- The three builds ran in parallel on three runners. My earlier single-runner reading was wrong. There is no `needs:` between them, and KEDA scaled out correctly.
+- Each job is slow on its own. `build-ui` takes 22m47s although it runs no cargo and builds in about 9 s locally with the baked UI builder (ADR-0114). So the time is mostly work every job shares, not cargo: the `apt-get install docker.io` tooling step, the pull of the builder image, the checkout, and the push, run through a DinD sidecar.
+- The runner container in `scaledjob.yaml` has a 1 CPU limit and 2Gi memory. The Docker daemon sidecar (`DOCKER_HOST=tcp://localhost:2376`) is not in the extract I have, so its limits are unknown. Three pods on one node may contend for CPU and disk. Not confirmed.
+- Per-step timings are still unmeasured. The logs hold only the first and last line. The next run's `build-image.sh` phase prints split the box job into fleetd build, image build, push and cache push. The server and UI jobs have no such prints, and Forgejo's per-step times for them (`fj -H git.simonmalm.com actions logs -r simon/fleet --job <id>`) are the missing data.
+
+Correction to my estimate below: the cache saving was sized on the box job's downloads alone. Since the UI job is as slow with none of them, that saving cannot account for most of the 23 minutes.
 
 ## Changes (commit on this branch)
 
@@ -36,12 +42,10 @@ Not done, with reason:
 
 ## Runner proposals (no repo change)
 
-1. Check `capacity` in the runner config. With `capacity: 1` per pod and KEDA `metrics-api`, one pod takes one job.
-2. Check the KEDA trigger target and `pollingInterval`. A warm pod that grabs every job before the scaler reacts explains the single runner. Lowering the metric target value to 1 job per pod makes it scale per queued job.
-3. Raise `maxReplicaCount` only if the logs show jobs queued while pods were below max.
-4. Use a runner job image with docker preinstalled to drop the `tooling` step from all five jobs.
-5. Persist a BuildKit state or `/src/target` volume on a runner, or move to a `docker-container` builder, to cache cargo.
+1. Use a runner job image with docker preinstalled to drop the `tooling` step from all five jobs. Proposal 1 of the first report is dropped with the scaling ones (capacity, KEDA target, max replicas): the scaling works.
+2. Persist a BuildKit state or `/src/target` volume on a runner, or move to a `docker-container` builder, to cache cargo.
+3. Read the Docker sidecar's CPU and memory limits and the node's load when three builds start together. If the sidecar shares one CPU, raising it is the likeliest single fix. Unconfirmed.
 
 ## Requests to the coordinator
 
-Logs of run 298 for the `build-box`, `build-server`, `build-ui` jobs, plus the ScaledJob and runner config.
+Forgejo per-step times for run 298 (the three jobs), and the DinD sidecar spec from the ScaledJob.
