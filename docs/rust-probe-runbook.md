@@ -120,7 +120,7 @@ mise run fleet timing <job-id> --commands
 | Stamp | The agent starts | The box refuses tools with no server stamp (`crates/fleetd/src/floor.rs:81`): the job owner lacks `profile:tools` |
 | Versions | The transcript prints `rustc 1.99.0`, `cargo 1.99.0` and `cargo-nextest 0.9.150` | `command not found` for `cargo nextest` means the `PATH` lacks the nextest entry directory (the fixed defect) |
 | Cold build | `Finished` and a `real` time | A killed command with exit 137 means the memory cap (L4). A timeout after 30 minutes means the Bash default. A `No space left on device` means the scratch claim is full |
-| test-speed | Two `Finished` summaries and two `real` times, the second lower | A crates.io fetch error means an egress host is missing. Equal times mean the warm run rebuilt, so check that `CARGO_TARGET_DIR` is unchanged between the commands |
+| test-speed | Two `Finished` summaries and two `real` times, the second lower | `CONNECT tunnel failed, response 403` on a crates host means the box runs a fleetd without ADR-0124's agent egress amendment (2026-11-29), or its `egress_allow` lacks `crates.io`, `index.crates.io` or `static.crates.io`. No `fleet env` command fixes it: an Environment's egress hosts reach only the Setup unit. Equal times mean the warm run rebuilt, so check that `CARGO_TARGET_DIR` is unchanged between the commands |
 | Job end | `fleet status` shows `done` | `fleet timing` exits 3 when the job has no timing report |
 
 ## Unverified

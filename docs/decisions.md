@@ -2134,3 +2134,10 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: a lease on `login_removing_at`; a transaction-scoped advisory lock per user and login for the whole run; keep as is.
 - Answer: the advisory lock, since a lease cannot tell a live run from a finished one and a re-run must not wait. The lock lives in a transaction, so it goes when the server dies. Own Boxes resolve through `own_box` of the same owner. `lost` is dropped like `gone`. `SyncLogins` skips a removing row. A failed run clears the pending list with the state.
 - By: agent. Record: ADR-0112 amendment 2026-11-28.
+
+### 2026-11-29: How does a Rust job's cargo reach crates.io?
+- Why it arose: every cargo run in a `rust-probe` job got `CONNECT tunnel failed, response 403`, though the Box ceiling lists the crates hosts. The runner narrows each agent to its model hosts, and an Environment's egress hosts reach only the Setup unit (ADR-0067, ADR-0038).
+- Options: an Environment recipe with the three hosts (does not reach the agent); a Profile egress field (refused by ADR-0034 and ADR-0038); a fixed per-tool host set in fleetd.
+- Answer: the fixed set. A job whose Profile carries `rust` also gets `crates.io`, `index.crates.io` and `static.crates.io`, inside the Box ceiling. No other job changes.
+- By: agent, on the maintainer's instruction to open those three hosts for the Rust profile only. Record: ADR-0124 amendment 2026-11-29.
+
