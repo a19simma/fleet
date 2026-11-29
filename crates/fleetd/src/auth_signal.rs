@@ -6,30 +6,25 @@
 //! `authentication_failed` is a hint and never acts alone. Tool output, file contents and prose
 //! sit inside other line types or inside string values, so they never match.
 //!
-//! Inferred, not part of the design: the `error` field name of the `api_retry` line, the exit
-//! status 1 of a run that ends on a 401, and the unit of `loginExpiresAt` (epoch milliseconds).
-//! None is verified against a real `claude`.
+//! The refresh itself runs on the box as the login user, outside the job sandbox, because a job
+//! has no route to the OAuth endpoint (ADR-0133). The implementation is `refresher::Refresher`,
+//! which runs one refresh per login at a time.
+//!
+//! Inferred, not part of the design: the `error` field name of the `api_retry` line and the exit
+//! status 1 of a run that ends on a 401. Neither is verified against a real `claude`.
 
-use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use fleet_core::LoginName;
 use serde_json::{Map, Value};
 
-use crate::login::{Check, check};
-use crate::login_status::StatusRunner;
 use crate::runner::{AgentSpec, MAX_CHUNK_BYTES};
 
 /// Most refreshes one job gets.
 pub const MAX_LOGIN_REFRESHES: u32 = 2;
-
-/// Least time a refreshed login must have left before the job is relaunched.
-pub const MIN_ACCESS_LIFE: Duration = Duration::from_mins(10);
 
 /// Whether a resumed `claude -p` run counts turns and cost across the resume. Unverified. When
 /// true the caps pass on unchanged, when false the spend of earlier runs is subtracted.
@@ -40,6 +35,9 @@ pub const TOKEN_FILE: &str = "oauth-token";
 
 /// Failure of a job whose login could not be refreshed.
 pub const ERR_LOGIN_EXPIRED: &str = "login expired and could not be refreshed";
+
+/// Failure of a job whose login refresh could not run or got no answer.
+pub const ERR_REFRESH_UNAVAILABLE: &str = "login refresh unavailable, retry";
 
 /// Failure of a job whose setup-token login got a 401.
 pub const ERR_TOKEN_EXPIRED: &str = "login token expired, store a new token";
@@ -259,72 +257,27 @@ pub fn is_token_login(dir: &Path) -> bool {
 /// The result of one refresh attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
-    /// The login is signed in with an access expiry far enough ahead and later than before.
+    /// The login holds an access token that works.
     Refreshed,
-    /// The login did not refresh.
+    /// The auth server rejected the login: it needs a new sign-in.
     Dead,
+    /// The attempt failed for a reason that says nothing about the login: a timeout, a spawn
+    /// failure, a network error, a server error or a killed child.
+    Transient,
 }
 
 /// The boxed future of [`LoginRefresh::refresh`].
 pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = Refresh> + Send + 'a>>;
 
-/// How a box refreshes a login mid-job. Slice 2 adds a server-side implementation.
+/// How a box refreshes a login. Slice 2 adds a server-side implementation.
 pub trait LoginRefresh: Send + Sync + Debug {
-    /// Refreshes the login `name` whose directory is `dir`.
+    /// Refreshes the login `name` whose directory is `dir` now, after a 401.
     fn refresh<'a>(&'a self, name: &'a LoginName, dir: &'a Path) -> RefreshFuture<'a>;
-}
 
-/// The expiry a refreshed login shows, or `None` when `checked` does not prove a refresh.
-///
-/// The login must be ready with an expiry at least [`MIN_ACCESS_LIFE`] after `now_ms` and after
-/// `before`.
-#[must_use]
-pub fn accepted(checked: Check, before: Option<u64>, now_ms: u64) -> Option<u64> {
-    let Check::Ready {
-        expires_at_ms: Some(expiry),
-    } = checked
-    else {
-        return None;
-    };
-    let floor =
-        now_ms.saturating_add(u64::try_from(MIN_ACCESS_LIFE.as_millis()).unwrap_or(u64::MAX));
-    (expiry >= floor && before.is_none_or(|old| expiry > old)).then_some(expiry)
-}
-
-/// Refreshes through `claude auth status`, whether that call refreshes the token is unverified.
-#[derive(Debug)]
-pub(crate) struct StatusRefresh {
-    runner: StatusRunner,
-    seen: Mutex<BTreeMap<LoginName, u64>>,
-}
-
-impl StatusRefresh {
-    pub(crate) const fn new(runner: StatusRunner) -> Self {
-        Self {
-            runner,
-            seen: Mutex::new(BTreeMap::new()),
-        }
-    }
-}
-
-impl LoginRefresh for StatusRefresh {
-    fn refresh<'a>(&'a self, name: &'a LoginName, dir: &'a Path) -> RefreshFuture<'a> {
-        Box::pin(async move {
-            let checked = check(&self.runner, name, dir).await;
-            let before = self
-                .seen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(name)
-                .copied();
-            accepted(checked, before, crate::now_ms()).map_or(Refresh::Dead, |expiry| {
-                self.seen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(name.clone(), expiry);
-                Refresh::Refreshed
-            })
-        })
+    /// Refreshes the login before a job starts, unless the access token has time left. A box with
+    /// no pre-launch refresh answers [`Refresh::Refreshed`].
+    fn ensure<'a>(&'a self, _name: &'a LoginName, _dir: &'a Path) -> RefreshFuture<'a> {
+        Box::pin(std::future::ready(Refresh::Refreshed))
     }
 }
 
@@ -460,30 +413,6 @@ mod tests {
             resume_spec(&spec(), "s", budget).err(),
             Some(Capped::Budget)
         );
-    }
-
-    #[test]
-    fn a_refresh_needs_a_far_and_later_expiry() {
-        let now = 1_000_000;
-        let ready = |ms| Check::Ready {
-            expires_at_ms: Some(ms),
-        };
-        let far = now + 11 * 60_000;
-        assert_eq!(accepted(ready(far), None, now), Some(far));
-        assert_eq!(accepted(ready(far), Some(far - 1), now), Some(far));
-        assert_eq!(accepted(ready(far), Some(far), now), None);
-        assert_eq!(accepted(ready(now + 9 * 60_000), None, now), None);
-        assert_eq!(
-            accepted(
-                Check::Ready {
-                    expires_at_ms: None
-                },
-                None,
-                now
-            ),
-            None
-        );
-        assert_eq!(accepted(Check::AuthFailed, None, now), None);
     }
 
     #[test]

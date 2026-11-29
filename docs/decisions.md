@@ -2141,3 +2141,87 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: the fixed set. A job whose Profile carries `rust` also gets `crates.io`, `index.crates.io` and `static.crates.io`, inside the Box ceiling. No other job changes.
 - By: agent, on the maintainer's instruction to open those three hosts for the Rust profile only. Record: ADR-0124 amendment 2026-11-29.
 
+### 2026-11-29: Why do Login Jobs fail on an expired access token, and where does the refresh run?
+- Why it arose: a Login Job ended on `401 OAuth access token has expired` and two more on `Not logged in` while `claude` run directly on the box worked.
+- Options: allow the OAuth host in the job proxy; copy the login per job; refresh outside the sandbox as the box user under a lock, before launch and after a 401.
+- Answer: refresh outside the sandbox. The job proxy allows `api.anthropic.com` only, so a job cannot refresh, and the sandboxed job shares the login directory with the box user, whose 0600 rewrite hides the file from the Job account. The box user runs one `claude -p` request per login under a lock and opens the file to the group. Opening the proxy would let jobs rotate the single-use refresh token, and copies were ruled out on 2026-11-21.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Does a failed refresh before launch stop the job?
+- Why it arose: a refresh can fail on a network error while the access token is still valid.
+- Options: fail the job with `ERR_LOGIN_EXPIRED`; log and launch.
+- Answer: log and launch. The 401 path of ADR-0123 still catches a truly dead login.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: How long does a refresh count as current?
+- Why it arose: a refresh before every job costs a request.
+- Options: every job; a fixed window; read the expiry.
+- Answer: one hour per login per fleetd process. `loginExpiresAt` is the end of the sign-in and does not show the access token expiry.
+- By: agent. Record: ADR-0133.
+
+
+### 2026-11-29: Round 1 of review: where does the refresh run `claude`, and as what?
+- Why it arose: the security gate found that `claude -p` ran as the box user over a login directory the job group writes, so a planted `settings.json` hook ran unsandboxed with open network and the logins root bound.
+- Options: harden the unit only; run in a scratch config dir with only the credentials copied in; run in the login dir with `--bare`.
+- Answer: a scratch config dir, driven by a new `fleetd login-refresh` child inside a hardened unit that binds the one login dir. `--bare` never reads OAuth. This supersedes the entry "Why do Login Jobs fail on an expired access token" on where the call runs: the call no longer reads the login dir config.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Which exit does a failed refresh take?
+- Why it arose: round 1 found every failure was `Dead`, so a timeout or a 5xx told the Job its login had expired.
+- Options: keep one failure class; add `Transient` for failures that say nothing about the login.
+- Answer: three classes. `Dead` only for a 401 or `invalid_grant` text. A `Dead` login fails the job closed before launch with `ERR_LOGIN_EXPIRED`, which supersedes the entry "Does a failed refresh before launch stop the job?". A `Transient` one launches, and after a 401 is retried once and then fails with `login refresh unavailable, retry`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: How is freshness judged and how often may a login be refreshed?
+- Why it arose: a one-hour memo ignores suspend and restarts, and a queue of jobs on a dead login hit the endpoint once each.
+- Options: the memo only; the access `expiresAt` plus the file mtime; add failure backoff and a forced cap.
+- Answer: the child reads `claudeAiOauth.expiresAt` and skips while 10 minutes remain, the parent voids its 5-minute memo when the file mtime changes, failures answer for 60 seconds, a forced refresh coalesces for 30 seconds, and 3 forced refreshes per login per 10 minutes is the cap. This supersedes the entry "How long does a refresh count as current?". The field name is unverified.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Group mode of the credentials file
+- Why it arose: round 1 asked for g+r only, with one writer, and a note on the shared gid.
+- Options: 0660 as the wizard does; 0640 and only the refresh writes; a per-login group.
+- Answer: 0640. The shared `fleet-login` gid stays, and a per-login group is written up in ADR-0133 and not built, since it changes the wizard and `install.sh`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 2 of review: when is a rotated token copied back?
+- Why it arose: a timeout or oversized output returned before the copy-back, and the consumed refresh token was lost with the scratch directory.
+- Options: copy back only after a clean exit; copy back whenever the scratch credentials differ and parse as a login, unless the verdict is `dead`.
+- Answer: the second. A failed publish keeps the scratch directory as `fleet-kept-*` in the box-private root, and a changed inode or mtime of the live file (a new sign-in) skips the copy back. This supersedes the 2026-11-29 entry "Round 1 of review: where does the refresh run `claude`, and as what?" on the copy-back rule only.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: What does the forced-refresh cap count and answer?
+- Why it arose: the cap counted starts and answered `dead`, so a transient failure and the runner's retry could fail a healthy login closed.
+- Options: keep the cap; count only runs that ended `refreshed` and answer `transient`; drop the cap.
+- Answer: count only forced runs that ended `refreshed`, answer `transient` past 3 in 10 minutes. A forced run also passes `--if-stale`, so a spoofed 401 costs no request while the token has more than 10 minutes left. This supersedes the 2026-11-29 entry "How is freshness judged and how often may a login be refreshed?" on the cap and on forced requests.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Login directory mode and a missing credentials file
+- Why it arose: without the sticky bit a Job in the login group can unlink or rename the box user's files in the login directory, and a missing file read as `dead`.
+- Options: keep 2770; 3770; a per-login group.
+- Answer: 3770 in the wizard, `install.sh` and the docs, and a missing `.credentials.json` is `transient`. The per-login group stays unbuilt. This supersedes the 2026-11-29 entry "Group mode of the credentials file" on the directory mode only.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Where do refresh scratch directories live, and what hardening is added?
+- Why it arose: the local runner used the shared temp dir, a failed copy-back needs a place that outlives the unit, and the unit lacked four properties.
+- Options: temp dir; the fleetd state dir; the unit's own `StateDirectory`. For the unit: add `SystemCallFilter=@system-service` or leave it out.
+- Answer: `StateDirectory=fleet-login-refresh` for the unit and `login-refresh` under `STATE_DIRECTORY` for the local runner, a sweep of old `fleet-refresh-*` directories, and `ProtectProc=invisible`, `PrivateDevices=yes`, `RestrictNamespaces=yes`, `UMask=0077`. `SystemCallFilter` stays out because no source shows `claude` runs under it. `PR_SET_PDEATHSIG` is not set because it needs `unsafe`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 3 of review: forced runs and the caching of failures
+- Why it arose: a forced run with `--if-stale` is a no-op on a revoked login whose `expiresAt` is fresh, and a forced `transient` started a unit per call.
+- Options: keep `--if-stale` on forced runs; drop it for forced runs and rely on the cap; cache forced failures by credentials mtime.
+- Answer: forced runs omit `--if-stale`, forced `transient` and `dead` answer for 60 seconds while the mtime is unchanged, and a result near expiry answers pre-start calls for 60 seconds. This supersedes the answer of "What does the forced-refresh cap count and answer?" on `--if-stale`.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 3 of review: kept directories, scratch root and unit stop
+- Why it arose: `fleet-kept-*` grew without bound, the local scratch root fell back to the shared temp dir, and a detached kill thread could hit the next run's unit.
+- Options: keep every kept dir; newest only with a 7 day sweep. A temp-dir fallback; the jobs dir; fail closed. A detached stop; an awaited stop with a pending set.
+- Answer: newest kept dir only, credentials only, 7 day sweep; scratch root under the jobs directory when `STATE_DIRECTORY` is unset, validated as private to the box user; an awaited stop with a pending set that makes a call for that unit answer `transient`. This supersedes "Login directory mode and a missing credentials file" where it said fleetd never changes the mode: the child now migrates a box-owned 2770 dir.
+- By: agent. Record: ADR-0133.
+
+### 2026-11-29: Round 4 of review: kept dir names and the sealed check
+- Why it arose: the scratch root is shared by all logins, so pruning by prefix removed other logins' tokens, and a sticky dir of any other mode counted as sealed.
+- Options: one root per login; the login in the kept name; compare the exact mode and verify after `fchmod`.
+- Answer: the login in the kept name, an exact 3770 comparison with a second `fstat`, and a startup sweep only on a private root. This supersedes the kept-dir naming of "Round 3 of review: kept directories, scratch root and unit stop".
+- By: agent. Record: ADR-0133.

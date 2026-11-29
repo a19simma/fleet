@@ -836,19 +836,62 @@ pub(crate) fn login_status_runner(
     }))
 }
 
-/// The mid-job login refresh of a box that runs Login Jobs (ADR-0123), `None` without a logins
+/// The login refresh of a box that runs Login Jobs (ADR-0123, ADR-0133), `None` without a logins
 /// root or `login_access`.
 fn login_refresh(
     config: &Config,
     run: &RunConfig,
 ) -> Result<Option<Arc<dyn crate::auth_signal::LoginRefresh>>, Error> {
-    let (Some(access), Some(root)) = (run.login_access, run.logins_dir.as_deref()) else {
+    use crate::login_status::StatusAccount;
+    use crate::refresher::{ChildRunner, FLEETD_BIN, Refresher, SystemdRefresh};
+    let (Some(access), Some(_)) = (run.login_access, run.logins_dir.as_deref()) else {
         return Ok(None);
     };
-    let runner = login_status_runner(config, access, root)?;
-    Ok(Some(Arc::new(crate::auth_signal::StatusRefresh::new(
-        runner,
-    ))))
+    let runner = if config.agent_launcher == AgentLauncher::Systemd {
+        let user = config.login.status_user.as_str();
+        let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+        let account = StatusAccount::resolve(user, &passwd, rustix::process::geteuid().as_raw())
+            .map_err(|_| Error::InvalidValue {
+                name: "login_status_user",
+                value: user.to_owned(),
+            })?;
+        ChildRunner::Systemd(SystemdRefresh {
+            systemd_run: PathBuf::from(crate::login_status::SYSTEMD_RUN_BIN),
+            systemctl: config.systemctl_path.clone(),
+            exe: PathBuf::from(FLEETD_BIN),
+            claude_bin: config.claude_bin.clone(),
+            account,
+            access,
+        })
+    } else {
+        let scratch_root = local_scratch_root(config);
+        crate::login_refresh::sweep_private(&scratch_root);
+        ChildRunner::Local {
+            exe: std::env::current_exe().map_err(|_| Error::InvalidValue {
+                name: "login_refresh_exe",
+                value: String::new(),
+            })?,
+            claude_bin: config.claude_bin.clone(),
+            scratch_root,
+        }
+    };
+    Ok(Some(Arc::new(Refresher::new(runner))))
+}
+
+/// The scratch root of the local refresh runner: `login-refresh` under the first
+/// `STATE_DIRECTORY` entry, else under the jobs directory. The child refuses a root that is not
+/// private to the box user.
+fn local_scratch_root(config: &Config) -> PathBuf {
+    std::env::var("STATE_DIRECTORY")
+        .ok()
+        .and_then(|raw| {
+            raw.split(':')
+                .next()
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(&config.jobs_dir))
+        .join("login-refresh")
 }
 
 fn env_delivery(config: &Config, job_gid: Option<u32>) -> Result<Option<Arc<EnvDelivery>>, Error> {

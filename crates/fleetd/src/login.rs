@@ -199,6 +199,16 @@ pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
     }
 }
 
+struct KillGroup(Option<rustix::process::Pid>);
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 pub(crate) async fn collect(
     mut command: Command,
     limit: Duration,
@@ -229,11 +239,8 @@ pub(crate) async fn collect(
         let status = child.wait().await.ok()?;
         Some((status.code(), buf))
     };
-    let outcome = tokio::time::timeout(limit, work).await.ok().flatten();
-    if let Some(group) = group {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
-    outcome
+    let _kill = KillGroup(group);
+    tokio::time::timeout(limit, work).await.ok().flatten()
 }
 
 async fn run_status(
