@@ -7,6 +7,9 @@ pg=fleet-verify-pg-$(date +%s)-$$
 password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 suffix=$(uname -m)
 
+sh "$root/infra/test-check-poll-loops.sh"
+sh "$root/infra/test-check-doc-links.sh"
+
 docker build -f "$root/deploy/builder/Dockerfile" -t "$image" "$root"
 
 docker run -d --name "$pg" -e POSTGRES_PASSWORD="$password" postgres:17 >/dev/null

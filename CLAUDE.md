@@ -4,17 +4,22 @@ Rust workspace: `fleetd` (box daemon), `fleet-server` (gRPC on Postgres), `fleet
 
 ## Verify
 
-Run the project verify before every commit: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --no-fail-fast`, `cargo test --workspace --doc`, `mise run css:check` and the private-pattern scan below. Server tests need `DATABASE_URL` pointing at Postgres 17 (`#[sqlx::test]`).
+Run the project verify before every commit: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace --no-fail-fast`, `cargo test --workspace --doc`, `mise run css:check`, `sh infra/test-check-poll-loops.sh`, `sh infra/test-check-doc-links.sh` and the private-pattern scan below. Server tests need `DATABASE_URL` pointing at Postgres 17 (`#[sqlx::test]`).
 
 ### Verify in a fleet job box
 
-A box has no Postgres and no docker for the agent. Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the nextest command below and the private-pattern scan, then commit. Skip `cargo test --workspace --doc` only if it runs past the job's time budget.
+A box has no Postgres and no docker for the agent. Run `sh infra/test-check-poll-loops.sh`, `sh infra/test-check-doc-links.sh`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, the nextest command below and the private-pattern scan, then commit. Skip `cargo test --workspace --doc` only if it runs past the job's time budget.
 
 ```sh
 cargo nextest run --workspace --no-fail-fast -E 'not (package(fleet-server) or (binary_id(fleet-cli::it) and test(/^(ask|parity_[a-z_]+|batch|catalog|profile)::/)) or (binary_id(fleetd::spawn) and test(/^journey_box_setup::/)))'
 ```
 
 The scan is the `git grep` in the `private pattern scan` step of `.github/workflows/ci.yml`; copy it from there, since the pattern must not appear in a tracked file. It must print nothing. The filter drops every test that reads `DATABASE_URL`: all of `fleet-server`, the `fleet-cli` modules `ask`, `parity_*`, `batch`, `catalog` and `profile`, and the `fleetd` `journey_box_setup` journey. Add a new Postgres-backed test module to the filter in the same commit. The GitHub mirror CI (`.github/workflows/ci.yml`) runs the full verify against Postgres after the push; the Forgejo `ci.yml` runs only the infra scripts and the UI checks, so a box job leaves the Postgres tests unrun until the mirror runs.
+
+## Mechanical checks
+
+- `infra/check-poll-loops.py` fails on a Rust `loop` or `while`, or a shell `while` or `until`, that sleeps or ticks with no deadline, attempt cap, timeout or stop signal in its own body. A loop bounded only by its caller goes in `infra/poll-loops.allow` with a reason (path, loop header, reason, tab separated). A stale entry fails the check. Add a deadline, do not widen the allow list, for a loop in new code.
+- `infra/check-doc-links.py` fails on a link target repeated in one Markdown list or table and on a repeated ADR number in `docs/adr/README.md` or in the `docs/adr/` file names.
 
 ## Secrets in tasks
 
