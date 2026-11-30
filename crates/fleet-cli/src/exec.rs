@@ -3,8 +3,10 @@
 //!
 //! With `--command` the same shell session runs one command line and exits with its status. The
 //! CLI sends one line: `stty -echo`, a start marker, the command decoded from base64 and run by
-//! `eval` with standard input from `/dev/null`, then `exit` with its status. Output before the
-//! marker, which holds the shell's echo and prompt, is dropped. The command may hold quotes,
+//! `eval` with standard input from `/dev/null`, an end marker with its status, then `exit`. Output
+//! before the start marker, which holds the shell's echo and prompt, is dropped. The CLI returns
+//! at the end marker with that status and drops what follows, such as the `logout` line a login
+//! shell prints. A shell that ends with no end marker (the command ran `exit`) gives its status. The command may hold quotes,
 //! heredocs and newlines, and no control byte other than tab and newline. It needs no terminal,
 //! never starts the picker, and refuses several targets unless `--box` or a job id names one:
 //! `--box` selects that box's home. `--as-admin` needs one of them. The time limit
@@ -75,6 +77,8 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const COMMAND_MAX: usize = 2400;
 const START_MARK: &[u8] = b"FLEETSTART";
+const END_MARK: &[u8] = b"FLEETEND";
+const END_STATUS_MAX: usize = 4;
 pub(crate) const ONE_SHOT_OUTPUT_MAX: usize = 1024 * 1024;
 
 const NO_TARGETS: &str = "you have no ready box or running job to open, run: fleet box status";
@@ -184,7 +188,7 @@ fn parse_command(text: &str) -> Result<String, &'static str> {
 fn command_input(command: &str) -> Vec<u8> {
     let encoded = STANDARD.encode(command);
     format!(
-        "stty -echo; printf '%s%s' FLEET START; eval \"$(printf %s {encoded} | base64 -d)\" </dev/null; s=$?; exit $s; exit $s\n"
+        "stty -echo; printf '%s%s' FLEET START; eval \"$(printf %s {encoded} | base64 -d)\" </dev/null; s=$?; printf '%s%s%d;' FLEET END $s; exit $s\n"
     )
     .into_bytes()
 }
@@ -693,6 +697,8 @@ struct Display<O> {
     cap: Option<usize>,
     written: usize,
     lead: Option<Vec<u8>>,
+    hold: Option<Vec<u8>>,
+    ending: Option<Vec<u8>>,
     quiet: bool,
 }
 
@@ -705,11 +711,15 @@ impl<O: AsyncWrite + Unpin> Display<O> {
             cap: settings.one_shot.map(|one_shot| one_shot.max_output),
             written: 0,
             lead: settings.one_shot.map(|_| Vec::new()),
+            hold: settings.one_shot.map(|_| Vec::new()),
+            ending: None,
             quiet: settings.one_shot.is_some_and(|one_shot| !one_shot.tty_out),
         }
     }
 
-    async fn data(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+    /// Shows one data frame. In one-shot mode returns the command's status once the end marker
+    /// and its status have arrived; the shell's own exit text after the marker is dropped.
+    async fn data(&mut self, bytes: &[u8]) -> Result<Option<u8>, CliError> {
         if bytes.len() > SHELL_FRAME_MAX {
             return Err(CliError::Refused(FRAME_TOO_LARGE));
         }
@@ -722,11 +732,44 @@ impl<O: AsyncWrite + Unpin> Display<O> {
             } else {
                 let keep = joined.len().saturating_sub(START_MARK.len() - 1);
                 *tail = joined.get(keep..).unwrap_or_default().to_vec();
-                return Ok(());
+                return Ok(None);
             }
         } else {
             bytes
         };
+        if let Some(status) = self.ending.as_mut() {
+            status.extend_from_slice(bytes);
+            return Ok(end_status(status));
+        }
+        let Some(held) = self.hold.as_mut() else {
+            self.emit(bytes).await?;
+            return Ok(None);
+        };
+        let all = [held.as_slice(), bytes].concat();
+        if let Some(at) = find(&all, END_MARK) {
+            self.hold = None;
+            let rest = all.get(at + END_MARK.len()..).unwrap_or_default().to_vec();
+            self.emit(all.get(..at).unwrap_or_default()).await?;
+            let status = end_status(&rest);
+            self.ending = Some(rest);
+            return Ok(status);
+        }
+        let keep = all.len().saturating_sub(END_MARK.len() - 1);
+        *held = all.get(keep..).unwrap_or_default().to_vec();
+        self.emit(all.get(..keep).unwrap_or_default()).await?;
+        Ok(None)
+    }
+
+    /// Writes the bytes held back while looking for the end marker. Called when the shell ends
+    /// without printing it.
+    async fn finish(&mut self) -> Result<(), CliError> {
+        if let Some(held) = self.hold.take() {
+            self.emit(&held).await?;
+        }
+        Ok(())
+    }
+
+    async fn emit(&mut self, bytes: &[u8]) -> Result<(), CliError> {
         let filtered = self.filter.as_mut().map(|filter| filter.feed(bytes));
         let shown = filtered.as_deref().unwrap_or(bytes);
         if let Some(cap) = self.cap {
@@ -766,6 +809,14 @@ impl<O: AsyncWrite + Unpin> Display<O> {
 struct Chosen {
     box_name: String,
     job_id: Option<String>,
+}
+
+fn end_status(bytes: &[u8]) -> Option<u8> {
+    let end = bytes.iter().position(|b| *b == b';')?;
+    let digits = bytes
+        .get(..end)
+        .filter(|digits| digits.len() <= END_STATUS_MAX)?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -865,6 +916,14 @@ fn exit_status(code: i32) -> u8 {
         code
     };
     u8::try_from(status.min(255)).unwrap_or(255)
+}
+
+fn command_result(status: u8) -> Result<(), CliError> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(CliError::ShellExit(status))
+    }
 }
 
 pub(crate) fn ended(frame: &ShellEnded) -> Result<(), CliError> {
@@ -1043,10 +1102,15 @@ where
                         }
                     }
                     Some(ServerFrame::Data(bytes)) => {
-                        display.data(&bytes).await?;
+                        if let Some(status) = display.data(&bytes).await? {
+                            return command_result(status);
+                        }
                         send_typed_ahead(frames, flow).await?;
                     }
-                    Some(ServerFrame::Ended(frame)) => return ended(&frame),
+                    Some(ServerFrame::Ended(frame)) => {
+                        display.finish().await?;
+                        return ended(&frame);
+                    }
                     Some(ServerFrame::Opened(_)) | None => {}
                 }
             }
@@ -2355,7 +2419,23 @@ mod tests {
         let line = seen.lock().unwrap()[0].clone();
         assert!(line.starts_with("data:stty -echo; "), "{line}");
         assert!(line.contains(&STANDARD.encode("echo hi")), "{line}");
-        assert!(line.ends_with("exit $s; exit $s\n"), "{line}");
+        assert!(line.ends_with("FLEET END $s; exit $s\n"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn the_end_marker_returns_the_status_and_drops_the_logout_line() {
+        let reply = vec![
+            after_start(b"hi\r\nFLE"),
+            data(b"ETEND3;logout\r\n"),
+            exited(Some(0)),
+        ];
+        let (result, out, _) = drive_command(reply, limits(10_000, 1024, false)).await;
+        assert!(matches!(result, Err(CliError::ShellExit(3))));
+        assert_eq!(out, b"hi\r\n");
+        let ok = vec![after_start(b"hi\r\nFLEETEND0;logout\r\n")];
+        let (result, out, _) = drive_command(ok, limits(10_000, 1024, false)).await;
+        assert!(result.is_ok());
+        assert_eq!(out, b"hi\r\n");
     }
 
     #[tokio::test]

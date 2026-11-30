@@ -207,7 +207,8 @@ struct Console {
 
 impl Console {
     fn attach(dir: &Path, name: &str) -> TestResult<Self> {
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
         grantpt(&master)?;
         unlockpt(&master)?;
         let slave_path = PathBuf::from(OsString::from_vec(
