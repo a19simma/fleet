@@ -17,6 +17,9 @@ use crate::push::{Push, PushEndpoint, PushError, PushKeys};
 /// `FAILED_PRECONDITION` text when push is not configured.
 const PUSH_OFF: &str = "web push is not configured";
 
+/// The host field when the endpoint did not parse.
+const NO_HOST: &str = "-";
+
 fn status_of(err: &PushError) -> Status {
     match err {
         PushError::Endpoint | PushError::Keys => Status::invalid_argument(err.to_string()),
@@ -24,6 +27,15 @@ fn status_of(err: &PushError) -> Status {
         PushError::Seal | PushError::Db(_) => {
             tracing::error!("push storage failed");
             Status::unavailable("storage unavailable")
+        }
+    }
+}
+
+fn log_outcome(action: &str, user: i64, host: &str, outcome: Result<&(), &PushError>) {
+    match outcome {
+        Ok(()) => tracing::info!(action, user, host, result = "ok", "push subscription"),
+        Err(err) => {
+            tracing::info!(action, user, host, result = %err, "push subscription refused");
         }
     }
 }
@@ -45,13 +57,17 @@ impl FleetPush for FleetService {
         let user = require_user(&request)?;
         let push = self.push_service()?;
         let message = request.get_ref();
-        let endpoint = PushEndpoint::parse(&message.endpoint).map_err(|err| status_of(&err))?;
-        let keys =
-            PushKeys::parse(&message.p256dh, &message.auth).map_err(|err| status_of(&err))?;
-        push.store()
-            .subscribe(user, &endpoint, &keys)
-            .await
-            .map_err(|err| status_of(&err))?;
+        let endpoint = PushEndpoint::parse(&message.endpoint).map_err(|err| {
+            log_outcome("subscribe", user, NO_HOST, Err(&err));
+            status_of(&err)
+        })?;
+        let keys = PushKeys::parse(&message.p256dh, &message.auth).map_err(|err| {
+            log_outcome("subscribe", user, endpoint.host(), Err(&err));
+            status_of(&err)
+        })?;
+        let stored = push.store().subscribe(user, &endpoint, &keys).await;
+        log_outcome("subscribe", user, endpoint.host(), stored.as_ref());
+        stored.map_err(|err| status_of(&err))?;
         Ok(Response::new(SubscribeReply {}))
     }
 
@@ -61,12 +77,13 @@ impl FleetPush for FleetService {
     ) -> Result<Response<UnsubscribeReply>, Status> {
         let user = require_user(&request)?;
         let push = self.push_service()?;
-        let endpoint =
-            PushEndpoint::parse(&request.get_ref().endpoint).map_err(|err| status_of(&err))?;
-        push.store()
-            .unsubscribe(user, &endpoint)
-            .await
-            .map_err(|err| status_of(&err))?;
+        let endpoint = PushEndpoint::parse(&request.get_ref().endpoint).map_err(|err| {
+            log_outcome("unsubscribe", user, NO_HOST, Err(&err));
+            status_of(&err)
+        })?;
+        let removed = push.store().unsubscribe(user, &endpoint).await;
+        log_outcome("unsubscribe", user, endpoint.host(), removed.as_ref());
+        removed.map_err(|err| status_of(&err))?;
         Ok(Response::new(UnsubscribeReply {}))
     }
 

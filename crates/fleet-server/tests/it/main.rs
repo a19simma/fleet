@@ -59,6 +59,7 @@ mod host_store;
 mod identity_rpc;
 mod inline_review;
 mod internal_client_identity;
+mod internal_push;
 mod internal_startup;
 mod job_credentials;
 mod job_pins;

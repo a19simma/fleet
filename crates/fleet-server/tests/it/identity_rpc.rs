@@ -92,9 +92,8 @@ async fn start(pool: PgPool) -> Rig {
             &store,
             &ClientIdentity::new(Trusted),
             &auth,
-            None,
-            None,
-            UpdateRelay::default(),
+            (None, None, UpdateRelay::default(), None, None),
+            (None, None, None),
         )
         .serve_with_incoming(incoming),
     );
