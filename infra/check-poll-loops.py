@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """Fail on a polling loop that has no deadline, attempt cap or timeout.
 
-A Rust `loop` or `while` polls when its header or body calls `sleep(`, `.tick()` or `interval(`.
-A shell `while` or `until` polls when it calls `sleep`. A polling loop passes when its header or
-body names a bound: deadline, timeout, attempt, retry, tries, budget, limit, elapsed, remaining
-or a `max` or `MAX` name. A loop that must run unbounded is listed in `infra/poll-loops.allow`
-with a reason.
+A Rust `loop` or `while`, anywhere on a line, polls when its own header or body calls `sleep(`,
+`.tick()` or `interval(`. A shell `while` or `until`, including a one-line `while ...; do ...; done`,
+polls when its own body calls `sleep`. A loop's own text excludes every loop nested in it, so a
+bound that belongs to an inner loop never passes the outer one.
+
+A polling loop passes when its own code (comments and string contents removed) names a bound: an
+identifier with a deadline, timeout, attempt, retry, tries, budget, limit, elapsed, remaining,
+max, stop, shutdown, cancel or halt part, a `.take(n)` call, or a comparison with a number of two
+or more digits or with `Instant::now()`. A loop that must run unbounded is listed in `infra/poll-loops.allow` with a reason.
 
 A Rust loop inside the argument of a `timeout`- or `within`-named call is bounded by that call.
+
+Allow file columns, tab separated: path, enclosing function (`-` for none), loop header as
+written, an 8 character content hash, reason. A moved loop (other function) or a changed loop
+(other hash) loses its allowance; the failure line prints the key to paste after a review.
 
 Files under docs/research/ and infra/fixtures/ are skipped.
 
 Usage: check-poll-loops.py [--allow FILE] ROOT
 """
+import hashlib
 import os
 import re
 import sys
@@ -21,15 +30,40 @@ PRUNE = {".git", "target", "node_modules", ".workmux"}
 SKIP = ("docs/research/", "infra/fixtures/")
 POLL_RS = re.compile(r"\bsleep\(|\.tick\(\)|\binterval\(|\binterval_at\(")
 POLL_SH = re.compile(r"\bsleep\b")
-BOUND = re.compile(
-    r"deadline|timeout|attempt|retr(?:y|ies)|\btries\b|budget|limit|elapsed|remaining|max|MAX"
-    r"|\bstop\b|shutdown|cancel|\bhalt\b|[<>]=?\s*\d{2,}|\.take\(|Instant::now",
-    re.IGNORECASE,
+BOUND_PARTS = {
+    "deadline", "timeout", "timeouts", "attempt", "attempts", "retry", "retries", "tries",
+    "budget", "limit", "limits", "elapsed", "remaining", "max", "stop", "stopped", "shutdown",
+    "cancel", "cancelled", "canceled", "halt",
+}
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+NUMERIC_RS = re.compile(
+    r"(?<![-=])[<>]=?\s*\d{2,}|\.take\(\s*[^)\s]"
+    r"|Instant::now\(\)\s*[<>]=?|(?<![-=])[<>]=?\s*(?:tokio::time::)?Instant::now\(\)"
 )
-RS_HEAD = re.compile(r"^\s*(?:'[A-Za-z_]+:\s*)?(?:loop|while\b[^;{]*?)\s*\{?\s*$|^\s*(?:'[A-Za-z_]+:\s*)?(?:loop|while)\b.*\{\s*$")
-SH_HEAD = re.compile(r"^\s*(while|until)\b")
-SH_OPEN = re.compile(r"^\s*(while|until|for)\b")
-SH_CLOSE = re.compile(r"^\s*done\b")
+NUMERIC_SH = re.compile(r"-(?:lt|le|gt|ge)\s+\$?\{?\w*\d\w*")
+SH_TOKEN = re.compile(
+    r"(?:^|[;&|({)]|\b(?:then|do|else|elif)\b)[ \t]*(while|until|for|done)\b", re.MULTILINE
+)
+SH_FUNC = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][\w-]*)[ \t]*\(\)[ \t]*\{", re.MULTILINE)
+RS_KEYWORD = re.compile(r"(?<![\w.])(loop|while)\b")
+RS_FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)")
+
+
+class Loop:
+    def __init__(self, start, end, kind):
+        self.start, self.end, self.kind = start, end, kind
+
+
+def has_bound(code, numeric):
+    for ident in IDENT.findall(code):
+        if any(part.lower() in BOUND_PARTS for part in PARTS.findall(ident)):
+            return True
+    return bool(numeric.search(code))
+
+
+def blank(text):
+    return re.sub(r"[^\n]", " ", text)
 
 
 def strip_rust(text):
@@ -90,52 +124,152 @@ def inside_timeout(clean, at):
     return False
 
 
-def rust_loops(path, raw):
+def match_brace(clean, open_at):
+    depth, j = 0, open_at
+    while j < len(clean):
+        if clean[j] == "{":
+            depth += 1
+        elif clean[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(clean) - 1
+
+
+def body_open(clean, at):
+    """Index of the `{` that opens the block after `at`, or -1 when a `;` comes first."""
+    depth = 0
+    for j in range(at, len(clean)):
+        c = clean[j]
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif depth == 0 and c == "{":
+            return j
+        elif depth == 0 and c == ";":
+            return -1
+    return -1
+
+
+def rust_functions(clean):
+    found = []
+    for m in RS_FN.finditer(clean):
+        open_at = body_open(clean, m.end())
+        if open_at >= 0:
+            found.append((m.start(), match_brace(clean, open_at), m.group(1)))
+    return found
+
+
+def enclosing(functions, at):
+    name = "-"
+    for start, end, fn in functions:
+        if start < at <= end:
+            name = fn
+    return name
+
+
+def rust_scan(raw):
     clean = strip_rust(raw)
-    lines = clean.split("\n")
-    raw_lines = raw.split("\n")
-    starts = [0]
-    for line in lines:
-        starts.append(starts[-1] + len(line) + 1)
-    for idx, line in enumerate(lines):
-        m = re.match(r"^\s*(?:'[A-Za-z_]+:\s*)?(loop|while)\b", line)
-        if not m:
-            continue
-        open_at = clean.find("{", starts[idx] + m.end())
+    loops = []
+    for m in RS_KEYWORD.finditer(clean):
+        open_at = body_open(clean, m.end())
         if open_at < 0:
             continue
-        depth, j = 0, open_at
-        while j < len(clean):
-            if clean[j] == "{":
-                depth += 1
-            elif clean[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        span = clean[starts[idx] : j + 1]
-        if inside_timeout(clean, starts[idx]):
+        if m.group(1) == "loop" and clean[m.end() : open_at].strip():
             continue
-        yield idx + 1, raw_lines[idx].strip(), span, POLL_RS
+        loops.append(Loop(m.start(), match_brace(clean, open_at) + 1, m.group(1)))
+    functions = rust_functions(clean)
+    return clean, loops, functions
 
 
-def shell_loops(path, raw):
-    lines = raw.split("\n")
-    for idx, line in enumerate(lines):
-        if not SH_HEAD.match(line):
+def strip_shell(text):
+    """Blank comments and string contents, keeping `$name` expansions in double quotes."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i : i + 2])
+            i += 2
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif c == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(blank(text[i:j]))
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            inner = text[i:j]
+            kept = list(blank(inner))
+            for m in re.finditer(r"\$\{?\w+\}?", inner):
+                kept[m.start() : m.end()] = list(m.group())
+            out.append("".join(kept))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def shell_scan(raw):
+    clean = strip_shell(raw)
+    loops, stack = [], []
+    for m in SH_TOKEN.finditer(clean):
+        word = m.group(1)
+        if word == "done":
+            if stack:
+                opener = stack.pop()
+                if opener.kind != "for":
+                    opener.end = m.end(1)
+                    loops.append(opener)
+        else:
+            stack.append(Loop(m.start(1), len(clean), word))
+    loops.extend(opener for opener in stack if opener.kind != "for")
+    functions = []
+    for m in SH_FUNC.finditer(clean):
+        close = re.compile(r"^\}", re.MULTILINE).search(clean, m.end())
+        functions.append((m.start(), close.end() if close else len(clean), m.group(1)))
+    return clean, sorted(loops, key=lambda l: l.start), functions
+
+
+def own_text(clean, loop, loops):
+    chars = list(clean[loop.start : loop.end])
+    for other in loops:
+        if other is not loop and loop.start <= other.start and other.end <= loop.end:
+            lo, hi = other.start - loop.start, other.end - loop.start
+            chars[lo:hi] = list(blank("".join(chars[lo:hi])))
+    return "".join(chars)
+
+
+def digest(clean, loop):
+    squeezed = " ".join(clean[loop.start : loop.end].split())
+    return hashlib.sha256(squeezed.encode()).hexdigest()[:8]
+
+
+def header_of(raw, loop):
+    end = raw.find("\n", loop.start)
+    return raw[loop.start : len(raw) if end < 0 else end].strip()
+
+
+def find_loops(rel, raw):
+    """Yield (line, key, own text, poll regex, numeric regex, bound regex source) per loop."""
+    is_rust = rel.endswith(".rs")
+    clean, loops, functions = rust_scan(raw) if is_rust else shell_scan(raw)
+    for loop in loops:
+        if is_rust and inside_timeout(clean, loop.start):
             continue
-        depth, j = 0, idx
-        while j < len(lines):
-            code = lines[j].split("#", 1)[0] if not lines[j].lstrip().startswith("#!") else ""
-            if SH_OPEN.match(code):
-                depth += 1
-            elif SH_CLOSE.match(code):
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        span = "\n".join(l.split("#", 1)[0] for l in lines[idx : j + 1])
-        yield idx + 1, line.strip(), span, POLL_SH
+        key = (rel, enclosing(functions, loop.start), header_of(raw, loop), digest(clean, loop))
+        line = raw.count("\n", 0, loop.start) + 1
+        yield line, key, own_text(clean, loop, loops), POLL_RS if is_rust else POLL_SH, NUMERIC_RS if is_rust else NUMERIC_SH
 
 
 def load_allow(path):
@@ -146,9 +280,9 @@ def load_allow(path):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) != 3 or not parts[2].strip():
-            sys.exit(f"{path}:{number}: want path<TAB>loop header<TAB>reason")
-        entries[(parts[0], parts[1])] = 0
+        if len(parts) != 5 or not parts[4].strip():
+            sys.exit(f"{path}:{number}: want path<TAB>function<TAB>loop header<TAB>hash<TAB>reason")
+        entries[tuple(parts[:4])] = 0
     return entries
 
 
@@ -176,16 +310,17 @@ def main(argv):
             raw = open(f"{root}/{rel}", encoding="utf-8").read()
         except (OSError, UnicodeDecodeError):
             continue
-        finder = rust_loops if rel.endswith(".rs") else shell_loops
-        for line, header, span, poll in finder(rel, raw):
-            if not poll.search(span) or BOUND.search(span):
+        for line, key, own, poll, numeric in find_loops(rel, raw):
+            if not poll.search(own) or has_bound(own, numeric):
                 continue
-            key = (rel, header)
             if key in allow:
                 allow[key] += 1
                 continue
-            bad.append(f"{rel}:{line}: polling loop without a deadline, attempt cap or timeout: {header}")
-    stale = [f"{p}\t{h}" for (p, h), used in allow.items() if used == 0]
+            bad.append(
+                f"{rel}:{line}: polling loop without a deadline, attempt cap or timeout: {key[2]}"
+                f" (allow key: {chr(9).join(key)})"
+            )
+    stale = ["\t".join(key) for key, used in allow.items() if used == 0]
     for message in bad:
         print(message)
     for entry in stale:

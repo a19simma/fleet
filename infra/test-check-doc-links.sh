@@ -19,6 +19,9 @@ expect_fail() {
 }
 
 expect_fail fail-list "page.md is linked twice"
+expect_fail fail-loose "page.md is linked twice"
+expect_fail fail-nested "list.md:4: page.md is linked twice"
+expect_fail fail-encoding "bad.md: file is not valid UTF-8"
 expect_fail fail-number "ADR 0011 is already listed"
 expect_fail fail-file "ADR 0011 is used by"
 

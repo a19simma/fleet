@@ -2248,3 +2248,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: a name rule that differs between CLI and server; a transport layer that rewrites the request; an older CLI that sends no `confirm`.
 - Answer: the only `INVALID_ARGUMENT` texts of the remove path are a bad name, which the CLI checks first with the same type, and a missing `confirm`, which the CLI printed as the name text. The CLI now says "upgrade the CLI" for the confirm text, through a shared constant. Not reproduced: the maintainer's CLI version is unknown.
 - By: agent. Record: ADR-0133.
+
+### 2026-11-30: How is an allow entry of the poll-loop check keyed, and what counts as a bound?
+- Why it arose: entries keyed on path and header let a moved or rewritten loop keep its allowance, and a bound word in a comment or string passed a loop.
+- Options: keep the key and add a line number; key on path, enclosing function, header and a content hash; drop the allow file for an in-source marker.
+- Answer: path, enclosing function, header and an 8 character hash of the loop text without comments. A comment edit keeps the allowance, a code change loses it, and the failure line prints the key to paste after review. A bound is an identifier with a bound word as one of its parts, `.take(n)`, or a comparison with a number or `Instant::now()`, read from code with comments and strings removed. A loop's own text excludes loops nested in it. Loops that now pass on a real `Instant::now()` or stop-flag bound dropped out of the file; three loops became visible and were listed after review.
+- By: agent. Record: `infra/check-poll-loops.py`.
+
+### 2026-11-30: When do two Markdown lists count as one for the duplicate-link check?
+- Why it arose: a blank line ended a list, so a loose list escaped the check, and a nested list was merged into its parent.
+- Options: follow CommonMark (one list per marker kind and indent, blank lines inside it); keep a blank line as a break and merge nested lists.
+- Answer: CommonMark. A different marker kind or a paragraph starts a new list, a nested list has its own targets, and a non-UTF-8 file is reported instead of crashing.
+- By: agent. Record: `infra/check-doc-links.py`.
