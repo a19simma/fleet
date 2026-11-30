@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { Interceptor, Transport } from '@connectrpc/connect';
 import { createGrpcTransport } from '@connectrpc/connect-node';
+import { currentTraceparent } from './telemetry/context.js';
 
 /** gRPC metadata key carrying the browser session id to fleet-server. */
 export const SESSION_HEADER = 'x-fleet-session';
@@ -89,15 +90,26 @@ export function credentialsInterceptor(credentials: CallCredentials): Intercepto
 }
 
 /**
+ * Builds the interceptor that sets `traceparent` from the request being served.
+ *
+ * It sets nothing when the request carried no valid `traceparent`.
+ */
+export const traceparentInterceptor: Interceptor = (next) => (req) => {
+	const traceparent = currentTraceparent();
+	if (traceparent !== undefined) req.header.set('traceparent', traceparent);
+	return next(req);
+};
+
+/**
  * Creates a gRPC transport to fleet-server over h2c for one request's credentials.
  *
  * `baseUrl` is `FLEET_GRPC_URL`, a plain `http://` URL, which Connect-ES
  * speaks as HTTP/2 prior knowledge. `identity` is the process-wide
- * {@link clientIdentityInterceptor}; it runs before the session interceptor.
+ * {@link clientIdentityInterceptor}; it runs before the session interceptor, and {@link traceparentInterceptor} runs last.
  */
 export function fleetTransport(baseUrl: URL, identity: Interceptor, credentials: CallCredentials): Transport {
 	return createGrpcTransport({
 		baseUrl: baseUrl.href,
-		interceptors: [identity, credentialsInterceptor(credentials)]
+		interceptors: [identity, credentialsInterceptor(credentials), traceparentInterceptor]
 	});
 }

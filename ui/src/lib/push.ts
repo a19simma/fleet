@@ -1,3 +1,5 @@
+import { tracedFetch } from '#lib/telemetry/fetch.js';
+
 /** The state of this device's push subscription as the toggle shows it. */
 export type PushState = 'unsupported' | 'denied' | 'off' | 'on';
 
@@ -53,9 +55,10 @@ export async function disablePush(unregister?: Unregister): Promise<PushState> {
 export function pushClient(csrf: string): { register: Register; unregister: Unregister } {
 	const headers = { 'content-type': 'application/json', 'x-csrf-token': csrf };
 	return {
-		register: async (subscription) => (await fetch('/decisions/push', { method: 'POST', headers, body: JSON.stringify(subscription) })).ok,
+		register: async (subscription) =>
+			(await tracedFetch('/decisions/push', { method: 'POST', headers, body: JSON.stringify(subscription) })).ok,
 		unregister: async (endpoint) => {
-			await fetch('/decisions/push', { method: 'DELETE', headers, body: JSON.stringify({ endpoint }) });
+			await tracedFetch('/decisions/push', { method: 'DELETE', headers, body: JSON.stringify({ endpoint }) });
 		}
 	};
 }

@@ -48,6 +48,8 @@ describe('isProxied', () => {
 		['/service-worker.js', false],
 		[`/asks/a-1/v/2/img/${'a'.repeat(64)}`, false],
 		['/asks/a-1/v/2/img/short', true],
+		['/telemetry', false],
+		['/telemetry/x', true],
 		['/jobs', false],
 		['/jobs/__data.json', false],
 		['/jobs/j-1', false],

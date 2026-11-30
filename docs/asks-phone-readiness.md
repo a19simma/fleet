@@ -35,7 +35,7 @@ The end-to-end test across both halves is not written (`docs/journeys/asks/answe
 | Ask source | Interface, fixture and gRPC adapter. `hooks.server.ts` installs the adapter, or the fixture when `FLEET_ASK_FIXTURES=1`. Tested against fakes, not a live server. | `ui/src/lib/server/asks/grpc.ts`, `ui/src/lib/server/asks/map.ts`, `ui/src/hooks.server.ts` |
 | Generated client | `ask_pb.ts` is generated into `ui/src/lib/gen/fleet/v1/` and `FleetClients` has `asks`. | `ui/src/lib/server/rpc.ts`, `crates/fleet-proto/proto/fleet/v1/ask.proto:22` |
 | Manifest, service worker, offline shell | Built. Manifest start URL is `/decisions`. | `ui/src/routes/manifest.webmanifest/+server.ts:7`, `ui/src/service-worker/index.ts:1` |
-| Push, client half | Toggle, subscribe and service worker `push` handler exist. Hidden unless `FLEET_PUSH_ENABLED=1`. | `ui/src/lib/push.ts:29`, `ui/src/service-worker/index.ts:47`, `ui/src/env.ts:31` |
+| Push, client half | Toggle, subscribe and service worker `push` handler exist. Hidden unless `FLEET_PUSH_ENABLED=1`. | `ui/src/lib/push.ts:31`, `ui/src/service-worker/index.ts:47`, `ui/src/env.ts:31` |
 | Push, server half | Built, off until `FLEET_VAPID_PRIVATE_KEY` is set (ADR-0129): `push_subscription`, `FleetPush`, the sender and the `SubmitAsk` trigger. The register callback posts to `/decisions/push`. Postgres tests not run in the sandbox. No push has reached a device. | `crates/fleet-server/src/push.rs`, `crates/fleet-server/src/service/push.rs`, `ui/src/routes/(app)/decisions/push/+server.ts` |
 | `ReopenAsk` | `UNIMPLEMENTED` | `crates/fleet-server/src/service/ask.rs:358` |
 | Ask images | Refused while `IMAGES_ENABLED` is false | `crates/fleet-server/src/service/ask.rs:365` |

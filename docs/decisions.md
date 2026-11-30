@@ -2278,3 +2278,28 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: flip the default and add `--smoke`; keep the Job by default and refuse earlier on `unreadable`.
 - Answer: keep the Job by default. `crates/fleetd/tests/spawn/journey_box_setup.rs` asserts the exact output of a default run and of `--no-smoke`, and this lane may not edit it. The check step prints nothing on success for the same reason. Flipping the default and printing what `ready` proves is a follow-up that edits that journey and `docs/journeys/boxes/setup-and-run-job.md`.
 - By: agent. Record: ADR-0135.
+
+### 2026-11-30: Which client for browser telemetry?
+- Why it arose: the browser needs errors and traces in our own backend.
+- Options: OTel browser SDK; Faro; hand-written client with a private envelope.
+- Answer: hand-written client. The OTel browser packages are 0.x experimental, one is removed and one deprecated, and Faro pulls the same SDK and fixes the payload.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: Where does the telemetry ingest endpoint live?
+- Why it arose: untrusted browsers need a path to Alloy with limits and an allowlist.
+- Options: Alloy or Collector receiver exposed to browsers; same-origin route in fleet-ui.
+- Answer: `POST /telemetry` in fleet-ui, forwarding OTLP/JSON to `FLEET_OTLP_ENDPOINT`. No CORS or CSP change, and receivers have no per-client limit.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: How does the browser trace join the backend trace?
+- Why it arose: fleet-server exports no traces and another lane edits its wiring.
+- Options: wait for fleet-server; propagate `traceparent` now through `handle` and a gRPC interceptor.
+- Answer: propagate now, validate strictly, and leave the fleet-server read as a Rust follow-up.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: Are stacks and successful requests exported?
+- Why it arose: stacks carry code and values, and success traffic costs storage.
+- Options: export both; export neither in v1.
+- Answer: neither. Errors and failed fetches only, no stack field.
+- By: agent. Record: ADR-0136.
+

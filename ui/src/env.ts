@@ -37,6 +37,14 @@ export const variables = defineEnvVars({
 		description: 'public VAPID key the push switch subscribes with',
 		schema: (value: string | undefined) => (value === undefined || value === '' ? undefined : value)
 	},
+	FLEET_TELEMETRY_ENABLED: {
+		description: 'set to 1 to collect browser errors and failed requests; off by default; needs FLEET_OTLP_ENDPOINT',
+		schema: (value: string | undefined) => value === '1'
+	},
+	FLEET_OTLP_ENDPOINT: {
+		description: 'OTLP/HTTP base URL the telemetry route forwards browser logs and spans to, such as an Alloy receiver',
+		schema: optionalUrl
+	},
 	ORIGIN: {
 		description: 'public origin of the UI, also read by adapter-node',
 		schema: optionalUrl
