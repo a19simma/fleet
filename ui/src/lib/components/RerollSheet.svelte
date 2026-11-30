@@ -24,7 +24,7 @@ Confirms a reroll with an optional one-line note. Nothing is sent until Confirm.
 	<label class="block font-medium" for="reroll-note">Note for the job (optional)</label>
 	<textarea
 		id="reroll-note"
-		class="mt-1 min-h-24 w-full rounded-field border border-line bg-sunken p-2"
+		class="mt-1 min-h-24 w-full rounded-field border border-line bg-sunken p-2 text-[16px] lg:text-body"
 		maxlength={MAX_FEEDBACK_CHARS}
 		bind:value={note}></textarea>
 	{#snippet footer()}

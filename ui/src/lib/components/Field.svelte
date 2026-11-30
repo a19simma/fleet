@@ -55,7 +55,8 @@ A labelled text input with optional hint and error, both linked through
 		{disabled}
 		aria-describedby={describedBy}
 		aria-invalid={error !== undefined ? 'true' : undefined}
-		class="h-8 rounded-field border bg-surface px-2 text-fg disabled:cursor-not-allowed disabled:opacity-60 {error !== undefined
+		class="h-8 rounded-field border bg-surface px-2 text-[16px] text-fg max-lg:h-11 lg:text-body disabled:cursor-not-allowed disabled:opacity-60 {error !==
+		undefined
 			? 'border-error'
 			: 'border-neutral'}"
 	/>

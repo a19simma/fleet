@@ -2290,3 +2290,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Answer: one `info` line per outcome with the user id, the result text and the endpoint host. Never the endpoint path, keys or auth secret. A refused endpoint logs host `-`.
 - By: agent. Record: ADR-0129.
 
+
+### 2026-11-30: How do phone tables and tap targets get fixed in the mobile audit?
+- Why it arose: tables scroll sideways at 320 px and many controls are under 44 px.
+- Options: collapse tables to stacked rows below `sm`; keep the scroll region and stop id cells wrapping; raise targets everywhere or only below `lg`.
+- Answer: keep the scroll region and use `whitespace-nowrap` on id cells. Raise targets to 44 px below `lg` only, so the desktop density stays. A stacked-row table is a follow-up design change.
+- By: agent.

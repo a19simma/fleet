@@ -62,14 +62,16 @@ Job list with status, repo and age filters.
 	<Select id="f-since" name="since" label="Since" options={SINCE_OPTIONS} value={data.filters.since} onchange={submitOnChange} />
 	{#if data.filters.archived}<input type="hidden" name="archived" value="1" />{/if}
 	<Button>Apply</Button>
-	<a href={clearHref} class="flex h-8 items-center">Clear</a>
+	<a href={clearHref} class="flex h-11 items-center lg:h-8">Clear</a>
 </form>
 
 <Table id="jobs" caption="Jobs" captionHidden {columns} rows={data.rows}>
 	{#snippet row(j)}
 		<tr>
 			<td><StatusBadge status={j.status} /></td>
-			<td><a class="font-mono text-meta" href="/jobs/{encodeURIComponent(j.id)}">{j.id}</a></td>
+			<td class="whitespace-nowrap"
+				><a class="inline-flex min-h-11 items-center font-mono text-meta lg:min-h-0" href="/jobs/{encodeURIComponent(j.id)}">{j.id}</a></td
+			>
 			<td>{j.repo}</td>
 			<td class="font-mono text-meta">
 				{#if j.box !== ''}{j.box}{:else}<span aria-hidden="true">–</span><span class="sr-only">none</span>{/if}

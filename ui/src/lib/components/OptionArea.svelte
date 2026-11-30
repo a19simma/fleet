@@ -33,7 +33,9 @@ The text option area of a decision card: one option at a time, with lettered chi
 
 {#if shown !== undefined}
 	<div
-		class="min-h-60 flex-1 border-s-2 ps-3 {shown.o.key === ask.spec.recommendedKey ? 'border-link' : 'border-transparent'}"
+		class="min-h-0 flex-1 overflow-y-auto border-s-2 [@media(min-height:640px)]:min-h-60 ps-3 {shown.o.key === ask.spec.recommendedKey
+			? 'border-link'
+			: 'border-transparent'}"
 		data-testid="option"
 		data-key={shown.o.key}
 	>
