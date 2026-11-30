@@ -2260,3 +2260,21 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: follow CommonMark (one list per marker kind and indent, blank lines inside it); keep a blank line as a break and merge nested lists.
 - Answer: CommonMark. A different marker kind or a paragraph starts a new list, a nested list has its own targets, and a non-UTF-8 file is reported instead of crashing.
 - By: agent. Record: `infra/check-doc-links.py`.
+
+### 2026-11-30: How does a login prove a Job can use it, without a model request?
+- Why it arose: `ready` came from `claude auth status` run as the box user, and a login could be `ready` while a Job failed. `fleet box setup` paid $0.06 to $0.14 for a smoke Job to find out.
+- Options: a new `CheckLogin` RPC; a second stage in the sweep that probes as the job account; run `claude auth status` as the job account.
+- Answer: the second stage. `fleetd login-probe` runs in the unit `fleet-login-probe@<name>` under `job_user` with the job sandbox and opens and parses the credentials read-only. It runs no `claude`, because `auth status` may need the network and the unit has none, and a false failure would block every login.
+- By: agent. Record: ADR-0135.
+
+### 2026-11-30: Does the probe get its own login state?
+- Why it arose: a probe failure needs a state the CLI and the submit gate already handle.
+- Options: reuse `unreadable`; add `job_ready` or a `job_checked_at` field with a migration.
+- Answer: reuse `unreadable` and widen its meaning. No wire change, no migration.
+- By: agent. Record: ADR-0135.
+
+### 2026-11-30: Does `fleet box setup` stop running the smoke Job by default?
+- Why it arose: the handoff asks for the direct check before or instead of the smoke Job, with a flag for the full Job.
+- Options: flip the default and add `--smoke`; keep the Job by default and refuse earlier on `unreadable`.
+- Answer: keep the Job by default. `crates/fleetd/tests/spawn/journey_box_setup.rs` asserts the exact output of a default run and of `--no-smoke`, and this lane may not edit it. The check step prints nothing on success for the same reason. Flipping the default and printing what `ready` proves is a follow-up that edits that journey and `docs/journeys/boxes/setup-and-run-job.md`.
+- By: agent. Record: ADR-0135.

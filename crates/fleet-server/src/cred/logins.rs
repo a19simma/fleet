@@ -141,7 +141,8 @@ pub enum LoginStateKind {
     Ready,
     /// The status check failed: the User signs in again.
     AuthFailed,
-    /// The credentials file is not readable by the job group and fleetd could not repair it.
+    /// The credentials file is not readable by the job group and fleetd could not repair it, or
+    /// the job account cannot open or load the login (ADR-0135).
     Unreadable,
 }
 

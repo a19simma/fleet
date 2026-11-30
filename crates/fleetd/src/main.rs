@@ -151,6 +151,11 @@ enum Command {
     /// then run the command after `--`. Exits 78 without running it when the file cannot be made
     /// readable by that group. Run by the daemon in the status unit, never by a job.
     LoginCheck(LoginCheckArgs),
+    /// Open a login's credentials file and setup token read-only as the calling account and check
+    /// the credentials parse as a login. Exits 78 when a file cannot be read and 79 when the
+    /// credentials are no login. Changes nothing and prints nothing. Run by the daemon in the
+    /// job-account check unit, never by a job.
+    LoginProbe(LoginProbeArgs),
     /// Verify the bundled mise and run `mise install --locked` for a job next to the egress
     /// forwarder, as the install unit does. Exits 2 when the pins are missing, the binary does
     /// not verify or the install cannot start.
@@ -273,6 +278,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::LoginRefresh(args) => Ok(run_login_refresh(args)),
         Command::LoginCheck(args) => Ok(run_login_check(&args)),
+        Command::LoginProbe(args) => Ok(run_login_probe(&args)),
         Command::ToolInstallExec { id, run_dir } => {
             let pins = Config::load(cli.config.as_deref())
                 .map_err(|_| "config could not be loaded".to_owned())
@@ -326,6 +332,22 @@ struct LoginCheckArgs {
     /// The program and arguments to run when the credentials file is readable by the group.
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
+}
+
+#[derive(clap::Args, Debug)]
+struct LoginProbeArgs {
+    /// The login directory.
+    #[arg(long)]
+    dir: PathBuf,
+}
+
+fn run_login_probe(args: &LoginProbeArgs) -> ExitCode {
+    use fleetd::login_refresh::{MALFORMED_EXIT, Probe, UNREADABLE_EXIT, probe_access};
+    match probe_access(&args.dir) {
+        Probe::Usable => ExitCode::SUCCESS,
+        Probe::Unreadable => ExitCode::from(UNREADABLE_EXIT),
+        Probe::Malformed => ExitCode::from(MALFORMED_EXIT),
+    }
 }
 
 fn run_login_check(args: &LoginCheckArgs) -> ExitCode {

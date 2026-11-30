@@ -445,6 +445,10 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 }
 
 fn open_regular(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    open_regular_of(dir, name, Some(rustix::process::geteuid().as_raw()))
+}
+
+fn open_regular_of(dir: &OwnedFd, name: &str, owner: Option<u32>) -> io::Result<File> {
     let fd = openat(
         dir,
         name,
@@ -453,7 +457,7 @@ fn open_regular(dir: &OwnedFd, name: &str) -> io::Result<File> {
     )?;
     let stat = fstat(&fd)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || owner.is_some_and(|owner| stat.st_uid != owner)
     {
         return Err(io::Error::other("not a regular file of this user"));
     }
@@ -519,6 +523,58 @@ pub enum Access {
     Repaired,
     /// The file is not a regular file of the caller, or its group or mode could not be set.
     Unreadable,
+}
+
+/// The exit status `fleetd login-probe` returns when the credentials file parses as no login.
+pub const MALFORMED_EXIT: u8 = 79;
+
+/// The file of a setup-token login that the pickup script reads.
+const OAUTH_TOKEN: &str = "oauth-token";
+
+/// What the job account sees in a login directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// Every file that exists opens and the credentials file, when present, holds a login.
+    Usable,
+    /// A file is a link, is not a regular file, or cannot be opened or read by this account.
+    Unreadable,
+    /// The credentials file is over the size cap or is not JSON with a `claudeAiOauth` object.
+    Malformed,
+}
+
+/// Opens the credentials file and the setup token of the login directory `dir` read-only, as the
+/// calling account, and checks the credentials parse as a login.
+///
+/// It never changes a mode or an owner, never follows a link, and returns no file content. A file
+/// of any owner is accepted: the directory check of ADR-0095 owns the owner rule, and this probe
+/// answers only whether the calling account can read what a job reads.
+#[must_use]
+pub fn probe_access(dir: &Path) -> Probe {
+    let Ok(dir) = open_dir(dir) else {
+        return Probe::Unreadable;
+    };
+    match open_regular_of(&dir, OAUTH_TOKEN, None) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Probe::Unreadable,
+    }
+    let file = match open_regular_of(&dir, CREDENTIALS, None) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Probe::Usable,
+        Err(_) => return Probe::Unreadable,
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(CREDENTIALS_CAP.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Probe::Unreadable;
+    }
+    if bytes.len() as u64 > CREDENTIALS_CAP || !is_login(&bytes) {
+        return Probe::Malformed;
+    }
+    Probe::Usable
 }
 
 /// Gives the credentials file the group of the login directory and mode 0640, through the open

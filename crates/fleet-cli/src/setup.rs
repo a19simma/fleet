@@ -1,7 +1,8 @@
 //! `fleet box setup`: the guided, repeatable setup of a User's Managed Box (ADR-0087, ADR-0093).
 //!
 //! The wizard is four check-then-act steps, so a re-run does only what is missing: the box, one
-//! Claude login, a pointer to the Git and secrets commands, and a smoke Job. [`decide`] and
+//! Claude login, a pointer to the Git and secrets commands, and a smoke Job. Before the Job, a login the
+//! job account cannot read ends the run (ADR-0135). [`decide`] and
 //! [`box_phase`] are the pure checks. The acts run behind the [`BoxApi`], [`LoginApi`],
 //! [`ShellApi`], [`JobApi`] and [`Prompt`] traits, so the whole flow runs against fakes.
 //!
@@ -48,6 +49,8 @@ const BOX_GONE: &str = "your box is being removed, re-run: fleet box setup to ad
 const LOGIN_CAP: &str =
     "you already have the most Claude logins allowed, use one of them with --login <name>";
 const LOGIN_NOT_READY: &str = "the Claude login is not ready, re-run: fleet box setup";
+const LOGIN_UNREADABLE: &str =
+    "the job account cannot read the Claude login, re-run: fleet box setup --login <name>";
 const LOGIN_RECORD: &str = "the server listed a login this client cannot use";
 const NEEDS_TERMINAL: &str = "Claude sign-in needs a terminal on standard input";
 const NO_LOGIN_NAME: &str = "name a Claude login with --login <name>";
@@ -104,6 +107,8 @@ pub(crate) enum LoginPhase {
     Ready,
     /// The last check failed.
     AuthFailed,
+    /// The box user can use the login and the job account cannot read or load it.
+    Unreadable,
     /// A state this client does not know.
     Unknown,
 }
@@ -537,6 +542,32 @@ fn git_and_secrets_step(out: &mut impl Write) -> std::io::Result<()> {
     )
 }
 
+/// Refuses before the smoke Job when the login is listed `unreadable`, the state fleetd reports
+/// when the probe as the job account fails (ADR-0135). The step prints nothing otherwise.
+async fn login_check_step<L: LoginApi>(
+    api: &mut L,
+    login: Option<&LoginName>,
+    timer: &mut Timer,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let Some(login) = login else {
+        return Ok(());
+    };
+    let listed = match api.list().await {
+        Ok(listed) => listed,
+        Err(err) if is_transient(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if listed
+        .iter()
+        .any(|view| view.name == login.as_str() && view.phase == LoginPhase::Unreadable)
+    {
+        return Err(CliError::Refused(LOGIN_UNREADABLE));
+    }
+    timer.mark("login checked as the job account", out)?;
+    Ok(())
+}
+
 async fn smoke_step<J: JobApi>(
     api: &mut J,
     login: Option<&LoginName>,
@@ -693,6 +724,7 @@ where
     )
     .await?;
     git_and_secrets_step(out)?;
+    login_check_step(logins, login.as_ref(), timer, out).await?;
     let mut smoke = smoke_step(
         jobs,
         login.as_ref(),
@@ -795,6 +827,7 @@ impl LoginApi for RealLogins {
                     Ok(LoginState::Pending) => LoginPhase::Pending,
                     Ok(LoginState::Ready) => LoginPhase::Ready,
                     Ok(LoginState::AuthFailed) => LoginPhase::AuthFailed,
+                    Ok(LoginState::Unreadable) => LoginPhase::Unreadable,
                     _ => LoginPhase::Unknown,
                 },
             })
@@ -1576,6 +1609,24 @@ mod tests {
             matches!(result, Err(CliError::Refused(LOGIN_NOT_READY))),
             "{result:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_the_job_account_cannot_read_refuses_before_the_smoke_job() -> TestResult {
+        let log = Log::default();
+        let mut deps = deps(
+            &log,
+            vec![Some(view("ready"))],
+            vec![
+                vec![login("personal", LoginPhase::Ready)],
+                vec![login("personal", LoginPhase::Unreadable)],
+            ],
+            vec![Some("n")],
+        );
+        let (result, _) = run_wizard(&mut deps, &options(true, None)?).await;
+        assert!(matches!(result, Err(CliError::Refused(LOGIN_UNREADABLE))));
+        assert_eq!(seen(&log), Vec::<&str>::new());
         Ok(())
     }
 

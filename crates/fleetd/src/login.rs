@@ -186,8 +186,8 @@ fn parse_expiry(stdout: &[u8]) -> Option<u64> {
 /// Turns an exit code and the status output into a [`Check`].
 ///
 /// Exit 0 is `Ready`, unless the output carries an expiry at or before `now_ms`, which is
-/// `AuthFailed`. Exit 1 is `AuthFailed`. [`crate::login_refresh::UNREADABLE_EXIT`] is `Unreadable`.
-/// Anything else is `Unknown`.
+/// `AuthFailed`. Exit 1 is `AuthFailed`. [`crate::login_refresh::UNREADABLE_EXIT`] and
+/// [`crate::login_refresh::MALFORMED_EXIT`] are `Unreadable`. Anything else is `Unknown`.
 pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
     match code {
         Some(0) => {
@@ -199,8 +199,27 @@ pub fn classify(code: Option<i32>, stdout: &[u8], now_ms: u64) -> Check {
             }
         }
         Some(1) => Check::AuthFailed,
-        Some(code) if code == i32::from(crate::login_refresh::UNREADABLE_EXIT) => Check::Unreadable,
+        Some(code)
+            if code == i32::from(crate::login_refresh::UNREADABLE_EXIT)
+                || code == i32::from(crate::login_refresh::MALFORMED_EXIT) =>
+        {
+            Check::Unreadable
+        }
         _ => Check::Unknown,
+    }
+}
+
+/// Joins the check as the box user with the probe as the job account.
+///
+/// Only a login the box user finds `Ready` is probed. A probe that finds the job account unable
+/// to use it makes the login `Unreadable`, a probe that says nothing makes it `Unknown`, and a
+/// ready probe keeps the owner result with its expiry.
+pub(crate) const fn combine(owner: Check, job: Check) -> Check {
+    match (owner, job) {
+        (Check::Ready { .. }, Check::Ready { .. }) => owner,
+        (Check::Ready { .. }, Check::Unreadable) => Check::Unreadable,
+        (Check::Ready { .. }, _) => Check::Unknown,
+        (other, _) => other,
     }
 }
 
@@ -501,6 +520,7 @@ pub struct LoginReporter {
     channel: Channel,
     token: Token,
     runner: StatusRunner,
+    job_runner: Option<StatusRunner>,
     root: PathBuf,
     access: Option<LoginAccess>,
     period: Duration,
@@ -536,6 +556,7 @@ impl LoginReporter {
             channel: endpoint.connect_lazy(),
             token: token.clone(),
             runner: StatusRunner::Local { claude_bin },
+            job_runner: None,
             root,
             access: None,
             period: LOGIN_REPORT_PERIOD,
@@ -556,6 +577,13 @@ impl LoginReporter {
     #[must_use]
     pub(crate) fn with_runner(mut self, runner: StatusRunner) -> Self {
         self.runner = runner;
+        self
+    }
+
+    /// Adds the probe as the job account that a login must pass after the status check.
+    #[must_use]
+    pub(crate) fn with_job_runner(mut self, runner: StatusRunner) -> Self {
+        self.job_runner = Some(runner);
         self
     }
 
@@ -642,11 +670,14 @@ impl LoginReporter {
             };
             tracing::info!(login = name.as_str(), "login status check started");
             let check_started = Instant::now();
-            let checked = with_fanout_expiry(
-                check(&self.runner, &name, &dir.path).await,
-                fanout_expiry(&dir.path),
-                now_ms(),
-            );
+            let owner = check(&self.runner, &name, &dir.path).await;
+            let probed = match (&self.job_runner, owner) {
+                (Some(runner), Check::Ready { .. }) => {
+                    combine(owner, check(runner, &name, &dir.path).await)
+                }
+                _ => owner,
+            };
+            let checked = with_fanout_expiry(probed, fanout_expiry(&dir.path), now_ms());
             tracing::info!(
                 login = name.as_str(),
                 result = match checked {
@@ -881,6 +912,30 @@ mod tests {
     fn the_unreadable_exit_is_its_own_check_and_a_foreign_exit_is_unknown() {
         assert_eq!(classify(Some(78), b"", 0), Check::Unreadable);
         assert_eq!(classify(Some(77), b"", 0), Check::Unknown);
+        assert_eq!(classify(Some(79), b"", 0), Check::Unreadable);
+    }
+
+    #[test]
+    fn the_job_probe_only_narrows_a_ready_login() {
+        let ready = Check::Ready {
+            expires_at_ms: Some(5),
+        };
+        let probed = Check::Ready {
+            expires_at_ms: None,
+        };
+        let all = [ready, Check::AuthFailed, Check::Unreadable, Check::Unknown];
+        for owner in all {
+            for job in all {
+                let want = match (owner, job) {
+                    (Check::Ready { .. }, Check::Ready { .. }) => ready,
+                    (Check::Ready { .. }, Check::Unreadable) => Check::Unreadable,
+                    (Check::Ready { .. }, _) => Check::Unknown,
+                    (other, _) => other,
+                };
+                assert_eq!(combine(owner, job), want, "{owner:?} {job:?}");
+            }
+        }
+        assert_eq!(combine(ready, probed), ready);
     }
 
     #[tokio::test]
