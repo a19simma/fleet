@@ -1,51 +1,93 @@
-# Report: perf/ci-image-build
+# Report: ui telemetry
 
-Status: final. `mise run verify` passed.
+Status: research done, architect consulted next, nothing built yet.
 
-## Where the time went
+## Research findings
 
-Run 298 (from `.workmux/log-659.txt`, `log-660.txt`, `log-661.txt`, first and last line only):
+Sources read 2026-11-30. Several doc hosts (svelte.dev, opentelemetry.io, posthog.com, grafana.com) refused fetches; claims come from GitHub source and are marked where unverified.
 
-| Job | Runner | Start | Duration |
-|---|---|---|---|
-| build-box | 2b75c69a | 19:51:43 | 23m06s |
-| build-server | 3d063a0c | 19:51:43 | 20m58s |
-| build-ui | 84bd06d1 | 19:51:43 | 22m47s |
+### OpenTelemetry JS in the browser (maintainer, source code)
+- `@opentelemetry/sdk-trace-web` is removed in favour of `@opentelemetry/sdk-trace` ([README](https://github.com/open-telemetry/opentelemetry-js/blob/main/packages/opentelemetry-sdk-trace-web/README.md)). `instrumentation-fetch` is deprecated ([README](https://github.com/open-telemetry/opentelemetry-js/blob/main/experimental/packages/opentelemetry-instrumentation-fetch/README.md)).
+- The replacements, `@opentelemetry/browser-sdk` 0.9.1 and `browser-instrumentation` 0.12.1, are 0.x: "This is an experimental package under active development" ([README](https://github.com/open-telemetry/opentelemetry-browser/blob/main/packages/sdk/README.md)). The logs exporter is 0.301.x, experimental.
+- Same-origin fetches get `traceparent` with no allowlist ([migration guide](https://github.com/open-telemetry/opentelemetry-browser/blob/main/docs/migration-guide.md)).
+- The SDK's browser id generator uses `Math.random()` ([source](https://github.com/open-telemetry/opentelemetry-js/blob/main/packages/sdk-trace/src/platform/browser/RandomIdGenerator.ts)).
+- W3C: a server that continues a trace keeps `trace-id` and mints a new `parent-id`; all-zero ids are forbidden ([spec](https://www.w3.org/TR/trace-context/)).
+- Unverified: real bundle size of the 3.x packages.
 
-- The three builds ran in parallel on three runners. My earlier single-runner reading was wrong. There is no `needs:` between them, and KEDA scaled out correctly.
-- Each job is slow on its own. `build-ui` takes 22m47s although it runs no cargo and builds in about 9 s locally with the baked UI builder (ADR-0114). So the time is mostly work every job shares, not cargo: the `apt-get install docker.io` tooling step, the pull of the builder image, the checkout, and the push, run through a DinD sidecar.
-- The runner container in `scaledjob.yaml` has a 1 CPU limit and 2Gi memory. The Docker daemon sidecar (`DOCKER_HOST=tcp://localhost:2376`) is not in the extract I have, so its limits are unknown. Three pods on one node may contend for CPU and disk. Not confirmed.
-- Per-step timings are still unmeasured. The logs hold only the first and last line. The next run's `build-image.sh` phase prints split the box job into fleetd build, image build, push and cache push. The server and UI jobs have no such prints, and Forgejo's per-step times for them (`fj -H git.simonmalm.com actions logs -r simon/fleet --job <id>`) are the missing data.
+### Grafana Faro 2.15.0 (source code, official docs)
+- Ships exceptions, logs, measurements, events, traces in one JSON POST ([const.ts](https://raw.githubusercontent.com/grafana/faro-web-sdk/main/packages/core/src/transports/const.ts)). Traces ride inside it as OTLP JSON ([faroTraceExporter.ts](https://raw.githubusercontent.com/grafana/faro-web-sdk/main/packages/web-tracing/src/faroTraceExporter.ts)).
+- Backend: Alloy `faro.receiver` on `/collect`, logs to Loki, traces to otelcol, 5 MiB default cap, optional `api_key` ([docs](https://github.com/grafana/alloy/blob/main/docs/sources/reference/components/faro/faro.receiver.md)).
+- Works without Grafana Cloud. `url` and `transports` are mutually exclusive in config ([makeCoreConfig.ts](https://raw.githubusercontent.com/grafana/faro-web-sdk/main/packages/web-sdk/src/config/makeCoreConfig.ts)).
+- Bundle: blog-grade 22 to 69 kB gzip, unverified.
 
-Correction to my estimate below: the cache saving was sized on the box job's downloads alone. Since the UI job is as slow with none of them, that saving cannot account for most of the 23 minutes.
+### PostHog posthog-js 1.456.2 (source code)
+- 3 s timed batching, sendBeacon on unload, halve the body on beacon rejection ([request-queue.ts](https://raw.githubusercontent.com/PostHog/posthog-js/main/packages/browser/src/request-queue.ts), [request.ts](https://raw.githubusercontent.com/PostHog/posthog-js/main/packages/browser/src/request.ts)).
+- Retry with jittered backoff on status 0 and 5xx, 4xx dropped, memory-only queue ([retry-queue.ts](https://raw.githubusercontent.com/PostHog/posthog-js/main/packages/browser/src/retry-queue.ts)).
+- Client token bucket and a per-exception-type limiter ([rate-limiter.ts](https://raw.githubusercontent.com/PostHog/posthog-js/main/packages/browser/src/rate-limiter.ts)). Session id rotates on 30 min idle ([sessionid.ts](https://raw.githubusercontent.com/PostHog/posthog-js/main/packages/browser/src/sessionid.ts)).
+- Borrow: batching, unload flush, retry policy, bucket, denylist plus `before_send`. Skip: autocapture, replay, flags, persisted queue.
 
-## Changes (commit on this branch)
+### OTLP/HTTP ingest for browsers (official docs, source code)
+- JSON uses lowerCamelCase, hex `traceId` (32) and `spanId` (16), integer enums, paths `/v1/traces` and `/v1/logs` ([OTLP spec](https://opentelemetry.io/docs/specs/otlp/)).
+- sendBeacon queues at most 64 KiB, sets no headers, sends credentials ([MDN](https://raw.githubusercontent.com/mdn/content/main/files/en-us/web/api/navigator/sendbeacon/index.md), [otel-js#3062](https://github.com/open-telemetry/opentelemetry-js/issues/3062)).
+- Collector and Alloy receivers need CORS config and have no per-client rate limiter (none found). Same-origin route needs neither.
+- Unverified: int64 as JSON string wrapper names, fetch keepalive quota.
 
-| Change | Expected saving | Status |
-|---|---|---|
-| `build-image.sh` push build uses `--cache-from fleet-box:buildcache` with `BUILDKIT_INLINE_CACHE=1`, then pushes the `buildcache` tag. Every download layer sits above `COPY fleetd`, so a release with unchanged pins reuses them. | The Docker, claude, rustup and toolchain, nextest and mise downloads. Likely 2 to 5 minutes. | Unverified until a real run. The first run after merge has no cache tag and builds in full. |
-| `build-image.sh` prints seconds elapsed after fleetd build, image build, image push and cache push. | None. Makes the next run's split readable. | Tested with a stub. |
-| `deploy/sandbox/test-build-image.sh`, wired into `ci.yml`. Checks the cache flags, the digest ref file and that a non-push build uses no cache. | None. | Passes. |
+### SvelteKit 3.2.0 hooks (official docs, source code)
+- `handleError({ kind, error, event })` on server and client; exporting your own drops the default `console.error` ([write_client_manifest.js](https://raw.githubusercontent.com/sveltejs/kit/@sveltejs/kit@3.2.0/packages/kit/src/core/sync/write_client_manifest.js)).
+- `handleFetch` only wraps `event.fetch`, so it never sees Connect gRPC calls.
+- Boot import failures skip `handleError`; add `window` `error` and `unhandledrejection` listeners in the client `init` hook ([#17893](https://github.com/sveltejs/kit/issues/17893)).
+- No `hooks.client.ts` exists in `ui/` yet.
 
-Cache correctness: the cache matches on instruction text, build args and parent layer. A changed version, checksum or base digest rebuilds from that layer down. The pin flow is untouched: the digest still comes from the release tag's `docker push`, so `pin-image.sh`, `check-kinds.sh` and the `box image:` line are unchanged.
+### Local facts
+- fleet-server exports no traces today (`tracing_subscriber::fmt` only, `crates/fleet-server/src/main.rs:785`). The UI can join its own span to the browser trace; fleet-server joining needs a Rust follow-up outside this lane.
+- The homelab repo is not present in this box, so the cluster side is unread.
 
-Not done, with reason:
-- Downloads into `base.Dockerfile`: needs a base build and a new `ARG BASE_IMAGE` pin before the commit works. The inline cache gets the same saving with no pin.
-- Cargo caching: cache mounts and intermediate stages stay out of an inline cache, and ADR-0114 rejected `--cache-to` (needs a `docker-container` builder). The fleetd and fleet-server builds each compile shared dependencies cold. Merging them into one cargo invocation is the next largest win but restructures three Dockerfiles and the workflow, and I could not test it here. Decide after reading the logs.
-- `--no-install-recommends` on the `docker.io` install: untested against the runner, a few seconds per job.
+Read more: official docs: [OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
 
-## Unverified until a CI run
 
-- The `buildcache` tag is read and written with the runner's Docker (default driver). Inline cache works there; a missing tag on the first run should only warn.
-- Whether Harbor keeps the tag (retention policy).
-- The saving figures above.
+## Result
 
-## Runner proposals (no repo change)
+ADR: `docs/adr/0136-browser-telemetry.md` (Proposed). Decisions logged in `docs/decisions.md` with `By: agent`.
 
-1. Use a runner job image with docker preinstalled to drop the `tooling` step from all five jobs. Proposal 1 of the first report is dropped with the scaling ones (capacity, KEDA target, max replicas): the scaling works.
-2. Persist a BuildKit state or `/src/target` volume on a runner, or move to a `docker-container` builder, to cache cargo.
-3. Read the Docker sidecar's CPU and memory limits and the node's load when three builds start together. If the sidecar shares one CPU, raising it is the likeliest single fix. Unconfirmed.
+### Built (flag `FLEET_TELEMETRY_ENABLED`, default off)
 
-## Requests to the coordinator
+- Browser client (`ui/src/lib/telemetry/`, `ui/src/hooks.client.ts`): captures unhandled errors, `handleError` for unknown errors, and failed fetches (method, route pattern, status, no bodies). Batches, flushes on pagehide, token bucket, dedupe, self-disables on 4xx or repeated failure. `pushClient` uses `tracedFetch`, so the push-toggle 409 is recorded.
+- Ingest `POST /telemetry` (`ui/src/lib/server/telemetry/`): same-origin check, capped body, one validator (`parseBatch`), per-address and global limits, scrub, OTLP/JSON encode, forward. Always 204.
+- Forwarder: bounded queue, 2 s timeout, no retry, no redirects, 30 s breaker on network error, timeout or 5xx. A 4xx drops one job.
+- Trace join: browser mints `traceparent`, `handle` validates it and carries it by `AsyncLocalStorage`, a gRPC interceptor sends it to fleet-server.
+- Review fixes applied: lone surrogates removed, breaker no longer trips on 4xx, per-address token charged before the body is parsed, `getClientAddress` failure answers 204, endpoint path prefix kept, http(s) endpoints only, `handleError` ignores 404 and `error()` kinds, aborted fetches skipped, fetch events deduped, server per-address burst raised to 60 to exceed the client burst.
 
-Forgejo per-step times for run 298 (the three jobs), and the DinD sidecar spec from the ScaledJob.
+### Verified
+
+vitest, svelte-check, eslint, prettier, `infra/test-check-poll-loops.sh`, `infra/test-check-doc-links.sh`. The private scan shows one pre-existing hit, `crates/fleet-proto/tests/it/envelope_convert.rs:9`, unrelated to this change.
+
+### Unverified
+
+- No run against a live Alloy, Loki or Tempo.
+- `sendBeacon` with `text/plain` on iOS Safari.
+- Bundle size effect.
+- `mise run ui:css:check` (needs a build; no new classes added).
+- Cargo checks not run (no Rust changed).
+
+### Known gaps from review, not fixed
+
+- The same-origin check is a header filter, not authentication. A non-browser client can forge it. Limits bound the cost.
+- Route cardinality: `routePattern` keeps any short lowercase segment. An allowlist of real routes would close it.
+- Scrubber is heuristic: URL userinfo, IP literals and file paths are not redacted.
+- Client trace and span ids are not authoritative.
+- `Sec-Fetch-Site: same-site` and `Origin: null` refusals lack explicit tests.
+
+### Homelab changes needed (not done here)
+
+1. Alloy `otelcol.receiver.otlp` with an HTTP listener, reachable from fleet-ui.
+2. Route logs to Loki and traces to Tempo.
+3. Network policy: fleet-ui egress to Alloy.
+4. fleet-ui env: `FLEET_TELEMETRY_ENABLED=1`, `FLEET_OTLP_ENDPOINT=<alloy base URL>` (in `infra/deployment-ui.yaml` and `networkpolicy.yaml`; `infra/` is unchanged here).
+5. Optional: auth on the forward leg.
+6. Confirm one trusted proxy sets `X-Forwarded-For` (`XFF_DEPTH=1`), or the per-address limit collapses or can be spoofed.
+
+### Follow-ups
+
+- fleet-server reads `traceparent` and exports spans (Rust, other lane); until then the join ends at fleet-ui.
+- fleet-ui server span, success sampling, stacks, `CONTEXT.md` glossary entry.
+- ADR cross-notes: "Distinct from" on 0029, 0030, 0055; "Amended by 0136" on 0134.

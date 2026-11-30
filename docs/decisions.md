@@ -2296,3 +2296,28 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: collapse tables to stacked rows below `sm`; keep the scroll region and stop id cells wrapping; raise targets everywhere or only below `lg`.
 - Answer: keep the scroll region and use `whitespace-nowrap` on id cells. Raise targets to 44 px below `lg` only, so the desktop density stays. A stacked-row table is a follow-up design change.
 - By: agent.
+
+### 2026-11-30: Which client for browser telemetry?
+- Why it arose: the browser needs errors and traces in our own backend.
+- Options: OTel browser SDK; Faro; hand-written client with a private envelope.
+- Answer: hand-written client. The OTel browser packages are 0.x experimental, one is removed and one deprecated, and Faro pulls the same SDK and fixes the payload.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: Where does the telemetry ingest endpoint live?
+- Why it arose: untrusted browsers need a path to Alloy with limits and an allowlist.
+- Options: Alloy or Collector receiver exposed to browsers; same-origin route in fleet-ui.
+- Answer: `POST /telemetry` in fleet-ui, forwarding OTLP/JSON to `FLEET_OTLP_ENDPOINT`. No CORS or CSP change, and receivers have no per-client limit.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: How does the browser trace join the backend trace?
+- Why it arose: fleet-server exports no traces and another lane edits its wiring.
+- Options: wait for fleet-server; propagate `traceparent` now through `handle` and a gRPC interceptor.
+- Answer: propagate now, validate strictly, and leave the fleet-server read as a Rust follow-up.
+- By: agent. Record: ADR-0136.
+
+### 2026-11-30: Are stacks and successful requests exported?
+- Why it arose: stacks carry code and values, and success traffic costs storage.
+- Options: export both; export neither in v1.
+- Answer: neither. Errors and failed fetches only, no stack field.
+- By: agent. Record: ADR-0136.
+

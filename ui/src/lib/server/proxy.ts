@@ -21,6 +21,7 @@ const PORTED_EXACT: ReadonlySet<string> = new Set([
 	'/tokens',
 	'/decisions',
 	'/decisions/review',
+	'/telemetry',
 	'/manifest.webmanifest',
 	'/icon.svg',
 	'/service-worker.js'

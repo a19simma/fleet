@@ -36,6 +36,8 @@ Pages call `FleetSession`, `FleetBoxes`, `FleetJobs` and `FleetAccount` through 
 | `FLEET_CLIENT_TOKEN_FILE` | path of the projected ServiceAccount token (audience `fleet-server`) sent as `x-fleet-client` on every gRPC call; reread every 30 s, startup fails when missing or empty            |
 | `FLEET_WEB_URL`           | `fleet-server` web base URL for proxied paths                                                                                                                                       |
 | `ORIGIN`                  | Public origin of the UI. Required: adapter-node reads it, the proxy sends it upstream as `X-Forwarded-Host` and `X-Forwarded-Proto`, and device-code enroll links are built from it |
+| `FLEET_TELEMETRY_ENABLED` | `1` collects browser errors and failed same-origin requests and sends them to `POST /telemetry`; off by default; needs `FLEET_OTLP_ENDPOINT` (ADR-0136)                             |
+| `FLEET_OTLP_ENDPOINT`     | OTLP/HTTP base URL the telemetry route forwards to, for example an Alloy receiver; `/v1/logs` and `/v1/traces` are appended                                                         |
 | `PORT`, `HOST`            | adapter-node, see the deploy contract                                                                                                                                               |
 
 The server refuses to start when either Fleet URL or `ORIGIN` is unset or not absolute.

@@ -12,4 +12,8 @@ describe('app.html', () => {
 		expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
 		expect(html).toContain('name="apple-mobile-web-app-status-bar-style"');
 	});
+
+	it('ships the telemetry marker off, for the server to switch on', () => {
+		expect(html).toContain('<meta name="fleet-telemetry" content="0" />');
+	});
 });

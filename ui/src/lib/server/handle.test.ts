@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import type { RequestEvent } from '@sveltejs/kit';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHandle } from './handle.js';
+import { currentTraceparent } from './telemetry/context.js';
 import type { SessionClient, SessionLookup } from './session.js';
 import { testEvent } from './testing.js';
 
@@ -171,5 +172,54 @@ describe('createHandle', () => {
 		expect(calls).toEqual([]);
 		expect(ev.locals.session).toEqual({ kind: 'signed-out' });
 		expect(res.headers.has('cache-control')).toBe(false);
+	});
+
+	it('hands a valid traceparent to the request and drops a malformed one', async () => {
+		const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }), webUpstream: await upstream(), origin });
+		const good = `00-${'a'.repeat(32)}-${'b'.repeat(16)}-01`;
+		const seenBy = async (value: string): Promise<string | undefined> => {
+			let got: string | undefined;
+			await handle({
+				event: testEvent('/decisions', { init: { headers: { traceparent: value } } }),
+				resolve: () => {
+					got = currentTraceparent();
+					return html();
+				}
+			});
+			return got;
+		};
+		expect(await seenBy(good)).toBe(good);
+		expect(await seenBy(`${good}-x`)).toBeUndefined();
+		expect(await seenBy(`00-${'0'.repeat(32)}-${'b'.repeat(16)}-01`)).toBeUndefined();
+	});
+
+	it('skips the session lookup for the telemetry route', async () => {
+		const calls: string[] = [];
+		const handle = createHandle({ sessions: fakeSessions(signedInLookup, calls), webUpstream: await upstream(), origin });
+		const res = await handle({
+			event: testEvent('/telemetry', { init: { method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' } }, cookie: 'sid' }),
+			resolve: html
+		});
+		expect(res.status).toBe(200);
+		expect(calls).toEqual([]);
+		expect(seen).toEqual([]);
+	});
+
+	it('marks the page for telemetry only when the flag is set', async () => {
+		const page = '<meta name="fleet-telemetry" content="0" />';
+		const run = async (telemetry: boolean): Promise<string> => {
+			const handle = createHandle({ sessions: fakeSessions({ kind: 'signed-out' }), webUpstream: await upstream(), origin, telemetry });
+			let out = '';
+			await handle({
+				event: testEvent('/decisions'),
+				resolve: (_event, opts) => {
+					out = opts?.transformPageChunk?.({ html: page, done: true }) as string;
+					return html();
+				}
+			});
+			return out;
+		};
+		expect(await run(true)).toContain('content="1"');
+		expect(await run(false)).toContain('content="0"');
 	});
 });
