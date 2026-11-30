@@ -4,6 +4,10 @@
 //! (ADR-0094). [`StatusRunner::Systemd`] starts it in a transient `fleet-login-status@<name>`
 //! unit under the uid of `login_status_user`. [`StatusRunner::Local`] runs it as a child of
 //! fleetd, for a host without systemd and for tests.
+//!
+//! [`StatusRunner::JobCheck`] starts `fleetd login-probe` in a `fleet-login-probe@<name>` unit
+//! under the job account with the sandbox of the job unit, so a login that the box user can use
+//! and a job cannot is seen (ADR-0135).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +26,9 @@ pub const STATUS_UNIT_MAX: Duration = Duration::from_secs(60);
 
 /// Prefix of the transient unit name, followed by the login name.
 pub const STATUS_UNIT_PREFIX: &str = "fleet-login-status@";
+
+/// Prefix of the transient job-account probe unit name, followed by the login name.
+pub const PROBE_UNIT_PREFIX: &str = "fleet-login-probe@";
 
 /// The account a status unit runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,8 @@ pub(crate) enum StatusRunner {
     },
     /// A transient systemd unit.
     Systemd(SystemdStatus),
+    /// A transient systemd unit that probes the login as the job account.
+    JobCheck(SystemdJobCheck),
     /// A recording stand-in that blocks on one login.
     #[cfg(test)]
     Probe(std::sync::Arc<Probe>),
@@ -84,6 +93,7 @@ impl StatusRunner {
         match self {
             Self::Local { claude_bin } => local_status(claude_bin, config_dir, limit).await,
             Self::Systemd(status) => status.run(name, config_dir, limit).await,
+            Self::JobCheck(check) => check.run(name, config_dir, limit).await,
             #[cfg(test)]
             Self::Probe(probe) => {
                 probe
@@ -152,6 +162,81 @@ impl SystemdStatus {
             "status".to_owned(),
         ])
         .collect()
+    }
+
+    async fn run(
+        &self,
+        name: &LoginName,
+        config_dir: &Path,
+        limit: Duration,
+    ) -> Option<(Option<i32>, Vec<u8>)> {
+        let ctl = Ctl::new(&self.systemctl);
+        if !ctl.is_absolute() || !self.systemd_run.is_absolute() || !self.exe.is_absolute() {
+            return None;
+        }
+        let mut command = Command::new(&self.systemd_run);
+        command.args(self.argv(name, config_dir)).env_clear();
+        let outcome = collect(command, limit).await;
+        if outcome.is_none() {
+            let unit = Self::unit(name);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = ctl.run(&["kill", "--kill-whom=all", "--signal=SIGKILL", &unit]);
+                let _ = ctl.run(&["stop", &unit]);
+            })
+            .await;
+        }
+        outcome
+    }
+}
+
+/// The settings of the transient job-account probe unit.
+#[derive(Debug, Clone)]
+pub(crate) struct SystemdJobCheck {
+    pub(crate) systemd_run: PathBuf,
+    pub(crate) systemctl: PathBuf,
+    pub(crate) exe: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) account: StatusAccount,
+    pub(crate) access: LoginAccess,
+}
+
+impl SystemdJobCheck {
+    fn unit(name: &LoginName) -> String {
+        format!("{PROBE_UNIT_PREFIX}{}.service", name.as_str())
+    }
+
+    /// The `systemd-run` argument list for the login `name` whose directory is `config_dir`. The
+    /// properties are those of `fleet-agent@.service` that shape what the account can open.
+    pub(crate) fn argv(&self, name: &LoginName, config_dir: &Path) -> Vec<String> {
+        vec![
+            "--wait".to_owned(),
+            "--pipe".to_owned(),
+            "--quiet".to_owned(),
+            "--collect".to_owned(),
+            format!("--unit={}", Self::unit(name)),
+            format!("--uid={}", self.account.uid),
+            format!("--gid={}", self.account.gid),
+            format!("--property=SupplementaryGroups={}", self.access.gid),
+            "--property=ProtectSystem=strict".to_owned(),
+            "--property=ProtectHome=tmpfs".to_owned(),
+            format!("--property=BindPaths=-{}", self.root.display()),
+            format!("--property=ReadWritePaths=-{}", self.root.display()),
+            "--property=NoNewPrivileges=yes".to_owned(),
+            "--property=CapabilityBoundingSet=".to_owned(),
+            "--property=ProtectProc=invisible".to_owned(),
+            "--property=PrivateNetwork=yes".to_owned(),
+            "--property=PrivateTmp=yes".to_owned(),
+            "--property=RestrictSUIDSGID=yes".to_owned(),
+            "--property=LockPersonality=yes".to_owned(),
+            "--property=KillMode=control-group".to_owned(),
+            "--property=MemoryMax=256M".to_owned(),
+            "--property=TasksMax=64".to_owned(),
+            format!("--property=RuntimeMaxSec={}", STATUS_UNIT_MAX.as_secs()),
+            "--".to_owned(),
+            self.exe.display().to_string(),
+            "login-probe".to_owned(),
+            format!("--dir={}", config_dir.display()),
+        ]
     }
 
     async fn run(
@@ -254,6 +339,87 @@ mod tests {
                 "status",
             ]
         );
+    }
+
+    fn job_check(dir: &Path) -> SystemdJobCheck {
+        SystemdJobCheck {
+            systemd_run: dir.join("systemd-run"),
+            systemctl: dir.join("systemctl"),
+            exe: PathBuf::from("/usr/local/bin/fleetd"),
+            root: PathBuf::from("/home/user/.claude-logins"),
+            account: StatusAccount {
+                uid: 1002,
+                gid: 1003,
+            },
+            access: LoginAccess {
+                uid: 1001,
+                gid: 2000,
+            },
+        }
+    }
+
+    #[test]
+    fn the_probe_argv_carries_the_job_account_the_login_group_and_the_job_sandbox() {
+        let argv = job_check(Path::new("/x"))
+            .argv(&name(), Path::new("/home/user/.claude-logins/personal"));
+        assert_eq!(
+            argv,
+            [
+                "--wait",
+                "--pipe",
+                "--quiet",
+                "--collect",
+                "--unit=fleet-login-probe@personal.service",
+                "--uid=1002",
+                "--gid=1003",
+                "--property=SupplementaryGroups=2000",
+                "--property=ProtectSystem=strict",
+                "--property=ProtectHome=tmpfs",
+                "--property=BindPaths=-/home/user/.claude-logins",
+                "--property=ReadWritePaths=-/home/user/.claude-logins",
+                "--property=NoNewPrivileges=yes",
+                "--property=CapabilityBoundingSet=",
+                "--property=ProtectProc=invisible",
+                "--property=PrivateNetwork=yes",
+                "--property=PrivateTmp=yes",
+                "--property=RestrictSUIDSGID=yes",
+                "--property=LockPersonality=yes",
+                "--property=KillMode=control-group",
+                "--property=MemoryMax=256M",
+                "--property=TasksMax=64",
+                "--property=RuntimeMaxSec=60",
+                "--",
+                "/usr/local/bin/fleetd",
+                "login-probe",
+                "--dir=/home/user/.claude-logins/personal",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_probe_unit_is_killed_and_stopped_through_systemctl() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        script(dir.path(), "systemd-run", "exec sleep 30")?;
+        script(
+            dir.path(),
+            "systemctl",
+            "echo \"$@\" >> \"$(dirname \"$0\")/calls\"",
+        )?;
+        let runner = StatusRunner::JobCheck(job_check(dir.path()));
+        let outcome = runner
+            .run(
+                &name(),
+                Path::new("/home/user/.claude-logins/personal"),
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(outcome, None);
+        let calls = std::fs::read_to_string(dir.path().join("calls"))?;
+        assert_eq!(
+            calls,
+            "kill --kill-whom=all --signal=SIGKILL fleet-login-probe@personal.service\nstop fleet-login-probe@personal.service\n"
+        );
+        Ok(())
     }
 
     #[test]

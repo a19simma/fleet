@@ -1,6 +1,6 @@
 # Login refresh outside the job sandbox
 
-Status: Proposed 2026-11-29, revised after review rounds 1 to 4. Built in fleetd: the `login-refresh` child, the per-login slot with its windows, the hardened unit, the pre-start refresh that fails closed on a rejected login. Not run on a live box: the root cause rests on code reading, see Unverified. Amends 0123 (the refresh action and its acceptance rule). Builds on 0094, 0095 and 0116. Amended 2026-11-29: the credentials file group and the `unreadable` login state, built in fleetd and the server, not run on a live box.
+Status: Proposed 2026-11-29, revised after review rounds 1 to 4. Built in fleetd: the `login-refresh` child, the per-login slot with its windows, the hardened unit, the pre-start refresh that fails closed on a rejected login. Not run on a live box: the root cause rests on code reading, see Unverified. Amends 0123 (the refresh action and its acceptance rule). Builds on 0094, 0095 and 0116. Amended 2026-11-29: the credentials file group and the `unreadable` login state, built in fleetd and the server, not run on a live box. Amended 2026-11-30 by 0135: `unreadable` also covers a login the job account cannot open or load.
 
 ## Context
 

@@ -741,9 +741,25 @@ fn start_login_reporter(
         }
         None => None,
     };
+    let job_runner = match access.map(|access| jobs::login_job_check_runner(config, access, &root))
+    {
+        Some(Ok(runner)) => runner,
+        Some(Err(err)) => {
+            tracing::warn!(%err, "login reports disabled");
+            return None;
+        }
+        None => None,
+    };
+    if job_runner.is_none() {
+        tracing::warn!("login job-account check is off");
+    }
     let reporter = LoginReporter::new(&url, token, config.claude_bin.clone(), root);
     let reporter = reporter.map(|reporter| match runner {
         Some(runner) => reporter.with_runner(runner),
+        None => reporter,
+    });
+    let reporter = reporter.map(|reporter| match job_runner {
+        Some(runner) => reporter.with_job_runner(runner),
         None => reporter,
     });
     match reporter.map(|reporter| reporter.with_access(access).with_busy(busy_logins)) {

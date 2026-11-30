@@ -6,6 +6,7 @@ mod bounded;
 mod hook_process;
 mod journey_box_setup;
 mod login_check_process;
+mod login_probe_process;
 #[path = "../it/common/logs.rs"]
 mod logs;
 #[path = "../it/common/reader.rs"]

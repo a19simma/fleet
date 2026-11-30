@@ -837,6 +837,39 @@ pub(crate) fn login_status_runner(
     }))
 }
 
+/// The probe of a login as the job account (ADR-0135), `None` without the systemd launcher or a
+/// `job_user`.
+///
+/// # Errors
+///
+/// [`Error::InvalidValue`] when `job_user` is root, fleetd's own user or unknown.
+pub(crate) fn login_job_check_runner(
+    config: &Config,
+    access: crate::login::LoginAccess,
+    root: &Path,
+) -> Result<Option<crate::login_status::StatusRunner>, Error> {
+    use crate::login_status::{StatusAccount, StatusRunner, SystemdJobCheck};
+    let (AgentLauncher::Systemd, Some(user)) = (config.agent_launcher, config.job_user.as_deref())
+    else {
+        return Ok(None);
+    };
+    let passwd = std::fs::read(crate::shell::PASSWD_PATH).unwrap_or_default();
+    let fleetd_uid = rustix::process::geteuid().as_raw();
+    let account =
+        StatusAccount::resolve(user, &passwd, fleetd_uid).map_err(|_| Error::InvalidValue {
+            name: "job_user",
+            value: user.to_owned(),
+        })?;
+    Ok(Some(StatusRunner::JobCheck(SystemdJobCheck {
+        systemd_run: PathBuf::from(crate::login_status::SYSTEMD_RUN_BIN),
+        systemctl: config.systemctl_path.clone(),
+        exe: PathBuf::from(crate::refresher::FLEETD_BIN),
+        root: root.to_path_buf(),
+        account,
+        access,
+    })))
+}
+
 /// The login refresh of a box that runs Login Jobs (ADR-0123, ADR-0133), `None` without a logins
 /// root or `login_access`.
 fn login_refresh(
