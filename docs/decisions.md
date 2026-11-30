@@ -2278,3 +2278,15 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: flip the default and add `--smoke`; keep the Job by default and refuse earlier on `unreadable`.
 - Answer: keep the Job by default. `crates/fleetd/tests/spawn/journey_box_setup.rs` asserts the exact output of a default run and of `--no-smoke`, and this lane may not edit it. The check step prints nothing on success for the same reason. Flipping the default and printing what `ready` proves is a follow-up that edits that journey and `docs/journeys/boxes/setup-and-run-job.md`.
 - By: agent. Record: ADR-0135.
+
+### 2026-11-30: How does the internal listener get the same services as the public one?
+- Why it arose: fleet-ui calls 7071, and `internal_router` built its `FleetService` with push, box control, shell, login fan-out and box backups unset. "Turn on notifications" got `FAILED_PRECONDITION`.
+- Options: pass each missing part as a new argument; give `internal_router` and `serve_internal` the same `RouteParts` and `Extras` that `serve_with_push` takes and build both through `build_routes`.
+- Answer: the second. One builder serves both listeners, so a new part cannot reach one and miss the other. The client identity check and the session arm stay on the internal router only.
+- By: agent. Record: ADR-0082.
+
+### 2026-11-30: What does a push subscribe or unsubscribe log?
+- Why it arose: the failure above left no line in the server log.
+- Answer: one `info` line per outcome with the user id, the result text and the endpoint host. Never the endpoint path, keys or auth secret. A refused endpoint logs host `-`.
+- By: agent. Record: ADR-0129.
+

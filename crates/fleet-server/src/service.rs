@@ -2399,55 +2399,46 @@ pub fn router_with_boxes(
     ))
 }
 
-/// Builds the gRPC router of the internal listener: the services of [`router`] behind `client`,
-/// then `auth` with the browser session arm on (ADR-0042, ADR-0082).
+/// Builds the gRPC router of the internal listener: the services of [`serve_with_push`] behind
+/// `client`, then `auth` with the browser session arm on (ADR-0042, ADR-0082).
 ///
-/// [`serve_internal`] serves this router. Its callers are the proof-of-concept frontends and
-/// fleet-ui. `client` is the outer layer: a request without a verified `x-fleet-client` token
-/// gets `UNAUTHENTICATED` before its bearer token or session is looked up. A verified request
-/// then authenticates with a bearer token or a browser session.
+/// `parts` and `extras` go through the same builder as the public listener, so the two serve
+/// the same services. [`serve_internal`] serves this router. Its callers are the
+/// proof-of-concept frontends and fleet-ui. `client` is the outer layer: a request without a
+/// verified `x-fleet-client` token gets `UNAUTHENTICATED` before its bearer token or session
+/// is looked up. A verified request then authenticates with a bearer token or a browser
+/// session.
 pub fn internal_router(
     store: &Store,
     client: &ClientIdentity,
     auth: &BearerAuth,
-    credentials: Option<CredentialService>,
-    environments: Option<EnvironmentService>,
-    update: UpdateRelay,
+    parts: RouteParts,
+    extras: Extras,
 ) -> Router<Stack<BearerAuth, Stack<ClientIdentity, Identity>>> {
     let auth = auth.clone().with_session_arm();
     server()
         .layer(client.clone())
         .layer(auth.clone())
-        .add_routes(routes(
-            store,
-            &auth,
-            credentials,
-            environments,
-            update,
-            None,
-            None,
-        ))
+        .add_routes(build_routes(store, &auth, parts, extras))
 }
 
 /// Serves [`internal_router`] until `shutdown` resolves: the gRPC services behind the client
 /// identity check, with the browser session arm on and no web pages. The routes match
-/// [`serve_with_environments`].
+/// [`serve_with_push`].
 ///
 /// # Errors
 ///
 /// Returns the transport error that stopped the server.
-#[expect(clippy::too_many_arguments, reason = "one argument per listener part")]
 pub async fn serve_internal(
     store: &Store,
     client: &ClientIdentity,
     auth: &BearerAuth,
-    credentials: Option<CredentialService>,
-    environments: Option<EnvironmentService>,
-    update: UpdateRelay,
+    parts: RouteParts,
+    extras: Extras,
     incoming: TcpIncoming,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    internal_router(store, client, auth, credentials, environments, update)
+    internal_router(store, client, auth, parts, extras)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
 }
@@ -2765,7 +2756,9 @@ pub type Extras = (
     Option<crate::box_backup::BoxBackups>,
 );
 
-type RouteParts = (
+/// The services both listeners take: credentials, environments, the update relay, managed box
+/// control and shell limits.
+pub type RouteParts = (
     Option<CredentialService>,
     Option<EnvironmentService>,
     UpdateRelay,

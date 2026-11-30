@@ -42,8 +42,8 @@ use fleet_server::push::{PinnedPush, Push, PushSender, PushStore, VapidKey, Vapi
 use fleet_server::reaper::{DEFAULT_REAP_PERIOD, run_reaper};
 use fleet_server::retention::run_retention;
 use fleet_server::service::{
-    EnrolHandler, FanoutLimits, ShellLimits, UpdateRelay, build_web, serve_enrol, serve_internal,
-    serve_with_push,
+    EnrolHandler, Extras, FanoutLimits, RouteParts, ShellLimits, UpdateRelay, build_web,
+    serve_enrol, serve_internal, serve_with_push,
 };
 use fleet_server::store::Store;
 use fleet_server::supervise::{BoxError, supervise};
@@ -213,7 +213,7 @@ fn service_extras(
     config: &Config,
     pool: &sqlx::PgPool,
     push: Option<Push>,
-) -> Result<fleet_server::service::Extras, BoxError> {
+) -> Result<Extras, BoxError> {
     Ok((
         config.login_fanout.then(FanoutLimits::default),
         push,
@@ -529,29 +529,26 @@ async fn run_boxed(config: Config) -> Result<(), BoxError> {
     } = managed_boxes(&config, &pool, stop_rx.clone(), kube::Client::try_default()).await?;
     let enrol_server = enrol_server(users.clone(), enrol, stop_rx.clone());
     let auth = bearer_auth(&config, users);
+    let parts = route_parts(
+        &config,
+        (credential_service, environment_service),
+        update,
+        box_control,
+    );
+    let extras = service_extras(&config, &pool, push)?;
     let internal_server = internal_server(
-        Internal {
-            store: store.clone(),
-            auth: auth.clone(),
-            credentials: credential_service.clone(),
-            environments: environment_service.clone(),
-            update: update.clone(),
-        },
+        Internal::new(&store, &auth, &parts, &extras),
         internal,
         stop_rx.clone(),
     );
+    let (credentials, environments, update, boxes, shell) = parts;
     let grpc_server = async {
         serve_with_push(
             &store,
             &auth,
             web,
-            (
-                credential_service,
-                environment_service,
-                box_control,
-                config.box_shell.then(ShellLimits::default),
-            ),
-            service_extras(&config, &pool, push)?,
+            (credentials, environments, boxes, shell),
+            extras,
             update,
             grpc,
             stopped(stop_rx.clone()),
@@ -676,13 +673,40 @@ fn warn_exposed(config: &Config) {
     }
 }
 
-/// What the internal listener serves: the same services as the public one.
+/// The parts both gRPC listeners are built from.
+fn route_parts(
+    config: &Config,
+    (credentials, environments): (Option<CredentialService>, Option<EnvironmentService>),
+    update: UpdateRelay,
+    boxes: Option<Arc<dyn BoxControl>>,
+) -> RouteParts {
+    (
+        credentials,
+        environments,
+        update,
+        boxes,
+        config.box_shell.then(ShellLimits::default),
+    )
+}
+
+/// What the internal listener serves: the same services as the public one, built from the same
+/// parts.
 struct Internal {
     store: Store,
     auth: BearerAuth,
-    credentials: Option<CredentialService>,
-    environments: Option<EnvironmentService>,
-    update: UpdateRelay,
+    parts: RouteParts,
+    extras: Extras,
+}
+
+impl Internal {
+    fn new(store: &Store, auth: &BearerAuth, parts: &RouteParts, extras: &Extras) -> Self {
+        Self {
+            store: store.clone(),
+            auth: auth.clone(),
+            parts: parts.clone(),
+            extras: extras.clone(),
+        }
+    }
 }
 
 /// Serves the internal gRPC listener behind its client identity check until `stop` flips, or
@@ -700,9 +724,8 @@ fn internal_server(
             &routes.store,
             &client,
             &routes.auth,
-            routes.credentials,
-            routes.environments,
-            routes.update,
+            routes.parts,
+            routes.extras,
             incoming,
             stopped(stop),
         )

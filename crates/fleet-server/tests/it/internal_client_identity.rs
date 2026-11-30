@@ -136,8 +136,14 @@ async fn start(pool: PgPool) -> Rig {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let internal = incoming.local_addr().unwrap();
     tokio::spawn(
-        internal_router(&store, &client, &auth, None, None, UpdateRelay::default())
-            .serve_with_incoming(incoming),
+        internal_router(
+            &store,
+            &client,
+            &auth,
+            (None, None, UpdateRelay::default(), None, None),
+            (None, None, None),
+        )
+        .serve_with_incoming(incoming),
     );
     let outside = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let public = outside.local_addr().unwrap();
