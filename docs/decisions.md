@@ -2278,3 +2278,9 @@ Entries are appended, never edited. A later entry that changes an answer says wh
 - Options: flip the default and add `--smoke`; keep the Job by default and refuse earlier on `unreadable`.
 - Answer: keep the Job by default. `crates/fleetd/tests/spawn/journey_box_setup.rs` asserts the exact output of a default run and of `--no-smoke`, and this lane may not edit it. The check step prints nothing on success for the same reason. Flipping the default and printing what `ready` proves is a follow-up that edits that journey and `docs/journeys/boxes/setup-and-run-job.md`.
 - By: agent. Record: ADR-0135.
+
+### 2026-11-30: How do phone tables and tap targets get fixed in the mobile audit?
+- Why it arose: tables scroll sideways at 320 px and many controls are under 44 px.
+- Options: collapse tables to stacked rows below `sm`; keep the scroll region and stop id cells wrapping; raise targets everywhere or only below `lg`.
+- Answer: keep the scroll region and use `whitespace-nowrap` on id cells. Raise targets to 44 px below `lg` only, so the desktop density stays. A stacked-row table is a follow-up design change.
+- By: agent.

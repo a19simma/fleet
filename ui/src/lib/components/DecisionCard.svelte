@@ -42,8 +42,8 @@ A decision card: status line, why, question and the option area. Gestures and ac
 		<StatusBadge status={status.status} label={status.label} />
 		<span class="text-muted">· {ask.jobName} · {ask.box}</span>
 	</p>
-	<p class="line-clamp-2 text-small text-muted">{ask.spec.why}</p>
-	<h2 id="q-{ask.id}" tabindex="-1" class="line-clamp-3 text-title font-semibold" data-testid="question">{ask.spec.question}</h2>
+	<p class="line-clamp-2 shrink-0 text-small text-muted">{ask.spec.why}</p>
+	<h2 id="q-{ask.id}" tabindex="-1" class="line-clamp-3 shrink-0 text-title font-semibold" data-testid="question">{ask.spec.question}</h2>
 	{#if images}
 		{#key `${ask.id}.${ask.version}`}<ImageOptions {ask} bind:selected={imageSelected} />{/key}
 	{:else if outOfOptions}

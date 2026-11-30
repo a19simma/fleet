@@ -33,10 +33,13 @@ The page title row with an optional action link and meta line.
 			<a
 				href={action.href}
 				data-sveltekit-reload
-				class="inline-flex min-h-6 min-w-6 items-center rounded-field bg-link px-3 py-1.5 font-medium text-on-link">{action.label}</a
+				class="inline-flex min-h-6 max-lg:min-h-11 min-w-6 items-center rounded-field bg-link px-3 py-1.5 font-medium text-on-link"
+				>{action.label}</a
 			>
 		{:else}
-			<a href={action.href} class="inline-flex min-h-6 min-w-6 items-center rounded-field bg-link px-3 py-1.5 font-medium text-on-link"
+			<a
+				href={action.href}
+				class="inline-flex min-h-6 max-lg:min-h-11 min-w-6 items-center rounded-field bg-link px-3 py-1.5 font-medium text-on-link"
 				>{action.label}</a
 			>
 		{/if}

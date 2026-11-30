@@ -22,7 +22,12 @@ A labelled native select with the same shape as `Field`.
 
 <div class="flex flex-col gap-1">
 	<label for={id} class="text-small font-medium">{label}</label>
-	<select {id} {name} {onchange} class="h-8 rounded-field border border-neutral bg-surface px-2 text-fg">
+	<select
+		{id}
+		{name}
+		{onchange}
+		class="h-8 rounded-field border border-neutral bg-surface px-2 text-[16px] text-fg max-lg:h-11 lg:text-body"
+	>
 		{#each options as o (o.value)}
 			<option value={o.value} selected={o.value === value}>{o.label}</option>
 		{/each}

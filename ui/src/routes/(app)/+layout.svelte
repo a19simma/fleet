@@ -84,7 +84,7 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 								href={link.href}
 								data-sveltekit-reload={link.ported ? undefined : ''}
 								aria-current={current(link.href) ? 'page' : undefined}
-								class="flex h-8 items-center border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current(link.href)
+								class="flex h-11 items-center lg:h-8 border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current(link.href)
 									? 'border-link bg-hover'
 									: 'border-transparent'}">{link.label}</a
 							>
@@ -98,14 +98,14 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 				href="/account"
 				data-sveltekit-reload
 				aria-current={current('/account') ? 'page' : undefined}
-				class="flex h-8 items-center border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current('/account')
+				class="flex h-11 items-center lg:h-8 border-s-2 px-2 text-fg hover:bg-hover hover:no-underline {current('/account')
 					? 'border-link bg-hover'
 					: 'border-transparent'}">Account</a
 			>
 			<p class="truncate px-2 text-small text-muted" title={data.user.name}>{data.user.name}</p>
 			<form method="post" action="/logout" class="px-2">
 				<input type="hidden" name="csrf" value={data.csrf} />
-				<button type="submit" class="h-7 rounded-field border border-line px-2 text-small hover:bg-hover">Sign out</button>
+				<button type="submit" class="h-11 lg:h-7 rounded-field border border-line px-2 text-small hover:bg-hover">Sign out</button>
 			</form>
 		</div>
 	</nav>
@@ -116,7 +116,7 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 	class="sr-only z-10 min-h-6 min-w-6 rounded-field bg-link px-3 py-2 text-on-link focus:not-sr-only focus:absolute focus:start-2 focus:top-2"
 	>Skip to content</a
 >
-<div class="min-h-screen lg:flex">
+<div class="min-h-dvh lg:flex">
 	<aside class="sticky top-0 hidden h-screen w-sidebar shrink-0 overflow-y-auto border-e border-line bg-sunken lg:block">
 		{@render nav('wide')}
 	</aside>
@@ -132,7 +132,7 @@ Signed-in shell: skip link, sidebar or mobile menu, and the main landmark.
 		data-mode={mode}
 		data-csrf={data.csrf}
 		aria-busy={navigating.to !== null ? 'true' : undefined}
-		class="min-w-0 flex-1 p-4 lg:p-6 {reviewing ? '' : 'pb-24 lg:pb-6'}"
+		class="min-w-0 flex-1 p-4 lg:p-6 {reviewing ? '' : 'pb-[calc(10rem+env(safe-area-inset-bottom))] lg:pb-6'}"
 	>
 		<div class="mx-auto max-w-content-list">
 			{@render children()}

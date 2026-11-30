@@ -39,7 +39,7 @@ Nothing is sent until a footer button. The draft persists per plan version.
 	<label class="block font-medium" for="steer-note">Note for the job</label>
 	<textarea
 		id="steer-note"
-		class="mt-1 min-h-24 w-full rounded-field border border-line bg-sunken p-2"
+		class="mt-1 min-h-24 w-full rounded-field border border-line bg-sunken p-2 text-[16px] lg:text-body"
 		maxlength={MAX_STEER_CHARS}
 		value={draft.note}
 		oninput={(e) => draft.setNote(e.currentTarget.value)}></textarea>

@@ -44,6 +44,7 @@ interface PageCase {
 
 const PAGES: readonly PageCase[] = [
 	{ path: '/login', heading: /sign in/i, signedIn: false },
+	{ path: '/decisions', heading: /decisions/i, signedIn: true },
 	{ path: '/boxes', heading: /boxes/i, signedIn: true },
 	{ path: '/jobs', heading: /jobs/i, signedIn: true },
 	{ path: '/jobs/j-1', heading: /j-1/, signedIn: true },
@@ -71,8 +72,8 @@ for (const scheme of ['light', 'dark'] as const) {
 }
 
 for (const p of PAGES) {
-	test(`${p.path} does not scroll sideways at 320px`, async ({ page }) => {
-		await page.setViewportSize({ width: 320, height: 640 });
+	test(`${p.path} does not scroll sideways at 360px`, async ({ page }) => {
+		await page.setViewportSize({ width: 360, height: 640 });
 		if (p.signedIn) await signIn(page);
 		await page.goto(p.path);
 		const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

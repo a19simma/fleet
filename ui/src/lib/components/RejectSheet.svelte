@@ -21,7 +21,7 @@ Confirms a plan rejection with an optional reason. Nothing is sent until Confirm
 	<label class="block font-medium" for="reject-reason">Reason (optional)</label>
 	<textarea
 		id="reject-reason"
-		class="mt-1 min-h-20 w-full rounded-field border border-line bg-sunken p-2"
+		class="mt-1 min-h-20 w-full rounded-field border border-line bg-sunken p-2 text-[16px] lg:text-body"
 		maxlength={MAX_REJECT_REASON_CHARS}
 		bind:value={reason}></textarea>
 	<p class="text-small text-muted">{[...reason].length} of {MAX_REJECT_REASON_CHARS}</p>

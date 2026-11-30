@@ -17,7 +17,7 @@ Passkey sign-in page.
 	<script src="/static/passkey.js" defer></script>
 </svelte:head>
 
-<main id="app" data-mode="login" tabindex="-1" class="flex min-h-screen items-center justify-center p-4">
+<main id="app" data-mode="login" tabindex="-1" class="flex min-h-dvh items-center justify-center p-4">
 	<div class="w-full max-w-96 rounded-field border border-line bg-sunken p-6">
 		<h1 class="text-title">Sign in</h1>
 		{#if form?.needsJs === true}

@@ -53,8 +53,8 @@ Gestures and actions live in the stack.
 			onclick={onversions}>v{ask.version} of {total}</button
 		>
 	</p>
-	<h2 id="q-{ask.id}" tabindex="-1" class="line-clamp-4 text-title font-semibold" data-testid="question">{ask.spec.summary}</h2>
-	<ol class="min-h-0 flex-1 divide-y divide-line overflow-hidden rounded-field border border-line" data-testid="steps">
+	<h2 id="q-{ask.id}" tabindex="-1" class="line-clamp-4 shrink-0 text-title font-semibold" data-testid="question">{ask.spec.summary}</h2>
+	<ol class="min-h-0 flex-1 divide-y divide-line overflow-y-auto rounded-field border border-line" data-testid="steps">
 		{#each steps as s, i (s.key)}
 			{@const mark = draft.markFor(s.key)}
 			<li class={tierClass(i)} data-step={s.key}>

@@ -40,7 +40,7 @@ A native button. While `pending` it is disabled, `aria-busy` and shows
 		danger: 'border border-error text-error enabled:hover:bg-error enabled:hover:text-surface',
 		ghost: 'text-link enabled:hover:underline'
 	};
-	const SIZE = { sm: 'h-7 min-w-6 px-2 text-small', md: 'h-8 min-w-6 px-3' } as const;
+	const SIZE = { sm: 'h-7 min-w-6 px-2 text-small max-lg:h-11', md: 'h-8 min-w-6 px-3 max-lg:h-11' } as const;
 </script>
 
 <button

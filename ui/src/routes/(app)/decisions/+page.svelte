@@ -35,7 +35,7 @@
 			<RowLink {row} nowMs={data.nowMs} href="/decisions/{row.id}" />
 		{/each}
 	{/if}
-	<div class="fixed inset-x-0 bottom-14 z-10 px-4 pb-[env(safe-area-inset-bottom)] lg:static lg:mt-4 lg:p-0">
+	<div class="fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-10 px-4 lg:static lg:mt-4 lg:p-0">
 		<a
 			href="/decisions/review"
 			class="flex h-14 items-center justify-center rounded-field bg-link font-medium text-on-link hover:no-underline lg:inline-flex lg:px-6"

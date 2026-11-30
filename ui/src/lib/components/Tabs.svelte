@@ -24,7 +24,7 @@ A row of links with the current one marked `aria-current="page"`.
 				<a
 					href={item.href}
 					aria-current={item.current ? 'page' : undefined}
-					class="-mb-px inline-block border-b-2 py-2 hover:no-underline {item.current
+					class="-mb-px inline-flex min-h-11 items-center border-b-2 py-2 lg:min-h-0 hover:no-underline {item.current
 						? 'border-link text-fg'
 						: 'border-transparent text-muted'}">{item.label}</a
 				>
